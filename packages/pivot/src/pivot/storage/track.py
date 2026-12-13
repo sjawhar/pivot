@@ -325,7 +325,7 @@ def get_data_path(pvt_path: pathlib.Path) -> pathlib.Path:
 
 def data_path_for(path: pathlib.Path) -> pathlib.Path:
     """Resolve a data-or-sidecar path; an entry at its own sidecar makes it data."""
-    if path.suffix != ".pvt":
+    if not path.name.endswith(".pvt"):
         return path
     try:
         get_pvt_path(path).lstat()
@@ -333,7 +333,7 @@ def data_path_for(path: pathlib.Path) -> pathlib.Path:
         # Another suffix can exceed a filesystem limit on an otherwise valid sidecar.
         if e.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG):
             raise
-        return get_data_path(path)
+        return path.parent / path.name.removesuffix(".pvt")
     return path
 
 
@@ -716,10 +716,13 @@ def refuse_unreadable_pvt_files(
             if path.relative_to(directory).as_posix() in member_names[data_path]:
                 break
         else:
-            repair_path = shlex.quote(os.fspath(get_data_path(path)))
+            repair = ""
+            if path.suffix == ".pvt":
+                repair_path = shlex.quote(os.fspath(get_data_path(path)))
+                repair = f" or run `pivot track --force {repair_path}` to repair it"
             raise exceptions.ValidationError(
                 f"Cannot read .pvt file {path}: {reason}; restore the sidecar from version "
-                + f"control or run `pivot track --force {repair_path}` to repair it"
+                + f"control{repair}"
             )
 
 

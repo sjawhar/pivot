@@ -114,10 +114,10 @@ def _dedupe_targets(targets: tuple[str, ...], failed: Collection[pathlib.Path] =
     unique = list[str]()
     for target in targets:
         target_path = pathlib.Path(target)
-        if target_path.suffix == ".pvt":
+        if target_path.name.endswith(".pvt"):
             normalized = project.normalize_path(target_path)
             if normalized not in failed and track.data_path_for(normalized) != normalized:
-                target = str(track.get_data_path(target_path))
+                target = str(target_path.parent / target_path.name.removesuffix(".pvt"))
 
         resolved = cli_targets.resolve_cli_target(target, all_stages)
         if resolved is not None:

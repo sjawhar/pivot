@@ -214,6 +214,8 @@ either `old.pvt` or `old.pvt.pvt`; `update` accepts both for an import. Without 
 these commands remove one `.pvt` suffix to find the data path.
 If appending another `.pvt` would exceed a filesystem name or path limit, a valid
 tracking sidecar still resolves to the file it tracks.
+Discovery also reads a file named exactly `.pvt` as metadata when no `.pvt.pvt` entry exists;
+collection keeps the objects that a valid record names.
 A `.pvt` member listed by a tracked directory or stage output is also data, not a tracking
 sidecar. Ownership checks still refuse to overwrite a user's sidecar.
 A valid `.pvt` is skipped, with

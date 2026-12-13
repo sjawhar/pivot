@@ -54,6 +54,24 @@ def _helper_tracked_payload(runner: click.testing.CliRunner, root: pathlib.Path)
     return data
 
 
+def _helper_exact_pvt_record(
+    runner: click.testing.CliRunner, root: pathlib.Path
+) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+    data = root / "x"
+    data.write_bytes(b"ordinary payload")
+    _helper_ok(runner, "track", "x")
+    sidecar = root / "x.pvt"
+    recorded = track.read_pvt_file(sidecar)
+    assert recorded is not None
+    assert recorded["path"] == "x"
+    record_bytes = sidecar.read_bytes()
+    object_path = cache.get_cache_path(root / ".pivot" / "cache" / "files", recorded["hash"])
+    assert object_path.read_bytes() == b"ordinary payload"
+    sidecar = sidecar.rename(root / ".pvt")
+    assert sidecar.read_bytes() == record_bytes
+    return data, sidecar, object_path
+
+
 def _helper_committed_stage(runner: click.testing.CliRunner, root: pathlib.Path) -> pathlib.Path:
     (root / "pipeline.py").write_text(_PIPELINE)
     output = root / "data" / "demo" / "alive.txt"
@@ -189,6 +207,193 @@ def test_gc_reads_only_the_true_sidecar_with_pvt_payload_present(
     data.unlink()
     _helper_ok(runner, "checkout", "old.pvt")
     assert data.read_text() == _PAYLOAD
+
+
+def test_exact_pvt_record_status_lists_recorded_path_with_warning(
+    runner: click.testing.CliRunner, pipeline_dir: pathlib.Path
+) -> None:
+    data, sidecar, object_path = _helper_exact_pvt_record(runner, pipeline_dir)
+    recorded = sidecar.read_bytes()
+
+    status = _helper_ok(runner, "status", "--tracked-only", "--json")
+
+    assert [row["path"] for row in json.loads(status.stdout)["tracked_files"]] == ["x"]
+    assert sidecar.name in status.stderr
+    assert repr(data.name) in status.stderr
+    assert data.read_bytes() == b"ordinary payload"
+    assert sidecar.read_bytes() == recorded
+    assert object_path.read_bytes() == b"ordinary payload"
+    assert not (pipeline_dir / "x.pvt").exists()
+
+
+def test_exact_pvt_record_checkout_without_target_restores_recorded_path(
+    runner: click.testing.CliRunner, pipeline_dir: pathlib.Path
+) -> None:
+    data, sidecar, object_path = _helper_exact_pvt_record(runner, pipeline_dir)
+    recorded = sidecar.read_bytes()
+    data.unlink()
+
+    _helper_ok(runner, "checkout")
+
+    assert data.read_bytes() == b"ordinary payload"
+    assert sidecar.read_bytes() == recorded
+    assert object_path.read_bytes() == b"ordinary payload"
+    assert not (pipeline_dir / "x.pvt").exists()
+
+
+def test_exact_pvt_record_gc_keeps_live_object_and_collects_garbage(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = gc_project.internal_workspace(tmp_path, monkeypatch)
+    root = workspace["root"]
+    data, sidecar, object_path = _helper_exact_pvt_record(runner, root)
+    recorded = sidecar.read_bytes()
+    record = track.read_pvt_file(sidecar)
+    assert record is not None
+    live = record["hash"]
+    data.unlink()
+    garbage = gc_project.publish(workspace, "garbage")
+    assert gc_project.keys(workspace) == {live, garbage}
+
+    _helper_ok(runner, "gc", "--yes", "--grace-hours", "0")
+
+    assert gc_project.keys(workspace) == {live}
+    assert object_path.read_bytes() == b"ordinary payload"
+    assert sidecar.read_bytes() == recorded
+    assert not data.exists()
+    _helper_ok(runner, "checkout")
+    assert data.read_bytes() == b"ordinary payload"
+    assert sidecar.read_bytes() == recorded
+
+
+@pytest.mark.parametrize("target", [".pvt", ".pvt.pvt"], ids=["data", "sidecar"])
+def test_exact_pvt_payload_with_own_sidecar_remains_data(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+) -> None:
+    workspace = gc_project.internal_workspace(tmp_path, monkeypatch)
+    root = workspace["root"]
+    data = root / ".pvt"
+    data.write_text(_PAYLOAD)
+    _helper_ok(runner, "track", ".pvt")
+    sidecar = root / ".pvt.pvt"
+    recorded = sidecar.read_bytes()
+    record = track.read_pvt_file(sidecar)
+    assert record is not None
+    live = record["hash"]
+    garbage = gc_project.publish(workspace, "garbage")
+
+    status = _helper_ok(runner, "status", "--tracked-only", "--json")
+    collected = _helper_ok(runner, "gc", "--yes", "--grace-hours", "0")
+
+    assert [row["path"] for row in json.loads(status.stdout)["tracked_files"]] == [".pvt"]
+    assert "Skipping " not in status.output + collected.output
+    assert gc_project.keys(workspace) == {live}
+    assert garbage not in gc_project.keys(workspace)
+    assert data.read_text() == _PAYLOAD
+    data.unlink()
+    _helper_ok(runner, "checkout", target)
+    assert data.read_text() == _PAYLOAD
+    assert sidecar.read_bytes() == recorded
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(["checkout", "--all", "--force"], id="checkout"),
+        pytest.param(["verify"], id="verify"),
+        pytest.param(["gc", "--yes", "--grace-hours", "0"], id="gc"),
+    ],
+)
+def test_corrupt_exact_pvt_record_warns_and_refuses_without_mutation(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: list[str],
+) -> None:
+    workspace = gc_project.internal_workspace(tmp_path, monkeypatch)
+    root = workspace["root"]
+    output = _helper_committed_stage(runner, root)
+    data, sidecar, object_path = _helper_exact_pvt_record(runner, root)
+    gc_project.publish(workspace, "garbage")
+    before = {
+        key: cache.get_cache_path(workspace["object_root"], key).read_bytes()
+        for key in gc_project.keys(workspace)
+    }
+    sidecar.write_text(_PAYLOAD)
+
+    status = _helper_ok(runner, "status", "--tracked-only", "--json")
+    result = runner.invoke(cli.cli, command)
+
+    assert result.exit_code == 1, result.output
+    assert str(sidecar) in result.output
+    assert json.loads(status.stdout)["tracked_files"] == []
+    assert str(sidecar) in status.stderr
+    assert sidecar.read_bytes() == _PAYLOAD.encode()
+    assert data.read_bytes() == b"ordinary payload"
+    assert object_path.read_bytes() == b"ordinary payload"
+    assert output.read_bytes() == b"stage output"
+    assert {
+        key: cache.get_cache_path(workspace["object_root"], key).read_bytes()
+        for key in gc_project.keys(workspace)
+    } == before
+    assert not (root / "x.pvt").exists()
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(["checkout", "--all", "--force"], id="checkout"),
+        pytest.param(["verify"], id="verify"),
+        pytest.param(["gc", "--yes", "--grace-hours", "0"], id="gc"),
+    ],
+)
+def test_unreadable_exact_pvt_record_warns_and_refuses_without_mutation(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: list[str],
+) -> None:
+    assert os.geteuid() != 0, "Permission-boundary coverage requires a non-root process"
+    workspace = gc_project.internal_workspace(tmp_path, monkeypatch)
+    root = workspace["root"]
+    output = _helper_committed_stage(runner, root)
+    data, sidecar, object_path = _helper_exact_pvt_record(runner, root)
+    recorded = sidecar.read_bytes()
+    permissions = sidecar.stat().st_mode & 0o777
+    gc_project.publish(workspace, "garbage")
+    before = {
+        key: cache.get_cache_path(workspace["object_root"], key).read_bytes()
+        for key in gc_project.keys(workspace)
+    }
+    sidecar.chmod(0o000)
+    try:
+        with pytest.raises(PermissionError):
+            sidecar.read_bytes()
+
+        status = _helper_ok(runner, "status", "--tracked-only", "--json")
+        result = runner.invoke(cli.cli, command)
+
+        with pytest.raises(PermissionError):
+            sidecar.read_bytes()
+    finally:
+        sidecar.chmod(permissions)
+
+    assert result.exit_code == 1, result.output
+    assert str(sidecar) in result.output
+    assert json.loads(status.stdout)["tracked_files"] == []
+    assert str(sidecar) in status.stderr
+    assert sidecar.read_bytes() == recorded
+    assert data.read_bytes() == b"ordinary payload"
+    assert object_path.read_bytes() == b"ordinary payload"
+    assert output.read_bytes() == b"stage output"
+    assert {
+        key: cache.get_cache_path(workspace["object_root"], key).read_bytes()
+        for key in gc_project.keys(workspace)
+    } == before
+    assert not (root / "x.pvt").exists()
 
 
 @pytest.mark.parametrize(

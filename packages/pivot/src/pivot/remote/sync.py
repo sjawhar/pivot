@@ -239,7 +239,8 @@ def _relative_target(target: str, proj_root: pathlib.Path) -> tuple[str, str]:
     """The data target in its original spelling and relative to ``proj_root``."""
     target_path = project.normalize_path(target, base=proj_root)
     if track.data_path_for(target_path) != target_path:
-        target = str(track.get_data_path(pathlib.Path(target)))
+        original = pathlib.Path(target)
+        target = str(original.parent / original.name.removesuffix(".pvt"))
     return target, project.to_relative_path(
         project.normalize_path(target, base=proj_root), proj_root
     )

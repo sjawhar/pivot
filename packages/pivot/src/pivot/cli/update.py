@@ -61,7 +61,8 @@ def update(targets: tuple[str, ...], rev: str | None, dry_run: bool) -> None:
         for t in targets:
             pvt_path = project.normalize_path(t, base=root)
             try:
-                pvt_path = track.get_pvt_path(track.data_path_for(pvt_path))
+                if track.data_path_for(pvt_path) == pvt_path:
+                    pvt_path = track.get_pvt_path(pvt_path)
                 # Opening a FIFO would wait for a writer.
                 pvt_data = track.read_pvt_file(pvt_path) if pvt_path.is_file() else None
             except OSError:
