@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Self
 
 import lmdb
 
-from pivot import exceptions, gc_guard, run_history
+from pivot import exceptions, run_history
 from pivot import state_dir as state_dir_mod
 from pivot.storage import cache, mounts
 from pivot.types import FileHashEntry
@@ -444,8 +444,7 @@ def _json_object(value: bytes | None) -> dict[str, object] | None:
     if value is None:
         return None
     try:
-        with gc_guard.pause_gc():
-            data: object = json.loads(value)
+        data: object = json.loads(value)
     except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
         return None
     return typing.cast("dict[str, object]", data) if isinstance(data, dict) else None
