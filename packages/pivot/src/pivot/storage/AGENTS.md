@@ -38,6 +38,33 @@ StateDB uses key prefixes for namespacing. Current prefixes in `pivot/storage/st
 
 **When adding new state types**, define a new prefix constant and document it here.
 
+## The `.pvt` Walk Memo
+
+`track.discover_pvt_files` must find every sidecar that `os.walk(root, followlinks=False)`
+finds. Never prune by directory name or stage output: `track` and `import` accept records
+there. Keep the release branch's sidecar interpretation and validation unchanged.
+
+- Only `executor/core.py` `verify_tracked_files` calls `discover_pvt_files_and_update_memo`.
+  Read-only discovery neither creates the memo nor opens StateDB. The memo writer never
+  creates the StateDB directory.
+- The memo stores directory names, not sidecar contents or discovery results. Every walk
+  reloads it and rereads every sidecar, including after an in-place rewrite.
+- Every directory is stat'ed. A listing is reused only on an allowlisted filesystem with
+  matching device, inode, mtime and ctime. Both times must be more than 2 seconds old, within
+  signed 64-bit nanoseconds and not both whole seconds. Otherwise list the directory again.
+  A listing with an unclassifiable entry is never recorded.
+- The running account owns its mode-0600 `state.lmdb/pvt-memo-<uid>` file. The state database's
+  directory must already exist and be on an allowlisted filesystem. Open without following
+  symlinks or waiting on FIFOs; check the open descriptor for a regular file, trusted device,
+  the running uid, no group/other bits and one link. Other accounts' files are never changed.
+  The pre-flight empties and replaces its own loosened memo, removing names from old links
+  and open descriptors.
+- Writes use the open descriptor and a nonblocking exclusive `flock`; another writer means
+  skip this write. Empty before writing so an interrupted or concurrent read sees a partial
+  memo and lists everything. A failed write empties the file again. Unreadable, malformed
+  or untrusted memos always mean full discovery, never a missing record.
+
+
 ## LMDB Specifics
 
 - Single writer, multiple readers

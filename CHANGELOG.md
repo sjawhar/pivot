@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## Unreleased
+
+### Bug Fixes
+
+- **storage**: Reuse unchanged directory listings when discovering `.pvt` sidecars without
+  excluding stage outputs or directories named `.git` or `.pivot`. Keep accepted tracked and
+  imported records visible to status, update, checkout, remote transfers and verification.
+
+
 ## v0.3.11 (2026-10-19)
 
 ### Bug Fixes

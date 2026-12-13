@@ -367,9 +367,11 @@ pivot track PATHS... [OPTIONS]
 |--------|-------------|
 | `--force` / `-f` | Overwrite existing .pvt files |
 
-Creates `.pvt` manifest files for tracking files outside of stage outputs. A path that overlaps
-a stage output is refused, so a command that loads the pipeline does not look for `.pvt` files
-inside its stage outputs. No command looks inside `.git` or `.pivot` directories.
+Creates `.pvt` manifest files for tracking files outside the loaded pipeline's stage outputs.
+The overlap check applies only to that pipeline at tracking time. Existing sidecars can also
+come from `pivot import`, another pipeline, or an earlier pipeline definition. Commands search
+the whole project for sidecars, including stage output directories and directories named
+`.git` or `.pivot`, so these records remain visible.
 
 ---
 
