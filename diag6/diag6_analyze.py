@@ -114,6 +114,9 @@ PREDICTIONS: dict[str, dict[str, dict[str, Any]]] = {
         },
     },
 }
+# plan.md part 3, added in version 7 before any result: the chance that a scenario gives at least
+# one claim-valid bucket under the residual protection.
+ANY_CLAIM_ROBUST = {"diamond-100": 0.15, "fan-100": 0.10}
 FAN_FIELDS = (
     "t_submit_ms", "admission_ms", "prep_wall_ms", "decision_wall_ms", "lock_wait_ms", "own_work_ms",
     "path_ms", "path_less_pool_start_ms", "pool_start_wall_ms", "execution_ms", "tail_ms", "completion_tail_ms",
@@ -1119,6 +1122,9 @@ def analyse_main(out: pathlib.Path, result_path: pathlib.Path, hook_path: pathli
                 "no data: collector residual unknown" if scan_widened is None or pd_widened is None
                 else rule(scan_widened, pd_widened)
             ),
+            "rule_widened_parts": (
+                None if scan_widened is None or pd_widened is None else rule_parts(scan_widened, pd_widened)
+            ),
         }
 
     branches = []
@@ -1155,26 +1161,43 @@ def analyse_main(out: pathlib.Path, result_path: pathlib.Path, hook_path: pathli
         }
     result["censoring"] = censored
 
+    def bucket_claim(parts: dict[str, Any] | None, bucket: str) -> str:
+        """One bucket's outcome in one branch: a window limit and "no data" are shared by both
+        buckets; the both-account limit is applied to the primary claim, not here."""
+        if parts is None or parts["limit"] is None:
+            return "no data"
+        if parts["limit"] and parts[bucket] is None:
+            return "window limit"
+        return parts[bucket]
+
+    # Each bucket's claim is judged over every coarse branch: a branch that only changes the other
+    # bucket's definition must not void it.
     robustness = {}
     for project, row in primary.items():
         coarse = [b for b in branches if b["project"] == project and b["level"] == "coarse"]
-        same = sum(b["rule"] == row["rule"] for b in coarse)
-        same_widened = sum(b["rule_widened"] == row["rule"] for b in coarse)
         k = censored[project]["excluded or missing"]
-        robust = same == len(coarse) and same_widened == len(coarse) and k == 0
-        robustness[project] = {
-            "coarse branches": len(coarse), "same rule as primary": same,
-            "same widened rule as primary": same_widened,
-            "censored coarse pairs": k,
-            "robust": robust,
-            "claim_valid": robust and not global_failures and not scenario_failures[project],
-        }
+        entry: dict[str, Any] = {"coarse branches": len(coarse), "censored coarse pairs": k}
+        for bucket in ("scan", "pd"):
+            claim = bucket_claim(row["rule_parts"], bucket)
+            same = sum(bucket_claim(b["rule_parts"], bucket) == claim for b in coarse)
+            same_widened = sum(bucket_claim(b["rule_widened_parts"], bucket) == claim for b in coarse)
+            robust = same == len(coarse) and same_widened == len(coarse) and k == 0
+            entry[bucket] = {
+                "claim": claim, "same as primary": same, "same widened as primary": same_widened,
+                "robust": robust,
+                "claim_valid": robust and not global_failures and not scenario_failures[project],
+            }
+        entry["robust"] = entry["scan"]["robust"] and entry["pd"]["robust"]
+        entry["claim_valid"] = entry["scan"]["claim_valid"] and entry["pd"]["claim_valid"]
+        robustness[project] = entry
     result["robustness"] = robustness
 
-    # Each candidate is a mean paired difference (the primary's statistic), widened like the shares:
-    # the true head-minus-base difference lies in [d - B_head, d + B_base], with B the command's
-    # residual allowance credited to that candidate's bucket.
-    candidate_fields = {
+    # The per-part differences are context, never a target: the variants put the same work in
+    # different phases (the head fingerprints in prep, the base in a decide hop; the head's decision
+    # coroutine is settle-task, the base's is decide; the head's cached-stage hash saves sit apart).
+    # Each is a mean paired difference, widened like the shares: the true head-minus-base difference
+    # lies in [d - B_head, d + B_base], with B the command's allowance credited to that bucket.
+    part_fields = {
         "prep": ("prep", lambda e: e["ledger"]["phase_ms"].get("prep", 0.0)),
         "decide": ("decide", lambda e: e["ledger"]["phase_ms"].get("decide", 0.0)),
         "settle-task": ("settle-task", lambda e: e["ledger"]["phase_ms"].get("settle-task", 0.0)),
@@ -1182,7 +1205,7 @@ def analyse_main(out: pathlib.Path, result_path: pathlib.Path, hook_path: pathli
     }
     residual_known = all(leaks.get(v) is not None for v in ("base", "head"))
 
-    def candidate(project: str, field, bucket: str, keep) -> dict[str, Any]:  # noqa: ANN001
+    def part_difference(project: str, field, bucket: str, keep) -> dict[str, Any]:  # noqa: ANN001
         pairs = paired(project, "coarse", field, keep)
         raw = summary(diffs(pairs), stat=statistics.fmean)
         if not residual_known or not pairs:
@@ -1195,34 +1218,23 @@ def analyse_main(out: pathlib.Path, result_path: pathlib.Path, hook_path: pathli
         high = summary([vb - va + bounds[rep][0] for rep, va, vb in pairs], stat=statistics.fmean)
         return {**raw, "widened_ci90": [low["ci90"][0], high["ci90"][1]]}
 
-    def separated(name: str, candidates: dict[str, dict[str, Any]]) -> bool:
-        mine = candidates[name]["widened_ci90"]
-        return mine is not None and all(
-            other["widened_ci90"] is not None and mine[0] > other["widened_ci90"][1]
-            for other_name, other in candidates.items() if other_name != name
-        )
-
     repair_targets: dict[str, Any] = {}
     for project, row in primary.items():
-        by_branch = {
+        parts_by_branch = {
             reps: {
-                name: candidate(project, field, bucket, keep)
-                for name, (bucket, field) in candidate_fields.items()
+                name: part_difference(project, field, bucket, keep)
+                for name, (bucket, field) in part_fields.items()
             }
             for reps, keep in (("all", lambda rep: True), ("without the first pair", lambda rep: rep not in (0, 1)))
         }
         target = "remaining attribution limit"
         parts = row["rule_parts"]
-        if robustness[project]["claim_valid"] and parts["limit"] is False:
-            if parts["scan"] == "accounts":
+        if parts["limit"] is False:
+            if parts["scan"] == "accounts" and robustness[project]["scan"]["claim_valid"]:
                 target = "readiness scanning"
-            elif parts["pd"] == "accounts":
-                target = "remaining attribution limit: no single part clears the others, widened, in both rep branches"
-                for name in candidate_fields:
-                    if all(separated(name, candidates) for candidates in by_branch.values()):
-                        target = name
-                        break
-        repair_targets[project] = {"target": target, "candidates": by_branch}
+            elif parts["pd"] == "accounts" and robustness[project]["pd"]["claim_valid"]:
+                target = "preparation and decision"
+        repair_targets[project] = {"target": target, "part_differences_context": parts_by_branch}
     result["repair_target"] = repair_targets
 
     strata = {}
@@ -1326,7 +1338,22 @@ def analyse_main(out: pathlib.Path, result_path: pathlib.Path, hook_path: pathli
     }
     fan["wall_attribution"] = "remaining attribution limit"
     result["fan_edit_timeline"] = fan
-    result["prediction_scores"] = score_predictions(primary, all_passes, fan)
+    scores = score_predictions(primary, all_passes, fan)
+    for project, score in scores.items():
+        p = ANY_CLAIM_ROBUST[project]
+        robust_any = robustness[project]["scan"]["claim_valid"] or robustness[project]["pd"]["claim_valid"]
+        score["probabilities"]["any claim robust"] = {
+            "p": p, "happened": robust_any, "brier": (p - (1.0 if robust_any else 0.0)) ** 2,
+        }
+    for project, score in scores.items():
+        if global_failures or scenario_failures[project]:
+            # A record that claims nothing in a scope scores nothing there.
+            score["unscored"] = "method invalid"
+            for entry in score["probabilities"].values():
+                entry["happened"] = entry["brier"] = None
+            for entry in score["intervals"].values():
+                entry["interval_score"] = None
+    result["prediction_scores"] = scores
     result["plain_paired_ms"] = {
         f"{project}/{field}": summary(diffs(paired(project, "plain", lambda e, f=field: e["step"][f] * 1000)))
         for project in SCENARIOS for field in ("cpu_s", "wall_s")
@@ -1375,7 +1402,8 @@ def analyse_main(out: pathlib.Path, result_path: pathlib.Path, hook_path: pathli
     for project, row in primary.items():
         lines.append(
             f"PRIMARY {project}: {row['rule']}; rule_widened {row['rule_widened']}; "
-            f"robust {robustness[project]['robust']}; claim_valid {robustness[project]['claim_valid']}"
+            f"scan robust {robustness[project]['scan']['robust']} (claim_valid {robustness[project]['scan']['claim_valid']}); "
+            f"preparation and decision robust {robustness[project]['pd']['robust']} (claim_valid {robustness[project]['pd']['claim_valid']})"
         )
         lines.append(f"  scan share {row['scan_share']}")
         lines.append(f"  prep+decision share {row['prep_decision_share']}")
