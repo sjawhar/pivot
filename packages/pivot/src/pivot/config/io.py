@@ -1266,6 +1266,11 @@ def get_max_workers() -> int:
     return merged.core.max_workers
 
 
+def get_keyed_index_distributions() -> frozenset[str]:
+    """The PEP 503 names whose package-index installs get installed-file keys."""
+    return frozenset(get_merged_config().core.keyed_index_distributions)
+
+
 def get_resource_capacities() -> dict[str, int]:
     """Get configured scheduler resource capacities."""
     return dict(get_merged_config().resources)

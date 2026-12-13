@@ -31,6 +31,7 @@ import importlib.util
 import os
 import pathlib
 import py_compile
+import subprocess
 import sys
 
 import pytest
@@ -38,7 +39,14 @@ import pytest_mock
 import xxhash
 from tests import helpers, installed_dists
 
-from pivot import exceptions, fingerprint, import_origin, installed_distributions, loaded_source
+from pivot import (
+    api,
+    exceptions,
+    fingerprint,
+    import_origin,
+    installed_distributions,
+    loaded_source,
+)
 
 _PIVOT_DIRS = (str(installed_dists.pivot_package_dir()),)
 
@@ -1887,3 +1895,225 @@ def test_a_project_package_linked_file_by_file_gets_the_keys_of_each_install_in_
         [],
     )
     assert found == {"copied": keyed, "linked-into-a-cache": keyed}, found
+
+
+# --- Package-index installs the project names (`core.keyed_index_distributions`) ---
+
+# The names a project lists in `core.keyed_index_distributions`, as the config gives them.
+_KEYED_TASK_CUTS = frozenset({"task-cuts"})
+
+# A stage that imports the installed `task_cuts` only in its body, and the project config that
+# names it.
+_TASK_CUTS_PIPELINE = _BODY_IMPORT_PIPELINE.replace("fixlib", "task_cuts")
+_TASK_CUTS_CONFIG = "core:\n  keyed_index_distributions:\n  - Task_Cuts\n"
+
+
+def _helper_index_install(root: pathlib.Path, layout: str, name: str, text: str) -> pathlib.Path:
+    """Install distribution `name`, whose one file is `<name>/__init__.py` holding `text`, by hand
+    under `root` in the `layout` as uv installs one from a package index, with no
+    `direct_url.json` (`_helper_install_by_hand`). Returns its site directory."""
+    return _helper_install_by_hand(root, layout, name, {f"{name}/__init__.py": text}, None)
+
+
+def _helper_package(site: pathlib.Path, name: str) -> installed_distributions.ReachedModule:
+    """The package `name` of `site`, as `fingerprint.add_distribution_keys` gives a module the
+    import found at `site/<name>/__init__.py`."""
+    return installed_dists.module_loaded_from(site / name / "__init__.py")
+
+
+def test_a_package_index_install_the_project_names_is_keyed_by_its_installed_files(
+    tmp_path: pathlib.Path,
+) -> None:
+    """In each layout (the installed files copied, or linked into a cache), `task_cuts` and
+    `idxlib` are installed by hand as from a package index, and the stage reaches both. With
+    `task-cuts` among the keyed names, `task_cuts` gets `dist:task-cuts`, valued by its installed
+    files as a git install's key is, and `idxlib`, which no name names, gets none; with no names,
+    neither gets one. One process gives both answers, the names asked for each time."""
+    found = dict[str, list[installed_distributions.DistributionKeys]]()
+    for layout in _LAYOUTS:
+        root = tmp_path / layout
+        site = _helper_index_install(root, layout, "task_cuts", "CUTS = 1\n")
+        _helper_index_install(root, layout, "idxlib", "IDX = 1\n")
+        modules = {name: _helper_package(site, name) for name in ("task_cuts", "idxlib")}
+        found[layout] = [
+            installed_distributions.distribution_keys(
+                modules, [str(site)], _PIVOT_DIRS, keyed_index_distributions=names
+            )
+            for names in (_KEYED_TASK_CUTS, frozenset[str](), _KEYED_TASK_CUTS)
+        ]
+
+    copied_site = tmp_path / "copied" / "venv" / "site-packages"
+    value = _helper_value(copied_site, {"task_cuts/__init__.py": "task_cuts/__init__.py"})
+    keyed = installed_distributions.DistributionKeys({"dist:task-cuts": value}, [])
+    unkeyed = installed_distributions.DistributionKeys({}, [])
+    assert found == dict.fromkeys(_LAYOUTS, [keyed, unkeyed, keyed]), found
+
+
+def test_a_change_to_a_named_index_installs_files_changes_its_key(tmp_path: pathlib.Path) -> None:
+    """`task_cuts`, installed by hand as from a package index and named, gets a key; its installed
+    file rewritten, as an install of another version rewrites it, gives the key a new value, the
+    value of the new bytes, read from disk once `reset` forgets the first read."""
+    site = _helper_index_install(tmp_path, "copied", "task_cuts", "CUTS = 1\n")
+    modules = {"task_cuts": _helper_package(site, "task_cuts")}
+    files = {"task_cuts/__init__.py": "task_cuts/__init__.py"}
+    values = [_helper_value(site, files)]
+
+    before = installed_distributions.distribution_keys(
+        modules, [str(site)], _PIVOT_DIRS, keyed_index_distributions=_KEYED_TASK_CUTS
+    )
+    (site / "task_cuts" / "__init__.py").write_text("CUTS = 2\n")
+    values.append(_helper_value(site, files))
+    installed_distributions.reset()
+    after = installed_distributions.distribution_keys(
+        modules, [str(site)], _PIVOT_DIRS, keyed_index_distributions=_KEYED_TASK_CUTS
+    )
+
+    assert values[0] != values[1], f"the new bytes must change the file's value: {values}"
+    assert [before, after] == [
+        installed_distributions.DistributionKeys({"dist:task-cuts": value}, []) for value in values
+    ], [before, after]
+
+
+def test_a_named_install_from_git_is_keyed_as_it_is_without_the_name(
+    tmp_path: pathlib.Path,
+) -> None:
+    """`task_cuts`, installed by hand as uv installs one from git, gets the same `dist:task-cuts`
+    whether the keyed names name it or not."""
+    site = _helper_install_by_hand(
+        tmp_path,
+        "copied",
+        "task_cuts",
+        {"task_cuts/__init__.py": "CUTS = 1\n"},
+        installed_dists.UV_GIT_URL,
+    )
+    modules = {"task_cuts": _helper_package(site, "task_cuts")}
+
+    found = [
+        installed_distributions.distribution_keys(
+            modules, [str(site)], _PIVOT_DIRS, keyed_index_distributions=names
+        )
+        for names in (_KEYED_TASK_CUTS, frozenset[str]())
+    ]
+
+    value = _helper_value(site, {"task_cuts/__init__.py": "task_cuts/__init__.py"})
+    keyed = installed_distributions.DistributionKeys({"dist:task-cuts": value}, [])
+    assert found == [keyed, keyed], found
+
+
+@pytest.mark.parametrize(
+    ("reached", "keyed"),
+    [
+        pytest.param("task_cuts", True, id="reached"),
+        pytest.param("wrapper", True, id="required-by-a-reached-index-install"),
+        pytest.param("other", False, id="not-reached"),
+    ],
+)
+def test_a_named_index_install_is_keyed_only_where_a_stage_reaches_it_or_what_it_reaches_needs_it(
+    tmp_path: pathlib.Path, reached: str, keyed: bool
+) -> None:
+    """`task_cuts`, `wrapper` and `other` are installed by hand as from a package index, and
+    `wrapper` requires `Task_Cuts`; only `task-cuts` is named. A stage that reaches `task_cuts`,
+    or `wrapper`, which needs it, gets `dist:task-cuts` and no key of `wrapper`; a stage that
+    reaches only `other` gets none."""
+    site = _helper_index_install(tmp_path, "copied", "task_cuts", "CUTS = 1\n")
+    _helper_index_install(tmp_path, "copied", "wrapper", "WRAP = 1\n")
+    _helper_index_install(tmp_path, "copied", "other", "OTHER = 1\n")
+    (site / "wrapper-0.1.dist-info" / "METADATA").write_text(
+        "Metadata-Version: 2.4\nName: wrapper\nVersion: 0.1\nRequires-Dist: Task_Cuts>=0.1\n"
+    )
+
+    found = installed_distributions.distribution_keys(
+        {reached: _helper_package(site, reached)},
+        [str(site)],
+        _PIVOT_DIRS,
+        keyed_index_distributions=_KEYED_TASK_CUTS,
+    )
+
+    value = _helper_value(site, {"task_cuts/__init__.py": "task_cuts/__init__.py"})
+    keys = {"dist:task-cuts": value} if keyed else {}
+    assert found == installed_distributions.DistributionKeys(keys, []), found
+
+
+def test_the_registry_keys_a_package_index_install_the_project_config_names(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`task_cuts`, installed by hand as from a package index, lies on this process's path, and
+    the stage imports it in its body; the project's `.pivot/config.yaml` lists `Task_Cuts` under
+    `core.keyed_index_distributions`. The registry's fingerprint of the stage holds
+    `dist:task-cuts`, valued by its installed files, and no other `dist:` key."""
+    site = _helper_index_install(tmp_path, "copied", "task_cuts", "def value():\n    return 1\n")
+    monkeypatch.syspath_prepend(str(site))
+    pipeline = helpers.discover_project(
+        tmp_path, monkeypatch, {".pivot/config.yaml": _TASK_CUTS_CONFIG}, _TASK_CUTS_PIPELINE
+    )
+
+    manifest = pipeline.ensure_fingerprint(installed_dists.STAGE)
+
+    value = _helper_value(site, {"task_cuts/__init__.py": "task_cuts/__init__.py"})
+    keys = {key: manifest[key] for key in installed_dists.dist_keys(manifest)}
+    assert keys == {"dist:task-cuts": value}, manifest
+    assert api.distribution_key_values("Task_Cuts") == [None]
+    assert api.distribution_key_values("Task_Cuts", keyed_index_distributions=["Task_Cuts"]) == [
+        value
+    ]
+
+
+@pytest.mark.parametrize("reached", ["task_cuts", "wrapper"])
+def test_a_named_index_install_without_record_is_refused_when_reached_or_required(
+    tmp_path: pathlib.Path, reached: str
+) -> None:
+    """Refuse a named index install with no RECORD, directly reached or required by a reached one."""
+    site = _helper_index_install(tmp_path, "copied", "task_cuts", "CUTS = 1\n")
+    _helper_index_install(tmp_path, "copied", "wrapper", "WRAP = 1\n")
+    (site / "wrapper-0.1.dist-info" / "METADATA").write_text(
+        "Metadata-Version: 2.4\nName: wrapper\nVersion: 0.1\nRequires-Dist: Task_Cuts>=0.1\n"
+    )
+    (site / "task_cuts-0.1.dist-info" / "RECORD").unlink()
+
+    found = installed_distributions.distribution_keys(
+        {reached: _helper_package(site, reached)},
+        [str(site)],
+        _PIVOT_DIRS,
+        keyed_index_distributions=_KEYED_TASK_CUTS,
+    )
+
+    assert found.keys == {}, found
+    assert len(found.refusals) == 1, found
+    assert "distribution 'task-cuts'" in found.refusals[0].lower(), found
+    assert "has no RECORD file" in found.refusals[0], found
+    assert "Fix: reinstall 'task-cuts'." in found.refusals[0], found
+
+
+def test_distribution_key_api_works_without_a_project_and_only_keys_explicit_names(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The public API needs no project and applies normalised keyed names only when passed."""
+    site = _helper_index_install(tmp_path, "copied", "task_cuts", "CUTS = 1\n")
+    value = _helper_value(site, {"task_cuts/__init__.py": "task_cuts/__init__.py"})
+    program = """\
+import sys
+from pivot import api
+
+sys.path.insert(0, sys.argv[1])
+assert api.distribution_key_values("Task_Cuts") == [None]
+assert api.distribution_key_values(
+    "Task_Cuts", keyed_index_distributions=["Task_Cuts"]
+) == [sys.argv[2]]
+print("default unkeyed; explicit opt-in hashes installed files")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", program, str(site), value],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "default unkeyed; explicit opt-in hashes installed files\n"
+
+
+def test_distribution_key_api_refuses_invalid_keyed_names() -> None:
+    """The explicit API names obey the same validation as the project setting."""
+    with pytest.raises(exceptions.ConfigValidationError, match="is not a distribution name"):
+        api.distribution_key_values("task-cuts", keyed_index_distributions=["task cuts"])
