@@ -211,15 +211,20 @@ A file or directory may itself end in `.pvt`: `old.pvt.pvt` tracks `old.pvt`. Wh
 even when its own sidecar is corrupt, unreadable, a dangling symlink or another entry kind:
 discovery never parses the payload as metadata. `checkout`, `push`, `fetch` and `pull` accept
 either `old.pvt` or `old.pvt.pvt`; `update` accepts both for an import. Without its own sidecar,
-these commands remove one `.pvt` ending to find the data path only when a filename remains.
-A literal `.pvt` target without its own `.pvt.pvt` is refused.
-It never selects its containing directory, including at the project root.
+these commands remove one `.pvt` ending only when the remaining basename is a usable filename:
+neither empty, `.` (the current directory) nor `..` (the parent directory).
+The literal targets `.pvt`, `..pvt` and `...pvt` are therefore refused without their own
+sidecars. They never select the current or parent directory, including at the project root.
 If appending another `.pvt` would exceed a filesystem name or path limit, a valid
 tracking sidecar still resolves to the file it tracks.
-Discovery also reads a file named exactly `.pvt` as metadata when no `.pvt.pvt` entry exists.
-It uses the record's `path:` field, and collection keeps the objects that a valid record names.
-A `.pvt` member listed by a tracked directory or stage output is also data, not a tracking
-sidecar. Ownership checks still refuse to overwrite a user's sidecar.
+Discovery still reads records named `.pvt`, `..pvt` or `...pvt` when they have no own sidecar.
+It uses each record's stored `path:` field, keeps the name-mismatch warning, and collection
+retains the objects that a valid record names.
+These names can also be data: `pivot track ..pvt`, for example, writes `..pvt.pvt`.
+A tracked directory records these names as members, not as standalone tracked paths.
+A stage's recorded members keep their ownership semantics. Ownership checks still refuse to
+overwrite a user's sidecar. Garbage collection retains its existing refusal for unreadable
+sidecar candidates, including those inside a tracked directory.
 A valid `.pvt` is skipped, with
 a warning naming it and exit code 0, when its `path:` names no file (`.`, `./` or empty), or
 names a file whose directory really lies outside the project through a symlink.

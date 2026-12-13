@@ -324,7 +324,7 @@ def get_data_path(pvt_path: pathlib.Path) -> pathlib.Path:
 
 
 def data_path_for(path: pathlib.Path) -> pathlib.Path | None:
-    """Resolve data or sidecar; None when a sidecar has no data filename.
+    """Resolve data or sidecar; None when a sidecar has no usable data filename.
 
     An entry at the path's own sidecar makes it data, regardless of the entry's kind.
     """
@@ -337,7 +337,7 @@ def data_path_for(path: pathlib.Path) -> pathlib.Path | None:
         if e.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG):
             raise
         data_name = path.name.removesuffix(".pvt")
-        return path.with_name(data_name) if data_name else None
+        return path.with_name(data_name) if data_name not in ("", ".", "..") else None
     return path
 
 
@@ -416,7 +416,7 @@ def restore_target(
     - the file's directory really lies outside the project, through a symlink or because it
       cannot be resolved: skipped, because a .pvt restores its file only inside the project;
     - any other value: the file it names, with a warning that the sidecar's name does not
-      identify that file. A name of exactly ``.pvt`` gives targeted commands no data filename.
+      identify that file. Names ``.pvt``, ``..pvt`` and ``...pvt`` give targets no usable filename.
 
     An absolute or ``..`` value never reaches here: ``read_pvt_file`` refuses that .pvt.
     """

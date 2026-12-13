@@ -13,7 +13,8 @@ import yaml
 
 from pivot import cli, discovery
 from pivot.remote import keys, sync
-from pivot.storage import cache, ownership, state, track
+from pivot.storage import cache, state, track
+from tests import helpers
 from tests.cli import gc_project
 
 if TYPE_CHECKING:
@@ -23,6 +24,11 @@ if TYPE_CHECKING:
 
 
 _PAYLOAD = "path: [unclosed\n"
+_DOT_NAMES = (
+    pytest.param(".pvt", id="dot1"),
+    pytest.param("..pvt", id="dot2"),
+    pytest.param("...pvt", id="dot3"),
+)
 _PIPELINE = """\
 from pivot import Pipeline, stage
 
@@ -45,7 +51,7 @@ from pivot import Pipeline, stage
 @stage
 def bundle() -> pathlib.Path:
     output = pathlib.Path(tempfile.mkdtemp())
-    (output / ".pvt").write_text("directory member")
+    (output / {name!r}).write_text("directory member")
     (output / "other.txt").write_text("recorded sibling")
     return output
 
@@ -60,6 +66,8 @@ class _S3Client(Protocol):
 
     def put_object(self, **kwargs: object) -> dict[str, Any]: ...
 
+    def get_object(self, **kwargs: object) -> dict[str, Any]: ...
+
 
 def _helper_ok(runner: click.testing.CliRunner, *args: str) -> click.testing.Result:
     result = runner.invoke(cli.cli, list(args))
@@ -67,15 +75,17 @@ def _helper_ok(runner: click.testing.CliRunner, *args: str) -> click.testing.Res
     return result
 
 
-def _helper_tracked_payload(runner: click.testing.CliRunner, root: pathlib.Path) -> pathlib.Path:
-    data = root / "old.pvt"
+def _helper_tracked_payload(
+    runner: click.testing.CliRunner, root: pathlib.Path, name: str = "old.pvt"
+) -> pathlib.Path:
+    data = root / name
     data.write_text(_PAYLOAD)
-    _helper_ok(runner, "track", "old.pvt")
+    _helper_ok(runner, "track", name)
     return data
 
 
 def _helper_exact_pvt_record(
-    runner: click.testing.CliRunner, root: pathlib.Path
+    runner: click.testing.CliRunner, root: pathlib.Path, name: str = ".pvt"
 ) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
     data = root / "x"
     data.write_bytes(b"ordinary payload")
@@ -87,7 +97,7 @@ def _helper_exact_pvt_record(
     record_bytes = sidecar.read_bytes()
     object_path = cache.get_cache_path(root / ".pivot" / "cache" / "files", recorded["hash"])
     assert object_path.read_bytes() == b"ordinary payload"
-    sidecar = sidecar.rename(root / ".pvt")
+    sidecar = sidecar.rename(root / name)
     assert sidecar.read_bytes() == record_bytes
     return data, sidecar, object_path
 
@@ -102,11 +112,11 @@ def _helper_committed_stage(runner: click.testing.CliRunner, root: pathlib.Path)
 
 
 def _helper_tracked_directory_member(
-    runner: click.testing.CliRunner, root: pathlib.Path
+    runner: click.testing.CliRunner, root: pathlib.Path, name: str
 ) -> tuple[pathlib.Path, pathlib.Path]:
     directory = root / "tracked"
     directory.mkdir()
-    member = directory / ".pvt"
+    member = directory / name
     member.write_text("directory member")
     sibling = directory / "other.txt"
     sibling.write_text("recorded sibling")
@@ -115,29 +125,22 @@ def _helper_tracked_directory_member(
 
 
 def _helper_stage_directory_member(
-    runner: click.testing.CliRunner, root: pathlib.Path
+    _runner: click.testing.CliRunner, root: pathlib.Path, name: str
 ) -> tuple[pathlib.Path, pathlib.Path]:
-    (root / "pipeline.py").write_text(_DIRECTORY_PIPELINE)
+    (root / "pipeline.py").write_text(_DIRECTORY_PIPELINE.format(name=name))
+    helpers.ok(helpers.run_pivot(root, pathlib.Path.home(), "repro"))
     directory = root / "data" / "demo" / "bundle.dat"
-    directory.mkdir(parents=True)
-    member = directory / ".pvt"
-    member.write_text("directory member")
+    member = directory / name
     sibling = directory / "other.txt"
-    sibling.write_text("recorded sibling")
-    ownership.record_members(
-        root,
-        root / ".pivot",
-        "demo/bundle",
-        {member: cache.hash_file(member)[0]},
-    )
-    _helper_ok(runner, "commit", "demo/bundle")
+    assert member.read_text() == "directory member"
+    assert sibling.read_text() == "recorded sibling"
     return member, sibling
 
 
 def _helper_root_pvt_target(
-    runner: click.testing.CliRunner, root: pathlib.Path
+    runner: click.testing.CliRunner, root: pathlib.Path, name: str
 ) -> tuple[pathlib.Path, pathlib.Path]:
-    data, sidecar, _ = _helper_exact_pvt_record(runner, root)
+    data, sidecar, _ = _helper_exact_pvt_record(runner, root, name)
     return sidecar, data
 
 
@@ -145,7 +148,14 @@ def _helper_workspace_bytes(root: pathlib.Path) -> dict[str, bytes]:
     return {
         path.relative_to(root).as_posix(): path.read_bytes()
         for path in root.rglob("*")
-        if path.is_file() and path.relative_to(root).parts[0] not in {".pivot", ".git"}
+        if path.is_file()
+        and not path.is_relative_to(root / ".git")
+        and (
+            not path.is_relative_to(root / ".pivot")
+            or path.is_relative_to(root / ".pivot" / "cache" / "files")
+            or path.is_relative_to(root / ".pivot" / "cache" / "trees")
+            or path.is_relative_to(root / ".pivot" / "stages")
+        )
     }
 
 
@@ -183,71 +193,82 @@ def _helper_path_boundary_file(root: pathlib.Path, probe_delta: int) -> pathlib.
     return data
 
 
-@pytest.mark.parametrize(
-    "targets",
-    [
-        pytest.param(["old.pvt"], id="data"),
-        pytest.param(["old.pvt.pvt"], id="sidecar"),
-    ],
-)
+@pytest.mark.parametrize("name", [pytest.param("old.pvt", id="ordinary"), *_DOT_NAMES])
+@pytest.mark.parametrize("target_suffix", ["", ".pvt"], ids=["data", "sidecar"])
 def test_checkout_restores_pvt_named_data(
-    runner: click.testing.CliRunner, pipeline_dir: pathlib.Path, targets: list[str]
+    runner: click.testing.CliRunner,
+    pipeline_dir: pathlib.Path,
+    name: str,
+    target_suffix: str,
 ) -> None:
-    data = _helper_tracked_payload(runner, pipeline_dir)
-    sidecar = pipeline_dir / "old.pvt.pvt"
+    data = _helper_tracked_payload(runner, pipeline_dir, name)
+    sidecar = track.get_pvt_path(data)
     recorded = sidecar.read_bytes()
     data.unlink()
 
-    _helper_ok(runner, "checkout", *targets)
+    _helper_ok(runner, "checkout", name + target_suffix)
 
     assert data.read_text() == _PAYLOAD
     assert sidecar.read_bytes() == recorded
     assert not (pipeline_dir / "old").exists()
 
 
+@pytest.mark.parametrize("name", [pytest.param("old.pvt", id="ordinary"), *_DOT_NAMES])
 def test_first_track_warns_once_then_treats_pvt_payload_as_data(
-    runner: click.testing.CliRunner, pipeline_dir: pathlib.Path
+    runner: click.testing.CliRunner, pipeline_dir: pathlib.Path, name: str
 ) -> None:
-    data = pipeline_dir / "old.pvt"
+    data = pipeline_dir / name
     data.write_text(_PAYLOAD)
 
-    first = _helper_ok(runner, "track", "old.pvt")
+    first = _helper_ok(runner, "track", name)
 
     warnings = [line for line in first.output.splitlines() if "Skipping " in line]
     assert len(warnings) == 1, first.output
     assert str(data) in warnings[0]
-    assert (pipeline_dir / "old.pvt.pvt").is_file()
+    sidecar = track.get_pvt_path(data)
+    assert sidecar.is_file()
 
-    tracked = _helper_ok(runner, "track", "--force", "old.pvt")
+    tracked = _helper_ok(runner, "track", "--force", name)
     result = _helper_ok(runner, "status", "--tracked-only", "--json")
     rows = json.loads(result.stdout)["tracked_files"]
     restored = _helper_ok(runner, "checkout", "--all", "--force")
-    assert [row["path"] for row in rows] == ["old.pvt"]
+    assert [row["path"] for row in rows] == [name]
     assert data.read_text() == _PAYLOAD
     assert "Skipping " not in tracked.output + result.output + restored.output
+    before = _helper_workspace_bytes(pipeline_dir)
+    updated = _helper_ok(runner, "update")
+    assert "No imports found" in updated.output
+    assert "Skipping " not in updated.output
+    assert _helper_workspace_bytes(pipeline_dir) == before
 
 
+@pytest.mark.parametrize("name", [pytest.param("notes.pvt", id="ordinary"), *_DOT_NAMES])
 @pytest.mark.parametrize("target", ["d.pvt", "d.pvt.pvt"], ids=["data", "sidecar"])
 def test_checkout_restores_pvt_named_directory(
-    runner: click.testing.CliRunner, pipeline_dir: pathlib.Path, target: str
+    runner: click.testing.CliRunner, pipeline_dir: pathlib.Path, target: str, name: str
 ) -> None:
     directory = pipeline_dir / "d.pvt"
     (directory / "nested").mkdir(parents=True)
     (directory / "empty").mkdir()
-    (directory / "notes.pvt").write_text(_PAYLOAD)
+    (directory / name).write_text(_PAYLOAD)
     (directory / "nested" / "file.txt").write_text("member")
     _helper_ok(runner, "track", "d.pvt")
+    before = _helper_workspace_bytes(pipeline_dir)
+
+    status = _helper_ok(runner, "status", "--tracked-only", "--json")
+    assert [row["path"] for row in json.loads(status.stdout)["tracked_files"]] == ["d.pvt"]
+    collected = runner.invoke(cli.cli, ["gc", "--yes", "--grace-hours", "0"])
+    assert collected.exit_code == 1, collected.output
+    assert str(directory / name) in collected.stderr
+    assert _helper_workspace_bytes(pipeline_dir) == before
     shutil.rmtree(directory)
 
     _helper_ok(runner, "checkout", target)
 
-    assert sorted(path.relative_to(directory).as_posix() for path in directory.rglob("*")) == [
-        "empty",
-        "nested",
-        "nested/file.txt",
-        "notes.pvt",
-    ]
-    assert (directory / "notes.pvt").read_text() == _PAYLOAD
+    assert sorted(
+        path.relative_to(directory).as_posix() for path in directory.rglob("*")
+    ) == sorted([name, "empty", "nested", "nested/file.txt"])
+    assert (directory / name).read_text() == _PAYLOAD
     assert (directory / "nested" / "file.txt").read_text() == "member"
     assert not (pipeline_dir / "d").exists()
 
@@ -277,10 +298,67 @@ def test_gc_reads_only_the_true_sidecar_with_pvt_payload_present(
     assert data.read_text() == _PAYLOAD
 
 
-def test_exact_pvt_record_status_lists_recorded_path_with_warning(
-    runner: click.testing.CliRunner, pipeline_dir: pathlib.Path
+@pytest.mark.parametrize("name", _DOT_NAMES)
+def test_invalid_derived_name_stray_preserves_unrelated_tracked_data(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
 ) -> None:
-    data, sidecar, object_path = _helper_exact_pvt_record(runner, pipeline_dir)
+    workspace = gc_project.internal_workspace(tmp_path, monkeypatch)
+    root = workspace["root"]
+    data = _helper_tracked_payload(runner, root, "x")
+    stray = root / "sub" / name
+    stray.parent.mkdir()
+    stray.write_text(_PAYLOAD)
+    gc_project.publish(workspace, "garbage")
+    before = _helper_workspace_bytes(root)
+
+    status = _helper_ok(runner, "status", "--tracked-only", "--json")
+
+    assert [row["path"] for row in json.loads(status.stdout)["tracked_files"]] == ["x"]
+    assert f"Skipping {stray}:" in status.stderr
+    assert _helper_workspace_bytes(root) == before
+    data.unlink()
+    _helper_ok(runner, "checkout", "x")
+    assert data.read_text() == _PAYLOAD
+    assert _helper_workspace_bytes(root) == before
+
+    collected = runner.invoke(cli.cli, ["gc", "--yes", "--grace-hours", "0"])
+
+    assert collected.exit_code == 1, collected.output
+    assert str(stray) in collected.stderr
+    assert _helper_workspace_bytes(root) == before
+
+
+@pytest.mark.parametrize("name", _DOT_NAMES)
+def test_invalid_derived_name_update_refuses_literal_target_without_mutation(
+    runner: click.testing.CliRunner, pipeline_dir: pathlib.Path, name: str
+) -> None:
+    stray = pipeline_dir / name
+    stray.write_text(_PAYLOAD)
+    before = _helper_workspace_bytes(pipeline_dir)
+
+    untargeted = _helper_ok(runner, "update")
+    targeted = runner.invoke(cli.cli, ["update", name])
+
+    assert "No imports found" in untargeted.stdout
+    assert f"Skipping {stray}:" in untargeted.stderr
+    assert targeted.exit_code == 1, targeted.output
+    assert any(
+        line.startswith("Cannot read .pvt: ") and str(stray) in line
+        for line in targeted.stderr.splitlines()
+    ), targeted.output
+    assert "Traceback" not in targeted.output + untargeted.output
+    assert "Unexpected ValueError" not in targeted.output + untargeted.output
+    assert _helper_workspace_bytes(pipeline_dir) == before
+
+
+@pytest.mark.parametrize("name", _DOT_NAMES)
+def test_exact_pvt_record_status_lists_recorded_path_with_warning(
+    runner: click.testing.CliRunner, pipeline_dir: pathlib.Path, name: str
+) -> None:
+    data, sidecar, object_path = _helper_exact_pvt_record(runner, pipeline_dir, name)
     recorded = sidecar.read_bytes()
 
     status = _helper_ok(runner, "status", "--tracked-only", "--json")
@@ -294,10 +372,11 @@ def test_exact_pvt_record_status_lists_recorded_path_with_warning(
     assert not (pipeline_dir / "x.pvt").exists()
 
 
+@pytest.mark.parametrize("name", _DOT_NAMES)
 def test_exact_pvt_record_checkout_without_target_restores_recorded_path(
-    runner: click.testing.CliRunner, pipeline_dir: pathlib.Path
+    runner: click.testing.CliRunner, pipeline_dir: pathlib.Path, name: str
 ) -> None:
-    data, sidecar, object_path = _helper_exact_pvt_record(runner, pipeline_dir)
+    data, sidecar, object_path = _helper_exact_pvt_record(runner, pipeline_dir, name)
     recorded = sidecar.read_bytes()
     data.unlink()
 
@@ -309,12 +388,16 @@ def test_exact_pvt_record_checkout_without_target_restores_recorded_path(
     assert not (pipeline_dir / "x.pvt").exists()
 
 
+@pytest.mark.parametrize("name", _DOT_NAMES)
 def test_exact_pvt_record_gc_keeps_live_object_and_collects_garbage(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
 ) -> None:
     workspace = gc_project.internal_workspace(tmp_path, monkeypatch)
     root = workspace["root"]
-    data, sidecar, object_path = _helper_exact_pvt_record(runner, root)
+    data, sidecar, object_path = _helper_exact_pvt_record(runner, root, name)
     recorded = sidecar.read_bytes()
     record = track.read_pvt_file(sidecar)
     assert record is not None
@@ -334,19 +417,21 @@ def test_exact_pvt_record_gc_keeps_live_object_and_collects_garbage(
     assert sidecar.read_bytes() == recorded
 
 
-@pytest.mark.parametrize("target", [".pvt", ".pvt.pvt"], ids=["data", "sidecar"])
+@pytest.mark.parametrize("name", _DOT_NAMES)
+@pytest.mark.parametrize("target_suffix", ["", ".pvt"], ids=["data", "sidecar"])
 def test_exact_pvt_payload_with_own_sidecar_remains_data(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
-    target: str,
+    name: str,
+    target_suffix: str,
 ) -> None:
     workspace = gc_project.internal_workspace(tmp_path, monkeypatch)
     root = workspace["root"]
-    data = root / ".pvt"
+    data = root / name
     data.write_text(_PAYLOAD)
-    _helper_ok(runner, "track", ".pvt")
-    sidecar = root / ".pvt.pvt"
+    _helper_ok(runner, "track", name)
+    sidecar = track.get_pvt_path(data)
     recorded = sidecar.read_bytes()
     record = track.read_pvt_file(sidecar)
     assert record is not None
@@ -356,17 +441,25 @@ def test_exact_pvt_payload_with_own_sidecar_remains_data(
     status = _helper_ok(runner, "status", "--tracked-only", "--json")
     collected = _helper_ok(runner, "gc", "--yes", "--grace-hours", "0")
 
-    assert [row["path"] for row in json.loads(status.stdout)["tracked_files"]] == [".pvt"]
+    assert [row["path"] for row in json.loads(status.stdout)["tracked_files"]] == [name]
     assert "Skipping " not in status.output + collected.output
     assert gc_project.keys(workspace) == {live}
     assert garbage not in gc_project.keys(workspace)
     assert data.read_text() == _PAYLOAD
     data.unlink()
+    target = name + target_suffix
     _helper_ok(runner, "checkout", target)
     assert data.read_text() == _PAYLOAD
     assert sidecar.read_bytes() == recorded
+    before = _helper_workspace_bytes(root)
+    updated = runner.invoke(cli.cli, ["update", target])
+    assert updated.exit_code == 1, updated.output
+    assert f"Not an import: {sidecar}" in updated.stderr
+    assert "Skipping " not in updated.output
+    assert _helper_workspace_bytes(root) == before
 
 
+@pytest.mark.parametrize("name", _DOT_NAMES)
 @pytest.mark.parametrize(
     "command",
     [
@@ -380,11 +473,12 @@ def test_corrupt_exact_pvt_record_warns_and_refuses_without_mutation(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     command: list[str],
+    name: str,
 ) -> None:
     workspace = gc_project.internal_workspace(tmp_path, monkeypatch)
     root = workspace["root"]
     output = _helper_committed_stage(runner, root)
-    data, sidecar, object_path = _helper_exact_pvt_record(runner, root)
+    data, sidecar, object_path = _helper_exact_pvt_record(runner, root, name)
     gc_project.publish(workspace, "garbage")
     before = {
         key: cache.get_cache_path(workspace["object_root"], key).read_bytes()
@@ -410,6 +504,7 @@ def test_corrupt_exact_pvt_record_warns_and_refuses_without_mutation(
     assert not (root / "x.pvt").exists()
 
 
+@pytest.mark.parametrize("name", _DOT_NAMES)
 @pytest.mark.parametrize(
     "command",
     [
@@ -423,12 +518,13 @@ def test_unreadable_exact_pvt_record_warns_and_refuses_without_mutation(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     command: list[str],
+    name: str,
 ) -> None:
     assert os.geteuid() != 0, "Permission-boundary coverage requires a non-root process"
     workspace = gc_project.internal_workspace(tmp_path, monkeypatch)
     root = workspace["root"]
     output = _helper_committed_stage(runner, root)
-    data, sidecar, object_path = _helper_exact_pvt_record(runner, root)
+    data, sidecar, object_path = _helper_exact_pvt_record(runner, root, name)
     recorded = sidecar.read_bytes()
     permissions = sidecar.stat().st_mode & 0o777
     gc_project.publish(workspace, "garbage")
@@ -644,6 +740,7 @@ def test_missing_pvt_target_keeps_unknown_target_failure(
     assert not (pipeline_dir / "old.pvt.pvt").exists()
 
 
+@pytest.mark.parametrize("name", _DOT_NAMES)
 @pytest.mark.parametrize(
     "setup",
     [
@@ -657,14 +754,19 @@ def test_missing_pvt_target_keeps_unknown_target_failure(
     [
         pytest.param(["checkout", "--force"], id="checkout"),
         pytest.param(["push", "--remote-run-cache"], id="push"),
+        pytest.param(["fetch"], id="fetch"),
+        pytest.param(["pull", "--force", "--remote-run-cache"], id="pull"),
     ],
 )
 def test_literal_pvt_target_refuses_without_broadening(
     runner: click.testing.CliRunner,
     pipeline_dir: pathlib.Path,
     moto_s3_bucket: str,
-    setup: Callable[[click.testing.CliRunner, pathlib.Path], tuple[pathlib.Path, pathlib.Path]],
+    setup: Callable[
+        [click.testing.CliRunner, pathlib.Path, str], tuple[pathlib.Path, pathlib.Path]
+    ],
     command: list[str],
+    name: str,
 ) -> None:
     (pipeline_dir / ".pivot" / "config.yaml").write_text(
         yaml.safe_dump(
@@ -674,7 +776,7 @@ def test_literal_pvt_target_refuses_without_broadening(
             }
         )
     )
-    member, sibling = setup(runner, pipeline_dir)
+    member, sibling = setup(runner, pipeline_dir, name)
     target = member.relative_to(pipeline_dir).as_posix()
     assert not track.get_pvt_path(member).exists()
     sibling.unlink()
@@ -696,15 +798,18 @@ def test_literal_pvt_target_refuses_without_broadening(
     assert _helper_workspace_bytes(pipeline_dir) == before
     remote_after = client.list_objects_v2(Bucket=moto_s3_bucket, Prefix="cache/")
     assert {entry["Key"] for entry in remote_after.get("Contents", [])} == keys_before
+    sentinel = client.get_object(Bucket=moto_s3_bucket, Key="cache/unrelated")
+    assert sentinel["Body"].read() == b"remote sentinel"
 
 
+@pytest.mark.parametrize("name", _DOT_NAMES)
 def test_literal_pvt_member_does_not_select_stage_run_cache_row(
-    runner: click.testing.CliRunner, pipeline_dir: pathlib.Path
+    runner: click.testing.CliRunner, pipeline_dir: pathlib.Path, name: str
 ) -> None:
     (pipeline_dir / ".pivot" / "config.yaml").write_text(
         yaml.safe_dump({"cache": {"checkout_mode": ["copy"]}})
     )
-    member, sibling = _helper_stage_directory_member(runner, pipeline_dir)
+    member, sibling = _helper_stage_directory_member(runner, pipeline_dir, name)
     pipeline = discovery.discover_pipeline(pipeline_dir)
     assert pipeline is not None
     stages = {stage: pipeline.get_stage(stage) for stage in pipeline.list_stages()}
@@ -718,22 +823,27 @@ def test_literal_pvt_member_does_not_select_stage_run_cache_row(
     assert _helper_workspace_bytes(pipeline_dir) == before
 
 
-@pytest.mark.parametrize("target", ["old.pvt", "old.pvt.pvt"], ids=["data", "sidecar"])
+@pytest.mark.parametrize("name", [pytest.param("old.pvt", id="ordinary"), *_DOT_NAMES])
+@pytest.mark.parametrize("target_suffix", ["", ".pvt"], ids=["data", "sidecar"])
 def test_remote_commands_select_pvt_named_data(
     runner: click.testing.CliRunner,
     pipeline_dir: pathlib.Path,
     moto_s3_bucket: str,
-    target: str,
+    name: str,
+    target_suffix: str,
 ) -> None:
     (pipeline_dir / ".pivot" / "config.yaml").write_text(
         yaml.safe_dump({"remotes": {"origin": f"s3://{moto_s3_bucket}/cache"}})
     )
-    data = _helper_tracked_payload(runner, pipeline_dir)
-    recorded = track.read_pvt_file(pipeline_dir / "old.pvt.pvt")
+    data = _helper_tracked_payload(runner, pipeline_dir, name)
+    sidecar = track.get_pvt_path(data)
+    sidecar_bytes = sidecar.read_bytes()
+    recorded = track.read_pvt_file(sidecar)
     assert recorded is not None
     object_path = cache.get_cache_path(
         pipeline_dir / ".pivot" / "cache" / "files", recorded["hash"]
     )
+    target = name + target_suffix
 
     pushed = _helper_ok(runner, "push", target)
     data.unlink()
@@ -745,6 +855,7 @@ def test_remote_commands_select_pvt_named_data(
     pulled = _helper_ok(runner, "pull", target)
 
     assert data.read_text() == _PAYLOAD
+    assert sidecar.read_bytes() == sidecar_bytes
     assert not (pipeline_dir / "old").exists()
     assert "Skipping " not in pushed.output + fetched.output + pulled.output
 
@@ -1047,27 +1158,30 @@ def test_path_boundary_gc_keeps_live_object_and_restorable_payload(
 
 
 def test_own_probe_permission_error_is_not_treated_as_missing(
-    pipeline_dir: pathlib.Path,
+    runner: click.testing.CliRunner, pipeline_dir: pathlib.Path, moto_s3_bucket: str
 ) -> None:
     assert os.geteuid() != 0, "Permission-boundary coverage requires a non-root process"
     locked = pipeline_dir / "locked"
     locked.mkdir()
-    data = locked / "data.pvt"
-    data.write_text(_PAYLOAD)
-    sidecar = locked / "data.pvt.pvt"
-    sidecar.write_text("record")
+    data = _helper_tracked_payload(runner, pipeline_dir, "locked/data.pvt")
+    sidecar = track.get_pvt_path(data)
+    (pipeline_dir / ".pivot" / "config.yaml").write_text(
+        yaml.safe_dump({"remotes": {"origin": f"s3://{moto_s3_bucket}/cache"}})
+    )
+    before = _helper_workspace_bytes(pipeline_dir)
     locked.chmod(0o600)
     try:
-        with pytest.raises(PermissionError):
-            sidecar.lstat()
-
-        with pytest.raises(PermissionError):
-            track.data_path_for(data)
+        result = runner.invoke(cli.cli, ["push", "locked/data.pvt"])
     finally:
         locked.chmod(0o700)
 
-    assert data.read_text() == _PAYLOAD
-    assert sidecar.read_text() == "record"
+    assert result.exit_code == 1, result.output
+    assert any(
+        line.startswith("Error: Permission denied: ") and str(sidecar) in line
+        for line in result.stderr.splitlines()
+    ), result.output
+    assert "Traceback" not in result.output
+    assert _helper_workspace_bytes(pipeline_dir) == before
 
 
 def test_name_boundary_update_selects_valid_import_true_sidecar(
