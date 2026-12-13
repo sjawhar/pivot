@@ -192,7 +192,7 @@ def _helper_wait_for_event(
         if proc.poll() is not None or time.monotonic() >= deadline:
             pytest.fail(
                 f"probe setup failed before {event}; not a qualifying Header failure\n"
-                f"events: {_helper_events(evidence)!r}\n{output.read_text(errors='replace')}"
+                + f"events: {_helper_events(evidence)!r}\n{output.read_text(errors='replace')}"
             )
         time.sleep(0.01)
 

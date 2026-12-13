@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import override
+from typing import final, override
 
 import pytest
 import textual.app
@@ -91,7 +91,7 @@ def _helper_drawn_title(app: run_tui.PivotApp) -> list[tuple[str, textual.style.
             (
                 [("T1", textual.style.Style.null())],
                 [("T2", textual.style.Style.null())],
-                [],
+                list[tuple[str, textual.style.Style]](),
                 [("A", textual.style.Style.null())],
             ),
             id="T3",
@@ -143,17 +143,18 @@ async def test_header_draws_initial_and_later_titles(
             assert _helper_drawn_title(app) == wanted, f"{source}.{attribute} became {value!r}"
 
 
+@final
 class _MountHeader(run_tui._PivotHeader):
     mount_transition: tuple[tuple[bool, bool], tuple[bool, bool]] | None = None
 
     @override
-    def _on_mount(self, event: textual.events.Mount) -> None:
+    def _on_mount(self, _: textual.events.Mount) -> None:
         self.styles.overflow_x = "scroll"
         self.styles.overflow_y = "scroll"
         self.show_horizontal_scrollbar = False
         self.show_vertical_scrollbar = False
         before = (self.show_horizontal_scrollbar, self.show_vertical_scrollbar)
-        super()._on_mount(event)
+        super()._on_mount(_)
         self.mount_transition = (
             before,
             (self.show_horizontal_scrollbar, self.show_vertical_scrollbar),
