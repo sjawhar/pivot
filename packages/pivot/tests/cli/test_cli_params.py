@@ -1494,8 +1494,9 @@ with Pipeline("p") as pipeline:
 """
 
 
+@pytest.mark.parametrize("option", [[], ["--json"]], ids=["plain", "json"])
 def test_status_invalid_params_yaml_value_too_deep_to_describe_refuses_naming_key(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, option: list[str]
 ) -> None:
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         (cwd / "pipeline.py").write_text(_INT_PARAM_PIPELINE)
@@ -1505,10 +1506,12 @@ def test_status_invalid_params_yaml_value_too_deep_to_describe_refuses_naming_ke
         (cwd / "params.yaml").write_text(
             "p/s:\n  other: [" + ", ".join(levels) + "]\n  data: *a10009\n"
         )
-        before = _helper_project_files(cwd)
-        result = runner.invoke(cli.cli, ["--quiet", "status"])
+        _helper_commit_deep_project(cwd)
+        before, status = _helper_project_files(cwd), _helper_git_snapshot(cwd)
+        result = runner.invoke(cli.cli, ["--quiet", "status", *option])
         deep_input_support.assert_cli_refusal(
             result,
             "params.yaml key 'p/s': parameter 'data' of stage 'p/s' has a value nested too deep",
         )
         assert _helper_project_files(cwd) == before
+        assert _helper_git_snapshot(cwd) == status
