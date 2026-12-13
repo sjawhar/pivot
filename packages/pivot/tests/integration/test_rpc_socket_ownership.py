@@ -2479,27 +2479,27 @@ def _helper_rpc_worker_observed(reports: pathlib.Path) -> bool:
     ).exists()
 
 
+def _helper_startup_timeout(deadline: float, method: str) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError(f"the startup {method} read exhausted its budget")
+    return remaining
+
+
 def _helper_startup_reply(method: str, deadline: float) -> dict[str, object]:
     request: dict[str, object] = {"jsonrpc": "2.0", "method": method, "id": 1}
     if method == "events_since":
         request["params"] = {"version": 0}
     read_deadline = min(deadline, time.monotonic() + 5)
     with socket.socket(socket.AF_UNIX) as client:
-
-        def bound_operation() -> None:
-            remaining = read_deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(f"the startup {method} read exhausted its budget")
-            client.settimeout(remaining)
-
-        bound_operation()
+        client.settimeout(_helper_startup_timeout(read_deadline, method))
         client.connect(str(serve_test_support.SOCKET))
-        bound_operation()
+        client.settimeout(_helper_startup_timeout(read_deadline, method))
         client.sendall(json.dumps(request).encode() + b"\n")
         response = bytearray()
         while b"\n" not in response:
             assert len(response) <= serve_test_support.ONE_MIB, "oversized startup RPC reply"
-            bound_operation()
+            client.settimeout(_helper_startup_timeout(read_deadline, method))
             part = client.recv(serve_test_support.ONE_MIB + 1 - len(response))
             assert part, "the startup RPC reply was incomplete"
             response.extend(part)
