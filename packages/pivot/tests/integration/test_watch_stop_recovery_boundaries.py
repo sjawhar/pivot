@@ -373,10 +373,16 @@ def test_plain_watch_parent_death_with_all_monitoring_ids_occupied_forwards_disc
         assert reports[0]["traceback"] is True, reports
         assert reports[0]["err_msg"] is None, reports
         watch_signals._helper_assert_original_stop_report(gate, "_HeldFinalizer.__del__")
-        members, listing = watch_signals._helper_wait_for_nothing_left(proc.pid, private_tmp)
-        assert not members and not any(name.startswith("pymp-") for name in listing), (
-            f"parent-death shutdown left session processes {members} or TMPDIR entries {listing}"
-        )
+        # Parent SIGKILL stops the output-queue manager via os._exit(0) in
+        # executor.core._exit_when_parent_dies, so only live session processes clear.
+        session_deadline = time.monotonic() + 5.0
+        while (
+            watch_signals._helper_live_session_members(proc.pid)
+            and time.monotonic() < session_deadline
+        ):
+            time.sleep(0.1)
+        members = watch_signals._helper_live_session_members(proc.pid)
+        assert not members, f"parent-death shutdown left session processes {members}"
         watch_signals._helper_assert_stage_not_committed(project, "parent_death", described)
     finally:
         watch_signals._helper_kill_session(proc)

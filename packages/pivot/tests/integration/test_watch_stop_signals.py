@@ -1040,6 +1040,13 @@ def observe() -> str:
         if {kind!r} == "previous":
             subject = _UnrelatedFinalizer()
             del subject
+            sys.stderr.flush()
+            # Worker stage execution captures sys.stderr into _QueueWriter rather than the
+            # coordinator's stderr, so snapshot the captured stage stderr lines here.
+            captured = "\n".join(
+                line for line, is_err in sys.stderr._ring_buffer.snapshot() if is_err
+            )
+            (gate / "stage-stderr.txt").write_text(captured + ("\n" if captured else ""))
         try:
             while True:
                 _helper_tick()
@@ -1767,8 +1774,6 @@ def _helper_assert_stopped_cleanly(
     tmp_path: pathlib.Path,
     private_tmp: pathlib.Path,
     check_stdout: Callable[[str, str], None],
-    *,
-    expected_hook_stop_report: bool = False,
 ) -> None:
     """Assert that pivot, ended by ``stops``, stopped as Ctrl-C stops it: exit 0, no failure on
     stderr, the stdout ``check_stdout`` expects, and within 5 s no live process left in its
@@ -1776,18 +1781,6 @@ def _helper_assert_stopped_cleanly(
     logs = _helper_logs(tmp_path)
     assert exit_code == 0, f"pivot exited {exit_code} after {stops}\n{logs}"
     stderr = (tmp_path / _STDERR).read_text(errors="replace")
-    if expected_hook_stop_report:
-        stderr, reports = re.subn(
-            r"(?m)^Exception ignored in sys\.unraisablehook: "
-            + r"<function _helper_previous_hook at 0x[0-9a-f]+>\n"
-            + r"Traceback \(most recent call last\):\n"
-            + r'(?:  File "[^"\n]+/(?:sitecustomize|worker)\.py", line \d+, in [^\n]+\n'
-            + r"(?:    [^\n]*\n)*)+"
-            + r"pivot\.executor\.worker\.WorkerTerminated(?::[^\n]*)?\n",
-            "",
-            stderr,
-        )
-        assert reports == 1, f"expected exactly the original discarded hook-stop report\n{logs}"
     failures = [text for text in _STDERR_FAILURES if text in stderr]
     assert not failures, f"stderr shows {failures} after {stops}\n{logs}"
     check_stdout((tmp_path / _STDOUT).read_text(errors="replace"), f"after {stops}\n{logs}")
@@ -1875,7 +1868,6 @@ def _helper_assert_callback_stage_stopped(
     tmp_path: pathlib.Path,
     private_tmp: pathlib.Path,
     child_pid: int,
-    expected_hook_stop_report: bool = False,
 ) -> None:
     """Assert bounded callback completion, process cleanup and rejection of cancelled output."""
     logs = _helper_logs(tmp_path)
@@ -1892,7 +1884,6 @@ def _helper_assert_callback_stage_stopped(
         tmp_path,
         private_tmp,
         _helper_check_human_stdout,
-        expected_hook_stop_report=expected_hook_stop_report,
     )
     assert took <= 20, f"pivot took {took:.1f} s to stop after {described}\n{logs}"
     assert not _helper_is_live(child_pid), f"the stage's child {child_pid} outlived {described}"
@@ -2742,8 +2733,17 @@ def test_plain_watch_stop_inside_original_unraisablehook_is_bounded(
             tmp_path=tmp_path,
             private_tmp=private_tmp,
             child_pid=child,
-            expected_hook_stop_report=True,
         )
+        stage_stderr = (gate / "stage-stderr.txt").read_text(errors="replace")
+        assert re.fullmatch(
+            r"Exception ignored in sys\.unraisablehook: "
+            + r"<function _helper_previous_hook at 0x[0-9a-f]+>\n"
+            + r"Traceback \(most recent call last\):\n"
+            + r'(?:  File "[^"\n]+/(?:sitecustomize|worker)\.py", line \d+, in [^\n]+\n'
+            + r"(?:    [^\n]*\n)*)+"
+            + r"pivot\.executor\.worker\.WorkerTerminated(?::[^\n]*)?\n",
+            stage_stderr,
+        ), f"unexpected stage stderr after hook stop:\n{stage_stderr}"
         reports = _helper_read_jsonl(gate / "reports.jsonl")
         assert len(reports) == 1, f"expected one ValueError report, got {reports}"
         assert reports[0]["type"] == "ValueError", reports
