@@ -661,6 +661,254 @@ def test_tui_quit_stops_watcher_while_an_independent_writer_holds_the_artifact_l
     assert writer.returncode == 0, holder_log.read_text(errors="replace")
 
 
+_WRITE_OPEN_PROBE = """\
+import argparse
+import atexit
+import json
+import os
+import pathlib
+import runpy
+import sys
+import threading
+import time
+import traceback
+from unittest import mock
+
+
+class _OpenProbe:
+    def __init__(self, directory, target):
+        self.directory = directory
+        self.target = target
+        self.pid = os.getpid()
+        self.real_open = pathlib.Path.open
+        self.lock = threading.Lock()
+        self.selected = False
+        self.hold = threading.Event()
+
+    def record(self, event, **fields):
+        record = {
+            "event": event,
+            "pid": os.getpid(),
+            "tid": threading.get_native_id(),
+            "thread": threading.current_thread().name,
+            "daemon": threading.current_thread().daemon,
+            "monotonic_ns": time.monotonic_ns(),
+            **fields,
+        }
+        with self.lock, self.real_open(self.directory / "write-open.jsonl", "a") as output:
+            output.write(json.dumps(record) + "\\n")
+
+    def open(self, path, mode="r", buffering=-1, encoding=None, errors=None, newline=None):
+        observed = os.getpid() == self.pid and path == self.target
+        selected = False
+        if observed:
+            current = threading.current_thread()
+            with self.lock:
+                if (
+                    not self.selected
+                    and mode == "a+b"
+                    and current.name == "pivot reload"
+                    and current.daemon
+                    and (self.directory / "arm-open").exists()
+                ):
+                    self.selected = selected = True
+            self.record("open_enter", path=str(path), mode=mode, selected=selected)
+        if selected:
+            self.record(
+                "pre_open_gate",
+                operation="pathlib.Path.open",
+                path=str(path),
+                mode=mode,
+                stack=traceback.format_stack(),
+            )
+            (self.directory / "pre-open-entered").touch()
+            # Hold before opening pivot-write.lock so no kernel flock is acquired.
+            self.hold.wait()
+        try:
+            result = self.real_open(path, mode, buffering, encoding, errors, newline)
+        except BaseException as error:
+            if observed:
+                self.record("open_error", path=str(path), error=repr(error))
+            raise
+        if observed:
+            self.record("open_return", path=str(path), fd=result.fileno())
+        return result
+
+    def report(self):
+        self.record("final_atexit", selected=self.selected)
+
+
+def _main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("directory", type=pathlib.Path)
+    parser.add_argument("target", type=pathlib.Path)
+    parser.add_argument("native_probe", type=pathlib.Path)
+    parser.add_argument("entrypoint")
+    arguments = parser.parse_args()
+    probe = _OpenProbe(arguments.directory, arguments.target)
+    atexit.register(probe.report)
+    sys.argv = [str(arguments.native_probe), str(arguments.directory), arguments.entrypoint]
+    with mock.patch.object(pathlib.Path, "open", autospec=True, side_effect=probe.open):
+        runpy.run_path(str(arguments.native_probe), run_name="__main__")
+
+
+if __name__ == "__main__":
+    _main()
+"""
+
+
+def _helper_start_write_open_tui(
+    tmp_path: pathlib.Path, home: pathlib.Path, root: pathlib.Path
+) -> _NativeTuiRun:
+    directory = tmp_path / "native-probe"
+    directory.mkdir()
+    probe_script = directory / "write_open_probe.py"
+    probe_script.write_text(_WRITE_OPEN_PROBE)
+    gates = dict[str, int]()
+    for name in ("begin-quit", "final-release"):
+        path = directory / name
+        os.mkfifo(path)
+        gates[name] = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+    log = tmp_path / "pivot.log"
+    try:
+        with log.open("wb") as output:
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(probe_script),
+                    str(directory),
+                    str(root / "s1" / "state.lmdb" / "pivot-write.lock"),
+                    native_watcher_probe.__file__,
+                    helpers.PIVOT,
+                ],
+                cwd=root,
+                env=helpers.cli_env(home, TERM="xterm-256color", PYTHONFAULTHANDLER="1"),
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+            )
+    except BaseException:
+        for descriptor in gates.values():
+            os.close(descriptor)
+        raise
+    return _NativeTuiRun(proc, log, directory, gates)
+
+
+async def _helper_read_rpc_events(
+    connection: serve_test_support.Connection, run: _NativeTuiRun, version: int
+) -> tuple[int, list[dict[str, object]]]:
+    await connection.send(
+        {
+            "jsonrpc": "2.0",
+            "method": "events_since",
+            "params": {"version": version},
+            "id": "cache-ownership-events",
+        }
+    )
+    reply = await connection.reply()
+    with (run.directory / "rpc-events.jsonl").open("a") as output:
+        output.write(json.dumps(reply) + "\n")
+    result = typing.cast("dict[str, object]", reply["result"])
+    entries = typing.cast("list[dict[str, object]]", result["events"])
+    return typing.cast("int", result["version"]), [
+        typing.cast("dict[str, object]", entry["event"]) for entry in entries
+    ]
+
+
+async def _helper_reload_until_write_open_or_reloaded(
+    tmp_path: pathlib.Path, root: pathlib.Path, run: _NativeTuiRun
+) -> str:
+    version = 0
+    completed_run: str | None = None
+    with anyio.fail_after(30):
+        async with await serve_test_support.Connection.open(
+            root / "s1" / "agent.sock"
+        ) as connection:
+            startup_done = False
+            while not startup_done:
+                version, events = await _helper_read_rpc_events(connection, run, version)
+                for event in events:
+                    if event["type"] == "stage_completed" and event["stage"] == "test/process":
+                        assert event["status"] == "ran", events
+                        completed_run = typing.cast("str", event["run_id"])
+                        assert completed_run, events
+                    if event["type"] == "engine_state_changed" and event["state"] == "idle":
+                        startup_done = (
+                            completed_run is not None and event["run_id"] == completed_run
+                        )
+                assert run.proc.poll() is None, run.diagnostics()
+                if not startup_done:
+                    await anyio.sleep(0.01)
+            (run.directory / "startup.json").write_text(
+                json.dumps({"run_id": completed_run, "version": version}) + "\n"
+            )
+            (run.directory / "arm-open").touch()
+            helpers.publish_file(
+                root / "pipeline.py",
+                _reload_pipeline(_RELOAD_STAGES).replace(
+                    "pathlib.Path('reload_started')",
+                    f"pathlib.Path({str(tmp_path / 'reload_started')!r})",
+                ),
+                staging=tmp_path,
+            )
+            while True:
+                if (run.directory / "pre-open-entered").exists():
+                    return "path_open"
+                version, events = await _helper_read_rpc_events(connection, run, version)
+                for event in events:
+                    if event["type"] == "pipeline_reloaded":
+                        assert event["error"] is None, event
+                        assert "test/stage_0" in typing.cast("list[str]", event["stages"]), event
+                        return "pipeline_reloaded"
+                assert run.proc.poll() is None, run.diagnostics()
+                await anyio.sleep(0.01)
+
+
+# Run externally (process signals + native watcher):
+# uv run pytest -p no:xdist -p no:cacheprovider -vv --tb=long \
+#   packages/pivot/tests/integration/test_state_dir_exit_flush.py::test_quit_saves_a_completed_fingerprint_batch_before_the_reload_writer_opens
+# Boundary assumption: StateDB._write_transaction opens s1/state.lmdb/pivot-write.lock via
+# pathlib.Path.open("a+b") before acquiring flock; pausing the reload thread there keeps no
+# kernel lock held while testing whether completed cache entries remain visible to main-thread exit.
+def test_quit_saves_a_completed_fingerprint_batch_before_the_reload_writer_opens(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Main-thread quit persists completed caches even when a reload writer pauses before opening the lock."""
+    home, root = _project(tmp_path, "s1")
+    (root / "s1").mkdir()
+    (root / "state").symlink_to("s1")
+    (root / ".pivot" / "config.yaml").write_text("core:\n  state_dir: state\n")
+    run = _helper_start_write_open_tui(tmp_path, home, root)
+    try:
+        _wait_for(run.proc, run.log, (root / "s1" / "agent.sock").exists, "RPC socket")
+        readiness = anyio.run(_helper_reload_until_write_open_or_reloaded, tmp_path, root, run)
+        (run.directory / "readiness.json").write_text(json.dumps({"source": readiness}) + "\n")
+        (root / "s2").mkdir()
+        relinked = root / "state.relinked"
+        relinked.symlink_to("s2")
+        relinked.replace(root / "state")
+        _helper_quit_inside_native_watch(run)
+        sm_count = _cached_keys(root / "s1", b"sm:")
+        fp_count = _cached_keys(root / "s1", b"fp:")
+        s2_entries = sorted(path.name for path in (root / "s2").iterdir())
+        observation = {
+            "cli_exit": run.proc.returncode,
+            "state_link": os.readlink(root / "state"),
+            "s2_entries": s2_entries,
+            "sm:": sm_count,
+            "fp:": fp_count,
+            "readiness": readiness,
+        }
+        (run.directory / "cache-observation.json").write_text(json.dumps(observation) + "\n")
+        output_text = run.log.read_text(errors="replace")
+        assert run.proc.returncode == 0, output_text
+        assert not s2_entries, observation
+        assert sm_count > 0, output_text
+        assert fp_count > 0, output_text
+    finally:
+        run.close()
+
+
 def test_a_tui_quit_while_the_engine_fingerprints_writes_its_caches_to_its_own_state_dir(
     tmp_path: pathlib.Path,
 ) -> None:
