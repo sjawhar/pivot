@@ -14,5 +14,6 @@ https://github.com/sjawhar/pivot/releases
 
 ### Bug Fixes
 
-- Keep deferred TUI header title updates within the title widget's mounted lifetime,
-  so an update queued before shutdown cannot query a removed child.
+- Keep deferred TUI header title updates within the App and Header's lifetimes,
+  so shutdown and Header removal cannot query a removed child while a missing title
+  in a live, attached Header still reports its error.

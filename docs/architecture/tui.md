@@ -108,6 +108,20 @@ A TUI that exits for another reason does not stop the run. It ended on `TuiShutd
 
 In watch mode (`pivot repro --watch --tui`, `pivot repro --watch --serve --tui`), on every exit — whether `app.run()` returns normally or raises, or an exception occurs during startup or console-log release — `run_tui_with_engine()` sets `poller_stop` and `stop_engine` to request watch-engine cancellation, joins the poller thread if it started, and calls `FilesystemSource.stop_and_wait()` on the CLI-owned file watcher. Both waits repeat through any further `KeyboardInterrupt` so any active `watchfiles.awatch()` call returns and closes its native `RustNotify` context before process finalization rather than leaving it to interpreter shutdown; a source stopped during startup never opens a watcher later. Watch mode does not join the engine thread: unrelated shielded engine work (such as startup fingerprinting, artifact-lock waits, or worker-pool shutdown) and any abandoned reload import thread may still be running when the command returns.
 
+Both apps use the shared `PivotHeader` to keep Textual's deferred title callbacks
+from querying widgets after application shutdown or Header removal. Textual can cancel
+composition after the Header has mounted but before the App mounts; its queued initial
+title callbacks can then run after shutdown removes the Header's children. A running App
+can also remove its Header before an already queued title callback runs. The callback checks
+`app.is_running` and the Header's attachment before the lookup, with no intervening await.
+A missing title in an attached Header while the App is running still raises `NoMatches`;
+only Textual's existing benign `NoScreen` case is ignored.
+
+The Header keeps asynchronous callbacks and all four App/Screen title/subtitle watches.
+Its Mount handler prevents Textual from also registering the inherited, unguarded callbacks,
+then performs generic `Widget` mount initialization once, after registering those watches.
+Other Header behavior and the CLI's shutdown and error handling remain unchanged.
+
 RPC teardown is asynchronous relative to watch-TUI return. `AgentRpcSource.run()` owns the
 adopted `SocketClaim` until its real cleanup finishes and releases it; the CLI wrapper's return
 does not release that claim. An in-progress `commit`, `diff_output` or `explain` query worker
@@ -240,10 +254,8 @@ Stage names, log lines, paths, parameter values, hashes, history reasons, filter
 - **Rich:** the log panel and data-diff tables use `pivot.display.rich_text` to build `rich.text.Text` values. Rich does not parse these values for markup or emoji codes.
 - **Textual:** the stage list, detail header, Input and Output panels, history screen and data-diff summary use `textual.content.Content`. `pivot_tui.markup.content` parses a template that contains only Pivot's own markup. Outside values enter through `$name` variables after that parse, so their characters cannot become markup.
 - **The window title:** Textual displays titles without markup. Watch messages use `pivot.display.escape_control` alone.
-  Both app headers use `PivotHeader`, which binds each deferred title/subtitle update
-  to the title widget found at mount. Once that widget is detached, queued updates
-  do nothing; they never query a removed child during shutdown. App and screen
-  title/subtitle precedence remains Textual's.
+  Both app headers use the shared `PivotHeader` described in [Shutdown](#shutdown).
+  App and screen title/subtitle precedence remains Textual's.
 - **Notifications:** dynamic messages pass `markup=False`. Server errors use `pivot.display.escape_control` with line breaks kept.
 - **The pipeline-error line:** watch mode shows why a reload failed in a `Static` with markup turned off. The error uses `pivot.display.safe_message`, which keeps its line breaks, escapes every other control character and hides a URL's user-info. The plain console's log line of the same error uses `pivot.display.terminal_message` instead, which keeps only the line breaks Pivot laid out itself.
 

@@ -68,11 +68,11 @@ from pivot_tui.widgets import (
     DebugPanel,
     FooterContext,
     PivotFooter,
-    PivotHeader,
     StageListPanel,
     StageLogPanel,
     TabbedDetailPanel,
 )
+from pivot_tui.widgets import header as header_widget
 from pivot_tui.widgets import status as status_utils
 
 __all__ = [
@@ -420,7 +420,7 @@ class PivotApp(textual.app.App[None]):
 
     @override
     def compose(self) -> textual.app.ComposeResult:  # pragma: no cover
-        yield PivotHeader()
+        yield header_widget.PivotHeader()
         yield textual.widgets.Static(id="pipeline-error", markup=False)
 
         with textual.containers.Horizontal(id="main-split"):

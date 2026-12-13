@@ -11,7 +11,7 @@ import textual.widgets
 from pivot import display
 from pivot.types import ChangeType, DataDiffResult, RowChange, SchemaChange
 from pivot_tui import markup
-from pivot_tui.widgets import PivotHeader
+from pivot_tui.widgets import header as header_widget
 
 # Rich markup symbols for change types
 STATUS_SYMBOLS_RICH: dict[ChangeType, str] = {
@@ -246,7 +246,7 @@ class DataDiffApp(textual.app.App[None]):
 
     @override
     def compose(self) -> textual.app.ComposeResult:  # pragma: no cover
-        yield PivotHeader()
+        yield header_widget.PivotHeader()
         yield textual.containers.VerticalScroll(id="main-content")
         yield textual.widgets.Footer()
 

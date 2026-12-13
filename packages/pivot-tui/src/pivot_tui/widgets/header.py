@@ -1,30 +1,32 @@
 from __future__ import annotations
 
-import functools
-from typing import TYPE_CHECKING, cast, override
+import contextlib
+from typing import cast, override
 
+import textual.app
+import textual.dom
 import textual.events
 import textual.widget
 import textual.widgets
 
-if TYPE_CHECKING:
-    from textual.dom import DOMNode
-
 
 class PivotHeader(textual.widgets.Header):
-    """Keep deferred title updates within the title widget's mounted lifetime."""
+    """Render titles while the App is running and the Header is attached."""
 
     @override
     def _on_mount(self, _: textual.events.Mount) -> None:
-        # Header's deferred DOM query can run after its title child has been removed.
+        # The inherited handler would register callbacks without the lifecycle guards.
         _.prevent_default()
+        app = cast("textual.app.App[object]", self.app)
+        self.watch(app, "title", self._update_title)
+        self.watch(app, "sub_title", self._update_title)
+        self.watch(self.screen, "title", self._update_title)
+        self.watch(self.screen, "sub_title", self._update_title)
         textual.widget.Widget._on_mount(self, _)
-        title = self.query_one(textual.widgets.Static)
-        update = functools.partial(self._update_title, title)
-        for owner in (cast("DOMNode", self.app), self.screen):
-            self.watch(owner, "title", update)
-            self.watch(owner, "sub_title", update)
 
-    async def _update_title(self, title: textual.widgets.Static) -> None:
-        if title.is_attached:
-            title.update(self.format_title())
+    async def _update_title(self) -> None:
+        app = cast("textual.app.App[object]", self.app)
+        if not app.is_running or not self.is_attached:
+            return
+        with contextlib.suppress(textual.dom.NoScreen):
+            self.query_one("HeaderTitle", textual.widgets.Static).update(self.format_title())
