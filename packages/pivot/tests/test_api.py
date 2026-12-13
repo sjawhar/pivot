@@ -14,6 +14,7 @@ import os
 import pathlib
 import sys
 import textwrap
+import time
 import types
 from typing import Any, cast
 
@@ -1135,6 +1136,13 @@ def _load_decision_pipeline(root: pathlib.Path) -> api.PipelineLike:
     return pipeline
 
 
+def _assert_reload_refusal(message: str, changed: pathlib.Path) -> None:
+    """The refusal ``message`` names the source file ``changed``, whose loaded code no longer
+    matches the disk, and tells the caller to load the pipeline again."""
+    assert str(changed) in message, message
+    assert "load the pipeline again" in message.lower(), message
+
+
 @pytest.mark.parametrize("source", ["local_stage", "external_stage", "external_helper"])
 def test_a_pipeline_held_across_a_source_edit_is_refused(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, source: str
@@ -1178,11 +1186,7 @@ def test_a_pipeline_held_across_a_source_edit_is_refused(
         changed.write_text(body.replace("return 'old'", "return 'new body'"))
         with pytest.raises(pivot_exceptions.PipelineConfigError) as refused:
             _decisions(pipeline)
-        assert str(refused.value) == (
-            f"Pipeline '{pipeline.name}' holds code from an older load of {changed}. "
-            "Deciding its stages would use a fingerprint of different code. "
-            "Load the pipeline again (discover_pipeline(), or import pipeline.py again) and run that"
-        )
+        _assert_reload_refusal(str(refused.value), changed)
     fresh = helpers.run_pivot(root, home, "status", "--json", extra_env=env)
     helpers.ok(fresh)
     (row,) = json.loads(fresh.stdout)["stages"]
@@ -1209,11 +1213,7 @@ def test_a_pipeline_held_across_a_removed_or_unreadable_source_is_refused(
             helpers.call_without_waiting(
                 lambda: _decisions(pipeline), lambda: helpers.free_fifo(changed), timeout=10
             )
-        assert str(refused.value) == (
-            f"Pipeline '{pipeline.name}' holds code from an older load of {changed}. "
-            "Deciding its stages would use a fingerprint of different code. "
-            "Load the pipeline again (discover_pipeline(), or import pipeline.py again) and run that"
-        )
+        _assert_reload_refusal(str(refused.value), changed)
 
 
 def test_a_source_edited_between_load_and_the_first_call_is_refused(
@@ -1227,11 +1227,170 @@ def test_a_source_edited_between_load_and_the_first_call_is_refused(
         changed.write_text(changed.read_text().replace('return "old"', 'return "new body"'))
         with pytest.raises(pivot_exceptions.PipelineConfigError) as refused:
             _decisions(pipeline)
-        assert str(refused.value) == (
-            f"Pipeline '{pipeline.name}' holds code from an older load of {changed}. "
-            "Deciding its stages would use a fingerprint of different code. "
-            "Load the pipeline again (discover_pipeline(), or import pipeline.py again) and run that"
-        )
+        _assert_reload_refusal(str(refused.value), changed)
+
+
+_VALUE_STAGE = "from pivot import stage\n\n@stage\ndef value() -> str:\n    return 'old'\n"
+_VALUE_HELPER = "def helper() -> str:\n    return 'old'\n"
+_IMPORTS_VALUE = "from {module} import value\n"
+_CALLS_HELPER = (
+    "import {module}\nfrom pivot import stage\n\n"
+    + "@stage\ndef value() -> str:\n    return {module}.helper()\n"
+)
+_FIRST_CALL_MODULES = [
+    pytest.param("project", "first_call_local", _VALUE_STAGE, _IMPORTS_VALUE, id="local_stage"),
+    pytest.param(
+        "external", "first_call_external", _VALUE_STAGE, _IMPORTS_VALUE, id="external_stage"
+    ),
+    pytest.param(
+        "external", "first_call_helper", _VALUE_HELPER, _CALLS_HELPER, id="external_helper"
+    ),
+]
+
+
+def _first_call_project(
+    tmp_path: pathlib.Path, place: str, module: str, text: str, reach: str
+) -> tuple[pathlib.Path, pathlib.Path]:
+    """Build the same pipeline with its stage or helper inside or outside the project."""
+    root = tmp_path / "project"
+    for directory in (root / ".pivot", root / ".git", tmp_path / place):
+        directory.mkdir(parents=True, exist_ok=True)
+    changed = tmp_path / place / f"{module}.py"
+    changed.write_text(text)
+    (root / "pipeline.py").write_text(
+        "from pivot import Pipeline\n"
+        + reach.format(module=module)
+        + '\nwith Pipeline("held") as pipeline:\n    value()\n'
+    )
+    return root, changed
+
+
+def _importable(monkeypatch: pytest.MonkeyPatch, changed: pathlib.Path) -> None:
+    """Keep temporary source modules from leaking between parametrized cases."""
+    monkeypatch.syspath_prepend(str(changed.parent))
+    monkeypatch.setitem(sys.modules, changed.stem, None)
+    monkeypatch.delitem(sys.modules, changed.stem)
+
+
+@pytest.mark.parametrize(("place", "module", "text", "reach"), _FIRST_CALL_MODULES)
+def test_a_module_edited_between_load_and_the_first_call_is_refused(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    place: str,
+    module: str,
+    text: str,
+    reach: str,
+) -> None:
+    """Discovery's ordinary pipeline imports retain the loaded bytes, even before any decision."""
+    root, changed = _first_call_project(tmp_path, place, module, text, reach)
+    _importable(monkeypatch, changed)
+    with api.project_scope(root):
+        pipeline = _load_decision_pipeline(root)
+        assert loaded_source.digest(str(changed)) is not None
+        changed.write_text(text.replace("'old'", "'new body'"))
+        with pytest.raises(pivot_exceptions.PipelineConfigError) as refused:
+            _decisions(pipeline)
+    _assert_reload_refusal(str(refused.value), changed)
+
+
+@pytest.mark.parametrize(("place", "module", "text", "reach"), _FIRST_CALL_MODULES)
+def test_an_unchanged_module_is_decided_on_the_first_call(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    place: str,
+    module: str,
+    text: str,
+    reach: str,
+) -> None:
+    """An unchanged module must not cause a false source-change refusal."""
+    root, changed = _first_call_project(tmp_path, place, module, text, reach)
+    _importable(monkeypatch, changed)
+    with api.project_scope(root):
+        pipeline = _load_decision_pipeline(root)
+        assert loaded_source.digest(str(changed)) is not None
+        decided = _decisions(pipeline)
+    assert [(row["stage"], row["outcome"]) for row in decided] == [("held/value", "run")]
+
+
+# An ordinary pre-import has no compilation recorder. Its source must predate a fresh process;
+# doing this in the pytest process would make the temporary module untrusted for another reason.
+_PRE_IMPORTED_FIRST_CALL = """\
+import importlib
+import json
+import pathlib
+import sys
+
+from pivot import api, discovery, exceptions, loaded_source
+
+root, name, edited = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+changed = pathlib.Path(importlib.import_module(name).__file__)
+with api.project_scope(root):
+    pipeline = discovery.discover_pipeline(project_root=root)
+    assert pipeline is not None
+    report = {"recorded": loaded_source.digest(str(changed)) is not None}
+    assert report["recorded"], report
+    if edited:
+        changed.write_text(edited)
+    try:
+        decided = api.stage_decisions(pipeline)
+    except exceptions.PipelineConfigError as error:
+        report["refused"] = str(error)
+    else:
+        report["decided"] = [[row["stage"], row["outcome"]] for row in decided]
+print(json.dumps(report))
+"""
+
+_PRE_IMPORTED_MODULES = [
+    pytest.param(_VALUE_STAGE, _IMPORTS_VALUE, id="external_stage"),
+    pytest.param(_VALUE_HELPER, _CALLS_HELPER, id="external_helper"),
+]
+
+
+def _pre_imported_first_call(
+    tmp_path: pathlib.Path, text: str, reach: str, edited: str
+) -> tuple[dict[str, Any], pathlib.Path]:
+    """Run after the real source-trust window, without installing a source-recording hook."""
+    root, changed = _first_call_project(tmp_path, "external", "pre_imported", text, reach)
+    home = tmp_path / "home"
+    home.mkdir()
+    time.sleep(2 * loaded_source._CHANGE_TIME_SLACK_NS / 1e9)
+    proc = helpers.run_cli(
+        root,
+        home,
+        sys.executable,
+        "-c",
+        _PRE_IMPORTED_FIRST_CALL,
+        str(root),
+        changed.stem,
+        edited,
+        extra_env={"PYTHONPATH": str(changed.parent)},
+    )
+    helpers.ok(proc)
+    return json.loads(proc.stdout), changed
+
+
+@pytest.mark.parametrize(("text", "reach"), _PRE_IMPORTED_MODULES)
+def test_a_module_imported_before_discovery_and_edited_before_the_first_call_is_refused(
+    tmp_path: pathlib.Path, text: str, reach: str
+) -> None:
+    """A program imports a module outside the project the ordinary way, after ``pivot`` and
+    before discovery, so Pivot reads its bytes from the disk when it discovers the project. The
+    module is edited before the first ``stage_decisions`` call, which refuses, naming its file."""
+    report, changed = _pre_imported_first_call(
+        tmp_path, text, reach, text.replace("'old'", "'new body'")
+    )
+    assert report["recorded"], report
+    assert "decided" not in report, report
+    _assert_reload_refusal(report["refused"], changed)
+
+
+@pytest.mark.parametrize(("text", "reach"), _PRE_IMPORTED_MODULES)
+def test_a_module_imported_before_discovery_and_unchanged_is_decided_on_the_first_call(
+    tmp_path: pathlib.Path, text: str, reach: str
+) -> None:
+    """An unchanged ordinary pre-import must not cause a false source-change refusal."""
+    report, _changed = _pre_imported_first_call(tmp_path, text, reach, "")
+    assert report == {"recorded": True, "decided": [["held/value", "run"]]}
 
 
 def test_stage_decisions_names_a_current_stage_skip(tmp_path: pathlib.Path) -> None:

@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 import lmdb
 import pytest
 
-from pivot import cli, config, exceptions, executor, explain, registry, skip, status
+from pivot import cli, config, exceptions, executor, registry, status
 from pivot.engine import graph as engine_graph
 from pivot.executor import core as executor_core
 from pivot.remote import config as remote_config
@@ -16,7 +16,6 @@ from pivot.storage import state as state_mod
 from pivot.types import (
     OnError,
     Recovery,
-    StageExplanation,
     TrackedFileInfo,
     TrackedFileStatus,
 )
@@ -234,78 +233,61 @@ def test_pipeline_status_specific_stages(
     assert results[0]["name"] == "test/stage_a"
 
 
+def _helper_register_two_readers(project_root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    """Register stage_a, which reads input.txt, and stage_b, which reads other.txt, two files
+    written in ``project_root``; their paths."""
+    input_file, other_file = project_root / "input.txt", project_root / "other.txt"
+    input_file.write_text("data")
+    other_file.write_text("other data")
+    helpers.register_test_stage(_helper_stage_a, name="stage_a", deps={"input_file": "input.txt"})
+    helpers.register_test_stage(_helper_stage_b, name="stage_b", deps={"a_file": "other.txt"})
+    return input_file, other_file
+
+
+def _helper_make_state_dbs(*state_dirs: pathlib.Path) -> None:
+    """Give each of ``state_dirs`` a state database: status saves what its decisions read only
+    into one that exists."""
+    for state_dir in state_dirs:
+        with state_mod.StateDB(state_dir):
+            pass
+
+
+def _helper_saved_hash(state_dir: pathlib.Path, path: pathlib.Path) -> str | None:
+    """The hash ``state_dir``'s state database holds for ``path`` as it is on disk, or None."""
+    with state_mod.open_readonly(state_dir, create=False) as state_db:
+        assert state_db is not None, f"{state_dir} holds no state database"
+        return state_db.get(path, path.stat())
+
+
 def test_pipeline_status_uses_per_stage_state_dir(
     set_project_root: pathlib.Path,
     test_pipeline: Pipeline,
     mocker: MockerFixture,
 ) -> None:
-    """get_pipeline_status passes each stage's state_dir, not the global one."""
+    """A stage's decision reads the file hashes of the stage's own state_dir, not the global
+    one: once a status saved the hash of stage_a's input in stage_a's state_dir, the next status
+    reads the input no more."""
     (set_project_root / ".git").mkdir(exist_ok=True)
-    (set_project_root / "input.txt").write_text("data")
-
+    input_file = set_project_root / "input.txt"
+    input_file.write_text("data")
     helpers.register_test_stage(_helper_stage_a, name="stage_a", deps={"input_file": "input.txt"})
-
     all_stages = test_pipeline.snapshot()
-
-    # Override stage_a's state_dir to a custom path
     custom_state_dir = set_project_root / "custom" / ".pivot"
     all_stages["test/stage_a"]["state_dir"] = custom_state_dir
-
-    mock_explain = mocker.patch.object(
-        skip,
-        "decide",
-        autospec=True,
-        return_value=helpers.decision_of(
-            StageExplanation(
-                stage_name="test/stage_a",
-                will_run=True,
-                is_forced=False,
-                reason="mocked",
-                code_changes=[],
-                param_changes=[],
-                dep_changes=[],
-                upstream_stale=[],
-            )
-        ),
-    )
+    _helper_make_state_dbs(config.get_state_dir(), custom_state_dir)
 
     status.get_pipeline_status(
-        None,
-        single_stage=False,
-        all_stages=all_stages,
-        pipeline=test_pipeline,
+        None, single_stage=False, all_stages=all_stages, pipeline=test_pipeline
+    )
+    assert _helper_saved_hash(custom_state_dir, input_file) == cache.hash_file(input_file)[0]
+    write_back = mocker.spy(state_mod, "save_file_hashes")
+    status.get_pipeline_status(
+        None, single_stage=False, all_stages=all_stages, pipeline=test_pipeline
     )
 
-    mock_explain.assert_called_once()
-    observer = mock_explain.call_args.args[2]
-    assert observer.state_dir == custom_state_dir
-
-
-def _helper_explain_reading_one_file(
-    stage: skip.DecisionStage,
-    _locked: object,
-    observer: explain.WorkspaceObserver,
-    **_kwargs: object,
-) -> skip.Decision:
-    """A stand-in decision that reports one file read, named after the stage."""
-    entries = observer.file_hash_entries
-    assert entries is not None
-    entries.append((f"/read-by/{stage.name}", 1, 2, 3, 4, "0" * 16))
-    return helpers.decision_of(
-        StageExplanation(
-            stage_name=stage.name,
-            will_run=False,
-            is_forced=False,
-            reason="unchanged",
-            code_changes=[],
-            param_changes=[],
-            dep_changes=[],
-            upstream_stale=[],
-            outcome="skip",
-            run_key=None,
-            waits_on=[],
-        )
-    )
+    assert [(call.args[0], list(call.args[1])) for call in write_back.call_args_list] == [
+        (custom_state_dir, [])
+    ], "the second status read stage_a's input again"
 
 
 def test_pipeline_status_saves_each_stages_reads_in_its_own_state_dir(
@@ -313,29 +295,36 @@ def test_pipeline_status_saves_each_stages_reads_in_its_own_state_dir(
     test_pipeline: Pipeline,
     mocker: MockerFixture,
 ) -> None:
-    """Status saves what each explanation read after all of them finish, in one write per
-    state directory, the directory the stage's explanations read."""
+    """Status saves the hash of each file a stage's decision read in that stage's own state
+    directory, with one write per state directory, which creates no database."""
     (set_project_root / ".git").mkdir(exist_ok=True)
-    (set_project_root / "input.txt").write_text("data")
-    _helper_register_two_stages()
+    input_file, other_file = _helper_register_two_readers(set_project_root)
     all_stages = test_pipeline.snapshot()
     custom_state_dir = set_project_root / "custom" / ".pivot"
     all_stages["test/stage_b"]["state_dir"] = custom_state_dir
-    mocker.patch.object(skip, "decide", autospec=True, side_effect=_helper_explain_reading_one_file)
-    write_back = mocker.patch.object(state_mod, "save_file_hashes")
+    stage_a_dir = registry.get_stage_state_dir(all_stages["test/stage_a"], config.get_state_dir())
+    assert stage_a_dir != custom_state_dir
+    _helper_make_state_dbs(stage_a_dir, custom_state_dir)
+    write_back = mocker.spy(state_mod, "save_file_hashes")
 
     status.get_pipeline_status(
         None, single_stage=False, all_stages=all_stages, pipeline=test_pipeline
     )
 
-    stage_a_dir = registry.get_stage_state_dir(all_stages["test/stage_a"], config.get_state_dir())
-    assert stage_a_dir != custom_state_dir
-    assert {call.args[0]: call.args[1] for call in write_back.call_args_list} == {
-        stage_a_dir: [("/read-by/test/stage_a", 1, 2, 3, 4, "0" * 16)],
-        custom_state_dir: [("/read-by/test/stage_b", 1, 2, 3, 4, "0" * 16)],
+    assert {
+        directory: (
+            _helper_saved_hash(directory, input_file),
+            _helper_saved_hash(directory, other_file),
+        )
+        for directory in (stage_a_dir, custom_state_dir)
+    } == {
+        stage_a_dir: (cache.hash_file(input_file)[0], None),
+        custom_state_dir: (None, cache.hash_file(other_file)[0]),
     }
+    assert sorted(call.args[0] for call in write_back.call_args_list) == sorted(
+        [stage_a_dir, custom_state_dir]
+    )
     assert {call.kwargs["create"] for call in write_back.call_args_list} == {False}
-    assert write_back.call_count == 2
 
 
 def test_pipeline_status_saves_stages_sharing_a_state_dir_in_one_write(
@@ -343,30 +332,35 @@ def test_pipeline_status_saves_stages_sharing_a_state_dir_in_one_write(
     test_pipeline: Pipeline,
     mocker: MockerFixture,
 ) -> None:
-    """Stages whose explanations read one state directory share its write-back: a status
-    takes each directory's write lock once, not once per stage."""
+    """Stages whose decisions read one state directory share its write-back: a status takes
+    each directory's write lock once, not once per stage."""
     (set_project_root / ".git").mkdir(exist_ok=True)
-    (set_project_root / "input.txt").write_text("data")
-    _helper_register_two_stages()
+    input_file, other_file = _helper_register_two_readers(set_project_root)
     all_stages = test_pipeline.snapshot()
-    mocker.patch.object(skip, "decide", autospec=True, side_effect=_helper_explain_reading_one_file)
-    write_back = mocker.patch.object(state_mod, "save_file_hashes")
+    state_dir = registry.get_stage_state_dir(all_stages["test/stage_a"], config.get_state_dir())
+    assert registry.get_stage_state_dir(all_stages["test/stage_b"], config.get_state_dir()) == (
+        state_dir
+    )
+    _helper_make_state_dbs(state_dir)
+    write_back = mocker.spy(state_mod, "save_file_hashes")
 
     status.get_pipeline_status(
         None, single_stage=False, all_stages=all_stages, pipeline=test_pipeline
     )
 
-    state_dir = registry.get_stage_state_dir(all_stages["test/stage_a"], config.get_state_dir())
-    assert registry.get_stage_state_dir(all_stages["test/stage_b"], config.get_state_dir()) == (
-        state_dir
-    )
     write_back.assert_called_once()
     assert write_back.call_args.args[0] == state_dir
     assert write_back.call_args.kwargs["create"] is False
-    assert sorted(write_back.call_args.args[1]) == [
-        ("/read-by/test/stage_a", 1, 2, 3, 4, "0" * 16),
-        ("/read-by/test/stage_b", 1, 2, 3, 4, "0" * 16),
-    ]
+    assert sorted(entry[0] for entry in write_back.call_args.args[1]) == sorted(
+        [str(input_file), str(other_file)]
+    )
+    assert (
+        _helper_saved_hash(state_dir, input_file),
+        _helper_saved_hash(state_dir, other_file),
+    ) == (
+        cache.hash_file(input_file)[0],
+        cache.hash_file(other_file)[0],
+    )
 
 
 # =============================================================================

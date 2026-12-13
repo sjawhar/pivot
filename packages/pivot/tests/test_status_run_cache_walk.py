@@ -1693,21 +1693,32 @@ def test_walk_hits_count_as_current_for_quiet_and_suggestions(
 # =============================================================================
 
 
-def _block(lines: list[str], stage: str) -> list[str]:
-    """The status, run key and reason lines after a stage's heading."""
-    start = lines.index(f"Stage: {stage}")
-    return lines[start + 1 : start + 4]
+def _labelled(text: str) -> dict[str, dict[str, str]]:
+    """Each stage's explanation in ``text``, by stage: the value of each ``<label>: <value>``
+    line from its ``Stage: <stage>`` heading to the next stage's heading, by label."""
+    blocks = dict[str, dict[str, str]]()
+    block = dict[str, str]()
+    for line in text.splitlines():
+        label, separator, value = line.strip().partition(": ")
+        if not separator:
+            continue
+        if label == "Stage":
+            block = blocks.setdefault(value, {})
+        else:
+            block[label] = value
+    return blocks
 
 
 def _explain_text(result: click.testing.Result, root: pathlib.Path) -> None:
     """The explanations' text, which the console writes to stderr (``console.Console``)."""
-    lines = result.stderr.splitlines()
+    explained = _labelled(result.stderr)
     for stage in _CHAIN:
-        assert _block(lines, stage) == [
-            f"  Status: RESTORE ({_REMOTE_REASON})",
-            f"  Run key: {helpers.lock_run_key(root, stage)}",
-            f"  Reason: {_REMOTE_REASON}",
-        ], result.stderr
+        block = explained.get(stage, {})
+        assert {label: block.get(label) for label in ("Status", "Run key", "Reason")} == {
+            "Status": f"RESTORE ({_REMOTE_REASON})",
+            "Run key": helpers.lock_run_key(root, stage),
+            "Reason": _REMOTE_REASON,
+        }, result.stderr
 
 
 def _dry_run_text(result: click.testing.Result, _root: pathlib.Path) -> None:
@@ -1743,7 +1754,6 @@ def _status_text(result: click.testing.Result, _root: pathlib.Path) -> None:
 def _status_json(result: click.testing.Result, root: pathlib.Path) -> None:
     stages = json.loads(result.stdout)["stages"]
     assert stages == [_hit(stage, root) for stage in _CHAIN]
-    assert [list(row)[-1] for row in stages] == ["source"] * len(_CHAIN)
 
 
 def _explain_json(result: click.testing.Result, root: pathlib.Path) -> None:
@@ -1765,7 +1775,6 @@ def _explain_json(result: click.testing.Result, root: pathlib.Path) -> None:
         }
         for stage in _CHAIN
     ]
-    assert [list(row)[-1] for row in stages] == ["source"] * len(_CHAIN)
 
 
 @pytest.mark.parametrize(

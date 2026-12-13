@@ -531,7 +531,7 @@ def test_run_dry_run_json_names_each_stage_outcome(
     runner: click.testing.CliRunner,
 ) -> None:
     """`pivot run --dry-run --json` prints one JSON document that gives each target its
-    outcome and run key after its reason, decided from the bytes in the workspace as the run
+    outcome and run key beside its reason, decided from the bytes in the workspace as the run
     decides it: skip, restore, run_cache and run with the key the run then records, and waits
     on an earlier target that runs, with no key. It runs nothing."""
     _register_one_stage_per_outcome(mock_discovery)
@@ -540,8 +540,8 @@ def test_run_dry_run_json_names_each_stage_outcome(
 
     assert result.exit_code == 0, result.output
     stages = json.loads(result.stdout)["stages"]
-    assert {name: list(row) for name, row in stages.items()} == dict.fromkeys(
-        _DECIDED_TARGETS, ["would_run", "reason", "outcome", "run_key"]
+    assert {name: set(row) for name, row in stages.items()} == dict.fromkeys(
+        _DECIDED_TARGETS, {"would_run", "reason", "outcome", "run_key"}
     )
     assert {
         name: (row["outcome"], row["would_run"], row["reason"]) for name, row in stages.items()

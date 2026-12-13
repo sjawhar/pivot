@@ -3251,11 +3251,6 @@ async def test_a_freed_worker_starts_a_later_stage_past_one_waiting_for_its_reso
     gpu_second runs once gpu_first has returned."""
     pipeline = _helper_gpu_pipeline(tmp_path, monkeypatch)
     names = [_HELPER_GPU_FIRST, _HELPER_FIRST, _HELPER_GPU_SECOND, _HELPER_LATE]
-    monkeypatch.setattr(
-        settle,
-        "settle_stage",
-        _HelperSettles({name: functools.partial(_helper_settled_run, name) for name in names}),
-    )
     gpu_future = concurrent.futures.Future[types.StageResult]()
     first_future = concurrent.futures.Future[types.StageResult]()
     pool = _HelperRunPool(futures={_HELPER_GPU_FIRST: gpu_future, _HELPER_FIRST: first_future})
@@ -3301,23 +3296,27 @@ async def test_a_freed_worker_starts_a_later_stage_past_one_waiting_for_its_reso
 
 @pytest.mark.anyio
 async def test_a_stage_that_runs_after_a_settle_is_collected_and_its_output_drained(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
 ) -> None:
-    """No worker runs while the run settles first; when first's settle says run, the pool
-    starts, the output drain starts after it, and the run collects the worker's result and
-    the line its stage printed. other is cached in the coordinator."""
+    """Real settles send first (no lock) to the pool and cache other (matching lock and output).
+    The pool must start only after the run decision. Its modeled result and sentinel output
+    prove collection and draining, not real worker execution."""
     pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
-    monkeypatch.setattr(
-        settle,
-        "settle_stage",
-        _HelperSettles(
+    _helper_current_lock(tmp_path, pipeline, _HELPER_OTHER)
+    settles = mocker.spy(settle, "settle_stage")
+    settled_at_start = list[dict[str, types.DecisionOutcome]]()
+
+    async def _note_the_settles() -> None:
+        settled_at_start.append(
             {
-                _HELPER_FIRST: functools.partial(_helper_settled_run, _HELPER_FIRST),
-                _HELPER_OTHER: functools.partial(_helper_settled_cached, _HELPER_OTHER),
+                settled.decision.explanation["stage_name"]: settled.decision.outcome
+                for settled in settles.spy_return_list
             }
-        ),
+        )
+
+    pool = _HelperRunPool(
+        lines={_HELPER_FIRST: ["printed by the stage"]}, on_start=_note_the_settles
     )
-    pool = _HelperRunPool(lines={_HELPER_FIRST: ["printed by the stage"]})
     monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
 
     async with Engine(pipeline=pipeline) as engine:
@@ -3329,6 +3328,9 @@ async def test_a_stage_that_runs_after_a_settle_is_collected_and_its_output_drai
                 results = await _helper_orchestrate(engine, tmp_path)
                 await events.close()
 
+    assert [settled.get(_HELPER_FIRST) for settled in settled_at_start] == ["run"], (
+        "the pool started before first's settle said run"
+    )
     assert _helper_statuses(results) == {
         _HELPER_FIRST: (StageStatus.RAN, "worker completed"),
         _HELPER_OTHER: (StageStatus.CACHED, "unchanged"),

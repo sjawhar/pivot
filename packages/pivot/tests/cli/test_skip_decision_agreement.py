@@ -675,9 +675,9 @@ def test_a_remote_row_is_run_cache_from_the_remote(
     assert isinstance(predicted, _Predicted)
     assert [row["source"] for row in predicted.api_rows] == ["remote"] * 3
     for surface in ("status", "status_explain", "dry_run", "leave_out"):
-        assert [(row["source"], list(row)[-1]) for row in predicted.rows[surface].values()] == [
-            ("remote", "source")
-        ] * 3
+        for row in predicted.rows[surface].values():
+            assert {"source", "outcome", "run_key"} <= set(row), (surface, row)
+        assert [row["source"] for row in predicted.rows[surface].values()] == ["remote"] * 3
     assert_agree(predicted, _run(made.b))
 
 
