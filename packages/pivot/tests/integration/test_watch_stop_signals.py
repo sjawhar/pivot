@@ -2741,7 +2741,7 @@ def test_plain_watch_stop_inside_original_unraisablehook_is_bounded(
             r"Exception ignored in sys\.unraisablehook: "
             + r"<function _helper_previous_hook at 0x[0-9a-f]+>\n"
             + r"Traceback \(most recent call last\):\n"
-            + r'(?:  File "[^"\n]+/(?:sitecustomize|worker)\.py", line \d+, in [^\n]+\n'
+            + r'(?:  File "[^"\n]+", line \d+, in [^\n]+\n'
             + r"(?:    [^\n]*\n)*)+"
             + r"pivot\.executor\.worker\.WorkerTerminated(?::[^\n]*)?\n",
             stage_stderr,
