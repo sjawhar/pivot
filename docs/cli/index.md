@@ -212,6 +212,8 @@ even when its own sidecar is corrupt, unreadable, a dangling symlink or another 
 discovery never parses the payload as metadata. `checkout`, `push`, `fetch` and `pull` accept
 either `old.pvt` or `old.pvt.pvt`; `update` accepts both for an import. Without its own sidecar,
 these commands remove one `.pvt` suffix to find the data path.
+If appending another `.pvt` would exceed a filesystem name or path limit, a valid
+tracking sidecar still resolves to the file it tracks.
 A `.pvt` member listed by a tracked directory or stage output is also data, not a tracking
 sidecar. Ownership checks still refuse to overwrite a user's sidecar.
 A valid `.pvt` is skipped, with

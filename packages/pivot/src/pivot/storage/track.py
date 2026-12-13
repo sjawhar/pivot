@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import fcntl
 import functools
 import logging
@@ -328,7 +329,10 @@ def data_path_for(path: pathlib.Path) -> pathlib.Path:
         return path
     try:
         get_pvt_path(path).lstat()
-    except (FileNotFoundError, NotADirectoryError):
+    except OSError as e:
+        # Another suffix can exceed a filesystem limit on an otherwise valid sidecar.
+        if e.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG):
+            raise
         return get_data_path(path)
     return path
 

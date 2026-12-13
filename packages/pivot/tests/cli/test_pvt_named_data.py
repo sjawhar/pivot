@@ -4,14 +4,15 @@ import json
 import os
 import pathlib
 import shutil
+import subprocess
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import boto3
 import pytest
 import yaml
 
-from pivot import cli
-from pivot.remote import keys
+from pivot import cli, discovery
+from pivot.remote import keys, sync
 from pivot.storage import cache, state, track
 from tests.cli import gc_project
 
@@ -60,6 +61,40 @@ def _helper_committed_stage(runner: click.testing.CliRunner, root: pathlib.Path)
     output.write_text("stage output")
     _helper_ok(runner, "commit", "demo/alive")
     return output
+
+
+def _helper_name_boundary_file(
+    runner: click.testing.CliRunner, root: pathlib.Path, shortfall: int, suffix: str
+) -> pathlib.Path:
+    name_max = os.pathconf(root, "PC_NAME_MAX")
+    name = "L" * (name_max - shortfall - len(os.fsencode(suffix))) + suffix
+    assert len(os.fsencode(name)) == name_max - shortfall
+    data = root / name
+    data.write_text(_PAYLOAD)
+    _helper_ok(runner, "track", name)
+    return data
+
+
+def _helper_path_boundary_file(root: pathlib.Path, probe_delta: int) -> pathlib.Path:
+    name_max = os.pathconf(root, "PC_NAME_MAX")
+    path_max = os.pathconf(root, "PC_PATH_MAX")
+    # `getconf PATH_MAX .` counts the terminating NUL, unlike the encoded path length.
+    probe_suffix_bytes = len(os.fsencode(".pvt.pvt"))
+    name = "L" * (name_max - probe_suffix_bytes)
+    parent = root
+    remaining = path_max + probe_delta - len(os.fsencode(root / name)) - probe_suffix_bytes
+    assert remaining > 1
+    while remaining > name_max + 1:
+        length = min(name_max, remaining - 3)
+        parent /= "d" * length
+        parent.mkdir()
+        remaining -= length + 1
+    parent /= "d" * (remaining - 1)
+    parent.mkdir()
+    data = parent / name
+    assert len(os.fsencode(str(data) + ".pvt.pvt")) == path_max + probe_delta
+    assert len(os.fsencode(str(data) + ".pvt")) < path_max
+    return data
 
 
 @pytest.mark.parametrize(
@@ -205,13 +240,10 @@ def test_dangling_own_sidecar_skips_payload_and_keeps_all_gc_objects(
     assert sidecar.is_symlink() and not sidecar.exists()
 
 
-@pytest.mark.parametrize("name", ["junk.pvt", "x.pvt"], ids=["junk", "true-sidecar"])
-def test_corrupt_sidecar_without_own_sidecar_still_warns_and_refuses(
-    runner: click.testing.CliRunner,
-    pipeline_dir: pathlib.Path,
-    name: str,
+def test_junk_sidecar_without_own_sidecar_still_warns_and_refuses(
+    runner: click.testing.CliRunner, pipeline_dir: pathlib.Path
 ) -> None:
-    sidecar = pipeline_dir / name
+    sidecar = pipeline_dir / "junk.pvt"
     sidecar.write_text(_PAYLOAD)
 
     status = _helper_ok(runner, "status", "--tracked-only", "--json")
@@ -222,6 +254,33 @@ def test_corrupt_sidecar_without_own_sidecar_still_warns_and_refuses(
     assert f"Skipping {sidecar}:" in status.output
     assert sidecar.read_text() == _PAYLOAD
     assert not sidecar.with_suffix("").exists()
+
+
+def test_corrupt_sidecar_without_own_sidecar_still_warns_and_refuses(
+    runner: click.testing.CliRunner, pipeline_dir: pathlib.Path
+) -> None:
+    data = pipeline_dir / "x"
+    data.write_text("ordinary payload")
+    _helper_ok(runner, "track", "x")
+    sidecar = pipeline_dir / "x.pvt"
+    recorded = track.read_pvt_file(sidecar)
+    assert recorded is not None
+    object_path = cache.get_cache_path(
+        pipeline_dir / ".pivot" / "cache" / "files", recorded["hash"]
+    )
+    assert object_path.read_bytes() == b"ordinary payload"
+    sidecar.write_text(_PAYLOAD)
+
+    status = _helper_ok(runner, "status", "--tracked-only", "--json")
+    result = runner.invoke(cli.cli, ["checkout", "--all", "--force"])
+
+    assert json.loads(status.stdout)["tracked_files"] == []
+    assert f"Skipping {sidecar}:" in status.output
+    assert result.exit_code == 1, result.output
+    assert str(sidecar) in result.output
+    assert sidecar.read_text() == _PAYLOAD
+    assert data.read_bytes() == b"ordinary payload"
+    assert object_path.read_bytes() == b"ordinary payload"
 
 
 def test_unreadable_true_sidecar_still_warns_and_refuses(
@@ -373,3 +432,354 @@ def test_pvt_named_tracked_target_does_not_push_another_stages_row(
     }
     assert output.read_text() == "stage output"
     assert data.read_text() == _PAYLOAD
+
+
+@pytest.mark.parametrize(
+    "shortfall",
+    [pytest.param(9, id="probe-name-max-minus-one"), pytest.param(8, id="probe-name-max")],
+)
+def test_name_boundary_missing_own_probe_preserves_discovery_and_checkout(
+    runner: click.testing.CliRunner, pipeline_dir: pathlib.Path, shortfall: int
+) -> None:
+    data = _helper_name_boundary_file(runner, pipeline_dir, shortfall, "")
+    sidecar = track.get_pvt_path(data)
+    recorded = sidecar.read_bytes()
+    data.unlink()
+
+    status = _helper_ok(runner, "status", "--tracked-only", "--json")
+    assert [row["path"] for row in json.loads(status.stdout)["tracked_files"]] == [data.name]
+    _helper_ok(runner, "checkout")
+
+    assert data.read_text() == _PAYLOAD
+    assert sidecar.read_bytes() == recorded
+
+
+@pytest.mark.parametrize(
+    "shortfall",
+    [pytest.param(7, id="name-max-minus-seven"), pytest.param(4, id="name-max-minus-four")],
+)
+@pytest.mark.parametrize("suffix", ["", ".pvt"], ids=["ordinary", "pvt-named"])
+@pytest.mark.parametrize("target_suffix", ["", ".pvt"], ids=["data-target", "sidecar-target"])
+def test_name_boundary_overlong_own_probe_preserves_discovery_and_checkout(
+    runner: click.testing.CliRunner,
+    pipeline_dir: pathlib.Path,
+    shortfall: int,
+    suffix: str,
+    target_suffix: str,
+) -> None:
+    data = _helper_name_boundary_file(runner, pipeline_dir, shortfall, suffix)
+    sidecar = track.get_pvt_path(data)
+    recorded = sidecar.read_bytes()
+    data.unlink()
+
+    status = _helper_ok(runner, "status", "--tracked-only", "--json")
+    assert [row["path"] for row in json.loads(status.stdout)["tracked_files"]] == [data.name]
+    _helper_ok(runner, "checkout", data.name + target_suffix)
+
+    assert data.read_text() == _PAYLOAD
+    assert sidecar.read_bytes() == recorded
+
+
+def test_long_data_name_whose_own_sidecar_name_is_too_long_stays_discoverable(
+    runner: click.testing.CliRunner, pipeline_dir: pathlib.Path
+) -> None:
+    name = "L" * 250
+    data = pipeline_dir / name
+    data.write_text("long name data")
+    _helper_ok(runner, "track", name)
+    data.unlink()
+    _helper_ok(runner, "status", "--tracked-only", "--json")
+    _helper_ok(runner, "checkout")
+    assert data.read_text() == "long name data"
+
+
+@pytest.mark.parametrize(
+    ("shortfall", "suffix"),
+    [pytest.param(7, "", id="ordinary"), pytest.param(4, ".pvt", id="pvt-named")],
+)
+def test_name_boundary_gc_keeps_live_object_and_restorable_payload(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    shortfall: int,
+    suffix: str,
+) -> None:
+    workspace = gc_project.internal_workspace(tmp_path, monkeypatch)
+    root = workspace["root"]
+    data = _helper_name_boundary_file(runner, root, shortfall, suffix)
+    recorded = track.read_pvt_file(track.get_pvt_path(data))
+    assert recorded is not None
+    live = recorded["hash"]
+    object_path = cache.get_cache_path(workspace["object_root"], live)
+    data.unlink()
+    garbage = gc_project.publish(workspace, "garbage")
+
+    _helper_ok(runner, "gc", "--dry-run", "--grace-hours", "0")
+    assert gc_project.keys(workspace) == {live, garbage}
+    _helper_ok(runner, "gc", "--yes", "--grace-hours", "0")
+
+    assert gc_project.keys(workspace) == {live}
+    assert object_path.read_text() == _PAYLOAD
+    _helper_ok(runner, "checkout", data.name)
+    assert data.read_text() == _PAYLOAD
+
+
+@pytest.mark.parametrize("target_suffix", ["", ".pvt"], ids=["data-target", "sidecar-target"])
+def test_name_boundary_remote_commands_transfer_selected_object(
+    runner: click.testing.CliRunner,
+    pipeline_dir: pathlib.Path,
+    moto_s3_bucket: str,
+    target_suffix: str,
+) -> None:
+    (pipeline_dir / ".pivot" / "config.yaml").write_text(
+        yaml.safe_dump({"remotes": {"origin": f"s3://{moto_s3_bucket}/cache"}})
+    )
+    data = _helper_name_boundary_file(runner, pipeline_dir, 4, ".pvt")
+    recorded = track.read_pvt_file(track.get_pvt_path(data))
+    assert recorded is not None
+    object_path = cache.get_cache_path(
+        pipeline_dir / ".pivot" / "cache" / "files", recorded["hash"]
+    )
+    target = data.name + target_suffix
+
+    _helper_ok(runner, "push", target)
+    data.unlink()
+    object_path.unlink()
+    _helper_ok(runner, "fetch", target)
+    assert object_path.read_text() == _PAYLOAD
+    assert not data.exists()
+    object_path.unlink()
+    _helper_ok(runner, "pull", target)
+
+    assert data.read_text() == _PAYLOAD
+
+
+def test_name_boundary_remote_object_selector_accepts_true_sidecar(
+    runner: click.testing.CliRunner, pipeline_dir: pathlib.Path
+) -> None:
+    data = _helper_name_boundary_file(runner, pipeline_dir, 4, ".pvt")
+    sidecar = track.get_pvt_path(data)
+    recorded = track.read_pvt_file(sidecar)
+    assert recorded is not None
+
+    selected = sync.get_target_hashes([str(sidecar)], pipeline_dir / ".pivot")
+
+    assert selected == {recorded["hash"]}
+    assert data.read_text() == _PAYLOAD
+
+
+def test_name_boundary_remote_row_selector_selects_the_producing_stage(
+    runner: click.testing.CliRunner, pipeline_dir: pathlib.Path
+) -> None:
+    key = "S" * (os.pathconf(pipeline_dir, "PC_NAME_MAX") - len(os.fsencode(".txt.pvt")))
+    (pipeline_dir / "pipeline.py").write_text(
+        f"""\
+from typing import TypedDict
+
+from pivot import Pipeline, stage
+
+
+class Outputs(TypedDict):
+    {key}: str
+
+
+@stage
+def alive() -> Outputs:
+    return {{"{key}": "stage output"}}
+
+
+with Pipeline("demo") as pipeline:
+    alive()
+"""
+    )
+    output = pipeline_dir / "data" / "demo" / "alive" / f"{key}.txt"
+    output.parent.mkdir(parents=True)
+    output.write_text("stage output")
+    _helper_ok(runner, "commit", "demo/alive")
+    pipeline = discovery.discover_pipeline(pipeline_dir)
+    assert pipeline is not None
+    stages = {stage: pipeline.get_stage(stage) for stage in pipeline.list_stages()}
+    with state.StateDB(pipeline_dir / ".pivot", readonly=True) as db:
+        assert len(db.list_run_cache_rows()) == 1
+
+    assert sync.target_row_stages([str(output) + ".pvt"], stages) == ["demo/alive"]
+    assert output.read_text() == "stage output"
+
+
+def test_name_boundary_update_without_imports_preserves_tracked_data(
+    runner: click.testing.CliRunner, pipeline_dir: pathlib.Path
+) -> None:
+    data = _helper_name_boundary_file(runner, pipeline_dir, 4, ".pvt")
+    sidecar = track.get_pvt_path(data)
+    recorded = sidecar.read_bytes()
+
+    _helper_ok(runner, "update")
+
+    assert data.read_text() == _PAYLOAD
+    assert sidecar.read_bytes() == recorded
+
+
+def test_name_boundary_update_refuses_non_import_true_sidecar(
+    runner: click.testing.CliRunner, pipeline_dir: pathlib.Path
+) -> None:
+    data = _helper_name_boundary_file(runner, pipeline_dir, 4, ".pvt")
+    sidecar = track.get_pvt_path(data)
+    recorded = sidecar.read_bytes()
+
+    result = runner.invoke(cli.cli, ["update", sidecar.name])
+
+    assert result.exit_code == 1, result.output
+    assert "Not an import" in result.stderr
+    assert str(sidecar) in result.stderr
+    assert data.read_text() == _PAYLOAD
+    assert sidecar.read_bytes() == recorded
+
+
+@pytest.mark.parametrize(
+    "probe_delta",
+    [
+        pytest.param(-1, id="probe-path-max-minus-one"),
+        pytest.param(0, id="probe-path-max"),
+        pytest.param(1, id="probe-path-max-plus-one"),
+    ],
+)
+def test_path_boundary_preserves_discovery_and_checkout(
+    runner: click.testing.CliRunner, pipeline_dir: pathlib.Path, probe_delta: int
+) -> None:
+    data = _helper_path_boundary_file(pipeline_dir, probe_delta)
+    data.write_text(_PAYLOAD)
+    relative = str(data.relative_to(pipeline_dir))
+    _helper_ok(runner, "track", relative)
+    sidecar = track.get_pvt_path(data)
+    recorded = sidecar.read_bytes()
+    data.unlink()
+
+    status = _helper_ok(runner, "status", "--tracked-only", "--json")
+    assert [row["path"] for row in json.loads(status.stdout)["tracked_files"]] == [relative]
+    _helper_ok(runner, "checkout", relative + ".pvt")
+
+    assert data.read_text() == _PAYLOAD
+    assert sidecar.read_bytes() == recorded
+
+
+@pytest.mark.parametrize(
+    "probe_delta",
+    [
+        pytest.param(-1, id="probe-path-max-minus-one"),
+        pytest.param(0, id="probe-path-max"),
+        pytest.param(1, id="probe-path-max-plus-one"),
+    ],
+)
+def test_path_boundary_gc_keeps_live_object_and_restorable_payload(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    probe_delta: int,
+) -> None:
+    workspace = gc_project.internal_workspace(tmp_path, monkeypatch)
+    root = workspace["root"]
+    data = _helper_path_boundary_file(root, probe_delta)
+    data.write_text(_PAYLOAD)
+    relative = str(data.relative_to(root))
+    _helper_ok(runner, "track", relative)
+    recorded = track.read_pvt_file(track.get_pvt_path(data))
+    assert recorded is not None
+    live = recorded["hash"]
+    object_path = cache.get_cache_path(workspace["object_root"], live)
+    data.unlink()
+    garbage = gc_project.publish(workspace, "garbage")
+
+    _helper_ok(runner, "gc", "--dry-run", "--grace-hours", "0")
+    assert gc_project.keys(workspace) == {live, garbage}
+    _helper_ok(runner, "gc", "--yes", "--grace-hours", "0")
+
+    assert gc_project.keys(workspace) == {live}
+    assert object_path.read_text() == _PAYLOAD
+    _helper_ok(runner, "checkout", relative + ".pvt")
+    assert data.read_text() == _PAYLOAD
+
+
+def test_own_probe_permission_error_is_not_treated_as_missing(
+    pipeline_dir: pathlib.Path,
+) -> None:
+    assert os.geteuid() != 0, "Permission-boundary coverage requires a non-root process"
+    locked = pipeline_dir / "locked"
+    locked.mkdir()
+    data = locked / "data.pvt"
+    data.write_text(_PAYLOAD)
+    sidecar = locked / "data.pvt.pvt"
+    sidecar.write_text("record")
+    locked.chmod(0o600)
+    try:
+        with pytest.raises(PermissionError):
+            sidecar.lstat()
+
+        with pytest.raises(PermissionError):
+            track.data_path_for(data)
+    finally:
+        locked.chmod(0o700)
+
+    assert data.read_text() == _PAYLOAD
+    assert sidecar.read_text() == "record"
+
+
+def test_name_boundary_update_selects_valid_import_true_sidecar(
+    runner: click.testing.CliRunner,
+    pipeline_dir: pathlib.Path,
+    git_repo: tuple[pathlib.Path, Callable[[str], str]],
+    moto_s3_bucket: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    source, commit = git_repo
+    (pipeline_dir / ".pivot" / "config.yaml").write_text(
+        yaml.safe_dump({"remotes": {"origin": f"s3://{moto_s3_bucket}/cache"}})
+    )
+    _helper_committed_stage(runner, source)
+    _helper_ok(runner, "push", "demo/alive")
+    commit("source output")
+    subprocess.run(
+        ["git", "config", "uploadArchive.allowUnreachable", "true"],
+        cwd=source,
+        check=True,
+        capture_output=True,
+    )
+    workspace = gc_project.internal_workspace(tmp_path_factory.mktemp("long-import"), monkeypatch)
+    root = workspace["root"]
+    name_max = os.pathconf(root, "PC_NAME_MAX")
+    name = "I" * (name_max - len(os.fsencode(".pvt.pvt"))) + ".pvt"
+    data = root / name
+    # Import's temporary payload name is longer than its destination.
+    _helper_ok(runner, "import", str(source), "demo/alive", "--rev", "HEAD", "--out", "imported")
+    imported = root / "imported"
+    imported_sidecar = track.get_pvt_path(imported)
+    import_record = track.read_pvt_file(imported_sidecar)
+    assert import_record is not None
+    imported.rename(data)
+    import_record["path"] = name
+    sidecar = track.get_pvt_path(data)
+    sidecar.write_text(yaml.safe_dump(import_record))
+    imported_sidecar.unlink()
+    recorded = sidecar.read_bytes()
+    assert data.read_text() == "stage output"
+
+    updated = _helper_ok(runner, "update", "--dry-run", sidecar.name)
+
+    assert "Up to date" in updated.stdout
+    assert str(sidecar) in updated.stdout
+    assert data.read_text() == "stage output"
+    assert sidecar.read_bytes() == recorded
+
+
+def test_own_probe_below_regular_file_keeps_unknown_target_failure(
+    runner: click.testing.CliRunner, pipeline_dir: pathlib.Path
+) -> None:
+    blocker = pipeline_dir / "blocker"
+    blocker.write_text("not a directory")
+
+    result = runner.invoke(cli.cli, ["checkout", "blocker/data.pvt"])
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit)
+    assert "'blocker/data'" in result.output
+    assert blocker.read_text() == "not a directory"
