@@ -111,11 +111,13 @@ In watch mode (`pivot repro --watch --tui`, `pivot repro --watch --serve --tui`)
 Both apps use the shared `PivotHeader` to keep Textual's deferred title callbacks
 from querying widgets after application shutdown or Header removal. Textual can cancel
 composition after the Header has mounted but before the App mounts; its queued initial
-title callbacks can then run after shutdown removes the Header's children. A running App
-can also remove its Header before an already queued title callback runs. The callback checks
-`app.is_running` and the Header's attachment before the lookup, with no intervening await.
-A missing title in an attached Header while the App is running still raises `NoMatches`;
-only Textual's existing benign `NoScreen` case is ignored.
+title callbacks can then run after shutdown removes the Header's children. Initial callbacks
+run on the watched App/Screen pumps, not the Header's pump, so they can also run during
+Header removal after its pump and title child have stopped but before the Header detaches.
+The callback checks `app.is_running`, the Header's own `is_running` and its attachment
+before the lookup, with no intervening await. A missing title in an attached Header while
+both pumps run still raises `NoMatches`; only Textual's existing benign `NoScreen` case
+is ignored.
 
 The Header keeps asynchronous callbacks and all four App/Screen title/subtitle watches.
 Its Mount handler prevents Textual from also registering the inherited, unguarded callbacks,

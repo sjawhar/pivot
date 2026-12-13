@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
-from typing import final, override
+from typing import cast, final, override
 
 import pytest
 import textual.app
@@ -201,8 +202,102 @@ async def test_live_header_missing_title_remains_an_error(
             app.title = "A live Header must report its missing title"
         assert queued, "The title change did not queue its watcher"
         await title.remove()
-        assert app.is_running and header.is_attached
+        assert app.is_running and header.is_running and header.is_attached
 
         for callback in queued:
             with pytest.raises(textual.css.query.NoMatches, match="HeaderTitle"):
                 await callback()
+
+
+type _HeaderState = tuple[bool, bool, bool, bool]
+
+
+@final
+class _InitiallyRemovingHeader(header_widget.PivotHeader):
+    def __init__(self) -> None:
+        super().__init__()
+        self.title_child: textual.widgets.Static | None = None
+        self.app_task: asyncio.Task[object] | None = None
+        self.unmounting = asyncio.Event()
+        self.release_unmount = asyncio.Event()
+        self.initial_callbacks = list[tuple[bool, _HeaderState]]()
+
+    def state(self) -> _HeaderState:
+        assert self.title_child is not None
+        app = cast("textual.app.App[object]", self.app)
+        return app.is_running, self.is_running, self.is_attached, self.title_child.is_attached
+
+    @override
+    async def _update_title(self) -> None:
+        if self.unmounting.is_set():
+            self.initial_callbacks.append((asyncio.current_task() is self.app_task, self.state()))
+        await super()._update_title()
+
+    async def on_unmount(self) -> None:
+        self.unmounting.set()
+        async with asyncio.timeout(10):
+            await self.release_unmount.wait()
+
+
+@final
+class _InitialHeaderRemovalApp(textual.app.App[None]):
+    def __init__(self) -> None:
+        super().__init__()
+        self.header = _InitiallyRemovingHeader()
+        self.initial_callbacks_drained = asyncio.Event()
+        self.removal_state: _HeaderState | None = None
+
+    @override
+    def compose(self) -> textual.app.ComposeResult:
+        self.call_next(self._begin_removal)
+        yield self.header
+        yield textual.widgets.Static("Waiting for initial callbacks", id="status")
+
+    async def _begin_removal(self) -> None:
+        self.header.title_child = self.header.query_one("HeaderTitle", textual.widgets.Static)
+        self.header.app_task = asyncio.current_task()
+        # Release the Unmount barrier before remove() queues its completion wait on this pump.
+        self.call_next(self._after_initial_callbacks)
+        self.header.remove()
+        async with asyncio.timeout(10):
+            await self.header.unmounting.wait()
+        self.removal_state = self.header.state()
+        self.title = "The App title changes while its Header is stopping"
+
+    def _after_initial_callbacks(self) -> None:
+        try:
+            self.query_one("#status", textual.widgets.Static).update("Initial callbacks completed")
+        finally:
+            self.header.release_unmount.set()
+            self.initial_callbacks_drained.set()
+
+
+@pytest.mark.asyncio
+async def test_initial_title_callbacks_skip_a_stopped_but_attached_header() -> None:
+    app = _InitialHeaderRemovalApp()
+    app.title = "Initial title"
+    try:
+        async with app.run_test() as pilot:
+            async with asyncio.timeout(10):
+                await app.initial_callbacks_drained.wait()
+            await pilot.pause()
+
+            stopped_header = (True, False, True, False)
+            assert app.removal_state == stopped_header, "The partial-removal window was not reached"
+            assert app.header.initial_callbacks == [
+                (True, stopped_header),
+                (True, stopped_header),
+            ], "Both natural initial App-owned title callbacks must run in the witnessed window"
+            assert app.header.title_child is not None
+            assert str(app.header.title_child.content) == "Initial title"
+            assert app.title == "The App title changes while its Header is stopping"
+            assert not app.header.is_attached
+            assert str(app.query_one("#status", textual.widgets.Static).content) == (
+                "Initial callbacks completed"
+            )
+            assert app.is_running
+            app.title = "The App still responds after Header removal"
+            await pilot.pause()
+            assert app.title == "The App still responds after Header removal"
+    finally:
+        app.header.release_unmount.set()

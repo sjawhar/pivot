@@ -11,7 +11,7 @@ import textual.widgets
 
 
 class PivotHeader(textual.widgets.Header):
-    """Render titles while the App is running and the Header is attached."""
+    """Render titles while the App and Header pumps run and the Header is attached."""
 
     @override
     def _on_mount(self, _: textual.events.Mount) -> None:
@@ -26,7 +26,7 @@ class PivotHeader(textual.widgets.Header):
 
     async def _update_title(self) -> None:
         app = cast("textual.app.App[object]", self.app)
-        if not app.is_running or not self.is_attached:
+        if not app.is_running or not self.is_running or not self.is_attached:
             return
         with contextlib.suppress(textual.dom.NoScreen):
             self.query_one("HeaderTitle", textual.widgets.Static).update(self.format_title())
