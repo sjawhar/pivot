@@ -1006,6 +1006,36 @@ def test_a_value_change_under_a_shared_key_reruns_the_stage(
         assert not _helper_value_keys(after)
 
 
+def test_a_code_change_without_values_reruns_the_stage(tmp_path: pathlib.Path) -> None:
+    # A later-sorting alias keeps the edited definition out of the ordinary code entry.
+    case = _Case(
+        before=_CASES["row3-second-body"]["before"]
+        .replace("def _helper(x=2):", "def _helper(x=1):")
+        .replace("_FIRST", "_saved"),
+        after=_helper_after(_CASES["row3-second-body"])
+        .replace("def _helper(x=2):", "def _helper(x=1):")
+        .replace("_FIRST", "_saved"),
+        initial_output="1:1",
+        expected_after="1:21",
+    )
+    root = _helper_project(tmp_path, case)
+    initial = _helper_repro(tmp_path, case)
+    assert helpers.stage_statuses(initial) == {"probe/result": "ran"}, initial
+    assert _helper_output(root, case) == case.get("initial_output")
+    before = _helper_manifest(root)
+    assert not _helper_value_keys(before)
+    _helper_write_side(tmp_path, case, "after")
+    changed = _helper_repro(tmp_path, case)
+    assert helpers.stage_statuses(changed) == {"probe/result": "ran"}, changed
+    assert _helper_output(root, case) == case.get("expected_after")
+    after = _helper_manifest(root)
+    assert after != before, "The edit must change the lock, not merely force execution"
+    assert not _helper_value_keys(after)
+    assert {key: value for key, value in before.items() if not key.startswith("owner:")} == {
+        key: value for key, value in after.items() if not key.startswith("owner:")
+    }
+
+
 @pytest.mark.parametrize(
     "case_id",
     [

@@ -88,6 +88,8 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
 - **`test_owner_contributions.py`** - `owner:` lossless code contributions through facade collisions and manifest replay, natural staticmethod-lambda collisions beside ordinary owner-suffix keys, lossless owner module names, and nested loader owners with kind-named fields.
 - **`test_shared_key_values.py`** - Shared-key value changes, absence and equality transitions,
   producer-scope coverage, warm AST rows, manifest replay and the name-resolution gate.
+  Equal-default helpers also pin code-only `owner:` invalidation with no `values:` entry
+  and unchanged ordinary manifest entries.
   The schema-50 cutover rejects stale rows stored under 47, 48 and 49.
   Includes nested values, loaders, dataclass fields, schema and compatibility controls. D32
   checks owner-indexed `lr:INDEX:REF` replay for a held loader's same-named MRO bases: unchanged
