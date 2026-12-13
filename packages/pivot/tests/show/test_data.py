@@ -2400,3 +2400,68 @@ def test_format_diff_table_deep_value_refuses_naming_file() -> None:
         data.format_diff_table([result], OutputFormat.JSON)
     assert str(refused.value) == "Data file data/p/deep.json is nested too deep to format"
     deep_input_support.assert_no_generic_report(str(refused.value))
+
+
+def test_diff_keeps_shallow_value_error_quoting_depth_message(tmp_path: Path) -> None:
+    old = tmp_path / "old.jsonl"
+    new = tmp_path / "new.jsonl"
+    old.write_text('{"x":"2026-01-01"}\n')
+    header = {
+        "__pivot_dataframe_metadata__": {
+            "version": 1,
+            "columns": [{"name": "x", "dtype": "object"}],
+            "temporal_columns": {"x": {"kind": "Reached object decoding depth limit"}},
+        }
+    }
+    new.write_text(json.dumps(header) + '\n{"x":"2026-01-01"}\n')
+    with pytest.raises(
+        ValueError,
+        match="Unsupported DataFrameJSONL temporal metadata kind: 'Reached object decoding depth limit'",
+    ):
+        data.diff_data_files(
+            old,
+            new,
+            "data/p/make_data.jsonl",
+            data_format=DataFileFormat.JSONL,
+            change_type=ChangeType.MODIFIED,
+        )
+
+
+def test_diff_keeps_invalid_json_when_path_holds_depth_message(tmp_path: Path) -> None:
+    root = tmp_path / "Reached object decoding depth limit"
+    root.mkdir()
+    old = root / "old.jsonl"
+    new = root / "new.jsonl"
+    old.write_text('{"x":1}\n')
+    new.write_text("not-json\n")
+    with pytest.raises(ValueError, match="Invalid JSON at .*new.jsonl:1"):
+        data.diff_data_files(
+            old,
+            new,
+            "data/p/make_data.jsonl",
+            data_format=DataFileFormat.JSONL,
+            change_type=ChangeType.MODIFIED,
+        )
+
+
+def _helper_raise_pandas_three(*_args: object, **_kwargs: object) -> pandas.DataFrame:
+    raise ValueError("Reached object decoding depth limit at position 1027")
+
+
+def test_diff_refuses_pandas_three_depth_error_naming_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """pandas 3 adds " at position <n>" to its depth error; the refusal still names the file."""
+    monkeypatch.setattr(pandas, "read_json", _helper_raise_pandas_three)
+    old = tmp_path / "old.json"
+    new = tmp_path / "new.json"
+    old.write_text('[{"x":1}]')
+    new.write_text('[{"x":' + "[" * 15000 + "1" + "]" * 15000 + "}]")
+    with pytest.raises(data.DataError, match="^Data file data/p/make_data.json is nested too deep"):
+        data.diff_data_files(
+            old,
+            new,
+            "data/p/make_data.json",
+            data_format=DataFileFormat.JSON,
+            change_type=ChangeType.MODIFIED,
+        )

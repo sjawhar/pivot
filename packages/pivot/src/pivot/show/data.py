@@ -100,6 +100,7 @@ class _DeepDataError(DataError):
     """Internal marker so ``diff_data_files`` rewrites temp cache paths to ``path_display``."""
 
 
+# pandas 3 may append " at position <n>"; metadata or path errors can only quote the phrase later.
 _PANDAS_DEPTH_LIMIT_MESSAGE = "Reached object decoding depth limit"
 
 
@@ -175,18 +176,7 @@ def _read_jsonl(path: pathlib.Path, max_rows: int | None = None) -> pandas.DataF
                 except json.JSONDecodeError as e:
                     raise ValueError(f"Invalid JSON at {path}:{line_num}: {e}") from e
                 if line_num == 1 and loaders._parse_jsonl_header(record, path) is not None:  # pyright: ignore[reportPrivateUsage] - the loader's own header rule, without changing loaders.py
-                    try:
-                        return loaders.DataFrameJSONL().load(path, max_rows=max_rows)
-                    except RecursionError:
-                        raise _DeepDataError(
-                            f"Data file {path} is nested too deep to parse"
-                        ) from None
-                    except ValueError as e:
-                        if _PANDAS_DEPTH_LIMIT_MESSAGE in str(e):
-                            raise _DeepDataError(
-                                f"Data file {path} is nested too deep to parse"
-                            ) from None
-                        raise
+                    return loaders.DataFrameJSONL().load(path, max_rows=max_rows)
                 records.append(record)
                 if max_rows is not None and len(records) >= max_rows:
                     break
@@ -574,9 +564,19 @@ def diff_data_files(
             )
     except (_DeepDataError, RecursionError):
         raise DataError(f"Data file {path_display} is nested too deep to compare") from None
+
+
+def _diff_read[T](
+    read: Callable[[pathlib.Path, DataFileFormat], T],
+    path: pathlib.Path,
+    data_format: DataFileFormat,
+) -> T:
+    """Run one of the diff's reads of ``path``, refusing it when pandas finds it nested too deep."""
+    try:
+        return read(path, data_format)
     except ValueError as e:
-        if _PANDAS_DEPTH_LIMIT_MESSAGE in str(e):
-            raise DataError(f"Data file {path_display} is nested too deep to compare") from None
+        if str(e).startswith(_PANDAS_DEPTH_LIMIT_MESSAGE):
+            raise _DeepDataError(f"Data file {path} is nested too deep to parse") from None
         raise
 
 
@@ -591,8 +591,8 @@ def _diff_data_files_inner(
     max_rows: int = 10000,
 ) -> DataDiffResult:
     if old_path is None or new_path is None:
-        old_df = None if old_path is None else load_dataframe(old_path, data_format)
-        new_df = None if new_path is None else load_dataframe(new_path, data_format)
+        old_df = None if old_path is None else _diff_read(load_dataframe, old_path, data_format)
+        new_df = None if new_path is None else _diff_read(load_dataframe, new_path, data_format)
         schema_changes = list[SchemaChange]()
         if change_type == ChangeType.ADDED and new_df is not None:
             new_dtypes = {col: str(dtype) for col, dtype in new_df.dtypes.items()}
@@ -637,16 +637,16 @@ def _diff_data_files_inner(
 
     # For large files without key columns, return summary only without loading full data
     if total_size > _MAX_IN_MEMORY_SIZE and not key_columns:
-        old_dtypes = get_schema(old_path, data_format)
-        new_dtypes = get_schema(new_path, data_format)
+        old_dtypes = _diff_read(get_schema, old_path, data_format)
+        new_dtypes = _diff_read(get_schema, new_path, data_format)
         old_cols = list(old_dtypes.keys())
         new_cols = list(new_dtypes.keys())
         schema_changes = _diff_schema(old_cols, new_cols, old_dtypes, new_dtypes)
         return DataDiffResult(
             path=path_display,
             change_type=change_type,
-            old_rows=get_row_count(old_path, data_format),
-            new_rows=get_row_count(new_path, data_format),
+            old_rows=_diff_read(get_row_count, old_path, data_format),
+            new_rows=_diff_read(get_row_count, new_path, data_format),
             old_cols=old_cols,
             new_cols=new_cols,
             schema_changes=schema_changes,
@@ -657,8 +657,8 @@ def _diff_data_files_inner(
         )
 
     # Load dataframes for full comparison
-    old_df = load_dataframe(old_path, data_format)
-    new_df = load_dataframe(new_path, data_format)
+    old_df = _diff_read(load_dataframe, old_path, data_format)
+    new_df = _diff_read(load_dataframe, new_path, data_format)
 
     old_cols = [str(col) for col in old_df.columns]
     new_cols = [str(col) for col in new_df.columns]
@@ -899,35 +899,27 @@ def format_row_changes_table(
 ) -> str:
     """Format row changes as a table."""
     if output_format == OutputFormat.JSON:
-        try:
-            with gc_guard.pause_gc():
-                return display.to_json(row_changes, default=json_default, indent=2)
-        except RecursionError:
-            raise DataError("Data diff rows are nested too deep to format") from None
+        return display.to_json(row_changes, default=json_default, indent=2)
 
     if not row_changes:
         return "No row changes."
 
     # Build table rows
     rows = list[list[str]]()
-    try:
-        with gc_guard.pause_gc():
-            for change in row_changes:
-                change_char = STATUS_SYMBOLS[change["change_type"]]
-                row = [change_char, display.escape_control(str(change["key"]))]
+    for change in row_changes:
+        change_char = STATUS_SYMBOLS[change["change_type"]]
+        row = [change_char, display.escape_control(str(change["key"]))]
 
-                values = (
-                    change["new_values"]
-                    if change["change_type"] != ChangeType.REMOVED
-                    else change["old_values"]
-                )
-                if values:
-                    for col in columns:
-                        val = values.get(col, "")
-                        row.append(display.escape_control(str(val)) if val is not None else "")
-                rows.append(row)
-    except RecursionError:
-        raise DataError("Data diff rows are nested too deep to format") from None
+        values = (
+            change["new_values"]
+            if change["change_type"] != ChangeType.REMOVED
+            else change["old_values"]
+        )
+        if values:
+            for col in columns:
+                val = values.get(col, "")
+                row.append(display.escape_control(str(val)) if val is not None else "")
+        rows.append(row)
 
     headers = ["", "Key"] + [display.escape_control(col) for col in columns]
     tablefmt = "github" if output_format == "md" else "plain"

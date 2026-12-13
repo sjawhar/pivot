@@ -2802,6 +2802,7 @@ def _join_unowned(child: BaseProcess) -> bool:
     return True
 
 
+# pandas 3 may append " at position <n>"; metadata or path errors can only quote the phrase later.
 _PANDAS_DEPTH_LIMIT_MESSAGE = "Reached object decoding depth limit"
 
 
@@ -2824,7 +2825,7 @@ def _load_dep_from_path(ref: types.ArtifactRef, path: pathlib.Path) -> Any:
         except RecursionError:
             raise _deep_load_error(loader, member) from None
         except ValueError as exc:
-            if _PANDAS_DEPTH_LIMIT_MESSAGE in str(exc):
+            if str(exc).startswith(_PANDAS_DEPTH_LIMIT_MESSAGE):
                 raise _deep_load_error(loader, member) from None
             raise
         return values
@@ -2834,7 +2835,7 @@ def _load_dep_from_path(ref: types.ArtifactRef, path: pathlib.Path) -> Any:
     except RecursionError:
         raise _deep_load_error(loader, path) from None
     except ValueError as exc:
-        if _PANDAS_DEPTH_LIMIT_MESSAGE in str(exc):
+        if str(exc).startswith(_PANDAS_DEPTH_LIMIT_MESSAGE):
             raise _deep_load_error(loader, path) from None
         raise
 

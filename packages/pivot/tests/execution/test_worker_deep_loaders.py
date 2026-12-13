@@ -3,13 +3,13 @@ from __future__ import annotations
 import json
 import pickle
 import sys
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, cast, override
 
 import pandas
 import pytest
 import yaml
 
-from pivot import loaders, types
+from pivot import exceptions, loaders, types
 from pivot.executor import worker
 from pivot.storage import lock, store
 from pivot.types import StageStatus
@@ -340,18 +340,27 @@ def test_direct_headerless_boundary_keeps_loaded_value(tmp_path: pathlib.Path) -
     assert len(value) == 2
 
 
-def test_deep_directory_yaml_dep_fails_stage_without_traceback(
+@pytest.mark.parametrize(
+    ("kind", "depth", "loader", "extension"),
+    [
+        pytest.param("yaml", 490, loaders.YAML[Any](), "yaml", id="yaml"),
+        pytest.param("headerless", 1030, loaders.DataFrameJSONL(), "jsonl", id="pandas-jsonl"),
+    ],
+)
+def test_deep_directory_dep_fails_stage_without_traceback(
     tmp_path: pathlib.Path,
     worker_env: pathlib.Path,
     output_queue: mp.Queue[types.OutputMessage],
+    kind: str,
+    depth: int,
+    loader: Any,
+    extension: str,
 ) -> None:
-    member = tmp_path / "data" / "upstream" / "nested.yaml"
+    member = tmp_path / "data" / "upstream" / f"nested.{extension}"
     member.parent.mkdir(parents=True)
-    member.write_text(_helper_input_text("yaml", 490))
+    member.write_text(_helper_input_text(kind, depth))
     before = member.read_bytes()
-    ref = helpers.artifact_ref(
-        "upstream", tag=types.ArtifactTag.DIRECTORY, loader=loaders.YAML[Any]()
-    )
+    ref = helpers.artifact_ref("upstream", tag=types.ArtifactTag.DIRECTORY, loader=loader)
     info = helpers.worker_stage_info(
         _helper_consume,
         tmp_path,
@@ -364,8 +373,59 @@ def test_deep_directory_yaml_dep_fails_stage_without_traceback(
     result = worker.execute_stage(helpers.WORKER_STAGE, info, worker_env, output_queue)
 
     assert result["status"] == StageStatus.FAILED
-    assert result["reason"] == f"YAML file {member} is nested too deep to load"
+    assert result["reason"] == f"{type(loader).__name__} file {member} is nested too deep to load"
     deep_input_support.assert_no_generic_report(result["reason"])
     assert "display_reason" not in result
     assert member.read_bytes() == before
     _helper_assert_unwritten(tmp_path, helpers.worker_output_path(tmp_path))
+
+
+def _helper_unsupported_kind_jsonl(path: pathlib.Path) -> None:
+    """A shallow DataFrameJSONL file whose rejected temporal kind quotes pandas' depth message."""
+    header = {
+        "__pivot_dataframe_metadata__": {
+            "version": 1,
+            "columns": [{"name": "x", "dtype": "object"}],
+            "temporal_columns": {"x": {"kind": "Reached object decoding depth limit"}},
+        }
+    }
+    path.write_text(json.dumps(header) + '\n{"x":"2026-01-01"}\n')
+
+
+@pytest.mark.parametrize("directory", [False, True], ids=["file", "directory"])
+def test_shallow_dep_quoting_depth_message_keeps_its_value_error(
+    tmp_path: pathlib.Path, directory: bool
+) -> None:
+    root = tmp_path / "raw"
+    root.mkdir()
+    path = root / "raw.jsonl"
+    _helper_unsupported_kind_jsonl(path)
+    ref = helpers.artifact_ref(
+        "raw",
+        tag=types.ArtifactTag.DIRECTORY if directory else types.ArtifactTag.INPUT,
+        loader=loaders.DataFrameJSONL(),
+    )
+    with pytest.raises(
+        ValueError,
+        match="Unsupported DataFrameJSONL temporal metadata kind: 'Reached object decoding depth limit'",
+    ):
+        worker._load_dep_from_path(ref, root if directory else path)
+
+
+class _HelperPandasThreeLoader(loaders.Text):
+    """A loader that fails as pandas 3's ujson does on input nested too deep."""
+
+    @override
+    def load(self, path: pathlib.Path) -> str:
+        raise ValueError("Reached object decoding depth limit at position 1027")
+
+
+def test_pandas_three_depth_error_refuses_naming_file(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "raw.txt"
+    path.write_text("x")
+    ref = helpers.artifact_ref(
+        "raw", tag=types.ArtifactTag.INPUT, loader=_HelperPandasThreeLoader()
+    )
+    with pytest.raises(exceptions.LoaderError) as caught:
+        worker._load_dep_from_path(ref, path)
+    assert str(caught.value) == f"_HelperPandasThreeLoader file {path} is nested too deep to load"
