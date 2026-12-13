@@ -2045,7 +2045,7 @@ def _helper_cyclic_model() -> type[pydantic.BaseModel]:
 
 
 def _helper_schema_parts(model: type[pydantic.BaseModel]) -> object:
-    return fingerprint._compute_schema_parts(cast("Any", model)).refusals
+    return fingerprint._schema_hash(cast("Any", model))
 
 
 def _helper_prepare_w03(_path: pathlib.Path) -> _Call:
@@ -2053,8 +2053,13 @@ def _helper_prepare_w03(_path: pathlib.Path) -> _Call:
 
 
 def _helper_check_w03(outcome: _Outcome, _path: pathlib.Path) -> None:
-    expected = (None, ["Schema of 'W03Level99' is nested too deep to fingerprint"], "")
+    expected = (
+        fingerprint._DeepInputRefusal,
+        None,
+        "Schema of 'W03Level99' is nested too deep to fingerprint",
+    )
     assert outcome == expected, f"Deep schema refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
 
 
 def _helper_error_w03(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
@@ -2086,11 +2091,12 @@ def _helper_prepare_w03_serialized(_path: pathlib.Path) -> _Call:
 
 def _helper_check_w03_serialized(outcome: _Outcome, _path: pathlib.Path) -> None:
     expected = (
+        fingerprint._DeepInputRefusal,
         None,
-        ["Schema of '_HelperW03SerializedSchema' is nested too deep to fingerprint"],
-        "",
+        "Schema of '_HelperW03SerializedSchema' is nested too deep to fingerprint",
     )
     assert outcome == expected, f"Deep schema payload refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
 
 
 def _helper_error_w03_serialized(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:

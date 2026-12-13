@@ -368,9 +368,15 @@ def _stage_difference(
         ("closure values", first["cells"], again["cells"], _cell_values),
         ("default values", first["defaults"], again["defaults"], _default_values),
     )
+    first_func = fingerprint.unwrap(existing["func"])
+    again_func = fingerprint.unwrap(incoming["func"])
     for label, first_bound, again_bound, live_values in bound:
-        first_values = {name: json.dumps(value) for name, value in first_bound}
-        again_values = {name: json.dumps(value) for name, value in again_bound}
+        first_values = {
+            name: fingerprint.identity_text(first_func, value) for name, value in first_bound
+        }
+        again_values = {
+            name: fingerprint.identity_text(again_func, value) for name, value in again_bound
+        }
         if first_values != again_values:
             changed = sorted(
                 name for name in first_values if first_values[name] != again_values.get(name)
