@@ -2479,6 +2479,7 @@ def _index_identity_target(
 type _RelationCertificate = tuple[
     tuple[str, ...], int, tuple[tuple[tuple[int, int, int], ...], ...]
 ]
+type _RelationBlockFamily = tuple[tuple[int, ...], ...]
 
 
 class _RelationLeaf(typing.NamedTuple):
@@ -2578,11 +2579,120 @@ def _relation_automorphism(first: tuple[int, ...], second: tuple[int, ...]) -> t
     return tuple(permutation)
 
 
+def _relation_is_automorphism(
+    permutation: list[int],
+    local: list[str],
+    outgoing_counts: list[dict[tuple[int, int], int]],
+    root: int,
+) -> bool:
+    size = len(local)
+    if len(permutation) != size:
+        return False
+    seen = [False] * size
+    for image in permutation:
+        if not 0 <= image < size or seen[image]:
+            return False
+        seen[image] = True
+    if permutation[root] != root:
+        return False
+    for vertex, image in enumerate(permutation):
+        if local[vertex] != local[image]:
+            return False
+        row = outgoing_counts[vertex]
+        image_row = outgoing_counts[image]
+        if len(row) != len(image_row):
+            return False
+        for (label, target), amount in row.items():
+            if image_row.get((label, permutation[target])) != amount:
+                return False
+    return True
+
+
+def _relation_block_families(
+    local: list[str],
+    outgoing: list[list[tuple[int, int]]],
+    incoming: list[list[tuple[int, int]]],
+    counted: list[tuple[tuple[int, int, int], ...]],
+    colours: list[int],
+    root: int,
+) -> list[_RelationBlockFamily]:
+    sizes = [0] * (max(colours) + 1)
+    for colour in colours:
+        sizes[colour] += 1
+    remaining = [sizes[colour] > 1 for colour in colours]
+    buckets = dict[tuple[int, ...], list[tuple[int, ...]]]()
+    for start in range(len(local)):
+        if not remaining[start]:
+            continue
+        remaining[start] = False
+        component = [start]
+        cursor = 0
+        while cursor < len(component):
+            vertex = component[cursor]
+            cursor += 1
+            for row in (outgoing[vertex], incoming[vertex]):
+                for _, neighbour in row:
+                    if remaining[neighbour]:
+                        remaining[neighbour] = False
+                        component.append(neighbour)
+        block = tuple(vertex for _, vertex in sorted((colours[v], v) for v in component))
+        key = tuple(colours[vertex] for vertex in block)
+        buckets.setdefault(key, []).append(block)
+    families = list[_RelationBlockFamily]()
+    candidates = [bucket for bucket in buckets.values() if len(bucket) > 1]
+    if not candidates:
+        return families
+    outgoing_counts = [
+        {(label, target): amount for label, target, amount in row} for row in counted
+    ]
+    for bucket in candidates:
+        reference = bucket[0]
+        family = [reference]
+        for index in range(1, len(bucket)):
+            member = bucket[index]
+            permutation = list(range(len(local)))
+            for left, right in zip(reference, member, strict=True):
+                permutation[left] = right
+                permutation[right] = left
+            if _relation_is_automorphism(permutation, local, outgoing_counts, root):
+                family.append(member)
+        if len(family) > 1:
+            families.append(tuple(family))
+    return families
+
+
 def _relation_orbit_root(orbits: dict[int, int], vertex: int) -> int:
     while orbits[vertex] != vertex:
         orbits[vertex] = orbits[orbits[vertex]]
         vertex = orbits[vertex]
     return vertex
+
+
+def _relation_seed_block_orbits(
+    frame: _RelationSearchFrame,
+    prefix: list[int],
+    depth: int,
+    families: list[_RelationBlockFamily],
+) -> None:
+    if not families:
+        return
+    fixed = {prefix[position] for position in range(depth)}
+    for family in families:
+        representatives = dict[int, int]()
+        for block in family:
+            if any(vertex in fixed for vertex in block):
+                continue
+            # Reference swaps compose to fix a touched reference while swapping untouched blocks.
+            for coordinate, vertex in enumerate(block):
+                if vertex not in frame.orbits:
+                    continue
+                if coordinate not in representatives:
+                    representatives[coordinate] = vertex
+                    continue
+                left = _relation_orbit_root(frame.orbits, representatives[coordinate])
+                right = _relation_orbit_root(frame.orbits, vertex)
+                if left != right:
+                    frame.orbits[right] = left
 
 
 def _relation_update_orbits(
@@ -2650,8 +2760,10 @@ def _least_relation_leaf(
     frame = _relation_search_frame(colours)
     if frame is None:
         return _relation_leaf_certificate(local, counted, colours, root)
+    families = _relation_block_families(local, outgoing, incoming, counted, colours, root)
     stack = [frame]
     prefix = list[int]()
+    _relation_seed_block_orbits(frame, prefix, 0, families)
     generators = list[tuple[int, ...]]()
     known_generators = set[tuple[int, ...]]()
     identity = tuple(range(len(local)))
@@ -2671,6 +2783,7 @@ def _least_relation_leaf(
         )
         next_frame = _relation_search_frame(child)
         if next_frame is not None:
+            _relation_seed_block_orbits(next_frame, prefix, len(prefix), families)
             stack.append(next_frame)
             continue
         leaf = _relation_leaf_certificate(local, counted, child, root)

@@ -109,7 +109,9 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   cold/warm/second-process class-identity controls, and cyclic, deep and repeated annotation lists.
 - **`test_shared_key_canonical_relations.py`** - Undirected prism/K3,3 marker pairings,
   complete-manifest process determinism with opposite regular-component creation orders, and
-  root-component connectivity without unused namespace-owner hubs.
+  root-component connectivity without unused namespace-owner hubs. Equal closures pin one
+  certificate leaf; literal and equal-form member multiplicities must change the complete
+  manifest, with unchanged ordinary entries and holder-record multisets in the equal-form case.
 - **`test_shared_key_code_only_context.py`** - Code-only label branches distinguish scalar
   pairings in tied unordered members.
 - **`test_shared_key_relations.py`** - Tied-tag value swaps through called helpers, multi-report

@@ -156,6 +156,30 @@ Each discrete leaf orders the original local labels, the complete directed label
 with multiplicities and self-loops, and the root's position. The least full certificate is
 hashed once and reused for every eligible key's records.
 
+An initially discrete partition builds its leaf immediately, without block discovery or
+verification. Otherwise, the search looks for disjoint weak components among vertices whose
+initial refined colour is not a singleton. Any shared boundary vertex is therefore a singleton
+and stays fixed. Components with the same sorted colour multiset share one candidate reference.
+Pairing vertices within each colour by native index proposes a complete block swap; it does not
+prove one. Each candidate must pass a full-graph check of its bijection, fixed root, local labels
+and every directed counted outgoing row, including boundary edges, self-loops and parallel edges.
+A failed check leaves the component to the existing exact search, without trying another reference.
+
+Verified families retain their exact aligned vertex coordinates. At each new search frame, a block
+is touched if any of its vertices occurs in that frame's ordered prefix. Only untouched blocks
+contribute initial orbits, and only corresponding coordinates in the frame's target cell are joined.
+For verified reference swaps `ti` and `tj`, the composition `ti ∘ tj ∘ ti` exchanges two untouched
+non-reference blocks while fixing a touched reference block point by point. Thus these seeded
+actions fix the prefix even when the reference itself is touched. Each frame is seeded once;
+a candidate is still skipped only when its orbit contains a completed sibling. Leaf-derived
+generators and backjumps remain unchanged.
+
+Block verification and orbit seeding remove no vertex or edge. Repeated members keep their
+multiplicity in the original full certificate, without an auxiliary count or a compressed graph.
+Discovery attempts at most one full-graph verification per non-reference candidate component.
+This bounds verification work by the number of candidates times V + E; it does not bound the
+sorting, refinement or complete search cost.
+
 Equal full leaf certificates establish automorphisms. Pruning uses their orbit closure only
 when they fix the current ordered prefix point by point and map a branch to one already
 explored. Matching colours or partial hashes never justify pruning. There is no quotient
@@ -167,6 +191,11 @@ depth. Exact search can require exponentially many branches; discovered automorp
 repeating equivalent branches. Sharing and equal-content copies can therefore have different
 manifests when `values:` is present. Projections without an eligible `values:` key perform
 neither refinement nor search and retain their existing manifests.
+
+At source `7d4004f6`, a same-code chain of 1,000 forwarders took a median 2.01 seconds of whole-digest
+CPU over nine direct samples. Initial two-way refinement took 501 rounds and produced 2,023 singleton
+classes: no search individualization or search-refinement round was needed, and one discrete
+certificate leaf was built. This measured worst case is below the accepted 8-second bound.
 
 Only an eligible key with tied tags chooses its ordinary value deterministically: the least
 final `node.entries[key]` value among contributing nodes, never an overwritten historical write.

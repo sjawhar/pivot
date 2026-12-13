@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import collections
 import functools
 import json
 import os
@@ -7,12 +8,15 @@ import pathlib
 import subprocess
 import sys
 import types
-from typing import TypedDict, cast
+from typing import TYPE_CHECKING, TypedDict, cast
 
 import pytest
 from tests.fingerprint import source_races
 
 from pivot import api, fingerprint
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 _PIVOT_SOURCE_ISOLATION = True
 pytestmark = pytest.mark.usefixtures("isolated_record")
@@ -22,6 +26,51 @@ _VALUE_KEY = "values:default:component.marker.value"
 _NOISE_KEY = "values:default:noise.marker.value"
 type _Edges = frozenset[frozenset[types.FunctionType]]
 type _RelationGraph = tuple[list[str], list[list[tuple[str, int]]], int]
+
+_EQUAL_CLOSURE_SOURCE = b"""def make(value: int):
+    def leaf() -> int:
+        return value
+    return leaf
+"""
+
+_MEMBER_LABEL_SOURCE = b"""LABEL = "a"
+
+
+def read():
+    return LABEL
+"""
+_MEMBER_VALUE_SOURCE = b"""VALUE = 1
+
+
+def read():
+    return VALUE
+"""
+_MEMBER_PIPELINE_SOURCE = b"""from pivot import Pipeline, stage
+
+_BOUND = None
+
+
+def _helper_pair(label, value):
+    return label(), value()
+
+
+def _helper_collect(members):
+    return sorted(member() for member in members)
+
+
+@stage
+def result() -> list[tuple[str, int]]:
+    return _BOUND()
+
+
+with Pipeline("canonical") as pipeline:
+    result()
+"""
+_MEMBER_VALUE_KEYS = ("values:const:block_label.LABEL", "values:const:block_value.VALUE")
+_MEMBER_PAIRS_BEFORE = (("a", 1), ("a", 1), ("a", 2), ("b", 1), ("b", 2), ("b", 2))
+_MEMBER_PAIRS_AFTER = (("a", 1), ("a", 2), ("a", 2), ("b", 1), ("b", 1), ("b", 2))
+type _RelationHolders = dict[str, dict[int, tuple[tuple[str, ...], set[str]]]]
+type _HolderRecords = dict[str, collections.Counter[tuple[tuple[str, ...], frozenset[str]]]]
 
 _ENDPOINT_SOURCE = b"""PRISM_EDGES = (
     (0, 1), (1, 2), (2, 0), (3, 4), (4, 5), (5, 3),
@@ -459,4 +508,241 @@ def test_nonorbit_equitable_cell_keeps_manifest_bytes_across_opposite_first_vert
     assert forward == reverse, (
         "The same unweighted prism/K3,3 set must keep complete manifest bytes when its first "
         "native component changes between inequivalent regular structures"
+    )
+
+
+def _helper_count_relation_leaves(
+    leaves: list[None], frame: types.FrameType, event: str, _arg: object
+) -> None:
+    if event == "call" and frame.f_code is fingerprint._relation_leaf_certificate.__code__:
+        leaves.append(None)
+
+
+def test_interchangeable_equal_closures_visit_one_leaf(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    closure_route = source_races.Route(same_stat_project, "equal_closures", "project")
+    closure_route.write(_EQUAL_CLOSURE_SOURCE)
+    closures = closure_route.load(monkeypatch)
+    members = frozenset(cast("types.FunctionType", closures.make(7)) for _ in range(10))
+    noise_route = source_races.Route(same_stat_project, "noise", "project")
+    noise_route.write(_NOISE_SOURCE)
+    noise = [noise_route.load(monkeypatch) for _ in range(2)]
+    for reader, value in zip(noise, (1, 2), strict=True):
+        monkeypatch.setattr(reader.marker, "__defaults__", (value,))
+    pipeline_route = source_races.Route(same_stat_project, "pipeline", "project")
+    pipeline_route.write(_PIPELINE_SOURCE)
+    module = pipeline_route.load(monkeypatch)
+    monkeypatch.setattr(
+        module,
+        "_BOUND",
+        functools.partial(
+            module._helper_collect_with_noise,
+            members,
+            frozenset(reader.read for reader in noise),
+        ),
+    )
+    info = cast("api.RegistryStageInfo", module.pipeline.get_stage(_STAGE_NAME))
+    assert len(members) == 10
+    assert info["func"]() == "73"
+    leaves = list[None]()
+    result = source_races._profiled(
+        functools.partial(_helper_count_relation_leaves, leaves),
+        functools.partial(api.stage_fingerprint, _STAGE_NAME, info, use_manifest_cache=False),
+    )
+    assert _NOISE_KEY in result.manifest, (
+        "Independent differing defaults must force relation hashing"
+    )
+    assert not any(key.startswith("unreadable-source:") for key in result.manifest)
+    assert len(leaves) == 1, "Verified interchangeable closure blocks must visit exactly one leaf"
+
+
+def _helper_snapshot_relation_holders(
+    snapshots: list[_HolderRecords], frame: types.FrameType, event: str, _arg: object
+) -> None:
+    if event == "call" and frame.f_code is fingerprint._relation_digest.__code__:
+        holders = cast("_RelationHolders", frame.f_locals["holders"])
+        snapshots.append(
+            {
+                key: collections.Counter(
+                    (tag, frozenset(values)) for tag, values in by_owner.values()
+                )
+                for key, by_owner in holders.items()
+            }
+        )
+
+
+def _helper_block_manifest(
+    info: api.RegistryStageInfo, value_keys: tuple[str, ...]
+) -> tuple[dict[str, str], _HolderRecords]:
+    results = list[api.ComputedFingerprint]()
+    records = list[_HolderRecords]()
+    for use_manifest_cache in (True, False):
+        snapshots = list[_HolderRecords]()
+        result = source_races._profiled(
+            functools.partial(_helper_snapshot_relation_holders, snapshots),
+            functools.partial(
+                api.stage_fingerprint, _STAGE_NAME, info, use_manifest_cache=use_manifest_cache
+            ),
+        )
+        assert result.unsafe is False, "The real stage must be fingerprintable without unsafe mode"
+        assert not any(key.startswith("unreadable-source:") for key in result.manifest)
+        assert all(key in result.manifest for key in value_keys), (
+            "Differing eligible holders must force the actual values path"
+        )
+        assert len(snapshots) == 1, "Observe one actual relation digest per public API call"
+        results.append(result)
+        records.append(snapshots[0])
+    assert results[0].manifest == results[1].manifest, (
+        "Cache-enabled and fresh calls must agree on every manifest entry"
+    )
+    assert records[0] == records[1], (
+        "Cache-enabled and fresh calls must expose identical actual holder records"
+    )
+    return results[1].manifest, records[1]
+
+
+def _helper_block_container[T](
+    name: str, members: Iterable[T]
+) -> set[T] | frozenset[T] | tuple[T, ...]:
+    match name:
+        case "set":
+            return set(members)
+        case "frozenset":
+            return frozenset(members)
+        case "tuple":
+            return tuple(members)
+        case _:
+            raise AssertionError(f"Unexpected member container: {name}")
+
+
+@pytest.mark.parametrize(
+    "container",
+    [pytest.param("set", id="set"), pytest.param("frozenset", id="frozenset")],
+)
+def test_interchangeable_member_multiplicity_changes_manifest(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, container: str
+) -> None:
+    closure_route = source_races.Route(same_stat_project, "equal_closures", "project")
+    closure_route.write(_EQUAL_CLOSURE_SOURCE)
+    closures = closure_route.load(monkeypatch)
+    members = tuple(cast("types.FunctionType", closures.make(7)) for _ in range(3))
+    noise_route = source_races.Route(same_stat_project, "noise", "project")
+    noise_route.write(_NOISE_SOURCE)
+    noise = [noise_route.load(monkeypatch) for _ in range(2)]
+    for reader, value in zip(noise, (1, 2), strict=True):
+        monkeypatch.setattr(reader.marker, "__defaults__", (value,))
+    noise_members = frozenset(reader.read for reader in noise)
+    pipeline_route = source_races.Route(same_stat_project, "pipeline", "project")
+    pipeline_route.write(_PIPELINE_SOURCE)
+    module = pipeline_route.load(monkeypatch)
+    info = cast("api.RegistryStageInfo", module.pipeline.get_stage(_STAGE_NAME))
+    before_members = _helper_block_container(container, members[:2])
+    monkeypatch.setattr(
+        module,
+        "_BOUND",
+        functools.partial(module._helper_collect_with_noise, before_members, noise_members),
+    )
+    assert len(before_members) == 2
+    assert info["func"]() == "17"
+    before, _ = _helper_block_manifest(info, (_NOISE_KEY,))
+
+    after_members = _helper_block_container(container, members)
+    monkeypatch.setattr(
+        module,
+        "_BOUND",
+        functools.partial(module._helper_collect_with_noise, after_members, noise_members),
+    )
+    assert len(after_members) == 3
+    assert info["func"]() == "24"
+    after, _ = _helper_block_manifest(info, (_NOISE_KEY,))
+
+    assert closure_route.path.read_bytes() == _EQUAL_CLOSURE_SOURCE
+    assert noise_route.path.read_bytes() == _NOISE_SOURCE
+    assert pipeline_route.path.read_bytes() == _PIPELINE_SOURCE
+    # Cardinality can also change the ordinary partial form; this is not the sole fault control.
+    assert before[_NOISE_KEY] != after[_NOISE_KEY], (
+        "Literal member count must reach the values digest"
+    )
+    assert before != after, "BLOCK_LITERAL_MEMBER_MULTIPLICITY_COMPLETE_MANIFEST"
+
+
+@pytest.mark.parametrize(
+    ("container", "same_holder_records"),
+    [
+        pytest.param("set", True, id="set"),
+        pytest.param("frozenset", True, id="frozenset"),
+        pytest.param("tuple", False, id="tuple-control"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("before_pairs", "after_pairs"),
+    [
+        pytest.param(_MEMBER_PAIRS_BEFORE, _MEMBER_PAIRS_AFTER, id="forward"),
+        pytest.param(_MEMBER_PAIRS_AFTER, _MEMBER_PAIRS_BEFORE, id="reverse"),
+    ],
+)
+def test_interchangeable_member_class_multiplicity_changes_values_digest(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    container: str,
+    same_holder_records: bool,
+    before_pairs: tuple[tuple[str, int], ...],
+    after_pairs: tuple[tuple[str, int], ...],
+) -> None:
+    label_route = source_races.Route(same_stat_project, "block_label", "project")
+    label_route.write(_MEMBER_LABEL_SOURCE)
+    labels = [label_route.load(monkeypatch) for _ in range(6)]
+    value_route = source_races.Route(same_stat_project, "block_value", "project")
+    value_route.write(_MEMBER_VALUE_SOURCE)
+    values = [value_route.load(monkeypatch) for _ in range(6)]
+    assert len({id(vars(label)) for label in labels}) == 6
+    assert len({id(vars(value)) for value in values}) == 6
+    pipeline_route = source_races.Route(same_stat_project, "pipeline", "project")
+    pipeline_route.write(_MEMBER_PIPELINE_SOURCE)
+    module = pipeline_route.load(monkeypatch)
+    members = _helper_block_container(
+        container,
+        (
+            functools.partial(module._helper_pair, label.read, value.read)
+            for label, value in zip(labels, values, strict=True)
+        ),
+    )
+    assert len(members) == 6
+    bound = functools.partial(module._helper_collect, members)
+    monkeypatch.setattr(module, "_BOUND", bound)
+    info = cast("api.RegistryStageInfo", module.pipeline.get_stage(_STAGE_NAME))
+    for label, value, (label_text, scalar) in zip(labels, values, before_pairs, strict=True):
+        monkeypatch.setattr(label, "LABEL", label_text)
+        monkeypatch.setattr(value, "VALUE", scalar)
+    before_output = info["func"]()
+    assert before_output == list(before_pairs)
+    assert collections.Counter(label for label, _ in before_output) == {"a": 3, "b": 3}
+    assert collections.Counter(value for _, value in before_output) == {1: 3, 2: 3}
+    before, before_records = _helper_block_manifest(info, _MEMBER_VALUE_KEYS)
+
+    for label, value, (label_text, scalar) in zip(labels, values, after_pairs, strict=True):
+        monkeypatch.setattr(label, "LABEL", label_text)
+        monkeypatch.setattr(value, "VALUE", scalar)
+    after_output = info["func"]()
+    assert after_output == list(after_pairs)
+    assert collections.Counter(label for label, _ in after_output) == {"a": 3, "b": 3}
+    assert collections.Counter(value for _, value in after_output) == {1: 3, 2: 3}
+    assert before_output != after_output
+    after, after_records = _helper_block_manifest(info, _MEMBER_VALUE_KEYS)
+
+    assert module._BOUND is bound, "Only existing scalar bindings may change"
+    assert label_route.path.read_bytes() == _MEMBER_LABEL_SOURCE
+    assert value_route.path.read_bytes() == _MEMBER_VALUE_SOURCE
+    assert pipeline_route.path.read_bytes() == _MEMBER_PIPELINE_SOURCE
+    assert {key: value for key, value in before.items() if not key.startswith("values:")} == {
+        key: value for key, value in after.items() if not key.startswith("values:")
+    }, "BLOCK_CLASS_MULTIPLICITY_ORDINARY_MASK_GUARD"
+    assert (before_records == after_records) is same_holder_records, (
+        "BLOCK_CLASS_MULTIPLICITY_EXTERNAL_HOLDER_RECORDS_MASK_GUARD",
+        before_records,
+        after_records,
+    )
+    assert before != after and all(before[key] != after[key] for key in _MEMBER_VALUE_KEYS), (
+        "BLOCK_MEMBER_CLASS_MULTIPLICITY_COMPLETE_MANIFEST"
     )
