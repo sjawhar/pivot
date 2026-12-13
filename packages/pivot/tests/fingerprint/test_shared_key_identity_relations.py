@@ -1484,3 +1484,109 @@ def test_quiet_private_default_preserves_token_tag_pairing(
     assert route.path.read_bytes() == source
     assert reader_route.path.read_bytes() == _PRIVATE_PAIRING_READER_SOURCE
     assert before != after, "Private metadata must retain token/tag incidences, not a flat ref set"
+
+
+_ANNOTATION_LIST_SOURCE = b"""import functools
+import pydantic
+from pivot import Pipeline, stage
+
+METADATA = []
+
+def _helper_value():
+    return "1"
+
+_helper_value.__annotations__["return"] = METADATA
+
+class Config(pydantic.BaseModel):
+    value: int = 1
+
+Config.model_fields["value"].annotation = METADATA
+
+def _helper_model(model):
+    return str(model().value)
+
+_BOUND = None
+
+@stage
+def result() -> str:
+    return _BOUND()
+
+with Pipeline("probe") as pipeline:
+    result()
+"""
+
+
+@pytest.mark.parametrize("site", ["function", "schema"])
+@pytest.mark.parametrize("shape", ["cycle", "deep"])
+def test_annotation_lists_preserve_unchanged_manifests_without_new_refusals(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    site: str,
+    shape: str,
+) -> None:
+    route, module, info = _helper_load_identity_stage(
+        same_stat_project, monkeypatch, _ANNOTATION_LIST_SOURCE
+    )
+    bound = (
+        module._helper_value
+        if site == "function"
+        else functools.partial(module._helper_model, module.Config)
+    )
+    monkeypatch.setattr(module, "_BOUND", bound)
+    assert info["func"]() == "1"
+    before = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    assert not any(key.startswith(("values:", "unreadable-source:")) for key in before)
+
+    if shape == "cycle":
+        module.METADATA.append(module.METADATA)
+    else:
+        nested = module.METADATA
+        for _ in range(1500):
+            child = list[object]()
+            nested.append(child)
+            nested = child
+
+    assert info["func"]() == "1"
+    after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    replayed = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert after == replayed == before
+    assert route.path.read_bytes() == _ANNOTATION_LIST_SOURCE
+
+
+_ANNOTATION_ALIAS_BODY = """import pydantic
+
+FUNCTION_METADATA = []
+SCHEMA_METADATA = []
+
+class Config(pydantic.BaseModel):
+    value: int = 1
+
+Config.model_fields["value"].annotation = SCHEMA_METADATA
+
+def _helper_annotated(model):
+    return _helper_identify(A)
+
+_helper_annotated.__annotations__["return"] = FUNCTION_METADATA
+
+def _helper_result():
+    return _helper_annotated(Config)
+"""
+
+
+@pytest.mark.parametrize("site", ["FUNCTION_METADATA", "SCHEMA_METADATA"])
+def test_annotation_list_aliases_retain_each_reached_target_occurrence(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    site: str,
+) -> None:
+    source = _helper_identity_source(_ANNOTATION_ALIAS_BODY)
+    route, module, info = _helper_load_identity_stage(same_stat_project, monkeypatch, source)
+    metadata = getattr(module, site)
+    shared = [module.A]
+    metadata.extend((shared, shared))
+    aliased = _helper_manifest(info, "a:1:2", _FIXED_VALUE_KEY)
+
+    metadata[:] = [[module.A], [module.A]]
+    copied = _helper_manifest(info, "a:1:2", _FIXED_VALUE_KEY)
+    assert aliased == copied, "List aliasing must not erase a repeated annotation target path"
+    assert route.path.read_bytes() == source

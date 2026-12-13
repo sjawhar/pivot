@@ -2454,12 +2454,254 @@ def _index_identity_target(
             pending.append((index, target.form))
 
 
+type _RelationCertificate = tuple[
+    tuple[str, ...], int, tuple[tuple[tuple[int, int, int], ...], ...]
+]
+
+
+class _RelationLeaf(typing.NamedTuple):
+    certificate: _RelationCertificate
+    order: tuple[int, ...]
+
+
+@dataclasses.dataclass(slots=True)
+class _RelationSearchFrame:
+    colours: list[int]
+    cell: tuple[int, ...]
+    orbits: dict[int, int]
+    completed: set[int] = dataclasses.field(default_factory=set[int])
+    cursor: int = 0
+    generation: int = 0
+
+
+def _relation_refinement_round(
+    colours: list[int],
+    outgoing: list[list[tuple[int, int]]],
+    incoming: list[list[tuple[int, int]]],
+) -> tuple[list[int], int]:
+    signatures = [
+        (
+            colour,
+            tuple(sorted((label, colours[target]) for label, target in outgoing[index])),
+            tuple(sorted((label, colours[source]) for label, source in incoming[index])),
+        )
+        for index, colour in enumerate(colours)
+    ]
+    ranks = {signature: rank for rank, signature in enumerate(sorted(set(signatures)))}
+    return [ranks[signature] for signature in signatures], len(ranks)
+
+
+def _relation_refine(
+    colours: list[int],
+    outgoing: list[list[tuple[int, int]]],
+    incoming: list[list[tuple[int, int]]],
+) -> list[int]:
+    count = max(colours) + 1
+    while count < len(colours):
+        colours, next_count = _relation_refinement_round(colours, outgoing, incoming)
+        if next_count == count:
+            break
+        count = next_count
+    return colours
+
+
+def _relation_search_frame(colours: list[int]) -> _RelationSearchFrame | None:
+    count = max(colours) + 1
+    if count == len(colours):
+        return None
+    cells = [list[int]() for _ in range(count)]
+    for vertex, colour in enumerate(colours):
+        cells[colour].append(vertex)
+    _, colour = min((len(cell), colour) for colour, cell in enumerate(cells) if len(cell) > 1)
+    cell = tuple(cells[colour])
+    return _RelationSearchFrame(colours, cell, {vertex: vertex for vertex in cell})
+
+
+def _relation_individualize(colours: list[int], candidate: int) -> list[int]:
+    split = colours[candidate]
+    return [
+        colour + 1 if colour > split or (colour == split and vertex != candidate) else colour
+        for vertex, colour in enumerate(colours)
+    ]
+
+
+def _relation_leaf_certificate(
+    local: list[str],
+    counted: list[tuple[tuple[int, int, int], ...]],
+    colours: list[int],
+    root: int,
+) -> _RelationLeaf:
+    order = [0] * len(colours)
+    for vertex, colour in enumerate(colours):
+        order[colour] = vertex
+    certificate = (
+        tuple(local[vertex] for vertex in order),
+        colours[root],
+        tuple(
+            tuple(
+                sorted(
+                    (label, colours[target], amount) for label, target, amount in counted[vertex]
+                )
+            )
+            for vertex in order
+        ),
+    )
+    return _RelationLeaf(certificate, tuple(order))
+
+
+def _relation_automorphism(first: tuple[int, ...], second: tuple[int, ...]) -> tuple[int, ...]:
+    permutation = [0] * len(first)
+    for left, right in zip(first, second, strict=True):
+        permutation[left] = right
+    return tuple(permutation)
+
+
+def _relation_orbit_root(orbits: dict[int, int], vertex: int) -> int:
+    while orbits[vertex] != vertex:
+        orbits[vertex] = orbits[orbits[vertex]]
+        vertex = orbits[vertex]
+    return vertex
+
+
+def _relation_update_orbits(
+    frame: _RelationSearchFrame,
+    prefix: list[int],
+    depth: int,
+    generators: list[tuple[int, ...]],
+) -> None:
+    # A frame's ordered prefix never changes, so only new prefix-fixing actions need unioning.
+    for index in range(frame.generation, len(generators)):
+        permutation = generators[index]
+        if any(permutation[prefix[position]] != prefix[position] for position in range(depth)):
+            continue
+        for vertex in frame.cell:
+            left = _relation_orbit_root(frame.orbits, vertex)
+            right = _relation_orbit_root(frame.orbits, permutation[vertex])
+            if left != right:
+                frame.orbits[right] = left
+    frame.generation = len(generators)
+
+
+def _relation_next_candidate(
+    frame: _RelationSearchFrame,
+    prefix: list[int],
+    generators: list[tuple[int, ...]],
+) -> int | None:
+    _relation_update_orbits(frame, prefix, len(prefix), generators)
+    completed = {_relation_orbit_root(frame.orbits, vertex) for vertex in frame.completed}
+    while frame.cursor < len(frame.cell):
+        candidate = frame.cell[frame.cursor]
+        frame.cursor += 1
+        if _relation_orbit_root(frame.orbits, candidate) not in completed:
+            return candidate
+    return None
+
+
+def _relation_backjump(
+    stack: list[_RelationSearchFrame],
+    prefix: list[int],
+    generators: list[tuple[int, ...]],
+) -> None:
+    for depth in range(len(prefix)):
+        frame = stack[depth]
+        if not frame.completed:
+            continue
+        _relation_update_orbits(frame, prefix, depth, generators)
+        active = prefix[depth]
+        orbit = _relation_orbit_root(frame.orbits, active)
+        if any(_relation_orbit_root(frame.orbits, sibling) == orbit for sibling in frame.completed):
+            # Its image is a completed sibling's entire subtree, not merely an equal colour.
+            frame.completed.add(active)
+            del stack[depth + 1 :]
+            del prefix[depth:]
+            return
+
+
+def _least_relation_leaf(
+    local: list[str],
+    outgoing: list[list[tuple[int, int]]],
+    incoming: list[list[tuple[int, int]]],
+    counted: list[tuple[tuple[int, int, int], ...]],
+    colours: list[int],
+    root: int,
+) -> _RelationLeaf:
+    frame = _relation_search_frame(colours)
+    if frame is None:
+        return _relation_leaf_certificate(local, counted, colours, root)
+    stack = [frame]
+    prefix = list[int]()
+    generators = list[tuple[int, ...]]()
+    known_generators = set[tuple[int, ...]]()
+    identity = tuple(range(len(local)))
+    orders = dict[_RelationCertificate, tuple[tuple[int, ...], tuple[int, ...]]]()
+    best: _RelationLeaf | None = None
+    while stack:
+        frame = stack[-1]
+        candidate = _relation_next_candidate(frame, prefix, generators)
+        if candidate is None:
+            stack.pop()
+            if stack:
+                stack[-1].completed.add(prefix.pop())
+            continue
+        prefix.append(candidate)
+        child = _relation_refine(
+            _relation_individualize(frame.colours, candidate), outgoing, incoming
+        )
+        next_frame = _relation_search_frame(child)
+        if next_frame is not None:
+            stack.append(next_frame)
+            continue
+        leaf = _relation_leaf_certificate(local, counted, child, root)
+        if best is None or leaf.certificate < best.certificate:
+            best = leaf
+        previous = orders.get(leaf.certificate)
+        generation = len(generators)
+        if previous is None:
+            orders[leaf.certificate] = (leaf.order, leaf.order)
+        else:
+            # Equal full certificates prove both order bijections are graph automorphisms.
+            for order in previous:
+                permutation = _relation_automorphism(order, leaf.order)
+                if permutation != identity and permutation not in known_generators:
+                    known_generators.add(permutation)
+                    generators.append(permutation)
+            orders[leaf.certificate] = (previous[0], leaf.order)
+        frame.completed.add(prefix.pop())
+        if len(generators) != generation:
+            _relation_backjump(stack, prefix, generators)
+    assert best is not None
+    return best
+
+
+def _canonical_relation_digest(
+    local: list[str], edges: list[list[tuple[str, int]]], root: int = 0
+) -> str:
+    labels = sorted({label for outgoing in edges for label, _ in outgoing})
+    label_indices = {label: index for index, label in enumerate(labels)}
+    outgoing = [[(label_indices[label], target) for label, target in row] for row in edges]
+    incoming = [list[tuple[int, int]]() for _ in local]
+    counted = list[tuple[tuple[int, int, int], ...]]()
+    for source, row in enumerate(outgoing):
+        for label, target in row:
+            incoming[target].append((label, source))
+        counts = collections.Counter(row)
+        counted.append(tuple((label, target, amount) for (label, target), amount in counts.items()))
+    initial = [(text, vertex == root) for vertex, text in enumerate(local)]
+    ranks = {signature: rank for rank, signature in enumerate(sorted(set(initial)))}
+    colours = _relation_refine([ranks[signature] for signature in initial], outgoing, incoming)
+    leaf = _least_relation_leaf(local, outgoing, incoming, counted, colours, root)
+    # Interned edge IDs have meaning only together with their actual label strings.
+    return xxhash.xxh64(
+        json.dumps((labels, leaf.certificate), separators=(",", ":")).encode()
+    ).hexdigest()
+
+
 def _relation_digest(
     nodes: list[_Node],
     holders: dict[str, dict[int, tuple[tuple[str, ...], set[str]]]],
     families: dict[str, set[str]],
 ) -> str:
-    """Hash the full root-individualized, two-way counting quotient."""
+    """Hash the exact rooted relation graph without changing its extraction."""
     indices = dict[_Node | str | _IdentityTarget, int](
         (node, index) for index, node in enumerate(nodes)
     )
@@ -2566,50 +2808,7 @@ def _relation_digest(
             local,
             edges,
         )
-    incoming = [list[tuple[str, int]]() for _ in local]
-    for source, outgoing in enumerate(edges):
-        for label, target in outgoing:
-            incoming[target].append((label, source))
-    initial = [(text, index == 0) for index, text in enumerate(local)]
-    ranks = {signature: rank for rank, signature in enumerate(sorted(set(initial)))}
-    colours = [ranks[signature] for signature in initial]
-    count = len(ranks)
-    while True:
-        signatures = [
-            (
-                colour,
-                tuple(sorted((label, colours[target]) for label, target in edges[index])),
-                tuple(sorted((label, colours[source]) for label, source in incoming[index])),
-            )
-            for index, colour in enumerate(colours)
-        ]
-        refined_ranks = {signature: rank for rank, signature in enumerate(sorted(set(signatures)))}
-        colours = [refined_ranks[signature] for signature in signatures]
-        next_count = len(refined_ranks)
-        if next_count == count:
-            break
-        count = next_count
-    sizes = collections.Counter(colours)
-    classes = dict[int, tuple[str, list[tuple[str, int, int]], list[tuple[str, int, int]], int]]()
-    for index, colour in enumerate(colours):
-        if colour in classes:
-            continue
-        outgoing_counts = collections.Counter(
-            (label, colours[target]) for label, target in edges[index]
-        )
-        incoming_counts = collections.Counter(
-            (label, colours[source]) for label, source in incoming[index]
-        )
-        classes[colour] = (
-            local[index],
-            sorted((label, target, amount) for (label, target), amount in outgoing_counts.items()),
-            sorted((label, source, amount) for (label, source), amount in incoming_counts.items()),
-            sizes[colour],
-        )
-    quotient = [(colour, *classes[colour]) for colour in sorted(classes)]
-    return xxhash.xxh64(
-        json.dumps((quotient, colours[0]), separators=(",", ":")).encode()
-    ).hexdigest()
+    return _canonical_relation_digest(local, edges)
 
 
 def _project(
@@ -6125,21 +6324,15 @@ def _hint_parts(func: Callable[..., Any]) -> _HintParts:
     return _memoized("hints", func, collect)
 
 
-def _collect_hint_classes(
-    hint: Any, parts: _HintParts, route: tuple[str, ...], *, walk: bool = True
-) -> None:
+def _collect_hint_classes(hint: Any, parts: _HintParts, route: tuple[str, ...]) -> None:
     """Preserve existing walks while retaining identity-only annotation roles."""
     if hint is type(None):
         return
     if issubclass(type(hint), type):
-        if walk:
-            _collect_hint_class(hint, parts, route)
-        elif is_user_code(hint):
-            parts.identities.append((route, hint))
+        _collect_hint_class(hint, parts, route)
         return
     if type(hint) is list:
-        for index, arg in enumerate(cast("list[Any]", hint)):
-            _collect_hint_classes(arg, parts, (*route, f"a:{index}"), walk=False)
+        parts.identities.extend(_annotation_list_identities(hint, route, "o"))
         return
     if _is_user_enum_member(hint):
         parts.identities.append(((*route, "enum-class"), _type_of(hint)))
@@ -6147,12 +6340,42 @@ def _collect_hint_classes(
     origin = typing.get_origin(hint)
     if origin is not None:
         if issubclass(type(origin), type):
-            if walk:
-                _collect_hint_class(origin, parts, (*route, "o"))
-            elif is_user_code(origin):
-                parts.identities.append(((*route, "o"), origin))
+            _collect_hint_class(origin, parts, (*route, "o"))
         for index, arg in enumerate(typing.get_args(hint)):
-            _collect_hint_classes(arg, parts, (*route, f"a:{index}"), walk=walk)
+            _collect_hint_classes(arg, parts, (*route, f"a:{index}"))
+
+
+def _annotation_list_identities(
+    annotation: Any, route: tuple[str, ...], origin_step: str
+) -> Iterator[tuple[tuple[str, ...], object]]:
+    pending = [(annotation, route, False)]
+    active = set[int]()
+    while pending:
+        value, path, leaving = pending.pop()
+        if leaving:
+            active.remove(id(value))
+        elif type(value) is list:
+            members = cast("list[Any]", value)
+            identity = id(members)
+            if identity in active:
+                continue
+            # Only back-edges stop: a shared list must retain every sibling occurrence.
+            active.add(identity)
+            pending.append((members, (), True))
+            items = tuple(members)
+            for index in reversed(range(len(items))):
+                pending.append((items[index], (*path, f"a:{index}"), False))
+        elif issubclass(type(value), type):
+            if is_user_code(value):
+                yield path, value
+        elif _is_user_enum_member(value):
+            yield (*path, "enum-class"), _type_of(value)
+        elif (origin := typing.get_origin(value)) is not None:
+            if issubclass(type(origin), type) and is_user_code(origin):
+                yield (*path, origin_step), origin
+            args = typing.get_args(value)
+            for index in reversed(range(len(args))):
+                pending.append((args[index], (*path, f"a:{index}"), False))
 
 
 def _collect_hint_class(cls: type[Any], parts: _HintParts, route: tuple[str, ...]) -> None:
@@ -6317,21 +6540,15 @@ def _annotation_classes(
     annotation: Any,
     identities: list[tuple[tuple[str, ...], object]] | None = None,
     route: tuple[str, ...] = (),
-    *,
-    walk: bool = True,
 ) -> list[type]:
     """Keep the old field-class walk separate from newly retained identity-only references."""
     if issubclass(type(annotation), type):
         if not is_user_code(annotation):
             return []
-        if walk:
-            return [cast("type[Any]", annotation)]
-        if identities is not None:
-            identities.append((route, annotation))
-        return []
+        return [cast("type[Any]", annotation)]
     if type(annotation) is list:
-        for index, arg in enumerate(cast("list[Any]", annotation)):
-            _annotation_classes(arg, identities, (*route, f"a:{index}"), walk=False)
+        if identities is not None:
+            identities.extend(_annotation_list_identities(annotation, route, "origin"))
         return []
     if _is_user_enum_member(annotation):
         if identities is not None:
@@ -6344,7 +6561,7 @@ def _annotation_classes(
         return [
             cls
             for index, arg in enumerate(typing.get_args(annotation))
-            for cls in _annotation_classes(arg, identities, (*route, f"a:{index}"), walk=walk)
+            for cls in _annotation_classes(arg, identities, (*route, f"a:{index}"))
         ]
     return []
 

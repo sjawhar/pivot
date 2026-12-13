@@ -105,8 +105,8 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
 - **`test_shared_key_dispatch_type_bindings.py`** - Distinct same-named dispatch types retain
   their registered implementation/default pairing, with a distinct-type control.
 - **`test_shared_key_identity_relations.py`** - Identity-sensitive enum, loader, slot, module,
-  external-receiver, schema and hint references, including structured quiet private metadata
-  and cold/warm/second-process class-identity controls.
+  external-receiver, schema and hint references, including structured quiet private metadata,
+  cold/warm/second-process class-identity controls, and cyclic, deep and repeated annotation lists.
 - **`test_shared_key_canonical_relations.py`** - Undirected prism/K3,3 marker pairings and
   complete-manifest process determinism with opposite regular-component creation orders.
 - **`test_shared_key_code_only_context.py`** - Code-only label branches distinguish scalar
@@ -358,6 +358,8 @@ These rows cover distinct holders of a shared value key. Ordinary entries remain
 | A repeated subtree holding a tied set is formed beneath different outer members first in separate processes | No change (memo replay retains boundaries and complete manifest bytes) | `test_shared_key_relations.py::test_repeated_subtree_holding_tied_set_is_process_deterministic` |
 | Helpers read one shared equal-valued namespace, or equal-content copies, in separate processes and creation orders | Each layout keeps one complete manifest; sharing and copying need not match | `test_shared_key_relations.py::test_equal_namespace_layout_is_process_deterministic` |
 | Tied relation graphs are fingerprinted through the manifest cache before and after a value swap | Replay equals the fresh manifest (an ambiguous candidate may miss) | `test_shared_key_relations.py::test_tied_relation_cached_replay_matches_fresh_walk` |
+| Function or schema annotation lists become cyclic or 1,500 levels deep without adding a user target | No change or new refusal (uncached and cache-enabled manifests agree) | `test_shared_key_identity_relations.py::test_annotation_lists_preserve_unchanged_manifests_without_new_refusals` |
+| One user-target annotation sublist appears twice, or two equal copies occupy the same positions | No change (both target occurrences remain, under an eligible values projection) | `test_shared_key_identity_relations.py::test_annotation_list_aliases_retain_each_reached_target_occurrence` |
 | Distinct-tag tuple holders swap non-first values while their first ordinary value is not the minimum | Yes (ordinary first value retained) | `test_shared_key_rank_ties.py::test_tuple_holder_swaps_change_the_manifest` |
 | Equal VALUE observations share tied tags beside differing LABEL observations | No VALUE aggregate (eligibility remains per key) | `test_shared_key_rank_ties.py::test_tied_holder_equal_observations_add_no_value_entry` |
 | A factory-local loader subclass inherits a member from a base with the same qualified name, held in a partial | No key change (ordinary member keeps the loader node's identity suffix) | `test_shared_key_rank_ties.py::test_same_named_held_loader_inheritance_keeps_ordinary_keys` |

@@ -326,13 +326,13 @@ with api.project_scope(root), pytest.MonkeyPatch.context() as patch:
     )
     marker_route = source_races.Route(root, "held_marker", "project")
     padding = [marker_route.load(patch) for _ in range(padding_count)]
-    markers = dict[str, object]()
-    for marker in order:
-        loaded = marker_route.load(patch)
-        patch.setattr(loaded, "MARKER", marker)
-        markers[marker] = loaded.helper
-    outer = container((shared, markers[marker]) for marker in order)
+    marker_modules = [marker_route.load(patch) for _ in order]
+    outer = container((shared, loaded.helper) for loaded in marker_modules)
+    by_helper = {loaded.helper: loaded for loaded in marker_modules}
+    for marker, (_, helper) in zip(order, outer, strict=True):
+        patch.setattr(by_helper[helper], "MARKER", marker)
     first_formed = next(iter(outer))[1]()
+    assert first_formed == order[0]
     patch.setattr(module, "_BOUND", functools.partial(module._helper_collect_repeated, outer))
     info = module.pipeline.get_stage("probe/result")
     output = info["func"]()
