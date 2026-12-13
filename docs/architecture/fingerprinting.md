@@ -134,6 +134,12 @@ views of one class and a user module's namespace holders. Registrations retain a
 linking the implementation and registered type; slot and loader-member references retain the
 declaring class. Library objects and modules keep their by-name boundary.
 
+Every graph vertex lies in the root's component when following incoming and outgoing edges.
+The target-lookup registry keeps strong references to all considered owners, including owners
+whose bindings write no value-family key. Registry membership alone creates no vertex: a hub
+is allocated only when a view, holder, identity or metadata edge refers to it. This preserves
+real identity references to owners without value-family records and omits unused registry owners.
+
 Non-admitting identity reports share the form's report stream and occurrence boundaries.
 Occurrences group the reports from one unordered member or mapping entry; entries also retain
 key and value form texts. Memoized forms replay the same paths, multiplicities and nested groups.

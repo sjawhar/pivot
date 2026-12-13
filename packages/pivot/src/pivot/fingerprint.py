@@ -1553,6 +1553,8 @@ def _type_of(value: Any) -> type[Any]:
 # the function a cache wrapper wraps, `df` a defaultdict's factory, `mp:INDEX` a ChainMap's map,
 # `nf:INDEX` an item of an object array, `to` and `ta` a type alias's origin and arguments, and
 # `px` the mapping a `MappingProxyType` shows.
+# Identity-only relation steps include `code-const:INDEX` for a code object's constant; they
+# distinguish metadata positions without supplying a replay accessor.
 _UNREAD = object()
 # What reading a step raises where nothing is there (`_read_step`, `_default_names_token`).
 _READ_ERRORS = (
@@ -2441,17 +2443,37 @@ def _relation_occurrences(
         )
 
 
+def _relation_object_index(
+    identity: int,
+    indices: dict[int, int],
+    local: list[str],
+    edges: list[list[tuple[str, int]]],
+) -> int:
+    index = indices.get(identity)
+    if index is None:
+        index = len(local)
+        indices[identity] = index
+        local.append('["object"]')
+        edges.append([])
+    return index
+
+
 def _index_identity_target(
     target: _IdentityTarget,
     indices: dict[_Node | str | _IdentityTarget, int],
-    objects: dict[int, int],
+    objects: dict[int, object],
+    object_indices: dict[int, int],
     pending: "collections.deque[tuple[int, _Form]]",
+    local: list[str],
+    edges: list[list[tuple[str, int]]],
 ) -> None:
-    index = objects.get(id(target.obj))
-    if index is not None:
-        indices[target] = index
-        if target.form is not None:
-            pending.append((index, target.form))
+    identity = id(target.obj)
+    if identity not in objects:
+        return
+    index = _relation_object_index(identity, object_indices, local, edges)
+    indices[target] = index
+    if target.form is not None:
+        pending.append((index, target.form))
 
 
 type _RelationCertificate = tuple[
@@ -2753,16 +2775,13 @@ def _relation_digest(
         local.append(json.dumps(("holder", record), separators=(",", ":")))
         edges.append([])
     object_indices = dict[int, int]()
-    for identity in objects:
-        object_indices[identity] = len(local)
-        local.append('["object"]')
-        edges.append([])
     for identity, index in holder_indices.items():
-        edges[index].append(('["holder-of"]', object_indices[identity]))
+        hub = _relation_object_index(identity, object_indices, local, edges)
+        edges[index].append(('["holder-of"]', hub))
     pending = collections.deque[tuple[int, _Form]]()
     for node in nodes:
         index = indices[node]
-        hub = object_indices[id(_binding_owner(node.obj))]
+        hub = _relation_object_index(id(_binding_owner(node.obj)), object_indices, local, edges)
         edges[index].append((json.dumps(("view", node.kind.value), separators=(",", ":")), hub))
         pending.extend((hub, form) for form in node.identity_forms)
         edges[index].extend(
@@ -2779,7 +2798,9 @@ def _relation_digest(
                 )
         for _, target in node.relation_reaches:
             if type(target) is _IdentityTarget:
-                _index_identity_target(target, indices, object_indices, pending)
+                _index_identity_target(
+                    target, indices, objects, object_indices, pending, local, edges
+                )
     seen_forms = set[tuple[int, int]]()
     while pending:
         hub, original = pending.popleft()
@@ -2795,7 +2816,9 @@ def _relation_digest(
         reaches = list[tuple[tuple[str, ...], _Node | str | _IdentityTarget]]()
         for path, _, target in form.reports:
             identity_target = cast("_IdentityTarget", target)
-            _index_identity_target(identity_target, indices, object_indices, pending)
+            _index_identity_target(
+                identity_target, indices, objects, object_indices, pending, local, edges
+            )
             reaches.append((path, identity_target))
         _relation_occurrences(reaches, form.occurrences, form.roots, index, indices, local, edges)
     for node in nodes:
@@ -9717,7 +9740,7 @@ def _code_form(code: types.CodeType, builder: _FormBuilder, *steps: str) -> list
             del builder.path[depth:]
     constants = list[Any]()
     for index, constant in enumerate(code.co_consts):
-        step = f"const:{index}"
+        step = f"code-const:{index}"
         if isinstance(constant, types.CodeType):
             constants.append(_code_form(constant, builder, step))
         else:

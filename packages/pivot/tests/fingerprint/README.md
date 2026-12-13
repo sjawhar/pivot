@@ -107,8 +107,9 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
 - **`test_shared_key_identity_relations.py`** - Identity-sensitive enum, loader, slot, module,
   external-receiver, schema and hint references, including structured quiet private metadata,
   cold/warm/second-process class-identity controls, and cyclic, deep and repeated annotation lists.
-- **`test_shared_key_canonical_relations.py`** - Undirected prism/K3,3 marker pairings and
-  complete-manifest process determinism with opposite regular-component creation orders.
+- **`test_shared_key_canonical_relations.py`** - Undirected prism/K3,3 marker pairings,
+  complete-manifest process determinism with opposite regular-component creation orders, and
+  root-component connectivity without unused namespace-owner hubs.
 - **`test_shared_key_code_only_context.py`** - Code-only label branches distinguish scalar
   pairings in tied unordered members.
 - **`test_shared_key_relations.py`** - Tied-tag value swaps through called helpers, multi-report
@@ -116,6 +117,7 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   tuple positions, equal singleton observations, process determinism for shared and copied
   equal-content namespaces, and replay/fresh parity with a repeated tied subtree.
   Library-module branches cover the ordinary `byname:` entries kept in relation labels.
+  Alias-free callee branches isolate code placement from shared-object incidence.
 - **`test_shared_key_owner_replay.py`** - Adding or removing an equal-valued own class attribute
   preserves fresh-manifest equality. Values-bearing states miss and leave no stored manifest row.
 - **`test_shared_key_partial_owner_replay.py`** - A repeated partial argument that aliases one
@@ -348,6 +350,8 @@ These rows cover distinct holders of a shared value key. Ordinary entries remain
 | Tied members' labels are distinguished only by code in a separate branch | Yes (code-only context remains in the relation graph) | `test_shared_key_code_only_context.py::test_code_only_label_context_preserves_value_pairing` |
 | Tied members' labels differ only through a library module read as a global | Yes (ordinary `byname:` node labels retain the pairing) | `test_shared_key_relations.py::test_library_module_context_preserves_value_pairing` |
 | Tied members swap library modules across two globals (`A`/`B`) or swap same-qualified-name callees across bindings | Yes (read-caused `byname:` leaf edges and callee own-code vertices retain the binding step) | `test_shared_key_relations.py::test_library_module_bindings_preserve_value_pairing`, `::test_callee_code_bindings_preserve_value_pairing` |
+| Tied members swap values beside alias-free `A`/`B` callees chosen before import | Yes (callee code distinguishes the pairing without a second shared-object carrier) | `test_shared_key_relations.py::test_alias_free_callee_code_bindings_preserve_value_pairing` |
+| Function-valued globals introduce considered namespace owners but no value-family writes | Every relation vertex stays in the root's weak component (unused registry owners allocate no hub) | `test_shared_key_canonical_relations.py::test_relation_graph_connects_function_globals_without_value_families` |
 | Holders also reached through an ordered outside anchor tuple cross pairings inside a set, mapping, or ordered tuple, or a repeated tuple reverses | Yes (every eligible projection includes the relation digest across all raw paths) | `test_shared_key_relations.py::test_outside_anchors_preserve_secondary_pairing`, `::test_ordered_duplicate_functions_preserve_value_pairing` |
 | A stage whose manifest contains `values:` reorders a code-only branch between cache-enabled calls | Replay equals fresh (manifests with `values:` are neither stored nor replayed) | `test_shared_key_relations.py::test_values_manifest_is_not_cached_after_code_branch_reordering` |
 | Equal-form unordered partials swap values while each member reports separate label and value functions | Yes (member occurrences retain the pairing) | `test_shared_key_relations.py::test_multi_report_unordered_members_preserve_pairing` |

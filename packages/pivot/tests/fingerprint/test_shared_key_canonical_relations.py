@@ -12,7 +12,7 @@ from typing import TypedDict, cast
 import pytest
 from tests.fingerprint import source_races
 
-from pivot import api
+from pivot import api, fingerprint
 
 _PIVOT_SOURCE_ISOLATION = True
 pytestmark = pytest.mark.usefixtures("isolated_record")
@@ -21,6 +21,7 @@ _STAGE_NAME = "canonical/result"
 _VALUE_KEY = "values:default:component.marker.value"
 _NOISE_KEY = "values:default:noise.marker.value"
 type _Edges = frozenset[frozenset[types.FunctionType]]
+type _RelationGraph = tuple[list[str], list[list[tuple[str, int]]], int]
 
 _ENDPOINT_SOURCE = b"""PRISM_EDGES = (
     (0, 1), (1, 2), (2, 0), (3, 4), (4, 5), (5, 3),
@@ -335,6 +336,63 @@ def _helper_process(
     assert len(metadata_lines) == 1, result.stderr.decode()
     observed = cast("dict[str, object]", json.loads(metadata_lines[0]))
     return result.stdout, observed
+
+
+def _helper_capture_relation_graph(
+    graphs: list[_RelationGraph], frame: types.FrameType, event: str, _arg: object
+) -> None:
+    if event == "call" and frame.f_code is fingerprint._canonical_relation_digest.__code__:
+        graphs.append(
+            (
+                cast("list[str]", frame.f_locals["local"]),
+                cast("list[list[tuple[str, int]]]", frame.f_locals["edges"]),
+                cast("int", frame.f_locals["root"]),
+            )
+        )
+
+
+def test_relation_graph_connects_function_globals_without_value_families(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reader_route = source_races.Route(same_stat_project, "noise", "project")
+    reader_route.write(_NOISE_SOURCE)
+    readers = [reader_route.load(monkeypatch) for _ in range(2)]
+    for reader, value in zip(readers, (1, 2), strict=True):
+        monkeypatch.setattr(reader.marker, "__defaults__", (value,))
+    pipeline_route = source_races.Route(same_stat_project, "pipeline", "project")
+    pipeline_route.write(_PIPELINE_SOURCE)
+    module = pipeline_route.load(monkeypatch)
+    monkeypatch.setattr(
+        module,
+        "_BOUND",
+        functools.partial(module._helper_collect, frozenset(reader.read for reader in readers)),
+    )
+    info = cast("api.RegistryStageInfo", module.pipeline.get_stage(_STAGE_NAME))
+    assert info["func"]() == "3"
+    graphs = list[_RelationGraph]()
+    result = source_races._profiled(
+        functools.partial(_helper_capture_relation_graph, graphs),
+        functools.partial(api.stage_fingerprint, _STAGE_NAME, info, use_manifest_cache=False),
+    )
+    assert _NOISE_KEY in result.manifest, "Different defaults must force actual relation hashing"
+    assert not any(key.startswith("unreadable-source:") for key in result.manifest)
+    assert graphs, "The public API must construct a relation graph"
+    for local, edges, root in graphs:
+        neighbors = [set[int]() for _ in local]
+        for source, row in enumerate(edges):
+            for _, target in row:
+                neighbors[source].add(target)
+                neighbors[target].add(source)
+        reached = {root}
+        pending = [root]
+        while pending:
+            for neighbor in neighbors[pending.pop()]:
+                if neighbor not in reached:
+                    reached.add(neighbor)
+                    pending.append(neighbor)
+        assert reached == set(range(len(local))), {
+            vertex: label for vertex, label in enumerate(local) if vertex not in reached
+        }
 
 
 @pytest.mark.parametrize(

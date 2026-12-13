@@ -89,6 +89,24 @@ C = None
 def helper():
     return A(), B(), C()
 """
+_ALIAS_FREE_CALLEE_BINDING_SOURCE = b"""def _x():
+    return "x"
+
+
+def _y():
+    return "y"
+
+
+if REVERSED:
+    A, B = (_y, _x)
+else:
+    A, B = (_x, _y)
+del _x, _y
+
+
+def helper():
+    return A(), B()
+"""
 _KEY_SOURCE = (
     _LABEL_SOURCE
     + b"""
@@ -1367,6 +1385,91 @@ def test_callee_code_bindings_preserve_value_pairing(
     after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
     _helper_assert_swap(
         before_output, after_output, before, after, ("values:const:held_value.VALUE",)
+    )
+
+
+@pytest.mark.parametrize("container", _CONTAINERS)
+@pytest.mark.parametrize(("before_values", "after_values"), _DIRECTIONS)
+def test_alias_free_callee_code_bindings_preserve_value_pairing(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    container: str,
+    before_values: tuple[int, ...],
+    after_values: tuple[int, ...],
+) -> None:
+    route = source_races.Route(same_stat_project, "held_label", "project")
+    route.write(_ALIAS_FREE_CALLEE_BINDING_SOURCE)
+    labels = [route.create() for _ in range(3)]
+    for label, reversed_bindings in zip(labels, (False, False, True), strict=True):
+        monkeypatch.setattr(label, "REVERSED", reversed_bindings, raising=False)
+        monkeypatch.setitem(sys.modules, route.name, label)
+        route.execute(label)
+        assert label.REVERSED is reversed_bindings
+        assert "_x" not in vars(label) and "_y" not in vars(label)
+        assert {name for name, value in vars(label).items() if value is label.A} == {"A"}
+        assert {name for name, value in vars(label).items() if value is label.B} == {"B"}
+        assert all(
+            "REVERSED" not in function.__code__.co_names
+            for function in (label.A, label.B, label.helper)
+        ), "The import-time flag must not be read by a reached function"
+    assert len({id(function) for label in labels for function in (label.A, label.B)}) == 6, (
+        "Each A/B binding must reach its own function object, with no cross-module aliases"
+    )
+    values = _helper_modules(same_stat_project, monkeypatch, "held_value", _VALUE_SOURCE)
+    members = _helper_modules(same_stat_project, monkeypatch, "held", _INTERMEDIATE_SOURCE)
+    for label, value, member in zip(labels, values, members, strict=True):
+        monkeypatch.setattr(member, "LABEL_FN", label.helper)
+        monkeypatch.setattr(member, "VALUE_FN", value.helper)
+    module, info = _helper_pipeline(same_stat_project, monkeypatch)
+    monkeypatch.setattr(
+        module,
+        "_BOUND",
+        functools.partial(
+            module._helper_collect,
+            _helper_container(container, (member.helper for member in members)),
+        ),
+    )
+    _helper_values(values, before_values, monkeypatch)
+    before_output = info["func"]()
+    assert before_output == [
+        (("x", "y"), before_values[0]),
+        (("x", "y"), before_values[1]),
+        (("y", "x"), before_values[2]),
+    ]
+    before = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    fresh_before = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    assert before == fresh_before, "Cache-enabled and fresh manifests must agree before the swap"
+
+    _helper_values(values, after_values, monkeypatch)
+    after_output = info["func"]()
+    assert after_output == [
+        (("x", "y"), after_values[0]),
+        (("x", "y"), after_values[1]),
+        (("y", "x"), after_values[2]),
+    ]
+    after = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    fresh_after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    assert after == fresh_after, "Cache-enabled and fresh manifests must agree after the swap"
+    assert before_output != after_output, "Only the VALUE pairing must change the executed output"
+    value_key = "values:const:held_value.VALUE"
+    for manifest in (before, after):
+        assert not any(key.startswith("unreadable-source:") for key in manifest), manifest
+        assert not any(key.endswith(".REVERSED") for key in manifest), (
+            "The import-time flag must stay outside the manifest walk"
+        )
+        assert value_key in manifest, (
+            "Distinct VALUE holders must exercise the eligible values path"
+        )
+        assert manifest["const:held_value.VALUE"] == "1"
+        assert manifest["func:held_label._x"] != manifest["func:held_label._y"], (
+            "Both distinct callee code entries must survive ordinary entry selection"
+        )
+    assert {key: value for key, value in before.items() if not key.startswith("values:")} == {
+        key: value for key, value in after.items() if not key.startswith("values:")
+    }, "The swap must not be detected by an incidental ordinary entry or code change"
+    assert before != after, "Alias-free callee code must preserve the changed VALUE pairing"
+    assert before[value_key] != after[value_key], (
+        "The eligible VALUE digest must distinguish alias-free callee code placement"
     )
 
 
