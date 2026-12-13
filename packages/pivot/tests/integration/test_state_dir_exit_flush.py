@@ -440,6 +440,7 @@ def _helper_wait_native(
 
 
 def _helper_quit_inside_native_watch(run: _NativeTuiRun) -> list[dict[str, object]]:
+    _helper_wait_native(run, "ui_ready")
     (run.directory / "arm").touch()
     entered = _helper_wait_native(run, "native_entry")
     deadline = time.monotonic() + 30
