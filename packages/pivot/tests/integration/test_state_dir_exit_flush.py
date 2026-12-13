@@ -873,7 +873,7 @@ async def _helper_reload_until_write_open_or_reloaded(
 def test_quit_saves_a_completed_fingerprint_batch_before_the_reload_writer_opens(
     tmp_path: pathlib.Path,
 ) -> None:
-    """Main-thread quit persists completed caches even when a reload writer pauses before opening the lock."""
+    """Quit persists completed caches while a reload is paused before opening its write lock."""
     home, root = _project(tmp_path, "s1")
     (root / "s1").mkdir()
     (root / "state").symlink_to("s1")
@@ -883,6 +883,7 @@ def test_quit_saves_a_completed_fingerprint_batch_before_the_reload_writer_opens
         _wait_for(run.proc, run.log, (root / "s1" / "agent.sock").exists, "RPC socket")
         readiness = anyio.run(_helper_reload_until_write_open_or_reloaded, tmp_path, root, run)
         (run.directory / "readiness.json").write_text(json.dumps({"source": readiness}) + "\n")
+        assert readiness == "path_open", "the reload did not pause before opening its write lock"
         (root / "s2").mkdir()
         relinked = root / "state.relinked"
         relinked.symlink_to("s2")

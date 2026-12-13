@@ -2865,32 +2865,38 @@ def test_watch_tui_quit_does_not_wait_for_an_rpc_worker(
                 assert after["public-claim"] == "claimed", after
                 _helper_assert_rpc_committed(project_root, cache_dir, reports)
             finally:
-                rescue = _helper_rpc_quit_snapshot(command, reports)
-                if holder is not None and naming_path is not None:
-                    rescue["naming-holder"] = _helper_naming_holder_snapshot(holder, naming_path)
-                (reports / "pre-rescue.json").write_text(json.dumps(rescue) + "\n")
-                if not (reports / "before-worker-release.json").exists():
-                    (reports / "before-worker-release.json").write_text(json.dumps(rescue) + "\n")
-                if holder is not None and not (reports / "worker-release-sent.json").exists():
-                    (reports / "worker-release-sent.json").write_text(
-                        json.dumps({"time": time.monotonic(), "cleanup": True}) + "\n"
-                    )
-                if holder is not None:
-                    if not released:
-                        fcntl.flock(holder, fcntl.LOCK_UN)
-                    os.close(holder)
-                if (reports / "arm").exists():
-                    gates["begin-quit"].write(b"x")
-                    gates["final-release"].write(b"x")
-                if query_started:
-                    gates["quit"].write(b"x")
-                else:
-                    # Returning the TUI substitute requests real cleanup without starting commit.
-                    gates["abort-query"].write(b"x")
-                gates["finish"].write(b"x")
-                exit_code = command.wait(timeout=40)
-                (reports / "process-exit").write_text(str(exit_code))
-                shutil.copyfile(tmp_path / "command" / "stderr", reports / "stderr")
+                try:
+                    rescue = _helper_rpc_quit_snapshot(command, reports)
+                    if holder is not None and naming_path is not None:
+                        rescue["naming-holder"] = _helper_naming_holder_snapshot(
+                            holder, naming_path
+                        )
+                    (reports / "pre-rescue.json").write_text(json.dumps(rescue) + "\n")
+                    if not (reports / "before-worker-release.json").exists():
+                        (reports / "before-worker-release.json").write_text(
+                            json.dumps(rescue) + "\n"
+                        )
+                    if holder is not None and not (reports / "worker-release-sent.json").exists():
+                        (reports / "worker-release-sent.json").write_text(
+                            json.dumps({"time": time.monotonic(), "cleanup": True}) + "\n"
+                        )
+                finally:
+                    if holder is not None:
+                        if not released:
+                            fcntl.flock(holder, fcntl.LOCK_UN)
+                        os.close(holder)
+                    if (reports / "arm").exists():
+                        gates["begin-quit"].write(b"x")
+                        gates["final-release"].write(b"x")
+                    if query_started:
+                        gates["quit"].write(b"x")
+                    else:
+                        # Returning the TUI substitute requests cleanup without starting commit.
+                        gates["abort-query"].write(b"x")
+                    gates["finish"].write(b"x")
+                    exit_code = command.wait(timeout=40)
+                    (reports / "process-exit").write_text(str(exit_code))
+                    shutil.copyfile(tmp_path / "command" / "stderr", reports / "stderr")
     stderr = (tmp_path / "command" / "stderr").read_text(errors="replace")
     assert exit_code == 0, f"the RPC-worker quit probe exited {exit_code}\n{stderr}"
 
