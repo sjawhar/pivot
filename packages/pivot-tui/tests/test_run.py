@@ -1921,6 +1921,7 @@ async def test_header_title_update_queued_before_teardown_does_not_touch_removed
         with monkeypatch.context() as scheduling:
             scheduling.setattr(header, "call_next", queued.append)
             app.title = "Queued before removal"
+        assert queued, "The title change did not queue its watcher"
 
         await header.remove()
         for callback in queued:

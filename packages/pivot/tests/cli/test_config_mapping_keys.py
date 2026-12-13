@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import collections.abc
 import functools
 import itertools
@@ -491,6 +492,38 @@ def _helper_mapping_outcome(reader: str, outcome: _Outcome) -> _Outcome:
     ):
         return outcome[0], "", outcome[2]
     return outcome
+
+
+def _helper_p7_payload(reader: str, stdout: str, scope: str) -> object:
+    """Check the reader's payload shape and authored setting without pinning defaults."""
+    match reader:
+        case "completion":
+            parsed: object = ast.literal_eval(stdout)
+            assert isinstance(parsed, list), "Completion must return a list of keys"
+            keys = cast("list[object]", parsed)
+            assert all(isinstance(key, str) and key for key in keys), keys
+            assert "core.max_workers" in keys, keys
+            assert len(keys) == len(set(cast("list[str]", keys))), "Duplicate completion keys"
+            return keys
+        case "merged-config-list-json":
+            parsed_json: object = json.loads(stdout)
+            assert isinstance(parsed_json, dict), "Config JSON must be an object"
+            document = cast("dict[str, object]", parsed_json)
+            core = document["core"]
+            assert isinstance(core, dict), "Config JSON must have a core object"
+            assert cast("dict[str, object]", core)["max_workers"] == 7, core
+            return document
+        case "merged-config-list":
+            rows = dict[str, tuple[str, str]]()
+            for line in stdout.splitlines():
+                row = re.fullmatch(r"(\S+) = (.*) \((default|local|global)\)", line)
+                assert row is not None, f"Malformed config row: {line!r}"
+                assert row[1] not in rows, f"Duplicate config row: {row[1]}"
+                rows[row[1]] = row[2], row[3]
+            assert rows["core.max_workers"] == ("7", scope), rows
+            return rows
+        case _:
+            raise ValueError(reader)
 
 
 # R4's refusal, and the file of each scope as its words show it
@@ -1873,7 +1906,7 @@ def test_each_config_reader_prints_what_the_base_prints_for_mapping_keys(
 ) -> None:
     """Rows 8, P2 and P7: readers preserve authored mapping output and refusals byte for byte.
 
-    Successful completion/default inventories are covered by R1's hash/read checks instead.
+    R1 covers counted-row inventories; P7 compares them with a simple control config.
     Scoped/get output, source-config imports and mapping-key serialization remain compared
     on rows 1 to 3, 4b, P1 and P7 at n = 2 and scoped rows 1 and 2 at n = 12."""
     _helper_write_files(config_project, files)
@@ -1881,6 +1914,28 @@ def test_each_config_reader_prints_what_the_base_prints_for_mapping_keys(
     outcome = _helper_run(reader, scope, config_project)
 
     assert outcome == expected, _helper_shown(outcome)
+
+
+@pytest.mark.parametrize("text", _P7_FILES.values(), ids=list(_P7_FILES))
+@pytest.mark.parametrize("scope", ["local", "global"])
+@pytest.mark.parametrize("reader", ["completion", "merged-config-list", "merged-config-list-json"])
+def test_p7_unknown_mapping_keys_preserve_merged_reader_payloads(
+    config_project: pathlib.Path, text: str, scope: str, reader: str
+) -> None:
+    """P7's ignored mapping keys leave valid completion/config payloads and the file unchanged."""
+    control_text = "core:\n  max_workers: 7\n"
+    path = _helper_write_files(config_project, {scope: control_text})[scope]
+    control = _helper_run(reader, scope, config_project)
+    assert (control[0], control[2]) == (0, ""), _helper_shown(control)
+    expected = _helper_p7_payload(reader, control[1], scope)
+    assert path.read_text() == control_text, "The control read rewrote config"
+    path.write_text(text + control_text)
+
+    outcome = _helper_run(reader, scope, config_project)
+
+    assert (outcome[0], outcome[2]) == (0, ""), _helper_shown(outcome)
+    assert _helper_p7_payload(reader, outcome[1], scope) == expected, _helper_shown(outcome)
+    assert path.read_text() == text + control_text, "The P7 read rewrote config"
 
 
 def test_a_parsed_key_hashes_and_equals_as_ruamels_own_key() -> None:
