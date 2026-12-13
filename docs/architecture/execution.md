@@ -291,6 +291,15 @@ StateDB is an LMDB-backed key-value store for all pipeline state. Keys use prefi
 
 **Path handling strategies:** Hash keys use `resolve()` (follows symlinks) so that symlinked files deduplicate to the same cache entry. Generation keys use `normpath()` (preserves symlinks) so that logical path identity is maintained for dependency tracking.
 
+**`.pvt` discovery:** The walk searches the whole project, including stage outputs and
+directories named `.git` or `.pivot`. Only the repro/run pre-flight writes a memo of directory
+names to the running account's mode-0600 `state.lmdb/pvt-memo-<uid>` file, and only if that
+directory already exists. Every walk reloads it, stats every directory and rereads every
+sidecar. A listing is reused only when its device, inode, mtime and ctime match, both times
+are more than 2 seconds old, fit signed 64-bit nanoseconds and are not both whole seconds,
+and the filesystem is allowlisted. Untrusted, partial or unreadable memos mean a full listing.
+
+
 ### Multi-process safety
 
 - Workers open StateDB in `readonly=True` mode (no write contention)

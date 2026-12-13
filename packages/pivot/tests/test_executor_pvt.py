@@ -97,6 +97,20 @@ def test_run_fails_when_tracked_file_missing(
         executor.run(pipeline=test_pipeline)
 
 
+def test_run_refuses_a_missing_tracked_file_inside_a_stage_output(
+    test_pipeline: Pipeline, pipeline_dir: pathlib.Path
+) -> None:
+    """A missing tracked file is not hidden by the pipeline's output declaration."""
+    (pipeline_dir / "data.csv").write_text("x")
+    _register_data_stage(_process_simple)
+    track.write_pvt_file(
+        _output("process") / "ghost.csv.pvt", {"path": "ghost.csv", "hash": "abc123", "size": 1}
+    )
+
+    with pytest.raises(exceptions.TrackedFileMissingError, match="ghost.csv"):
+        executor.run(pipeline=test_pipeline)
+
+
 def test_run_succeeds_with_hash_mismatch(
     test_pipeline: Pipeline, pipeline_dir: pathlib.Path, runner: click.testing.CliRunner
 ) -> None:

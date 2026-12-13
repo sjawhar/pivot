@@ -286,6 +286,23 @@ def test_discover_pvt_files_with_directory_manifest(tmp_path: pathlib.Path) -> N
     assert len(manifest) == 3
 
 
+def test_discover_pvt_files_includes_outputs_and_state_named_directories(
+    tmp_path: pathlib.Path,
+) -> None:
+    paths = [
+        tmp_path / "data/p/tree.dat/nested/x.csv",
+        tmp_path / "child/.git/x.csv",
+        tmp_path / "sub/.pivot/cache/x.csv",
+    ]
+    for path in paths:
+        path.parent.mkdir(parents=True)
+        track.write_pvt_file(
+            track.get_pvt_path(path), track.PvtData(path="x.csv", hash="h0", size=1)
+        )
+
+    assert set(track.discover_pvt_files(tmp_path)) == {str(path) for path in paths}
+
+
 # Validation
 
 
