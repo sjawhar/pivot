@@ -108,6 +108,12 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
 - **`test_shared_key_identity_relations.py`** - Identity-sensitive enum, loader, slot, module,
   external-receiver, schema and hint references, including structured quiet private metadata,
   cold/warm/second-process class-identity controls, and cyclic, deep and repeated annotation lists.
+- **`test_shared_key_hint_routes.py`** - Generic hint, dispatch and loader-MRO identity routes;
+  `Annotated` function, class, dataclass, TypedDict, NamedTuple and pydantic field metadata.
+  Equal-form set/frozenset holders retain metadata/default pairings, with ordered controls,
+  future function annotations and fresh/cache-enabled parity. Readable library metadata keeps
+  process-stable bytes without a warning; opaque metadata, unread enum values and metadata-only
+  classes too deep to identify use a per-object fallback instead of staying stale.
 - **`test_shared_key_canonical_relations.py`** - Undirected prism/K3,3 marker pairings,
   complete-manifest process determinism with opposite regular-component creation orders, and
   root-component connectivity without unused namespace-owner hubs. Equal closures pin one
@@ -367,6 +373,10 @@ These rows cover distinct holders of a shared value key. Ordinary entries remain
 | Tied relation graphs are fingerprinted through the manifest cache before and after a value swap | Replay equals the fresh manifest (an ambiguous candidate may miss) | `test_shared_key_relations.py::test_tied_relation_cached_replay_matches_fresh_walk` |
 | Function or schema annotation lists become cyclic or 1,500 levels deep without adding a user target | No change or new refusal (uncached and cache-enabled manifests agree) | `test_shared_key_identity_relations.py::test_annotation_lists_preserve_unchanged_manifests_without_new_refusals` |
 | One user-target annotation sublist appears twice, or two equal copies occupy the same positions | No change (both target occurrences remain, under an eligible values projection) | `test_shared_key_identity_relations.py::test_annotation_list_aliases_retain_each_reached_target_occurrence` |
+| Swapping defaults between holders whose function, class or pydantic field `Annotated` metadata differs | Yes; fresh and cache-enabled complete manifests agree | `test_shared_key_hint_routes.py::test_annotated_metadata_preserves_scalar_default_pairing` |
+| Different opaque metadata or enum values distinguish holders only by their unread state | Per-object fallback changes the pairing within a process and reruns in a fresh process, with one warning | `test_shared_key_hint_routes.py::test_opaque_metadata_takes_a_per_object_fallback`, `::test_opaque_enum_value_takes_a_per_object_fallback` |
+| A class named only in metadata has an identity too deep to form | Per-object fallback, not a new refusal | `test_shared_key_hint_routes.py::test_metadata_only_class_too_deep_to_identify_takes_a_per_object_fallback` |
+| An eligible stage keeps readable Pivot loader metadata and an `annotated_types.Ge` constraint unchanged | Complete manifest bytes agree between fresh processes, without a fallback warning | `test_shared_key_hint_routes.py::test_readable_library_metadata_keeps_an_eligible_manifest_stable` |
 | Distinct-tag tuple holders swap non-first values while their first ordinary value is not the minimum | Yes (ordinary first value retained) | `test_shared_key_rank_ties.py::test_tuple_holder_swaps_change_the_manifest` |
 | Equal VALUE observations share tied tags beside differing LABEL observations | No VALUE aggregate (eligibility remains per key) | `test_shared_key_rank_ties.py::test_tied_holder_equal_observations_add_no_value_entry` |
 | A factory-local loader subclass inherits a member from a base with the same qualified name, held in a partial | No key change (ordinary member keeps the loader node's identity suffix) | `test_shared_key_rank_ties.py::test_same_named_held_loader_inheritance_keeps_ordinary_keys` |

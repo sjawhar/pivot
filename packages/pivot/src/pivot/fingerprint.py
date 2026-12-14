@@ -246,6 +246,11 @@ _SUPPRESS_TYPE_ERROR = contextlib.suppress(TypeError)
 _get_type_hints_cache: weakref.WeakKeyDictionary[Callable[..., Any], dict[str, Any]] = (
     weakref.WeakKeyDictionary()
 )
+# The same hints with their `Annotated` metadata, which only a relation digest reads
+# (`_metadata_items`), kept apart so every other reader still gets the stripped hints.
+_get_type_hints_extras_cache: weakref.WeakKeyDictionary[Callable[..., Any], dict[str, Any]] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 # Module-level state for persistent AST hash caching, in the process that fingerprints stages,
@@ -795,6 +800,7 @@ _active_binding: contextvars.ContextVar[_BindingMember | None] = contextvars.Con
 class _IdentityTarget:
     obj: object
     form: "_Form | None" = None
+    unread: bool = False
 
 
 @dataclasses.dataclass(slots=True, eq=False)
@@ -807,7 +813,8 @@ class _Node:
     child view for replay. Relation labels use only `own_entries` and `own_contributions`, so
     callee code stays on its own vertex; `read_edges` and `relation_reaches` retain non-callable
     reads too. `occurrences` groups the latter without changing replay paths; `form_children`
-    identifies ordinary edges already represented by their raw report occurrences."""
+    identifies ordinary edges already represented by their raw report occurrences. `metadata`
+    names owners whose `Annotated` metadata only a relation digest reads (`_metadata_items`)."""
 
     obj: Any  # held, so its id is not reused while the walk lives
     kind: _NodeKind
@@ -840,6 +847,9 @@ class _Node:
     occurrence_roots: list[int] = dataclasses.field(default_factory=list[int])
     namespaces: list[object] = dataclasses.field(default_factory=list[object])
     identity_forms: list["_Form"] = dataclasses.field(default_factory=list["_Form"])
+    metadata: list[tuple[tuple[str, ...], Any, "_MetadataKind"]] = dataclasses.field(
+        default_factory=list[tuple[tuple[str, ...], Any, "_MetadataKind"]]
+    )
     refusals: list[_Refusal] = dataclasses.field(default_factory=list[_Refusal])
     sources: dict[str, str] = dataclasses.field(default_factory=dict[str, str])
     contributions: CodeContributions = dataclasses.field(default_factory=dict)
@@ -2608,17 +2618,21 @@ def _index_identity_target(
     indices: dict[_Node | str | _IdentityTarget, int],
     objects: dict[int, object],
     object_indices: dict[int, int],
-    pending: "collections.deque[tuple[int, _Form]]",
+    pending: "collections.deque[tuple[int, str, _Form | _IdentityTarget]]",
     local: list[str],
     edges: list[list[tuple[str, int]]],
 ) -> None:
     identity = id(target.obj)
     if identity not in objects:
-        return
+        if not target.unread:
+            return
+        objects[identity] = target.obj
     index = _relation_object_index(identity, object_indices, local, edges)
     indices[target] = index
-    if target.form is not None:
-        pending.append((index, target.form))
+    if target.unread:
+        pending.append((index, '["metadata"]', target))
+    elif target.form is not None:
+        pending.append((index, '["metadata"]', target.form))
 
 
 type _RelationCertificate = tuple[
@@ -2981,7 +2995,11 @@ def _relation_digest(
     holders: dict[str, dict[int, tuple[tuple[str, ...], set[str]]]],
     families: dict[str, set[str]],
 ) -> str:
-    """Hash the exact rooted relation graph without changing its extraction."""
+    """Hash the exact rooted relation graph without changing its extraction. Each node's
+    `Annotated` metadata is read here, so only a projection with an eligible key reads it. A part
+    no row reads, and no other reader reads (`_relation_descriptor_form`), is labelled by its
+    object, so the stage reruns, with the warning a function with no source gives
+    (`_compute_function_hash`)."""
     indices = dict[_Node | str | _IdentityTarget, int](
         (node, index) for index, node in enumerate(nodes)
     )
@@ -3036,12 +3054,12 @@ def _relation_digest(
     for identity, index in holder_indices.items():
         hub = _relation_object_index(identity, object_indices, local, edges)
         edges[index].append(('["holder-of"]', hub))
-    pending = collections.deque[tuple[int, _Form]]()
+    pending = collections.deque[tuple[int, str, _Form | _IdentityTarget]]()
     for node in nodes:
         index = indices[node]
         hub = _relation_object_index(id(_binding_owner(node.obj)), object_indices, local, edges)
         edges[index].append((json.dumps(("view", node.kind.value), separators=(",", ":")), hub))
-        pending.extend((hub, form) for form in node.identity_forms)
+        pending.extend((hub, '["metadata"]', form) for form in node.identity_forms)
         edges[index].extend(
             (json.dumps(("read", path), separators=(",", ":")), indices[entry])
             for path, entry in node.read_edges
@@ -3059,10 +3077,36 @@ def _relation_digest(
                 _index_identity_target(
                     target, indices, objects, object_indices, pending, local, edges
                 )
-    seen_forms = set[tuple[int, int]]()
+    unread = list[object]()
+    descriptor_forms = dict[int, _Form]()
+    # Held until the digest ends: `seen_forms` keys each form by its id.
+    metadata_forms = list[_Form]()
+    for node in nodes:
+        index = indices[node]
+        for prefix, owner, kind in node.metadata:
+            for route, item in _metadata_items(owner, kind):
+                form = _metadata_form(item)
+                metadata_forms.append(form)
+                label = json.dumps(("metadata", [*prefix, *route]), separators=(",", ":"))
+                pending.append((index, label, form))
+    seen_forms = set[tuple[int, str, int]]()
     while pending:
-        hub, original = pending.popleft()
-        key = (hub, id(original))
+        source, label, value = pending.popleft()
+        if isinstance(value, _IdentityTarget):
+            obj = value.obj
+            original = descriptor_forms.get(id(obj))
+            if original is None:
+                original = _relation_descriptor_form(obj)
+                if original is None:
+                    unread.append(obj)
+                    original = _Form(
+                        json.dumps(("unread", xxhash.xxh64(str(id(obj)).encode()).hexdigest())),
+                        (),
+                    )
+                descriptor_forms[id(obj)] = original
+        else:
+            original = value
+        key = (source, label, id(original))
         if key in seen_forms:
             continue
         seen_forms.add(key)
@@ -3070,7 +3114,7 @@ def _relation_digest(
         index = len(local)
         local.append(json.dumps(("metadata", form.text), separators=(",", ":")))
         edges.append([])
-        edges[hub].append(('["metadata"]', index))
+        edges[source].append((label, index))
         reaches = list[tuple[tuple[str, ...], _Node | str | _IdentityTarget]]()
         for path, _, target in form.reports:
             identity_target = cast("_IdentityTarget", target)
@@ -3079,6 +3123,15 @@ def _relation_digest(
             )
             reaches.append((path, identity_target))
         _relation_occurrences(reaches, form.occurrences, form.roots, index, indices, local, edges)
+    if unread:
+        first = unread[0]
+        _logger.warning(
+            "Cannot read the state of '%s', which tells apart the objects under one manifest "
+            + "key. Using non-deterministic fallback — this stage will re-run every time. Make it "
+            + "a value Pivot reads, such as a scalar or a dataclass of scalars, for stable "
+            + "fingerprinting.",
+            _definition_ref(first if issubclass(type(first), type) else type(first)),
+        )
     for node in nodes:
         _relation_occurrences(
             node.relation_reaches,
@@ -3960,6 +4013,7 @@ def _expand_class(cls: type) -> None:
     is reached through `__bases__`, not by a name, so it is keyed as a class inside a value is
     (`_class_key`): two bases one factory made keep apart.
     """
+    _current_node().metadata.append((_walk_path.get(), cls, "annotations"))
     if is_user_code(cls):
         try:
             tree = _source_tree(cls)
@@ -6704,12 +6758,14 @@ def _resolve_annotations_individually(func: Callable[..., Any]) -> dict[str, Any
     return resolved
 
 
-def _resolved_type_hints(func: Callable[..., Any]) -> dict[str, Any]:
-    """Return `func`'s type hints, resolved once per function per process."""
+def _resolved_type_hints(func: Callable[..., Any], *, extras: bool = False) -> dict[str, Any]:
+    """Return `func`'s type hints, resolved once per function per process; with `extras`, with
+    their `Annotated` metadata, from a cache of their own."""
     _t = metrics.start()
+    cache = _get_type_hints_extras_cache if extras else _get_type_hints_cache
     # Check cache first. TypeError raised for non-weakly-referenceable functions (builtins).
     try:
-        hints = _get_type_hints_cache.get(func)
+        hints = cache.get(func)
     except TypeError:
         hints = None  # Not in cache and can't be cached
 
@@ -6733,12 +6789,12 @@ def _resolved_type_hints(func: Callable[..., Any]) -> dict[str, Any]:
                 else:
                     globalns = None
                 with gc_guard.pause_gc():
-                    hints = typing.get_type_hints(func, globalns=globalns)
+                    hints = typing.get_type_hints(func, globalns=globalns, include_extras=extras)
             except Exception:
                 hints = _resolve_annotations_individually(func)
         # Cache result if function is weakly referenceable
         with contextlib.suppress(TypeError):
-            _get_type_hints_cache[func] = hints
+            cache[func] = hints
 
     metrics.end("fingerprint.get_type_hints", _t)
     return hints
@@ -6899,10 +6955,105 @@ def _type_parts(hint: Any) -> Iterator[Any]:
             stack.extend(reversed(typing.get_args(part)))
 
 
+type _MetadataKind = typing.Literal["hints", "fields", "annotations"]
+
+
+def _metadata_items(owner: Any, kind: _MetadataKind) -> list[tuple[tuple[str, ...], object]]:
+    """Each `Annotated` metadata item that `owner`'s type hints (`hm:`), pydantic fields
+    (`field:`, with each field's `metadata`) or own class annotations (`an:`) hold, at its route
+    (`_annotation_metadata`). No other reader sees it, so nothing but a relation digest changes."""
+    items = list[tuple[tuple[str, ...], object]]()
+    with gc_guard.pause_gc():
+        match kind:
+            case "hints":
+                for parameter, hint in _resolved_type_hints(owner, extras=True).items():
+                    items.extend(_annotation_metadata(hint, (f"hm:{parameter}",)))
+            case "fields":
+                fields = cast("Mapping[str, Any]", getattr(owner, "model_fields", {}))
+                for name, field_info in fields.items():
+                    route = (f"field:{name}",)
+                    metadata = getattr(field_info, "metadata", None)
+                    if type(metadata) is list:
+                        items.extend(
+                            ((*route, f"m:{index}"), item)
+                            for index, item in enumerate(tuple(cast("list[object]", metadata)))
+                        )
+                    items.extend(
+                        _annotation_metadata(getattr(field_info, "annotation", None), route)
+                    )
+            case "annotations":
+                for name, annotation in _class_annotations(owner).items():
+                    items.extend(_annotation_metadata(annotation, (f"an:{name}",)))
+    return items
+
+
+def _annotation_metadata(hint: Any, route: tuple[str, ...]) -> list[tuple[tuple[str, ...], object]]:
+    """Each metadata item of each `Annotated` in `hint`, at the position the stripped hint gives
+    it (`_collect_hint_classes`) and its index (`m:INDEX`). A hint nested too deep to read whole
+    is read again from a stack (`_type_parts`), as `_collect_deep_hint_classes` reads it."""
+    found = list[tuple[tuple[str, ...], object]]()
+    try:
+        _collect_annotation_metadata(hint, route, found, set[int]())
+    except RecursionError:
+        found.clear()
+        for index, part in enumerate(_type_parts(hint)):
+            if typing.get_origin(part) is typing.Annotated:
+                path = (*route, f"deep:{index}")
+                found.extend(
+                    ((*path, f"m:{position}"), item)
+                    for position, item in enumerate(part.__metadata__)
+                )
+    return found
+
+
+def _collect_annotation_metadata(
+    hint: Any,
+    route: tuple[str, ...],
+    found: list[tuple[tuple[str, ...], object]],
+    active: set[int],
+) -> None:
+    if issubclass(type(hint), type):
+        return
+    if type(hint) is list:
+        # A `Callable`'s argument list: one that holds itself ends at its back-edge.
+        identity = id(cast("list[Any]", hint))
+        if identity in active:
+            return
+        active.add(identity)
+        for index, item in enumerate(tuple(cast("list[Any]", hint))):
+            _collect_annotation_metadata(item, (*route, f"a:{index}"), found, active)
+        active.discard(identity)
+        return
+    origin = typing.get_origin(hint)
+    if origin is typing.Annotated:
+        found.extend(((*route, f"m:{index}"), item) for index, item in enumerate(hint.__metadata__))
+        _collect_annotation_metadata(hint.__origin__, route, found, active)
+    elif origin is not None:
+        for index, arg in enumerate(typing.get_args(hint)):
+            _collect_annotation_metadata(arg, (*route, f"a:{index}"), found, active)
+
+
+def _class_annotations(cls: type) -> dict[str, Any]:
+    """`cls`'s own evaluated annotations, read from its namespace so no metaclass code runs. A
+    string one (`from __future__ import annotations`) is left out: `typing.get_type_hints` resolves
+    its names in the module's namespace, which every definition of the class there shares, so only
+    its text, which the class's code hash holds, can tell two definitions apart."""
+    raw = _class_namespace(cls).get("__annotations__")
+    if type(raw) is not dict:
+        return {}
+    return {
+        name: annotation
+        for name, annotation in tuple(cast("dict[object, Any]", raw).items())
+        if type(name) is str and type(annotation) is not str
+    }
+
+
 def _process_type_hint_dependencies(func: Callable[..., Any]) -> None:
     """Add an edge to each user class in `func`'s type hints (`hc:INDEX`), and record by name the
     module of each library class in them (`_hint_parts`); a pydantic model's schema and field
-    defaults are its class node's (`_process_model_schema`)."""
+    defaults are its class node's (`_process_model_schema`). A relation digest reads the hints'
+    `Annotated` metadata (`_metadata_items`)."""
+    _current_node().metadata.append((_walk_path.get(), func, "hints"))
     try:
         parts = _hint_parts(func)
     except _DeepInputRefusal as error:
@@ -6969,6 +7120,7 @@ def _process_model_schema(model: type) -> None:
     state refuses the stage (`_admit`). A cache hit reads the schema hash again, field defaults
     included (`schema`)."""
     key = _current_node().key
+    _current_node().metadata.append((_walk_path.get(), model, "fields"))
     identities = list[tuple[tuple[str, ...], object]]()
     field_classes, fields_too_deep = _model_field_classes(model, identities)
     if fields_too_deep:
@@ -7205,6 +7357,18 @@ class _ReportKind(enum.Enum):
     DEEP = "deep"
 
 
+# A part whose state no row reads: an admitted form refuses the stage at each (`_admit`), and an
+# identity form keeps it as an identity a relation digest labels by its object. A tuple, so `in`
+# compares by identity and runs no `Enum.__hash__`.
+_UNREAD_KINDS = (
+    _ReportKind.OPAQUE,
+    _ReportKind.MARK,
+    _ReportKind.CALLABLE,
+    _ReportKind.PROXY,
+    _ReportKind.HOOKED,
+)
+
+
 # One thing a form reports: the steps from the value to it (`_read_step`), its kind, and the
 # object (for MODULE and EXTERNAL, the module's name).
 type _Report = tuple[tuple[str, ...], _ReportKind, Any]
@@ -7251,6 +7415,8 @@ def _identity_form(form: _Form) -> _Form:
         ):
             target = obj if type(obj) is _IdentityTarget else _identity_target(obj)
             reports.append((path, _ReportKind.IDENTITY, target))
+        elif kind in _UNREAD_KINDS:
+            reports.append((path, _ReportKind.IDENTITY, _IdentityTarget(obj, unread=True)))
         elif kind is _ReportKind.DEEP:
             reports.append((path, kind, obj))
         positions.append(len(reports))
@@ -7270,6 +7436,42 @@ def _identity_form(form: _Form) -> _Form:
         ),
         form.roots,
     )
+
+
+def _relation_descriptor_form(value: object) -> _Form | None:
+    """The state another reader already reads, for a descriptor `_form` writes as opaque or a
+    proxy: a slot by its declaring class and name (`_slot_values`), and a pydantic private
+    attribute by its default and default factory (`_pydantic_model_parts`). None for any other
+    value, whose state no row reads."""
+    value_type = type(value)
+    if value_type is types.MemberDescriptorType:
+        declared = (
+            object.__getattribute__(value, "__objclass__"),
+            object.__getattribute__(value, "__name__"),
+        )
+    else:
+        fields = sys.modules.get("pydantic.fields")
+        if fields is None or value_type is not getattr(fields, "ModelPrivateAttr", None):
+            return None
+        declared = (
+            object.__getattribute__(value, "default"),
+            object.__getattribute__(value, "default_factory"),
+        )
+    try:
+        return _identity_form(_form(declared))
+    except _DeepInputRefusal:
+        return None
+
+
+def _metadata_form(item: object) -> _Form:
+    """Keep metadata identity reports; a depth refusal takes the object's fallback label."""
+    try:
+        return _identity_form(_form(item))
+    except _DeepInputRefusal:
+        return _Form(
+            json.dumps(_TOO_DEEP),
+            (((), _ReportKind.IDENTITY, _IdentityTarget(item, unread=True)),),
+        )
 
 
 def _form(value: Any, *, recording: bool = False, subject: str = "A value") -> _Form:
@@ -7482,7 +7684,9 @@ class _FormBuilder:
 
     def report(self, kind: _ReportKind, obj: Any, *steps: str) -> None:
         if self.quiet and kind not in (_ReportKind.IDENTITY, _ReportKind.DEEP):
-            if kind not in (_ReportKind.FUNCTION, _ReportKind.CLASS, _ReportKind.LOADER):
+            if kind in _UNREAD_KINDS:
+                obj = _IdentityTarget(obj, unread=True)
+            elif kind not in (_ReportKind.FUNCTION, _ReportKind.CLASS, _ReportKind.LOADER):
                 return
             kind = _ReportKind.IDENTITY
         self.reports.append(((*self.path, *steps), kind, obj))

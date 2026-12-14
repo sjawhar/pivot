@@ -19,6 +19,9 @@ https://github.com/sjawhar/pivot/releases
 
 ### Bug Fixes
 
+- Retain `Annotated` metadata when pairing observations under shared fingerprint keys.
+  Unreadable relation state uses a per-object fallback and warns instead of leaving a stale
+  result cached; readable metadata remains portable.
 - Keep collected deep enum-value refusals at their original value-root paths while
   retaining the enum's identity relationships.
 - Keep deferred TUI header title updates within the App and Header pump lifetimes,

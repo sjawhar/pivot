@@ -149,8 +149,29 @@ Occurrences group the reports from one unordered member or mapping entry; entrie
 key and value form texts. Memoized forms replay the same paths, multiplicities and nested groups.
 Quiet class metadata retains field and private-attribute names and positional roles, not a flat
 set of referenced objects. Its full relation form is cached only for the current fingerprint
-pass, independently of an ordinary AST-digest cache hit. This adds no user-value read, code
-walk, admission or refusal.
+pass, independently of an ordinary AST-digest cache hit. Identity reports add no code walk,
+ordinary entry, admission or refusal.
+ 
+`Annotated` metadata has a separate relation-only read. Function hints retain their parameter
+and generic-argument positions (`hm:<parameter>/…/m:<index>`); class annotations retain their
+field positions (`an:<field>/…/m:<index>`). Pydantic fields also retain `FieldInfo.metadata`
+(`field:<field>/m:<index>`), including items appended after class creation. The metadata uses
+the value's existing form text and identity reports. Resolving function hints with
+`include_extras=True` uses a separate cache: ordinary hint classes, library-module entries,
+`hc:`/`fc:` indices and replay tokens stay unchanged. The read runs only inside a relation
+digest, never for a projection without an eligible key or the singleton shortcut.
+
+An unreadable part of a metadata or existing identity form cannot distinguish two holders by
+its type-only text. Such a part instead gets an id-based fallback label, as user code whose
+source cannot be read does. The warning says “Using non-deterministic fallback — this stage
+will re-run every time.” Labels distinguish different unread objects within one process and
+change between processes; no new stage refusal is added. This applies to any unread part in
+the eligible projection, even if another path already distinguishes its holders, so it can
+force additional reruns. Readable metadata and identity forms remain portable. A helper
+declared `@fingerprint_by_name` keeps its declared module-and-name equivalence and does not
+take this fallback; see [the declaration's contract](../concepts/fingerprinting.md#pivotfingerprint_by_name).
+
+Classes named only in metadata receive relation labels, not a new ordinary code walk.
 
 Two-way colour refinement starts with the root distinguished and uses exact integer ranks for
 each vertex's local label and its labelled incoming and outgoing colour multisets. Refinement
