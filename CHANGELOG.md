@@ -12,6 +12,11 @@ https://github.com/sjawhar/pivot/releases
   Names must be valid PEP 508 distribution names and compare after PEP 503 normalisation.
   The default empty list leaves existing manifests unchanged.
 
+### Performance
+
+- Skip shared-value aggregation in non-recording fingerprint projections that cannot
+  contain two binding holders. Ordinary traversal and cache validation are unchanged.
+
 ### Bug Fixes
 
 - Keep deferred TUI header title updates within the App and Header pump lifetimes,

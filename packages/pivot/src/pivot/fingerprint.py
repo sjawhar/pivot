@@ -3160,6 +3160,10 @@ def _project(
             if id(child) not in seen:
                 seen.add(id(child))
                 queue.append((child, (*path, *steps)))
+    eligible = dict[str, set[tuple[str, ...]]]()
+    # Each binding member has one holder, however many values it writes.
+    if not recording and sum(map(len, bindings.values())) < 2:
+        return reads
     holders = dict[str, dict[int, tuple[tuple[str, ...], set[str]]]]()
     representatives = dict[str, str]()
     families = {
@@ -3203,7 +3207,6 @@ def _project(
                     values.update(written.get(key, ()))
                     if tag < previous_tag:
                         by_owner[identity] = (tag, values)
-    eligible = dict[str, set[tuple[str, ...]]]()
     for key, by_owner in holders.items():
         if len(by_owner) < 2:
             continue
