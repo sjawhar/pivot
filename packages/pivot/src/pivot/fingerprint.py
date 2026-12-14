@@ -2551,18 +2551,29 @@ def _relation_records(
 @dataclasses.dataclass(slots=True)
 class _RelationBlind:
     """What the value-blind relation graph masks: the eligible keys, the ids of their owners,
-    and each node key that ends in a digest of its class's state (`<name>@<digest>`), which can
-    hold an eligible value, with that digest masked."""
+    the nodes of eligible values (`_relation_values`), and node keys by their masked names
+    (`renames`): each key that ends in a digest of its class's state (`<name>@<digest>`), which
+    can hold an eligible value, and each value node's key and its plain `<name>`, as which of
+    two same-named values its module holds by name moves with the value."""
 
     keys: frozenset[str]
     owners: frozenset[int]
+    values: frozenset[_Node]
     renames: dict[str, str]
     identities: dict[int, "_Form"] = dataclasses.field(default_factory=dict[int, "_Form"])
+    pattern: re.Pattern[str] | None = dataclasses.field(init=False, default=None)
+
+    def __post_init__(self) -> None:
+        if self.renames:
+            # One pass, longest name first, so a masked name is not masked again, and a name
+            # is masked only where it stands whole, not as the start of a longer one.
+            names = "|".join(map(re.escape, sorted(self.renames, key=len, reverse=True)))
+            self.pattern = re.compile(rf"(?<![\w.@])(?:{names})(?![\w@])")
 
     def key(self, key: str) -> str:
-        for name, masked in self.renames.items():
-            key = key.replace(name, masked)
-        return key
+        if self.pattern is None:
+            return key
+        return self.pattern.sub(lambda match: self.renames[match[0]], key)
 
     def identity(self, obj: object) -> "_Form":
         found = self.identities.get(id(obj))
@@ -2575,6 +2586,42 @@ class _RelationBlind:
             return _form(value, mask=self.owners).text
         except _DeepInputRefusal:
             return json.dumps(_TOO_DEEP)
+
+
+def _relation_held(
+    node: _Node, families: Mapping[str, set[str]], keys: frozenset[str]
+) -> list[_BindingMember]:
+    """The node's members that bind an eligible key: what lies under their paths is the value."""
+    return [member for member in node.members if families[member.binding_ref] & keys]
+
+
+def _relation_under(
+    path: tuple[str, ...], held: list[_BindingMember], member: _BindingMember | None = None
+) -> bool:
+    return any(other is not member and path[: len(other.path)] == other.path for other in held)
+
+
+def _relation_values(
+    nodes: list[_Node], families: Mapping[str, set[str]], keys: frozenset[str]
+) -> frozenset[_Node]:
+    """The nodes of eligible values: each node a child or reach under an eligible binding's path
+    reaches, and the nodes those reach."""
+    pending = list[_Node]()
+    for node in nodes:
+        held = _relation_held(node, families, keys)
+        if held:
+            for path, target in (*node.children, *node.relation_reaches):
+                if type(target) is _Node and _relation_under(path, held):
+                    pending.append(target)
+    found = set[_Node]()
+    while pending:
+        node = pending.pop()
+        if node not in found:
+            found.add(node)
+            for _, target in (*node.children, *node.relation_reaches):
+                if type(target) is _Node:
+                    pending.append(target)
+    return frozenset(found)
 
 
 def _relation_member_step(step: str) -> bool:
@@ -2664,10 +2711,10 @@ def _relation_view(
             node.occurrence_roots,
             metadata,
         )
-    held = [member for member in node.members if families[member.binding_ref] & blind.keys]
+    held = _relation_held(node, families, blind.keys)
 
     def under(path: tuple[str, ...], member: _BindingMember | None = None) -> bool:
-        return any(other is not member and path[: len(other.path)] == other.path for other in held)
+        return _relation_under(path, held, member)
 
     positions = [0]
     reaches = list[tuple[tuple[str, ...], _Node | str | _IdentityTarget]]()
@@ -3222,7 +3269,8 @@ class _RelationGraph:
 
 def _relation_node_label(node: _Node, blind: _RelationBlind | None) -> str:
     entries = sorted(node.own_entries.items())
-    contributions: object = _serialized_contributions(node.own_contributions)
+    serialized = _serialized_contributions(node.own_contributions)
+    contributions: object = serialized
     if blind is not None:
         # The code digest of a class with no source hashes its namespace (`_has_no_source`).
         sourceless = issubclass(type(node.obj), type) and _has_no_source(node.obj)
@@ -3230,8 +3278,9 @@ def _relation_node_label(node: _Node, blind: _RelationBlind | None) -> str:
             (blind.key(key), "*" if sourceless or key in blind.keys else value)
             for key, value in entries
         )
-        if sourceless:
-            contributions = "*"
+        contributions = (
+            "*" if sourceless else sorted([blind.key(key), *rest] for key, *rest in serialized)
+        )
     return json.dumps(("node", node.kind.value, entries, contributions), separators=(",", ":"))
 
 
@@ -3310,10 +3359,12 @@ def _relation_graph(
             adder.add(index, "reach", path, indices[child], grouped=grouped)
         hub = _relation_object_index(id(_binding_owner(node.obj)), object_indices, local, edges)
         edges[index].append((json.dumps(("view", node.kind.value), separators=(",", ":")), hub))
-        pending.extend(
-            (hub, '["metadata"]', form if blind is None else blind.identity(node.obj))
-            for form in node.identity_forms
-        )
+        if blind is None:
+            pending.extend((hub, '["metadata"]', form) for form in node.identity_forms)
+        elif node.identity_forms and node not in blind.values:
+            # Whether a value node has an identity form depends on whether its module holds it
+            # by name, which moves with the value; its key is masked for the same reason.
+            pending.append((hub, '["metadata"]', blind.identity(node.obj)))
         for path, entry in view.read_edges:
             adder.add(index, "read", path, indices[entry], grouped=grouped)
         for member in view.members:
@@ -3481,9 +3532,16 @@ def _relation_digest(
             for node in nodes
         }
         graph = _relation_graph(nodes, families, records, metadata, None)
-        renames = {node.key: node.key.partition("@")[0] + "@*" for node in nodes if "@" in node.key}
+        values = _relation_values(nodes, families, keys)
+        renames = dict[str, str]()
+        for node in nodes:
+            name = node.key.partition("@")[0]
+            if "@" in node.key:
+                renames[node.key] = f"{name}@*"
+            if node in values and name:
+                renames[name] = f"{name}@*"
         blind = _relation_graph(
-            nodes, families, records, metadata, _RelationBlind(keys, owners, renames)
+            nodes, families, records, metadata, _RelationBlind(keys, owners, values, renames)
         )
         texts = {
             identity: json.dumps(sites, separators=(",", ":"))

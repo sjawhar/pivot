@@ -1236,8 +1236,9 @@ def read():
 """
 # Each route: the declarations that give `marker` its eligible default, the expression `read`
 # scales, and the default that holds value N. The alias hides `META`, so only these copies of a
-# holder's value could tell the two holders apart. A walked default is the last load's object,
-# so a swap moves the same two objects between the holders.
+# holder's value could tell the two holders apart. A walked default is the last load's object, so
+# a swap moves the same two objects between the holders, except `own-module-class`: each holder
+# takes the class of its own load, which only the last load's module holds by name.
 _SYMMETRIC_ROUTES: dict[str, tuple[str, str, Callable[[types.ModuleType, int], object]]] = {
     "walked-function": (
         "def f1():\n    return 1\n\ndef f2():\n    return 2\n\n"
@@ -1250,6 +1251,12 @@ _SYMMETRIC_ROUTES: dict[str, tuple[str, str, Callable[[types.ModuleType, int], o
         + "def marker(value=None):\n    return value.V",
         "marker()",
         lambda _held, value: getattr(sys.modules["held"], f"K{value}"),
+    ),
+    "own-module-class": (
+        "class K1:\n    V = 1\n\nclass K2:\n    V = 2\n\n"
+        + "def marker(value=None):\n    return value.V",
+        "marker()",
+        lambda held, value: getattr(held, f"K{value}"),
     ),
     "metadata-naming-the-holder": (
         "def marker(value=0):\n    return value\n\n"

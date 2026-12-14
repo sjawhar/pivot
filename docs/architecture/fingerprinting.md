@@ -196,13 +196,16 @@ recorded value in holder records, as another key's value can hash a form that ho
 one, and the eligible values in node entries; a walk path's member ranks and dict key texts, with
 each member reaching a member vertex of its own so that what one member reaches stays together;
 each owner of an eligible key inside a form, which is written as a label without its state; a
-key's digest of a class's state (`<name>@<digest>`) and the code digest of a class with no
-source, as both hash the class's namespace; and every edge below an eligible binding's path, as
-everything there is that binding's value. A label stays unmasked only if it cannot change when
-only eligible values change, with code and source held fixed: a copy left unmasked would make the
-value-blind graph less symmetric than the swap, and the swap would stay stale. When an
-automorphism of the value-blind graph maps a holder onto a holder with another complete record,
-every holder is labelled by its object, with the same warning, and the stage reruns every time.
+key's digest of a class's state (`<name>@<digest>`), in node entries and code contributions alike,
+and the code digest of a class with no source, as both hash the class's namespace; every edge
+below an eligible binding's path, as everything there is that binding's value; and, on the nodes
+of such a value and what they reach, the plain `<name>` key and the identity form, as whether a
+module holds a value class by its name moves with the value. A label stays unmasked only if it
+cannot change when only eligible values change, with code and source held fixed: a copy left
+unmasked would make the value-blind graph less symmetric than the swap, and the swap would stay
+stale. When an automorphism of the value-blind graph maps a holder onto a holder with another
+complete record, every holder is labelled by its object, with the same warning, and the stage
+reruns every time.
 Only holders of one refined colour can share an orbit, and two of them do exactly when the
 graph's canonical certificate with one of them individualized equals that with the other, which
 also finds a rotation that no swap of two holders shows. The check stops at the first such pair.
