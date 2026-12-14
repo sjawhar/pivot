@@ -59,6 +59,7 @@ from pivot import (
     skip,
     source_provenance,
 )
+from pivot.config import io as config_io
 
 if TYPE_CHECKING:
     import pydantic.json_schema
@@ -3370,7 +3371,10 @@ def add_distribution_keys(manifest: dict[str, str]) -> None:
         return
     path = loaded_source.worker_path()
     pivot_dirs = _pivot_dir_names()
-    if not installed_distributions.needs_origins(path, pivot_dirs):
+    keyed_index_distributions = config_io.get_keyed_index_distributions()
+    if not installed_distributions.needs_origins(
+        path, pivot_dirs, keyed_index_distributions=keyed_index_distributions
+    ):
         return
     modules = dict[str, installed_distributions.ReachedModule]()
     for name in names:
@@ -3381,7 +3385,9 @@ def add_distribution_keys(manifest: dict[str, str]) -> None:
             reached = _library_part(*loaded_source.worker_spec(name))
         if reached is not None:
             modules[name] = reached
-    found = installed_distributions.distribution_keys(modules, path, pivot_dirs)
+    found = installed_distributions.distribution_keys(
+        modules, path, pivot_dirs, keyed_index_distributions=keyed_index_distributions
+    )
     prefix = _stage_prefix()
     for message in found.refusals:
         _report_refusal(prefix + message, downgradable=True)

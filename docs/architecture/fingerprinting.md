@@ -42,8 +42,8 @@ Pivot's fingerprinting system:
 | `functools.partial` | Yes | Bound args + underlying function; functions and classes in bound args walked like stage helpers |
 | Library functions and classes | Yes (name) | A global, closure cell, default or partial holding `np.mean` records `ext:<binding>` → `numpy.mean`, so rebinding it to `np.median` reruns the stage; the walk does not hash the callable's code (when it comes from a library installed from git, a local path or a local archive, the library's installed files are hashed: see the `dist:` row below) |
 | Library modules | Yes (name, not in the lock) | A library module read as a global (`np` in `np.mean(x)`) or imported in a function body, and the module that defines each library callable, is recorded by the walk as `byname:<module>`, which the worker-import check and the manifest cache read. So is the module of the library code a stage reaches where no other entry names it (`fingerprint._reached_library_module`): a library base class of a user class, a library class in a type hint or a class-body annotation, a library class, instance, enum member or exception inside a value (a partial, a default, a loader's config), each library class on a pivot loader class's MRO, a stage function that is library code, and a library callable whose `__module__` is not a string (recorded as the library module that binds it under its own name). At those places a standard-library module (`builtins` included) and a module in one of pivot's own packages are not recorded. The worker-import check covers these entries too, so a project file that shadows such a module is refused as one that shadows a module read as a global is. The stage fingerprint a lock records leaves these entries out (`fingerprint.as_locked`), so locks written before they existed stay current. Its attributes and code are not read, but for a submodule bound on it through which user code is reached (`fingerprint.bound_submodule`: a plain module, not a module subclass such as six's lazy `six.moves`, that `sys.modules` holds under its name; user code there is a user module with a source file, or a package that holds one): the project's part of a package it shares with an installed library, read through the package's name (`company.local.f()` after `import company.local`, where `company` is a namespace package with a directory in `site-packages`, or a library package whose `__init__` extends its `__path__`), is walked as a user module read as a global is (`module:company.local`, `func:company.local.f`), and a library submodule on the way (`company.sub` in `company.sub.local.f()`) is recorded by name and followed in turn (`fingerprint._process_user_submodules`). Each submodule read so gets a `submodule:<name>` key, which a lock leaves out as it leaves out the `byname:` entries, and the coordinator sends each such module with the stage, by name where cloudpickle pickles it by reference, for the worker to import before anything of the stage runs, and as the module where cloudpickle pickles it by value and Pivot's own pickler pickles it alone or refuses an object it holds that advertises a function's name, tried once per engine run; the worker binds each on its package (see [Imports a Stage Makes While It Runs](#imports-a-stage-makes-while-it-runs)); a manifest cache hit re-reads which such submodules each package holds, so one bound on it since is walked |
-| Libraries installed from git, a local path or a local archive | Yes (installed files, `dist:<name>`) | Each distribution that owns the module of one of the stage's `byname:` entries (a loader's included) and whose `direct_url.json` (PEP 610) has `vcs_info`, `dir_info` without `editable: true`, or `archive_info` with a `file:` URL (a local wheel or sdist), and each such distribution a reached one requires, directly or through others, gives the stage's manifest a `dist:<name>` key: a hash of the distribution's own installed files, read from disk. The lock records it, so a change to those files reruns the stage, and a reinstall of the same files from another commit, path, installer or virtual environment reruns nothing. See [Libraries Installed from Git or a Local Path](#libraries-installed-from-git-or-a-local-path) |
-| Libraries from a package index or a remote archive; editable installs; pivot | No key | A distribution with no `direct_url.json` (a package-index or `--find-links` install), with `archive_info` and a URL whose scheme is not `file`, or with `dir_info` and `editable: true` gets no `dist:` key, so a version bump of a package-index library reruns what it reran before this key existed: only a change to an entry the walk records for it (an `ext:` definition name, the `self:` hash of a stage function it defines, a loader's `load`, `save` and `empty`). Nor does pivot's own distribution (one with a RECORD file in one of pivot's package directories) get a key, and its requirements are not followed. An editable install whose source lies outside the interpreter's prefix and outside every `site-packages` or `dist-packages` directory is user code, walked like the project's own |
+| Libraries installed from git, a local path or a local archive; configured package-index installs | Yes (installed files, `dist:<name>`) | Each distribution that owns one of the stage's `byname:` modules (a loader's included), and each distribution a reached one requires transitively, gets `dist:<name>` when it is installed from version control, a non-editable local directory, a local archive, or a package index under a name in `core.keyed_index_distributions`. The value hashes its installed files from RECORD. See [Libraries Installed from Git or a Local Path](#libraries-installed-from-git-or-a-local-path) |
+| Other package-index installs; remote archives; editable installs; pivot | No key | A package-index install not listed in `core.keyed_index_distributions`, a remote archive and an editable install get no `dist:` key. The walk's own entries for their code, such as a library stage function's `self:` hash or a loader's methods, still count. Pivot's own distribution gets no key and its requirements are not followed. An editable install outside library locations is user code, walked like the project's own |
 | Secrets outside a stage's params | Yes (digest) | A `SecretStr`, `SecretBytes` or `Secret[T]` in a `StageParams` default on a helper, a loader config field or a partial argument hashes as its keyed `hmac:` digest, the one the lock file records (`parameters.secret_digest`), so changing it reruns the stage without its value in any manifest |
 | Class attributes a stage reads | Yes (value) | `Cls.NAME` read directly on a user class, through a user module (`settings.Config.SCALE`), or from a user class member through `self.NAME`, `cls.NAME`, `type(self).NAME`, `self.__class__.NAME`, or literal `getattr` follows the module-level rule. The value is the one the class body holds, read from the namespace of the nearest class on the real MRO that holds it, so no descriptor `__get__` and no metaclass code runs. Scalars, exact tuples and frozensets of scalars, and compiled regexes are recorded; mutable or nested values (a dataclass's or a `StageParams` class's `ClassVar` list or dict too) and instances, a descriptor object included, are refused; a plain function is walked; and a member of a user Enum is recorded by name and value. A pydantic or `StageParams` class read directly is covered by its schema hash, field defaults included; its `model_config`, read through `self` by a method, is recorded by its form (`default:<class>.model_config`), since the schema leaves parts of it out (`title`). Attributes a library base or the language defines, and descriptors (property, classmethod, staticmethod), are left to the class Abstract Syntax Tree (AST) hash. |
 | Other class-level and module reads | No | Not tracked: `Outer.Inner.X`, a `ClassVar` on a `StageParams` class read as `Params.NAME` (through `self` it follows the row above), a module read through a local alias (`s = settings; s.SCALE`) or through the object a dynamic import returns (`load("settings").SCALE`), a literal `getattr(settings, "SCALE")`, and a module held in a class attribute (`Holder.lib.SCALE`). Put such configuration in the stage's `StageParams`. |
@@ -1005,6 +1005,11 @@ stage function a library defines (`self:`) and a loader's `load`, `save` and `em
 (`loader:`). A library installed from git or from a local path can change with no new version,
 so for such a distribution Pivot also hashes the files it installed.
 
+The same rules apply to a package-index install whose distribution name the project
+lists in [`core.keyed_index_distributions`](../cli/index.md#configuration-keys).
+The names are validated as PEP 508 names and normalised as PEP 503 names when config
+is read; the default list is empty. The setting changes no other install form.
+
 **Where.** `registry._compute_fingerprint` calls `fingerprint.add_distribution_keys` once the
 stage's manifest is whole (the walk or its manifest-cache hit, the call-site wiring and every
 loader's entries) and the worker-import check has run; a `@no_fingerprint` stage gets keys too,
@@ -1017,8 +1022,8 @@ for a link outside every library path, the first file of its chain of links that
 path, as [Files Linked into site-packages](#files-linked-into-site-packages) says;
 `loaded_source.worker_spec` predicts the origin and the file at once for a
 module this process does not hold. It looks up neither when no distribution on the worker's
-`sys.path` is installed from git, a local path or a local archive, or has a `direct_url.json`
-Pivot cannot classify (`installed_distributions.needs_origins`). The keys join the manifest
+`sys.path` can give a key (including a listed package-index install) or has a
+`direct_url.json` Pivot cannot classify (`installed_distributions.needs_origins`). The keys join the manifest
 before the lock leaves out the `byname:` entries (`fingerprint.as_locked`), so the lock
 records them.
 
@@ -1039,10 +1044,12 @@ requirement lines of its `requires.txt`, as `importlib.metadata` reads them. Eac
 to the first installed distribution of that PEP 503 name on the path; a cycle ends. Each
 distribution met gets the key `dist:<name>` when it has a RECORD and its `direct_url.json` (PEP
 610) has `vcs_info` (any version control system), `dir_info` whose `editable` is not `true`, or
-`archive_info` whose `url` has the scheme `file` (a local wheel or sdist). A distribution with no
-`direct_url.json` (a package-index or `--find-links` install), with `dir_info` and
-`editable: true` (`pip install -e`, `uv pip install -e`), or with `archive_info` and another URL
-scheme (a remote archive) gets none. Nor does pivot's own distribution (one with a RECORD file in
+`archive_info` whose `url` has the scheme `file` (a local wheel or sdist). It also gets a key
+when it has no `direct_url.json` (a package-index or `--find-links` install) and the project
+lists its PEP 503 name in `core.keyed_index_distributions`. Other package-index installs,
+`dir_info` with `editable: true` (`pip install -e`, `uv pip install -e`), and `archive_info`
+with another URL scheme (a remote archive) get none. Nor does pivot's own distribution
+(one with a RECORD file in
 one of pivot's package directories, `fingerprint._PIVOT_PACKAGE_DIRS`), whose requirements are
 not followed.
 
@@ -1072,15 +1079,15 @@ Limits:
 | A distribution in a zip archive on `sys.path`, or behind any entry Pivot cannot list as a directory | Not read: it owns no module and gets no key. pip and uv install into a directory |
 | A git or local library with compiled extensions | Its extension modules have platform-tagged names (`*.cpython-313-x86_64-linux-gnu.so`) and bytes that differ by platform, compiler and build, so its `dist:` value differs between machines, and can differ when the same commit is built again: a lock written on one machine reads stale on another |
 | A version file that setuptools-scm or hatch-vcs writes into the installed package | It holds the commit (or a version made from it), so every new commit of the library changes the key, and every stage that reaches the library reruns, whatever else changed |
-| One library installed from git on one machine and from a package index on another | The first machine's lock has a `dist:` key for it and the second's has none, so each machine reads the other's lock as stale (before this key, both had only `byname:` entries, which a lock leaves out) |
+| One library installed from git on one machine and from a package index on another | Unless `core.keyed_index_distributions` lists its name, the first machine's lock has a `dist:` key for it and the second's has none, so each machine reads the other's lock as stale |
 
 Refusals: when Pivot cannot tell which installed code a stage runs, it refuses the stage with an
 error that names the stage once, first (`Stage '<name>': fingerprinting failed: `, then each
 refusal, a blank line between two), and names the distribution, its `.dist-info` directory, the
 reason and the fix (reinstall it); the warning that unsafe fingerprinting gives in its place
 starts with the stage's name (`Stage '<name>': `), as every refusal it can downgrade starts. It
-looks only when at least one distribution on the worker's `sys.path` is installed from git, a
-local path or a local archive, or has a `direct_url.json` Pivot cannot classify, and only at the
+looks only when at least one distribution on the worker's `sys.path` is keyed (including
+a listed package-index install) or has a `direct_url.json` Pivot cannot classify, and only at the
 distributions a stage needs: each one it reaches and each one those require, directly or through
 others. Pivot's own distribution refuses nothing. Each other is refused for the first of these
 that holds:
@@ -1091,8 +1098,9 @@ that holds:
    has a `url` that cannot be parsed: Pivot cannot classify it, so it cannot tell whether to hash
    its files. Such a file anywhere on the path refuses only the stages that need its
    distribution.
-2. It is installed from git, a local path or a local archive, and its RECORD is missing, cannot
-   be read, is not UTF-8, or has a row Python's `csv` module cannot read (such as a field over
+2. It is a keyed install (from git, a local path or archive, or a listed package-index
+   distribution), and its RECORD is missing, cannot be read, is not UTF-8, or has a row
+   Python's `csv` module cannot read (such as a field over
    its size limit): Pivot cannot tell its files. A distribution a stage reaches owns a module
    through its RECORD, so this refuses one that a reached distribution requires.
 3. Its requirements cannot be read: its METADATA, or its PKG-INFO where it has no METADATA (an
@@ -1109,9 +1117,9 @@ that holds:
 Pivot also refuses the stage, with a message naming, after the stage's name, the module, its
 file and the distribution, when a module the stage reaches has a file that no RECORD in that
 file's directories of the worker's `sys.path` lists, while a distribution in one of those
-directories has no RECORD Pivot can read and is one Pivot looks at: one installed from git, a
-local path or a local archive, one it cannot classify, one whose requirements it cannot read, or
-one that requires such a distribution, directly or through others, of any install form (a
+directories has no RECORD Pivot can read and is one Pivot looks at: a keyed install (including
+a listed package-index distribution), one it cannot classify, one whose requirements it cannot
+read, or one that requires such a distribution, directly or through others, of any install form (a
 package-index `.egg-info` directory in a `site-packages` or `dist-packages` directory or under the
 interpreter's prefix, which never has a RECORD, included). Such a distribution owns no file, so
 Pivot cannot tell whether the module is that distribution's. A project's own metadata is not

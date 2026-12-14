@@ -16,7 +16,6 @@ from typing import (
     ClassVar,
     Literal,
     Protocol,
-    cast,
     override,
 )
 
@@ -27,7 +26,6 @@ import textual.app
 import textual.binding
 import textual.containers
 import textual.css.query
-import textual.dom
 import textual.events
 import textual.message
 import textual.timer
@@ -74,6 +72,7 @@ from pivot_tui.widgets import (
     StageLogPanel,
     TabbedDetailPanel,
 )
+from pivot_tui.widgets import header as header_widget
 from pivot_tui.widgets import status as status_utils
 
 __all__ = [
@@ -243,29 +242,6 @@ def _read_cancel_reply(task: asyncio.Task[str | None]) -> None:
     """Observe a cancel request that outlived the quit budget."""
     if not task.cancelled():
         _ = task.result()
-
-
-class _PivotHeader(textual.widgets.Header):
-    """Discard deferred title rendering only after the app stops."""
-
-    @override
-    def _on_mount(self, _: textual.events.Mount) -> None:
-        # Match Textual Header._on_mount's parameter name; prevent duplicate base registration.
-        event = _
-        event.prevent_default()
-        app = cast("textual.app.App[object]", self.app)
-        self.watch(app, "title", self._update_title)
-        self.watch(app, "sub_title", self._update_title)
-        self.watch(self.screen, "title", self._update_title)
-        self.watch(self.screen, "sub_title", self._update_title)
-        textual.widget.Widget._on_mount(self, event)
-
-    async def _update_title(self) -> None:
-        app = cast("textual.app.App[object]", self.app)
-        if not app.is_running:
-            return
-        with contextlib.suppress(textual.dom.NoScreen):
-            self.query_one("HeaderTitle", textual.widgets.Static).update(self.format_title())
 
 
 class PivotApp(textual.app.App[None]):
@@ -444,7 +420,7 @@ class PivotApp(textual.app.App[None]):
 
     @override
     def compose(self) -> textual.app.ComposeResult:  # pragma: no cover
-        yield _PivotHeader()
+        yield header_widget.PivotHeader()
         yield textual.widgets.Static(id="pipeline-error", markup=False)
 
         with textual.containers.Horizontal(id="main-split"):

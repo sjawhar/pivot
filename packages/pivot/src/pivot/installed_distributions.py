@@ -8,11 +8,12 @@ user names by name (`@pivot.fingerprint_by_name`), and of a namespace package on
 directories in a library location (`in_library_location`) or in pivot's own packages, the rule
 by which a file in them is library code, so no distribution's RECORD decides user code. For
 each reached distribution installed from version control, from a local directory or from a local
-archive, and for each such distribution that a reached one depends on, the manifest gets the key
-`dist:<name>`, `<name>` normalised as PEP 503 says. Its value hashes the distribution's own
-installed files, read from disk, so a change to them makes the stage stale, and a reinstall of the
-same files from another commit, path, installer or environment changes nothing. Package-index,
-remote-archive and editable distributions and pivot's own get no key.
+archive, or from a package index under a name the project lists in
+`core.keyed_index_distributions`, and for each such distribution that a reached one depends on,
+the manifest gets the key `dist:<name>`, `<name>` normalised as PEP 503 says. Its value hashes the
+distribution's own installed files, read from disk, so a change to them makes the stage stale, and a
+reinstall of the same files from another commit, path, installer or environment changes nothing.
+Other package-index distributions, remote-archive and editable distributions and pivot's own get no key.
 
 It also tells `fingerprint.is_library_file` whether the RECORD of an editable distribution lists a
 file linked into a site directory (`listed_by_editable`): such a file keeps the decision of its
@@ -42,9 +43,9 @@ module's file and the refusal follows for a file under a package that is a link.
 What it reads, once per process for one worker path, so a reinstall while Pivot runs is seen at the
 next start: the metadata directories on the path and each `direct_url.json`; when a stage's keys
 are first asked for (`needs_origins`, `distribution_keys`), and only when one of those
-distributions is installed from version control, a local directory or a local archive, or cannot
-be classified, the requirements of every distribution (its `Requires-Dist` headers, and an
-`.egg-info` directory's `requires.txt` when its metadata has none) and RECORD for the candidates
+distributions is keyed (`_is_keyed`) or cannot be classified, the requirements of every distribution
+(its `Requires-Dist` headers, and an `.egg-info` directory's `requires.txt` when its metadata has
+none) and RECORD for the candidates
 (those distributions, each distribution whose requirements cannot be read, and every distribution
 that requires one of them, directly or through others); every RECORD of a site directory only when
 a stage reaches a file that lies in it (the deepest entry of the path that holds a place of the
@@ -176,10 +177,7 @@ class InstallForm(enum.Enum):
 
 # The forms whose distributions get a key.
 _KEYED_FORMS = frozenset({InstallForm.VCS, InstallForm.LOCAL_DIRECTORY, InstallForm.LOCAL_ARCHIVE})
-
-# The forms that make a distribution a candidate by itself: the keyed forms, and the unclassified
-# form, which may be one of them.
-_SEED_FORMS = _KEYED_FORMS | {InstallForm.UNCLASSIFIED}
+_NO_KEYED_INDEX_DISTRIBUTIONS = frozenset[str]()
 
 # The `direct_url.json` fields that name a form; PEP 610 requires exactly one.
 _FORM_FIELDS = ("vcs_info", "dir_info", "archive_info")
@@ -257,16 +255,32 @@ def _normalize(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+def distribution_name(name: str) -> str | None:
+    """The PEP 503 name of a whole PEP 508 distribution name, or None for invalid text."""
+    if not name.isascii() or _REQUIREMENT_NAME.fullmatch(name) is None:
+        return None
+    return _normalize(name)
+
+
+def _is_keyed(installed: Installed, keyed_index_distributions: frozenset[str]) -> bool:
+    """Whether this install form and the project's keyed names require hashing installed files."""
+    form = installed.classification.form
+    return form in _KEYED_FORMS or (
+        form is InstallForm.INDEX and installed.name in keyed_index_distributions
+    )
+
+
 def classify(direct_url: bytes | OSError | None) -> Classification:
     """The install form a `direct_url.json` gives (PEP 610): its bytes, None when the
     distribution has none, or the error that reading it raised.
 
     `vcs_info`, `dir_info` whose `editable` is not `true`, and `archive_info` whose `url` has the
-    scheme `file` get a key. No `direct_url.json` (an index or a `--find-links` install),
-    `dir_info` with `editable` true and `archive_info` with another scheme get none. A file that
-    cannot be read, is not JSON, is nested deeper than the JSON parser recurses, is not a JSON
-    object, or names none or more than one of the three forms is unclassified: a stage that
-    reaches it is refused (`decide`)."""
+    scheme `file` are keyed forms. No `direct_url.json` (an index or a `--find-links` install)
+    is keyed only when the project lists the name in `core.keyed_index_distributions`.
+    `dir_info` with `editable` true and `archive_info` with another scheme get no key. A file
+    that cannot be read, is not JSON, is nested deeper than the JSON parser recurses, is not a
+    JSON object, or names none or more than one of the three forms is unclassified: a stage
+    that reaches it is refused (`decide`)."""
     if direct_url is None:
         return Classification(InstallForm.INDEX, "")
     if isinstance(direct_url, OSError):
@@ -574,23 +588,28 @@ def decide(
     *,
     pivot_own: bool,
     owner: bool,
+    keyed_index_distributions: frozenset[str] = _NO_KEYED_INDEX_DISTRIBUTIONS,
 ) -> Decision:
     """What a distribution the closure meets gives the stage: a reached owner of a module
     (`owner`), or one that a met distribution requires.
 
     In this order: pivot's own distribution (`pivot_own`) gives nothing. An unclassified one is
-    refused, since Pivot cannot tell whether to hash its files. One installed from version control,
-    a local directory or a local archive with no RECORD is refused, since Pivot cannot tell its
-    files. One whose requirements cannot be read is refused, since Pivot cannot tell what it
-    depends on. A distribution of a keyed form with a RECORD gets a key, refused or not."""
+    refused, since Pivot cannot tell whether to hash its files. A keyed install (`_is_keyed`)
+    with no RECORD is refused, since Pivot cannot tell its files. One whose requirements cannot
+    be read is refused, since Pivot cannot tell what it depends on. A keyed install with a
+    RECORD gets a key, refused or not."""
     if pivot_own:
         return Decision(keyed=False, refusal="")
     form = installed.classification.form
-    keyed = form in _KEYED_FORMS and record.paths is not None
+    keyed_install = _is_keyed(installed, keyed_index_distributions)
+    keyed = keyed_install and record.paths is not None
     if form is InstallForm.UNCLASSIFIED:
         reason = f"is installed {form.value}: {installed.classification.reason}"
-    elif form in _KEYED_FORMS and record.paths is None:
-        reason = f"is installed {form.value} and {record.problem}, so Pivot cannot read its files"
+    elif keyed_install and record.paths is None:
+        form_text = form.value
+        if form is InstallForm.INDEX:
+            form_text += ", under a name core.keyed_index_distributions lists,"
+        reason = f"is installed {form_text} and {record.problem}, so Pivot cannot read its files"
     elif requirements.problem:
         reason = f"{requirements.problem}, so Pivot cannot tell what it depends on"
     else:
@@ -618,37 +637,43 @@ def _unlisted_refusal(module: str, file: str, installed: Installed, record: Reco
     )
 
 
-def needs_origins(path: Sequence[str], pivot_dirs: Collection[str]) -> bool:
-    """Whether a stage's modules can give a key or a refusal with `path` as the worker's
-    `sys.path` and `pivot_dirs` as pivot's own resolved package directories: False when no
-    distribution on the path is installed from version control, a local directory or a local
-    archive, or unclassified, so the caller need not find its modules' origins. Reads the
-    distributions as `distribution_keys` does, the index of the candidates included, once per
-    process for one `path` and `pivot_dirs`."""
+def needs_origins(
+    path: Sequence[str],
+    pivot_dirs: Collection[str],
+    *,
+    keyed_index_distributions: frozenset[str] = _NO_KEYED_INDEX_DISTRIBUTIONS,
+) -> bool:
+    """Whether the worker path holds an install that can give a key or refusal for these names."""
     with _lock:
-        return _snapshot_of(path, pivot_dirs).index is not None
+        return _snapshot_of(path, pivot_dirs, keyed_index_distributions).index is not None
 
 
 def distribution_keys(
     modules: Mapping[str, ReachedModule],
     path: Sequence[str],
     pivot_dirs: Collection[str],
+    *,
+    keyed_index_distributions: frozenset[str] = _NO_KEYED_INDEX_DISTRIBUTIONS,
 ) -> DistributionKeys:
     """The `dist:` keys of a stage that reaches `modules` (each name's origin and the places its
     file lies in, `ReachedModule`), with `path` as the worker's `sys.path` and `pivot_dirs` as
     pivot's own resolved package directories, and the messages of the stage's refusals.
 
-    No module, no read. The installed distributions are read once per process for one `path` and
-    `pivot_dirs` (`reset` forgets them), under a lock, since two threads of one process can
-    fingerprint stages at once."""
+    No module, no read. The installed distributions are read once per process for one `path`,
+    `pivot_dirs` and set of keyed index names (`reset` forgets them), under a lock, since two
+    threads of one process can fingerprint stages at once."""
     if not modules:
         return DistributionKeys({}, [])
     with _lock:
-        return _snapshot_of(path, pivot_dirs).keys_for(modules)
+        return _snapshot_of(path, pivot_dirs, keyed_index_distributions).keys_for(modules)
 
 
 def install_key_values(
-    name: str, path: Sequence[str], pivot_dirs: Collection[str]
+    name: str,
+    path: Sequence[str],
+    pivot_dirs: Collection[str],
+    *,
+    keyed_index_distributions: frozenset[str] = _NO_KEYED_INDEX_DISTRIBUTIONS,
 ) -> list[str | None]:
     """For each install of the distribution whose PEP 503 name is `name` that lies in a library
     location on `path` (`in_library_location`), in the order `path` finds them: the value of its
@@ -665,7 +690,9 @@ def install_key_values(
         if installed.name != name or not in_library_location(pathlib.PurePath(installed.site_dir)):
             continue
         paths = (
-            _read_record(installed).paths if installed.classification.form in _KEYED_FORMS else None
+            _read_record(installed).paths
+            if _is_keyed(installed, keyed_index_distributions)
+            else None
         )
         if paths is None:
             values.append(None)
@@ -726,13 +753,23 @@ def reset() -> None:
         _snapshot = None
 
 
-def _snapshot_of(path: Sequence[str], pivot_dirs: Collection[str]) -> _Snapshot:
-    """The snapshot of `path` and `pivot_dirs`: the last one, when it read them, else a new one.
-    The caller holds `_lock`."""
+def _snapshot_of(
+    path: Sequence[str],
+    pivot_dirs: Collection[str],
+    keyed_index_distributions: frozenset[str] | None = None,
+) -> _Snapshot:
+    """Reuse the path's snapshot; an editable-file query omits names because it needs no index."""
     global _snapshot
     path_key, dirs_key = tuple(path), frozenset(pivot_dirs)
-    if _snapshot is None or (_snapshot.path, _snapshot.pivot_dirs) != (path_key, dirs_key):
-        _snapshot = _Snapshot(path_key, dirs_key)
+    if (
+        _snapshot is None
+        or (_snapshot.path, _snapshot.pivot_dirs) != (path_key, dirs_key)
+        or (
+            keyed_index_distributions is not None
+            and _snapshot.keyed_index_distributions != keyed_index_distributions
+        )
+    ):
+        _snapshot = _Snapshot(path_key, dirs_key, keyed_index_distributions or frozenset())
     return _snapshot
 
 
@@ -766,9 +803,15 @@ class _Snapshot:
     distributions' RECORDs list, as written, the refusals of a reached module with a file that no
     RECORD lists, and the digest of a keyed distribution's files."""
 
-    def __init__(self, path: tuple[str, ...], pivot_dirs: frozenset[str]) -> None:
+    def __init__(
+        self,
+        path: tuple[str, ...],
+        pivot_dirs: frozenset[str],
+        keyed_index_distributions: frozenset[str],
+    ) -> None:
         self.path: tuple[str, ...] = path  # the worker's `sys.path`
         self.pivot_dirs: frozenset[str] = pivot_dirs  # pivot's own package directories
+        self.keyed_index_distributions: frozenset[str] = keyed_index_distributions
         scan = _scan(path)
         self._installed: tuple[Installed, ...] = scan.installed
         self._site_dirs: frozenset[str] = scan.site_dirs
@@ -787,9 +830,15 @@ class _Snapshot:
     @functools.cached_property
     def index(self) -> _Index | None:
         """The index of the candidates (`_build_index`), built when first asked for, by
-        `needs_origins` or `keys_for`: None when no distribution on the path is of a seed form,
-        and then no stage gets a key or a refusal, and no requirement is read."""
-        return _build_index(self._installed, self.pivot_dirs, self._real_dirs, self._record)
+        `needs_origins` or `keys_for`: None when no distribution on the path can give a key or
+        refusal, and then no requirement is read."""
+        return _build_index(
+            self._installed,
+            self.pivot_dirs,
+            self._real_dirs,
+            self._record,
+            self.keyed_index_distributions,
+        )
 
     def keys_for(self, modules: Mapping[str, ReachedModule]) -> DistributionKeys:
         index = self.index
@@ -813,6 +862,7 @@ class _Snapshot:
                 index.requirements[distribution],
                 pivot_own=distribution in index.pivot_own,
                 owner=distribution in reached,
+                keyed_index_distributions=self.keyed_index_distributions,
             )
             if decision.refusal:
                 refusals.add(decision.refusal)
@@ -980,17 +1030,21 @@ def _build_index(
     pivot_dirs: frozenset[str],
     real_dirs: dict[str, str],
     record_of: Callable[[Installed], Record],
+    keyed_index_distributions: frozenset[str],
 ) -> _Index | None:
-    """The candidates and their ownership, or None when no distribution on the path is of a seed
-    form (`_SEED_FORMS`): then no stage gets a key or a refusal, and no requirement or RECORD is
-    read. A candidate's RECORD is `record_of` it (the snapshot's `_record`, which reads each
-    once). Each RECORD path is resolved by `_resolved`, with `real_dirs` as `_real_path`'s memo. A
+    """The candidates and their ownership, or None when no install is keyed (`_is_keyed`) or
+    unclassified: then no stage gets a key or a refusal, and no requirement or RECORD is read.
+    A candidate's RECORD is `record_of` it (the snapshot's `_record`, which reads each once).
+    Each RECORD path is resolved by `_resolved`, with `real_dirs` as `_real_path`'s memo. A
     candidate owns each file its RECORD lists, resolved, and each directory above such a file or
     above a path its RECORD lists inside its site directory, named as the RECORD names it
     (`_listed_directories`). A candidate with no RECORD owns no file, and goes in `recordless`
     under its site directory when it is no project's own metadata (`_projects_own`)."""
     seeds_by_form = [
-        entry.dist_info for entry in installed if entry.classification.form in _SEED_FORMS
+        entry.dist_info
+        for entry in installed
+        if _is_keyed(entry, keyed_index_distributions)
+        or entry.classification.form is InstallForm.UNCLASSIFIED
     ]
     if not seeds_by_form:
         return None
