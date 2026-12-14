@@ -601,7 +601,9 @@ class _HeldMethod:
             summary_only=False,
         )
 
-    def explain(self, _pipeline: object, stages: list[str]) -> list[types.StageExplanation]:
+    def explain(
+        self, _pipeline: object, stages: list[str], _remote: object
+    ) -> list[types.StageExplanation]:
         self.hold()
         return [
             types.StageExplanation(

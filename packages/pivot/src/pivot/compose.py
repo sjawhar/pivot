@@ -774,6 +774,16 @@ class Pipeline:
         self._require_materialized()
         self._registry.reset_expansions()
 
+    def expansion_copy(self) -> Pipeline:
+        """This pipeline with a registry of its own (``registry.StageRegistry.copy``): its
+        expansions and their reset leave this pipeline's instances as they are, while it shares
+        every stage and template. A reader that expands while others read this pipeline, as the
+        RPC ``explain`` of a mapped stage does, expands the copy."""
+        self._require_materialized()
+        copied = copy.copy(self)
+        copied._registry = self._registry.copy()
+        return copied
+
     def ensure_fingerprint(self, name: str) -> dict[str, str]:
         self._require_materialized()
         with state_dir_mod.entry_invocation(self._resolved_state_dirs):

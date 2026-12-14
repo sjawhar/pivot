@@ -597,7 +597,7 @@ def verify(
     # Each mapped stage expands into its instances when its producer is current, as a run would
     # expand it; one that cannot fails verification, since its instances cannot be checked.
     result, known = cli_helpers.expand_mapped_stages(
-        allow_missing=allow_missing, pull_current=allow_missing
+        allow_missing=allow_missing, pullable=True, pull_current=allow_missing
     )
     stages_list, shown_templates = cli_helpers.resolve_mapped_targets(
         cli_helpers.stages_to_list(stages), result

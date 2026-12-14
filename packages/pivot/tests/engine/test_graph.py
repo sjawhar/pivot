@@ -1059,7 +1059,8 @@ def test_get_execution_order_single_stage_mode(tmp_path: Path) -> None:
 
 
 def test_get_execution_order_single_stage_preserves_order(tmp_path: Path) -> None:
-    """get_execution_order with single_stage=True preserves input order."""
+    """get_execution_order with single_stage=True preserves the input order of independent
+    stages."""
     input_identity = ArtifactIdentity("source", "input.csv")
     out_a = ArtifactIdentity("stage_a", "a.csv")
     out_b = ArtifactIdentity("stage_b", "b.csv")
@@ -1076,6 +1077,31 @@ def test_get_execution_order_single_stage_preserves_order(tmp_path: Path) -> Non
     order = graph.get_execution_order(stage_dag, stages=["stage_b", "stage_a"], single_stage=True)
 
     assert order == ["stage_b", "stage_a"]
+
+
+def test_get_execution_order_single_stage_puts_a_target_after_the_targets_it_reads(
+    tmp_path: Path,
+) -> None:
+    """single_stage keeps the order given, except that a target comes after each other target
+    whose output it reads, as the scheduler starts it; a target that reads none keeps its
+    place."""
+    input_identity = ArtifactIdentity("source", "input.csv")
+    out_a = ArtifactIdentity("stage_a", "a.csv")
+    out_b = ArtifactIdentity("stage_b", "b.csv")
+    out_c = ArtifactIdentity("stage_c", "c.csv")
+
+    stages = {
+        "stage_a": _create_stage("stage_a", [input_identity], [out_a]),
+        "stage_b": _create_stage("stage_b", [out_a], [out_b]),
+        "stage_c": _create_stage("stage_c", [input_identity], [out_c]),
+    }
+    stage_dag = graph.get_stage_dag(graph.build_graph(stages))
+
+    order = graph.get_execution_order(
+        stage_dag, stages=["stage_b", "stage_c", "stage_a"], single_stage=True
+    )
+
+    assert order == ["stage_c", "stage_a", "stage_b"]
 
 
 # --- Additional edge case tests ---

@@ -24,6 +24,7 @@ from pivot.types import DeferredWrites, FileHashEntry, HashInfo, LockData, Stage
 
 if TYPE_CHECKING:
     import pathlib
+    from collections.abc import Callable
 
 
 class ReadStateDBs:
@@ -73,6 +74,7 @@ def settle_stage(
     remote: run_cache.RemoteRef | None,
     remote_unreachable: threading.Event,
     on_lock_status: artifact_lock.StatusCallback | None = None,
+    on_decided: Callable[[skip.Decision], None] | None = None,
     read_dbs: ReadStateDBs | None = None,
 ) -> Settled:
     """Decide ``stage_name`` and do what the decision says, in the coordinator's process.
@@ -99,9 +101,11 @@ def settle_stage(
     row: a row only turns a run into a run-cache restore, and both go on to WRITE. Once any
     settle of the run finds the remote unreachable, it sets ``remote_unreachable``, and no settle
     reads the remote after that. ``on_lock_status`` is told each time an artifact lock is not
-    free yet (``artifact_lock.LocalFlockLockService.acquire_many``). ``read_dbs`` holds the
-    run's read-only state databases, shared by its settles; without it, the settle opens the
-    stage's own for each decision.
+    free yet (``artifact_lock.LocalFlockLockService.acquire_many``). ``on_decided`` is told each
+    decision the settle makes (the params' refusal and each ``skip.decide``) as soon as the
+    settle has it and before the settle applies it, so the caller holds the decision that a
+    failed restore came after. ``read_dbs`` holds the run's read-only state databases, shared by
+    its settles; without it, the settle opens the stage's own for each decision.
     """
     try:
         store = store_mod.store_from_spec(stage_info["store_spec"])
@@ -131,6 +135,7 @@ def settle_stage(
             project_state_dir=state_dir_mod.locate_state_dir(project_root),
             rows=rows,
             read_dbs=read_dbs,
+            on_decided=on_decided,
         ).settle(on_lock_status)
     finally:
         # An exception that leaves pivot's own I/O here, as a failed write of the lock, is kept in
@@ -266,6 +271,7 @@ class _Settle(NamedTuple):
     project_state_dir: pathlib.Path
     rows: _RemoteRows | None
     read_dbs: ReadStateDBs | None
+    on_decided: Callable[[skip.Decision], None] | None
 
     @property
     def state_dir(self) -> pathlib.Path:
@@ -281,6 +287,7 @@ class _Settle(NamedTuple):
     def settle(self, on_lock_status: artifact_lock.StatusCallback | None) -> Settled:
         params = skip.effective_params(self.stage, force=self.info["force"])
         if isinstance(params, skip.Decision):
+            self._tell(params)
             return self._settled(params, self._result(params, StageStatus.FAILED, DeferredWrites()))
         with (
             self._locked(artifact_lock.LockMode.READ, on_lock_status),
@@ -333,10 +340,16 @@ class _Settle(NamedTuple):
         service = artifact_lock.LocalFlockLockService(self.state_dir / "locks")
         return service.acquire_many(requests, on_status=on_lock_status)
 
+    def _tell(self, decision: skip.Decision) -> None:
+        """Tell the caller's ``on_decided`` the decision the settle just made."""
+        if self.on_decided is not None:
+            self.on_decided(decision)
+
     def _decide(self, state_db: state.StateDB | None, *, read_remote: bool) -> _Decided:
         """Read the stage's lock and decide the stage on it (``skip.decide``), dependencies
         hashed from the workspace through the file-hash cache; with ``read_remote``, a key with
-        no local row reads the remote's row (``_RemoteRows``)."""
+        no local row reads the remote's row (``_RemoteRows``). The decision is told to
+        ``on_decided`` before it is returned."""
         stage_lock = lock.StageLock(self.stage.name, lock.get_stages_dir(self.state_dir))
         lock_data = stage_lock.read(cache_dir=self.store.cache_dir)
         entries = list[FileHashEntry]()
@@ -352,6 +365,7 @@ class _Settle(NamedTuple):
         if read_remote and self.rows is not None:
             observer.read_remote = functools.partial(self.rows.row, observer)
         decision = skip.decide(self.stage, lock_data, observer, force=self.info["force"])
+        self._tell(decision)
         return _Decided(decision, lock_data, stage_lock, entries, hashed_dirs)
 
     def _apply(self, decided: _Decided, state_db: state.StateDB | None) -> StageResult | None:

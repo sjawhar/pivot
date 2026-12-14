@@ -563,21 +563,42 @@ def _clone(root: pathlib.Path, home: pathlib.Path, dest: pathlib.Path) -> pathli
 def test_a_clone_expands_from_the_committed_listing_and_pull_restores_the_instances(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
+    """The clone holds no output and no cache, so the skip decision runs p/plan, though a pull
+    would restore it: `pivot status` names no instance, each mapped stage waiting for p/plan.
+    `pivot list`, `pivot verify --allow-missing` and `pivot pull` count p/plan current, since a
+    pull brings it up to date, and expand from the committed listing: list names each instance,
+    verify passes each one, as the remote holds its outputs, and a pull restores both its
+    outputs and p/plan's."""
     root, home = _project(tmp_path, {"a": 1, "b": 2})
     env = _s3_remote(root, home, moto_services["s3"])
     _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
     _ok(helpers.run_pivot(root, home, "push", extra_env=env))
     clone = _clone(root, home, tmp_path / "clone")
 
-    rows = json.loads(
-        _stdout(helpers.run_pivot(clone, home, "status", "--stages-only", "--json", extra_env=env))
-    )["stages"]
+    rows = {
+        row["name"]: row
+        for row in json.loads(
+            _stdout(
+                helpers.run_pivot(clone, home, "status", "--stages-only", "--json", extra_env=env)
+            )
+        )["stages"]
+    }
+    listed = json.loads(_stdout(helpers.run_pivot(clone, home, "list", "--json", extra_env=env)))
+    allowed = helpers.run_pivot(clone, home, "verify", "--allow-missing", "--json", extra_env=env)
+    verified = json.loads(_stdout(allowed))
     pulled_target = _ok(helpers.run_pivot(clone, home, "pull", "p/build", extra_env=env))
 
-    # The clone holds no output and no cache: the keys come from the committed listing. Each
-    # instance waits for p/plan, and a pull restores both its outputs and p/plan's
-    cut = {row["name"]: row for row in rows}["p/cut@a"]
-    assert (cut["reason"], cut["recovery"]) == ("Upstream stale (p/plan)", "pull_outputs"), cut
+    assert rows["p/plan"]["reason"] == "Outputs missing from cache", rows
+    assert rows["p/plan"]["recovery"] == "pull_outputs", rows
+    assert sorted(rows) == ["p/build", "p/cut", "p/plan"], rows
+    assert rows["p/cut"]["status"] == "not_expanded", rows["p/cut"]
+    assert rows["p/cut"]["reason"].startswith("Not yet expanded: waits for 'p/plan'"), rows
+    instances = {"p/cut@a", "p/cut@b", "p/build@a", "p/build@b"}
+    assert instances <= {stage["name"] for stage in listed["stages"]}, listed
+    assert verified["passed"] is True, verified
+    assert instances <= {
+        stage["name"] for stage in verified["stages"] if stage["status"] == "passed"
+    }, verified
     assert _read(clone, "build@a") == {"built": 1002}, pulled_target
     assert _read(clone, "build@b") == {"built": 1004}, pulled_target
     _ok(helpers.run_pivot(clone, home, "pull", extra_env=env))
@@ -589,6 +610,9 @@ def test_a_clone_expands_from_the_committed_listing_and_pull_restores_the_instan
 def test_pull_fetches_a_listing_the_clone_lacks_before_it_expands(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
+    """`pivot status` shows p/cut waiting for p/plan, which the skip decision runs. `pivot
+    list`, which counts p/plan current since a pull brings it up to date, names the listing the
+    clone lacks, and `pivot pull p/cut` fetches it before it expands."""
     root, home = _project(tmp_path, {"a": 1, "b": 2})
     env = _s3_remote(root, home, moto_services["s3"])
     _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
@@ -599,9 +623,11 @@ def test_pull_fetches_a_listing_the_clone_lacks_before_it_expands(
         listing.unlink()  # as if the listing was never committed
 
     status = _ok(helpers.run_pivot(clone, home, "status", "--stages-only", extra_env=env))
+    listed = _ok(helpers.run_pivot(clone, home, "list", extra_env=env))
     pulled = _ok(helpers.run_pivot(clone, home, "pull", "p/cut", extra_env=env))
 
-    assert "the listing of 'p/plan' is missing" in status, status
+    assert "waits for 'p/plan'" in status, status
+    assert "the listing of 'p/plan' is missing" in listed, listed
     assert _read(clone, "cut@a") == {"cut": 2}, pulled
     assert _read(clone, "cut@b") == {"cut": 4}, pulled
 

@@ -34,7 +34,7 @@ from tests import helpers
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
 
 def _id(producer: str, key: str | None = None) -> ArtifactIdentity:
@@ -1172,7 +1172,9 @@ class _Observer:
         self.calls.append(("dependency_hashes", waiting))
         return self.hashes
 
-    def restart_refusal(self, stage: skip.DecisionStage, lock_data: LockData) -> str | None:
+    def restart_refusal(
+        self, name: str, outs: Sequence[ArtifactRef], lock_data: LockData
+    ) -> str | None:
         self.calls.append(("restart_refusal", None))
         return self.refusal
 

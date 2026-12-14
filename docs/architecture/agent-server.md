@@ -206,11 +206,10 @@ are `skip`, `restore`, `run_cache`, `run`, `cannot_run` and `waits`. The run key
 is the full 64-hex key when inputs are known, otherwise null. `waits_on` names
 direct producers that must finish first, not every stale ancestor.
 
-Local rows are always considered when eligible. The query uses the remote
-selected by `remote.run_cache`, like one-shot `pivot repro` and `pivot status`;
-an unusable configured remote makes the query fail. This differs from the
-serving session's own runs, which never read remote run-cache rows. The query
-restores nothing and downloads no objects into the cache.
+Local rows are always considered when eligible. The query predicts with the
+serving session's run options, so it reads no remote run-cache row, as that
+session's runs read none, whatever `remote.run_cache` says. The query restores
+nothing and downloads no objects into the cache.
 
 `stage_completed` events returned by `events_since` also carry the additive
 `outcome` and `run_key` fields when a stage decision was made. They are absent

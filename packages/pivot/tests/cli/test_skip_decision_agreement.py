@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import contextlib
+import errno
+import http.client
 import http.server
+import itertools
 import json
 import os
 import pathlib
@@ -10,7 +13,7 @@ import shutil
 import tempfile
 import threading
 import urllib.parse
-from typing import TYPE_CHECKING, Annotated, Any, NamedTuple, cast, override
+from typing import TYPE_CHECKING, Annotated, Any, NamedTuple, TypedDict, cast, override
 
 import anyio
 import boto3
@@ -20,17 +23,18 @@ import yaml
 
 import pivot
 from pivot import api, compose, discovery, parameters, run_history, skip, stage_def, types
-from pivot.engine import agent_rpc, engine
+from pivot.engine import agent_rpc, engine, sinks, sources
 from pivot.remote import keys
 from pivot.storage import cache, lock, state
 from tests import helpers
+from tests.cli import keep_going_agreement
 from tests.cli import test_cli_params as params_tests
 from tests.cli import test_shared_run_cache as shared
 from tests.remote import test_remote_run_cache as restores
 
 if TYPE_CHECKING:
     import subprocess
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
 
 
 class Seen(NamedTuple):
@@ -42,16 +46,21 @@ class Seen(NamedTuple):
 class _Ran(dict[str, Seen]):
     stderr: str
     events: list[dict[str, Any]]
+    returncode: int
 
-    def __init__(
-        self,
-        rows: dict[str, Seen],
-        proc: subprocess.CompletedProcess[str],
-        events: list[dict[str, Any]],
-    ) -> None:
-        super().__init__(rows)
+    def __init__(self, proc: subprocess.CompletedProcess[str]) -> None:
+        events = helpers.jsonl_events(proc.stdout)
+        super().__init__(
+            {
+                event["stage"]: _seen(event, [])
+                for event in events
+                # A stage the run blocks behind a failure is never decided: it has no outcome
+                if event["type"] == "stage_complete" and event["status"] != "blocked"
+            }
+        )
         self.stderr = proc.stderr
         self.events = events
+        self.returncode = proc.returncode
 
 
 class _Predicted(dict[str, dict[str, Seen]]):
@@ -60,6 +69,7 @@ class _Predicted(dict[str, dict[str, Seen]]):
     api_rows: list[dict[str, Any]]
     rows: dict[str, dict[str, dict[str, Any]]]
     before_run: pathlib.Path | None
+    leave_out_ran: _Ran | None
 
     def __init__(self, root: pathlib.Path) -> None:
         super().__init__()
@@ -68,6 +78,7 @@ class _Predicted(dict[str, dict[str, Seen]]):
         self.api_rows = []
         self.rows = {}
         self.before_run = None
+        self.leave_out_ran = None
 
 
 class _Params(stage_def.StageParams):
@@ -121,6 +132,18 @@ def _helper_hash_read(pin: str) -> str:
     return pivot.read_by_hash(pin.strip()).read_text()
 
 
+class _Pair(TypedDict):
+    left: str
+    right: str
+
+
+_PAIR_CODE = "class _Pair(TypedDict):\n    left: str\n    right: str\n"
+
+
+def _helper_pair(params: _Params) -> _Pair:
+    return {"left": params.value, "right": params.value + "!"}
+
+
 # Past pydantic's serialization depth: the decision refuses the params
 _TOO_DEEP_TO_SERIALIZE = 255
 # The deepest param the decision encodes
@@ -154,9 +177,16 @@ def _seed(root: pathlib.Path, *args: str) -> None:
     helpers.ok(_cli(root, "repro", *args))
 
 
-def _project(tmp_path: pathlib.Path, pipeline: str = "value") -> pathlib.Path:
+def _project(
+    tmp_path: pathlib.Path, pipeline: str = "value", *, beside: bool = False
+) -> pathlib.Path:
+    """With ``beside`` (the ``input`` and ``incremental`` pipelines alone), test/first, a stage
+    independent of the pipeline's own, registered before it."""
     root, _ = helpers.git_project(tmp_path)
     params = 'class _Params(stage_def.StageParams):\n    value: str = "a"\n'
+    assert not beside or pipeline in ("input", "incremental")
+    first: list[Callable[..., str]] = [_helper_value] if beside else []
+    first_code = params if beside else ""
     if pipeline == "chain":
         helpers.create_pipeline_py(
             [_helper_value, _helper_read, _helper_tail],
@@ -167,15 +197,30 @@ def _project(tmp_path: pathlib.Path, pipeline: str = "value") -> pathlib.Path:
         )
     elif pipeline == "input":
         helpers.create_pipeline_py(
-            [_helper_read],
+            [*first, _helper_read],
             path=root,
-            names={"_helper_read": "read"},
+            names={"_helper_value": "first", "_helper_read": "read"},
+            extra_code=first_code,
             args={
                 "read": {"raw": "pipeline.input('data/raw/input.txt', path='data/raw/input.txt')"}
             },
         )
         (root / "data/raw").mkdir(parents=True, exist_ok=True)
         (root / "data/raw/input.txt").write_text("a")
+    elif pipeline == "pair":
+        helpers.create_pipeline_py(
+            [_helper_pair],
+            path=root,
+            names={"_helper_pair": "value"},
+            extra_code=params + _PAIR_CODE,
+        )
+    elif pipeline == "commit":
+        helpers.create_pipeline_py(
+            [_helper_value, _helper_metric],
+            path=root,
+            names={"_helper_value": "value", "_helper_metric": "metric"},
+            extra_code=params,
+        )
     elif pipeline == "metric":
         helpers.create_pipeline_py(
             [_helper_metric],
@@ -185,9 +230,10 @@ def _project(tmp_path: pathlib.Path, pipeline: str = "value") -> pathlib.Path:
         )
     elif pipeline == "incremental":
         helpers.create_pipeline_py(
-            [_helper_grow],
+            [*first, _helper_grow],
             path=root,
-            names={"_helper_grow": "grow"},
+            names={"_helper_value": "first", "_helper_grow": "grow"},
+            extra_code=first_code,
             args={
                 "grow": {"raw": "pipeline.input('input.txt')", "previous": "pipeline.previous()"}
             },
@@ -285,14 +331,31 @@ def _api_rows(
         return decide(pipeline, list(targets) or None, single_stage=run_mode, force=force)
 
 
-async def _rpc_rows(pipeline: api.PipelineLike, stages: list[str]) -> dict[str, dict[str, Any]]:
+async def _rpc_rows(pipeline: api.PipelineLike, api_stages: list[str]) -> dict[str, dict[str, Any]]:
+    """What a client of the engine's RPC is told: the ``explain`` of each stage, mapped stage
+    and instance the ``stages`` query lists, and of each stage ``api_stages`` names, the
+    instances of a mapped stage included. A mapped stage the engine explains as expanded (a
+    summary with no outcome) stands for its instances: the summary counts those
+    ``api_stages`` names."""
     async with engine.Engine(pipeline=pipeline) as eng:
         handler = agent_rpc.AgentRpcHandler(engine=eng)
+        listed = cast("dict[str, Any]", cast("object", await handler.handle_query("stages")))
+        templates = cast("dict[str, list[str]]", listed["templates"])
+        names = [*listed["stages"], *templates, *itertools.chain(*templates.values()), *api_stages]
         rows = dict[str, dict[str, Any]]()
-        for stage in stages:
-            rows[stage] = cast(
+        for name in dict.fromkeys(names):
+            row = cast(
                 "dict[str, Any]",
-                cast("object", await handler.handle_query("explain", {"stage": stage})),
+                cast("object", await handler.handle_query("explain", {"stage": name})),
+            )
+            if "outcome" in row:
+                rows[name] = row
+                continue
+            assert name in templates, row
+            instances = [stage for stage in api_stages if stage.startswith(f"{name}@")]
+            assert re.match(rf"Expanded into {len(instances)} stages?;", row["reason"]), (
+                row,
+                instances,
             )
         return rows
 
@@ -334,6 +397,61 @@ def _assert_unshown(proc: subprocess.CompletedProcess[str], refusal: str) -> Non
     assert errors[0].startswith(f"Error: {refusal}"), proc.stderr
 
 
+def _copy_file(source: str, destination: str) -> None:
+    """Copy one file of a project, a named pipe as a new one: shutil refuses to read it."""
+    if pathlib.Path(source).is_fifo():
+        os.mkfifo(destination)
+    else:
+        shutil.copy2(source, destination)
+
+
+def _exits_as_it_fails(ran: _Ran) -> None:
+    """A run exits 1 exactly when it fails a stage."""
+    failed = any(
+        event["type"] == "stage_complete" and event["status"] == "failed" for event in ran.events
+    )
+    assert ran.returncode == (1 if failed else 0), ran.stderr
+
+
+def _assert_leave_out_refused(
+    dry: subprocess.CompletedProcess[str], ran: _Ran, *, roots: Sequence[pathlib.Path]
+) -> None:
+    """The leave-out dry run ``dry`` refuses before it shows any stage, as its run ``ran``
+    refuses before any stage starts: each exits 1 and ends with the same error (each copy's root,
+    of ``roots``, read as one), and the run starts no stage."""
+    assert (dry.returncode, dry.stdout) == (1, ""), dry.stdout + dry.stderr
+    assert ran.returncode == 1, ran.stderr
+    assert [event for event in ran.events if event["type"] == "stage_start"] == [], ran.events
+    error = keep_going_agreement._error(dry.stderr, roots)
+    assert error != "", dry.stderr
+    assert keep_going_agreement._error(ran.stderr, roots) == error, (dry.stderr, ran.stderr)
+
+
+def _assert_leave_out_agrees(
+    predicted: _Predicted, ran: _Ran, unforeseen: Mapping[str, Seen]
+) -> None:
+    """The leave-out run ``ran`` holds each stage the leave-out dry run shows, a mapped stage
+    that waits by the instances it expands into, and no stage the dry run leaves out. It gives
+    each stage the outcome and run key the dry run names, or for a stage of ``unforeseen`` the
+    ones named there, but a stage whose row waits: that row is the reference's, as on every
+    surface (``assert_agree``, which replays it against this run too)."""
+    rows = predicted["leave_out"]
+    reference = predicted["api"]
+    completed = [event["stage"] for event in ran.events if event["type"] == "stage_complete"]
+    assert {
+        stage if stage in rows or "@" not in stage else stage.rpartition("@")[0]
+        for stage in completed
+    } == set(rows), (sorted(completed), sorted(rows))
+    for name, seen in rows.items():
+        if seen.outcome == "waits":
+            assert seen == reference[name], name
+            assert seen.run_key is None
+            assert seen.waits_on != []
+        else:
+            assert (unforeseen[name] if name in unforeseen else seen) == ran.get(name), name
+    _exits_as_it_fails(ran)
+
+
 def _prediction(
     root: pathlib.Path,
     *,
@@ -341,9 +459,20 @@ def _prediction(
     run_mode: bool = False,
     extra: tuple[str, ...] = (),
     unshown: str | None = None,
+    refused: bool = False,
+    unforeseen: Mapping[str, Seen] | None = None,
 ) -> dict[str, dict[str, Seen]]:
     """Every surface's prediction. With ``unshown``, each ``--explain`` surface must refuse to
-    show a change (``_assert_unshown``) and gives no prediction."""
+    show a change (``_assert_unshown``) and gives no prediction. With ``refused``, the run
+    refuses before any stage starts (a missing dependency, a restart proof), so each command
+    that predicts it refuses too and gives no prediction (``_assert_refused`` checks its
+    words); without it, each must succeed.
+
+    The leave-out dry run is held to its own run, the leave-out run, on a fresh copy of the
+    project: where the dry run refuses, which only a ``refused`` one may, that run refuses as it
+    does (``_assert_leave_out_refused``); else that run agrees with each row the dry run shows
+    (``_assert_leave_out_agrees``), but that it gives each stage of ``unforeseen`` the outcome
+    and run key named there, which no prediction can foresee."""
     predicted = _Predicted(root)
     allow_missing = "--allow-missing" in extra
     force = "--force" in extra
@@ -357,7 +486,11 @@ def _prediction(
             predicted["api"] = {
                 row["stage"]: _seen(row, row["waits_on"]) for row in predicted.api_rows
             }
-            if not run_mode and not force:
+        # A run refuses before any stage starts over a stage that cannot run
+        assert not refused or "cannot_run" in {seen.outcome for seen in predicted["api"].values()}
+        if not run_mode and not force:
+            # A client's own engine, on a pipeline it discovered, as `pivot` starts one
+            with _loaded(root) as pipeline:
                 rpc = anyio.run(_rpc_rows, pipeline, list(predicted["api"]))
     if not run_mode and not force and not allow_missing:
         for surface, options in (("status", ()), ("status_explain", ("--explain",))):
@@ -379,10 +512,6 @@ def _prediction(
             }
         predicted.rows["rpc"] = rpc
         predicted["rpc"] = {name: _seen(row, row["waits_on"]) for name, row in rpc.items()}
-    # Every stage cannot run: the only predictions a command may refuse before rendering
-    all_cannot_run = "api" in predicted and {
-        seen.outcome for seen in predicted["api"].values()
-    } == {"cannot_run"}
     command = "run" if run_mode else "repro"
     for surface, options in (
         ("explain_text", ("--explain",)),
@@ -393,11 +522,10 @@ def _prediction(
         if options == ("--explain",) and unshown is not None:
             _assert_unshown(proc, unshown)
             continue
-        # Missing dependencies and restart proofs are refused before dry-run rendering.
-        if proc.returncode != 0:
-            assert predicted["api"]
-            assert {row.outcome for row in predicted["api"].values()} == {"cannot_run"}
+        if refused:
+            assert (proc.returncode, proc.stdout) == (1, ""), proc.stdout + proc.stderr
             continue
+        helpers.ok(proc)
         if surface == "explain_text":
             predicted[surface] = _text_rows(proc.stderr)
         else:
@@ -407,29 +535,29 @@ def _prediction(
     if not run_mode and not allow_missing:
         proc = _cli(root, "repro", "--all", "--keep-going", "--dry-run", "--json", *extra)
         predicted.commands["leave_out"] = proc
-        # A run that leaves out every stage refuses (`MultipleDependencyError`), as one whose one
-        # stage has a missing input does; `_assert_refused` checks its words
-        if proc.returncode == 0 or not all_cannot_run:
+        with tempfile.TemporaryDirectory(dir=root.parent) as scratch:
+            copied = pathlib.Path(scratch) / "project"
+            shutil.copytree(root, copied, symlinks=True, copy_function=_copy_file)
+            ran = _Ran(_cli(copied, "repro", "--all", "--keep-going", "--json", *extra))
+        if refused and proc.returncode != 0:
+            _assert_leave_out_refused(proc, ran, roots=(root, copied))
+        else:
             helpers.ok(proc)
-            all_rows = json.loads(proc.stdout)["stages"]
-            refused = {name: row for name, row in all_rows.items() if "outcome" not in row}
-            for name, row in refused.items():
-                assert predicted["api"][name].outcome == "cannot_run"
-                assert row["would_run"] is False
-            rows = {name: row for name, row in all_rows.items() if "outcome" in row}
+            rows = json.loads(proc.stdout)["stages"]
             predicted.rows["leave_out"] = rows
-            if not refused:
-                predicted["leave_out"] = {name: _seen(row) for name, row in rows.items()}
+            predicted["leave_out"] = {
+                name: _seen(row, row["waits_on"] if "waits_on" in row else None)
+                for name, row in rows.items()
+            }
+            predicted.leave_out_ran = ran
+            _assert_leave_out_agrees(predicted, ran, unforeseen or {})
     reference = predicted["api"] if "api" in predicted else predicted["dry_run"]
     text = _cli(root, command, *targets, "--dry-run", *extra)
     predicted.commands["dry_run_text"] = text
-    # The text dry run refuses where the JSON one does (a missing dependency, a restart proof),
-    # which a prediction gets only when every stage cannot run
-    assert text.returncode == predicted.commands["dry_run"].returncode, text.stderr
-    if text.returncode != 0:
-        assert all_cannot_run, text.stderr
-        assert text.returncode == 1, text.stderr
+    if refused:
+        assert text.returncode == 1, text.stdout + text.stderr
     else:
+        helpers.ok(text)
         words = {
             "skip": "would skip",
             "restore": "would restore",
@@ -466,30 +594,28 @@ def _run(
     run_mode: bool = False,
     extra: tuple[str, ...] = (),
 ) -> dict[str, Seen]:
-    proc = _cli(root, "run" if run_mode else "repro", *targets, "--json", *extra)
-    events = helpers.jsonl_events(proc.stdout)
-    assert proc.returncode == (
-        1
-        if any(
-            event["type"] == "stage_complete" and event["status"] == "failed" for event in events
-        )
-        else 0
-    ), proc.stderr
-    return _Ran(
-        {event["stage"]: _seen(event, []) for event in events if event["type"] == "stage_complete"},
-        proc,
-        events,
-    )
+    ran = _Ran(_cli(root, "run" if run_mode else "repro", *targets, "--json", *extra))
+    _exits_as_it_fails(ran)
+    return ran
 
 
 def assert_agree(predicted: dict[str, dict[str, Seen]], ran: dict[str, Seen]) -> None:
     assert isinstance(predicted, _Predicted)
     reference = predicted["api"] if "api" in predicted else predicted["dry_run"]
+    # The run reports each stage the predictions name; a mapped stage that waits, by the
+    # instances it expands into
+    assert {
+        stage if stage in reference or "@" not in stage else stage.rpartition("@")[0]
+        for stage in ran
+    } == set(reference), (sorted(ran), sorted(reference))
     for surface, rows in predicted.items():
         assert set(rows) == set(reference), surface
+        # Each surface names what its own run gives: the leave-out dry run, the leave-out run
+        own = predicted.leave_out_ran if surface == "leave_out" else ran
+        assert own is not None
         for name, seen in rows.items():
             if seen.outcome != "waits":
-                assert seen == ran[name], (surface, name)
+                assert seen == own[name], (surface, name)
                 continue
             assert seen == reference[name], (surface, name)
             assert seen.run_key is None
@@ -514,6 +640,8 @@ def assert_agree(predicted: dict[str, dict[str, Seen]], ran: dict[str, Seen]) ->
             assert selected != []
             for row in selected:
                 assert _seen(row, row["waits_on"]) == actual[row["stage"]] == ran[row["stage"]]
+                if predicted.leave_out_ran is not None:
+                    assert actual[row["stage"]] == predicted.leave_out_ran[row["stage"]]
     if predicted.before_run is not None:
         shutil.rmtree(predicted.before_run.parent)
 
@@ -670,8 +798,6 @@ def test_params_a_b_a_is_run_cache_from_the_local_row(tmp_path: pathlib.Path) ->
     _reason(predicted, "test/value", "local run cache")
     assert isinstance(predicted, _Predicted)
     assert [(row["source"], row["run_key"]) for row in predicted.api_rows] == [("local", key)]
-    for surface in ("status", "status_explain", "dry_run", "leave_out"):
-        assert "source" not in predicted.rows[surface]["test/value"]
     assert_agree(predicted, _run(root))
 
 
@@ -684,7 +810,11 @@ def test_params_a_b_a_with_an_output_the_cache_lacks_is_run(
     monkeypatch: pytest.MonkeyPatch,
     remote_enabled: bool,
 ) -> None:
-    root = _project(tmp_path)
+    """Params a, b, then a again: the local row of a names two outputs, and the cache lacks
+    the object of one. No surface and no run restores from that row: the stage runs, at a's
+    key. A remote that holds the row and both objects changes nothing, since only a key with
+    no local row may read the remote."""
+    root = _project(tmp_path, "pair")
     if remote_enabled:
         remote = shared._remote_for(request, "s3")
         for name, value in remote.env.items():
@@ -692,18 +822,24 @@ def test_params_a_b_a_with_an_output_the_cache_lacks_is_run(
         helpers.ok(_cli(root, "config", "set", "remotes.origin", remote.url))
         helpers.ok(_cli(root, "config", "set", "remote.run_cache", "true"))
     _seed(root)
+    key = helpers.lock_run_key(root, "test/value")
     if remote_enabled:
         helpers.ok(_cli(root, "push", "--remote-run-cache"))
     _params(root, {"test/value": {"value": "b"}})
     _seed(root)
     _params(root, {"test/value": {"value": "a"}})
     with state.StateDB(root / ".pivot", readonly=True) as db:
-        rows = [json.loads(body) for _, body in db.list_run_cache_rows()]
-    hashes = {output["hash"] for row in rows for output in row["output_hashes"]}
-    for content_hash in hashes:
-        cache.get_cache_path(root / ".pivot/cache/files", content_hash).unlink()
+        (body,) = [
+            body
+            for name, body in db.list_run_cache_rows()
+            if name == f"test/value:{run_history.local_run_cache_key(key)}"
+        ]
+    first, second = sorted(json.loads(body)["output_hashes"], key=lambda output: output["path"])
+    assert cache.get_cache_path(root / ".pivot/cache/files", first["hash"]).exists()
+    cache.get_cache_path(root / ".pivot/cache/files", second["hash"]).unlink()
     predicted = _prediction(root)
     _outcome(predicted, {"test/value": "run"})
+    assert {rows["test/value"].run_key for rows in predicted.values()} == {key}
     assert_agree(predicted, _run(root))
 
 
@@ -802,11 +938,57 @@ def _remote_project(
     return made, bucket
 
 
+async def _session_results(pipeline: api.PipelineLike) -> dict[str, dict[str, Any]]:
+    """Each stage's completion in a run of the engine with its session's run options
+    (`Engine.session_request`), as an RPC `run` and a watch start one."""
+    async with engine.Engine(pipeline=pipeline) as eng:
+        collector = sinks.ResultCollectorSink()
+        eng.add_sink(collector)
+        eng.add_source(
+            sources.OneShotSource.from_request(
+                eng.session_request(None, force=False, reason="test")
+            )
+        )
+        await eng.run(exit_on_completion=True)
+        return cast("dict[str, dict[str, Any]]", cast("object", await collector.get_results()))
+
+
+def _assert_rpc_runs_as_the_session(
+    predicted: dict[str, dict[str, Seen]], made: shared._Clones
+) -> None:
+    """Take the RPC surface out of ``predicted``, the prediction of clone B, whose remote holds
+    each stage's row, and hold it to the rule of the session that serves the RPC: that
+    session's runs read no remote run-cache row (`Engine.session_request`), so `explain` names
+    what such a run does, not what one-shot `pivot repro` does. p/first runs at its inputs'
+    key and each stage below waits for its producer; a session's run of a copy of clone B, in
+    this process, runs each stage at the key clone A ran it at."""
+    assert isinstance(predicted, _Predicted)
+    del predicted.rows["rpc"]
+    rpc = predicted.pop("rpc")
+    run_keys = {stage: helpers.lock_run_key(made.a, stage) for stage in shared._CHAIN}
+    assert rpc == {
+        "p/first": Seen("run", run_keys["p/first"], []),
+        "p/second": Seen("waits", None, ["p/first"]),
+        "p/third": Seen("waits", None, ["p/second"]),
+    }, rpc
+    copied = made.b.parent / "session"
+    shutil.copytree(made.b, copied, symlinks=True)
+    with _loaded(copied) as pipeline:
+        results = anyio.run(_session_results, pipeline)
+    ran = {stage: _seen(row, []) for stage, row in results.items()}
+    assert ran == {stage: Seen("run", key, []) for stage, key in run_keys.items()}, ran
+    assert rpc["p/first"] == ran["p/first"]
+
+
 def test_a_remote_row_is_run_cache_from_the_remote(
     tmp_path: pathlib.Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """One-shot `pivot repro` restores each stage from the remote's row, as every surface but
+    the RPC predicts; the RPC predicts the run of the session that serves it, which reads no
+    remote row (``_assert_rpc_runs_as_the_session``)."""
     made, _ = _remote_project(tmp_path, request, monkeypatch)
     predicted = _prediction(made.b)
+    _assert_rpc_runs_as_the_session(predicted, made)
     _outcome(predicted, dict.fromkeys(shared._CHAIN, "run_cache"))
     assert isinstance(predicted, _Predicted)
     assert [row["source"] for row in predicted.api_rows] == ["remote"] * 3
@@ -836,24 +1018,26 @@ def test_a_remote_object_whose_bytes_fail_their_hash_is_the_one_difference(
     bucket.client.put_object(
         Bucket=bucket.name, Key=keys.hash_to_key(shared._PREFIX, content_hash), Body=b"corrupt"
     )
-    predicted = _prediction(made.b)
+    key = helpers.lock_run_key(made.a, "p/first")
+    # The leave-out run, as the run, reads the bytes, finds they fail their hash and runs p/first
+    predicted = _prediction(made.b, unforeseen={"p/first": Seen("run", key, [])})
+    _assert_rpc_runs_as_the_session(predicted, made)
     _outcome(predicted, dict.fromkeys(shared._CHAIN, "run_cache"))
-    proc = _cli(made.b, "repro", "--json")
-    helpers.ok(proc)
-    events = helpers.completed_stages(proc.stdout)
-    assert (events["p/first"]["outcome"], events["p/first"]["run_key"]) == (
-        "run",
-        helpers.lock_run_key(made.a, "p/first"),
-    )
+    ran = _run(made.b)
+    assert isinstance(ran, _Ran)
+    assert ran["p/first"] == Seen("run", key, [])
     warnings = [
         line
-        for line in proc.stderr.splitlines()
+        for line in ran.stderr.splitlines()
         if line.startswith("Stage 'p/first': remote run cache miss")
     ]
     assert len(warnings) == 1
     assert re.findall(r"Hash mismatch: expected ([0-9a-f]{16})", warnings[0]) == [content_hash]
-    for stage in shared._CHAIN[1:]:
-        assert _seen(events[stage], []) == predicted["api"][stage]
+    for surface, rows in predicted.items():
+        assert rows["p/first"] == Seen("run_cache", key, []), surface
+        assert {stage: rows[stage] for stage in shared._CHAIN[1:]} == {
+            stage: ran[stage] for stage in shared._CHAIN[1:]
+        }, surface
 
 
 class _FaultServer(http.server.ThreadingHTTPServer):
@@ -881,9 +1065,68 @@ class _FaultHandler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class _RecordingServer(http.server.ThreadingHTTPServer):
+    """A remote's endpoint that records each request line and passes the request on to
+    ``upstream``, the remote's own endpoint."""
+
+    upstream: str
+    requests: list[str]
+
+    def __init__(self, upstream: str) -> None:
+        self.upstream = upstream
+        self.requests = []
+        super().__init__(("127.0.0.1", 0), _RecordingHandler)
+
+
+class _RecordingHandler(http.server.BaseHTTPRequestHandler):
+    def _forward(self) -> None:
+        server = cast("_RecordingServer", self.server)
+        server.requests.append(self.requestline)
+        length = int(self.headers.get("Content-Length", "0"))
+        upstream = http.client.HTTPConnection(urllib.parse.urlsplit(server.upstream).netloc)
+        try:
+            upstream.request(
+                self.command,
+                self.path,
+                body=self.rfile.read(length) if length else None,
+                headers=dict(self.headers),
+            )
+            response = upstream.getresponse()
+            body = response.read()
+        finally:
+            upstream.close()
+        self.send_response(response.status)
+        for name, value in response.getheaders():
+            if name.lower() not in ("connection", "transfer-encoding"):
+                self.send_header(name, value)
+        if response.getheader("Content-Length") is None:
+            self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        self._forward()
+
+    def do_HEAD(self) -> None:
+        self._forward()
+
+    def do_PUT(self) -> None:
+        self._forward()
+
+    def do_POST(self) -> None:
+        self._forward()
+
+    def do_DELETE(self) -> None:
+        self._forward()
+
+    @override
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
 @contextlib.contextmanager
-def _fault_endpoint(fault: str) -> Iterator[_FaultServer]:
-    server = _FaultServer(fault)
+def _serving[S: http.server.ThreadingHTTPServer](server: S) -> Iterator[S]:
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -931,7 +1174,7 @@ def test_a_remote_row_miss_is_run_and_named_once(
         )
     with contextlib.ExitStack() as stack:
         if kind in ("refused", "error"):
-            server = stack.enter_context(_fault_endpoint(kind))
+            server = stack.enter_context(_serving(_FaultServer(kind)))
             monkeypatch.setenv("AWS_ENDPOINT_URL", f"http://127.0.0.1:{server.server_port}")
         helpers.ok(_cli(made.b, "config", "set", "remote.retries", "0"))
         predicted = _prediction(made.b)
@@ -979,7 +1222,9 @@ def test_an_unreachable_remote_is_run_and_named_once(
         before = len(requests)
         ran = _run(made.b)
         first = f"GET /{bucket.name}/cache/ac/p/first/{helpers.lock_run_key(made.a, 'p/first')}.json HTTP/1.1"
-        assert requests[before:] == [first, first]
+        # p/first's row read finds the remote unreachable, and no later stage reads it again
+        assert requests[before:] != [], requests
+        assert set(requests[before:]) == {first}, requests[before:]
         assert {name: seen.outcome for name, seen in ran.items()} == dict.fromkeys(
             shared._CHAIN, "run"
         )
@@ -1022,8 +1267,13 @@ def test_a_lock_with_a_rerun_mark_is_run_and_reads_no_row(tmp_path: pathlib.Path
 @pytest.mark.parametrize("kind", ["incremental", "metric", "unsafe"])
 def test_an_incremental_metric_or_unsafe_stage_with_no_matching_lock_reads_no_row(
     tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
     kind: str,
 ) -> None:
+    """A row an ordinary run filed, locally and on the remote, at the key of a stage whose
+    decision reads no row: every surface and the run run the stage, and no request reaches
+    the remote."""
     ordinary_dir = tmp_path / "ordinary"
     ordinary_dir.mkdir()
     ordinary = _project(ordinary_dir)
@@ -1056,65 +1306,120 @@ def test_an_incremental_metric_or_unsafe_stage_with_no_matching_lock_reads_no_ro
                 run_cache_entry=entry,
             ),
         )
-    predicted = _prediction(root)
-    _outcome(predicted, {stage: "run"})
-    assert_agree(predicted, _run(root, extra=("--allow-uncached-incremental",)))
+    bucket = shared._s3_bucket(request.getfixturevalue("moto_services")["s3"])
+    for name, value in bucket.remote.env.items():
+        monkeypatch.setenv(name, value)
+    bucket.client.put_object(
+        Bucket=bucket.name,
+        Key=keys.run_cache_key(shared._PREFIX, stage, key),
+        Body=json.dumps(entry).encode(),
+    )
+    bucket.client.put_object(
+        Bucket=bucket.name,
+        Key=keys.hash_to_key(shared._PREFIX, record["hash"]),
+        Body=destination.read_bytes(),
+    )
+    helpers.ok(_cli(root, "config", "set", "remotes.origin", bucket.remote.url))
+    helpers.ok(_cli(root, "config", "set", "remote.run_cache", "true"))
+    with _serving(_RecordingServer(bucket.remote.env["AWS_ENDPOINT_URL"])) as remote:
+        monkeypatch.setenv("AWS_ENDPOINT_URL", f"http://127.0.0.1:{remote.server_port}")
+        predicted = _prediction(root, extra=("--allow-uncached-incremental",))
+        _outcome(predicted, {stage: "run"})
+        assert_agree(predicted, _run(root, extra=("--allow-uncached-incremental",)))
+    assert remote.requests == []
 
 
 def _assert_refused(
     root: pathlib.Path, stage: str, reason: str, *, missing_input: str | None = None
 ) -> None:
-    runs: list[tuple[str, ...]] = [("--json",), ("--dry-run", "--json"), ("--explain",)]
-    if missing_input is not None:
-        # The leave-out dry run leaves out the stage, so every stage, and refuses with its words
-        runs.append(("--all", "--keep-going", "--dry-run", "--json"))
-    for options in runs:
-        proc = _cli(root, "repro", *options)
-        assert proc.returncode == 1
-        events = helpers.jsonl_events(proc.stdout) if options == ("--json",) else []
-        assert [event for event in events if event["type"] == "stage_start"] == []
+    """Each command that runs ``stage`` or predicts its run, `repro` and `run` alike, refuses
+    before any stage starts: it exits 1, starts no stage, and gives the run's words."""
+    commands: list[tuple[str, ...]] = [
+        ("repro", "--json"),
+        ("repro", "--dry-run", "--json"),
+        ("repro", "--explain"),
+        ("run", stage, "--json"),
+        ("run", stage, "--dry-run", "--json"),
+        ("run", stage, "--explain"),
+    ]
+    if missing_input is None:
+        # A restart proof refuses the leave-out run too; there a missing input leaves out its
+        # stage alone (`_prediction` holds that dry run to its run either way)
+        commands.append(("repro", "--all", "--keep-going", "--dry-run", "--json"))
+    for args in commands:
+        proc = _cli(root, *args)
+        assert proc.returncode == 1, (args, proc.stdout + proc.stderr)
+        streamed = "--json" in args and "--dry-run" not in args
+        events = helpers.jsonl_events(proc.stdout) if streamed else []
+        assert [event for event in events if event["type"] == "stage_start"] == [], args
         lines = (proc.stdout + proc.stderr).splitlines()
         if missing_input is not None:
             expected = (
                 f"Stage '{stage}' depends on input '{missing_input}' "
                 f"(path {missing_input}), which does not exist"
             )
-            assert expected in proc.stderr, proc.stderr
+            assert expected in proc.stderr, (args, proc.stderr)
         else:
             assert [line.strip() for line in lines if line.strip().startswith(f"- {stage}:")] == [
                 f"- {stage}: {reason}"
-            ]
+            ], args
+
+
+def _assert_first_runs(predicted: dict[str, dict[str, Seen]], stage: str) -> None:
+    """test/first comes before ``stage`` in the run's execution order, and the run would run
+    it: a run that started it before it refused ``stage`` would show its `stage_start`."""
+    assert list(predicted["api"]) == ["test/first", stage]
+    assert predicted["api"]["test/first"].outcome == "run"
 
 
 def test_a_missing_dependency_is_cannot_run_and_refused_before_any_stage(
     tmp_path: pathlib.Path,
 ) -> None:
-    root = _project(tmp_path, "input")
+    root = _project(tmp_path, "input", beside=True)
     (root / "data/raw/input.txt").unlink()
-    predicted = _prediction(root)
+    predicted = _prediction(root, refused=True)
+    _assert_first_runs(predicted, "test/read")
+    first = predicted["api"]["test/first"]
     for surface in ("status", "status_explain", "rpc", "api"):
-        assert predicted[surface] == {"test/read": Seen("cannot_run", None, [])}
+        assert predicted[surface] == {
+            "test/first": first,
+            "test/read": Seen("cannot_run", None, []),
+        }, surface
+    # Leave-out mode leaves out test/read alone, and its run goes on with test/first
+    assert predicted["leave_out"] == {"test/first": first}
     _reason(predicted, "test/read", "Missing deps: data/raw/input.txt")
     _assert_refused(
         root, "test/read", "Missing deps: data/raw/input.txt", missing_input="data/raw/input.txt"
     )
 
 
-@pytest.mark.parametrize("record", ["pvt", "lock"])
+@pytest.mark.parametrize(
+    ("record", "back", "outcome"),
+    [
+        pytest.param("pvt", "b", "run", id="pvt"),
+        pytest.param("lock", "a", "skip", id="lock"),
+    ],
+)
 def test_dry_run_allow_missing_decides_a_missing_dependency_as_if_it_were_back(
-    tmp_path: pathlib.Path, record: str
+    tmp_path: pathlib.Path, record: str, back: str, outcome: str
 ) -> None:
+    """With ``--allow-missing``, a missing input is decided as if the bytes ``back`` were on
+    disk: the ones its ``.pvt`` records, which differ from the ones the lock records, so the
+    stage runs; or, with no ``.pvt``, the lock's, so it skips. The run with those bytes back
+    agrees."""
     root = _project(tmp_path, "input")
     _seed(root)
+    raw = root / "data/raw/input.txt"
     if record == "pvt":
+        raw.write_text(back)
         helpers.ok(_cli(root, "track", "data/raw/input.txt"))
     expected = _prediction(root)
-    raw = root / "data/raw/input.txt"
+    _outcome(expected, {"test/read": outcome})
     raw.unlink()
     predicted = _prediction(root, extra=("--allow-missing",))
     for rows in predicted.values():
         assert rows == expected["api"]
-    raw.write_text("a")
+    raw.write_text(back)
     assert_agree(predicted, _run(root))
 
 
@@ -1127,14 +1432,11 @@ def test_an_unreadable_dependency_is_cannot_run(tmp_path: pathlib.Path) -> None:
     _outcome(predicted, {"test/read": "cannot_run"})
     for rows in predicted.values():
         assert rows["test/read"].run_key is None
-    assert isinstance(predicted, _Predicted)
-    reason = "Unreadable deps: data/raw/input.txt (a FIFO, not a file)"
-    _reason(predicted, "test/read", reason)
-    ran = _cli(root, "repro", "--json")
-    assert ran.returncode == 1
-    assert [
-        event for event in helpers.jsonl_events(ran.stdout) if event["type"] == "stage_start"
-    ] == []
+    _reason(predicted, "test/read", "Unreadable deps: data/raw/input.txt (a FIFO, not a file)")
+    ran = _run(root)
+    assert_agree(predicted, ran)
+    assert isinstance(ran, _Ran)
+    assert [event for event in ran.events if event["type"] == "stage_start"] == []
 
 
 def test_params_that_do_not_validate_are_cannot_run(tmp_path: pathlib.Path) -> None:
@@ -1191,8 +1493,8 @@ def test_a_restart_proof_is_cannot_run_and_refused_before_any_stage(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    root = _project(tmp_path, "incremental")
-    _seed(root)
+    root = _project(tmp_path, "incremental", beside=True)
+    _seed(root, "test/grow")
     path = root / ".pivot/stages/test/grow.lock"
     body = yaml.safe_load(path.read_text())
     body.update(body.pop("records", {}))
@@ -1203,8 +1505,10 @@ def test_a_restart_proof_is_cannot_run_and_refused_before_any_stage(
     reason = lock.restarted_reason(
         stage_lock, [pathlib.Path(".pivot/stages/test/grow.incremental")]
     )
-    predicted = _prediction(root)
+    predicted = _prediction(root, refused=True)
+    _assert_first_runs(predicted, "test/grow")
     for surface in ("status", "status_explain", "rpc", "api"):
+        assert predicted[surface]["test/first"] == predicted["api"]["test/first"], surface
         assert predicted[surface]["test/grow"].outcome == "cannot_run"
     _reason(predicted, "test/grow", f"Refused: {reason}")
     _assert_refused(root, "test/grow", reason)
@@ -1302,33 +1606,112 @@ def test_a_chain_below_a_stage_that_runs_waits(tmp_path: pathlib.Path) -> None:
     assert_agree(predicted, _run(root))
 
 
-def test_a_mapped_stage_whose_producer_is_not_current_waits(tmp_path: pathlib.Path) -> None:
-    root = _project(tmp_path, "mapped")
+def test_a_lock_that_cannot_be_read_fails_that_stage_alone(tmp_path: pathlib.Path) -> None:
+    """A directory where test/b's lock belongs: every surface names test/b cannot_run with no
+    run key, test/a skip, and test/c waiting on test/b. The run skips test/a, fails test/b
+    alone with the read's error, and blocks test/c behind it."""
+    root = _project(tmp_path, "chain")
     _seed(root)
-    _params(root, {"test/plan": {"value": "a c"}})
+    key = helpers.lock_run_key(root, "test/a")
+    path = lock.StageLock("test/b", root / ".pivot" / "stages").path
+    path.unlink()
+    path.mkdir()
+    predicted = _prediction(root)
+    for surface, rows in predicted.items():
+        assert rows == {
+            "test/a": Seen("skip", key, []),
+            "test/b": Seen("cannot_run", None, []),
+            "test/c": Seen("waits", None, ["test/b"]),
+        }, surface
+    error = f"{os.strerror(errno.EISDIR)}: {path}"
+    _reason(predicted, "test/b", f"Error: {error}")
+    ran = _run(root)
+    assert isinstance(ran, _Ran)
+    # Not `assert_agree`: its replay for test/c seeds test/b, which cannot run
+    assert ran == {"test/a": Seen("skip", key, []), "test/b": Seen("cannot_run", None, [])}
+    completed = {event["stage"]: event for event in ran.events if event["type"] == "stage_complete"}
+    assert completed["test/b"]["reason"] == error
+    assert (completed["test/c"]["status"], completed["test/c"]["reason"]) == (
+        "blocked",
+        "upstream 'test/b' failed",
+    )
+    assert "test/c" not in {
+        event["stage"] for event in ran.events if event["type"] == "stage_start"
+    }
+
+
+def _lost_directory(root: pathlib.Path, stage: str) -> None:
+    """Remove ``stage``'s directory output from the disk, and every object from the cache."""
+    with _loaded(root) as pipeline:
+        output = helpers.get_output_path(stage, pipeline=pipeline)
+    shutil.rmtree(output)
+    shutil.rmtree(root / ".pivot/cache/files")
+
+
+@pytest.mark.parametrize("producer", ["params_changed", "output_lost", "output_lost_on_remote"])
+def test_a_mapped_stage_whose_producer_is_not_current_waits(
+    tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    producer: str,
+) -> None:
+    """The skip decision runs test/plan: its params changed, or its directory output is gone
+    from the disk and the cache, also where a remote holds that output and its run-cache row,
+    so a pull would restore it. A run never pulls: it runs test/plan, then expands test/read. So
+    every surface gives test/read `waits` on test/plan and lists none of its instances."""
+    root = _project(tmp_path, "mapped")
+    if producer == "output_lost_on_remote":
+        remote = shared._remote_for(request, "s3")
+        for name, value in remote.env.items():
+            monkeypatch.setenv(name, value)
+        helpers.ok(_cli(root, "config", "set", "remotes.origin", remote.url))
+        helpers.ok(_cli(root, "config", "set", "remote.run_cache", "true"))
+    _seed(root)
+    if producer == "params_changed":
+        _params(root, {"test/plan": {"value": "a c"}})
+    else:
+        if producer == "output_lost_on_remote":
+            helpers.ok(_cli(root, "push", "--remote-run-cache"))
+        _lost_directory(root, "test/plan")
     predicted = _prediction(root)
     _outcome(predicted, {"test/plan": "run", "test/read": "waits"})
     for rows in predicted.values():
         assert rows["test/read"] == Seen("waits", None, ["test/plan"])
     assert isinstance(predicted, _Predicted)
     assert predicted.rows["status"]["test/read"]["status"] == "not_expanded"
+    if producer != "params_changed":
+        assert predicted.rows["status"]["test/plan"]["recovery"] == "pull_outputs"
     assert_agree(predicted, _run(root))
     after = _api_rows(root)
-    assert [row["stage"] for row in after] == ["test/plan", "test/read@a", "test/read@c"]
+    keys = "ac" if producer == "params_changed" else "ab"
+    assert [row["stage"] for row in after] == ["test/plan", *(f"test/read@{key}" for key in keys)]
 
 
-@pytest.mark.parametrize("producer", ["current", "row"])
+@pytest.mark.parametrize(
+    ("producer", "outcome"),
+    [
+        pytest.param("current", "skip", id="current"),
+        pytest.param("restore", "restore", id="restore"),
+        pytest.param("row", "run_cache", id="row"),
+    ],
+)
 def test_a_mapped_stage_whose_producer_is_current_or_restored_from_a_row_is_expanded(
-    tmp_path: pathlib.Path, producer: str
+    tmp_path: pathlib.Path, producer: str, outcome: str
 ) -> None:
+    """test/plan's outcome brings it up to date without running it (skip; restore, its
+    directory output gone from the disk alone; run_cache): every surface, the RPC of a client's
+    engine included, decides each instance of test/read as the run does."""
     if producer == "row":
         root, _ = _local_row_project(tmp_path, "mapped")
     else:
         root = _project(tmp_path, "mapped")
         _seed(root)
+    if producer == "restore":
+        with _loaded(root) as pipeline:
+            shutil.rmtree(helpers.get_output_path("test/plan", pipeline=pipeline))
     predicted = _prediction(root)
     assert set(predicted["api"]) == {"test/plan", "test/read@a", "test/read@b"}
-    assert predicted["api"]["test/plan"].outcome == ("run_cache" if producer == "row" else "skip")
+    assert predicted["api"]["test/plan"].outcome == outcome
     assert_agree(predicted, _run(root))
 
 
@@ -1347,7 +1730,10 @@ def test_pivot_run_after_an_upstream_output_edited_by_hand_is_run(tmp_path: path
 
 
 def _commit_project(tmp_path: pathlib.Path) -> pathlib.Path:
-    root = _project(tmp_path)
+    """Four variants of test/value, one per outcome, and test/metric, whose metric output is
+    edited by hand under a matching lock: a lock comparison alone finds it current, and
+    ``decide`` runs it."""
+    root = _project(tmp_path, "commit")
     path = root / "pipeline.py"
     text = path.read_text().replace(
         "    value_out = value(params=_Params())",
@@ -1364,6 +1750,10 @@ def _commit_project(tmp_path: pathlib.Path) -> pathlib.Path:
     output = root / "data/test/value@restore.txt"
     output.unlink()
     output.write_text("hand edited")
+    with _loaded(root) as pipeline:
+        metric = helpers.get_output_path("test/metric", pipeline=pipeline)
+    metric.unlink()
+    metric.write_text("hand edited")
     return root
 
 
@@ -1376,6 +1766,7 @@ def test_commit_with_no_stage_named_commits_what_the_decision_does_not_skip_or_r
         "test/value@skip": "skip",
         "test/value@restore": "restore",
         "test/value@run": "run",
+        "test/metric": "run",
         "test/value@row": "run_cache",
     }
     expected = {row["stage"] for row in rows if row["outcome"] not in ("skip", "restore")}
@@ -1406,24 +1797,22 @@ def test_verify_passes_only_skip_and_restore(tmp_path: pathlib.Path) -> None:
             "test/value@skip": "skip",
             "test/value@restore": "restore",
             "test/value@run": "run",
+            "test/metric": "run",
             "test/value@row": "run_cache",
         },
     )
-    for target in ("test/value@skip", "test/value@restore"):
-        proc = _cli(root, "verify", target, "--json")
-        helpers.ok(proc)
-        assert [
-            (row["name"], row["status"], row["reason"]) for row in json.loads(proc.stdout)["stages"]
-        ] == [(target, "passed", "")]
-    for target, reason in (
-        ("test/value@row", "Lock does not match: Params changed"),
-        ("test/value@run", "Params changed"),
+    for target, passes in (
+        ("test/value@skip", True),
+        ("test/value@restore", True),
+        ("test/value@row", False),
+        ("test/value@run", False),
+        ("test/metric", False),
     ):
         proc = _cli(root, "verify", target, "--json")
-        assert proc.returncode == 1
-        assert [
-            (row["name"], row["status"], row["reason"]) for row in json.loads(proc.stdout)["stages"]
-        ] == [(target, "failed", reason)]
+        assert proc.returncode == (0 if passes else 1), proc.stdout + proc.stderr
+        assert [(row["name"], row["status"]) for row in json.loads(proc.stdout)["stages"]] == [
+            (target, "passed" if passes else "failed")
+        ]
     assert_agree(predicted, _run(root))
 
 

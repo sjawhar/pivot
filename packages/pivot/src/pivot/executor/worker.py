@@ -1223,15 +1223,6 @@ def _make_result(
     return result
 
 
-def _cannot_run(reason: str, ring_buffer: _OutputRingBuffer) -> StageResult:
-    """The result of a stage the worker cannot run: an input that does not validate or cannot be
-    read, which the coordinator's decision names before a stage is sent (``skip.decide``)."""
-    result = _make_result(StageStatus.FAILED, reason, ring_buffer)
-    result["outcome"] = "cannot_run"
-    result["run_key"] = None
-    return result
-
-
 def _execute_stage(
     stage_name: str,
     stage_info: WorkerStageInfo,
@@ -1289,7 +1280,8 @@ def _execute_stage(
                 params_instance = parameters.apply_overrides(params_instance, stage_name, overrides)
         except pydantic.ValidationError as e:
             assert stage_info["params"] is not None, "only params validation raises here"
-            return _cannot_run(
+            return _make_result(
+                StageStatus.FAILED,
                 display.compose(
                     "Invalid params.yaml:\n{error}",
                     error=parameters.describe_validation_error(
@@ -1355,9 +1347,13 @@ def _execute_stage(
                     )
 
                 if missing:
-                    return _cannot_run(f"missing deps: {', '.join(missing)}", ring_buffer)
+                    return _make_result(
+                        StageStatus.FAILED, f"missing deps: {', '.join(missing)}", ring_buffer
+                    )
                 if unreadable:
-                    return _cannot_run(f"unreadable deps: {', '.join(unreadable)}", ring_buffer)
+                    return _make_result(
+                        StageStatus.FAILED, f"unreadable deps: {', '.join(unreadable)}", ring_buffer
+                    )
                 # The run cache files the result under the key the decision computes
                 input_hash = run_history.stage_input_hash(
                     skip.strip_rerun_marks(current_fingerprint),
@@ -1664,8 +1660,8 @@ def execute_stage(
 ) -> StageResult:
     """Execute a stage and report every user-code module resident in this worker. The result
     carries outcome ``run`` and the run key of the decision that sent the stage
-    (``WorkerStageInfo.decided``; None without one), except for an input the worker cannot run
-    the stage on, which is ``cannot_run`` with no key.
+    (``WorkerStageInfo.decided``; None without one), also when the stage fails, an input that
+    changed after the decision included.
 
     A stage interrupted by a stop signal (``unwind_when_stopped``) fails without committing
     anything. After SIGTERM or the death of its Pivot process, the worker exits once the stage

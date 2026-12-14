@@ -408,7 +408,8 @@ def run(
 ) -> None:
     """Execute specified pipeline stages directly.
 
-    Runs STAGES in the order specified, without resolving dependencies.
+    Runs STAGES in the order specified, without resolving dependencies; a stage
+    runs after each other named stage whose outputs it reads.
     At least one stage name must be provided.
 
     Use 'pivot repro' to run stages with automatic dependency resolution.
@@ -442,12 +443,31 @@ def run(
         from pivot import status as status_mod
         from pivot.cli import status as status_cli
 
+        # A run of named stages tolerates a missing tracked file no loaded stage's output holds,
+        # and decides each stage as if each file its restore brings back were present
+        found = cli_helpers.run_start_tracked_files(
+            tolerated=True, checkout_missing=checkout_missing
+        )
+        all_stages = cli_helpers.get_all_stages()
+        missing = cli_helpers.run_dependency_refusal(found, scoped=True)
+        if missing is not None:
+            raise missing
+        refusal = cli_helpers.run_start_refusal(
+            stages_list,
+            allow_uncached_incremental=allow_uncached_incremental,
+            force=force,
+            resource_capacity=resource_capacity,
+        )
+        if refusal is not None:
+            raise refusal
         explanations = status_mod.get_pipeline_explanations(
             stages_list,
             single_stage=True,
-            all_stages=cli_helpers.get_all_stages(),
+            all_stages=all_stages,
             pipeline=cli_helpers.get_pipeline(),
             force=force,
+            restorable=found.restorable,
+            linked=found.linked,
             remote=None,
         )
         if explain:

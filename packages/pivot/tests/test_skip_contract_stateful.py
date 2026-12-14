@@ -12,13 +12,15 @@ Invariants after each repro:
 - a stage whose inputs hold the same bytes as at the previous repro stays ``cached``;
 - the outcome and run key ``pivot.api.stage_decisions`` gives each stage are the ones the run
   then makes (``repro_decisions_match_explain`` for ``pivot repro``, ``run_one`` for
-  ``pivot run``), a stage that waits naming no key and waiting only on stages that run or wait.
+  ``pivot run``), a stage that waits naming no key and waiting only on stages that run or wait,
+  and, once the stages it waits on have run, decided as the run decided it.
 """
 
 from __future__ import annotations
 
 import os
 import pathlib
+import shutil
 import tempfile
 import typing
 
@@ -61,6 +63,14 @@ _DEPS = {
 }
 
 
+def _helper_pipeline(root: pathlib.Path) -> compose.Pipeline:
+    with compose.Pipeline("test", root=root) as pipeline:
+        scaled = scale(pipeline.input("numbers.txt", t=str), params=ScaleParams())
+        offsetted = offset(scaled)
+        total(scaled, offsetted)
+    return pipeline
+
+
 def _expected(n: int, factor: int) -> dict[str, str]:
     scaled = n * factor
     return {
@@ -82,7 +92,7 @@ def _helper_assert_predicted(
 ) -> None:
     """Each stage the run decided made the outcome and run key ``decisions`` predicted. A stage
     predicted to wait is decided only once the stages it waits on have finished, so it names no
-    run key, and it waits only on stages predicted to run or to wait."""
+    run key, and it waits on exactly its producers predicted to run or to wait, at least one."""
     predicted = {row["stage"]: row for row in decisions}
     assert sorted(predicted) == sorted(results), (decisions, dict(results))
     made = {name: _helper_made(summary) for name, summary in results.items()}
@@ -95,15 +105,55 @@ def _helper_assert_predicted(
         f"predicted {decisions}, the run made {made}"
     )
     waiting = {
-        name: (
-            row["run_key"],
-            bool(row["waits_on"]),
-            {predicted[producer]["outcome"] for producer in row["waits_on"]} <= {"run", "waits"},
-        )
+        name: (row["run_key"], sorted(row["waits_on"]))
         for name, row in predicted.items()
         if row["outcome"] == "waits"
     }
-    assert waiting == dict.fromkeys(waiting, (None, True, True)), decisions
+    assert waiting == {
+        name: (
+            None,
+            sorted(
+                producer
+                for producer in _DEPS[name]
+                if predicted[producer]["outcome"] in ("run", "waits")
+            ),
+        )
+        for name in waiting
+    }, decisions
+    assert all(waits_on for _, waits_on in waiting.values()), decisions
+
+
+def _helper_assert_waiting_decided(
+    before: pathlib.Path,
+    decisions: list[api.StageDecision],
+    results: dict[str, executor.ExecutionSummary],
+) -> None:
+    """Replay the run on ``before``, a copy of the project as the run found it: once the stages
+    that a stage predicted to wait waits on have run, ``stage_decisions`` names it the outcome
+    and run key the run made of it."""
+    saved_cwd, saved_root = os.getcwd(), project._project_root_cache
+    os.chdir(before)
+    project._project_root_cache = before
+    config_io.clear_config_cache()
+    try:
+        pipeline = _helper_pipeline(before)
+        for row in decisions:
+            if row["outcome"] != "waits":
+                continue
+            executor.run(stages=row["waits_on"], pipeline=pipeline)
+            (after,) = [
+                decided
+                for decided in api.stage_decisions(pipeline, [row["stage"]])
+                if decided["stage"] == row["stage"]
+            ]
+            assert (after["outcome"], after["run_key"]) == _helper_made(results[row["stage"]]), (
+                f"once {row['waits_on']} ran, stage_decisions gave {after}; the run made "
+                + f"{dict(results)}"
+            )
+    finally:
+        os.chdir(saved_cwd)
+        project._project_root_cache = saved_root
+        config_io.clear_config_cache()
 
 
 class SkipContractMachine(stateful.RuleBasedStateMachine):
@@ -119,6 +169,8 @@ class SkipContractMachine(stateful.RuleBasedStateMachine):
     factor_history: list[int]
     reproduced: bool
     last_values: dict[str, str]
+    # Each stage's outcome as the latest `stage_decisions` predicted it, and as the run made it
+    decided: dict[str, tuple[str, str]]
 
     def __init__(self) -> None:
         super().__init__()
@@ -133,18 +185,14 @@ class SkipContractMachine(stateful.RuleBasedStateMachine):
         project._project_root_cache = self.root
         config_io.clear_config_cache()
 
-        with compose.Pipeline("test", root=self.root) as pipeline:
-            scaled = scale(pipeline.input("numbers.txt", t=str), params=ScaleParams())
-            offsetted = offset(scaled)
-            total(scaled, offsetted)
-        self.pipeline = pipeline
+        self.pipeline = _helper_pipeline(self.root)
         workspace = store_mod.WorkspaceStore(
             project_root=self.root,
-            pipeline_name=pipeline.name,
-            input_bindings=pipeline.input_bindings,
+            pipeline_name=self.pipeline.name,
+            input_bindings=self.pipeline.input_bindings,
         )
         self.output_paths = {
-            name: workspace.resolve_display_path(pipeline.get_stage(name)["outs"][0])
+            name: workspace.resolve_display_path(self.pipeline.get_stage(name)["outs"][0])
             for name in _STAGES
         }
 
@@ -154,6 +202,7 @@ class SkipContractMachine(stateful.RuleBasedStateMachine):
         self.factor_history = list[int]()
         self.reproduced = False
         self.last_values = dict[str, str]()
+        self.decided = dict[str, tuple[str, str]]()
         self._write_input()
         self._write_params()
 
@@ -238,9 +287,14 @@ class SkipContractMachine(stateful.RuleBasedStateMachine):
         the ones the run makes, and every output then holds its from-scratch value."""
         decisions = api.stage_decisions(self.pipeline)
 
-        results = executor.run(pipeline=self.pipeline)
+        with tempfile.TemporaryDirectory() as scratch:
+            before = pathlib.Path(scratch).resolve() / "project"
+            shutil.copytree(self.root, before, symlinks=True)
+            results = executor.run(pipeline=self.pipeline)
 
-        _helper_assert_predicted(decisions, results)
+            _helper_assert_predicted(decisions, results)
+            self._decided(decisions, results)
+            _helper_assert_waiting_decided(before, decisions, results)
         expected = _expected(self.n, self.factor)
         actual = {name: self.output_paths[name].read_text() for name in _STAGES}
         assert actual == expected, dict(results)
@@ -257,7 +311,16 @@ class SkipContractMachine(stateful.RuleBasedStateMachine):
         results = executor.run(stages=[stage], single_stage=True, pipeline=self.pipeline)
 
         _helper_assert_predicted(decisions, results)
+        self._decided(decisions, results)
         self.reproduced = False
+
+    def _decided(
+        self, decisions: list[api.StageDecision], results: dict[str, executor.ExecutionSummary]
+    ) -> None:
+        self.decided = {
+            row["stage"]: (row["outcome"], _helper_made(results[row["stage"]])[0])
+            for row in decisions
+        }
 
     @typing.override
     def teardown(self) -> None:
@@ -319,28 +382,42 @@ def test_output_neutral_param_revisited_keeps_consumers_cached() -> None:
 
 def test_explain_predicts_a_run_cache_hit_as_a_run_cache_hit() -> None:
     """factor 2, then 3, then 2 again: the prediction names the run-cache restore the run makes
-    of each stage, with its run key, where a lock comparison alone says the stages run."""
-    _replay(
-        [
-            ("repro", {}),
-            ("edit_param", {"factor": 3}),
-            ("repro_decisions_match_explain", {}),
-            ("revert_param", {}),
-            ("repro_decisions_match_explain", {}),
-        ]
-    )
+    of each stage, with its run key, where a lock comparison alone says the stages run. At 3,
+    scale runs for its params and the stages below it wait on it, then run on its new bytes."""
+    machine = SkipContractMachine()
+    try:
+        machine.repro()
+        machine.edit_param(factor=3)
+        machine.repro_decisions_match_explain()
+        changed = machine.decided
+        machine.revert_param()
+        machine.repro_decisions_match_explain()
+        back = machine.decided
+    finally:
+        machine.teardown()
+
+    assert changed == {
+        "test/scale": ("run", "run"),
+        "test/offset": ("waits", "run"),
+        "test/total": ("waits", "run"),
+    }
+    assert back == dict.fromkeys(_STAGES, ("run_cache", "run_cache"))
 
 
 def test_explain_in_run_mode_predicts_a_hand_edited_input() -> None:
     """`pivot run test/offset` after scale's output is edited by hand: the prediction of the
-    single-stage run decides offset from the bytes in the workspace, as the run does."""
-    _replay(
-        [
-            ("repro", {}),
-            ("hand_edit_output", {"stage": "test/scale"}),
-            ("run_one", {"stage": "test/offset"}),
-        ]
-    )
+    single-stage run decides offset from the bytes in the workspace, as the run does, and runs
+    it on them."""
+    machine = SkipContractMachine()
+    try:
+        machine.repro()
+        machine.hand_edit_output(stage="test/scale")
+        machine.run_one(stage="test/offset")
+        decided = machine.decided
+    finally:
+        machine.teardown()
+
+    assert decided == {"test/offset": ("run", "run")}
 
 
 def test_no_op_run_cache_restore_keeps_consumer_cached() -> None:

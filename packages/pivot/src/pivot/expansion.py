@@ -9,7 +9,10 @@ that wrote them did, whether or not the directory is on disk.
 
 A run decides "current" as it goes: the producer ran or was skipped in it (``engine``). A command
 decides it by the explain path ``status`` uses (``status.expand_current``): the producer's lock
-matches, and its output is in the cache or, missing from it, restorable from the remote.
+matches and its outputs are on disk or in the cache, or a run-cache row restores it
+(``skip.decide`` names it skip, restore or run_cache). A command that checks or moves what a pull
+brings (``pivot verify --allow-missing``, the targets of ``pivot pull``, ``fetch`` and ``push``)
+also counts current a producer whose outputs a pull restores from the remote.
 
 An instance whose key that listing no longer holds is orphaned (``orphaned_instances``): its lock,
 listings and outputs belong to no stage. The run that expands its template removes them
@@ -71,18 +74,11 @@ class Expansion(TypedDict):
         refused: Each template of ``not_expanded`` that a refusal left unexpanded (a listing
             that cannot be read, a file whose key cannot name a stage, a refusal of
             ``plan_instances``, an instance another stage's name or output path holds); its
-            reason is the one ``not_expanded`` gives. A template whose producer is current only
-            because a pull would bring it up to date (``pulled``) is not in it when no listing
-            could be read: a run runs that producer again and reads the keys from what it
-            writes, so the producer's directory on disk, which that run replaces, is not read
-            for it, under ``--no-commit`` either. Any other refusal of such a template is in it:
-            it is over the keys the committed or cached listing gives, which that run is taken
-            to write again, so the run meets it after it runs the producer.
-            With a run's ``checks`` and, for a ``--no-commit`` run, its ``workspace``, these are
-            the templates that run fails, with the reasons it gives: it skips the same
-            producers or runs a pulled one again, reads the keys read here, and plans and adds
-            the instances as here. A template mapped over the instances of one of them, directly
-            or through other templates, is not in it: the run blocks that template.
+            reason is the one ``not_expanded`` gives. With a run's ``checks`` and, for a
+            ``--no-commit`` run, its ``workspace``, these are the templates that run fails, with
+            the reasons it gives: it skips the same producers, reads the keys read here, and plans
+            and adds the instances as here. A template mapped over the instances of one of them,
+            directly or through other templates, is not in it: the run blocks that template.
     """
 
     expanded: dict[str, list[str]]
@@ -115,7 +111,7 @@ def without_templates(result: Expansion, names: Collection[str]) -> Expansion:
 class InstanceChecks(NamedTuple):
     """What a run checks a template's instances against before it adds them
     (``plan_instances``). The run (``engine``) builds one from its targets and its start, and
-    its dry run (``pivot repro --all --keep-going --dry-run``) builds the same from the same."""
+    ``pivot repro --dry-run`` and ``--explain`` build the same from the same."""
 
     wanted: dict[str, dict[str, set[str]]]
     """The keys each template expands when the run's targets name instances, each with the
@@ -419,7 +415,6 @@ def expand_current(
     fetched: Mapping[str, listing.DirListing] | None = None,
     resolved: ResolvedListingLookup | None = None,
     checks: InstanceChecks | None = None,
-    pulled: Collection[str] = (),
     workspace: store_mod.WorkspaceStore | None = None,
     listing_errors: dict[types.ArtifactIdentity, OSError] | None = None,
 ) -> Expansion:
@@ -433,28 +428,23 @@ def expand_current(
     is mapped over (``_mapped_order``), as a run expands it, whatever order the pipeline holds
     them in, and the result holds them in the pipeline's order. Each template expands all or
     nothing (``registry.StageRegistry.expand``); a refusal leaves it unexpanded with the reason,
-    and names it in ``refused`` unless its producer is in ``pulled`` and no listing could be
-    read. ``resolved`` looks up the run-cache walk's listing for the source of a producer whose
-    lock the walk synthesized from a row (``explain.WalkListing``): the listing it read, else
-    the cache's object, as a restore of the row reads it; never the committed file, which is the
-    producer's older lock's and can hash to another record. ``fetched`` holds listings read from
-    the remote for a pull dry run, by directory hash, consulted only when neither the committed
-    file nor the cache holds the listing (a corrupt committed listing still refuses). If none of
-    these holds the listing, it is named in ``listings`` for every template mapped over that
-    source, the ones that reuse its read included.
+    and names it in ``refused``. ``resolved`` looks up the run-cache walk's listing for the source
+    of a producer whose lock the walk synthesized from a row (``explain.WalkListing``): the
+    listing it read, else the cache's object, as a restore of the row reads it; never the
+    committed file, which is the producer's older lock's and can hash to another record.
+    ``fetched`` holds listings read from the remote for a pull dry run, by directory hash,
+    consulted only when neither the committed file nor the cache holds the listing (a corrupt
+    committed listing still refuses). If none of these holds the listing, it is named in
+    ``listings`` for every template mapped over that source, the ones that reuse its read
+    included.
     ``checks``, when given, are a run's: each template adds the instances ``plan_instances``
     plans over them, or fails with its reason, recorded as any other refusal (the dry run of
-    ``pivot repro --all --keep-going`` passes the run's own). ``pulled`` names the producers of
-    ``locks`` current only because a pull would bring them up to date: a run, which never
-    pulls, runs each again and expands its templates from what it writes, taken to list the
-    files the listing read here lists. ``workspace``, when given (that dry run of a
-    ``--no-commit`` run), reads a listing that neither ``fetched``, the committed file nor the
-    cache holds, or that cannot be used, as that run reads its keys: from the directory in the
-    workspace (``workspace_keys``), for a producer the run skips. The run hashes the directory
-    that skip leaves at the lock's record, so a listing any of them holds lists the same files. It
-    never reads the directory of a producer in ``pulled``, which the run replaces when it runs
-    that producer again: a listing of such a producer that cannot be read leaves its templates
-    unexpanded and not refused.
+    ``pivot repro --all --keep-going`` passes the run's own). ``workspace``, when given (that dry
+    run of a ``--no-commit`` run), reads a listing that neither ``fetched``, the committed file
+    nor the cache holds, or that cannot be used, as that run reads its keys: from the directory
+    in the workspace (``workspace_keys``), for a producer the run skips. The run hashes the
+    directory that skip leaves at the lock's record, so a listing any of them holds lists the
+    same files.
     ``listing_errors``, which only checkout passes, receives the ``OSError`` of a source whose
     listing lookup raises one, by source: its templates stay unexpanded and refused, and the
     templates after them still expand. Without it, that ``OSError`` propagates.
@@ -490,8 +480,7 @@ def expand_current(
                     cache_dir=cache_dir,
                     fetched=fetched,
                     resolved=resolved,
-                    # The run runs a pulled producer again and reads the directory it rewrites
-                    workspace=None if producer in pulled else workspace,
+                    workspace=workspace,
                 )
             except OSError as error:
                 if listing_errors is None:
@@ -511,12 +500,7 @@ def expand_current(
         keys = read.keys
         if isinstance(keys, exceptions.PivotError):
             result["not_expanded"][name] = refusal_reason(source, keys)
-            # A run that runs a pulled producer again reads the listing that producer writes
-            unread = isinstance(
-                keys, (exceptions.ListingMissingError, exceptions.CorruptListingError)
-            )
-            if not (unread and producer in pulled):
-                result["refused"].add(name)
+            result["refused"].add(name)
             continue
         planned = keys if checks is None else plan_instances(template, keys, checks)
         if isinstance(planned, str):
@@ -529,7 +513,6 @@ def expand_current(
             except exceptions.PivotError as e:
                 reason = refusal_reason(source, e)
         result["not_expanded"][name] = reason
-        # A refusal over the keys read here, which a run that runs a pulled producer again meets
         result["refused"].add(name)
     return _in_order(result, pipeline.list_templates())
 

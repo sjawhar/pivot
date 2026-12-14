@@ -457,17 +457,23 @@ key's chain only, and a new file runs the producer and the new chain only.
   run expands afresh. A watch run (`pivot repro --watch`) expands as any run does,
   including the run that follows a reload after an edit to the code or to
   `params.yaml`.
-- **The other commands** (`status`, `list`, `dag`, `checkout`, `verify`,
-  `push`, `pull`, `commit`, `params show`, `params diff`, `repro --dry-run` and
-  `--explain`) expand each mapped stage by the same rule, from the producer's lock
-  and listing, when the producer is current: its lock matches, and its output is
-  in the cache or, with a remote configured, `pivot pull` brings it up to date (its
-  `pivot status` row carries a `recovery`, and so does each stale stage above it).
-  A fresh clone therefore lists every instance before any pull.
-  Until then a mapped stage is *not yet expanded*: `pivot status` shows it
-  (`not_expanded` in `--json`) with what it waits for, `pivot list` lists it under
-  "Mapped stages, not yet expanded" (`templates` in `--json`), and `pivot dag`
-  labels its node. `params show` and `params diff` without targets list each such
+- **The other commands** expand each mapped stage by the same rule, from the
+  producer's lock and listing, when the producer is current. The ones that name
+  an outcome (`status`, `repro --dry-run` and `--explain`, `commit`,
+  `pivot.api.stage_decisions` and the RPC `explain` query) count the
+  producer current only when the skip decision names it `skip`, `restore` or
+  `run_cache`, since a run never pulls. The others (`list`, `dag`, `params show`,
+  `params diff`, `checkout`, `verify`, `push`, `fetch`, `pull`, and an output path
+  target of `repro`) also count it current when, with a remote configured,
+  `pivot pull` brings it up to date (its `pivot status` row carries a `recovery`,
+  and so does each stale stage above it). In a fresh clone with a remote,
+  `pivot list` therefore lists every instance before any pull, while `pivot status`
+  shows each mapped stage waiting on its producer.
+  While its producer is not current, a mapped stage is *not yet expanded*:
+  `pivot status` shows it (`not_expanded` in `--json`) with what it waits for,
+  `pivot list` lists it under "Mapped stages, not yet expanded" (`templates` in
+  `--json`), and `pivot dag` labels its node. `params show` and `params diff`
+  without targets list each such
   mapped stage that takes parameters under the same heading (on stderr beside
   `--json`). `checkout`, `push`, `pull` and `params` refuse a target naming
   it, and `verify` fails it. `pull` first fetches the listing of a current

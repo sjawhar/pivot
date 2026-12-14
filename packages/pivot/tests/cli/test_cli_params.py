@@ -599,15 +599,14 @@ def test_misspelled_params_key_is_refused_with_close_matches(
     assert not (cwd / "data" / "smoke").exists(), "No stage may run with a refused params.yaml"
 
 
-@pytest.mark.parametrize("args", [["params", "show"], ["commit"]], ids=["params-show", "commit"])
 def test_bad_params_value_is_refused_before_any_stage_runs(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path, args: list[str]
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
-    """A value its StageParams field rejects is refused at load, not when the stage runs."""
+    """`pivot params show` refuses a value its StageParams field rejects at load."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         _write_scale_project(cwd, "smoke/scale:\n  factor: not-an-int\n", "smoke")
 
-        result = runner.invoke(cli.cli, args)
+        result = runner.invoke(cli.cli, ["params", "show"])
 
     assert result.exit_code != 0, result.output
     assert result.output.count("field 'factor' value 'not-an-int'") == 1, result.output
@@ -619,14 +618,16 @@ def test_bad_params_value_is_refused_before_any_stage_runs(
 
 
 @pytest.mark.parametrize(
-    ("args", "exit_code"), [(["repro"], 1), (["status"], 0)], ids=["repro", "status"]
+    ("args", "exit_code"),
+    [(["repro"], 1), (["status"], 0), (["commit"], 1)],
+    ids=["repro", "status", "commit"],
 )
 def test_bad_params_value_makes_its_stages_cannot_run(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path, args: list[str], exit_code: int
 ) -> None:
     """A value its StageParams field rejects makes each stage that reads it cannot_run, with the
-    rejection as its reason: `pivot status` lists them stale, `pivot repro` fails them, and no
-    stage runs."""
+    rejection as its reason: `pivot status` lists them stale, `pivot repro` fails them, `pivot
+    commit` fails them, and no stage runs."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         _write_scale_project(cwd, "smoke/scale:\n  factor: not-an-int\n", "smoke")
 

@@ -468,7 +468,8 @@ def checkout(
     # Get stage output info from lock files (cached outputs only), each mapped stage expanded
     # into its instances when its producer is current, as a run would expand it. A checkout with
     # no targets restores the tracked files the workspace lacks before any stage reads them, so
-    # a producer that reads one is explained as if it were there, as the run after it would be.
+    # a producer that reads one is explained as if it were there, as the run after it would be,
+    # a directory the restore links as the cache's whole tree being the symlink it becomes.
     pipeline = cli_decorators.get_pipeline_from_context()
     stage_outputs = dict[str, _checkout_restore.Expected]()
     output_state_dirs = dict[str, pathlib.Path]()
@@ -476,14 +477,20 @@ def checkout(
     if pipeline is not None:
         restorable = (
             cli_helpers.restorable_tracked_files(
-                cache_dir, tracked_files, listing_errors=listing_errors
+                cache_dir,
+                tracked_files,
+                checkout_modes=checkout_modes,
+                listing_errors=listing_errors,
             )
             if not targets and pipeline.list_templates()
-            else None
+            else cli_helpers.RestorableTracked({}, frozenset())
         )
         source_errors = dict[types.ArtifactIdentity, OSError]()
         result, _ = cli_helpers.expand_mapped_stages(
-            restorable=restorable, listing_errors=source_errors
+            restorable=restorable.files,
+            linked=restorable.linked,
+            listing_errors=source_errors,
+            pullable=True,
         )
         named = cli_helpers.mapped_target_names(list(targets), result)
         source_paths = dict[types.ArtifactIdentity, pathlib.Path]()

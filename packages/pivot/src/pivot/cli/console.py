@@ -53,11 +53,15 @@ class ExplainRowKind(NamedTuple):
 
 class ExplainRow(NamedTuple):
     """A row ``--explain`` shows that is no stage's explanation: a mapped stage
-    (``Pipeline.map``) or an instance of one, with its kind and its reason."""
+    (``Pipeline.map``) or an instance of one, with its kind and its reason, and, for a mapped
+    stage the dry run shows, the outcome ``stage_decisions`` names it and the stages it waits on
+    (``cli.status.explain_rows``)."""
 
     kind: ExplainRowKind
     name: str
     reason: str
+    outcome: types.DecisionOutcome | None = None
+    waits_on: tuple[str, ...] = ()
 
 
 class Console:

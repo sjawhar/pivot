@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING
 import anyio
 import click
 
-from pivot import config, display, exceptions, expansion, incremental_checks, project, registry
+from pivot import config, display, exceptions, expansion, project, registry
 from pivot import state_dir as state_dir_mod
 from pivot.cli import _run_common, completion, is_standalone_invocation, leave_out_dry_run
 from pivot.cli import decorators as cli_decorators
@@ -128,6 +128,28 @@ def _configure_oneshot_source(
     )
 
 
+def _expansion_wanted(
+    targets: list[str] | None, templates: Mapping[str, registry.MapTemplate]
+) -> dict[str, dict[str, set[str]]]:
+    """The keys each mapped stage adds when the dry run expands it: those the run's targets name
+    (``expansion.mapped_targets``), and, for a mapped stage over the instances of one of those,
+    which the run does not reach, the keys of that one, since it expands over them. The dry run
+    expands every mapped stage, outside the run's execution order too, and over those keys each
+    instance reads only instances the expansion adds."""
+    if not targets:
+        return {}
+    wanted = expansion.mapped_targets(targets, templates)[1]
+    added = True
+    while added:
+        added = False
+        for name, template in templates.items():
+            restricted = [wanted[dep] for dep in template["mapped_deps"].values() if dep in wanted]
+            if name not in wanted and restricted:
+                wanted[name] = {key: set[str]() for keys in restricted for key in keys}
+                added = True
+    return wanted
+
+
 def _get_explanations(  # noqa: PLR0913 - the run's options, each shown as the run takes it
     stages_list: list[str] | None,
     force: bool = False,
@@ -135,21 +157,33 @@ def _get_explanations(  # noqa: PLR0913 - the run's options, each shown as the r
     no_commit: bool = False,
     allow_uncached_incremental: bool = False,
     *,
+    resource_capacity: Mapping[str, int],
     leave_out: bool = False,
     checkout_missing: bool = False,
     remote: RemoteRef | None = None,
 ) -> Explained:
     """Resolve dependencies, build graph, and return stage explanations, with a row for each
-    mapped stage not yet expanded (``status.not_expanded_status``: the run would expand it
-    once its producer is current; a mapped stage the run refuses to expand, or blocks behind
-    one, is shown so too, as 0.10.4 shows it), and each orphaned instance the run would remove,
-    mapped to its stage or mapped stage (``status.orphaned_instances``): of each stage the run
-    holds and each mapped stage it expands without refusing (``cli_helpers.removing_stages``),
-    unless it commits nothing. The targets resolve as `pivot status` resolves them
-    (``cli_helpers.resolve_mapped_targets``: a mapped stage not expanded stands for its
-    producer), and a missing dependency stops it unless ``allow_missing``. With ``remote``
-    (``--remote-run-cache``), the run-cache walk on it decides each stage, the mapped stages'
-    producers included (``status.walk_run_cache``).
+    mapped stage that does not expand (``status_cli.explain_rows``), and each orphaned instance
+    the run would remove, mapped to its stage or mapped stage (``status.orphaned_instances``): of
+    each stage the run holds and each mapped stage it expands without refusing
+    (``cli_helpers.removing_stages``), unless it commits nothing. The targets resolve as
+    `pivot status` resolves them (``cli_helpers.resolve_mapped_targets``: a mapped stage not
+    expanded stands for its producer), and a missing dependency stops it unless
+    ``allow_missing``. With ``remote`` (``--remote-run-cache``), the run-cache walk on it decides
+    each stage, the mapped stages' producers included (``status.walk_run_cache``).
+
+    The refusals of the run before any stage starts are raised, before anything is shown,
+    exactly when the run raises them: its check of the tracked files
+    (``cli_helpers.run_start_tracked_files``, none with ``allow_missing``, which only a
+    prediction takes), its check of the dependencies after its ``checkout_missing`` restore
+    (``cli_helpers.run_dependency_refusal``), its check of the incremental outputs and its check
+    of each stage's resource request against ``resource_capacity`` (``--resources``) and the
+    configured capacities (``cli_helpers.run_start_refusal``). Each stage, the mapped stages'
+    producers included, is decided as if each missing tracked file that the ``checkout_missing``
+    restore brings back were present, however the stage reads it (``status.walk_run_cache``).
+    Each mapped stage adds the instances ``expansion.plan_instances`` plans over the run's checks
+    (the keys its targets name, the tracked files a run given targets leaves missing, and its two
+    flags), or fails with the run's reason.
 
     In leave-out mode (``repro --all --keep-going``, which refuses ``allow_missing``) it shows
     what that run would do instead, with ``checkout_missing``
@@ -163,20 +197,54 @@ def _get_explanations(  # noqa: PLR0913 - the run's options, each shown as the r
             force=force,
             no_commit=no_commit,
             allow_uncached_incremental=allow_uncached_incremental,
+            resource_capacity=resource_capacity,
             checkout_missing=checkout_missing,
             remote=remote,
         )
     from pivot import status as status_mod
-    from pivot.cli import console as tui_console_mod
     from pivot.cli import status as status_cli
+    from pivot.executor import core as executor_core
+    from pivot.storage import ownership
 
+    # A run given targets tolerates a missing tracked file no loaded stage's output holds
+    scoped = bool(stages_list)
+    found = (
+        executor_core.MissingTrackedFiles(
+            missing=ownership.MissingTracked(paths=[], checkout_attempted=checkout_missing),
+            restorable={},
+            restored={},
+        )
+        if allow_missing
+        else cli_helpers.run_start_tracked_files(
+            tolerated=scoped, checkout_missing=checkout_missing
+        )
+    )
+    pipeline = cli_helpers.get_pipeline()
+    templates = {name: pipeline.get_template(name) for name in pipeline.list_templates()}
+    checks = expansion.InstanceChecks(
+        wanted=_expansion_wanted(stages_list, templates),
+        missing_tracked=found.missing,
+        allow_uncached_incremental=allow_uncached_incremental,
+        force=force,
+    )
     known: dict[str, StageExplanation] | None = None
     walked: WalkResult | None = None
     if remote is None:
-        result, known = cli_helpers.expand_mapped_stages(force=force, allow_missing=allow_missing)
+        result, known = cli_helpers.expand_mapped_stages(
+            force=force,
+            allow_missing=allow_missing,
+            restorable=found.restorable,
+            linked=found.linked,
+            checks=checks,
+        )
     else:
         result, walked = cli_helpers.expand_mapped_stages_walked(
-            remote, force=force, allow_missing=allow_missing
+            remote,
+            force=force,
+            allow_missing=allow_missing,
+            restorable=found.restorable,
+            linked=found.linked,
+            checks=checks,
         )
     order = cli_helpers.run_order(stages_list)
     removing = (
@@ -187,25 +255,23 @@ def _get_explanations(  # noqa: PLR0913 - the run's options, each shown as the r
             order,
             force=force,
             allow_uncached_incremental=allow_uncached_incremental,
+            resource_capacity=resource_capacity,
         )
     )
-    pipeline = cli_helpers.get_pipeline()
     orphans = status_mod.orphaned_instances(pipeline, result, removing)
     stages_list, shown_templates = cli_helpers.resolve_mapped_targets(stages_list, result)
     all_stages = cli_helpers.get_all_stages()
 
-    # Build graph with validation when allow_missing is False
     graph = engine_graph.build_graph(all_stages)
     if not allow_missing:
-        ws = cli_helpers.get_workspace_store()
-        dep_errors = engine_graph.validate_dependency_sources(all_stages, store=ws)
-        if dep_errors:
-            if len(dep_errors) == 1:
-                raise dep_errors[0]
-            raise exceptions.MultipleDependencyError(dep_errors)
-    static_order = [name for name in order if name in all_stages]
-    refusal = incremental_checks.incremental_refusal(
-        static_order, all_stages, allow_uncached_incremental=True, force=force
+        missing = cli_helpers.run_dependency_refusal(found, scoped=scoped)
+        if missing is not None:
+            raise missing
+    refusal = cli_helpers.run_start_refusal(
+        order,
+        allow_uncached_incremental=allow_uncached_incremental,
+        force=force,
+        resource_capacity=resource_capacity,
     )
     if refusal is not None:
         raise refusal
@@ -219,15 +285,14 @@ def _get_explanations(  # noqa: PLR0913 - the run's options, each shown as the r
         allow_missing=allow_missing,
         graph=graph,
         known=known,
+        restorable=found.restorable,
+        linked=found.linked,
         remote=remote,
         walked=walked,
     )
     return status_cli.Explained(
         explanations=explanations,
-        rows=[
-            tui_console_mod.ExplainRow(status_cli.NOT_EXPANDED_ROW, row["name"], row["reason"])
-            for row in status_mod.not_expanded_status(result, shown_templates)
-        ],
+        rows=status_cli.explain_rows(result, shown_templates, pipeline),
         orphans=orphans,
         left_out_targets={},
     )
@@ -240,6 +305,7 @@ def _output_explain(  # noqa: PLR0913 - the run's options, each shown as the run
     no_commit: bool = False,
     allow_uncached_incremental: bool = False,
     *,
+    resource_capacity: Mapping[str, int],
     leave_out: bool = False,
     checkout_missing: bool = False,
     remote: RemoteRef | None = None,
@@ -261,6 +327,7 @@ def _output_explain(  # noqa: PLR0913 - the run's options, each shown as the run
         allow_missing,
         no_commit,
         allow_uncached_incremental,
+        resource_capacity=resource_capacity,
         leave_out=leave_out,
         checkout_missing=checkout_missing,
         remote=remote,
@@ -289,6 +356,7 @@ def _dry_run(  # noqa: PLR0913 - the run's options, each shown as the run takes 
     no_commit: bool,
     allow_uncached_incremental: bool,
     *,
+    resource_capacity: Mapping[str, int],
     leave_out: bool = False,
     checkout_missing: bool = False,
     remote: RemoteRef | None = None,
@@ -313,6 +381,7 @@ def _dry_run(  # noqa: PLR0913 - the run's options, each shown as the run takes 
         allow_missing,
         no_commit,
         allow_uncached_incremental,
+        resource_capacity=resource_capacity,
         leave_out=leave_out,
         checkout_missing=checkout_missing,
         remote=remote,
@@ -1154,13 +1223,13 @@ def _run_oneshot_mode(
 @click.option(
     "--checkout-missing",
     is_flag=True,
-    help="Restore tracked files that don't exist on disk from cache before running. With "
-    + "--all --keep-going, and neither --watch nor --fail-fast, --dry-run and --explain restore "
-    + "nothing and count such a file as present when the cache holds every object its restore "
-    + "needs, unless the restore could not write it or read its cache objects, a socket, a FIFO "
-    + "or a device, or a symlink to one, stands in its place, or it lies in a tracked directory "
-    + "whose committed listing is stale, empty or unreadable with no cached copy; the run warns "
-    + "for each such file and leaves out the stages that read it.",
+    help="Restore tracked files that don't exist on disk from cache before running. --dry-run "
+    + "and --explain restore nothing and decide each stage as if each such file were present "
+    + "when the cache holds every object its restore needs, unless the restore could not write "
+    + "it or read its cache objects, a socket, a FIFO or a device, or a symlink to one, stands "
+    + "in its place, or it lies in a tracked directory whose committed listing is stale, empty "
+    + "or unreadable with no cached copy; with --all --keep-going, and neither --watch nor "
+    + "--fail-fast, the run warns for each such file and leaves out the stages that read it.",
 )
 @click.option(
     "--allow-missing",
@@ -1277,7 +1346,7 @@ def repro(
             cli_helpers.refuse_template_output_targets(others)
             # Resolve file paths to producer stages through the expansion, as `pivot dag` does:
             # an instance's output path names the instance, whose chain the run reaches alone
-            result, _ = cli_helpers.expand_mapped_stages()
+            result, _ = cli_helpers.expand_mapped_stages(pullable=True)
             graph_stages = cli_helpers.get_graph_stages(result["expanded"])
             bipartite_graph = engine_graph.build_graph(graph_stages)
             found, unresolved = cli_targets.resolve_targets_to_stages(
@@ -1390,6 +1459,7 @@ def repro(
             allow_missing=allow_missing,
             no_commit=no_commit,
             allow_uncached_incremental=allow_uncached_incremental,
+            resource_capacity=resource_capacity,
             leave_out=leave_out,
             checkout_missing=checkout_missing,
             remote=run_cache_remote,
@@ -1408,6 +1478,7 @@ def repro(
             quiet,
             no_commit,
             allow_uncached_incremental,
+            resource_capacity=resource_capacity,
             leave_out=leave_out,
             checkout_missing=checkout_missing,
             remote=run_cache_remote,

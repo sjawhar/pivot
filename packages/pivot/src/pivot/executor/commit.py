@@ -109,7 +109,8 @@ def _commit_stages(
 
     committed = list[str]()
     failed = list[str]()
-    overrides = parameters.load_params_yaml(pipeline)
+    # As the run loads it: a value one stage's params class rejects fails that stage alone
+    overrides = parameters.load_params_yaml(pipeline, validate_values=False)
 
     state_dbs = dict[pathlib.Path, state_mod.StateDB]()
 
@@ -128,10 +129,16 @@ def _commit_stages(
             # 1. Get fingerprint
             fingerprint = pipeline.ensure_fingerprint(stage_name)
 
-            # 2. Get effective params
-            current_params = parameters.get_effective_params(
-                stage_info["params"], stage_name, overrides
+            # 2. Get effective params; ones that do not validate fail this stage, which
+            # ``decide`` names cannot_run
+            decision_stage = skip.DecisionStage.of(
+                stage_info, fingerprint=fingerprint, overrides=overrides
             )
+            current_params = skip.effective_params(decision_stage, force=force)
+            if isinstance(current_params, skip.Decision):
+                logger.error("Stage '%s': %s — skipping", stage_name, current_params.reason)
+                failed.append(stage_name)
+                continue
 
             # 3. Hash deps (pass state_db for hash caching)
             hashed_dirs = dict[str, listing.HashedDirectory]()
@@ -159,7 +166,16 @@ def _commit_stages(
             stage_outs = stage_info["outs"]
 
             production_lock = lock.StageLock(stage_name, stages_dir)
-            previous_lock = production_lock.read(cache_dir=worker.store_cache_dir(store))
+            try:
+                previous_lock = production_lock.read(cache_dir=worker.store_cache_dir(store))
+            except Exception as error:  # noqa: BLE001 - the run fails the stage for any error
+                logger.error(
+                    "Stage '%s': cannot read its lock: %s — skipping",
+                    stage_name,
+                    exceptions.describe_error(error),
+                )
+                failed.append(stage_name)
+                continue
             # A --no-commit run left a record of the code it ran on which inputs; it decides once
             # the outputs are hashed, so a stage with one is never skipped here. The run writes
             # its keys together and the reader drops a malformed key on its own, so a record
@@ -206,7 +222,7 @@ def _commit_stages(
             # A record-bearing stage is committed even when its previous lock still matches.
             if not force and stale_only and previous_lock is not None and run_manifest is None:
                 decision = skip.decide(
-                    skip.DecisionStage.of(stage_info, fingerprint=fingerprint, overrides=overrides),
+                    decision_stage,
                     previous_lock,
                     explain.WorkspaceObserver(
                         store,

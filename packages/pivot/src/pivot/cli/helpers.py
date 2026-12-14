@@ -5,7 +5,7 @@ import enum
 import importlib
 import pathlib
 import sys
-from typing import TYPE_CHECKING, Any, cast, override
+from typing import TYPE_CHECKING, Any, NamedTuple, cast, override
 
 import click
 from tqdm.asyncio import tqdm as async_tqdm
@@ -16,6 +16,8 @@ if TYPE_CHECKING:
     from networkx import DiGraph
 
     from pivot.cli import CliContext
+    from pivot.config import CheckoutMode
+    from pivot.executor.core import MissingTrackedFiles
     from pivot.expansion import Expansion, InstanceChecks
     from pivot.registry import PipelineLike, RegistryStageInfo
     from pivot.remote.run_cache import RemoteRef, RowPush
@@ -93,19 +95,23 @@ def expand_mapped_stages(
     allow_missing: bool = False,
     fetched: Mapping[str, listing.DirListing] | None = None,
     restorable: Mapping[str, track.PvtData] | None = None,
+    linked: Collection[str] = (),
     checks: InstanceChecks | None = None,
     no_commit: bool = False,
-    not_current: set[str] | None = None,
+    pullable: bool = False,
     pull_current: bool = False,
     listing_errors: dict[ArtifactIdentity, OSError] | None = None,
 ) -> tuple[Expansion, dict[str, StageExplanation]]:
     """Expand each mapped stage of the Pipeline in context whose producer is current, as a run
     would (``status.expand_current``, a listing the cache lacks taken from ``fetched``, the
-    missing tracked files of ``restorable`` counted as present, the instances
-    ``expansion.plan_instances`` plans over ``checks`` added, the keys read as a ``--no-commit``
-    run reads them with ``no_commit``, each stage of the producers' execution order that is not
-    current given to ``not_current``), and return the expansion with the explanations it read. A
-    command that lists stages calls it first, so the stages it lists hold the instances.
+    missing tracked files of ``restorable`` counted as present, the restore linking those of
+    ``linked`` as the cache's whole tree, the instances ``expansion.plan_instances`` plans over
+    ``checks`` added, the keys read as a ``--no-commit`` run reads them with ``no_commit``), and
+    return the expansion with the explanations it read. A command that lists stages calls it
+    first, so the stages it lists hold the instances.
+    ``pullable`` (the commands that show or move stages rather than predict a run) and
+    ``pull_current`` (verify --allow-missing) also count current a producer a pull brings up to
+    date (``status.expand_current``).
     ``listing_errors``, which only checkout passes, receives, by source, the ``OSError`` of each
     mapped source whose listing lookup raised one; the expansion goes on past it
     (``expansion.expand_current``)."""
@@ -117,9 +123,10 @@ def expand_mapped_stages(
         allow_missing=allow_missing,
         fetched=fetched,
         restorable=restorable,
+        linked=linked,
         checks=checks,
         no_commit=no_commit,
-        not_current=not_current,
+        pullable=pullable,
         pull_current=pull_current,
         listing_errors=listing_errors,
     )
@@ -132,19 +139,20 @@ def expand_mapped_stages_walked(
     allow_missing: bool = False,
     fetched: Mapping[str, listing.DirListing] | None = None,
     restorable: Mapping[str, track.PvtData] | None = None,
+    linked: Collection[str] = (),
     checks: InstanceChecks | None = None,
     no_commit: bool = False,
-    not_current: set[str] | None = None,
     known: WalkResult | None = None,
     jobs: int | None = None,
+    pullable: bool = False,
     pull_current: bool = False,
 ) -> tuple[Expansion, WalkResult]:
     """``expand_mapped_stages`` under ``--remote-run-cache``: the run-cache walk on ``remote``
     decides whether each producer is current (``status.expand_current_walked``, ``jobs``
     requests at once: `pivot pull`'s limit, None for the backends' default), keeping the
     decisions of ``known``, what an earlier such walk of the command settled
-    (``WalkResult.settled``). Returns the expansion with the walk, which the command passes on as
-    ``walked``."""
+    (``WalkResult.settled``), with ``pullable`` and ``pull_current`` as ``expand_mapped_stages``
+    takes them. Returns the expansion with the walk, which the command passes on as ``walked``."""
     # The CLI keeps pivot.remote out of import time, so the default is read here
     from pivot import status as status_mod
     from pivot.remote import batch
@@ -156,11 +164,12 @@ def expand_mapped_stages_walked(
         allow_missing=allow_missing,
         fetched=fetched,
         restorable=restorable,
+        linked=linked,
         checks=checks,
         no_commit=no_commit,
-        not_current=not_current,
         known=known,
         jobs=batch.DEFAULT_CONCURRENCY if jobs is None else jobs,
+        pullable=pullable,
         pull_current=pull_current,
     )
 
@@ -441,32 +450,169 @@ def run_templates(targets: list[str] | None) -> list[str]:
     return [name for name in run_order(targets) if name in templates]
 
 
+def run_start_tracked_files(*, tolerated: bool, checkout_missing: bool) -> MissingTrackedFiles:
+    """The tracked files the run's check before any stage leaves missing
+    (``executor.core.verify_tracked_files``), read as that check finds them, without restoring:
+    with the run's skip of the loaded stages' own members, a file that ``checkout_missing``
+    restores counting as present (``executor.core.find_missing_tracked_files``, whose
+    ``restorable`` and ``restored`` name those files). A run that ``tolerated`` a missing file
+    (one given targets, or in leave-out mode) keeps the rest, which its expansions check
+    instance outputs against (``expansion.InstanceChecks``).
+
+    Raises:
+        TrackedFileMissingError: The run's refusal: in a run that ``tolerated`` a missing file,
+            for one that is, lies inside or holds an output of a loaded stage
+            (``ownership.tracked_output_refusal``); in any other run, for every one.
+    """
+    from pivot import config
+    from pivot.executor import core as executor_core
+    from pivot.storage import member_skip, ownership
+
+    # The loaded stages, as the run's start holds them: no instance
+    get_pipeline().reset_expansions()
+    loaded = get_all_stages()
+    project_root = project.get_project_root()
+    found = executor_core.find_missing_tracked_files(
+        project_root,
+        skip=member_skip.own_member_skip(
+            project_root, loaded, config.locate_state_dir(), config.locate_cache_dir() / "files"
+        ),
+        checkout_missing=checkout_missing,
+    )
+    if found.missing.paths and not tolerated:
+        raise exceptions.TrackedFileMissingError(
+            found.missing.paths, checkout_attempted=checkout_missing
+        )
+    if found.missing.paths:
+        refusal = ownership.tracked_output_refusal(
+            found.missing, ownership.stage_output_paths(project_root, loaded), project_root
+        )
+        if refusal is not None:
+            raise refusal
+    return found
+
+
+def run_dependency_refusal(
+    found: MissingTrackedFiles, *, scoped: bool
+) -> exceptions.PivotError | None:
+    """The refusal a run outside leave-out mode raises before any stage starts over a dependency
+    of a stage or template of its graph that no stage produces and that is missing, or None, as
+    the run checks it after its restore (``Engine._orchestrate_execution``,
+    ``engine.graph.get_runnable_stages``, each path ``found``'s restore creates counting as
+    present): a run given target stages (``scoped``) stops on the tracked files that stay
+    missing (``run_start_tracked_files``) that a stage reads, naming them; then a run stops on
+    the one missing dependency, or on every one."""
+    from pivot import registry, types
+    from pivot.engine import graph as engine_graph
+
+    templates = get_pipeline().list_templates()
+    # The run's graph before it expands: its stages and templates, no instance
+    stages = {
+        name: info
+        for name, info in get_graph_stages().items()
+        if name in templates or registry.template_of(name, templates) is None
+    }
+    store = get_workspace_store()
+    assert store is not None, "a run's prediction has a pipeline"
+    errors = engine_graph.get_runnable_stages(
+        stages,
+        store,
+        all_pipelines=False,
+        on_error=types.OnError.FAIL,
+        missing_tracked=found.missing.paths,
+        restored_tracked=found.restored,
+    ).errors
+    if scoped and found.missing.paths:
+        read = engine_graph.read_tracked_files(errors, found.missing.paths)
+        if read:
+            return exceptions.TrackedFileMissingError(
+                read,
+                checkout_attempted=found.missing.checkout_attempted,
+                restore_failed=found.missing.failed,
+            )
+    if not errors:
+        return None
+    if len(errors) == 1:
+        return errors[0]
+    return exceptions.MultipleDependencyError(errors)
+
+
+def run_start_refusal(
+    order: list[str],
+    *,
+    allow_uncached_incremental: bool,
+    force: bool,
+    resource_capacity: Mapping[str, int],
+    stages: dict[str, RegistryStageInfo] | None = None,
+) -> exceptions.PivotError | None:
+    """The refusal a run whose execution order is ``order`` raises before any stage starts, or
+    None, in the order the run checks them (``Engine``): ``incremental_checks.incremental_refusal``
+    over its stages (a template's instances are checked when it expands,
+    ``expansion.plan_instances``), then ``run_resource_refusal``. ``stages``: the run's graph,
+    which ``order`` is over, as ``run_order`` takes it."""
+    templates = set(get_pipeline().list_templates())
+    if stages is None:
+        stages = get_graph_stages()
+    static = [name for name in order if name not in templates]
+    refusal = incremental_checks.incremental_refusal(
+        static,
+        {name: stages[name] for name in static},
+        allow_uncached_incremental=allow_uncached_incremental,
+        force=force,
+    )
+    if refusal is not None:
+        return refusal
+    return run_resource_refusal(order, resource_capacity=resource_capacity, stages=stages)
+
+
+def run_resource_refusal(
+    order: list[str],
+    *,
+    resource_capacity: Mapping[str, int],
+    stages: dict[str, RegistryStageInfo] | None = None,
+) -> exceptions.ValidationError | None:
+    """The refusal a run whose execution order is ``order`` raises before any stage starts when
+    one of its stages or templates requests more of a resource than its capacity, or None
+    (``resources.refusal``, ``resource_capacity`` being ``--resources``). ``stages``: as
+    ``run_start_refusal`` takes it."""
+    from pivot import resources
+
+    pipeline = get_pipeline()
+    templates = set(pipeline.list_templates())
+    if stages is None:
+        stages = get_graph_stages()
+    held = [
+        pipeline.get_template(name)["info"] if name in templates else stages[name] for name in order
+    ]
+    return resources.refusal(held, resource_capacity)
+
+
 def removing_stages(
     result: Expansion,
     order: list[str],
     *,
     force: bool = False,
     allow_uncached_incremental: bool = False,
+    resource_capacity: Mapping[str, int] | None = None,
     stages: dict[str, RegistryStageInfo] | None = None,
 ) -> list[str]:
     """The stages and templates of a run whose execution order is ``order`` (``run_order`` of
-    its targets) that can lose an orphan in it, in that order: when no global incremental-output
-    refusal stops the run, each stage, which loses the instances it keeps from when it was
-    mapped (``status.orphaned_instances``), and each template that no template
-    incremental-output refusal stops, itself or one it is mapped over, which loses each instance
-    whose key left its producer's listing when it expands. Status and ``repro --dry-run`` use
-    this rule so neither promises a removal a run never reaches. ``stages``: the run's graph,
-    which ``order`` is over, as ``run_order`` takes it."""
+    its targets) that can lose an orphan in it, in that order: when the run starts
+    (``run_start_refusal``, ``resource_capacity`` being ``--resources``, None for none), each
+    stage, which loses the instances it keeps from when it was mapped
+    (``status.orphaned_instances``), and each template that no template incremental-output
+    refusal stops, itself or one it is mapped over, which loses each instance whose key left its
+    producer's listing when it expands. Status and ``repro --dry-run`` use this rule so neither
+    promises a removal a run never reaches. ``stages``: the run's graph, which ``order`` is
+    over, as ``run_order`` takes it."""
     pipeline = get_pipeline()
     templates = set(pipeline.list_templates())
-    if stages is None:
-        stages = get_graph_stages()
-    static = [name for name in order if name not in templates]
-    if incremental_checks.incremental_refusal(
-        static,
-        {name: stages[name] for name in static},
+    if run_start_refusal(
+        order,
         allow_uncached_incremental=allow_uncached_incremental,
         force=force,
+        resource_capacity=resource_capacity or {},
+        stages=stages,
     ):
         return []
     refused = set[str]()
@@ -527,17 +673,31 @@ def own_member_skip(
     )
 
 
+class RestorableTracked(NamedTuple):
+    """The tracked paths an untargeted checkout restores before any stage reads them
+    (``restorable_tracked_files``)."""
+
+    files: dict[str, track.PvtData]
+    """Each such path, with its ``.pvt`` data."""
+    linked: frozenset[str]
+    """Each directory of ``files`` that the restore links as the cache's whole tree, a symlink
+    to that tree (``executor.tracked_restore.links_tree``)."""
+
+
 def restorable_tracked_files(
     cache_dir: pathlib.Path,
     tracked: Mapping[str, track.PvtData],
     *,
+    checkout_modes: list[CheckoutMode],
     listing_errors: dict[pathlib.Path, OSError] | None = None,
-) -> dict[str, track.PvtData]:
+) -> RestorableTracked:
     """The paths of ``tracked`` (the checkout's discovered ``.pvt`` files) the workspace lacks
     whose objects the cache at ``cache_dir`` (the cache object root) holds: a file's object, or
-    a directory's listing and every file object it names. A checkout with no targets restores
-    them before any stage reads them, so its expansion of the mapped stages
-    (``expand_mapped_stages``'s ``restorable``) counts them as present at their recorded hash.
+    a directory's listing and every file object it names; with each directory that the restore
+    with ``checkout_modes`` links as the cache's whole tree. A checkout with no targets
+    restores them before any stage reads them, so its expansion of the mapped stages
+    (``expand_mapped_stages``'s ``restorable`` and ``linked``) counts them as present at their
+    recorded hash, and a linked one as the symlink it becomes.
 
     This is not the run's rule (``executor.core.find_missing_tracked_files``): the run stops
     before any stage when one tracked path cannot be restored, while checkout restores and
@@ -545,31 +705,48 @@ def restorable_tracked_files(
     every other path is still restored. ``listing_errors``, which only checkout passes,
     receives each directory whose listing lookup raised an ``OSError``, left out here too;
     without it that ``OSError`` propagates."""
+    from pivot import types
+    from pivot.executor import tracked_restore
     from pivot.storage import cache as cache_mod
+    from pivot.storage import naming
     from pivot.storage import track as track_mod
 
-    def _cached(path: str, data: track.PvtData) -> bool:
-        if "nfiles" not in data:
-            return cache_mod.resolve_cache_object_path(cache_dir, data["hash"]) is not None
+    links_refused = naming.register_refuses_links(cache_dir.parent)
+    files = dict[str, track_mod.PvtData]()
+    linked = set[str]()
+    for path, data in tracked.items():
+        if pathlib.Path(path).exists():
+            continue
+        record = track_mod.pvt_to_hash_info(data)
+        if not types.is_dir_hash(record):
+            if cache_mod.resolve_cache_object_path(cache_dir, record["hash"]) is not None:
+                files[path] = data
+            continue
         try:
             members = track_mod.tracked_members(pathlib.Path(path), data, cache_dir)
         except (exceptions.ListingMissingError, exceptions.CorruptListingError):
-            return False
+            continue
         except OSError as error:
             if listing_errors is None:
                 raise
             listing_errors[pathlib.Path(path)] = error
-            return False
-        return all(
+            continue
+        if not all(
             cache_mod.resolve_cache_object_path(cache_dir, entry["hash"]) is not None
             for entry in members["files"]
-        )
-
-    return {
-        path: data
-        for path, data in tracked.items()
-        if not pathlib.Path(path).exists() and _cached(path, data)
-    }
+        ):
+            continue
+        files[path] = data
+        if tracked_restore.links_tree(
+            pathlib.Path(path),
+            record,
+            members,
+            cache_dir.parent,
+            checkout_modes,
+            links_refused=links_refused,
+        ):
+            linked.add(path)
+    return RestorableTracked(files, frozenset(linked))
 
 
 def warned_in_context() -> set[str]:

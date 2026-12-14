@@ -3,7 +3,7 @@
 decisions that run makes before it expands a mapped stage (``plan_run``), reading only, and what
 it would then run (``explanations``), as ``Engine._orchestrate_execution`` decides both, with a
 row for each mapped stage that does not expand, of the kind the run's decision about it gives
-(``_explain_rows``). Any other mode is shown by ``cli/repro.py`` ``_get_explanations``.
+(``status_cli.explain_rows``). Any other mode is shown by ``cli/repro.py`` ``_get_explanations``.
 """
 
 from __future__ import annotations
@@ -17,17 +17,14 @@ from pivot.engine import graph as engine_graph
 from pivot.types import OnError
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping
+    from collections.abc import Mapping
 
-    import networkx as nx
-
-    from pivot.cli import console as tui_console
     from pivot.cli.status import Explained
     from pivot.executor.core import MissingTrackedFiles
-    from pivot.registry import PipelineLike, RegistryStageInfo
+    from pivot.registry import RegistryStageInfo
     from pivot.remote.run_cache import RemoteRef
     from pivot.status import WalkResult
-    from pivot.types import ArtifactRef, StageExplanation
+    from pivot.types import StageExplanation
 
 _logger = logging.getLogger(__name__)
 
@@ -38,11 +35,8 @@ class Plan(NamedTuple):
     found: MissingTrackedFiles
     """The missing tracked files, split by whether the ``--checkout-missing`` restore brings them
     back (``executor.core.find_missing_tracked_files``, by the rule
-    ``MissingTrackedFiles.restorable`` gives). A path it brings back counts as present, and
-    nothing restores it; any other stays missing, as in the run."""
-    present: list[tuple[str, ArtifactRef]]
-    """Each dependency of the kept stages and templates that no stage produces, with its stage:
-    each exists, or the restore creates it (``engine.graph.RunnableStages.present``)."""
+    ``MissingTrackedFiles.restorable`` gives). A path it brings back counts as present, however
+    a stage reads it, and nothing restores it; any other stays missing, as in the run."""
     stages: dict[str, RegistryStageInfo]
     """The run's own stages and templates that it keeps."""
     left_out: dict[str, exceptions.DependencyNotFoundError]
@@ -101,7 +95,7 @@ def plan_run(stages_list: list[str] | None, *, checkout_missing: bool) -> Plan:
         )
         if refusal is not None:
             raise refusal
-    runnable, errors, left_out, present = engine_graph.get_runnable_stages(
+    runnable, errors, left_out, _ = engine_graph.get_runnable_stages(
         cli_helpers.get_graph_stages(),
         cli_helpers.require_workspace_store(),
         all_pipelines=True,
@@ -116,27 +110,12 @@ def plan_run(stages_list: list[str] | None, *, checkout_missing: bool) -> Plan:
     kept = expansion.keep_targets(stages_list or [], templates, left_out)
     return Plan(
         found=found,
-        present=[(name, dep) for name, dep in present if name in runnable],
         stages=runnable,
         left_out=left_out,
         targets=None if stages_list is None else kept.targets,
         left_out_targets=kept.left_out_targets,
         wanted=kept.wanted,
     )
-
-
-def _refused_upstream(
-    template: str, refused: Collection[str], pipeline: PipelineLike
-) -> str | None:
-    """The first, sorted, of the mapped stages ``refused`` (``expansion.Expansion``'s) that
-    mapped stage ``template`` is mapped over, directly or through other mapped stages
-    (``cli_helpers.templates_and_upstream``), or None. The run fails each refused one, which
-    blocks ``template``."""
-    if not refused:
-        return None
-    upstream = set(cli_helpers.templates_and_upstream([template], pipeline)) - {template}
-    found = sorted(upstream.intersection(refused))
-    return found[0] if found else None
 
 
 def _scheduled(
@@ -164,118 +143,44 @@ def _scheduled(
     return stages, [name for name in order if name in templates and name not in kept["expanded"]]
 
 
-def _log_restore_limits(
-    not_expanded: Collection[str],
-    plan: Plan,
-    graph: nx.DiGraph[str],
-    known: Mapping[str, StageExplanation],
-    not_current: Collection[str],
-    *,
-    force: bool,
-) -> None:
-    """Log one notice for each mapped stage of ``not_expanded`` (shown as not yet expanded)
-    whose producer is in ``not_current`` and has a limit from ``status.restore_limits`` (given
-    ``graph``, ``known`` and ``force``); with no restorable file it reads nothing."""
-    from pivot import status as status_mod
-
-    if not plan.found.restorable or not not_expanded:
-        return
-    pipeline = cli_helpers.get_pipeline()
-    # A template mapped over another one's instances shares its source: this is the producer
-    # of the first template of its chain
-    producers = {
-        template: pipeline.get_template(template)["source"].producer for template in not_expanded
-    }
-    limits = status_mod.restore_limits(
-        pipeline,
-        {producer for producer in producers.values() if producer in not_current},
-        graph,
-        present=plan.present,
-        restorable=plan.found.restorable,
-        known=known,
-        force=force,
-    )
-    for template, producer in producers.items():
-        if producer not in limits:
-            continue
-        limit = limits[producer]
-        reader = (
-            f"Its producer '{producer}'"
-            if limit.reader == producer
-            else f"Stage '{limit.reader}', upstream of its producer '{producer}',"
-        )
-        path = project.to_relative_path(limit.path)
-        tracked = project.to_relative_path(limit.tracked)
-        _logger.warning(
-            "Notice: %s",
-            f"mapped stage '{template}' is shown as not yet expanded. {reader} reads '{path}', "
-            + f"which changes when --checkout-missing restores tracked path '{tracked}'. The dry "
-            + f"run explains '{limit.reader}' from the files on disk, so the run may restore "
-            + f"'{tracked}', find '{producer}' current and add the instances of '{template}'.",
-        )
-
-
-def _explain_rows(
-    kept: expansion.Expansion, shown: list[str] | None, pipeline: PipelineLike
-) -> list[tui_console.ExplainRow]:
-    """A row for each mapped stage of ``shown`` (None: every one) that ``kept`` leaves
-    unexpanded, of the kind the run's decision about it gives: one of ``kept``'s ``refused``,
-    which the run fails, with the reason ``kept`` gives; one the run blocks behind one of those
-    (``_refused_upstream``), naming that one; any other one, which the run expands once its
-    producer is current, with what it waits for. In the order of the kinds of
-    ``status_cli.DRY_RUN_SHOWN``, each kind's rows in the order the pipeline holds them."""
-    from pivot import status as status_mod
-    from pivot.cli import console as tui_console_mod
-    from pivot.cli import status as status_cli
-
-    refused = kept["refused"]
-    rows = list[tui_console_mod.ExplainRow]()
-    for row in status_mod.not_expanded_status(kept, shown):
-        name = row["name"]
-        if name in refused:
-            kind, reason = status_cli.REFUSED_ROW, kept["not_expanded"][name]
-        elif (upstream := _refused_upstream(name, refused, pipeline)) is not None:
-            kind, reason = status_cli.BLOCKED_ROW, f"upstream '{upstream}' would fail"
-        else:
-            kind, reason = status_cli.NOT_EXPANDED_ROW, row["reason"]
-        rows.append(tui_console_mod.ExplainRow(kind, name, reason))
-    kinds = list(status_cli.DRY_RUN_SHOWN)
-    return sorted(rows, key=lambda row: kinds.index(row.kind))
-
-
 def explanations(  # noqa: PLR0913 - the run's options, each shown as the run takes it
     stages_list: list[str] | None,
     *,
     force: bool,
     no_commit: bool,
     allow_uncached_incremental: bool,
+    resource_capacity: Mapping[str, int],
     checkout_missing: bool,
     remote: RemoteRef | None = None,
 ) -> Explained:
     """What ``pivot repro --all --keep-going`` of ``stages_list`` would do, for ``--dry-run``
     and ``--explain``: the stage explanations, a row for each mapped stage that does not expand
-    (``_explain_rows``), each orphaned instance the run would remove, mapped to its stage or
-    mapped stage (``status.orphaned_instances``: of each stage the run holds and each mapped
-    stage it expands without refusing, ``cli_helpers.removing_stages``, unless it commits
+    (``status_cli.explain_rows``), each orphaned instance the run would remove, mapped to its
+    stage or mapped stage (``status.orphaned_instances``: of each stage the run holds and each
+    mapped stage it expands without refusing, ``cli_helpers.removing_stages``, unless it commits
     nothing), and each target it leaves out. The command refuses ``--allow-missing`` in this
     mode, so no missing input is allowed.
 
     The run's decisions before it expands (``plan_run``) leave out stages and targets; when
     targets were left out and none is left, nothing is explained, as the run runs nothing. The
-    mapped stages expand as the run would expand them: the missing tracked files that the
-    restore brings back count as present, each template adds the instances
-    ``expansion.plan_instances`` plans over the run's checks, or the template fails with its
+    run's refusals before any stage starts, of an incremental output and of a resource request
+    over its capacity (``resource_capacity`` being ``--resources``), are raised, before anything
+    is shown, exactly when the run raises them (``cli_helpers.run_start_refusal`` over the stages
+    it keeps). The mapped stages expand as the run would expand them, each over a producer that
+    ``skip.decide`` names skip, restore or run_cache (a template whose producer the run runs
+    waits for it, also when a pull would bring that producer up to date), each template adding
+    the instances ``expansion.plan_instances`` plans over the run's checks, or failing with its
     reason, and with ``no_commit`` the keys are read as that run reads them. A template the run
-    fails (``expansion.Expansion``'s ``refused``: any refusal but an unread listing of a producer
-    current only by a pull, which the run runs again) has a row that says so, not a not-expanded
-    one, and so does each template the run blocks behind it (``_refused_upstream``). The targets
-    stand for the run's own execution order for them (``_scheduled``): each stage of it, every
-    stage upstream of a mapped stage included, the instances of each mapped stage of it that
-    expands, and a row for each mapped stage of it that does not. A left-out stage, every
+    fails (``expansion.Expansion``'s ``refused``) has a row that says so, not a not-expanded
+    one, and so does each template the run blocks behind it. The targets stand for the run's own
+    execution order for them (``_scheduled``): each stage of it, every stage upstream of a
+    mapped stage included, the instances of each mapped stage of it that expands, and a row for
+    each mapped stage of it that does not. A left-out stage, every
     instance of a left-out mapped stage, its row and its orphaned instances are not shown, and a
     left-out stage changes no orphan the run would remove (``cli_helpers.removing_stages`` over
-    the stages the run keeps). With ``checkout_missing``, a notice on stderr names each
-    mapped stage shown as not yet expanded that the run may expand (``_log_restore_limits``).
+    the stages the run keeps). Each stage, the producers of the mapped stages included, is
+    decided as if each missing tracked file the ``--checkout-missing`` restore brings back were
+    present (``Plan.found``), however the stage reads it (``status.walk_run_cache``).
     With ``remote`` (``--remote-run-cache``), the run-cache walk on it decides each stage, the
     mapped stages' producers included (``status.walk_run_cache``), as for any other mode.
     """
@@ -289,37 +194,44 @@ def explanations(  # noqa: PLR0913 - the run's options, each shown as the run ta
             explanations=[], rows=[], orphans={}, left_out_targets=plan.left_out_targets
         )
     pipeline = cli_helpers.get_pipeline()
-    # Each stage of the producers' execution order that is not current
-    not_current = set[str]()
+    # The run's own execution order for its targets, which its refusal before any stage starts,
+    # the orphans it removes and the stages shown for its targets all follow
+    order = cli_helpers.run_order(plan.targets, plan.stages)
+    refusal = cli_helpers.run_start_refusal(
+        order,
+        allow_uncached_incremental=allow_uncached_incremental,
+        force=force,
+        resource_capacity=resource_capacity,
+        stages=plan.stages,
+    )
+    if refusal is not None:
+        raise refusal
     checks = expansion.InstanceChecks(
         wanted=plan.wanted,
         missing_tracked=plan.found.missing,
         allow_uncached_incremental=allow_uncached_incremental,
         force=force,
     )
+    known: dict[str, StageExplanation] | None = None
     walked: WalkResult | None = None
     if remote is None:
         result, known = cli_helpers.expand_mapped_stages(
             force=force,
             restorable=plan.found.restorable,
+            linked=plan.found.linked,
             checks=checks,
             no_commit=no_commit,
-            not_current=not_current,
         )
     else:
         result, walked = cli_helpers.expand_mapped_stages_walked(
             remote,
             force=force,
             restorable=plan.found.restorable,
+            linked=plan.found.linked,
             checks=checks,
             no_commit=no_commit,
-            not_current=not_current,
         )
-        known = walked.explanations
     kept = expansion.without_templates(result, plan.left_out)
-    # The run's own execution order for its targets, which the orphans it removes and the
-    # stages shown for its targets both follow
-    order = cli_helpers.run_order(plan.targets, plan.stages)
     removing = (
         []
         if no_commit
@@ -328,6 +240,7 @@ def explanations(  # noqa: PLR0913 - the run's options, each shown as the run ta
             order,
             force=force,
             allow_uncached_incremental=allow_uncached_incremental,
+            resource_capacity=resource_capacity,
             stages=plan.stages,
         )
     )
@@ -340,30 +253,22 @@ def explanations(  # noqa: PLR0913 - the run's options, each shown as the run ta
     all_stages = {
         name: info for name, info in cli_helpers.get_all_stages().items() if name not in hidden
     }
-    # No dependency check: ``plan_run`` already reported each missing dependency and left out
-    # its stages
-    graph = engine_graph.build_graph(all_stages)
     stage_explanations = status_mod.get_pipeline_explanations(
         targets,
         single_stage=False,
         all_stages=all_stages,
         pipeline=pipeline,
         force=force,
-        graph=graph,
-        known=None if walked is not None else known,
+        # No dependency check: ``plan_run`` already reported each missing dependency and left
+        # out its stages
+        graph=engine_graph.build_graph(all_stages),
+        known=known,
         restorable=plan.found.restorable,
+        linked=plan.found.linked,
         remote=remote,
         walked=walked,
     )
-    rows = _explain_rows(kept, shown_templates, pipeline)
-    _log_restore_limits(
-        [row.name for row in rows if row.kind == status_cli.NOT_EXPANDED_ROW],
-        plan,
-        graph,
-        known,
-        not_current,
-        force=force,
-    )
+    rows = status_cli.explain_rows(kept, shown_templates, pipeline)
     return status_cli.Explained(
         explanations=stage_explanations,
         rows=rows,

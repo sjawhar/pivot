@@ -292,13 +292,6 @@ def _helper_reader_project(runner: click.testing.CliRunner, scenario: str) -> ty
 
 
 def _helper_reader_baseline(scenario: str, command: str) -> tuple[int, str]:
-    if scenario == "stage-member" and command == "repro":
-        return 0, (
-            f"Discovered {pathlib.Path.cwd() / 'pipeline.py'}\n"
-            + "Would run:\n"
-            + "  p/own: would skip (unchanged)\n"
-            + "  p/plain: would skip (unchanged)\n"
-        )
     if scenario != "damaged-member":
         return 1, (
             f"Discovered {pathlib.Path.cwd() / 'pipeline.py'}\n"

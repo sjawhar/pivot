@@ -816,6 +816,67 @@ def test_a_pivot_side_os_error_is_one_console_line_and_the_jsonl_reason_is_uncha
     assert last.startswith(f"{kind}: [Errno {number}] {os.strerror(number)}: '{named}"), reason
 
 
+_PARAMS_STAGE = """\
+from pivot import Pipeline, StageParams, stage
+
+
+class Params(StageParams):
+    value: str = "a"
+
+
+@stage
+def fresh(params: Params) -> str:
+    return params.value
+
+
+with Pipeline("p") as pipeline:
+    fresh(params=Params())
+"""
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores mode 555")
+@pytest.mark.parametrize("outcome", ["restore", "run_cache"])
+def test_a_restore_that_fails_after_its_decision_keeps_that_decisions_outcome_and_run_key(
+    tmp_path: pathlib.Path, outcome: str
+) -> None:
+    """p/fresh's output is removed and the directory it goes in is read-only. Its lock still
+    matches (restore), or its params are back to the values of an earlier run whose local
+    run-cache row stands (run_cache). `pivot status --json` names that outcome and a run key.
+    `pivot repro --json` decides the same, and the restore fails on the directory: the JSONL
+    `stage_complete` is failed, its reason is the permission error there, and its outcome and
+    run key are the ones `pivot status` named."""
+    if outcome == "restore":
+        root = _project(tmp_path, _NEW_FILE_STAGE)
+    else:
+        root = _project(tmp_path, _PARAMS_STAGE)
+        params = root / "params.yaml"
+        params.write_text("p/fresh:\n  value: b\n")
+        other = _pivot(root, "repro")
+        assert other.returncode == 0, other.stdout + other.stderr
+        params.unlink()
+    output_parent = root / "data" / "p"
+    (output_parent / "fresh.txt").unlink()
+    output_parent.chmod(0o555)
+    try:
+        status = _pivot(root, "status", "--json")
+        as_json = _pivot(root, "repro", "--json")
+    finally:
+        output_parent.chmod(0o755)
+
+    assert status.returncode == 0, status.stdout + status.stderr
+    [predicted] = json.loads(status.stdout)["stages"]
+    assert (predicted["name"], predicted["outcome"]) == ("p/fresh", outcome), predicted
+    assert predicted["run_key"] is not None, predicted
+    [event] = [
+        json.loads(line)
+        for line in as_json.stdout.splitlines()
+        if line.startswith("{") and json.loads(line)["type"] == "stage_complete"
+    ]
+    assert event["status"] == types.StageStatus.FAILED, event
+    assert event["reason"].startswith(f"{_EACCES}: {output_parent}{os.sep}"), event
+    assert (event["outcome"], event["run_key"]) == (outcome, predicted["run_key"]), event
+
+
 def _helper_log_a_stage_failure(level: int) -> None:
     """Log a failed stage as the engine does, under the TUI's console hold, with the root logger
     at ``level``; what printed is on stderr once the TUI lets go of the terminal."""

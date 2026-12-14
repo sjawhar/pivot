@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import pytest
 
-from pivot import config, exceptions, run_history
+from pivot import config, exceptions, run_history, skip
 from pivot.executor import settle, worker
 from pivot.remote import run_cache
 from pivot.storage import artifact_lock, naming, state
@@ -62,6 +62,7 @@ def _helper_settle(
     *,
     remote: run_cache.RemoteRef | None = None,
     unreachable: threading.Event | None = None,
+    on_decided: Callable[[skip.Decision], None] | None = None,
 ) -> settle.Settled:
     return settle.settle_stage(
         helpers.WORKER_STAGE,
@@ -69,6 +70,7 @@ def _helper_settle(
         cache_dir,
         remote=remote,
         remote_unreachable=threading.Event() if unreachable is None else unreachable,
+        on_decided=on_decided,
     )
 
 
@@ -337,23 +339,28 @@ def test_settle_fails_a_stage_whose_restore_finds_nothing_twice(
 ) -> None:
     """The local row passes the decision's check each time, and its restore finds nothing to
     restore each time. The settle decides once more after the first restore, then raises an
-    error that names the stage and the outcome. The output and the lock stay as they were, and
-    no artifact lock stays held."""
-    _, replaced_key = _helper_revisited(project, worker_env, output_queue)
+    error that names the stage and the outcome. Each of its decisions, under READ and the two
+    under WRITE, is told before the error: run_cache, with the run key of the row's run. The
+    output and the lock stay as they were, and no artifact lock stays held."""
+    restored_key, replaced_key = _helper_revisited(project, worker_env, output_queue)
     restores = list[run_history.RunCacheEntry]()
     mocker.patch.object(
         worker,
         "try_skip_via_run_cache",
         functools.partial(_helper_restore_nothing, restores, worker.try_skip_via_run_cache),
     )
+    decided = list[skip.Decision]()
 
     with pytest.raises(exceptions.CacheRestoreError) as raised:
-        _helper_settle(_helper_info(project, worker_env), worker_env)
+        _helper_settle(_helper_info(project, worker_env), worker_env, on_decided=decided.append)
 
     assert str(raised.value) == (
         f"Stage '{helpers.WORKER_STAGE}': its run_cache decision failed to apply twice; what it "
         + "found to restore was gone each time the restore read it again"
     )
+    assert [(decision.outcome, decision.run_key) for decision in decided] == [
+        ("run_cache", restored_key)
+    ] * 3
     assert (len(restores), restores[0] == restores[-1]) == (2, True), restores
     assert _helper_seen(project) == _Seen("V2", replaced_key)
     assert _helper_output_free(project), "the settle left an artifact lock held"

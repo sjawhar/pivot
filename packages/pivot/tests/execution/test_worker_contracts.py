@@ -1245,6 +1245,58 @@ def test_missing_and_unreadable_dependencies_are_named(
     )
 
 
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        pytest.param("removed", "missing deps: raw", id="input-removed"),
+        pytest.param(
+            "unreadable",
+            "unreadable deps: raw",
+            id="input-unreadable",
+            marks=pytest.mark.skipif(os.geteuid() == 0, reason="root ignores mode 000"),
+        ),
+        pytest.param("params", "Invalid params.yaml:", id="params-invalid"),
+    ],
+)
+def test_an_input_changed_after_the_decision_fails_the_run_with_the_decisions_outcome(
+    project: pathlib.Path,
+    worker_env: pathlib.Path,
+    output_queue: mp.Queue[OutputMessage],
+    change: str,
+    reason: str,
+) -> None:
+    """The coordinator decides the stage `run` with its run key. Before the worker runs it, its
+    input is removed or made unreadable, or the params it gets no longer validate. The worker
+    fails the stage with a reason that names that input, and the result keeps the decision's
+    outcome and run key: the worker decides nothing."""
+    info = helpers.worker_stage_info(_describe_factor, project, worker_env)
+    info["params"] = _FactorParams()
+    info["params_arg_name"] = "params"
+    raw = project / "raw.txt"
+
+    def between(run_info: worker.WorkerStageInfo) -> None:
+        if change == "removed":
+            raw.unlink()
+        elif change == "unreadable":
+            raw.chmod(0)
+        else:
+            run_info["overrides"] = {helpers.WORKER_STAGE: {"factor": "many"}}
+
+    try:
+        result, settled = helpers.settle_and_execute(
+            helpers.WORKER_STAGE, info, worker_env, output_queue, between=between
+        )
+    finally:
+        if raw.exists():
+            raw.chmod(0o644)
+
+    assert settled.decision.outcome == "run"
+    assert settled.decision.run_key is not None
+    assert result["status"] == StageStatus.FAILED
+    assert result["reason"].startswith(reason), result["reason"]
+    assert (result.get("outcome"), result.get("run_key")) == ("run", settled.decision.run_key)
+
+
 def _exits(data: str) -> str:
     sys.exit(3)
 

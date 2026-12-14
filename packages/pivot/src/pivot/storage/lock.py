@@ -1729,16 +1729,18 @@ def committed_listing(lock_data: LockData, path: pathlib.Path) -> pathlib.Path |
     return None if "older_format" in lock_data else path
 
 
+def keeps_incremental_output(outs: Iterable[ArtifactRef]) -> bool:
+    """Whether a stage whose registered outputs are ``outs`` keeps an incremental output: the
+    only stage whose lock can hold restart proofs (``may_hold_restart_proofs``)."""
+    return any(ref.tag is ArtifactTag.INCREMENTAL for ref in outs)
+
+
 def may_hold_restart_proofs(lock_data: LockData | None, outs: Iterable[ArtifactRef]) -> bool:
     """Whether ``lock_data`` is an older pivot's lock (``older_format``) of a stage that keeps
     an incremental output (``outs``, its registered outputs): the only lock beside which
     ``restart_proofs`` looks. A caller that must resolve the stage's current lock to ask
     ``restart_proofs`` asks this first."""
-    return (
-        lock_data is not None
-        and "older_format" in lock_data
-        and any(ref.tag is ArtifactTag.INCREMENTAL for ref in outs)
-    )
+    return lock_data is not None and "older_format" in lock_data and keeps_incremental_output(outs)
 
 
 def restart_proofs(
@@ -1780,6 +1782,20 @@ def restarted_reason(stage_lock: StageLock, proofs: list[pathlib.Path]) -> str:
         + f"`pivot repro --force {stage}`. "
         + "Everyone who works on a project upgrades pivot together"
     )
+
+
+def current_lock_restart_reason(
+    stages_dir: pathlib.Path, stage_name: str, outs: Iterable[ArtifactRef], lock_data: LockData
+) -> str | None:
+    """``restarted_reason`` for the restart proofs that stand beside the stage's current lock,
+    ``lock_data``, which ``stages_dir`` or the project's other stages directory holds
+    (``current_stages_dir``); None when none does (``restart_proofs``)."""
+    refs = list(outs)
+    if not may_hold_restart_proofs(lock_data, refs):
+        return None
+    stage_lock = StageLock(stage_name, current_stages_dir(stages_dir, stage_name))
+    proofs = restart_proofs(stage_lock, lock_data, refs)
+    return restarted_reason(stage_lock, proofs) if proofs else None
 
 
 def stage_lock_files(stages_dir: pathlib.Path) -> dict[str, pathlib.Path]:

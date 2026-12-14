@@ -4,14 +4,18 @@ A mapped stage (``Pipeline.map``) is a template, not a stage: a run expands it i
 per file of its producer's directory, ``<template>@<key>``. A run, ``stage_info`` and
 ``explain`` take a template's name, and an instance's before a run added it. ``stage_info`` of a
 template gives the stage as declared; ``explain`` of an expanded template explains its
-instances. A template or an instance not expanded is answered with what it waits for: the
-failure of the run that could not expand it, the run's targets that left it out, or the producer
-a run must find current. The engine keeps what its running or latest run read and failed
-(``Engine.expansion_keys``, ``Engine.expansion_failure``).
+instances. ``stage_info`` answers a template or an instance not expanded with what it waits for:
+the failure of the run that could not expand it, the run's targets that left it out, or the
+producer a run must find current. The engine keeps what its running or latest run read and
+failed (``Engine.expansion_keys``, ``Engine.expansion_failure``).
 
 ``explain`` walks the same predictions as status in a worker thread, while run starts and
-expansions wait (``Engine.reading_registry``). Expanded templates summarize their instances;
-refusal and expansion summaries carry no invented stage decision.
+expansions wait (``Engine.reading_registry``). It names each template or instance not expanded
+what ``pivot.api.stage_decisions`` names it: one the latest run failed cannot run, and one
+mapped over it waits for it; any other is expanded as ``pivot status`` expands it, on a copy of
+the registry that other readers never see (``compose.Pipeline.expansion_copy``), and explained
+by its instances, or waits for what that expansion says it waits for. An expanded template's
+summary of its instances carries no outcome of its own.
 """
 
 from __future__ import annotations
@@ -24,12 +28,13 @@ import anyio.to_thread
 
 from pivot import exceptions
 from pivot import registry as registry_mod
-from pivot.remote import run_cache
 from pivot.types import StageExplanation
 
 if TYPE_CHECKING:
     from pivot.engine.engine import Engine
     from pivot.registry import PipelineLike, RegistryStageInfo
+    from pivot.remote.run_cache import RemoteRef
+    from pivot.types import DecisionOutcome
 
 __all__ = ["explain", "stage_info", "unknown_run_stages"]
 
@@ -64,13 +69,16 @@ def stage_info(engine: Engine, pipeline: PipelineLike, stage: str) -> RegistrySt
 
 
 async def explain(engine: Engine, pipeline: PipelineLike, stage: str) -> StageExplanation:
-    """Why ``stage`` would run, as ``pivot status --explain`` says it. An expanded template is
-    explained by the instances it expanded into; a template not expanded, or an instance its
-    template has not added, by what it waits for.
+    """Why ``stage`` would run in a run of the serving session, as ``pivot status --explain``
+    says it with that session's remote (``_session_remote``). An expanded template is explained
+    by the instances it expanded into; a template not expanded, or an instance its template has
+    not added, with the outcome ``stage_decisions`` names it (``_explain_not_expanded``).
 
     Raises:
         ValueError: ``stage`` names no stage, template or instance (``_not_expanded_reason``),
-            or params.yaml cannot be loaded.
+            or an instance whose key the expansion finds no file for; params.yaml cannot be
+            loaded; or a pipeline that is no ``compose.Pipeline`` cannot copy its registry to
+            expand a template not expanded.
     """
     stages = list[str]()
     with contextlib.suppress(KeyError):
@@ -79,38 +87,10 @@ async def explain(engine: Engine, pipeline: PipelineLike, stage: str) -> StageEx
     if not stages and stage in pipeline.list_templates():
         stages = pipeline.instances_of(stage)
     if not stages:
-        why = _not_expanded_reason(engine, pipeline, stage)
-        explanation = _not_expanded_explanation(stage, why)
-        templates = pipeline.list_templates()
-        template = stage if stage in templates else registry_mod.template_of(stage, templates)
-        assert template is not None, "the not-expanded reason resolved the template"
-        if _failed_template(engine, pipeline, template) is not None or (
-            template != stage and pipeline.instances_of(template)
-        ):
-            return explanation
-        producer = pipeline.get_template(template)["source"].producer
-        if producer not in pipeline.list_stages():
-            return explanation
-        async with engine.reading_registry():
-            predictions = await anyio.to_thread.run_sync(
-                functools.partial(_walk_explanations, pipeline, [producer])
-            )
-        upstream = next(exp for exp in predictions if exp["stage_name"] == producer)
-        assert "outcome" in upstream, "the prediction walk decided the producer"
-        if upstream["outcome"] in ("run", "waits", "cannot_run"):
-            from pivot import status as status_mod
-
-            explanation["reason"] = (
-                f"{status_mod.NOT_EXPANDED_REASON_PREFIX}: waits for '{producer}': "
-                + upstream["reason"]
-            )
-            explanation["outcome"] = "waits"
-            explanation["run_key"] = None
-            explanation["waits_on"] = [producer]
-        return explanation
+        return await _explain_not_expanded(engine, pipeline, stage)
     async with engine.reading_registry():
         predictions = await anyio.to_thread.run_sync(
-            functools.partial(_walk_explanations, pipeline, stages)
+            functools.partial(_walk_explanations, pipeline, stages, _session_remote(engine))
         )
     wanted = set(stages)
     explanations = [exp for exp in predictions if exp["stage_name"] in wanted]
@@ -119,7 +99,98 @@ async def explain(engine: Engine, pipeline: PipelineLike, stage: str) -> StageEx
     return _template_explanation(stage, explanations)
 
 
-def _walk_explanations(pipeline: PipelineLike, stages: list[str]) -> list[StageExplanation]:
+async def _explain_not_expanded(
+    engine: Engine, pipeline: PipelineLike, stage: str
+) -> StageExplanation:
+    """The explanation of ``stage``, a template the registry holds no instance of, or an
+    instance its template has not added, with the outcome ``stage_decisions`` names it."""
+    why = _not_expanded_reason(engine, pipeline, stage)
+    templates = pipeline.list_templates()
+    template = stage if stage in templates else registry_mod.template_of(stage, templates)
+    assert template is not None, "the not-expanded reason resolved the template"
+    failed = _failed_template(engine, pipeline, template)
+    if failed is not None:
+        if failed == template:
+            return _decided(_not_expanded_explanation(stage, why), "cannot_run", [])
+        upstream = _unexpanded_upstream(pipeline, template)
+        return _decided(_not_expanded_explanation(stage, why), "waits", upstream)
+    from pivot import compose
+
+    if not isinstance(pipeline, compose.Pipeline):
+        raise ValueError(
+            f"'{stage}' is not yet expanded: {why}; explaining it expands a copy of the "
+            + f"pipeline, which a {type(pipeline).__name__} cannot make"
+        )
+    async with engine.reading_registry():
+        return await anyio.to_thread.run_sync(
+            functools.partial(
+                _expanded_explanation,
+                pipeline.expansion_copy(),
+                stage,
+                template,
+                _session_remote(engine),
+            )
+        )
+
+
+def _expanded_explanation(
+    pipeline: PipelineLike, stage: str, template: str, remote: RemoteRef | None
+) -> StageExplanation:
+    """``stage``'s explanation once ``pipeline``, a copy no other reader sees, expands as
+    ``pivot status`` expands it with ``remote``: an expanded template's, by its instances; an
+    instance's, as decided; else what the expansion says ``template`` waits for, or why it
+    refuses it."""
+    from pivot import status as status_mod
+
+    result, _ = status_mod.expand_current_walked(pipeline, remote)
+    if template not in result["expanded"]:
+        why = result["not_expanded"][template]
+        if template in result["refused"]:
+            return _decided(_not_expanded_explanation(stage, why), "cannot_run", [])
+        waits_on = status_mod.template_waits_on(pipeline, result, template)
+        return _decided(_not_expanded_explanation(stage, why), "waits", waits_on)
+    instances = result["expanded"][template]
+    if stage != template and stage not in instances:
+        unknown = exceptions.StageNotFoundError(
+            [stage], available_stages=[*pipeline.list_stages(), *pipeline.list_templates()]
+        )
+        raise ValueError(unknown.format_user_message())
+    wanted = instances if stage == template else [stage]
+    named = set(wanted)
+    explanations = [
+        exp for exp in _walk_explanations(pipeline, wanted, remote) if exp["stage_name"] in named
+    ]
+    if stage == template:
+        return _template_explanation(template, explanations)
+    return explanations[0]
+
+
+def _unexpanded_upstream(pipeline: PipelineLike, template: str) -> list[str]:
+    """The mapped stages ``template`` is mapped over that the registry holds no instance of,
+    which it waits for, as ``status.template_waits_on`` names them."""
+    info = pipeline.get_template(template)
+    upstream = [
+        dep
+        for dep in info["mapped_deps"].values()
+        if dep is not None and not pipeline.instances_of(dep)
+    ]
+    return list(dict.fromkeys(upstream or [info["source"].producer]))
+
+
+def _decided(
+    explanation: StageExplanation, outcome: DecisionOutcome, waits_on: list[str]
+) -> StageExplanation:
+    """``explanation`` with the outcome ``stage_decisions`` names a mapped stage that does not
+    expand, which has no run key."""
+    explanation["outcome"] = outcome
+    explanation["run_key"] = None
+    explanation["waits_on"] = waits_on
+    return explanation
+
+
+def _walk_explanations(
+    pipeline: PipelineLike, stages: list[str], remote: RemoteRef | None
+) -> list[StageExplanation]:
     # The walk's module imports the remote clients, which the engine's own import never needs:
     # a project module that shadows one of their imports fails only the command that reads one
     from pivot import status as status_mod
@@ -129,8 +200,15 @@ def _walk_explanations(pipeline: PipelineLike, stages: list[str]) -> list[StageE
         single_stage=False,
         all_stages={name: pipeline.get_stage(name) for name in pipeline.list_stages()},
         pipeline=pipeline,
-        remote=run_cache.configured_remote(None),
+        remote=remote,
     )
+
+
+def _session_remote(engine: Engine) -> RemoteRef | None:
+    """The remote whose run-cache rows the serving session's runs read (None: none), so the
+    query predicts what that session's run of a stage does, not what one-shot `pivot repro`
+    does under ``remote.run_cache``."""
+    return engine.session_request(None, force=False, reason="explain")["remote_run_cache"]
 
 
 def _not_expanded_reason(engine: Engine, pipeline: PipelineLike, stage: str) -> str:

@@ -100,7 +100,7 @@ def dag_cmd(
     "(not yet expanded)".
     """
     # Build bipartite graph from pipeline, its mapped stages expanded as a run would
-    result, _ = cli_helpers.expand_mapped_stages()
+    result, _ = cli_helpers.expand_mapped_stages(pullable=True)
     graph_stages = cli_helpers.get_graph_stages(result["expanded"])
     bipartite_graph = engine_graph.build_graph(graph_stages)
 

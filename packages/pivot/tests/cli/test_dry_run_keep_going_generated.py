@@ -465,33 +465,6 @@ def _prepare(case: Case, base: pathlib.Path, root: pathlib.Path) -> None:
         path.chmod(mode)
 
 
-def _limited(case: Case) -> set[str]:
-    """The stages whose explanation the dry run takes from the files on disk where the run's
-    restore changes them (spec R5's limit, written in docs/cli/index.md): with
-    --checkout-missing, each stage that reads a directory holding a deleted tracked file, and
-    every stage downstream of one. The dry run lists them, as the run does, but its ``would_run``
-    and reason for them need not be the run's."""
-    if "--checkout-missing" not in case.options:
-        return set[str]()
-    deleted = {change.subject for change in case.changes if change.kind == "delete_tracked"}
-    holding = {
-        item.path
-        for item in case.project.inputs
-        if item.tracked == "member" and keep_going_cases.tracked_path(item) in deleted
-    }
-    limited = {item.name for item in case.project.stages if holding.intersection(item.reads)}
-    grew = True
-    while grew:
-        grew = False
-        for item in case.project.stages:
-            if item.name not in limited and (
-                limited.intersection(item.reads) or item.over in limited
-            ):
-                limited.add(item.name)
-                grew = True
-    return limited
-
-
 # =============================================================================
 # The tests
 # =============================================================================
@@ -541,9 +514,9 @@ def test_dry_run_keep_going_agrees_with_the_run_on_generated_projects(
     tmp_path: pathlib.Path,
     initialized_project: tuple[pathlib.Path, pathlib.Path],
 ) -> None:
-    """R5 on a generated project: the leave-out dry run of a changed tree lists the stages the
-    run on a copy of the same tree runs, skips, fails or blocks, as
-    ``keep_going_agreement.disagreements`` reads them."""
+    """R5 on a generated project: the leave-out dry run of a changed tree gives each stage the
+    outcome and run key the run on a copy of the same tree gives it, and lists the stages that
+    run runs, skips, fails or blocks, as ``keep_going_agreement.disagreements`` reads them."""
     case = keep_going_cases.generate(seed, locked_out=os.geteuid() != 0)
     initialized, home = initialized_project
     base = tmp_path / "base"
@@ -558,7 +531,7 @@ def test_dry_run_keep_going_agrees_with_the_run_on_generated_projects(
     )
     ran, _ = helpers.run_keep_going(roots[1], home, *case.options, *case.targets)
 
-    found = keep_going_agreement.disagreements(dry, ran, roots=roots, limited=_limited(case))
+    found = keep_going_agreement.disagreements(dry, ran, roots=roots)
     assert not found, _report(case, roots[0], found, dry, ran)
 
 

@@ -34,6 +34,7 @@ from pivot import (
     parameters,
     project,
     registry,
+    resources,
     run_history,
     skip,
     types,
@@ -511,26 +512,6 @@ def _split_project_writes(
     return stage_writes, types.DeferredWrites(remote_hashes=stage_writes.pop("remote_hashes"))
 
 
-def _stage_request(info: RegistryStageInfo, capacities: dict[str, int]) -> dict[str, int]:
-    """A stage's scheduler request: one cpu plus its declared resources, ``"all"`` being the
-    resource's capacity. A resource with no capacity gets capacity 1 in ``capacities``.
-
-    Raises:
-        ValidationError: The stage requests more of a resource than its capacity.
-    """
-    request = {"cpu": 1}
-    # compose validated each request: a positive int, or "all" for cpu only.
-    for resource, amount in info["resources"].items():
-        capacity = capacities.setdefault(resource, 1)
-        request[resource] = capacity if amount == "all" else int(amount)
-    for resource, amount in request.items():
-        capacity = capacities[resource]
-        if amount > capacity:
-            msg = f"Stage {info['name']!r} requests {amount} units of resource {resource!r}, but its capacity is {capacity}"
-            raise exceptions.ValidationError(msg)
-    return request
-
-
 def _refuse_single_stage_templates(
     stages: list[str], templates: dict[str, registry.MapTemplate]
 ) -> None:
@@ -859,7 +840,11 @@ class Engine:
     # The running run's settle tasks (``_settle_and_dispatch``): the stages still settling, an
     # event a settle task sets once it has announced a stage it dispatched and once it ends
     # (``_notify_progress``; the main loop renews it), the artifact locks each stage sent to a
-    # worker holds until it ends, and the decision that sent it there
+    # worker holds until it ends, and each stage's latest decision, which a failure after that
+    # decision keeps (``_fail_stage``, ``_collect``) and the stage's completion drops. The
+    # settle's thread records the decision (``settle_stage``'s ``on_decided``) with one atomic
+    # item assignment, and the event loop reads it only after that thread's call has returned or
+    # raised.
     _settling: set[str]
     _settled: anyio.Event
     _held_artifact_locks: dict[str, artifact_lock.LockHandle]
@@ -2472,8 +2457,8 @@ class Engine:
         )
 
         try:
-            stage_resources, capacities = self._resolve_stage_resources(
-                stage_order,
+            stage_resources, capacities = resources.resolve(
+                [self._get_stage(name) for name in stage_order],
                 cpu_capacity,
                 resource_capacity,
                 templates=[templates[name]["info"] for name in run_templates],
@@ -2487,10 +2472,10 @@ class Engine:
         stage_resources.update({name: {} for name in run_templates})
 
         # Load config. Startup and every reload check params.yaml, so in watch mode an error here
-        # is an edit the watcher has not reported yet: the pipeline becomes invalid. A value the
-        # params class of one of the pipeline's own stages rejects is no error here: that stage's
-        # settle decides cannot_run and sends it to no worker. No instance is added yet, so each
-        # instance key's values are checked here.
+        # is an edit the watcher has not reported yet: the pipeline becomes invalid. A value a
+        # stage's params class rejects is no error here, a mapped stage's or one instance's
+        # included: the settle of each stage that reads it decides cannot_run and sends it to no
+        # worker.
         try:
             overrides = parameters.load_params_yaml(pipeline, validate_values=False)
         except (pivot_exceptions.ParamsError, pivot_exceptions.PipelineConfigError) as exc:
@@ -2862,37 +2847,6 @@ class Engine:
                 ),
             )
 
-    def _resolve_stage_resources(
-        self,
-        execution_order: list[str],
-        cpu_capacity: int,
-        cli_resource_capacity: dict[str, int],
-        *,
-        templates: list[RegistryStageInfo] | None = None,
-    ) -> tuple[dict[str, dict[str, int]], dict[str, int]]:
-        """Resolve configured and CLI resource capacities for a scheduler run.
-
-        ``cpu`` defaults to ``cpu_capacity`` (the worker count) unless config or
-        ``--resources`` sets it. Each of ``templates`` (``Pipeline.map``) is resolved as its
-        instances will be (``_stage_request``), so a resource only they name has a capacity
-        and a request above it fails before the run starts; it gets no request of its own.
-        """
-        capacities = {
-            name.casefold(): capacity for name, capacity in config.get_resource_capacities().items()
-        }
-        capacities.update(
-            {name.casefold(): capacity for name, capacity in cli_resource_capacity.items()}
-        )
-        capacities.setdefault("cpu", cpu_capacity)
-
-        requests = {
-            stage_name: _stage_request(self._get_stage(stage_name), capacities)
-            for stage_name in execution_order
-        }
-        for template in templates or []:
-            _ = _stage_request(template, capacities)
-        return requests, capacities
-
     async def _initialize_orchestration(
         self,
         execution_order: list[str],
@@ -3098,6 +3052,7 @@ class Engine:
                         remote=self._run_remote_run_cache,
                         remote_unreachable=self._remote_unreachable,
                         on_lock_status=self._lock_waiter(stage_name),
+                        on_decided=functools.partial(self._decisions.__setitem__, stage_name),
                         read_dbs=scope.read_dbs,
                     )
                 )
@@ -3140,23 +3095,26 @@ class Engine:
 
     async def _fail_stage(self, stage_name: str, error: Exception, scope: _RunScope) -> None:
         """Fail ``stage_name``, which has no result yet, for an error of its settle or of its
-        result's path: FAILED, outcome ``cannot_run``, and as its reason the error's text
-        (``exceptions.describe_error``), the one the line naming the stage gives, through the path
-        every result takes, and fail-fast after it. One line names the stage and why; --verbose
-        shows the traceback."""
+        result's path: FAILED, with the error's text as its reason (``exceptions.describe_error``),
+        the one the line naming the stage gives, and the outcome and run key of the stage's
+        latest decision (``_decisions``). An error before any decision gives ``cannot_run`` and
+        no run key, as every prediction names such an error. The result takes the path every
+        result takes, and fail-fast follows it. One line names the stage and why; --verbose shows
+        the traceback."""
         message = exceptions.describe_error(error)
         _logger.error("Stage %s failed: %s", stage_name, message)
         _logger.debug("Traceback of stage %s's failure", stage_name, exc_info=error)
         if stage_name in scope.results:
             return
+        decision = self._decisions.get(stage_name)
         await self._complete_stage(
             stage_name,
             StageResult(
                 status=StageStatus.FAILED,
                 reason=message,
                 display_reason="",
-                outcome="cannot_run",
-                run_key=None,
+                outcome="cannot_run" if decision is None else decision.outcome,
+                run_key=None if decision is None else decision.run_key,
                 input_hash=None,
                 output_lines=[],
             ),
@@ -3178,10 +3136,10 @@ class Engine:
         its artifact locks held (``worker.WorkerStageInfo``), and announce it with the decision's
         explanation. A stored refusal of the pool's start, or one this start meets, takes the
         pool-refusal path (``_meet_pool_refusal``); a run that starts no more stages cancels it.
-        Once the pool takes the call, the run records it, the locks it holds and its decision
-        (``_futures``, ``_held_artifact_locks``, ``_decisions``) before the announcement: the
-        stage's completion, or the run's cleanup, lets the locks go. Once the stage is announced,
-        the main loop's wait is woken (``_notify_progress``)."""
+        Once the pool takes the call, the run records it and the locks it holds (``_futures``,
+        ``_held_artifact_locks``) before the announcement: the stage's completion, or the run's
+        cleanup, lets the locks go. Once the stage is announced, the main loop's wait is woken
+        (``_notify_progress``)."""
         decision = settled.decision
         if self._pool_refusal is not None:
             await self._meet_pool_refusal(stage_name, decision, scope)
@@ -3223,7 +3181,6 @@ class Engine:
         self._futures[future] = _PendingStage(stage_name, call)
         if settled.held is not None:
             self._held_artifact_locks[stage_name] = settled.held
-        self._decisions[stage_name] = decision
         pool.keep_consumers_warm(stage_name, direct_consumers)
         scope.start_times[stage_name] = time.perf_counter()
 
@@ -3499,7 +3456,8 @@ class Engine:
             added,
             self._graph,
             stage_resources={
-                stage: _stage_request(info, map_run.capacities) for stage, info in infos.items()
+                stage: resources.stage_request(info, map_run.capacities)
+                for stage, info in infos.items()
             },
         )
         for stage, state in states:
@@ -4053,9 +4011,11 @@ class Engine:
         nothing else fingerprints until this returns (see ``wait_for_fingerprints``),
         so the startup run's skip check reuses the cached values.
 
-        A stage that fails to fingerprint, or a ``params.yaml`` that fails its checks against the
-        pipeline, makes the pipeline invalid, as a ``pipeline.py`` syntax error does on reload: the
-        errors are logged and no run starts until an edit reloads a valid pipeline.
+        A stage that fails to fingerprint, or a ``params.yaml`` that fails a check a run makes
+        before any stage starts, makes the pipeline invalid, as a ``pipeline.py`` syntax error does
+        on reload: the errors are logged and no run starts until an edit reloads a valid pipeline.
+        A value a stage's params class rejects, a mapped stage's or one instance's included, is no
+        such error: as in a run, each stage that reads it alone decides ``cannot_run``.
         """
         pipeline = self._pipeline
         if pipeline is None:
@@ -4069,7 +4029,7 @@ class Engine:
                 except exceptions.PivotError as exc:
                     errors.append(display.text_of(exc))
         try:
-            _ = parameters.load_params_yaml(pipeline)
+            _ = parameters.load_params_yaml(pipeline, validate_values=False)
         except (exceptions.ParamsError, exceptions.PipelineConfigError) as exc:
             errors.append(display.text_of(exc))
         if errors:
@@ -4611,8 +4571,10 @@ class Engine:
                     _ = new_pipeline.ensure_fingerprint(stage_name)
                 except exceptions.PivotError as exc:
                     errors.append(display.text_of(exc))
+        # As at startup (``_fingerprint_watched_stages``): a value one stage's params class rejects
+        # is that stage's cannot_run, not a rejected reload
         try:
-            _ = parameters.load_params_yaml(new_pipeline)
+            _ = parameters.load_params_yaml(new_pipeline, validate_values=False)
         except (exceptions.ParamsError, exceptions.PipelineConfigError) as exc:
             errors.append(display.text_of(exc))
         return new_pipeline, errors, file_stages

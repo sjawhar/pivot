@@ -138,14 +138,23 @@ class Decision(NamedTuple):
     miss: run_cache.RowMiss | None
 
 
-class Observer(Protocol):
+class RestartProofs(Protocol):
+    """Read the restart proofs beside a stage's current lock without choosing its outcome."""
+
+    def restart_refusal(
+        self, name: str, outs: Sequence[types.ArtifactRef], lock_data: LockData
+    ) -> str | None:
+        """``lock.restarted_reason`` when restart proofs stand beside the stage's current lock,
+        ``lock_data``; None when none does."""
+        ...
+
+
+class Observer(RestartProofs, Protocol):
     """Read the workspace and cache without choosing a stage's outcome."""
 
     def dependency_hashes(
         self, stage: DecisionStage, lock_data: LockData | None, *, waiting: bool
     ) -> explain.DependencyHashes: ...
-
-    def restart_refusal(self, stage: DecisionStage, lock_data: LockData) -> str | None: ...
 
     def unavailable_reads(self, lock_data: LockData) -> UnavailableReads | None: ...
 
@@ -256,6 +265,24 @@ def effective_params(stage: DecisionStage, *, force: bool) -> dict[str, Any] | D
         )
 
 
+def restart_refusal(
+    name: str,
+    outs: Sequence[types.ArtifactRef],
+    lock_data: LockData | None,
+    proofs: RestartProofs,
+    *,
+    force: bool,
+) -> str | None:
+    """Why the stage is refused before it runs: an older pivot rewrote its current lock,
+    ``lock_data``, over this pivot's, and this pivot's restart proofs still stand beside it, so
+    that pivot may have restarted its incremental output from empty (``proofs`` reads them).
+    ``force`` accepts that lock. ``decide`` gives such a stage ``cannot_run``, and a run refuses
+    it before it starts any stage (``incremental_checks.incremental_refusal``)."""
+    if force or lock_data is None:
+        return None
+    return proofs.restart_refusal(name, outs, lock_data)
+
+
 def decide(
     stage: DecisionStage,
     lock_data: LockData | None,
@@ -313,18 +340,17 @@ def decide(
             strip_rerun_marks(stage.fingerprint), params, stage.deps.values(), hashes, stage.outs
         )
     )
-    if not force and lock_data is not None:
-        refused = observer.restart_refusal(stage, lock_data)
-        if refused is not None:
-            return _decision(
-                stage,
-                "cannot_run",
-                f"Refused: {refused}",
-                force=force,
-                run_key=run_key,
-                params=params,
-                dep_hashes=hashes,
-            )
+    refused = restart_refusal(stage.name, stage.outs, lock_data, observer, force=force)
+    if refused is not None:
+        return _decision(
+            stage,
+            "cannot_run",
+            f"Refused: {refused}",
+            force=force,
+            run_key=run_key,
+            params=params,
+            dep_hashes=hashes,
+        )
 
     changes = check_stage(
         lock_data,

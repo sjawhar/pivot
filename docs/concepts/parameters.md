@@ -87,17 +87,20 @@ wrong shape, stop the command before any stage runs; every problem is listed in
 one error. A key for a pipeline that this run does not load (running one
 pipeline of several) is skipped.
 
-For an ordinary stage or its ordinary variant, a known field's value that the
-params class rejects (`factor: ten`) gives that stage `cannot_run`, with a null
-run key and no worker execution. Its reason starts `Invalid params.yaml:` and
-names the field, the value and why. `pivot status`, explanations, dry runs,
-`pivot repro`, `pivot run` and `pivot.api.stage_decisions` report it through the
-stage's decision rather than refusing every stage up front. Normal failure
-handling still applies to execution, including fail-fast and blocked consumers.
-Mapped templates and their instances still validate values when overrides load,
-even before an instance expands. `pivot params`, `pivot commit` and watch
-startup or reload also retain the up-front value check. Values are checked as
-each stage sees them, with the base key merged under its variant's key.
+For a stage, a variant, a mapped stage (its base key, which every instance
+reads) or one instance (`<mapped stage>@<key>`), a known field's value that the
+params class rejects (`factor: ten`) gives each stage that reads it
+`cannot_run`, with a null run key and no worker execution. Its reason starts
+`Invalid params.yaml:` and names the field, the value and why. `pivot status`,
+explanations, dry runs, `pivot repro`, `pivot run` (watch mode included) and
+`pivot.api.stage_decisions` report it through the stage's decision rather than
+refusing every stage up front, and `pivot commit` fails that stage alone and
+commits the others. An instance gets that decision once a run adds it: while its
+producer is not current, its mapped stage waits and no instance is shown.
+Normal failure handling still applies to execution, including fail-fast and
+blocked consumers. `pivot params` retains the up-front value check. Values are
+checked as each stage sees them, with the base key merged under its variant's
+or instance's key.
 
 Parameter values in code or in `params.yaml`, the `params.yaml` file itself, and parameter
 annotations that nest too deep for Python's stack or past Pydantic's serialization depth limit

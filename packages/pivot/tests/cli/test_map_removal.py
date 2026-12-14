@@ -421,8 +421,8 @@ def test_a_legacy_no_commit_record_without_paths_is_reported_and_kept(
 
 
 def test_a_refused_incremental_run_promises_no_removal(tmp_path: pathlib.Path) -> None:
-    """A run that refuses an incremental stage before expansion never removes an orphan, so
-    status and dry-run list none."""
+    """A run that refuses an incremental stage before expansion never removes an orphan: status
+    lists none, and the dry run refuses as the run does, so it promises none."""
     root, home = map_removal_project.dropped_by_the_producer_alone(tmp_path)
     (root / "pipeline.py").write_text(
         map_removal_project.PIPELINE.replace(
@@ -442,10 +442,12 @@ def test_a_refused_incremental_run_promises_no_removal(tmp_path: pathlib.Path) -
     (root / "data" / "p" / "grow.txt").write_text("uncached\n")
 
     rows = map_removal_project.status_rows(root, home)
-    dry_run = map_removal_project.ok(helpers.run_pivot(root, home, "repro", "--dry-run"))
+    dry_run = helpers.run_pivot(root, home, "repro", "--dry-run")
 
     assert "orphaned" not in rows.values(), rows
-    assert "Would remove" not in dry_run, dry_run
+    assert dry_run.returncode == 1, dry_run.stdout + dry_run.stderr
+    assert "--allow-uncached-incremental" in dry_run.stderr, dry_run.stderr
+    assert "Would remove" not in dry_run.stdout + dry_run.stderr, dry_run.stdout
 
 
 def test_a_no_commit_record_in_the_old_state_directory_is_removed_from_it(

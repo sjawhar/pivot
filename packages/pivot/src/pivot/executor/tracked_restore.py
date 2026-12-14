@@ -57,6 +57,10 @@ class Check(NamedTuple):
     """With ``Outcome.RESTORED``, every path the restore creates inside the path, each as its
     parts relative to it: for a directory, each file and empty directory its listing holds and
     each directory on the way to them; for a file, none. Empty for any other outcome."""
+    linked: bool = False
+    """With ``Outcome.RESTORED``, whether the restore links the cache's whole tree of the
+    directory as it is (``cache.linked_tree``): the path becomes a symlink to that tree, which
+    the hash of a directory holding the path leaves out (``cache.walk_artifact_members``)."""
 
 
 class _Source(NamedTuple):
@@ -262,7 +266,8 @@ def check_tracked(
     failed = _write_failure(path)
     if failed is not None:
         return failed
-    return Check(Outcome.RESTORED, _created_inside(source.members))
+    # The restore can write in the path's directory, so it links a tree ``_linked_tree`` found
+    return Check(Outcome.RESTORED, _created_inside(source.members), linked=tree is not None)
 
 
 def _linked_tree(
@@ -276,6 +281,31 @@ def _linked_tree(
     return cache.linked_tree(
         source.hash, source.members, cache_dir, checkout_modes, stat_files=True
     )
+
+
+def links_tree(
+    path: pathlib.Path,
+    record: types.DirHash,
+    members: listing.DirListing,
+    cache_root: pathlib.Path,
+    checkout_modes: list[cache.CheckoutMode],
+    *,
+    links_refused: bool,
+) -> bool:
+    """Whether a restore of missing tracked directory ``path`` (``record``, listed as
+    ``members``) from the cache ``cache_root`` with ``checkout_modes`` links the cache's whole
+    tree of it as it is, making the path a symlink to that tree, as ``check_tracked`` finds it
+    for a directory it brings back (``Check.linked``): for a caller that decides by its own rule
+    which paths it restores (``cli.helpers.restorable_tracked_files``). With ``links_refused``
+    (``naming.register_refuses_links``) the restore checks out as ``cache.refused_link_modes``
+    says, and with no COPY among the modes it refuses the link. Raises the ``OSError`` of the
+    tree's lookup, as the restore meets it."""
+    modes = cache.refused_link_modes(checkout_modes) if links_refused else checkout_modes
+    if modes is None:
+        return False
+    tree = _linked_tree(_Source(record, members), cache_root / "files", modes)
+    # A link into a directory the restore cannot write in fails, and no tree is linked there
+    return tree is not None and state_dir_mod.nearest_entry_problem(path.parent) is None
 
 
 def _check_linking(path: pathlib.Path, source: _Source, cache_dir: pathlib.Path) -> Check:

@@ -568,12 +568,15 @@ def refused_results(refused: Mapping[str, str]) -> dict[str, ExecutionSummary]:
 
 class DryRunJsonStageOutput(TypedDict):
     """JSON output for a single stage in dry-run mode. ``source`` (under ``--remote-run-cache``
-    alone) says where a stage that would skip is resolved from (``StageExplanation.source``)."""
+    alone) says where a stage that would skip is resolved from (``StageExplanation.source``).
+    ``waits_on``: for a mapped stage the run blocks behind one it fails, the stages it waits on,
+    as ``stage_decisions`` names them."""
 
     would_run: bool
     reason: str
     outcome: NotRequired[DecisionOutcome]
     run_key: NotRequired[str | None]
+    waits_on: NotRequired[list[str]]
     source: NotRequired[RunCacheSource]
 
 
@@ -621,11 +624,11 @@ def output_dry_run(
                 would_run=status_cli.DRY_RUN_SHOWN[row.kind].would_run,
                 reason=display.redact_url_credentials(row.reason),
             )
-            if row.kind == status_cli.NOT_EXPANDED_ROW and row.reason.startswith(
-                "Not yet expanded: waits for '"
-            ):
-                stage["outcome"] = "waits"
+            if row.outcome is not None:
+                stage["outcome"] = row.outcome
                 stage["run_key"] = None
+            if row.waits_on:
+                stage["waits_on"] = list(row.waits_on)
             stages[row.name] = stage
         output = DryRunJsonOutput(stages=stages)
         if removals:

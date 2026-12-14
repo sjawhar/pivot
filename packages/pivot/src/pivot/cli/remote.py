@@ -144,9 +144,11 @@ def _expand_mapped_targets(
     jobs: int = batch.DEFAULT_CONCURRENCY,
 ) -> tuple[tuple[str, ...], frozenset[str], WalkResult | None]:
     """``targets`` with each mapped stage (``Pipeline.map``) named in them replaced by its
-    instances, its producer current (``cli_helpers.expand_mapped_stages``). Without targets
-    nothing is expanded: a fetch or pull reads every committed lock, an instance's included
-    (``transfer.pull``), and a push sends every cached object.
+    instances, its producer current or brought up to date by a pull
+    (``cli_helpers.expand_mapped_stages``'s ``pullable``: a transfer moves what a pull
+    brings, so a clone that lacks the producer's outputs still names the instances). Without
+    targets nothing is expanded: a fetch or pull reads every committed lock, an instance's
+    included (``transfer.pull``), and a push sends every cached object.
 
     ``fetch_listings`` gets the listings this clone lacks of the directories that the targets'
     mapped stages are mapped over: the mapped stages the targets name (``_mapped_targets``) and
@@ -171,9 +173,9 @@ def _expand_mapped_targets(
         return targets, frozenset(), None
     walked: WalkResult | None = None
     if remote is None:
-        result, _ = cli_helpers.expand_mapped_stages()
+        result, _ = cli_helpers.expand_mapped_stages(pullable=True)
     else:
-        result, walked = cli_helpers.expand_mapped_stages_walked(remote, jobs=jobs)
+        result, walked = cli_helpers.expand_mapped_stages_walked(remote, jobs=jobs, pullable=True)
     if not targets:
         return targets, frozenset(), walked
     mapped = _mapped_targets(targets, pipeline)
@@ -189,11 +191,11 @@ def _expand_mapped_targets(
     if records and fetch_listings is not None:
         fetched, downloaded, errors = fetch_listings(records)
         if remote is None:
-            result, _ = cli_helpers.expand_mapped_stages(fetched=fetched)
+            result, _ = cli_helpers.expand_mapped_stages(fetched=fetched, pullable=True)
         else:
             assert walked is not None, "the first expansion walked the remote"
             result, walked = cli_helpers.expand_mapped_stages_walked(
-                remote, fetched=fetched, known=walked.settled(), jobs=jobs
+                remote, fetched=fetched, known=walked.settled(), jobs=jobs, pullable=True
             )
         unfetched = sorted(name for name in needed if name in result["listings"])
         if unfetched:
@@ -605,8 +607,8 @@ def push(
     targets, _, _ = _expand_mapped_targets(targets, pipeline)
     if rows_on and not targets and pipeline is not None:
         # Every stage's row goes: each mapped stage's instances' too, which a pipeline lists
-        # once expanded, as `pivot pull --remote-run-cache` and `pivot repro` expand them
-        cli_helpers.expand_mapped_stages()
+        # once expanded, as `pivot pull --remote-run-cache` expands them
+        cli_helpers.expand_mapped_stages(pullable=True)
     all_stages = cli_helpers.get_all_stages() if pipeline is not None else None
     templates = _templates(pipeline)
 

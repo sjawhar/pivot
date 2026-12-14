@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from pivot import cli, compose, executor, hooks
+from pivot import api, cli, compose, executor, hooks
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -141,18 +141,36 @@ def _register_one_stage_per_outcome(pipeline: compose.Pipeline) -> None:
     (raw_dir / "changed.txt").write_text("changed again")
 
 
-def _run_with_predicted_keys(
-    runner: click.testing.CliRunner, pipeline: compose.Pipeline, keys: dict[str, str | None]
+def _run_as_predicted(
+    runner: click.testing.CliRunner,
+    pipeline: compose.Pipeline,
+    predicted: dict[str, tuple[str, str | None]],
 ) -> None:
-    """Check that the prediction ran nothing, then run `_DECIDED_TARGETS` with `pivot run`, and
-    check that each stage the prediction gave a run key left a lock that records that key."""
+    """Check that the prediction ran nothing, then run `_DECIDED_TARGETS` with `pivot run
+    --json`, and check that each stage whose ``predicted`` outcome is not `waits` completes with
+    that outcome and run key, and leaves a lock that records that key."""
     assert _output(pipeline, "restored").read_text() == "EDITED", "the prediction restored"
     assert _output(pipeline, "changed").read_text() == "CHANGED", "the prediction ran a stage"
-    ran = runner.invoke(cli.cli, ["run", *_DECIDED_TARGETS])
+    ran = runner.invoke(cli.cli, ["run", "--json", *_DECIDED_TARGETS])
     assert ran.exit_code == 0, ran.output
-    keyed = {name: key for name, key in keys.items() if key is not None}
-    assert sorted(keyed) == sorted(_DECIDED_TARGETS[:-1]), keys
-    assert {name: helpers.lock_run_key(pipeline.root, name) for name in keyed} == keyed
+    decided = {name: seen for name, seen in predicted.items() if seen[0] != "waits"}
+    assert sorted(decided) == sorted(_DECIDED_TARGETS[:-1]), predicted
+    completed = helpers.completed_stages(ran.stdout)
+    assert {
+        name: (completed[name]["outcome"], completed[name]["run_key"]) for name in decided
+    } == decided
+    assert {name: helpers.lock_run_key(pipeline.root, name) for name in decided} == {
+        name: key for name, (_, key) in decided.items()
+    }
+
+
+_EXPLAINED_OUTCOMES = {
+    "SKIP": "skip",
+    "RESTORE": "restore",
+    "RESTORE (local run cache)": "run_cache",
+    "WILL RUN": "run",
+    "WAITS": "waits",
+}
 
 
 def _explained(text: str) -> dict[str, tuple[str, str | None]]:
@@ -552,8 +570,10 @@ def test_run_dry_run_json_names_each_stage_outcome(
         "test/changed": ("run", True, "Input dependencies changed"),
         "test/downstream": ("waits", True, "Upstream stale (test/changed)"),
     }
-    _run_with_predicted_keys(
-        runner, mock_discovery, {name: row["run_key"] for name, row in stages.items()}
+    _run_as_predicted(
+        runner,
+        mock_discovery,
+        {name: (row["outcome"], row["run_key"]) for name, row in stages.items()},
     )
 
 
@@ -577,9 +597,92 @@ def test_run_explain_names_each_stage_outcome(
         "test/changed": "WILL RUN",
         "test/downstream": "WAITS",
     }, result.output
-    _run_with_predicted_keys(
-        runner, mock_discovery, {name: key for name, (_, key) in shown.items()}
+    _run_as_predicted(
+        runner,
+        mock_discovery,
+        {name: (_EXPLAINED_OUTCOMES[word], key) for name, (word, key) in shown.items()},
     )
+
+
+def _register_chain_then(pipeline: compose.Pipeline, change: str) -> None:
+    """Register and run test/changed and test/downstream, which reads its output, then edit
+    test/changed's ``input``, or its ``output`` by hand."""
+    raw_dir = pipeline.root / "data" / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    (raw_dir / "changed.txt").write_text("changed")
+    with pipeline:
+        downstream(changed(pipeline.input("changed.txt", t=str)))
+    assert {r["status"] for r in executor.run(pipeline=pipeline).values()} == {"ran"}
+    if change == "input":
+        (raw_dir / "changed.txt").write_text("changed again")
+    else:
+        edited = _output(pipeline, "changed")
+        edited.unlink()  # the output links to a read-only cache object
+        edited.write_text("EDITED")
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        pytest.param(
+            "input",
+            {"test/changed": ("run", list[str]()), "test/downstream": ("waits", ["test/changed"])},
+            id="producer-runs",
+        ),
+        pytest.param(
+            "output",
+            {"test/changed": ("restore", list[str]()), "test/downstream": ("skip", list[str]())},
+            id="producer-restores",
+        ),
+    ],
+)
+def test_run_predictions_decide_targets_given_downstream_first_in_the_runs_order(
+    mock_discovery: compose.Pipeline,
+    runner: click.testing.CliRunner,
+    change: str,
+    expected: dict[str, tuple[str, list[str]]],
+) -> None:
+    """Given test/downstream before test/changed, whose output it reads, `pivot run` starts
+    test/changed first, and `run --dry-run --json`, `run --explain` and
+    `stage_decisions(single_stage=True)` decide them in that order: test/downstream waits on a
+    test/changed that runs, and skips with the key the run gives it when test/changed
+    restores."""
+    targets = ["test/downstream", "test/changed"]
+    _register_chain_then(mock_discovery, change)
+
+    decided = api.stage_decisions(mock_discovery, targets, single_stage=True)
+    dry = runner.invoke(cli.cli, ["run", "--dry-run", "--json", *targets])
+    explain = runner.invoke(cli.cli, ["run", "--explain", *targets])
+
+    assert [row["stage"] for row in decided] == ["test/changed", "test/downstream"]
+    assert {row["stage"]: (row["outcome"], row["waits_on"]) for row in decided} == expected
+    keys = {row["stage"]: row["run_key"] for row in decided}
+    assert keys["test/changed"] is not None
+    assert (keys["test/downstream"] is None) == (change == "input"), keys
+    predicted = {name: (outcome, keys[name]) for name, (outcome, _) in expected.items()}
+    assert dry.exit_code == 0, dry.output
+    assert {
+        name: (row["outcome"], row["run_key"])
+        for name, row in json.loads(dry.stdout)["stages"].items()
+    } == predicted
+    assert explain.exit_code == 0, explain.output
+    assert {
+        name: (_EXPLAINED_OUTCOMES[word], key)
+        for name, (word, key) in _explained(explain.stderr).items()
+    } == predicted
+
+    ran = runner.invoke(cli.cli, ["run", "--json", *targets])
+
+    assert ran.exit_code == 0, ran.output
+    completed = helpers.completed_stages(ran.stdout)
+    assert {name: event["outcome"] for name, event in completed.items()} == {
+        "test/changed": expected["test/changed"][0],
+        "test/downstream": "run" if change == "input" else "skip",
+    }
+    decided = {name: seen for name, seen in predicted.items() if seen[0] != "waits"}
+    assert {
+        name: (completed[name]["outcome"], completed[name]["run_key"]) for name in decided
+    } == decided
 
 
 @pytest.mark.parametrize(

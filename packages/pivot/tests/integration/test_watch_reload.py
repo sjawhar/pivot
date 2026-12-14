@@ -1374,7 +1374,10 @@ async def test_refusal_added_mid_session_waits_for_fix(
             tg.cancel_scope.cancel()
 
 
-_PARAMS_PIPELINE = """\
+def _helper_params_source(plain_suffix: str) -> str:
+    """pipeline.py with stages tag, which reads SuffixParams, and plain (input + plain_suffix),
+    which reads no params."""
+    return f"""\
 from __future__ import annotations
 
 from pivot import Pipeline, StageParams, stage
@@ -1389,9 +1392,27 @@ def tag(raw: str, params: SuffixParams) -> str:
     return raw + params.suffix
 
 
+@stage
+def plain(raw: str) -> str:
+    return raw + {plain_suffix!r}
+
+
 with Pipeline("reload") as pipeline:
-    tag(pipeline.input("input.txt"), params=SuffixParams())
+    raw = pipeline.input("input.txt")
+    tag(raw, params=SuffixParams())
+    plain(raw)
 """
+
+
+def _helper_assert_suffix_refused(event: OutputEvent) -> None:
+    """Assert ``event`` fails reload/tag as cannot_run on its suffix 3, as a run outside watch
+    mode decides it."""
+    assert event["type"] == "stage_completed"
+    assert event["stage"] == "reload/tag"
+    assert event["status"] == StageStatus.FAILED
+    assert "outcome" in event and event["outcome"] == "cannot_run"
+    assert event["reason"].startswith("Invalid params.yaml:"), event["reason"]
+    assert "field 'suffix' value 3 is invalid for SuffixParams" in event["reason"]
 
 
 @pytest.mark.anyio
@@ -1401,12 +1422,7 @@ with Pipeline("reload") as pipeline:
         (
             "reload/tga:\n  suffix: -bad\n",
             "params.yaml key 'reload/tga' names no stage in pipeline 'reload'; "
-            + "did you mean 'reload/tag'?",
-        ),
-        (
-            "reload/tag:\n  suffix: 3\n",
-            "params.yaml key 'reload/tag': field 'suffix' value 3 is invalid for SuffixParams: "
-            + "Input should be a valid string",
+            + "did you mean 'reload/tag' or 'reload/plain'?",
         ),
         (
             "reload/tag:\n  sufix: -bad\n",
@@ -1414,7 +1430,7 @@ with Pipeline("reload") as pipeline:
             + "did you mean 'suffix'?",
         ),
     ],
-    ids=["unknown-key", "bad-value", "unknown-field"],
+    ids=["unknown-key", "unknown-field"],
 )
 async def test_watch_started_on_bad_params_yaml_waits_for_fix(
     watch_project: pathlib.Path,
@@ -1423,8 +1439,9 @@ async def test_watch_started_on_bad_params_yaml_waits_for_fix(
     expected_error: str,
     staging: pathlib.Path,
 ) -> None:
-    """A params.yaml error at startup is an invalid pipeline: nothing runs or commits until fixed."""
-    (watch_project / "pipeline.py").write_text(_PARAMS_PIPELINE)
+    """A params.yaml key or field that names nothing is an invalid pipeline at startup: nothing
+    runs or commits until fixed."""
+    (watch_project / "pipeline.py").write_text(_helper_params_source("-plain"))
     params_yaml = watch_project / "params.yaml"
     params_yaml.write_text(bad_params)
     pipeline = _helper_discover(watch_project)
@@ -1479,11 +1496,119 @@ async def test_watch_started_on_bad_params_yaml_waits_for_fix(
 
 
 @pytest.mark.anyio
+async def test_watch_started_on_a_value_one_stage_rejects_fails_only_that_stage(
+    watch_project: pathlib.Path, caplog: pytest.LogCaptureFixture, staging: pathlib.Path
+) -> None:
+    """A params.yaml value one stage's params class rejects makes that stage cannot_run, as a
+    run outside watch mode does: the pipeline stays valid, the other stage runs, and a fixed
+    value runs the stage."""
+    (watch_project / "pipeline.py").write_text(_helper_params_source("-plain"))
+    params_yaml = watch_project / "params.yaml"
+    params_yaml.write_text("reload/tag:\n  suffix: 3\n")
+    pipeline = _helper_discover(watch_project)
+    tag_output = _helper_output_path(watch_project, pipeline, "reload/tag")
+    plain_output = _helper_output_path(watch_project, pipeline, "reload/plain")
+    recorder = _Recorder()
+
+    # Keep going, so the refused stage blocks no other one, whichever the run settles first
+    async with engine_mod.Engine(
+        pipeline=pipeline, max_workers=1, on_error=OnError.KEEP_GOING
+    ) as eng:
+        eng.add_sink(recorder)
+        eng.add_source(sources.FilesystemSource(watch_paths=[watch_project], debounce_ms=50))
+        eng.add_source(
+            sources.OneShotSource.from_request(
+                eng.session_request(None, force=False, reason="test")
+            )
+        )
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
+            await _helper_wait_until_watching(eng)
+            assert eng.pipeline_error is None, "a value one stage rejects leaves the pipeline valid"
+            tag_index = await recorder.wait_for(_helper_completes("reload/tag"))
+            plain_index = await recorder.wait_for(_helper_completes("reload/plain"))
+            first_idle = await recorder.wait_for(_helper_is_idle, start=max(tag_index, plain_index))
+            assert not any(_helper_is_invalid_pipeline(event) for event in recorder.events)
+            assert "Pipeline invalid" not in caplog.text
+            _helper_assert_suffix_refused(recorder.events[tag_index])
+            assert not tag_output.exists(), "the refused stage writes no output"
+            assert recorder.completed("reload/plain", start=0) == StageStatus.RAN
+            assert plain_output.read_text() == "x-plain"
+
+            helpers.publish_file(params_yaml, "reload/tag:\n  suffix: -fixed\n", staging=staging)
+            reload_index = await recorder.wait_for(_helper_is_reload, start=first_idle)
+            done = await recorder.wait_for(_helper_completes("reload/tag"), start=reload_index)
+            await recorder.wait_for(_helper_is_idle, start=done)
+            assert recorder.completed("reload/tag", start=reload_index) == StageStatus.RAN
+            assert tag_output.read_text() == "x-fixed"
+            assert recorder.completed("reload/plain", start=reload_index) == StageStatus.CACHED
+            tg.cancel_scope.cancel()
+
+
+@pytest.mark.anyio
+async def test_reload_beside_a_value_one_stage_rejects_fails_only_that_stage(
+    watch_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A reload that finds a params.yaml value one stage's params class rejects is accepted:
+    that stage is cannot_run, as in a run, and the edited stage reruns."""
+    watch = _ScriptedWatch()
+    monkeypatch.setattr(watchfiles, "awatch", watch.awatch)
+    pipeline_py = watch_project / "pipeline.py"
+    params_yaml = watch_project / "params.yaml"
+    pipeline_py.write_text(_helper_params_source("-v1"))
+    pipeline = _helper_discover(watch_project)
+    tag_output = _helper_output_path(watch_project, pipeline, "reload/tag")
+    plain_output = _helper_output_path(watch_project, pipeline, "reload/plain")
+    recorder = _Recorder()
+
+    # Keep going, so the refused stage blocks no other one, whichever the run settles first
+    async with engine_mod.Engine(
+        pipeline=pipeline, max_workers=1, on_error=OnError.KEEP_GOING
+    ) as eng:
+        eng.add_sink(recorder)
+        eng.add_source(sources.FilesystemSource(watch_paths=[watch_project], debounce_ms=50))
+        eng.add_source(
+            sources.OneShotSource.from_request(
+                eng.session_request(None, force=False, reason="test")
+            )
+        )
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
+            first_idle = await recorder.wait_for(_helper_is_idle)
+            assert tag_output.read_text() == "x-default"
+            assert plain_output.read_text() == "x-v1"
+
+            params_yaml.write_text("reload/tag:\n  suffix: 3\n")
+            pipeline_py.write_text(_helper_params_source("-v2"))
+            await watch.report(pipeline_py, params_yaml)
+            reload_index = await recorder.wait_for(
+                lambda event: event["type"] == "pipeline_reloaded", start=first_idle
+            )
+            reload_event = recorder.events[reload_index]
+            assert reload_event["type"] == "pipeline_reloaded"
+            assert reload_event["error"] is None, "a value one stage rejects keeps the reload"
+            tag_index = await recorder.wait_for(_helper_completes("reload/tag"), start=reload_index)
+            plain_index = await recorder.wait_for(
+                _helper_completes("reload/plain"), start=reload_index
+            )
+            await recorder.wait_for(_helper_is_idle, start=max(tag_index, plain_index))
+            assert eng.pipeline_error is None
+            assert "Pipeline invalid" not in caplog.text
+            _helper_assert_suffix_refused(recorder.events[tag_index])
+            assert tag_output.read_text() == "x-default", "the refused stage writes no output"
+            assert recorder.completed("reload/plain", start=reload_index) == StageStatus.RAN
+            assert plain_output.read_text() == "x-v2"
+            tg.cancel_scope.cancel()
+
+
+@pytest.mark.anyio
 async def test_run_that_finds_params_yaml_broken_marks_the_pipeline_invalid(
     watch_project: pathlib.Path, caplog: pytest.LogCaptureFixture, staging: pathlib.Path
 ) -> None:
     """An edit the watcher has not reported yet is caught by the run's load: watch stays up."""
-    (watch_project / "pipeline.py").write_text(_PARAMS_PIPELINE)
+    (watch_project / "pipeline.py").write_text(_helper_params_source("-plain"))
     pipeline = _helper_discover(watch_project)
     tag_output = _helper_output_path(watch_project, pipeline, "reload/tag")
     recorder = _Recorder()

@@ -4432,6 +4432,9 @@ class MissingTrackedFiles(NamedTuple):
     of that path relative to it (``tracked_restore.Check.created``): for a directory, each file
     and empty directory its listing holds and each directory on the way to them; for a file,
     none."""
+    linked: frozenset[str] = frozenset()
+    """Each path of ``restorable`` whose restore links the cache's whole tree of the directory
+    as it is, a symlink to that tree (``tracked_restore.Check.linked``)."""
 
 
 def find_missing_tracked_files(
@@ -4475,6 +4478,7 @@ def find_missing_tracked_files(
     failed = set[str]()
     restorable = dict[str, track.PvtData]()
     restored = dict[str, set[tuple[str, ...]]]()
+    linked = set[str]()
     for path in found:
         check = tracked_restore.check_tracked(
             pathlib.Path(path),
@@ -4486,6 +4490,8 @@ def find_missing_tracked_files(
         if check.outcome is tracked_restore.Outcome.RESTORED:
             restorable[path] = tracked_files[path]
             restored[path] = check.created
+            if check.linked:
+                linked.add(path)
             continue
         missing.append(path)
         if check.outcome is tracked_restore.Outcome.FAILED:
@@ -4496,4 +4502,5 @@ def find_missing_tracked_files(
         ),
         restorable=restorable,
         restored=restored,
+        linked=frozenset(linked),
     )

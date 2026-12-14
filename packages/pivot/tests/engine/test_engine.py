@@ -1229,6 +1229,7 @@ async def test_engine_cancel_during_coordinator_settle_releases_resources_withou
             remote: run_cache.RemoteRef | None,
             remote_unreachable: threading.Event,
             on_lock_status: artifact_lock.StatusCallback | None = None,
+            on_decided: Callable[[skip.Decision], None] | None = None,
             read_dbs: settle.ReadStateDBs | None = None,
         ) -> settle.Settled:
             anyio.from_thread.run(engine._handle_cancel_requested)
@@ -2632,11 +2633,15 @@ def _helper_decision(
 
 
 def _helper_settled_run(
-    stage_name: str, held: artifact_lock.LockHandle | None = None
+    stage_name: str,
+    held: artifact_lock.LockHandle | None = None,
+    *,
+    run_key: str = _HELPER_RUN_KEY,
 ) -> settle.Settled:
-    """A settle that sends ``stage_name`` to run, holding ``held`` (by default nothing) for it."""
+    """A settle that sends ``stage_name`` to run, holding ``held`` (by default nothing) for it,
+    with ``run_key`` as its decision's run key."""
     return settle.Settled(
-        decision=_helper_decision(stage_name, "run", "No previous run", _HELPER_RUN_KEY),
+        decision=_helper_decision(stage_name, "run", "No previous run", run_key),
         result=None,
         held=artifact_lock.LockHandle([]) if held is None else held,
         remote_miss=None,
@@ -2736,7 +2741,8 @@ def _helper_held_until(
 @final
 class _HelperSettles:
     """Stands for ``settle.settle_stage``: each stage's settle is the function the test gives
-    for it, run on the settle's thread, and each call is recorded."""
+    for it, run on the settle's thread, whose decision is told to ``on_decided`` as the settle
+    tells it, and each call is recorded."""
 
     def __init__(self, settles: dict[str, Callable[[], settle.Settled]]) -> None:
         self.settles = settles
@@ -2752,11 +2758,15 @@ class _HelperSettles:
         remote: run_cache.RemoteRef | None,
         remote_unreachable: threading.Event,
         on_lock_status: artifact_lock.StatusCallback | None = None,
+        on_decided: Callable[[skip.Decision], None] | None = None,
         read_dbs: settle.ReadStateDBs | None = None,
     ) -> settle.Settled:
         with self._lock:
             self.calls.append(stage_name)
-        return self.settles[stage_name]()
+        settled = self.settles[stage_name]()
+        if on_decided is not None:
+            on_decided(settled.decision)
+        return settled
 
 
 @final
@@ -2785,6 +2795,7 @@ class _HelperHeldSettle:
         remote: run_cache.RemoteRef | None,
         remote_unreachable: threading.Event,
         on_lock_status: artifact_lock.StatusCallback | None = None,
+        on_decided: Callable[[skip.Decision], None] | None = None,
         read_dbs: settle.ReadStateDBs | None = None,
     ) -> settle.Settled:
         if stage_name == self.held:
@@ -2797,6 +2808,7 @@ class _HelperHeldSettle:
             remote=remote,
             remote_unreachable=remote_unreachable,
             on_lock_status=on_lock_status,
+            on_decided=on_decided,
             read_dbs=read_dbs,
         )
 
@@ -2836,7 +2848,8 @@ class _HelperRefusal:
 class _HelperRunPool:
     """Stands for ``WorkerPool``: ``start`` counts each start and awaits ``on_start``; a
     submission puts the stage's ``lines`` on the output queue and returns the future
-    ``futures`` gives for the stage, or one done with a RAN result."""
+    ``futures`` gives for the stage, or one done with a RAN result. With ``broken``, each
+    submission raises a RuntimeError of that text instead, as one to a broken pool does."""
 
     def __init__(
         self,
@@ -2844,6 +2857,7 @@ class _HelperRunPool:
         futures: dict[str, concurrent.futures.Future[types.StageResult]] | None = None,
         lines: dict[str, list[str]] | None = None,
         on_start: Callable[[], Awaitable[object]] | None = None,
+        broken: str | None = None,
     ) -> None:
         self.in_run = False
         self.starts = 0
@@ -2851,6 +2865,7 @@ class _HelperRunPool:
         self._futures = futures or {}
         self._lines = lines or {}
         self._on_start = on_start
+        self._broken = broken
         self._queue = _HelperOutputQueue()
         self._shutdown = threading.Event()
 
@@ -2881,6 +2896,8 @@ class _HelperRunPool:
         prestart_target: int,
     ) -> concurrent.futures.Future[types.StageResult]:
         self.submitted.append(stage_name)
+        if self._broken is not None:
+            raise RuntimeError(self._broken)
         for line in self._lines.get(stage_name, []):
             output_queue.put(
                 types.LogMessage(
@@ -3450,6 +3467,53 @@ async def test_a_settle_error_fails_its_stage_and_no_other(
     assert sorted(events.completed()) == sorted(
         [(_HELPER_FIRST, StageStatus.FAILED), (_HELPER_OTHER, StageStatus.RAN)]
     )
+
+
+@pytest.mark.anyio
+async def test_a_stage_whose_submission_fails_keeps_its_decisions_outcome_and_run_key(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One worker, and a pool whose every submission raises. first, then other, says run, each
+    with a run key of its own. Under keep-going each meets the broken pool and fails alone, with
+    the error as its reason, and its result and its completion name the outcome and run key of
+    its own decision."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
+    run_keys = {_HELPER_FIRST: _HELPER_RUN_KEY, _HELPER_OTHER: "fedcba9876543210" * 4}
+    monkeypatch.setattr(
+        settle,
+        "settle_stage",
+        _HelperSettles(
+            {
+                name: functools.partial(_helper_settled_run, name, run_key=run_key)
+                for name, run_key in run_keys.items()
+            }
+        ),
+    )
+    pool = _HelperRunPool(broken="the pool broke")
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+
+    async with Engine(pipeline=pipeline) as engine:
+        events = _HelperEvents(engine)
+        results = dict[str, executor_core.ExecutionSummary]()
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                results = await _helper_orchestrate(engine, tmp_path, max_workers=1)
+                await events.close()
+
+    decided = {name: ("run", run_key) for name, run_key in run_keys.items()}
+    assert pool.submitted == [_HELPER_FIRST, _HELPER_OTHER]
+    assert _helper_statuses(results) == dict.fromkeys(
+        run_keys, (StageStatus.FAILED, "Unexpected RuntimeError: the pool broke")
+    )
+    assert {
+        name: (result.get("outcome"), result.get("run_key")) for name, result in results.items()
+    } == decided
+    assert {
+        event["stage"]: (event.get("outcome"), event.get("run_key"))
+        for event in events.events
+        if event["type"] == "stage_completed"
+    } == decided
 
 
 @pytest.mark.anyio

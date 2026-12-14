@@ -170,14 +170,17 @@ def stage_decisions(
     A run key is the 64-hex key when inputs are known, otherwise None. ``waits_on`` names only
     direct producers whose decision is run, waits or cannot_run; other outcomes have no waits.
 
-    ``single_stage`` predicts ``pivot run <targets>`` from workspace input bytes, waiting only
-    on an earlier selected target. With ``targets=None`` it decides every stage alone, as commit
-    does. It reads no remote row. Otherwise ``remote_run_cache=None`` reads ``remote.run_cache``.
+    ``single_stage`` predicts ``pivot run <targets>`` from workspace input bytes, in the run's
+    order (each target after the targets it reads from, else as given), waiting only on a
+    selected target. With ``targets=None`` it decides every stage alone, as commit does. It
+    reads no remote row. Otherwise ``remote_run_cache=None`` reads ``remote.run_cache``.
 
     Raises ``PipelineConfigError`` if a fingerprinted source file changed, disappeared or cannot
     be read on disk, or the state directory moved since load; ``StageNotFoundError`` for unknown
-    targets; ``RemoteError`` for an unusable requested remote; and ``ValueError`` for
-    ``single_stage=True, remote_run_cache=True``. Mapped targets refuse single-stage mode.
+    targets; ``RemoteError`` for an unusable requested remote; ``ValidationError`` when a stage
+    requests more of a resource than its capacity, as the run refuses it before any stage; and
+    ``ValueError`` for ``single_stage=True, remote_run_cache=True``. Mapped targets refuse
+    single-stage mode.
     A value reassigned in the caller's own process, with no source file changed, is not followed.
     A caller that changes code must load the pipeline again; this function never reloads it.
     """

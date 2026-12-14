@@ -147,8 +147,8 @@ A missing tracked path meets a stage's dependencies and outputs in both its form
 normalized path and its resolved path (`os.path.realpath`), and `Path.parts` in a `pygtrie.Trie`
 decides containment. `storage/path_forms.py` keeps the forms, the tries and the questions
 (`enclosing`, `held`, `overlapping`). Its callers are `engine/graph.py` (`_tracked_file_errors`,
-`_restore_creates`, `tracked_overlap`) and `ownership.tracked_output_refusal`; each docstring
-says its order of forms and questions.
+`_restore_creates`), `ownership.tracked_output_refusal` and `explain.RestoredTracked`; each
+docstring says its order of forms and questions.
 
 ## Lock and listing files
 
@@ -169,8 +169,10 @@ says its order of forms and questions.
 - A lock whose `schema_version` is below `lock.SCHEMA_VERSION` is read as it is, with one warning
   per process; a newer pivot's lock reads as missing.
 - A restart proof (`lock.restart_proof_path`) beside a lock an older pivot wrote means that pivot
-  may have restarted an incremental output; `lock.restart_proofs` refuses the stage in
-  `skip.decide` through `WorkspaceObserver.restart_refusal`, and in the engine before it schedules.
+  may have restarted an incremental output. One rule, `skip.restart_refusal`, refuses such a stage
+  unless forced: `skip.decide` gives it `cannot_run`, and a run refuses it before it starts any
+  stage (`incremental_checks.incremental_refusal`). Both read the proofs beside the stage's current
+  lock through `lock.current_lock_restart_reason`.
 - Directory listings stay beside the stage's current lock during a `core.state_dir` move.
   Transfer object discovery, including run-cache row pushes, passes the `StageLock` that read
   the lock to `remote.blobs.output_blobs`. If its listing is missing, a listing in the other

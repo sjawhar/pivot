@@ -28,7 +28,6 @@ if TYPE_CHECKING:
     from pytest_mock import MockerFixture
 
     from pivot.registry import PipelineLike as Pipeline
-    from pivot.types import ArtifactIdentity
 
 # =============================================================================
 # Note: Tests use set_project_root fixture from conftest.py which patches
@@ -903,28 +902,39 @@ def _helper_read_pair(first: str, second: str) -> str:
     return first + second
 
 
-def _helper_restore_read(
-    pipeline: Pipeline, stage: str, dep: str, path: pathlib.Path, tracked: pathlib.Path
-) -> dict[ArtifactIdentity, status.RestoreLimit]:
-    """``status._restore_reads``' entry for dependency ``dep`` of stage test/``stage``."""
-    name = f"test/{stage}"
-    identity = pipeline.get_stage(name)["deps"][dep].identity
-    return {identity: status.RestoreLimit(name, path, str(tracked))}
+def _helper_decisions(
+    pipeline: Pipeline, restorable: dict[str, track.PvtData] | None = None
+) -> dict[str, tuple[str | None, str | None]]:
+    """Each stage's outcome and run key, explained with the missing tracked files of
+    ``restorable`` counted as restored (``status.get_pipeline_explanations``)."""
+    explanations = status.get_pipeline_explanations(
+        None,
+        single_stage=False,
+        all_stages=pipeline.snapshot(),
+        pipeline=pipeline,
+        restorable=restorable,
+    )
+    return {
+        explanation["stage_name"]: (explanation.get("outcome"), explanation.get("run_key"))
+        for explanation in explanations
+    }
 
 
-def test_dry_run_keep_going_restore_reads_name_each_stage_whose_explanation_misses_the_restore(
+def test_dry_run_keep_going_explains_each_read_of_a_restorable_path_as_after_the_restore(
     mock_discovery: Pipeline, runner: click.testing.CliRunner
 ) -> None:
-    """A dry run with --checkout-missing takes a dependency's hash from a .pvt for a restorable
-    path itself, a file or a subdirectory of a restorable directory's listing, and a path that
-    reaches one of these through a symlink; it reads any other dependency from the disk. So
-    these stages read a path the restore changes: dir reads an existing directory that holds the
-    restorable file dir/f.txt, link a symlink to that directory, and pair dir besides the
-    subdirectory sub of the restorable directory images, which it names alone. file, images, sub
-    and png read a restorable path or a member of its listing, alias reaches the restorable file
-    inputs/x.txt through a symlink, and input reads the directory input, which holds none: path
-    parts decide, so inputs/x.txt is not inside input, though its path starts with input's. The
-    dependencies are those the dry run's get_runnable_stages finds present."""
+    """A prediction with --checkout-missing restores nothing and decides each stage as the run
+    decides it after its restore, for each way a stage reads a restorable path: dir reads an
+    existing directory that holds the restorable file dir/f.txt, link a symlink to that
+    directory, outer a directory that holds the restorable directory outer/inner, raw the
+    directory that holds them all (and the symlinks link and alias, which its hash leaves out),
+    and pair dir besides the subdirectory sub of the restorable directory images. file, images,
+    sub and png read a restorable path or a member of its listing, alias reaches the restorable
+    file inputs/x.txt through a symlink, and input reads the directory input, which holds none:
+    path parts decide, so inputs/x.txt is not inside input, though its path starts with
+    input's. The dependency check counts each read present. No stage has run, so each would
+    run, with the run key its dependency hashes give: the key the prediction gives is the key
+    after the restore, and it changes with the restore for each stage but input."""
     raw = mock_discovery.root / "data" / "raw"
     (raw / "dir").mkdir(parents=True)
     (raw / "dir" / "present.txt").write_text("present")
@@ -935,12 +945,16 @@ def test_dry_run_keep_going_restore_reads_name_each_stage_whose_explanation_miss
     (raw / "inputs").mkdir()
     (raw / "inputs" / "x.txt").write_text("x")
     (raw / "input").mkdir()
-    for name in ("dir/f.txt", "images", "inputs/x.txt"):
+    (raw / "outer" / "inner" / "deep").mkdir(parents=True)
+    (raw / "outer" / "present.txt").write_text("present")
+    (raw / "outer" / "inner" / "deep" / "c.txt").write_text("c")
+    for name in ("dir/f.txt", "images", "inputs/x.txt", "outer/inner"):
         tracking = runner.invoke(cli.cli, ["track", f"data/raw/{name}"])
         assert tracking.exit_code == 0, tracking.output
     (raw / "dir" / "f.txt").unlink()
     (raw / "inputs" / "x.txt").unlink()
     shutil.rmtree(raw / "images")
+    shutil.rmtree(raw / "outer" / "inner")
     (raw / "link").symlink_to("dir")
     (raw / "alias").symlink_to("inputs")
     found = executor_core.find_missing_tracked_files(mock_discovery.root, checkout_missing=True)
@@ -949,10 +963,13 @@ def test_dry_run_keep_going_restore_reads_name_each_stage_whose_explanation_miss
         str(raw / "dir" / "f.txt"),
         str(raw / "images"),
         str(raw / "inputs" / "x.txt"),
+        str(raw / "outer" / "inner"),
     ]
     for name, path in {
         "dir": "dir",
         "link": "link",
+        "outer": "outer",
+        "raw": "",
         "sub": "images/sub",
         "alias": "alias/x.txt",
         "file": "dir/f.txt",
@@ -960,7 +977,9 @@ def test_dry_run_keep_going_restore_reads_name_each_stage_whose_explanation_miss
         "png": "images/sub/b.png",
         "input": "input",
     }.items():
-        helpers.register_test_stage(_helper_read, name=name, deps={"path": f"data/raw/{path}"})
+        helpers.register_test_stage(
+            _helper_read, name=name, deps={"path": f"data/raw/{path}".rstrip("/")}
+        )
     helpers.register_test_stage(
         _helper_read_pair,
         name="pair",
@@ -975,27 +994,29 @@ def test_dry_run_keep_going_restore_reads_name_each_stage_whose_explanation_miss
         restored_tracked=found.restored,
     )
     assert runnable.errors == []
+    on_disk = _helper_decisions(mock_discovery)
 
-    reads = status._restore_reads(mock_discovery, runnable.present, found.restorable)
+    predicted = _helper_decisions(mock_discovery, found.restorable)
 
-    held = raw / "dir" / "f.txt"
-    assert reads == {
-        "test/dir": _helper_restore_read(mock_discovery, "dir", "path", raw / "dir", held),
-        "test/link": _helper_restore_read(mock_discovery, "link", "path", raw / "link", held),
-        "test/pair": _helper_restore_read(mock_discovery, "pair", "first", raw / "dir", held),
-    }
-    assert (
-        status.restore_limits(
-            mock_discovery,
-            {"test/dir"},
-            engine_graph.build_graph(mock_discovery.snapshot()),
-            present=runnable.present,
-            restorable={},
-            known={},
-            force=False,
+    executor_core.verify_tracked_files(mock_discovery.root, checkout_missing=True)
+    restored = _helper_decisions(mock_discovery)
+    assert predicted == restored
+    assert {outcome for outcome, _ in restored.values()} == {"run"}
+    assert {name for name, decided in restored.items() if decided != on_disk[name]} == {
+        f"test/{name}"
+        for name in (
+            "dir",
+            "link",
+            "outer",
+            "raw",
+            "sub",
+            "alias",
+            "file",
+            "images",
+            "png",
+            "pair",
         )
-        == {}
-    ), "with no restorable path it reads nothing"
+    }
 
 
 # `what_if_changed` path semantics are owned by Task 3 (Copilot finding 2853197734).

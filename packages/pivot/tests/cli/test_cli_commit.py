@@ -1147,7 +1147,9 @@ def test_bare_commit_takes_a_stage_whose_lock_is_current_but_holds_a_no_commit_r
 
 
 _DECISIONS_PIPELINE = """\
-from pivot import Pipeline, StageParams, stage
+from typing import Annotated
+
+from pivot import Pipeline, StageParams, metric, stage
 
 
 class NoteParams(StageParams):
@@ -1179,14 +1181,20 @@ def recorded(text: str, params: NoteParams) -> str:
     return text.upper()
 
 
+@stage
+def scored(text: str) -> Annotated[dict[str, int], metric]:
+    return {"chars": len(text)}
+
+
 with Pipeline("demo") as pipeline:
     same(pipeline.input("same.txt"))
     edited(pipeline.input("edited.txt"))
     changed(pipeline.input("changed.txt"))
     revisited(pipeline.input("revisited.txt"))
     recorded(pipeline.input("recorded.txt"), params=NoteParams())
+    scored(pipeline.input("scored.txt"))
 """
-"""Five stages, each over an input of its own, so each is decided alone."""
+"""Six stages, each over an input of its own, so each is decided alone."""
 
 
 def _helper_repro(runner: click.testing.CliRunner, summary: str, *options: str) -> None:
@@ -1198,26 +1206,32 @@ def _helper_repro(runner: click.testing.CliRunner, summary: str, *options: str) 
 def _helper_one_stage_per_decision(runner: click.testing.CliRunner, root: pathlib.Path) -> None:
     """Run `_DECISIONS_PIPELINE`, then leave demo/same unchanged (skip), demo/edited's output
     edited by hand (restore), demo/changed's input edited (run), demo/revisited's input back to
-    bytes an earlier run read (run_cache), and demo/recorded matching its lock while a
-    `--no-commit` run's record is left for it (skip)."""
+    bytes an earlier run read (run_cache), demo/recorded matching its lock while a
+    `--no-commit` run's record is left for it (skip), and demo/scored's metric output edited by
+    hand under its matching lock (run: a metric is produced, never restored)."""
     (root / "pipeline.py").write_text(_DECISIONS_PIPELINE)
     raw = root / "data" / "raw"
     raw.mkdir(parents=True)
-    for name in ("same", "edited", "changed", "revisited", "recorded"):
+    for name in ("same", "edited", "changed", "revisited", "recorded", "scored"):
         (raw / f"{name}.txt").write_text(name)
-    _helper_repro(runner, "5 ran, 0 cached")
+    _helper_repro(runner, "6 ran, 0 cached")
     params = root / "params.yaml"
     params.write_text('demo/recorded:\n  note: "x"\n')
-    _helper_repro(runner, "1 ran, 4 cached", "--no-commit")
+    _helper_repro(runner, "1 ran, 5 cached", "--no-commit")
     params.unlink()
-    _helper_repro(runner, "0 ran, 5 cached")
+    _helper_repro(runner, "0 ran, 6 cached")
     (raw / "revisited.txt").write_text("revisited again")
-    _helper_repro(runner, "1 ran, 4 cached")
+    _helper_repro(runner, "1 ran, 5 cached")
     (raw / "revisited.txt").write_text("revisited")
     output = root / "data" / "demo" / "edited.txt"
     output.unlink()  # the output links to a read-only cache object
     output.write_text("HAND EDITED")
     (raw / "changed.txt").write_text("changed again")
+    pipeline = discovery.discover_pipeline(root)
+    assert pipeline is not None, "the project defines a pipeline"
+    metric_output = helpers.get_output_path("demo/scored", pipeline=pipeline)
+    metric_output.unlink()
+    metric_output.write_text('{"chars": 0}\n')
 
 
 def test_commit_with_no_stage_named_commits_exactly_what_stage_decisions_does_not_skip_or_restore(
@@ -1225,9 +1239,9 @@ def test_commit_with_no_stage_named_commits_exactly_what_stage_decisions_does_no
 ) -> None:
     """A bare `pivot commit` commits each stage that `pivot.api.stage_decisions` with
     `single_stage` (every stage decided alone, as `pivot run` decides it) neither skips nor
-    restores, and the stage whose lock matches while it holds a `--no-commit` record. The
-    stages it skips or restores, and their locks, it leaves as they are, an output edited by hand
-    included."""
+    restores, a stage whose metric output was edited by hand under its matching lock included,
+    and the stage whose lock matches while it holds a `--no-commit` record. The stages it skips
+    or restores, and their locks, it leaves as they are, an output edited by hand included."""
     with isolated_pivot_dir(runner, tmp_path) as root:
         _helper_one_stage_per_decision(runner, root)
         pipeline = discovery.discover_pipeline(root)
@@ -1247,6 +1261,7 @@ def test_commit_with_no_stage_named_commits_exactly_what_stage_decisions_does_no
             "demo/changed": "run",
             "demo/revisited": "run_cache",
             "demo/recorded": "skip",
+            "demo/scored": "run",
         }
         committed = {
             stage for stage, outcome in outcomes.items() if outcome not in ("skip", "restore")
@@ -1554,6 +1569,87 @@ def test_commit_fails_only_the_stage_whose_file_its_cache_object_cannot_link(
         assert stat.S_IMODE(script.stat().st_mode) == 0o755
         assert stat.S_IMODE(cache_object.stat().st_mode) == 0o444
         assert _helper_lock_bytes(root, "script") is None
+        assert _helper_lock_bytes(root, "note") is not None
+
+
+_SUFFIXED_PIPELINE = """\
+from pivot import Pipeline, StageParams, stage
+
+
+class SuffixParams(StageParams):
+    suffix: str = ""
+
+
+@stage
+def script(text: str, params: SuffixParams) -> str:
+    return text + params.suffix
+
+
+@stage
+def note(text: str, params: SuffixParams) -> str:
+    return text.upper() + params.suffix
+
+
+with Pipeline("demo") as pipeline:
+    script(pipeline.input("input.txt"), params=SuffixParams())
+    note(pipeline.input("input.txt"), params=SuffixParams())
+"""
+
+
+def _helper_suffixed_outputs(root: pathlib.Path) -> None:
+    """`_SUFFIXED_PIPELINE`, its input and both outputs on disk as a run with no params.yaml
+    writes them, and no lock."""
+    (root / "pipeline.py").write_text(_SUFFIXED_PIPELINE)
+    raw = root / "data" / "raw" / "input.txt"
+    raw.parent.mkdir(parents=True)
+    raw.write_text("echo hi\n")
+    outputs = root / "data" / "demo"
+    outputs.mkdir(parents=True)
+    (outputs / "script.txt").write_text("echo hi\n")
+    (outputs / "note.txt").write_text("ECHO HI\n")
+
+
+def test_commit_fails_only_the_stage_whose_params_do_not_validate(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """params.yaml gives demo/script a value its params class rejects, which a run fails that
+    stage alone for. `pivot commit` fails demo/script, naming the value's error, still commits
+    demo/note after it, reports both and exits 1; no lock is written for demo/script."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_suffixed_outputs(root)
+        (root / "params.yaml").write_text("demo/script:\n  suffix: 3\n")
+
+        result = runner.invoke(cli.cli, ["commit"])
+
+        assert result.exit_code == 1, result.output
+        assert "Committed 1 stage(s):\n  demo/note\n" in result.output, result.output
+        assert "Failed 1 stage(s):\n  demo/script\n" in result.output, result.output
+        flat = " ".join(result.output.split())
+        assert "Stage 'demo/script': Invalid params.yaml:" in flat, result.output
+        assert "Input should be a valid string" in flat, result.output
+        assert _helper_lock_bytes(root, "script") is None
+        assert _helper_lock_bytes(root, "note") is not None
+
+
+def test_commit_fails_only_the_stage_whose_lock_cannot_be_read(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """demo/script's lock path is a directory, so its lock cannot be read, which a run fails that
+    stage alone for. `pivot commit` fails demo/script, naming the error, still commits demo/note
+    after it, reports both and exits 1; demo/script's lock path stays a directory."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_suffixed_outputs(root)
+        script_lock = root / ".pivot" / "stages" / "demo" / "script.lock"
+        script_lock.mkdir(parents=True)
+
+        result = runner.invoke(cli.cli, ["commit"])
+
+        assert result.exit_code == 1, result.output
+        assert "Committed 1 stage(s):\n  demo/note\n" in result.output, result.output
+        assert "Failed 1 stage(s):\n  demo/script\n" in result.output, result.output
+        flat = " ".join(result.output.split())
+        assert "Stage 'demo/script': cannot read its lock: Is a directory" in flat, result.output
+        assert script_lock.is_dir()
         assert _helper_lock_bytes(root, "note") is not None
 
 

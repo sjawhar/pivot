@@ -272,7 +272,7 @@ def test_dry_run_keep_going_names_a_failed_restore_under_a_mapped_stage_as_the_r
     assert json.loads(dry_run.stdout) == {
         "stages": {
             "p/plan": helpers.unchanged_row(helpers.lock_run_key(root, "p/plan")),
-            "p/cut": {"would_run": False, "reason": reason},
+            "p/cut": helpers.refused_row(reason),
         }
     }, dry_run.stdout
     # The run's error names the path its checkout opened, which its link modes stage first
@@ -341,7 +341,7 @@ def test_dry_run_keep_going_plans_only_the_keys_an_instance_target_names(
         "stages": {
             "p/plan": helpers.unchanged_row(helpers.lock_run_key(root, "p/plan")),
             "p/cut@b/y": helpers.unchanged_row(helpers.lock_run_key(root, "p/cut@b/y")),
-            "p/cut": {"would_run": False, "reason": clash},
+            "p/cut": helpers.refused_row(clash),
         }
     }, every
     assert document == {
@@ -415,7 +415,7 @@ def test_dry_run_keep_going_fails_a_mapped_stage_whose_incremental_output_is_not
     assert document == {
         "stages": {
             "p/plan": helpers.unchanged_row(helpers.lock_run_key(root, "p/plan")),
-            "p/cut": {"would_run": False, "reason": reason},
+            "p/cut": helpers.refused_row(reason),
         }
     }, stderr
     assert statuses.keys() == document["stages"].keys()

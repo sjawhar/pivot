@@ -34,7 +34,9 @@ from pivot.types import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Collection, Sequence
+
+    from pivot.registry import PipelineLike
 
 
 NOT_EXPANDED_ROW = console.ExplainRowKind("NOT YET EXPANDED", "cyan", "not yet expanded")
@@ -62,14 +64,16 @@ class DryRunShown(NamedTuple):
 
 DRY_RUN_SHOWN = {
     NOT_EXPANDED_ROW: DryRunShown(would_run=True, words="would expand"),
-    REFUSED_ROW: DryRunShown(would_run=False, words="would fail"),
-    BLOCKED_ROW: DryRunShown(would_run=False, words="would be blocked"),
+    REFUSED_ROW: DryRunShown(would_run=True, words="would fail"),
+    BLOCKED_ROW: DryRunShown(would_run=True, words="would be blocked"),
 }
 """Each kind of row that ``pivot repro --dry-run`` lists among its stages, in the order it lists
 them, which is the order ``--explain`` shows the same rows in too (``Explained.rows``), with how
 the dry run lists that kind: the run expands a mapped stage not yet expanded once its producer is
 current and runs its instances (``NOT_EXPANDED_ROW``), fails one it refuses to expand and runs
-none of its instances (``REFUSED_ROW``), and blocks one behind a refused one (``BLOCKED_ROW``)."""
+none of its instances (``REFUSED_ROW``), and blocks one behind a refused one (``BLOCKED_ROW``).
+``would_run`` is true for each, as for a stage the run fails (``cannot_run``) and for one that
+waits below it (``waits``)."""
 
 
 class Explained(NamedTuple):
@@ -78,13 +82,72 @@ class Explained(NamedTuple):
 
     explanations: list[StageExplanation]
     rows: list[console.ExplainRow]
-    """A row for each mapped stage shown that does not expand: in leave-out mode, of the kinds
-    ``leave_out_dry_run._explain_rows`` gives; otherwise ``NOT_EXPANDED_ROW`` for every row, as
-    0.10.4 shows them."""
+    """A row for each mapped stage shown that does not expand, of the kinds ``explain_rows``
+    gives."""
     orphans: dict[str, str]
     """Each orphaned instance the run would remove, mapped to its stage or mapped stage."""
     left_out_targets: dict[str, exceptions.DependencyNotFoundError]
     """Each target the run leaves out (leave-out mode), as given, with its cause."""
+
+
+def _refused_upstream(
+    template: str, refused: Collection[str], pipeline: PipelineLike
+) -> str | None:
+    """The first, sorted, of the mapped stages ``refused`` (``expansion.Expansion``'s) that
+    mapped stage ``template`` is mapped over, directly or through other mapped stages
+    (``cli_helpers.templates_and_upstream``), or None. The run fails each refused one, which
+    blocks ``template``."""
+    if not refused:
+        return None
+    upstream = set(cli_helpers.templates_and_upstream([template], pipeline)) - {template}
+    found = sorted(upstream.intersection(refused))
+    return found[0] if found else None
+
+
+def explain_rows(
+    result: expansion.Expansion, shown: list[str] | None, pipeline: PipelineLike
+) -> list[console.ExplainRow]:
+    """The rows ``pivot repro --dry-run`` and ``--explain`` show: one for each mapped stage of
+    ``shown`` (None: every one) that ``result`` leaves unexpanded, of the kind the run's decision
+    about it gives, with the outcome ``stage_decisions`` names it: one of ``result``'s
+    ``refused``, which the run fails, with the reason ``result`` gives (``cannot_run``); one the
+    run blocks behind one of those (``_refused_upstream``), naming that one (``waits``, on the
+    stages ``status.template_waits_on`` gives); any other one, which the run expands once its
+    producer is current, with what it waits for and the outcome ``status.not_expanded_status``
+    gives it (``waits`` when it waits for a producer that is not current or for a mapped stage it
+    is mapped over, else none). In the order of the kinds of ``DRY_RUN_SHOWN``, each kind's rows
+    in the order the pipeline holds them."""
+    refused = result["refused"]
+    rows = list[console.ExplainRow]()
+    for row in status_mod.not_expanded_status(result, shown):
+        name = row["name"]
+        if name in refused:
+            rows.append(
+                console.ExplainRow(
+                    REFUSED_ROW, name, result["not_expanded"][name], outcome="cannot_run"
+                )
+            )
+        elif (upstream := _refused_upstream(name, refused, pipeline)) is not None:
+            rows.append(
+                console.ExplainRow(
+                    BLOCKED_ROW,
+                    name,
+                    f"upstream '{upstream}' would fail",
+                    outcome="waits",
+                    waits_on=tuple(status_mod.template_waits_on(pipeline, result, name)),
+                )
+            )
+        else:
+            rows.append(
+                console.ExplainRow(
+                    NOT_EXPANDED_ROW,
+                    name,
+                    row["reason"],
+                    outcome=row["outcome"] if "outcome" in row else None,
+                )
+            )
+    kinds = list(DRY_RUN_SHOWN)
+    return sorted(rows, key=lambda row: kinds.index(row.kind))
 
 
 @cli_decorators.pivot_command(allow_all=True, fail_on_partial_discovery=True)
@@ -194,6 +257,10 @@ def status(  # noqa: PLR0913 - one value per option
     orphaned_locks = list[str]()
 
     if show_stages and pipeline is not None:
+        order = cli_helpers.run_order(given_targets)
+        refusal = cli_helpers.run_resource_refusal(order, resource_capacity={})
+        if refusal is not None:
+            raise refusal
         all_stages = cli_helpers.get_all_stages()
         graph = engine_graph.build_graph(all_stages)
         not_expanded = status_mod.not_expanded_status(expansion_result, shown_templates)
@@ -202,9 +269,7 @@ def status(  # noqa: PLR0913 - one value per option
         # run's own rule. The lock-file report counts every other old instance, so neither
         # report hides one.
         orphans = status_mod.orphaned_instances(
-            pipeline,
-            expansion_result,
-            cli_helpers.removing_stages(expansion_result, cli_helpers.run_order(given_targets)),
+            pipeline, expansion_result, cli_helpers.removing_stages(expansion_result, order)
         )
         orphaned = status_mod.orphaned_status(pipeline, orphans)
         orphaned_locks = status_mod.find_orphaned_lock_files(

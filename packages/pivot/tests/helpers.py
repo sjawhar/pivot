@@ -75,7 +75,6 @@ if TYPE_CHECKING:
     import types as stdlib_types
     from collections.abc import (
         Callable,
-        Collection,
         Generator,
         Iterable,
         Iterator,
@@ -284,6 +283,24 @@ def run_row(root: pathlib.Path, stage: str, reason: str = "No previous run") -> 
         "reason": reason,
         "outcome": "run",
         "run_key": lock_run_key(root, stage),
+    }
+
+
+def refused_row(reason: str) -> dict[str, object]:
+    """The dry-run row of a mapped stage the run fails with ``reason``: ``cannot_run``, as
+    ``stage_decisions`` names it, with no run key."""
+    return {"would_run": True, "reason": reason, "outcome": "cannot_run", "run_key": None}
+
+
+def blocked_row(refused: str, waits_on: list[str]) -> dict[str, object]:
+    """The dry-run row of a mapped stage the run blocks behind ``refused``, a mapped stage it
+    fails: ``waits`` on ``waits_on``, as ``stage_decisions`` names it, with no run key."""
+    return {
+        "would_run": True,
+        "reason": f"upstream '{refused}' would fail",
+        "outcome": "waits",
+        "run_key": None,
+        "waits_on": waits_on,
     }
 
 
@@ -929,7 +946,6 @@ def explain_stage(  # noqa: PLR0913 - mirror the former explanation API for its 
     producer_hashes: dict[types.ArtifactIdentity, types.HashInfo] | None = None,
     file_hash_entries: list[types.FileHashEntry] | None = None,
     unreadable_listings: Mapping[types.ArtifactIdentity, str] | None = None,
-    assume_restored: Collection[types.ArtifactIdentity] = (),
 ) -> types.StageExplanation:
     """Explain a stage through the shared decision with the test's workspace observations."""
     stage = skip.DecisionStage(
@@ -955,7 +971,6 @@ def explain_stage(  # noqa: PLR0913 - mirror the former explanation API for its 
             tracked_trie=tracked_trie,
             file_hash_entries=file_hash_entries,
             unreadable_listings=unreadable_listings,
-            assume_restored=assume_restored,
         )
         return skip.decide(stage, lock_data, observer, force=force).explanation
 
@@ -1705,11 +1720,13 @@ def settle_and_execute(
     output_queue: mp.Queue[types.OutputMessage],
     *,
     remote: run_cache.RemoteRef | None = None,
+    between: Callable[[worker.WorkerStageInfo], None] | None = None,
 ) -> tuple[types.StageResult, settle.Settled]:
     """Settle the stage as the coordinator does (``settle.settle_stage``), then, when it must
     run, run it in the worker under the artifact locks the settle holds for it, with the
-    decision that sent it, and let the locks go. The stage's result, the settle's or the
-    worker's, and the settle."""
+    decision that sent it, and let the locks go. ``between`` changes the workspace or the stage
+    the worker gets after the decision and before the run. The stage's result, the settle's or
+    the worker's, and the settle."""
     settled = settle.settle_stage(
         stage_name, info, cache_dir, remote=remote, remote_unreachable=threading.Event()
     )
@@ -1722,6 +1739,8 @@ def settle_and_execute(
         reason=settled.decision.reason, run_key=settled.decision.run_key
     )
     with settled.held:
+        if between is not None:
+            between(run_info)
         return worker.execute_stage(stage_name, run_info, cache_dir, output_queue), settled
 
 

@@ -22,7 +22,7 @@ import yaml
 
 from pivot import compose, config, discovery, executor, loaders
 from pivot.compose import Pipeline
-from pivot.engine import rpc_wire, sources, stage_queries
+from pivot.engine import rpc_wire, sinks, sources, stage_queries
 from pivot.engine.agent_rpc import (
     AgentRpcHandler,
     AgentRpcSource,
@@ -33,8 +33,9 @@ from pivot.engine.agent_rpc import (
     QueryStatusResult,
 )
 from pivot.engine.engine import Engine
-from pivot.engine.types import EventSource, InputEvent, RunRequested, StageStarted
+from pivot.engine.types import EventSource, InputEvent, RunRequested, StageCompleted, StageStarted
 from pivot.executor import commit
+from pivot.remote import keys, run_cache
 from pivot.storage import cache, state
 from pivot.types import (
     ChangeType,
@@ -44,6 +45,7 @@ from pivot.types import (
     StageExplanation,
 )
 from tests import deep_input_support, helpers, recursion_gc_support
+from tests.cli import test_shared_run_cache as shared
 from tests.integration import serve_test_support
 
 if TYPE_CHECKING:
@@ -869,6 +871,8 @@ def _helper_mapped_handler(pipeline: Pipeline) -> AgentRpcHandler:
     engine = MagicMock()
     engine._pipeline = pipeline
     engine.wait_for_fingerprints = AsyncMock()
+    # The session's runs read no remote run-cache row (`Engine.session_request`)
+    engine.session_request = MagicMock(return_value={"remote_run_cache": None})
     # No run has read the producer's files, or failed a mapped stage
     engine.expansion_keys = MagicMock(return_value=None)
     engine.expansion_failure = MagicMock(return_value=None)
@@ -893,7 +897,8 @@ async def test_stage_info_takes_a_template_name(tmp_path: Path) -> None:
 @pytest.mark.anyio
 async def test_an_instance_not_yet_expanded_is_named_as_waiting(tmp_path: Path) -> None:
     """`stage_info` of an instance its template has not expanded into says so, and `explain` of
-    it, or of the template, explains that a run expands it, as `pivot status` reads it."""
+    it, or of the template, explains that a run expands it, as `pivot status` reads it: its
+    producer cannot run yet (no plan.yaml), so it waits for it, as `stage_decisions` names it."""
     handler = _helper_mapped_handler(_helper_mapped_pipeline(tmp_path))
 
     with pytest.raises(ValueError, match=r"'p/_helper_cut@a' is not yet expanded: "):
@@ -912,6 +917,11 @@ async def test_an_instance_not_yet_expanded_is_named_as_waiting(tmp_path: Path) 
         assert explanation["will_run"] is True
         assert explanation["reason"].startswith("Not yet expanded: "), explanation
         assert "p/_helper_plan" in explanation["reason"]
+        assert (
+            explanation.get("outcome"),
+            explanation.get("run_key"),
+            explanation.get("waits_on"),
+        ) == ("waits", None, ["p/_helper_plan"]), explanation
 
 
 def test_explain_of_an_expanded_template_names_the_instances_that_would_run(
@@ -1008,12 +1018,14 @@ def test_a_key_the_run_found_no_file_for_is_refused_as_pivot_status_refuses_it(
         assert str(answer).startswith("Unknown stage(s): p/_helper_cut@zzz"), answer
 
 
-def test_an_instance_the_runs_targets_left_out_is_named_as_not_yet_expanded(
+def test_an_instance_the_runs_targets_left_out_is_decided_as_stage_decisions_decides_it(
     set_project_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A run targeted at `p/_helper_cut@a` adds that instance alone. `p/_helper_cut@b` is a file
-    it read, so it is not yet expanded because the run's targets did not name it; a key no file
-    has is still refused."""
+    it read, and its producer is current, so `explain` decides it as `stage_decisions` does
+    once the mapped stage expands: it never ran. The answer adds no instance to the engine's
+    registry, so `stage_info` still names it not yet expanded; a key no file has is still
+    refused."""
     explain, info, unknown = _helper_run_then_query(
         set_project_root,
         monkeypatch,
@@ -1026,20 +1038,81 @@ def test_an_instance_the_runs_targets_left_out_is_named_as_not_yet_expanded(
     )
 
     why = "'p/_helper_cut' added only the instances its run's targets name"
-    assert explain == StageExplanation(
-        stage_name="p/_helper_cut@b",
-        will_run=True,
-        is_forced=False,
-        reason=f"Not yet expanded: {why}",
-        code_changes=[],
-        param_changes=[],
-        dep_changes=[],
-        upstream_stale=[],
-    )
+    assert isinstance(explain, dict), explain
+    assert (explain["stage_name"], explain["will_run"], explain["reason"]) == (
+        "p/_helper_cut@b",
+        True,
+        "No previous run",
+    ), explain
+    assert (explain.get("outcome"), explain.get("waits_on")) == ("run", []), explain
+    assert isinstance(explain.get("run_key"), str), explain
     assert isinstance(info, ValueError), info
     assert str(info) == f"'p/_helper_cut@b' is not yet expanded: {why}"
     assert isinstance(unknown, ValueError), unknown
     assert str(unknown).startswith("Unknown stage(s): p/_helper_cut@zzz"), unknown
+
+
+def test_explain_of_a_mapped_stage_whose_producer_is_current_names_its_instances(
+    set_project_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run targeted at `p/_helper_plan` expands nothing, and leaves it current. `explain` of
+    `p/_helper_cut` expands it as `pivot status --explain` does and explains its instances,
+    which never ran: it would run, with no outcome of its own, as `stage_decisions` gives no
+    row for an expanded mapped stage. The engine's registry keeps no instance of it."""
+    template, info = _helper_run_then_query(
+        set_project_root,
+        monkeypatch,
+        ["p/_helper_plan"],
+        [("explain", "p/_helper_cut"), ("stage_info", "p/_helper_cut@a")],
+    )
+
+    assert isinstance(template, dict), template
+    assert template["will_run"] is True, template
+    assert template["reason"] == (
+        "Expanded into 2 stages; would run: p/_helper_cut@a (No previous run), "
+        + "p/_helper_cut@b (No previous run)"
+    ), template
+    assert "outcome" not in template, template
+    assert isinstance(info, ValueError), info
+    assert str(info).startswith("'p/_helper_cut@a' is not yet expanded: "), info
+
+
+def test_explain_of_a_mapped_stage_over_one_that_waits_waits_on_it(
+    set_project_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`p/_helper_build` is mapped over the instances of `p/_helper_cut`. A run targeted at
+    `p/_helper_plan` expands neither, and its input changes after the run: `p/_helper_cut` waits
+    for its producer, and `p/_helper_build`, whose producer is no stage, waits for
+    `p/_helper_cut`, as `stage_decisions` names both."""
+    monkeypatch.chdir(set_project_root)
+    (set_project_root / ".git").mkdir(exist_ok=True)
+    (set_project_root / "data" / "raw").mkdir(parents=True)
+    plan = set_project_root / "data" / "raw" / "plan.yaml"
+    plan.write_text("a: 1\n")
+
+    async def _explain() -> list[StageExplanation]:
+        async with Engine(pipeline=_helper_mapped_pipeline(set_project_root, chain=True)) as eng:
+            eng.add_source(
+                sources.OneShotSource(stages=["p/_helper_plan"], force=False, reason="test")
+            )
+            await eng.run(exit_on_completion=True)
+            plan.write_text("a: 2\n")
+            handler = AgentRpcHandler(engine=eng)
+            return [
+                cast("StageExplanation", await handler.handle_query("explain", {"stage": name}))
+                for name in ("p/_helper_cut", "p/_helper_build")
+            ]
+
+    cut, build = anyio.run(_explain)
+
+    for explanation, waits_on in ((cut, ["p/_helper_plan"]), (build, ["p/_helper_cut"])):
+        assert explanation["will_run"] is True, explanation
+        assert explanation["reason"].startswith("Not yet expanded: "), explanation
+        assert (
+            explanation.get("outcome"),
+            explanation.get("run_key"),
+            explanation.get("waits_on"),
+        ) == ("waits", None, waits_on), explanation
 
 
 def test_the_engine_keeps_the_keys_its_run_read_for_each_template(
@@ -1069,7 +1142,9 @@ def test_explain_gives_the_failure_of_the_mapped_stage_the_run_failed(
 ) -> None:
     """The run failed `p/_helper_cut`: the key of file `a b.yaml` cannot name a stage. `explain`
     of it, of an instance of it, and of `p/_helper_build` mapped over it, gives that failure, not
-    what an expansion waits for; `stage_info` of the instance refuses it with the same failure."""
+    what an expansion waits for; `stage_info` of the instance refuses it with the same failure.
+    As `stage_decisions` names them, the failed mapped stage and its instance cannot run, and
+    `p/_helper_build` waits for it."""
     template, instance, info, chained = _helper_run_then_query(
         set_project_root,
         monkeypatch,
@@ -1091,12 +1166,23 @@ def test_explain_gives_the_failure_of_the_mapped_stage_the_run_failed(
         assert explanation["will_run"] is True
         assert explanation["reason"].startswith(f"Not yet expanded: {failure}"), explanation
         assert "'a b.yaml'" in explanation["reason"], explanation
+        assert (
+            explanation.get("outcome"),
+            explanation.get("run_key"),
+            explanation.get("waits_on"),
+        ) == ("cannot_run", None, []), explanation
     assert isinstance(info, ValueError), info
     assert str(info).startswith(f"'p/_helper_cut@c' is not yet expanded: {failure}"), info
     assert isinstance(chained, dict), chained
     assert chained["reason"].startswith(
         "Not yet expanded: 'p/_helper_build' is mapped over 'p/_helper_cut', which failed in the "
         + "latest run: cannot expand over the files of "
+    ), chained
+    assert chained["will_run"] is True, chained
+    assert (chained.get("outcome"), chained.get("run_key"), chained.get("waits_on")) == (
+        "waits",
+        None,
+        ["p/_helper_cut"],
     ), chained
 
 
@@ -1125,11 +1211,13 @@ def test_a_run_waits_for_an_rpc_explain_reading_the_stages(
     changes = list[tuple[str, bool]]()
     walk = stage_queries._walk_explanations
 
-    def _held_walk(walking: PipelineLike, stages: list[str]) -> list[StageExplanation]:
+    def _held_walk(
+        walking: PipelineLike, stages: list[str], remote: run_cache.RemoteRef | None
+    ) -> list[StageExplanation]:
         reading.set()
         release.wait(timeout=30)
         walked.append(walking.list_stages())
-        explanations = walk(walking, stages)
+        explanations = walk(walking, stages, remote)
         read.set()
         return explanations
 
@@ -2299,6 +2387,84 @@ def test_explain_reports_a_bit_only_input_change(
             change_type=ChangeType.MODIFIED,
         )
     ]
+
+
+def test_explain_names_the_serving_sessions_run_of_a_stage_only_the_remote_has_a_row_for(
+    set_project_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    test_pipeline: PipelineLike,
+    moto_services: dict[str, str],
+) -> None:
+    """`remote.run_cache` is true, and only the remote holds the stage's row and its objects:
+    no lock, output, local row or cache object is left. The serving session's runs read no
+    remote row (`Engine.session_request`), so the RPC `explain` names what that session's run
+    of the stage does: it runs, at its inputs' key, not `run_cache` from the remote's row."""
+    monkeypatch.chdir(set_project_root)
+    bucket = shared._s3_bucket(moto_services["s3"])
+    for name, value in bucket.remote.env.items():
+        monkeypatch.setenv(name, value)
+    (set_project_root / ".pivot" / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "remotes": {"origin": bucket.remote.url},
+                "default_remote": "origin",
+                "remote": {"run_cache": True},
+            }
+        )
+    )
+    (set_project_root / "input.txt").write_text("data")
+    helpers.register_test_stage(
+        _helper_explained_stage, name="explained", deps={"input_file": "input.txt"}
+    )
+    stage = "test/explained"
+
+    async def _run_and_push() -> None:
+        async with Engine(pipeline=test_pipeline) as eng:
+            eng.add_source(
+                sources.OneShotSource(
+                    stages=None,
+                    force=False,
+                    reason="test",
+                    push=run_cache.RemoteRef("origin", bucket.remote.url),
+                )
+            )
+            await eng.run(exit_on_completion=True)
+
+    anyio.run(_run_and_push)
+    key = helpers.lock_run_key(set_project_root, stage)
+    assert keys.run_cache_key(shared._PREFIX, stage, key) in shared._bucket_keys(
+        bucket, shared._PREFIX
+    )
+    (lock_file,) = (set_project_root / ".pivot").rglob("explained.lock")
+    lock_file.unlink()
+    helpers.get_output_path(stage, pipeline=test_pipeline).unlink()
+    with state.StateDB(set_project_root / ".pivot") as db:
+        assert db.prune_run_cache(frozenset()) > 0
+    shutil.rmtree(set_project_root / ".pivot" / "cache" / "files")
+
+    async def _explain_then_run() -> tuple[StageExplanation, dict[str, StageCompleted]]:
+        async with Engine(pipeline=test_pipeline) as eng:
+            explanation = await AgentRpcHandler(engine=eng).handle_query(
+                "explain", {"stage": stage}
+            )
+            collector = sinks.ResultCollectorSink()
+            eng.add_sink(collector)
+            eng.add_source(
+                sources.OneShotSource.from_request(
+                    eng.session_request([stage], force=False, reason="test")
+                )
+            )
+            await eng.run(exit_on_completion=True)
+            return cast("StageExplanation", explanation), await collector.get_results()
+
+    explanation, results = anyio.run(_explain_then_run)
+
+    ran = results[stage]
+    assert (ran.get("outcome"), ran.get("run_key")) == ("run", key), ran
+    assert (explanation.get("outcome"), explanation.get("run_key")) == (
+        ran.get("outcome"),
+        ran.get("run_key"),
+    ), explanation
 
 
 @pytest.mark.anyio

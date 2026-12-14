@@ -66,13 +66,13 @@ def load_params_yaml(
     template's own name is no key when it holds ``@`` (a variant): its instances read only the
     base name and their own.
 
-    With ``validate_values`` False, a value that the params class of one of the pipeline's own
-    stages (a variant included) rejects is returned as written, for that stage's decision to
-    refuse (``skip.decide``). Every other check stays, and a rejected value whose annotation or
-    value is nested too deep to describe still refuses here, naming its key, as it does with
-    values validated. The values a template or an instance reads are still checked, whether or
-    not a run has added the instance: a run loads this file before it adds any instance, so
-    every instance key is checked as that run sees it.
+    With ``validate_values`` False, a value that a stage's params class rejects is returned as
+    written, for that stage's decision to refuse (``skip.decide``): a stage of the pipeline's
+    own (a variant included), a mapped stage's base key, which each of its instances reads, and
+    an instance's own key, whether or not a run has added the instance, so each instance that
+    reads it is ``cannot_run`` once a run adds it. Every other check stays, and a rejected value
+    whose annotation or value is nested too deep to describe still refuses here, naming its key,
+    as it does with values validated.
 
     Raises:
         ParamsError: The file cannot be read or parsed, or its root is not a mapping.
@@ -142,22 +142,20 @@ def load_params_yaml(
             continue
         if error := _unmatched_key_error(key, valid_keys, loaded):
             key_errors.append(error)
-    # With validate_values False, one of the pipeline's own stages leaves a value its class
-    # rejects to its decision. A run reads this file before it adds an instance, so an instance
-    # key, added or not, and a template's are checked by value here, as the run checks them.
+    # With validate_values False, each stage, template and instance leaves a value its class
+    # rejects to the decision of each stage that reads it; every other check is made here.
     stages = {name: pipeline.get_stage(name) for name in stage_names}
     checked = [
-        *(
-            (name, info["params"], validate_values or "instance_of" in info)
-            for name, info in stages.items()
-        ),
-        *((name, pipeline.get_template(name)["info"]["params"], True) for name in templates),
-        *((key, params, True) for key, params in instance_keys.items()),
+        *((name, info["params"]) for name, info in stages.items()),
+        *((name, pipeline.get_template(name)["info"]["params"]) for name in templates),
+        *instance_keys.items(),
     ]
-    for stage_name, params, values in checked:
+    for stage_name, params in checked:
         if params is None:
             continue
-        for key, message in _override_errors(params, stage_name, result, validate_values=values):
+        for key, message in _override_errors(
+            params, stage_name, result, validate_values=validate_values
+        ):
             if message not in errors_by_key[key]:
                 errors_by_key[key].append(message)
     errors = [message for messages in errors_by_key.values() for message in messages]

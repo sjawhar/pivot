@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from pivot import exceptions, parameters, project, reads, registry, skip, types
 from pivot.executor import worker
-from pivot.storage import listing, lock, path_forms, state, track
+from pivot.storage import cache, listing, lock, path_forms, state, track
 from pivot.storage import store as store_mod
 from pivot.types import (
     ArtifactIdentity,
@@ -19,7 +19,7 @@ from pivot.types import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Mapping
+    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
     from pathlib import Path
 
     import pygtrie
@@ -60,14 +60,28 @@ def read_locks(
     all_stages: dict[str, registry.RegistryStageInfo],
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path | None,
+    *,
+    failed: dict[str, Exception] | None = None,
 ) -> dict[str, LockData | None]:
     """Read each named stage's lock once; None for a stage that has not run. ``cache_dir``
-    receives the listings a lock an older pivot wrote holds (``StageLock.read``)."""
+    receives the listings a lock an older pivot wrote holds (``StageLock.read``).
+
+    With ``failed``, a stage whose lock cannot be read is put there with the error, and read as
+    having no lock: a run fails that stage alone, since each stage's settle reads its own lock.
+    Without it the error is raised."""
     locks = dict[str, LockData | None]()
     for stage_name in stage_names:
-        locks[stage_name] = lock.StageLock(
+        stage_lock = lock.StageLock(
             stage_name, stages_dir(all_stages[stage_name], default_state_dir)
-        ).read(cache_dir=cache_dir)
+        )
+        if failed is None:
+            locks[stage_name] = stage_lock.read(cache_dir=cache_dir)
+            continue
+        try:
+            locks[stage_name] = stage_lock.read(cache_dir=cache_dir)
+        except Exception as error:  # noqa: BLE001 - the run fails the stage for any error
+            failed[stage_name] = error
+            locks[stage_name] = None
     return locks
 
 
@@ -262,8 +276,7 @@ def find_tracked_hash(
     Returns HashInfo if dep is tracked (exact match, or a file or directory inside a tracked
     directory, found in its listing), None otherwise. ``tracked_trie`` keys each path of
     ``tracked_files`` by its ``Path.parts``. A missing dependency's explanation takes its hash
-    from here (``WorkspaceObserver``), and the dry run's notice of a restore it cannot follow
-    asks the same, with the same store and cache (``status.restore_limits``).
+    from here (``dependency_hashes``).
     """
     tracked_path = _find_tracked_ancestor(dep, tracked_trie)
     if not tracked_path:
@@ -331,6 +344,91 @@ def tracked_directory_listing(
     return directory
 
 
+class RestoredTracked(NamedTuple):
+    """The missing tracked paths that a ``--checkout-missing`` restore brings back, as a
+    prediction that restores nothing hashes a directory holding one (``dependency_hashes``)."""
+
+    files: Mapping[str, track.PvtData]
+    """Each such path, with its ``.pvt`` data (``executor.core.MissingTrackedFiles.restorable``)."""
+    written: pygtrie.Trie[str]
+    """Each such path that a directory holding it lists once it is restored, keyed by the parts
+    of where the restore writes it, its directory resolved, then its name: the hash of a
+    directory follows no symlink below it (``cache.walk_artifact_members``), so it lists a
+    restored path whose real location lies inside its own. A path the restore makes a symlink
+    to the cache's whole tree (``MissingTrackedFiles.linked``) is not here: that hash leaves a
+    symlinked directory out."""
+
+    @classmethod
+    def of(
+        cls, restorable: Mapping[str, track.PvtData], linked: Collection[str]
+    ) -> RestoredTracked:
+        """The paths of ``restorable`` (``MissingTrackedFiles.restorable``), of which the restore
+        links those of ``linked`` as the cache's whole tree (``MissingTrackedFiles.linked``)."""
+        return cls(
+            restorable,
+            path_forms.parts_trie(
+                (path_forms.resolved(pathlib.Path(path).parent) / pathlib.Path(path).name, path)
+                for path in restorable
+                if path not in linked
+            ),
+        )
+
+
+def _keeps_every_member(relpath: str, is_dir: bool) -> bool:
+    """The ``ignore.MemberFilter`` that leaves out no member."""
+    del relpath, is_dir
+    return False
+
+
+def _restored_directory_hash(
+    ref: types.ArtifactRef,
+    store: store_mod.WorkspaceStore,
+    hashed: listing.HashedDirectory,
+    restored: RestoredTracked,
+) -> HashInfo | None:
+    """The hash ``store.hash_artifact`` gives directory dependency ``ref``, which it hashed from
+    the disk as ``hashed``, once the restore writes each path of ``restored`` that the
+    directory holds: a file at its ``.pvt``'s hash, size and executable bit, a directory with
+    its listing's files and empty directories. None for a directory that holds none."""
+    root = path_forms.resolved(store.checkout(ref)).parts
+    if not restored.written.has_subtrie(root):
+        return None
+    files = list(hashed["listing"]["files"])
+    empty_dirs = list(hashed["listing"]["empty_dirs"])
+    for parts in restored.written.keys(prefix=root):
+        relpath = "/".join(parts[len(root) :])
+        path = restored.written[parts]
+        pvt_data = restored.files[path]
+        record = track.pvt_to_hash_info(pvt_data)
+        if "nfiles" not in record:
+            files.append(
+                types.DirManifestEntry(
+                    relpath=relpath,
+                    hash=record["hash"],
+                    size=pvt_data["size"],
+                    # A .pvt without the bit restores the file without it
+                    isexec=record["isexec"] or False,
+                )
+            )
+            continue
+        members = track.tracked_members(pathlib.Path(path), pvt_data, store.cache_dir)
+        files.extend(
+            types.DirManifestEntry(
+                relpath=f"{relpath}/{entry['relpath']}",
+                hash=entry["hash"],
+                size=entry["size"],
+                isexec=entry["isexec"],
+            )
+            for entry in members["files"]
+        )
+        # The directory itself, and its empty directories: the listing below names the
+        # deepest empty ones (``cache.filter_listing``)
+        empty_dirs += [relpath, *(f"{relpath}/{empty}" for empty in members["empty_dirs"])]
+    merged = listing.DirListing(files=files, empty_dirs=empty_dirs)
+    whole = cache.filter_listing(merged, _keeps_every_member)["record"]
+    return store.recorded_input_hash(ref, whole, lambda: merged)
+
+
 class DependencyHashes(NamedTuple):
     """A stage's dependencies as ``dependency_hashes`` found them."""
 
@@ -352,6 +450,7 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
     allow_missing: bool,
     tracked_files: dict[str, track.PvtData] | None,
     tracked_trie: pygtrie.Trie[str] | None,
+    restored: RestoredTracked | None,
     file_hash_entries: list[FileHashEntry] | None,
     hashed_dirs: dict[str, listing.HashedDirectory] | None,
 ) -> DependencyHashes:
@@ -361,15 +460,29 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
     other (``worker.hash_dependencies``, with ``state_db``), and, for one
     missing on disk, the ``.pvt`` hash of the tracked file of ``tracked_files`` that tracks it,
     else, with ``allow_missing``, the hash ``recorded`` (the stage's lock, None for none) holds.
+    With ``restored``, the paths a ``--checkout-missing`` restore brings back, a directory on
+    disk that holds one takes the hash it has once they are restored
+    (``_restored_directory_hash``); ``tracked_files`` then holds them too, so a dependency that
+    is one of them or lies inside one takes its ``.pvt``'s hash.
     ``file_hash_entries``, when given, receives the file-hash entry of every file read, and
     ``hashed_dirs`` each directory hashed from the disk, by hash, with its listing."""
     pending_deps = {name: ref for name, ref in deps.items() if ref.identity not in known}
+    if hashed_dirs is None and restored is not None:
+        hashed_dirs = dict[str, listing.HashedDirectory]()
     str_hashes, missing_deps, unreadable_deps, dep_entries = worker.hash_dependencies(
         pending_deps, store, state_db, hashed_dirs=hashed_dirs
     )
     if file_hash_entries is not None:
         file_hash_entries.extend(dep_entries)
     dep_hashes = _to_identity_keyed(str_hashes)
+    if restored is not None and hashed_dirs is not None:
+        for ref in pending_deps.values():
+            on_disk = dep_hashes.get(ref.identity)
+            if on_disk is None or not types.is_dir_hash(on_disk):
+                continue
+            after = _restored_directory_hash(ref, store, hashed_dirs[on_disk["hash"]], restored)
+            if after is not None:
+                dep_hashes[ref.identity] = after
     for ref in deps.values():
         if ref.identity in known:
             dep_hashes[ref.identity] = known[ref.identity]
@@ -380,8 +493,9 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
             ref = next(ref for ref in deps.values() if types.identity_key(ref.identity) == dep_key)
             tracked_hash = None
             if tracked_files is not None and tracked_trie is not None:
-                # By its path, else through the symlinks on it, as the restore that brings the
-                # tracked file back is found (``engine.graph.tracked_overlap``)
+                # By its path, else through the symlinks on it (``storage.path_forms``), as the
+                # dependency check counts the restored path present
+                # (``engine.graph.get_runnable_stages``' ``restored_tracked``)
                 dep_path = project.normalize_path(store.checkout(ref))
                 for form in path_forms.forms(dep_path):
                     tracked_hash = find_tracked_hash(
@@ -438,7 +552,7 @@ class WorkspaceObserver:
         tracked_trie: pygtrie.Trie[str] | None = None,
         file_hash_entries: list[FileHashEntry] | None = None,
         unreadable_listings: Mapping[ArtifactIdentity, str] | None = None,
-        assume_restored: Collection[ArtifactIdentity] = (),
+        restored: RestoredTracked | None = None,
         read_remote: Callable[[skip.DecisionStage, str], skip.RowFound | run_cache.RowMiss | None]
         | None = None,
         claims: ownership.StageClaims | None = None,
@@ -457,7 +571,7 @@ class WorkspaceObserver:
         self.tracked_trie: pygtrie.Trie[str] | None = tracked_trie
         self.file_hash_entries: list[FileHashEntry] | None = file_hash_entries
         self.unreadable_listings: Mapping[ArtifactIdentity, str] | None = unreadable_listings
-        self.assume_restored: Collection[ArtifactIdentity] = assume_restored
+        self.restored: RestoredTracked | None = restored
         self.read_remote: (
             Callable[[skip.DecisionStage, str], skip.RowFound | run_cache.RowMiss | None] | None
         ) = read_remote
@@ -471,12 +585,6 @@ class WorkspaceObserver:
     ) -> DependencyHashes:
         recorded = lock_data["dep_hashes"] if lock_data is not None else None
         known = dict(self.known)
-        if recorded is not None:
-            known.update(
-                (identity, recorded[identity])
-                for identity in self.assume_restored
-                if identity in recorded
-            )
         deps = stage.deps
         if waiting:
             # A producer with no lock still owns its dependency: its consumer waits rather
@@ -497,6 +605,7 @@ class WorkspaceObserver:
             allow_missing=self.allow_missing,
             tracked_files=self.tracked_files,
             tracked_trie=self.tracked_trie,
+            restored=self.restored,
             file_hash_entries=self.file_hash_entries,
             hashed_dirs=self.hashed_dirs,
         )
@@ -520,12 +629,12 @@ class WorkspaceObserver:
             ]
         return DependencyHashes(hashes, missing, hashed.unreadable)
 
-    def restart_refusal(self, stage: skip.DecisionStage, lock_data: LockData) -> str | None:
-        if not lock.may_hold_restart_proofs(lock_data, stage.outs):
-            return None
-        stage_lock = _current_stage_lock(stage.name, self.state_dir)
-        restarted = lock.restart_proofs(stage_lock, lock_data, stage.outs)
-        return lock.restarted_reason(stage_lock, restarted) if restarted else None
+    def restart_refusal(
+        self, name: str, outs: Sequence[types.ArtifactRef], lock_data: LockData
+    ) -> str | None:
+        return lock.current_lock_restart_reason(
+            lock.get_stages_dir(self.state_dir), name, outs, lock_data
+        )
 
     def unavailable_reads(self, lock_data: LockData) -> UnavailableReads | None:
         return reads.lock_unavailable(lock_data, self.store.cache_dir)
