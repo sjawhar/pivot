@@ -29,11 +29,6 @@ logger = logging.getLogger(__name__)
 STREAM_CHUNK_SIZE = 8 * 1024 * 1024  # 8MB chunks for streaming
 STREAM_READ_TIMEOUT = 60  # Seconds to wait for each chunk read
 
-# Cached S3 config to avoid re-parsing config on every call.
-# Safe without locking - asyncio is single-threaded, worst case race just
-# creates duplicate config (harmless).
-_cached_s3_config: AioConfig | None = None
-
 
 class _MultipartPart(TypedDict):
     """Part info for S3 multipart upload."""
@@ -43,17 +38,15 @@ class _MultipartPart(TypedDict):
 
 
 def _get_s3_config() -> AioConfig:
-    """Get standard S3 client config with retries and timeouts (cached)."""
-    global _cached_s3_config
-    if _cached_s3_config is None:
-        from aiobotocore.config import AioConfig
+    """S3 client config with the current project's retries and connect timeout, read anew for
+    each client: one process can read several projects (``pivot.api``) or reload its config."""
+    from aiobotocore.config import AioConfig
 
-        _cached_s3_config = AioConfig(
-            retries={"max_attempts": config.get_remote_retries()},
-            connect_timeout=config.get_remote_connect_timeout(),
-            read_timeout=STREAM_READ_TIMEOUT,
-        )
-    return _cached_s3_config
+    return AioConfig(
+        retries={"max_attempts": config.get_remote_retries()},
+        connect_timeout=config.get_remote_connect_timeout(),
+        read_timeout=STREAM_READ_TIMEOUT,
+    )
 
 
 def _error_code(e: ClientError) -> str | None:

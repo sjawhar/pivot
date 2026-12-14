@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from pivot import cli, exceptions
-from pivot.remote import protocol, run_cache, storage
+from pivot.remote import protocol, run_cache
 from tests import conftest, helpers
 from tests.cli import test_shared_run_cache as shared
 from tests.remote import test_remote_run_cache as restores
@@ -284,10 +284,6 @@ def test_repro_push_to_an_unreachable_remote_names_each_failed_push(
     once-per-run rule is for row reads alone), and the command exits 1."""
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    # The pushes run in this process, whose S3 client settings an earlier test may have built
-    # (``storage._get_s3_config`` keeps them for the process): this run builds its own from the
-    # project's `remote.retries: 0`, as a `pivot repro` process does
-    monkeypatch.setattr(storage, "_cached_s3_config", None)
     log = tmp_path / "stage-runs.log"
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
         restores._chain_project(root, log, url)

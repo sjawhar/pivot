@@ -17,3 +17,6 @@ https://github.com/sjawhar/pivot/releases
 - Keep deferred TUI header title updates within the App and Header pump lifetimes,
   including initial callbacks during partial Header removal. A missing title
   in a live, attached Header still reports its error.
+- Each S3 client takes the current project's `remote.retries` and `remote.connect_timeout`, so
+  a `pivot.api` call that reads another project in the same process, and a watch run after a
+  config reload, no longer use the settings of the first project read.

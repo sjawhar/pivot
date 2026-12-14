@@ -57,7 +57,7 @@ import yaml
 from gcloud.aio import storage as gcloud_storage
 
 import pivot
-from pivot import cli, config, discovery, exceptions, loaders, run_history, skip, types
+from pivot import api, cli, config, discovery, exceptions, loaders, run_history, skip, types
 from pivot.engine import engine as engine_mod
 from pivot.engine import sources
 from pivot.engine.types import EngineState
@@ -1981,10 +1981,6 @@ def test_no_stage_started_after_the_remote_is_found_unreachable_reads_it(
     url = "s3://unreachable-bucket/cache"
     marks = tmp_path / "marks"
     marks.mkdir()
-    # The settles read rows in this process, whose S3 client settings an earlier test may have
-    # built (``storage._get_s3_config`` keeps them for the process): this run builds its own from
-    # the project's `remote.retries: 0`, as a `pivot repro` process does
-    monkeypatch.setattr(storage, "_cached_s3_config", None)
 
     with (
         _resetting_server() as (endpoint, requests),
@@ -2096,10 +2092,6 @@ def test_a_dispatched_stage_waiting_for_a_lock_reads_no_row_after_the_finding(
     marks.mkdir()
     second_dispatched = threading.Event()
 
-    # The settles read rows in this process, whose S3 client settings an earlier test may have
-    # built (``storage._get_s3_config`` keeps them for the process): this run builds its own from
-    # the project's `remote.retries: 0`, as a `pivot repro` process does
-    monkeypatch.setattr(storage, "_cached_s3_config", None)
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
         service = artifact_lock.LocalFlockLockService(root / ".pivot" / "locks")
         # The second settle acquires its two output locks in key order: it holds "ready" and
@@ -2183,10 +2175,6 @@ async def test_a_second_run_of_one_engine_reads_the_remote_again(
     """A failed read in one run does not prevent a different stage from reading in the next."""
     url = "s3://unreachable-bucket/cache"
     log = tmp_path / "stage-runs.log"
-    # The settles read rows in this process, whose S3 client settings an earlier test may have
-    # built (``storage._get_s3_config`` keeps them for the process): these runs build their own
-    # from the project's `remote.retries: 0`, as a `pivot repro` process does
-    monkeypatch.setattr(storage, "_cached_s3_config", None)
     with (
         _resetting_server() as (endpoint, requests),
         conftest.isolated_pivot_dir(runner, tmp_path) as root,
@@ -2214,6 +2202,42 @@ async def test_a_second_run_of_one_engine_reads_the_remote_again(
 
     assert shared._ran(log) == ["p/first", "p/second"], "both stages ran in the same engine"
     assert set(requests) == expected, requests
+
+
+def test_each_project_scope_reads_rows_with_its_own_remote_retries(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two projects read in one process, each inside ``api.project_scope`` as ``pivot.api``
+    reads a project: A with ``remote.retries: 1``, then B with ``remote.retries: 0``. A row
+    read's S3 client takes the retries of the project read at that moment. Every connection is
+    reset (``_resetting_server``), so botocore sends A's get twice and B's once, and aiohttp sends
+    each of those once more: four request lines for A, then two more for B. Both phases are
+    asserted, so S3 settings this process built before the test cannot pass it."""
+    roots = dict[int, pathlib.Path]()
+    for retries in (1, 0):
+        root = tmp_path / f"retries-{retries}"
+        (root / ".pivot").mkdir(parents=True)
+        (root / ".pivot" / "config.yaml").write_text(
+            yaml.safe_dump({"remote": {"retries": retries}})
+        )
+        roots[retries] = root
+    remote = storage.S3Remote("s3://reset-bucket/cache/")
+    row = f"GET /reset-bucket/{keys.run_cache_key('cache/', _STAGE, '0' * 64)} HTTP/1.1"
+    seen = list[int]()
+    with _resetting_server() as (endpoint, requests):
+        for name, value in {"AWS_ENDPOINT_URL": endpoint, **_AWS_KEYS}.items():
+            monkeypatch.setenv(name, value)
+        for retries in (1, 0):
+            with (
+                api.project_scope(roots[retries]),
+                pytest.raises(exceptions.RemoteUnreachableError, match="^Cannot reach S3 to read "),
+            ):
+                asyncio.run(remote.get_run_cache_entry(_STAGE, "0" * 64))
+            seen.append(len(requests))
+
+    assert seen[0] == 4, f"retries 1 sends the get twice, each twice: {requests}"
+    assert seen[1] - seen[0] == 2, f"retries 0 sends the get once, twice: {requests}"
+    assert set(requests) == {row}, requests
 
 
 @contextlib.contextmanager
@@ -2260,7 +2284,6 @@ def test_a_remote_that_never_answers_a_row_read_is_unreachable(
     0, and one row read took 717 s at the default 10). The read timeout is cut to 1 s here."""
     monkeypatch.setattr(gcs, "STREAM_READ_TIMEOUT", 1)
     monkeypatch.setattr(storage, "STREAM_READ_TIMEOUT", 1)
-    monkeypatch.setattr(storage, "_cached_s3_config", None)
     mocker.patch.object(config, "get_remote_retries", return_value=0)
     clone = _clone(tmp_path / "project")
     outs = _info(clone)["outs"]
