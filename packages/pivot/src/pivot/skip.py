@@ -219,24 +219,25 @@ def _decision(  # noqa: PLR0913 - keep the outcome and its explanation consisten
     )
 
 
-def decide(
-    stage: DecisionStage,
-    lock_data: LockData | None,
-    observer: Observer,
-    *,
-    force: bool,
-    waits_on: Sequence[str] = (),
-) -> Decision:
-    """Decide one stage: validate inputs, compare its lock, then try local and remote rows."""
+def effective_params(stage: DecisionStage, *, force: bool) -> dict[str, Any] | Decision:
+    """The stage's effective params, the first step of ``decide``, or ``decide``'s cannot_run
+    decision where they do not validate. They come from the stage's definition and params.yaml
+    alone, so a caller that decides under artifact locks takes them before it locks
+    (``settle.settle_stage``), and params refused there make no lock file.
+
+    Raises:
+        PipelineConfigError: The params are nested too deep to serialize, or a secret in them is
+            nested too deep to hash (``parameters.encode_params``).
+    """
     # These modules reach skip through their own imports; loading them here also keeps the
     # CLI's import of the lock comparison independent of the executor and remote clients, and
     # keeps pydantic out of each process that imports the fingerprint, which imports this module.
     import pydantic
 
-    from pivot import display, parameters, run_history
+    from pivot import display, parameters
 
     try:
-        params = parameters.get_effective_params(stage.params_instance, stage.name, stage.overrides)
+        return parameters.get_effective_params(stage.params_instance, stage.name, stage.overrides)
     except pydantic.ValidationError as error:
         assert stage.params_instance is not None, "only params validation raises here"
         return _decision(
@@ -253,6 +254,23 @@ def decide(
             params=None,
             dep_hashes={},
         )
+
+
+def decide(
+    stage: DecisionStage,
+    lock_data: LockData | None,
+    observer: Observer,
+    *,
+    force: bool,
+    waits_on: Sequence[str] = (),
+) -> Decision:
+    """Decide one stage: validate inputs, compare its lock, then try local and remote rows."""
+    # Loaded here, as ``effective_params`` loads its modules
+    from pivot import display, run_history
+
+    params = effective_params(stage, force=force)
+    if isinstance(params, Decision):
+        return params
 
     hashed = observer.dependency_hashes(stage, lock_data, waiting=bool(waits_on))
     hashes = hashed.hashes

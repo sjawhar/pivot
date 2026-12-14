@@ -857,9 +857,11 @@ The coordinator settles each ready stage before dispatching it to a worker
 function as predictions. Its six outcomes and tier order are described under
 [The skip decision](../concepts/caching.md#the-skip-decision).
 
-The settle computes the effective source fingerprint before taking artifact
-locks. It then holds those locks while reading the lock file, hashing inputs,
-deciding and applying a cached result.
+The settle computes the effective source fingerprint and the stage's effective
+params (`skip.effective_params`) before taking artifact locks. Params nested too
+deep refuse there, and params that do not validate fail the stage, so neither
+makes a lock file. The settle then holds the locks while reading the lock file,
+hashing inputs, deciding and applying a cached result.
 
 1. Take READ artifact locks on dependencies and outputs, then read the stage's
    lock and decide from the effective fingerprint, params and workspace inputs.

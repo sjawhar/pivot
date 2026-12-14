@@ -3441,7 +3441,7 @@ async def test_a_settle_error_fails_its_stage_and_no_other(
 
     assert other_entered.is_set()
     assert _helper_statuses(results) == {
-        _HELPER_FIRST: (StageStatus.FAILED, "Error: Unexpected RuntimeError: settle broke"),
+        _HELPER_FIRST: (StageStatus.FAILED, "Unexpected RuntimeError: settle broke"),
         _HELPER_OTHER: (StageStatus.RAN, "worker completed"),
     }
     assert results[_HELPER_FIRST].get("outcome") == "cannot_run"

@@ -21,7 +21,7 @@ from conftest import isolated_pivot_dir
 from pivot import cli, compose, import_artifact, project, types, yaml_config
 from pivot import status as status_mod
 from pivot.cli import console
-from pivot.storage import cache, track
+from pivot.storage import cache, state, track
 from pivot.types import RemoteSyncInfo
 from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support
 
@@ -2076,7 +2076,12 @@ def _helper_deep_status_lock(
     root: pathlib.Path,
     depth: int,
     key: str,
+    *,
+    local_row: bool = True,
 ) -> None:
+    """Commit the stage, then nest its lock's param ``key`` ``depth`` lists deep. The commit
+    files a local run-cache row at the current params' key, which restores the stage once its
+    lock does not match; without ``local_row`` that row is deleted."""
     monkeypatch.setattr(project, "_project_root_cache", None)
     (root / ".pivot").mkdir(exist_ok=True)
     (root / "pipeline.py").write_text(_DEEP_LOCK_PIPELINE)
@@ -2085,6 +2090,14 @@ def _helper_deep_status_lock(
     output.write_text("ok")
     committed = runner.invoke(cli.cli, ["--quiet", "commit"])
     assert committed.exit_code == 0, committed.output
+    if not local_row:
+        with state.StateDB(root / ".pivot") as db:
+            ((name, _),) = db.list_run_cache_rows()
+            stage_name, _, input_hash = name.rpartition(":")
+            db.apply_deferred_writes(
+                stage_name, types.DeferredWrites(run_cache_delete_input_hashes=[input_hash])
+            )
+            assert db.list_run_cache_rows() == []
     lock_path = root / ".pivot" / "stages" / "p" / "s.lock"
     document = yaml.safe_load(lock_path.read_text())
     del document["params"]
@@ -2110,11 +2123,15 @@ def test_status_explain_json_deep_removed_param_refuses_naming_stage_and_key(
     assert _helper_status_snapshot(root) == before
 
 
-def test_status_json_deep_lock_under_safeloader_keeps_malformed_lock_outcome(
+def test_status_json_deep_lock_under_safeloader_is_cached_from_the_local_row(
     runner: click.testing.CliRunner,
     git_repo: tuple[pathlib.Path, object],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """A lock too deep to parse is no lock: the commit's local row at the current key restores
+    the stage. With no row, the stage is stale for no previous run
+    (``test_status_json_dual_state_dir_deep_lock_under_safeloader_keeps_malformed_lock_outcome``,
+    whose state directory holds no row)."""
     root, _ = git_repo
     monkeypatch.chdir(root)
     _helper_deep_status_lock(runner, monkeypatch, root, 1, "x")
@@ -2129,9 +2146,9 @@ def test_status_json_deep_lock_under_safeloader_keeps_malformed_lock_outcome(
     assert result.exit_code == 0, result.stderr
     assert result.stderr == f"Failed to parse lock file {lock_path}: YAML is nested too deep\n"
     stages = json.loads(result.stdout)["stages"]
-    assert [(stage["name"], stage["status"], stage["reason"]) for stage in stages] == [
-        ("p/s", "stale", "No previous run")
-    ]
+    assert [
+        (stage["name"], stage["status"], stage["outcome"], stage["reason"]) for stage in stages
+    ] == [("p/s", "cached", "run_cache", "local run cache")]
     deep_input_support.assert_no_generic_report(result.output)
     assert lock_path.read_bytes() == content
     assert _helper_status_snapshot(root) == before
@@ -2169,11 +2186,36 @@ def test_status_json_dual_state_dir_deep_lock_under_safeloader_keeps_malformed_l
     assert _helper_status_snapshot(root) == before
 
 
+@pytest.mark.parametrize("option", [[], ["--json"]], ids=["plain", "json"])
+def test_status_deep_modified_lock_param_with_a_local_row_is_cached(
+    runner: click.testing.CliRunner,
+    git_repo: tuple[pathlib.Path, object],
+    monkeypatch: pytest.MonkeyPatch,
+    option: list[str],
+) -> None:
+    """A lock param nested too deep to compare does not match, and the commit's local row at the
+    current key restores the stage."""
+    root, _ = git_repo
+    monkeypatch.chdir(root)
+    _helper_deep_status_lock(runner, monkeypatch, root, 10005, "x")
+    before = _helper_status_snapshot(root)
+    result = runner.invoke(cli.cli, ["--quiet", "status", *option])
+    assert result.exit_code == 0, result.stderr
+    assert result.stderr == ""
+    if option == ["--json"]:
+        stages = json.loads(result.stdout)["stages"]
+        assert [(s["name"], s["status"], s["outcome"], s["reason"]) for s in stages] == [
+            ("p/s", "cached", "run_cache", "local run cache")
+        ]
+    deep_input_support.assert_no_generic_report(result.output)
+    assert _helper_status_snapshot(root) == before
+
+
 @pytest.mark.parametrize(
     ("option", "expected_exit"),
     [pytest.param([], 1, id="plain"), pytest.param(["--json"], 0, id="json")],
 )
-def test_status_plain_deep_modified_lock_param_marks_stage_stale(
+def test_status_deep_modified_lock_param_with_no_local_row_marks_stage_stale(
     runner: click.testing.CliRunner,
     git_repo: tuple[pathlib.Path, object],
     monkeypatch: pytest.MonkeyPatch,
@@ -2182,7 +2224,7 @@ def test_status_plain_deep_modified_lock_param_marks_stage_stale(
 ) -> None:
     root, _ = git_repo
     monkeypatch.chdir(root)
-    _helper_deep_status_lock(runner, monkeypatch, root, 10005, "x")
+    _helper_deep_status_lock(runner, monkeypatch, root, 10005, "x", local_row=False)
     before = _helper_status_snapshot(root)
     result = runner.invoke(cli.cli, ["--quiet", "status", *option])
     assert result.exit_code == expected_exit, result.stderr
@@ -2245,19 +2287,27 @@ def test_status_explain_json_keeps_stack_safe_removed_param(
     assert _helper_status_snapshot(root) == before
 
 
+@pytest.mark.parametrize(
+    ("local_row", "expected_exit"),
+    [pytest.param(True, 0, id="local-row"), pytest.param(False, 1, id="no-row")],
+)
 def test_status_plain_keeps_encoder_boundary(
     runner: click.testing.CliRunner,
     git_repo: tuple[pathlib.Path, object],
     monkeypatch: pytest.MonkeyPatch,
+    local_row: bool,
+    expected_exit: int,
 ) -> None:
+    """A lock param just inside the encoder's limit is compared and does not match: the stage is
+    cached from the commit's local row at the current key, and stale with no row."""
     root, _ = git_repo
     monkeypatch.chdir(root)
     # CPython 3.13 C JSON encoder limit is 10 * sys.getrecursionlimit() (measured base max 9983
     # direct at stack 31, 9995 standalone CLI); margin 50 covers Click/CliRunner/status frames.
     depth = 10 * sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 50
-    _helper_deep_status_lock(runner, monkeypatch, root, depth, "x")
+    _helper_deep_status_lock(runner, monkeypatch, root, depth, "x", local_row=local_row)
     result = runner.invoke(cli.cli, ["--quiet", "status"])
-    assert (result.exit_code, result.stdout, result.stderr) == (1, "", "")
+    assert (result.exit_code, result.stdout, result.stderr) == (expected_exit, "", "")
 
 
 def test_console_explanation_keeps_repr_boundary() -> None:

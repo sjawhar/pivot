@@ -77,8 +77,10 @@ def settle_stage(
 ) -> Settled:
     """Decide ``stage_name`` and do what the decision says, in the coordinator's process.
 
-    Under READ on its dependencies and outputs the settle reads the stage's lock and decides it.
-    A skip records the stage's membership (``worker.record_membership``, not under
+    The params come first, before any artifact lock (``skip.effective_params``): params nested
+    too deep raise, and params that do not validate fail the stage (cannot_run), with no lock
+    file made. Under READ on its dependencies and outputs the settle reads the stage's lock and
+    decides it. A skip records the stage's membership (``worker.record_membership``, not under
     ``--no-commit``) and caches it; a stage that cannot run fails. For a restore, a run-cache row
     or a run, it lets READ go, takes READ on the dependencies and WRITE on the outputs, reads the
     lock again and decides again, since another process may have written in between: a restore
@@ -277,6 +279,9 @@ class _Settle(NamedTuple):
         return state.open_readonly(self.state_dir, create=False)
 
     def settle(self, on_lock_status: artifact_lock.StatusCallback | None) -> Settled:
+        params = skip.effective_params(self.stage, force=self.info["force"])
+        if isinstance(params, skip.Decision):
+            return self._settled(params, self._result(params, StageStatus.FAILED, DeferredWrites()))
         with (
             self._locked(artifact_lock.LockMode.READ, on_lock_status),
             self._state_db() as state_db,

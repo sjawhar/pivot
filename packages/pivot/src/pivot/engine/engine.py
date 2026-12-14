@@ -3079,9 +3079,9 @@ class Engine:
         result takes (``_complete_stage``), and a stage that must run goes to a worker with its
         artifact locks held (``_dispatch``). A stage that finished meanwhile keeps its result.
 
-        An error of this task before a worker took the stage fails its stage alone, with
-        ``Error: <message>``, and no sibling is cancelled. Once a worker took it (the run's record
-        of its call, ``_submitted``), the handle is the call's, also when the stage's
+        An error of this task before a worker took the stage fails its stage alone, with the
+        error's text as its reason, and no sibling is cancelled. Once a worker took it (the run's
+        record of its call, ``_submitted``), the handle is the call's, also when the stage's
         announcement is cancelled or fails: an error then ends the run, whose cleanup stops the
         workers before it lets their artifact locks go. Whatever happens, a handle no worker took
         is let go, the stage stops counting as settling, and the main loop's wait is woken
@@ -3140,9 +3140,10 @@ class Engine:
 
     async def _fail_stage(self, stage_name: str, error: Exception, scope: _RunScope) -> None:
         """Fail ``stage_name``, which has no result yet, for an error of its settle or of its
-        result's path: FAILED, outcome ``cannot_run``, reason ``Error: <message>``, through the
-        path every result takes, and fail-fast after it. One line names the stage and why;
-        --verbose shows the traceback."""
+        result's path: FAILED, outcome ``cannot_run``, and as its reason the error's text
+        (``exceptions.describe_error``), the one the line naming the stage gives, through the path
+        every result takes, and fail-fast after it. One line names the stage and why; --verbose
+        shows the traceback."""
         message = exceptions.describe_error(error)
         _logger.error("Stage %s failed: %s", stage_name, message)
         _logger.debug("Traceback of stage %s's failure", stage_name, exc_info=error)
@@ -3152,7 +3153,7 @@ class Engine:
             stage_name,
             StageResult(
                 status=StageStatus.FAILED,
-                reason=display.compose("Error: {message}", message=message),
+                reason=message,
                 display_reason="",
                 outcome="cannot_run",
                 run_key=None,

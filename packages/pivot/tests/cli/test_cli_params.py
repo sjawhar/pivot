@@ -1192,9 +1192,7 @@ def test_deep_secret_repro_refuses_without_leaking_secret(
     args: list[str],
     force: list[str],
 ) -> None:
-    refusal = (
-        "Pivot cannot send a value the stage carries to the worker: it is nested too deep to pickle"
-    )
+    refusal = "Secret parameter for stage 'p/s' is nested too deep to hash"
     monkeypatch.setenv("PIVOT_SECRET_KEY", "ab" * 32)
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         (cwd / "pipeline.py").write_text(
@@ -1229,16 +1227,13 @@ def test_deep_secret_repro_refuses_without_leaking_secret(
         pytest.param(["--quiet", "repro", "--json"], id="json"),
     ],
 )
-def test_repro_deep_param_refuses_sending_naming_stage(
+def test_repro_deep_param_refuses_in_the_decision_naming_stage(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path, args: list[str], force: list[str]
 ) -> None:
-    refusal = (
-        "Pivot cannot send a value the stage carries to the worker: it is nested too deep to pickle"
-    )
+    refusal = "Parameters for stage 'p/s' are nested too deep to serialize"
     with isolated_pivot_dir(runner, tmp_path) as cwd:
-        # 10,005 exceeds the base send-pickle boundary (4,989/4,990 under pytest): the base fails
-        # in the send, `Unexpected PicklingError: Could not pickle the task to send it to the
-        # workers.`, before W08's parameter serialization.
+        # 10,005 also exceeds the send's pickle limit (4,989/4,990 under pytest), but the decision
+        # serializes the params first, before any artifact lock, and refuses them.
         (cwd / "pipeline.py").write_text(_DEEP_PARAMS_PIPELINE.replace("VALUE", "deep(10005)"))
         before = _helper_project_files(cwd)
         result = runner.invoke(cli.cli, [*args, *force])
@@ -1259,10 +1254,135 @@ def test_repro_deep_param_refuses_sending_naming_stage(
         assert _helper_project_files(cwd) == before
 
 
+_SEND_REFUSAL = (
+    "Pivot cannot send a value the stage carries to the worker: it is nested too deep to pickle"
+)
+_SECRET_KEY = "ab" * 32
+
+
+def _helper_send_only_depth() -> int:
+    """A depth past the send's pickle limit and within the hash's: the send pickles a nested list
+    with two C frames a level (4,989 levels at stack 32), the hash encodes it with one (9,977).
+    Halfway between them; each test checks both bounds."""
+    stack = recursion_support._helper_stack_depth()
+    return ((10_000 - stack) // 2 + 10_000 - stack) // 2
+
+
+def _helper_send_only_pipeline(depth: int) -> str:
+    return _DEEP_PARAMS_PIPELINE.replace("data: Any = None", "data: pydantic.Secret[Any]").replace(
+        "VALUE", f"pydantic.Secret(deep({depth}))"
+    )
+
+
+def _helper_assert_hashed(shown_stdout: str, depth: int) -> None:
+    """``params show --json`` gave the secret's digest: the decision's hash takes ``depth``."""
+    digest = hmac.new(
+        bytes.fromhex(_SECRET_KEY),
+        ("[" * depth + '"private-leaf"' + "]" * depth).encode(),
+        hashlib.sha256,
+    ).hexdigest()[:16]
+    assert json.loads(shown_stdout) == {"p/s": {"data": f"hmac:{digest}"}}, depth
+
+
+def _helper_assert_only_lock_files_made(before: dict[str, bytes], after: dict[str, bytes]) -> None:
+    """Every project file is as it was, but for new empty files under ``.pivot/locks/``.
+
+    A stage the decision runs is sent with its artifact locks held: the settle takes READ and
+    then WRITE locks before the send, and each lock makes an empty flock file under
+    ``<state dir>/locks/``, which Pivot never deletes (``storage/AGENTS.md``)."""
+    made = {path: data for path, data in after.items() if path not in before}
+    assert all(path.startswith(".pivot/locks/") and data == b"" for path, data in made.items()), (
+        made
+    )
+    assert {path: data for path, data in after.items() if path in before} == before
+
+
+@pytest.mark.parametrize("force", [[], ["--force"]], ids=["normal", "force"])
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(["repro"], id="plain"),
+        pytest.param(["--quiet", "repro", "--json"], id="json"),
+    ],
+)
+def test_repro_secret_the_decision_hashes_but_too_deep_to_send_refuses_sending_naming_stage(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    args: list[str],
+    force: list[str],
+) -> None:
+    """A secret nested past the send's pickle limit but within the hash's passes the decision,
+    which records only its digest, and is refused where the coordinator sends the stage to a
+    worker, naming the stage, with no leak of the value. The only new files are the artifact
+    locks' (``_helper_assert_only_lock_files_made``)."""
+    depth = _helper_send_only_depth()
+    monkeypatch.setenv("PIVOT_SECRET_KEY", _SECRET_KEY)
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        (cwd / "pipeline.py").write_text(_helper_send_only_pipeline(depth))
+        shown = runner.invoke(cli.cli, ["--quiet", "params", "show", "--json"])
+        assert shown.exit_code == 0, f"The hash must take depth {depth}: {shown.output}"
+        _helper_assert_hashed(shown.stdout, depth)
+        before = _helper_project_files(cwd)
+        result = runner.invoke(cli.cli, [*args, *force])
+        assert result.exit_code == 1, result.output
+        deep_input_support.assert_no_generic_report(result.output)
+        if "--json" in args:
+            events = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+            completed = {
+                event["stage"]: event for event in events if event["type"] == "stage_complete"
+            }
+            assert completed["p/s"]["status"] == "failed"
+            assert completed["p/s"]["reason"] == _SEND_REFUSAL, f"Depth {depth} must fail the send"
+        else:
+            assert result.output.splitlines().count(f"Stage p/s failed: {_SEND_REFUSAL}") == 1, (
+                f"Depth {depth} must fail the send: {result.output}"
+            )
+        assert "nested too deep to hash" not in result.output
+        assert "Unexpected PicklingError" not in result.output
+        assert "private-leaf" not in result.output
+        _helper_assert_only_lock_files_made(before, _helper_project_files(cwd))
+
+
+def test_repro_secret_too_deep_to_send_verbose_keeps_named_line_and_engine_traceback(
+    tmp_path: pathlib.Path,
+) -> None:
+    """`--verbose` keeps the engine's traceback of the send's refusal beside the line that names
+    the stage, in the installed CLI. The only new files are the artifact locks'
+    (``_helper_assert_only_lock_files_made``)."""
+    depth = _helper_send_only_depth()
+    root = tmp_path / "project"
+    home = tmp_path / "home"
+    root.mkdir()
+    home.mkdir()
+    key = {"PIVOT_SECRET_KEY": _SECRET_KEY}
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    assert helpers.run_pivot(root, home, "init").returncode == 0
+    (root / "pipeline.py").write_text(_helper_send_only_pipeline(depth))
+    shown = helpers.run_pivot(root, home, "--quiet", "params", "show", "--json", extra_env=key)
+    assert shown.returncode == 0, f"The hash must take depth {depth}: {shown.stderr}"
+    _helper_assert_hashed(shown.stdout, depth)
+    before = _helper_project_files(root)
+
+    result = helpers.run_pivot(root, home, "--verbose", "repro", extra_env=key)
+
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, output
+    assert output.splitlines().count(f"Stage p/s failed: {_SEND_REFUSAL}") == 1, (
+        f"Depth {depth} must fail the send: {output}"
+    )
+    assert "Traceback (most recent call last)" in output, output
+    assert "Unexpected PicklingError" not in output, output
+    assert "nested too deep to hash" not in output
+    assert "private-leaf" not in output
+    _helper_assert_only_lock_files_made(before, _helper_project_files(root))
+
+
 def test_repro_deep_param_verbose_keeps_named_line_and_engine_traceback(
     tmp_path: pathlib.Path,
 ) -> None:
-    """`--verbose` keeps the engine's traceback of a stage failure beside W37's named line."""
+    """`--verbose` keeps the engine's traceback of a stage failure beside the line that names the
+    stage and the decision's refusal."""
     root = tmp_path / "project"
     home = tmp_path / "home"
     root.mkdir()
@@ -1278,8 +1398,7 @@ def test_repro_deep_param_verbose_keeps_named_line_and_engine_traceback(
     assert result.returncode == 1, output
     assert (
         output.splitlines().count(
-            "Stage p/s failed: Pivot cannot send a value the stage carries to the worker: "
-            + "it is nested too deep to pickle"
+            "Stage p/s failed: Parameters for stage 'p/s' are nested too deep to serialize"
         )
         == 1
     ), output

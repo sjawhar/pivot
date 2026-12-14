@@ -68,9 +68,11 @@ def load_params_yaml(
 
     With ``validate_values`` False, a value that the params class of one of the pipeline's own
     stages (a variant included) rejects is returned as written, for that stage's decision to
-    refuse (``skip.decide``). Every other check stays. The values a template or an instance
-    reads are still checked, whether or not a run has added the instance: a run loads this file
-    before it adds any instance, so every instance key is checked as that run sees it.
+    refuse (``skip.decide``). Every other check stays, and a rejected value whose annotation or
+    value is nested too deep to describe still refuses here, naming its key, as it does with
+    values validated. The values a template or an instance reads are still checked, whether or
+    not a run has added the instance: a run loads this file before it adds any instance, so
+    every instance key is checked as that run sees it.
 
     Raises:
         ParamsError: The file cannot be read or parsed, or its root is not a mapping.
@@ -179,9 +181,11 @@ def _override_errors(
     ``_merge_overrides`` finds them, so values are then checked with ``extra="ignore"``. When
     that check passes, the walk saw every mapping's model, so it saw every unknown key.
 
-    With ``validate_values`` False that last check is left out, so no value is refused: the
-    walk's findings, unknown keys and fields set twice, are all that is returned. An unknown key
-    inside a value that check would refuse may then go unseen, as it does beside the refusal.
+    With ``validate_values`` False no message of that check is returned, so no value is refused:
+    the walk's findings, unknown keys and fields set twice, are all that is returned. Each error
+    is still described, so one nested too deep to describe raises its refusal, which comes before
+    any unknown key, as with ``validate_values``. An unknown key inside a value that check would
+    refuse may go unseen, as it does beside the refusal.
     """
     if not any(key in overrides for key in _override_keys(stage_name)):
         return []
@@ -200,22 +204,17 @@ def _override_errors(
     if set_twice:
         return set_twice
     found = list[tuple[str, str]]()
-    if validate_values:
-        try:
-            _ = params_cls.model_validate(data, by_alias=True, by_name=True, extra="ignore")
-        except pydantic.ValidationError as exc:
-            for error in exc.errors():
-                loc = error["loc"]
-                key = _override_key(params_cls, stage_name, loc[0] if loc else None, overrides)
-                found.append(
-                    (
-                        key,
-                        f"params.yaml key '{key}': "
-                        + _describe_error(
-                            params_cls, error, stage_name=stage_name, override_key=key
-                        ),
-                    )
-                )
+    try:
+        _ = params_cls.model_validate(data, by_alias=True, by_name=True, extra="ignore")
+    except pydantic.ValidationError as exc:
+        for error in exc.errors():
+            loc = error["loc"]
+            key = _override_key(params_cls, stage_name, loc[0] if loc else None, overrides)
+            message = f"params.yaml key '{key}': " + _describe_error(
+                params_cls, error, stage_name=stage_name, override_key=key
+            )
+            if validate_values:
+                found.append((key, message))
     found.extend(
         (key, _unknown_field_message(key, path, owner))
         for key, path, owner in unknown

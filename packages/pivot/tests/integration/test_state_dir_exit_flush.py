@@ -577,6 +577,8 @@ async def _helper_wait_for_engine_event(
     version = 0
     socket_path = root / ".pivot" / "agent.sock"
     with anyio.fail_after(30):
+        # The path can exist after bind() but before listen().
+        await helpers.wait_for_socket(socket_path, timeout=30)
         async with await serve_test_support.Connection.open(socket_path) as connection:
             while True:
                 await connection.send(
@@ -821,10 +823,11 @@ async def _helper_reload_until_write_open_or_reloaded(
 ) -> str:
     version = 0
     completed_run: str | None = None
+    socket_path = root / "s1" / "agent.sock"
     with anyio.fail_after(30):
-        async with await serve_test_support.Connection.open(
-            root / "s1" / "agent.sock"
-        ) as connection:
+        # The path can exist after bind() but before listen().
+        await helpers.wait_for_socket(socket_path, timeout=30)
+        async with await serve_test_support.Connection.open(socket_path) as connection:
             startup_done = False
             while not startup_done:
                 version, events = await _helper_read_rpc_events(connection, run, version)

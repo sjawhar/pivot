@@ -24,6 +24,7 @@ from pivot.engine import agent_rpc, engine
 from pivot.remote import keys
 from pivot.storage import cache, lock, state
 from tests import helpers
+from tests.cli import test_cli_params as params_tests
 from tests.cli import test_shared_run_cache as shared
 from tests.remote import test_remote_run_cache as restores
 
@@ -73,8 +74,16 @@ class _Params(stage_def.StageParams):
     value: str = "a"
 
 
+class _DeepParams(stage_def.StageParams):
+    data: Any = None
+
+
 def _helper_value(params: _Params) -> str:
     return params.value
+
+
+def _helper_deep(params: _DeepParams) -> str:
+    return str(params.data)
 
 
 def _helper_read(raw: str) -> str:
@@ -110,6 +119,25 @@ def _helper_plan(params: _Params) -> Annotated[dict[str, str], compose.directory
 
 def _helper_hash_read(pin: str) -> str:
     return pivot.read_by_hash(pin.strip()).read_text()
+
+
+# Past pydantic's serialization depth: the decision refuses the params
+_TOO_DEEP_TO_SERIALIZE = 255
+# The deepest param the decision encodes
+_DEEPEST = _TOO_DEEP_TO_SERIALIZE - 1
+# Past the C JSON encoder's depth: the lock comparison cannot encode a locked value this deep
+_TOO_DEEP_TO_COMPARE = 10_005
+_DEEP_PARAMS_CODE = """\
+class _DeepParams(stage_def.StageParams):
+    data: Any = None
+
+
+def _nested(depth, leaf="private-leaf"):
+    value = leaf
+    for _ in range(depth):
+        value = [value]
+    return value
+"""
 
 
 def _home(root: pathlib.Path) -> pathlib.Path:
@@ -192,6 +220,20 @@ def _project(tmp_path: pathlib.Path, pipeline: str = "value") -> pathlib.Path:
             extra_code=params + '\n_UNSAFE = ["!"]\n',
         )
         helpers.ok(_cli(root, "config", "set", "core.unsafe_fingerprinting", "true"))
+    elif pipeline in ("deep", "deepest"):
+        value = (
+            f"_nested({_TOO_DEEP_TO_SERIALIZE})"
+            if pipeline == "deep"
+            else f"_nested({_DEEPEST}, 'a')"
+        )
+        helpers.create_pipeline_py(
+            [_helper_deep],
+            path=root,
+            extra_imports="from typing import Any",
+            names={"_helper_deep": "value"},
+            extra_code=_DEEP_PARAMS_CODE,
+            args={"value": {"params": f"_DeepParams(data={value})"}},
+        )
     else:
         assert pipeline == "value"
         helpers.create_pipeline_py(
@@ -283,13 +325,25 @@ def _text_rows(text: str) -> dict[str, Seen]:
     return rows
 
 
+def _assert_unshown(proc: subprocess.CompletedProcess[str], refusal: str) -> None:
+    """An ``--explain`` surface that refuses to show a param change too deep to show exits 1
+    with nothing on stdout and one error, which starts with ``refusal``: the stage and the key."""
+    assert (proc.returncode, proc.stdout) == (1, ""), proc.stderr
+    errors = [line for line in proc.stderr.splitlines() if line.startswith("Error: ")]
+    assert len(errors) == 1, proc.stderr
+    assert errors[0].startswith(f"Error: {refusal}"), proc.stderr
+
+
 def _prediction(
     root: pathlib.Path,
     *,
     targets: Sequence[str] = (),
     run_mode: bool = False,
     extra: tuple[str, ...] = (),
+    unshown: str | None = None,
 ) -> dict[str, dict[str, Seen]]:
+    """Every surface's prediction. With ``unshown``, each ``--explain`` surface must refuse to
+    show a change (``_assert_unshown``) and gives no prediction."""
     predicted = _Predicted(root)
     allow_missing = "--allow-missing" in extra
     force = "--force" in extra
@@ -308,8 +362,11 @@ def _prediction(
     if not run_mode and not force and not allow_missing:
         for surface, options in (("status", ()), ("status_explain", ("--explain",))):
             proc = _cli(root, "status", *targets, *options, "--json")
-            helpers.ok(proc)
             predicted.commands[surface] = proc
+            if options and unshown is not None:
+                _assert_unshown(proc, unshown)
+                continue
+            helpers.ok(proc)
             rows = {
                 row["name"]: row
                 for row in json.loads(proc.stdout)["stages"]
@@ -333,6 +390,9 @@ def _prediction(
     ):
         proc = _cli(root, command, *targets, *options, *extra)
         predicted.commands[surface] = proc
+        if options == ("--explain",) and unshown is not None:
+            _assert_unshown(proc, unshown)
+            continue
         # Missing dependencies and restart proofs are refused before dry-run rendering.
         if proc.returncode != 0:
             assert predicted["api"]
@@ -499,6 +559,34 @@ def _local_row_project(tmp_path: pathlib.Path, pipeline: str = "value") -> tuple
     return root, key
 
 
+def _drop_local_rows(root: pathlib.Path) -> None:
+    """Delete every local run-cache row, as the coordinator deletes one a run cannot reuse."""
+    with state.StateDB(root / ".pivot") as db:
+        for name, _ in db.list_run_cache_rows():
+            stage, _, input_hash = name.rpartition(":")
+            db.apply_deferred_writes(
+                stage, types.DeferredWrites(run_cache_delete_input_hashes=[input_hash])
+            )
+        assert db.list_run_cache_rows() == []
+
+
+def _deep_lock_param(root: pathlib.Path, stage: str, key: str, depth: int) -> None:
+    """Record param ``key`` in ``stage``'s lock as a list nested ``depth`` deep, built through
+    anchors so the YAML stays flat."""
+    path = root / f".pivot/stages/{stage}.lock"
+    document = yaml.safe_load(path.read_text())
+    del document["params"]
+    anchors = "_a0: &a0 [1]\n" + "".join(f"_a{i}: &a{i} [*a{i - 1}]\n" for i in range(1, depth))
+    path.write_text(anchors + yaml.safe_dump(document) + f"params:\n  {key}: *a{depth - 1}\n")
+
+
+def _deepest_leaf(root: pathlib.Path, leaf: str) -> None:
+    """Set the ``deepest`` pipeline's param in params.yaml to the same nesting with ``leaf`` at
+    its innermost level, written in flow style so no YAML dumper walks it."""
+    nested = "[" * _DEEPEST + json.dumps(leaf) + "]" * _DEEPEST
+    (root / "params.yaml").write_text(f"test/value:\n  data: {nested}\n")
+
+
 def test_a_matching_lock_with_every_output_on_disk_is_skip(tmp_path: pathlib.Path) -> None:
     root = _project(tmp_path)
     _seed(root)
@@ -617,6 +705,58 @@ def test_params_a_b_a_with_an_output_the_cache_lacks_is_run(
     predicted = _prediction(root)
     _outcome(predicted, {"test/value": "run"})
     assert_agree(predicted, _run(root))
+
+
+@pytest.mark.parametrize(
+    ("local_row", "outcome", "reason"),
+    [
+        pytest.param(True, "run_cache", "local run cache", id="local-row"),
+        pytest.param(False, "run", "Params changed", id="no-row"),
+    ],
+)
+def test_a_locked_param_too_deep_to_compare_is_changed(
+    tmp_path: pathlib.Path, local_row: bool, outcome: str, reason: str
+) -> None:
+    """A locked param nested past the C JSON encoder's depth cannot equal the current params, so
+    the lock does not match: the seed's local row at the current key restores the stage, and with
+    no row the stage runs. Each ``--explain`` surface refuses to show the change, naming the
+    stage and the key."""
+    root = _project(tmp_path)
+    _seed(root)
+    key = helpers.lock_run_key(root, "test/value")
+    if not local_row:
+        _drop_local_rows(root)
+    _deep_lock_param(root, "test/value", "value", _TOO_DEEP_TO_COMPARE)
+    predicted = _prediction(
+        root, unshown="Parameter 'value' of stage 'test/value' is nested too deep to "
+    )
+    _outcome(predicted, {"test/value": outcome})
+    _reason(predicted, "test/value", reason)
+    assert {rows["test/value"].run_key for rows in predicted.values()} == {key}
+    assert_agree(predicted, _run(root))
+
+
+def test_a_deepest_param_changed_only_at_its_innermost_level_runs_and_back_is_run_cache(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A param as deep as the decision encodes, changed only at its innermost value, gets another
+    run key: every surface runs the stage, with no restore. Changed back (a, b, a), every
+    surface restores it from the first run's local row, at the first run's key."""
+    root = _project(tmp_path, "deepest")
+    _seed(root)
+    key = helpers.lock_run_key(root, "test/value")
+    _deepest_leaf(root, "b")
+    changed = _prediction(root)
+    _outcome(changed, {"test/value": "run"})
+    _reason(changed, "test/value", "Params changed")
+    assert key not in {rows["test/value"].run_key for rows in changed.values()}
+    assert_agree(changed, _run(root))
+    _deepest_leaf(root, "a")
+    back = _prediction(root)
+    _outcome(back, {"test/value": "run_cache"})
+    _reason(back, "test/value", "local run cache")
+    assert {rows["test/value"].run_key for rows in back.values()} == {key}
+    assert_agree(back, _run(root))
 
 
 def _remote_project(
@@ -1016,6 +1156,35 @@ def test_params_that_do_not_validate_are_cannot_run(tmp_path: pathlib.Path) -> N
         "test/value",
         "Invalid params.yaml:\n" + parameters.describe_validation_error(_Params, invalid.value),
     )
+
+
+def test_params_too_deep_to_serialize_are_refused_before_any_write(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Params nested past pydantic's serialization depth: every surface names the stage
+    cannot_run with no run key, for the one refusal, and the run refuses it before it starts the
+    stage or writes a project file, its artifact locks' flock files included."""
+    refusal = "Parameters for stage 'test/value' are nested too deep to serialize"
+    root = _project(tmp_path, "deep")
+    predicted = _prediction(root)
+    _outcome(predicted, {"test/value": "cannot_run"})
+    for rows in predicted.values():
+        assert rows["test/value"].run_key is None
+    # A prediction's decision that raises is the walk's failed explanation (`status`)
+    _reason(predicted, "test/value", f"Error: {refusal}")
+    before = params_tests._helper_project_files(root)
+    ran = _run(root)
+    assert params_tests._helper_project_files(root) == before
+    assert_agree(predicted, ran)
+    assert isinstance(ran, _Ran)
+    assert [event for event in ran.events if event["type"] == "stage_start"] == []
+    (completed,) = [event for event in ran.events if event["type"] == "stage_complete"]
+    assert completed["reason"] == refusal
+    assert f"Stage test/value failed: {refusal}" in ran.stderr.splitlines(), ran.stderr
+    assert isinstance(predicted, _Predicted)
+    for proc in predicted.commands.values():
+        assert "private-leaf" not in proc.stdout + proc.stderr
+    assert "private-leaf" not in ran.stderr
 
 
 def test_a_restart_proof_is_cannot_run_and_refused_before_any_stage(
