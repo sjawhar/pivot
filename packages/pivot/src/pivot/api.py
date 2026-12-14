@@ -31,16 +31,18 @@ from __future__ import annotations
 
 import functools
 import sys
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from pivot import fingerprint, installed_distributions, registry
 from pivot import hooks as hooks_mod
 from pivot.config import io as config_io
+from pivot.config import models as config_models
 
 if TYPE_CHECKING:
     import contextlib
     import importlib.machinery
     import pathlib
+    from collections.abc import Collection
 
     from pivot import compose
 
@@ -179,20 +181,30 @@ def manifest_value(key: str, obj: Any) -> str | None:
     return fingerprint.manifest_value(key, obj)
 
 
-def distribution_key_values(name: str) -> list[str | None]:
+def distribution_key_values(
+    name: str, *, keyed_index_distributions: Collection[str] = ()
+) -> list[str | None]:
     """For each install of the distribution ``name`` (normalised as PEP 503 names it, as a
     ``dist:<name>`` key does) that lies in a library location on ``sys.path``, in the order
     ``sys.path`` finds them: the value of ``dist:<name>`` when a stage reaches that install
     alone, or None when Pivot gives that install no key. It gives none to the install whose
     files are the running Pivot's own packages (``pivot``, and ``pivot_tui`` when found), an
-    install from a package index, an editable install, one from a remote archive, one whose
-    ``direct_url.json`` it cannot classify, and one with no RECORD it can read. Empty when no
-    such install is on the path. A stage that reaches two installs of one name records one
-    value for both."""
+    install from a package index unless ``keyed_index_distributions`` lists its name, an
+    editable install, one from a remote archive, one whose ``direct_url.json`` it cannot
+    classify, and one with no RECORD it can read. Empty when no such install is on the path.
+    A stage that reaches two installs of one name records one value for both.
+
+    No project or configuration is read. The optional names use the same PEP 508 validation
+    and PEP 503 normalisation as ``core.keyed_index_distributions``. To match a project's
+    configured stages, pass its resolved names explicitly."""
+    names = config_models.validate_config_value(
+        "core.keyed_index_distributions", keyed_index_distributions
+    )
     return installed_distributions.install_key_values(
         name,
         sys.path,
         fingerprint._pivot_dir_names(),  # pyright: ignore[reportPrivateUsage] - the API is its public reader
+        keyed_index_distributions=frozenset(cast("list[str]", names)),
     )
 
 

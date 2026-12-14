@@ -6,7 +6,8 @@ from typing import TYPE_CHECKING, TypedDict
 
 from conftest import isolated_pivot_dir
 from pivot import cli, compose, config
-from pivot.storage import cache, listing, track
+from pivot.storage import cache, listing, naming, track
+from tests import deep_input_support, recursion_gc_cases
 
 if TYPE_CHECKING:
     import pathlib
@@ -558,3 +559,47 @@ def test_track_absolute_path_still_works(
         assert result.exit_code == 0, f"Track should work with absolute path: {result.output}"
         # .pvt file should be created
         assert (cwd / "data.csv.pvt").exists(), "PVT file should exist"
+
+
+def test_track_deep_directory_refuses_by_name(
+    mock_discovery: compose.Pipeline,
+    runner: click.testing.CliRunner,
+) -> None:
+    root = mock_discovery.root / "d"
+    with recursion_gc_cases._helper_storage_directory(root, 1200) as leaf:
+        result = runner.invoke(cli.cli, ["--quiet", "track", "d"])
+        deep_input_support.assert_cli_refusal(
+            result, f"Directory '{root}' is nested too deep to scan"
+        )
+        assert leaf.read_bytes() == b"keep"
+        assert not (mock_discovery.root / "d.pvt").exists()
+        assert not (mock_discovery.root / "d.pvt.listing").exists()
+
+
+def test_track_deep_register_entry_recovers(
+    mock_discovery: compose.Pipeline,
+    runner: click.testing.CliRunner,
+) -> None:
+    data = mock_discovery.root / "data.txt"
+    data.write_bytes(b"v1")
+    first = runner.invoke(cli.cli, ["--quiet", "track", "data.txt"])
+    assert first.exit_code == 0, first.output
+    v1_pvt = track.read_pvt_file(mock_discovery.root / "data.txt.pvt")
+    assert v1_pvt is not None
+    entry = naming.project_register_path(
+        config.get_cache_dir(), mock_discovery.root, config.get_state_dir()
+    )
+    assert entry is not None and entry.exists()
+    entry.write_bytes(b"[" * 15000 + b"]" * 15000)
+    data.write_bytes(b"v2")
+    expected_v2_hash, _ = cache.hash_file(data)
+    assert expected_v2_hash != v1_pvt["hash"]
+    second = runner.invoke(cli.cli, ["--quiet", "track", "--force", "data.txt"])
+    assert second.exit_code == 0, second.output
+    deep_input_support.assert_no_generic_report(second.output)
+    assert data.read_bytes() == b"v2"
+    recorded = naming.entry_from_file(entry)
+    assert recorded is not None and recorded["root"] == str(mock_discovery.root)
+    pvt = track.read_pvt_file(mock_discovery.root / "data.txt.pvt")
+    assert pvt is not None and pvt["size"] == 2
+    assert pvt["hash"] == expected_v2_hash

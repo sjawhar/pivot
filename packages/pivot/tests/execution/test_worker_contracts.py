@@ -3119,3 +3119,90 @@ def test_background_child_holding_stage_stdout_does_not_keep_the_worker_alive(
         if pid_file.exists():
             with contextlib.suppress(ProcessLookupError):
                 os.kill(int(pid_file.read_text()), signal.SIGKILL)
+
+
+class _DiscardingStopFinalizer:
+    raised: list[worker.WorkerTerminated]
+
+    def __init__(self, raised: list[worker.WorkerTerminated]) -> None:
+        self.raised = raised
+
+    def __del__(self) -> None:
+        try:
+            worker._interrupt_stage(signal.SIGINT, None)
+        except worker.WorkerTerminated as exc:
+            self.raised.append(exc)
+            raise
+
+
+_UNRECOVERABLE_RAISED: list[worker.WorkerTerminated] = []
+_UNRECOVERABLE_OBSERVED: list[str] = []
+
+
+def _helper_discarded_stop(data: str) -> str:
+    subject = _DiscardingStopFinalizer(_UNRECOVERABLE_RAISED)
+    del subject
+    _UNRECOVERABLE_OBSERVED.append("discard returned")
+    worker._interrupt_stage(signal.SIGINT, None)
+    _UNRECOVERABLE_OBSERVED.append("next stop returned")
+    return data
+
+
+def test_discarded_stop_reaches_unraisablehook_without_reinterrupting_or_committing(
+    monkeypatch: pytest.MonkeyPatch,
+    project: pathlib.Path,
+    worker_env: pathlib.Path,
+    output_queue: mp.Queue[OutputMessage],
+) -> None:
+    forwarded: list[sys.UnraisableHookArgs] = []
+    observed = list[str]()
+    raised = list[worker.WorkerTerminated]()
+    monkeypatch.setattr(sys.modules[__name__], "_UNRECOVERABLE_RAISED", raised)
+    monkeypatch.setattr(sys.modules[__name__], "_UNRECOVERABLE_OBSERVED", observed)
+    stop = worker._StopState()
+    monkeypatch.setattr(worker, "_stop", stop)
+    monkeypatch.setattr(sys, "unraisablehook", forwarded.append)
+    result = worker.execute_stage(
+        helpers.WORKER_STAGE,
+        helpers.worker_stage_info(_helper_discarded_stop, project, worker_env, no_commit=False),
+        worker_env,
+        output_queue,
+    )
+
+    assert result["status"] == StageStatus.FAILED, result["reason"]
+    assert observed == ["discard returned", "next stop returned"], observed
+    assert not helpers.worker_output_path(project).exists(), "a cancelled result writes no output"
+    stage_lock = lock.StageLock(helpers.WORKER_STAGE, lock.get_stages_dir(project / ".pivot"))
+    assert not stage_lock.path.exists(), "a cancelled result commits no lock"
+    assert len(raised) == 1
+    assert len(forwarded) == 1
+    assert forwarded[0].exc_value is raised[0]
+    assert forwarded[0].exc_type is worker.WorkerTerminated
+    assert forwarded[0].exc_traceback is not None
+    assert forwarded[0].err_msg is None
+
+
+def _helper_raise_stop_holding_local(references: list[weakref.ReferenceType[_Big]]) -> None:
+    value = _Big()
+    references.append(weakref.ref(value))
+    worker._interrupt_stage(signal.SIGINT, None)
+
+
+def test_stopped_stage_releases_unwound_leaf_locals_without_uncancelling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stop = worker._StopState(stage_running=True, exit_requested=True)
+    monkeypatch.setattr(worker, "_stop", stop)
+    references = list[weakref.ReferenceType[_Big]]()
+    with contextlib.suppress(worker.WorkerTerminated):
+        _helper_raise_stop_holding_local(references)
+    gc.collect()
+
+    assert len(references) == 1 and references[0]() is None, (
+        "a stopped stage must not pin unwound leaf locals"
+    )
+    with pytest.raises(worker.WorkerTerminated):
+        worker._raise_if_stopped()
+    worker._begin_stage()
+    with pytest.raises(worker.WorkerTerminated):
+        worker._raise_if_stopped()

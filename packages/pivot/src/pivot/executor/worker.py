@@ -65,6 +65,7 @@ from pivot import (
     config,
     exceptions,
     fingerprint,
+    gc_guard,
     loaded_source,
     loaders,
     metrics,
@@ -639,11 +640,13 @@ STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT)
 
 
 class WorkerTerminated(KeyboardInterrupt):  # noqa: N818 - names the event, as KeyboardInterrupt does
-    """Raised in a worker's running stage when its run is cancelled or its Pivot process dies.
+    """Stop exception for a worker whose run is cancelled or whose Pivot process dies.
 
-    It is a KeyboardInterrupt, as Ctrl-C raises at a terminal: a stage's ``except Exception``
-    does not stop it, and its ``except KeyboardInterrupt`` cleanup, ``finally`` blocks and
-    context managers run. A stage that catches it and carries on has its result discarded.
+    A stage's ``except Exception`` does not catch it. ``except KeyboardInterrupt`` cleanup,
+    ``finally`` blocks and context managers run only where Python delivery and unwinding reach
+    them, within the remaining ``TERMINATION_GRACE_S`` deadline. Python may discard it in a
+    callback or finalizer, or defer it in a C call; Pivot does not reenter an ended ``try`` block.
+    A stage that catches it and carries on has its result discarded.
     """
 
 
@@ -763,7 +766,8 @@ def terminate(pid: int) -> None:
 
     A stage that keeps SIGTERM blocked on the main thread holds this signal pending until
     ``WorkerPool`` SIGKILLs the worker after the grace; with ``os.kill`` another thread could
-    take it and the worker exit sooner. Its cleanup runs either way, from Ctrl-C's SIGINT.
+    take it and the worker exit sooner. Ctrl-C's SIGINT may still reach Python, but cleanup
+    depends on ordinary Python delivery and unwinding within the remaining grace.
     """
     tgkill = _tgkill()
     if tgkill is None:
@@ -873,7 +877,7 @@ def _start_exit_timer() -> None:
 
 def _interrupt_stage(_signum: int, _frame: object) -> None:
     """SIGINT handler of a worker: Ctrl-C at a terminal, which reaches Pivot and its workers at
-    once. Interrupt the running stage once, so its cleanup runs, and keep the worker up until
+    once. Raise the stop once for ordinary Python unwinding, and keep the worker up until
     Pivot stops it: loky takes a worker that exits on its own for a broken pool and SIGKILLs
     every other worker, cutting their cleanup off."""
     if not _stop.stage_running or _stop.interrupted:
@@ -1814,6 +1818,7 @@ def _execute_stage(
             exceptions.InvalidPathError,
             exceptions.OutputOwnershipError,
             exceptions.MemberRecordError,
+            exceptions.LoaderError,
         ) as exc:
             return _make_result(
                 StageStatus.FAILED, exc.format_user_message(), ring_buffer, input_hash=input_hash
@@ -2800,16 +2805,42 @@ def _join_unowned(child: BaseProcess) -> bool:
     return True
 
 
+# pandas 3 may append " at position <n>"; metadata or path errors can only quote the phrase later.
+_PANDAS_DEPTH_LIMIT_MESSAGE = "Reached object decoding depth limit"
+
+
+def _deep_load_error(loader: Any, path: pathlib.Path) -> exceptions.LoaderError:
+    """The refusal of ``path``, which ``loader`` found nested too deep to load."""
+    return exceptions.LoaderError(f"{type(loader).__name__} file {path} is nested too deep to load")
+
+
 def _load_dep_from_path(ref: types.ArtifactRef, path: pathlib.Path) -> Any:
-    """Load an artifact after the caller has resolved its workspace/cache path."""
+    """Load an artifact after the caller has resolved its workspace path."""
     loader = cast("Any", ref.format)
     if ref.tag is types.ArtifactTag.DIRECTORY and ref.directory is None:
         values = dict[str, Any]()
-        for file_path in sorted(p for p in path.rglob("*") if p.is_file()):
-            rel_key = file_path.relative_to(path).as_posix()
-            values[rel_key] = loader.load(file_path)
+        members = sorted(p for p in path.rglob("*") if p.is_file())
+        member = path
+        try:
+            with gc_guard.pause_gc():
+                for member in members:
+                    values[member.relative_to(path).as_posix()] = loader.load(member)
+        except RecursionError:
+            raise _deep_load_error(loader, member) from None
+        except ValueError as exc:
+            if str(exc).startswith(_PANDAS_DEPTH_LIMIT_MESSAGE):
+                raise _deep_load_error(loader, member) from None
+            raise
         return values
-    return loader.load(path)
+    try:
+        with gc_guard.pause_gc():
+            return loader.load(path)
+    except RecursionError:
+        raise _deep_load_error(loader, path) from None
+    except ValueError as exc:
+        if str(exc).startswith(_PANDAS_DEPTH_LIMIT_MESSAGE):
+            raise _deep_load_error(loader, path) from None
+        raise
 
 
 def _resolve_output_values(
@@ -3139,7 +3170,14 @@ def _write_staged(
         ):
             warnings.simplefilter("always", loaders.LossyOutputWarning)
             try:
-                writer.save(output_value, destination)
+                with gc_guard.pause_gc():
+                    writer.save(output_value, destination)
+            except RecursionError:
+                reported = output_path / destination.relative_to(staged_path)
+                raise exceptions.LoaderError(
+                    f"Stage '{ref.identity.producer}' cannot write {output_label} "
+                    + f"({reported}): output is nested too deep to save"
+                ) from None
             except TypeError as e:
                 if isinstance(writer, loaders.YAML):
                     raise TypeError(

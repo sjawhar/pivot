@@ -6,7 +6,8 @@ import json
 import logging
 import pathlib
 import stat
-from typing import TYPE_CHECKING
+import sys
+from typing import TYPE_CHECKING, cast
 
 import pytest
 import xxhash
@@ -17,7 +18,7 @@ from pivot.remote import config as remote_config
 from pivot.remote import keys
 from pivot.remote import storage as remote_mod
 from pivot.storage import track
-from tests import helpers
+from tests import deep_input_support, helpers, recursion_gc_support
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -1366,3 +1367,44 @@ async def test_import_of_a_source_lock_without_bits_records_false(
         },
     }
     assert _helper_file_and_bit(data_path) == (_RUN_SH, False)
+
+
+async def test_read_remote_lock_file_deep_yaml_warns_naming_file_and_skips(
+    mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+) -> None:
+    raw = b"[" * 490 + b"1" + b"]" * 490
+    mocker.patch("pivot.import_artifact.github.read_file", autospec=True, return_value=raw)
+
+    parsed = await import_artifact.read_remote_lock_file(
+        "https://github.com/org/repo", "bad", "main", None, ".pivot/stages"
+    )
+
+    assert parsed is None
+    assert caplog.messages == [
+        "Failed to parse lock file '.pivot/stages/bad.lock' for stage 'bad': YAML is nested too deep"
+    ]
+    deep_input_support.assert_no_generic_report(caplog.text)
+
+
+async def test_read_remote_lock_file_stack_safe_yaml_keeps_lock(
+    mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+) -> None:
+    depth = (sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 40) // 2
+    raw = _lock_bytes(outs=[]).replace(
+        b"params: {}", b"params: {x: " + b"[" * depth + b"1" + b"]" * depth + b"}"
+    )
+    mocker.patch("pivot.import_artifact.github.read_file", autospec=True, return_value=raw)
+
+    parsed = await import_artifact.read_remote_lock_file(
+        "https://github.com/org/repo", "safe", "main", None, ".pivot/stages"
+    )
+
+    assert parsed is not None
+    value: object = parsed.data["params"]["x"]
+    for _ in range(depth):
+        assert isinstance(value, list)
+        items = cast("list[object]", value)
+        assert len(items) == 1
+        value = items[0]
+    assert value == 1
+    assert caplog.messages == []

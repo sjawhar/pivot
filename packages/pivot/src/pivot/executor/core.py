@@ -63,6 +63,7 @@ from pivot import (
     discovery,
     exceptions,
     fingerprint,
+    gc_guard,
     loaded_source,
     parameters,
     project,
@@ -1194,7 +1195,8 @@ class Pickler(cloudpickle.Pickler):
         Only a failure of an object's own reduction or of its checks can start continuation with
         placeholders. A failure while pickle saves what a reduction holds keeps its own error. If
         traversal cannot finish, retain the first error, with cloudpickle's ``PicklingError``
-        wrapper for a ``RecursionError``. Never start another serialization.
+        wrapper for a ``RecursionError``. A stage task with no retained failure refuses excessive
+        recursion without echoing its values. Never start another serialization.
 
         The supported loky range depends on ``_CallItem.fn`` retaining the submitted callable.
         """
@@ -1204,7 +1206,23 @@ class Pickler(cloudpickle.Pickler):
         try:
             completed = False
             try:
-                super().dump(obj)
+                if receiver is None:
+                    super().dump(obj)
+                else:
+                    try:
+                        with gc_guard.pause_gc():
+                            super().dump(obj)
+                    except exceptions.UnsendableValueError:
+                        raise
+                    except (RecursionError, pickle.PicklingError) as error:
+                        if _of_type(error, RecursionError) or _of_type(
+                            error.__cause__, RecursionError
+                        ):
+                            raise exceptions.UnsendableValueError(
+                                "Pivot cannot send a value the stage carries to the worker: "
+                                + "it is nested too deep to pickle"
+                            ) from None
+                        raise
                 completed = True
             except Exception:  # noqa: BLE001 - a retained earlier failure keeps precedence
                 if self._bindings.failure is None:

@@ -662,3 +662,156 @@ def test_validate_config_value_checks_resources_as_the_model_does(
     """`resources` takes a mapping of positive capacities, and refuses a capacity of 0 and a name
     given twice in any case."""
     assert _helper_outcome("resources", value) == outcome
+
+
+# --- core.keyed_index_distributions ---
+
+_KEYED_INDEX_KEY = "core.keyed_index_distributions"
+
+# The rule a name that is no distribution name breaks, after its repr
+_NOT_A_DISTRIBUTION_NAME = (
+    " is not a distribution name: PEP 508 allows ASCII letters, digits, '.', '_' and '-', "
+    + "and a letter or digit first and last"
+)
+
+
+@pytest.mark.parametrize(
+    ("value", "outcome"),
+    [
+        pytest.param(
+            "Task_Cuts, task.package",
+            ("returns", ["task-cuts", "task-package"]),
+            id="comma-separated-names-normalised",
+        ),
+        pytest.param(
+            ["task-cuts", "Task--Package"],
+            ("returns", ["task-cuts", "task-package"]),
+            id="list-normalised",
+        ),
+        pytest.param("", ("returns", list[str]()), id="empty"),
+        pytest.param([], ("returns", list[str]()), id="empty-list"),
+        pytest.param(
+            [""],
+            ("refuses", f"'{_KEYED_INDEX_KEY}': ''{_NOT_A_DISTRIBUTION_NAME}"),
+            id="empty-name",
+        ),
+        pytest.param(
+            ["cuts\n"],
+            ("refuses", f"'{_KEYED_INDEX_KEY}': 'cuts\\n'{_NOT_A_DISTRIBUTION_NAME}"),
+            id="line-end",
+        ),
+        pytest.param(
+            ["cuts>=1.0"],
+            ("refuses", f"'{_KEYED_INDEX_KEY}': 'cuts>=1.0'{_NOT_A_DISTRIBUTION_NAME}"),
+            id="requirement-not-name",
+        ),
+        pytest.param(
+            "task cuts",
+            ("refuses", f"'{_KEYED_INDEX_KEY}': 'task cuts'{_NOT_A_DISTRIBUTION_NAME}"),
+            id="space-inside",
+        ),
+        pytest.param(
+            ["task-cuts", "-cuts"],
+            ("refuses", f"'{_KEYED_INDEX_KEY}': '-cuts'{_NOT_A_DISTRIBUTION_NAME}"),
+            id="hyphen-first",
+        ),
+        pytest.param(
+            ["ta\u017fk"],
+            ("refuses", f"'{_KEYED_INDEX_KEY}': 'ta\u017fk'{_NOT_A_DISTRIBUTION_NAME}"),
+            id="not-ascii",
+        ),
+        pytest.param(
+            [5],
+            ("refuses", f"'{_KEYED_INDEX_KEY}': Input should be a valid string"),
+            id="not-text",
+        ),
+    ],
+)
+def test_validate_config_value_checks_keyed_index_distributions_as_the_model_does(
+    value: object, outcome: tuple[str, object]
+) -> None:
+    """`core.keyed_index_distributions` takes distribution names, as a list or as text separated
+    by commas, and stores each as PEP 503 normalises it; a name that is not a PEP 508 name, and an
+    item that is not text, is refused with its own message."""
+    assert _helper_outcome(_KEYED_INDEX_KEY, value) == outcome
+
+
+def test_keyed_index_distributions_is_a_known_key_with_no_names_by_default() -> None:
+    """The key is a config key with a description, and names no distribution unless set: the
+    default project's config lists none."""
+    assert config.is_valid_key(_KEYED_INDEX_KEY) is True
+    assert models.CONFIG_KEY_DESCRIPTIONS[_KEYED_INDEX_KEY] == (
+        "Distributions installed from a package index whose installed files a dist: key hashes, "
+        + "as for one installed from git or a local path"
+    )
+    assert config.get_config_default(_KEYED_INDEX_KEY) == []
+    assert config.get_keyed_index_distributions() == frozenset()
+
+
+def test_keyed_index_distributions_getter_reads_the_merged_config(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """`config.get_keyed_index_distributions()` gives the PEP 503 names the project's config
+    lists."""
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        (root / ".pivot" / "config.yaml").write_text(
+            "core:\n  keyed_index_distributions:\n  - Task_Cuts\n  - task-package\n"
+        )
+        named = config.get_keyed_index_distributions()
+    assert named == frozenset({"task-cuts", "task-package"})
+
+
+def test_a_config_file_naming_no_distribution_is_refused_naming_the_key_and_the_file(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """A project config that lists a name that is no distribution name under
+    `core.keyed_index_distributions` is refused when it is read, naming the key, the file, the
+    value and the rule."""
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        path = root / ".pivot" / "config.yaml"
+        path.write_text("core:\n  keyed_index_distributions:\n  - task-cuts\n  - task cuts\n")
+        with pytest.raises(exceptions.ConfigValidationError) as raised:
+            config.get_keyed_index_distributions()
+    assert str(raised.value) == (
+        f"Invalid config {_KEYED_INDEX_KEY} in {path}: 'task cuts'; "
+        + f"'task cuts'{_NOT_A_DISTRIBUTION_NAME}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("value", "exit_code", "stdout", "stderr", "stored"),
+    [
+        pytest.param(
+            "Task_Cuts,task-package",
+            0,
+            f"Set {_KEYED_INDEX_KEY} = task-cuts, task-package in local config\n",
+            "",
+            ["task-cuts", "task-package"],
+            id="names",
+        ),
+        pytest.param(
+            "task cuts",
+            1,
+            "",
+            f"Error: '{_KEYED_INDEX_KEY}': 'task cuts'{_NOT_A_DISTRIBUTION_NAME}\n",
+            None,
+            id="no-distribution-name",
+        ),
+    ],
+)
+def test_config_set_keyed_index_distributions_stores_normalised_names(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    value: str,
+    exit_code: int,
+    stdout: str,
+    stderr: str,
+    stored: object,
+) -> None:
+    """`pivot config set core.keyed_index_distributions <names>` stores the names, separated by
+    commas, as a list of PEP 503 names; a name that is no distribution name is refused, exit 1,
+    naming the key, and the file is left without it."""
+    with conftest.isolated_pivot_dir(runner, tmp_path):
+        pathlib.Path(".pivot/config.yaml").write_text("{}\n")
+        got = _helper_config_set(runner, _KEYED_INDEX_KEY, value)
+    assert got == (exit_code, stdout, stderr, stored)

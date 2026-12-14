@@ -469,7 +469,9 @@ def get_stage_explanation(
             is_forced=force,
             reason=display.compose(
                 "Invalid params.yaml:\n{error}",
-                error=parameters.describe_validation_error(type(params_instance), error),
+                error=parameters.describe_validation_error(
+                    type(params_instance), error, stage_name=stage_name
+                ),
             ),
             code_changes=[],
             param_changes=[],

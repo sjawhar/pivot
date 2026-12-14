@@ -1,6 +1,7 @@
 import logging
 import os
 import pathlib
+import sys
 
 import pytest
 import xxhash
@@ -8,7 +9,7 @@ import yaml
 
 from pivot import exceptions, types
 from pivot.storage import listing, track
-from tests import helpers
+from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support
 
 _A = xxhash.xxh64(b"a").hexdigest()
 _RUN = xxhash.xxh64(b"#!/bin/sh\n").hexdigest()
@@ -786,3 +787,35 @@ def test_discover_pvt_files_leaves_out_a_pvt_that_leads_out_of_the_project(
     result = track.discover_pvt_files(root)
 
     assert list(result) == [str(root / "kept.csv")]
+
+
+@pytest.mark.parametrize("reader", ["load", "refuse"])
+def test_load_pvt_and_refuse_unreadable_deep_yaml_under_safeloader(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, reader: str
+) -> None:
+    monkeypatch.setattr(track, "_Loader", yaml.SafeLoader)
+    path = tmp_path / "bad.txt.pvt"
+    content = recursion_gc_cases._helper_storage_yaml(550).encode()
+    path.write_bytes(content)
+    if reader == "load":
+        assert track._load_pvt(path) == "YAML is nested too deep"
+    else:
+        with pytest.raises(exceptions.ValidationError) as error:
+            track.refuse_unreadable_pvt_files([(path, "YAML is nested too deep")], {}, tmp_path)
+        assert str(error.value) == (
+            f"Cannot read .pvt file {path}: YAML is nested too deep; restore the sidecar from "
+            + f"version control or run `pivot track --force {path.with_suffix('')}` to repair it"
+        )
+        deep_input_support.assert_no_generic_report(str(error.value))
+    assert path.read_bytes() == content
+
+
+def test_load_pvt_stack_allowed_yaml_keeps_foreign_format(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(track, "_Loader", yaml.SafeLoader)
+    depth = (sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 40) // 2
+    path = tmp_path / "bad.txt.pvt"
+    path.write_text(recursion_gc_cases._helper_storage_yaml(depth))
+    assert track._load_pvt(path) is None
+    track.refuse_unreadable_pvt_files([(path, "foreign format")], {}, tmp_path)

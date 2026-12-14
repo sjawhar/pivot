@@ -6,7 +6,7 @@ from typing import Annotated, Any, Self, cast
 import pydantic
 import pydantic_core
 
-from pivot import config_files, display, exceptions, gc_guard
+from pivot import config_files, display, exceptions, gc_guard, installed_distributions
 
 _REMOTES_PREFIX = "remotes."
 
@@ -105,6 +105,17 @@ class CacheConfig(pydantic.BaseModel):
         return v
 
 
+def _distribution_name(name: str) -> str:
+    """Validate a distribution name and store its PEP 503 form."""
+    normalized = installed_distributions.distribution_name(name)
+    if normalized is None:
+        raise ValueError(
+            f"{name!r} is not a distribution name: PEP 508 allows ASCII letters, digits, "
+            + "'.', '_' and '-', and a letter or digit first and last"
+        )
+    return normalized
+
+
 class CoreConfig(pydantic.BaseModel):
     """Core execution configuration."""
 
@@ -112,6 +123,17 @@ class CoreConfig(pydantic.BaseModel):
     state_dir: str = ".pivot"
     run_history_retention: Annotated[int, pydantic.Field(gt=0)] = 100
     unsafe_fingerprinting: bool = False
+    keyed_index_distributions: list[Annotated[str, pydantic.AfterValidator(_distribution_name)]] = (
+        pydantic.Field(default_factory=list)
+    )
+
+    @pydantic.field_validator("keyed_index_distributions", mode="before")
+    @classmethod
+    def parse_keyed_index_distributions(cls, v: Any) -> Any:
+        """Accept comma-separated names as the CLI accepts checkout modes."""
+        if isinstance(v, str):
+            return [name.strip() for name in v.split(",")] if v else []
+        return v
 
     @pydantic.field_validator("max_workers")
     @classmethod
@@ -265,6 +287,8 @@ CONFIG_KEY_DESCRIPTIONS: dict[str, str] = {
     "core.state_dir": "State directory path",
     "core.run_history_retention": "Keep last N runs",
     "core.unsafe_fingerprinting": "Allow mutable closure captures (unsafe)",
+    "core.keyed_index_distributions": "Distributions installed from a package index whose "
+    + "installed files a dist: key hashes, as for one installed from git or a local path",
     "remote.jobs": "Concurrent transfer jobs",
     "remote.retries": "Retry attempts",
     "remote.connect_timeout": "Connection timeout (seconds)",

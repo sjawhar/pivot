@@ -4,7 +4,7 @@ import enum
 import functools
 from typing import TYPE_CHECKING, NamedTuple, TypedDict, cast
 
-from pivot import display, types
+from pivot import display, exceptions, gc_guard, types
 from pivot.engine.types import EngineDiagnostic, OutputEvent
 
 if TYPE_CHECKING:
@@ -17,9 +17,15 @@ __all__ = [
     "EventsResult",
     "VersionedEvent",
     "WireEvent",
+    "WireNestingError",
     "held_events",
     "wire_text",
 ]
+
+
+class WireNestingError(exceptions.PivotError):
+    """Raised when an RPC event or reply is nested too deep to encode on the wire."""
+
 
 # The largest version of a held event: `agent_rpc.EventBuffer` numbers its events from 1 again
 # after it, and a client polls from a version of at most it
@@ -80,7 +86,11 @@ def wire_text(value: object) -> str:
     """``value``'s JSON text as a client receives it, without the newline, each ArtifactIdentity
     in its object form (``_to_wire``). The text is ASCII: ``display.to_json`` writes each
     character outside ASCII as ``\\uXXXX``, so its length is its byte length."""
-    return display.to_json(_to_wire(value), default=_json_default)
+    try:
+        with gc_guard.pause_gc():
+            return display.to_json(_to_wire(value), default=_json_default)
+    except RecursionError:
+        raise WireNestingError("RPC reply is nested too deep to encode") from None
 
 
 # =============================================================================
@@ -214,19 +224,23 @@ def held_events(waiting: list[tuple[int, OutputEvent]], room: int) -> list[Versi
     size is their sum."""
     held = list[VersionedEvent]()
     used = 0
-    for version, event in waiting:
-        digits = len(str(version))
-        wire = _wire_event(event)
-        text_size = _text_size(wire)
-        size = (_HELD_EVENT_SEPARATOR if held else 0) + _held_size(version, text_size)
-        # The reply's version is the last held event's, so its digits take room too
-        if used + size + digits <= room:
-            held.append(VersionedEvent(version=version, event=wire))
-            used += size
-            continue
-        if not held:
-            event_room = room - digits - _held_size(version, 0)
-            fitted = _fitted_event(event, wire, text_size, event_room)
-            held.append(VersionedEvent(version=version, event=fitted))
-        break
+    try:
+        with gc_guard.pause_gc():
+            for version, event in waiting:
+                digits = len(str(version))
+                wire = _wire_event(event)
+                text_size = _text_size(wire)
+                size = (_HELD_EVENT_SEPARATOR if held else 0) + _held_size(version, text_size)
+                # The reply's version is the last held event's, so its digits take room too
+                if used + size + digits <= room:
+                    held.append(VersionedEvent(version=version, event=wire))
+                    used += size
+                    continue
+                if not held:
+                    event_room = room - digits - _held_size(version, 0)
+                    fitted = _fitted_event(event, wire, text_size, event_room)
+                    held.append(VersionedEvent(version=version, event=fitted))
+                break
+    except RecursionError:
+        raise WireNestingError("RPC 'events_since' reply is nested too deep to encode") from None
     return held

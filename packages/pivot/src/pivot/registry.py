@@ -29,6 +29,7 @@ from pivot import (
     display,
     exceptions,
     fingerprint,
+    gc_guard,
     loaded_source,
     project,
     skip,
@@ -553,6 +554,10 @@ def instance_outputs(template: MapTemplate, key: str) -> list[types.ArtifactRef]
     ]
 
 
+class InstanceParametersTooDeepError(exceptions.PipelineConfigError):
+    """The parameter copy for a mapped instance exceeds Python's recursion limit."""
+
+
 def instantiate(template: MapTemplate, key: str, file_key: str) -> RegistryStageInfo:
     """Template ``template``'s stage for one key: named ``<template>@<key>``, its entry reading
     file ``file_key`` of the source directory, each mapped dependency on an upstream template
@@ -580,6 +585,14 @@ def instantiate(template: MapTemplate, key: str, file_key: str) -> RegistryStage
                 directory=None if ref.directory is None else instance_of(ref.directory),
             )
     variant = declared["variant"]
+    try:
+        with gc_guard.pause_gc():
+            # Each instance owns its params, as an included stage owns a deep copy of its info
+            params = copy.deepcopy(declared["params"])
+    except RecursionError:
+        raise InstanceParametersTooDeepError(
+            f"Mapped stage '{declared['name']}' parameters are nested too deep to copy"
+        ) from None
     return RegistryStageInfo(
         func=declared["func"],
         name=name,
@@ -589,8 +602,7 @@ def instantiate(template: MapTemplate, key: str, file_key: str) -> RegistryStage
             param: types.ArtifactIdentity(name, identity.key)
             for param, identity in declared["incremental_inputs"].items()
         },
-        # Each instance owns its params, as an included stage owns a deep copy of its info
-        params=copy.deepcopy(declared["params"]),
+        params=params,
         resources=dict(declared["resources"]),
         variant=key if variant is None else f"{variant}@{key}",
         signature=declared["signature"],

@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from typing import TYPE_CHECKING
 
+import pytest
+
 from conftest import init_git_repo
-from pivot import git, project
+from pivot import exceptions, git, project
+from tests import deep_input_support, recursion_gc_cases, recursion_gc_support
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -337,3 +341,25 @@ def test_read_files_from_revision_empty_list(tmp_path: Path, monkeypatch: Monkey
     result = git.read_files_from_revision([], "HEAD")
 
     assert result == {}
+
+
+def test_read_blobs_deep_tree_refuses_by_name(git_repo: GitRepo, monkeypatch: MonkeyPatch) -> None:
+    root, _ = git_repo
+    monkeypatch.setattr(project, "_project_root_cache", root)
+    path = recursion_gc_cases._helper_storage_git_tree(root, 1200)
+    before = recursion_gc_cases._helper_storage_snapshot(root)
+    with pytest.raises(exceptions.PivotError) as error:
+        git.read_file_from_revision(path, "HEAD")
+    assert str(error.value) == f"Git path '{path}' is nested too deep to read"
+    deep_input_support.assert_no_generic_report(str(error.value))
+    assert recursion_gc_cases._helper_storage_snapshot(root) == before
+
+
+def test_read_blobs_stack_allowed_tree_keeps_blob(
+    git_repo: GitRepo, monkeypatch: MonkeyPatch
+) -> None:
+    root, _ = git_repo
+    monkeypatch.setattr(project, "_project_root_cache", root)
+    depth = sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 60
+    path = recursion_gc_cases._helper_storage_git_tree(root, depth)
+    assert git.read_file_from_revision(path, "HEAD") == b"keep"

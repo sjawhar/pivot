@@ -832,6 +832,109 @@ def test_decide_gives_a_key_and_refusals_in_their_order(
     assert found == decision, found
 
 
+@pytest.mark.parametrize(
+    ("installed", "record", "keyed_index_distributions", "decision"),
+    [
+        pytest.param(
+            _helper_installed(_FORM.INDEX),
+            _FIXLIB_RECORD,
+            frozenset({"fix-lib"}),
+            installed_distributions.Decision(keyed=True, refusal=""),
+            id="named-index-install",
+        ),
+        pytest.param(
+            _helper_installed(_FORM.INDEX),
+            _NO_RECORD,
+            frozenset({"fix-lib"}),
+            installed_distributions.Decision(
+                keyed=False,
+                refusal=_DECIDE_REFUSAL.format(
+                    how=installed_dists.REACHED,
+                    reason="is installed with no direct_url.json, as from a package index, under "
+                    + "a name core.keyed_index_distributions lists, and has no RECORD file, so "
+                    + "Pivot cannot read its files",
+                ),
+            ),
+            id="named-index-install-without-record",
+        ),
+        pytest.param(
+            _helper_installed(_FORM.INDEX),
+            _FIXLIB_RECORD,
+            frozenset({"fixdep"}),
+            installed_distributions.Decision(keyed=False, refusal=""),
+            id="index-install-of-another-name",
+        ),
+        pytest.param(
+            _helper_installed(_FORM.VCS),
+            _FIXLIB_RECORD,
+            frozenset({"fix-lib"}),
+            installed_distributions.Decision(keyed=True, refusal=""),
+            id="named-git-install",
+        ),
+        pytest.param(
+            _helper_installed(_FORM.EDITABLE),
+            _FIXLIB_RECORD,
+            frozenset({"fix-lib"}),
+            installed_distributions.Decision(keyed=False, refusal=""),
+            id="named-editable-install",
+        ),
+        pytest.param(
+            _helper_installed(_FORM.REMOTE_ARCHIVE),
+            _FIXLIB_RECORD,
+            frozenset({"fix-lib"}),
+            installed_distributions.Decision(keyed=False, refusal=""),
+            id="named-remote-archive",
+        ),
+    ],
+)
+def test_decide_keys_an_index_install_only_under_a_name_the_project_keys(
+    installed: installed_distributions.Installed,
+    record: installed_distributions.Record,
+    keyed_index_distributions: frozenset[str],
+    decision: installed_distributions.Decision,
+) -> None:
+    """A package-index install whose name is in `keyed_index_distributions` (the project's
+    `core.keyed_index_distributions`) is decided as a git install is: a key with a RECORD, a
+    refusal without one; an index install of any other name gets none. The names reach no other
+    form: a git install is keyed whether named or not, and an editable install and a remote
+    archive get no key even when named."""
+    found = installed_distributions.decide(
+        installed,
+        record,
+        _NO_REQUIREMENT,
+        pivot_own=False,
+        owner=True,
+        keyed_index_distributions=keyed_index_distributions,
+    )
+
+    assert found == decision, found
+
+
+@pytest.mark.parametrize(
+    ("text", "name"),
+    [
+        pytest.param("Task_Cuts", "task-cuts", id="normalised"),
+        pytest.param("task.._-package", "task-package", id="run-of-separators"),
+        pytest.param("a", "a", id="one-letter"),
+        pytest.param("9lives", "9lives", id="digit-first"),
+        pytest.param("", None, id="empty"),
+        pytest.param("task cuts", None, id="space"),
+        pytest.param("-cuts", None, id="separator-first"),
+        pytest.param("cuts.", None, id="separator-last"),
+        pytest.param("cuts\n", None, id="line-end"),
+        pytest.param("ta\u017fk", None, id="not-ascii"),
+        pytest.param("cuts>=1.0", None, id="a-requirement"),
+    ],
+)
+def test_distribution_name_is_the_pep_503_name_of_a_pep_508_name(
+    text: str, name: str | None
+) -> None:
+    """`distribution_name` gives the PEP 503 name of text that is a whole PEP 508 name (ASCII
+    letters, digits, `.`, `_` and `-`, a letter or digit first and last), and None for any other
+    text."""
+    assert installed_distributions.distribution_name(text) == name
+
+
 def test_a_record_path_resolves_to_what_realpath_gives(tmp_path: pathlib.Path) -> None:
     """A RECORD path is resolved a name at a time from the real path of the nearest directory
     above it already resolved, memoised, and gives what `os.path.realpath` gives, from an empty

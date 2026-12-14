@@ -45,7 +45,7 @@ from typing import TYPE_CHECKING, Literal, LiteralString, NamedTuple, TypedDict,
 import lmdb
 import yaml
 
-from pivot import display, exceptions, project, run_history, yaml_config
+from pivot import display, exceptions, gc_guard, project, run_history, yaml_config
 from pivot import state_dir as state_dir_mod
 from pivot.storage import cache, listing, lock, member_skip, naming, state, track
 from pivot.storage import mounts as mounts_mod
@@ -384,7 +384,12 @@ class ProjectUnreadableError(exceptions.CacheError):
 
 def _project_from_entry(path: pathlib.Path) -> _RegisteredProject:
     """Read one register entry. Raises OSError or ValueError when it cannot be used."""
-    data: object = json.loads(path.read_text())
+    text = path.read_text()
+    try:
+        with gc_guard.pause_gc():
+            data: object = json.loads(text)
+    except RecursionError:
+        raise ValueError("JSON is nested too deep to parse") from None
     if not isinstance(data, dict):
         raise ValueError("not a JSON object")
     entry = cast("dict[str, object]", data)
@@ -1194,7 +1199,7 @@ def _lock_keys(path: pathlib.Path, listings: _Listings) -> set[str]:
     is not a whole number or is newer than this pivot's, a key it does not know (a newer
     pivot's record of objects), or a field it cannot read."""
     try:
-        with open(path) as f:
+        with open(path) as f, gc_guard.pause_gc():
             data: object = yaml.load(f, Loader=yaml_config.Loader)
     except (yaml.YAMLError, UnicodeDecodeError) as e:
         raise _UninterpretableRecordError(
@@ -1202,6 +1207,10 @@ def _lock_keys(path: pathlib.Path, listings: _Listings) -> set[str]:
                 "stage lock", path, f"it does not parse as YAML ({yaml_config.parse_problem(e)})"
             )
         ) from e
+    except RecursionError:
+        raise _UninterpretableRecordError(
+            _uninterpretable_record("stage lock", path, "it is nested too deep to parse as YAML")
+        ) from None
     recorded = lock.recorded_hashes(data)
     if isinstance(recorded, lock.UninterpretableLock):
         raise _UninterpretableRecordError(
@@ -1239,7 +1248,7 @@ def _pvt_keys(
     file's record.
     """
     try:
-        with open(path) as f:
+        with open(path) as f, gc_guard.pause_gc():
             document: object = yaml.load(f, Loader=yaml_config.Loader)
     except (yaml.YAMLError, UnicodeDecodeError) as e:
         if stage_member(path, None):
@@ -1251,6 +1260,14 @@ def _pvt_keys(
                 f"it does not parse as YAML ({yaml_config.parse_problem(e)})",
             )
         ) from e
+    except RecursionError:
+        if stage_member(path, None):
+            return set()
+        raise _UninterpretableRecordError(
+            _uninterpretable_record(
+                "tracked-file record", path, "it is nested too deep to parse as YAML"
+            )
+        ) from None
     parsed = track.parse_pvt(document)
     if not isinstance(parsed, tuple):
         if stage_member(path, None):
@@ -1419,11 +1436,18 @@ def _run_cache_keys(
     for name, data in stored:
         source = f"{database} {name}"
         try:
-            row: object = json.loads(data.decode())
+            with gc_guard.pause_gc():
+                row: object = json.loads(data.decode())
         except (UnicodeDecodeError, json.JSONDecodeError) as e:
             raise _UninterpretableRecordError(
                 _uninterpretable_record("run-cache row", source, f"it does not parse as JSON ({e})")
             ) from e
+        except RecursionError:
+            raise _UninterpretableRecordError(
+                _uninterpretable_record(
+                    "run-cache row", source, "it is nested too deep to parse as JSON"
+                )
+            ) from None
         if (error := run_history.run_cache_entry_error(row)) is not None:
             raise _UninterpretableRecordError(
                 _uninterpretable_record("run-cache row", source, error)

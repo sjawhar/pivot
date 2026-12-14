@@ -154,17 +154,18 @@ manager ignore SIGTERM, as multiprocessing makes it ignore SIGINT: a stop sent t
 process group (systemd, GNU `timeout`) would otherwise kill it before its finalizer removes its
 `pymp-*` directory. Every worker starts with `core._init_worker`, which runs
 `worker.unwind_when_stopped` (and, while a discovery's import session lasts, installs
-discovery's checked loader):
+discovery's checked loader).
 
-- SIGTERM raises `worker.WorkerTerminated` (a `KeyboardInterrupt`) in the running stage, so its
-  cleanup runs. Once the coordinator has taken the worker out of loky's executor, or has died,
-  the worker exits as soon as the stage has unwound, and an idle worker exits at once. A SIGTERM
-  to the whole process group (systemd, GNU `timeout`) reaches a worker the executor still lists:
-  that worker waits, running no stage, until the coordinator takes it out and sends its own
-  SIGTERM, or dies. Loky's manager thread takes a listed worker that exits for a broken pool and
-  SIGKILLs every worker it still lists, which would cut a running stage's cleanup off. Either
-  way the worker exits `worker.TERMINATION_GRACE_S` (10 s) after the first stop whatever the
-  stage does; a worker still listed then breaks the pool, which the next run replaces.
+Each warm reusable worker runs one stage at a time; Pivot signals that worker to stop it.
+
+- SIGTERM requests process exit and raises `worker.WorkerTerminated` (a `KeyboardInterrupt`)
+  in the running stage, subject to ordinary Python signal delivery. Once the coordinator has
+  taken the worker out of loky's executor, or has died, the worker exits as soon as the stage has
+  unwound, and an idle worker exits at once. A SIGTERM to the whole process group (systemd, GNU
+  `timeout`) reaches a worker the executor still lists: that worker waits, running no stage,
+  until the coordinator takes it out and sends its own SIGTERM, or dies. Loky's manager thread
+  takes a listed worker that exits for a broken pool and SIGKILLs every worker it still lists,
+  which would cut a running stage's cleanup off.
 - SIGINT (Ctrl-C at a terminal reaches the coordinator and its workers together) only raises
   `WorkerTerminated` in the running stage; the worker stays up until the coordinator stops it,
   for the same reason. A SIGINT inherited as ignored (a background job of a non-interactive
@@ -180,9 +181,20 @@ discovery's checked loader):
   (`core._WorkerPopen`), so a stalled starting worker never blocks the coordinator's stop.
 - When the parent pid changes, a thread sends the main thread SIGTERM and exits the worker
   after the same grace itself, in case the stage replaced the handler or is blocked.
-- `WorkerTerminated` is raised into a stage once; later stop signals do not interrupt its
-  cleanup. A stage that catches it and returns has its result discarded before any output is
-  written.
+- `WorkerTerminated` is raised into a stage once; later stop signals neither interrupt its
+  cleanup nor restart the grace. The worker's hard-stop timer starts at the first SIGTERM it
+  takes, or when the coordinator dies, and ends it `worker.TERMINATION_GRACE_S` (10 s) later
+  even if cleanup has not finished; a SIGINT alone starts no timer. A worker still listed then
+  breaks the pool, which the next run replaces.
+- `except KeyboardInterrupt` handlers, `finally` blocks and context managers run only where
+  ordinary Python unwinding reaches them and within the remaining grace. CPython may discard
+  the stop in a weakref callback or `__del__` finalizer, or defer signal handling during a C
+  call, so user cleanup need not run before forced termination. Delivery cannot return to a
+  protected region that has already ended. Pivot does not replace or reset monitoring, tracing,
+  profiling or unraisable hooks for cancellation. Discarded exceptions keep Python's normal
+  reporting.
+  Nothing a stopped stage produced is committed, even if the stage catches the exception or
+  Python discards it and the stage returns.
 - Every exit first SIGKILLs the processes still descended from the worker (psutil). A process
   that detached from that tree is not reached.
 
@@ -224,10 +236,9 @@ stop. macOS gives a signal sent to a process to its first thread that does not b
 thread (XNU `get_signalthread`; read from the source, not run).
 `test_tgkill_system_call_number_fits_this_architecture` fails on an ABI whose number is wrong.
 
-One behaviour narrows: a stage that keeps SIGTERM blocked on the worker's main thread and never
-unblocks it now holds the stop pending until the SIGKILL after the grace, where a process-directed
-signal went to a thread that did not block it and the worker exited sooner. The stage's cleanup
-still runs, from Ctrl-C's own SIGINT, and the grace bounds the stop.
+A stage that keeps SIGTERM blocked on the worker's main thread holds the stop pending until
+SIGKILL after the grace. Ctrl-C's SIGINT can still interrupt it under ordinary Python signal
+delivery and unwinding, but does not guarantee cleanup before the same deadline.
 
 ## Key Insight
 

@@ -1591,6 +1591,9 @@ pivot config set cache.dir /shared/cache --global
 
 # Set max parallel workers
 pivot config set core.max_workers 8
+
+# Hash installed files of these package-index distributions
+pivot config set core.keyed_index_distributions task-cuts,task-package
 ```
 
 ---
@@ -1634,6 +1637,7 @@ pivot config unset default_remote
 | `core.max_workers` | Most parallel workers (-1 = all CPUs); a run starts fewer when fewer of its stages can run at once | `-2` |
 | `core.run_history_retention` | Runs kept in run history. When the history holds more, each run's prune drops the oldest runs and the run-cache rows older than the oldest run it keeps, the row `pivot commit` files included ([Tier 3](../concepts/caching.md#tier-3-run-cache-o1-lookup)) | `100` |
 | `core.state_dir` | Where Pivot keeps lock files, the state database, the default cache, the RPC socket, secret keys and plot galleries. Set it in the project's `.pivot/config.yaml`; a global value is ignored with a warning, and `config set --global core.state_dir` is refused. Two projects must never point at the same directory | `.pivot` |
+| `core.keyed_index_distributions` | Distribution names whose package-index installs get installed-file `dist:` keys, just like git or local installs; see below | `[]` |
 | `resources` | Scheduler resource capacities | `{}` |
 | `remote.jobs` | Parallel transfer jobs | `20` |
 | `remote.retries` | Transfer retry count | `10` |
@@ -1644,6 +1648,48 @@ pivot config unset default_remote
 | `display.precision` | Float display precision | `5` |
 | `diff.max_rows` | Max rows for diff | `10000` |
 | `default_remote` | Default remote name | (none) |
+
+`core.keyed_index_distributions` is a list of distribution names, not import names.
+Set it in `.pivot/config.yaml`:
+
+```yaml
+core:
+  keyed_index_distributions:
+    - task-cuts
+    - task-package
+```
+
+`pivot config set` accepts comma-separated names. Every entry must be a whole PEP 508 name:
+ASCII letters, digits, `.`, `_` and `-`, starting and ending with a letter or digit.
+Invalid entries are configuration errors. Names compare after PEP 503 normalisation:
+lower case, with each run of `-`, `_` and `.` replaced by one `-`, so `Task_Cuts` matches
+`task-cuts`.
+
+For a listed package-index install (one with no `direct_url.json`, including a
+`--find-links` install), a stage that reaches it, or a distribution that requires it,
+gets `dist:<normalised-name>`. Pivot hashes its installed files from RECORD by the
+same rules as a version-control install; a missing or unreadable RECORD refuses the
+stage with a reason. A file change changes the key, but a version-only change with
+identical installed files does not. Only stages that reach the distribution directly
+or through requirements get its key. Pivot's own distribution remains excluded.
+
+An absent or empty list leaves all existing manifest keys unchanged. Unlisted
+package-index installs stay unkeyed. Version-control and local installs remain keyed
+whether listed or not; editable installs and remote archives keep their existing
+decisions. The [installed-library rules](../architecture/fingerprinting.md#libraries-installed-from-git-or-a-local-path)
+describe which files are hashed and how requirements are followed.
+
+The usual precedence applies: defaults, then `~/.config/pivot/config.yaml`, then the
+selected project's `.pivot/config.yaml`. Pivot does not merge ancestor projects'
+config files. Independently selected projects each need their own list, unless a user
+sets the list globally with `pivot config set --global core.keyed_index_distributions
+task-cuts,task-package`. There is no environment-variable override for this key.
+
+`pivot.api.distribution_key_values(name)` keeps its project-free default behavior:
+package-index installs get no key. To match a configured project's stage keys, pass
+the resolved names explicitly as its keyword-only `keyed_index_distributions`
+argument. That argument uses the same name validation and normalisation as this
+setting; the helper reads no ambient project configuration.
 
 ---
 
