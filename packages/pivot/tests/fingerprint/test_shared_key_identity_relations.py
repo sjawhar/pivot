@@ -1589,4 +1589,8 @@ def test_annotation_list_aliases_retain_each_reached_target_occurrence(
     metadata[:] = [[module.A], [module.A]]
     copied = _helper_manifest(info, "a:1:2", _FIXED_VALUE_KEY)
     assert aliased == copied, "List aliasing must not erase a repeated annotation target path"
+
+    metadata[:] = [[module.A], [module.B]]
+    distinct = _helper_manifest(info, "a:1:2", _FIXED_VALUE_KEY)
+    assert distinct != copied, "Each annotation list's target must reach the manifest"
     assert route.path.read_bytes() == source

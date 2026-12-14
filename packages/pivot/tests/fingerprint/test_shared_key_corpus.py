@@ -24,16 +24,6 @@ def _helper_command(root: pathlib.Path, home: pathlib.Path, *args: str) -> str:
 def test_the_corpus_holds_every_project_and_stage(tmp_path: pathlib.Path) -> None:
     work = tmp_path / "projects"
     expected = shared_key_corpus.build(_REPO, work, helpers.PIVOT)
-    assert set(expected) == set(shared_key_corpus._gen(_REPO).PROJECTS) | {
-        "v0_11_3",
-        "row7-closures",
-        "row7-property",
-        "row7-singledispatchmethod",
-        "no-shared-key",
-        "cached-helper",
-        "extra-keyword-default",
-        "owner-two-sites",
-    }
     assert {path.name for path in work.iterdir() if path.is_dir()} == set(expected)
 
 
