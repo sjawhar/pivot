@@ -1108,6 +1108,116 @@ def test_a_value_copied_into_a_member_form_still_takes_the_fallback(
     )
 
 
+_SELF_HELD_SOURCE = f"""import typing
+import order
+
+META = order.METAS.pop(0)
+
+type Alias = typing.Annotated[int, META]
+
+def hinted() -> Alias:
+    return 0
+
+def read(value=0):
+    meta = {_ALIAS_LOOKUP}
+    return value * (1 if meta == "left" else 2)
+"""
+
+
+@pytest.mark.parametrize(_SWAP_NAMES, _SWAPS)
+def test_a_holder_held_in_the_set_still_takes_the_fallback(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    container: Callable[[Iterable[Callable[[], int]]], Iterable[Callable[[], int]]],
+    before_values: tuple[int, int],
+    after_values: tuple[int, int],
+    expected_before: str,
+    expected_after: str,
+) -> None:
+    """Each `read` is a set member and holds the eligible value as its own default, so the only
+    other copy of the value is in the member's identity form: that copy must be masked too."""
+    module, left, right = _helper_metadata_holders(
+        same_stat_project,
+        monkeypatch,
+        _SELF_HELD_SOURCE,
+        lambda _module: ("left", "right"),
+        pipeline_source=_PIPELINE_SOURCE,
+    )
+    monkeypatch.setattr(
+        module,
+        "_BOUND",
+        functools.partial(module._helper_collect, container((left.read, right.read))),
+    )
+    info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
+    caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
+    fallbacks = 0 if container is tuple else 1
+    manifests = list[dict[str, str]]()
+    for values, expected in ((before_values, expected_before), (after_values, expected_after)):
+        monkeypatch.setattr(left.read, "__defaults__", (values[0],))
+        monkeypatch.setattr(right.read, "__defaults__", (values[1],))
+        assert info["func"]() == expected
+        manifests.append(
+            _helper_metadata_manifest(info, caplog, fallbacks, "values:default:held.read.value")
+        )
+    assert manifests[0] != manifests[1], "A holder held in the set must keep its value pairing"
+
+
+_SITES_HELD_SOURCE = b"""class CFG:
+    VALUE = 0
+
+def read():
+    return CFG.VALUE
+"""
+
+
+@pytest.mark.usefixtures("rewired_relations")
+@pytest.mark.parametrize("container", [set, frozenset, tuple])
+@pytest.mark.parametrize(
+    ("before_index", "after_index", "expected_before", "expected_after"),
+    [
+        pytest.param(0, 1, "4", "5", id="two-sites-to-one"),
+        pytest.param(1, 0, "5", "4", id="one-site-to-two"),
+    ],
+)
+def test_an_owner_writing_one_value_from_more_sites_changes_the_manifest(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    container: Callable[[Iterable[Callable[[], int]]], Iterable[Callable[[], int]]],
+    before_index: int,
+    after_index: int,
+    expected_before: str,
+    expected_after: str,
+) -> None:
+    """Three same-code readers each read their module's `CFG`; the middle one's `CFG` is moved
+    from one holder to the other, so each holder keeps its one value and only the number of
+    sites that write it changes. It rebinds which holder a reader reads (`rewired_relations`)."""
+    pipeline_route = source_races.Route(same_stat_project, "pipeline", "project")
+    pipeline_route.write(_PIPELINE_SOURCE)
+    module = pipeline_route.load(monkeypatch)
+    held_route = source_races.Route(same_stat_project, "held", "project")
+    held_route.write(_SITES_HELD_SOURCE)
+    readers = [held_route.load(monkeypatch) for _ in range(3)]
+    configs = [readers[0].CFG, readers[2].CFG]
+    monkeypatch.setattr(configs[0], "VALUE", 1)
+    monkeypatch.setattr(configs[1], "VALUE", 2)
+    monkeypatch.setattr(
+        module,
+        "_BOUND",
+        functools.partial(module._helper_collect, container(held.read for held in readers)),
+    )
+    info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
+    caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
+    manifests = list[dict[str, str]]()
+    for index, expected in ((before_index, expected_before), (after_index, expected_after)):
+        monkeypatch.setattr(readers[1], "CFG", configs[index])
+        assert info["func"]() == expected
+        manifests.append(_helper_metadata_manifest(info, caplog, 0, "values:const:held.CFG.VALUE"))
+    assert held_route.path.read_bytes() == _SITES_HELD_SOURCE
+    assert manifests[0] != manifests[1], "A holder's count of writing sites must reach the manifest"
+
+
 _SYMMETRIC_HELD_TEMPLATE = """import typing
 import order
 
