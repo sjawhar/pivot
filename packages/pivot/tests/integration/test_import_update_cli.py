@@ -28,7 +28,7 @@ import conftest
 from pivot import cli, project, types
 from pivot.remote import keys
 from pivot.storage import listing, lock, state, track
-from tests import helpers
+from tests import deep_input_support, helpers
 
 if TYPE_CHECKING:
     import pathlib
@@ -1312,3 +1312,58 @@ def test_import_and_update_record_the_hash_of_the_file_they_write(
     assert result.exit_code == 0, result.output
 
     assert _helper_recorded_hash(consumer, data_path) == xxhash.xxh64(b"version two").hexdigest()
+
+
+def test_cli_import_deep_remote_lock_warns_and_skips_without_unexpected(
+    runner: click.testing.CliRunner, source: _Source, bucket: _Bucket, consumer: pathlib.Path
+) -> None:
+    source.write_config(bucket.url)
+    raw = "[" * 490 + "1" + "]" * 490
+    source.write(".pivot/stages/bad.lock", raw)
+    source.commit("deep lock")
+
+    result = runner.invoke(
+        cli.cli, ["import", str(source.root), "bad", "--no-download", "--out", "bad.yaml"]
+    )
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert result.stderr == (
+        f"Using source remote: {bucket.url}\n"
+        "Failed to parse lock file '.pivot/stages/bad.lock' for stage 'bad': "
+        "YAML is nested too deep\n"
+        "Error: Artifact 'bad' not found in remote outputs. Available outputs: (none)\n"
+    )
+    deep_input_support.assert_no_generic_report(result.output)
+    assert not (consumer / "bad.yaml").exists()
+    assert not (consumer / "bad.yaml.pvt").exists()
+    assert (source.root / ".pivot/stages/bad.lock").read_text() == raw
+
+
+def test_cli_import_mixed_deep_lock_warns_and_imports_valid_artifact(
+    runner: click.testing.CliRunner, source: _Source, bucket: _Bucket, consumer: pathlib.Path
+) -> None:
+    content = b"valid requested artifact\n"
+    _helper_publish(source, bucket, "good", content, "valid lock")
+    raw = "[" * 490 + "1" + "]" * 490
+    source.write(".pivot/stages/bad.lock", raw)
+    source.commit("deep sibling lock")
+
+    result = runner.invoke(cli.cli, ["import", str(source.root), "good", "--out", "good.txt"])
+
+    assert result.exit_code == 0, result.output
+    assert result.stderr == (
+        f"Using source remote: {bucket.url}\n"
+        "Failed to parse lock file '.pivot/stages/bad.lock' for stage 'bad': "
+        "YAML is nested too deep\n"
+        "Lock entry 'good' has no size information\n"
+    )
+    deep_input_support.assert_no_generic_report(result.output)
+    assert (consumer / "good.txt").read_bytes() == content
+    pvt = track.read_pvt_file(consumer / "good.txt.pvt")
+    assert pvt is not None and "source" in pvt
+    assert pvt["hash"] == xxhash.xxh64(content).hexdigest()
+    assert pvt["source"]["stage"] == "good"
+    assert not (consumer / "bad.yaml").exists()
+    assert not (consumer / "bad.yaml.pvt").exists()
+    assert (source.root / ".pivot/stages/bad.lock").read_text() == raw

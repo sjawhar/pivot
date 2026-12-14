@@ -3,13 +3,14 @@ from __future__ import annotations
 import contextlib
 import logging
 import posixpath
+import sys
 import threading
 from typing import TYPE_CHECKING
 
 import pytest
 import yaml
 
-from pivot import exceptions, project
+from pivot import exceptions, project, yaml_config
 from pivot import state_dir as state_dir_mod
 from pivot.storage import cache, listing, lock
 from pivot.types import (
@@ -22,7 +23,7 @@ from pivot.types import (
     OutEntry,
     StorageLockData,
 )
-from tests import xxh64_forge
+from tests import deep_input_support, recursion_gc_cases, recursion_gc_support, xxh64_forge
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -1715,3 +1716,60 @@ def test_a_second_lock_write_takes_a_listing_from_beside_the_lock_the_first_wrot
         "listing": written["data"],
         "warnings": [],
     }
+
+
+@pytest.mark.parametrize("reader", ["load", "committed"])
+def test_stage_lock_load_and_committed_deep_yaml_under_safeloader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, reader: str
+) -> None:
+    monkeypatch.setattr(yaml_config, "Loader", yaml.SafeLoader)
+    stage_lock = lock.StageLock("p/s", tmp_path)
+    stage_lock.path.parent.mkdir(parents=True)
+    content = recursion_gc_cases._helper_storage_yaml(550).encode()
+    stage_lock.path.write_bytes(content)
+    if reader == "load":
+        assert stage_lock.read() is None
+        assert caplog.messages == [
+            f"Failed to parse lock file {stage_lock.path}: YAML is nested too deep"
+        ]
+    else:
+        info = stage_lock.path.stat()
+        identity = (info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns)
+        assert lock._LockFile(stage_lock.path, identity).committed() is None
+    deep_input_support.assert_no_generic_report(caplog.text)
+    assert stage_lock.path.read_bytes() == content
+
+
+def test_stage_lock_stack_allowed_yaml_reads_nested_params(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(yaml_config, "Loader", yaml.SafeLoader)
+    depth = (sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 40) // 2
+    params = recursion_gc_cases._helper_storage_lock_params(depth)
+    stage_lock = lock.StageLock("p/s", tmp_path)
+    stage_lock.path.parent.mkdir(parents=True)
+    stage_lock.path.write_text(recursion_gc_cases._helper_storage_lock_yaml(depth))
+    data = stage_lock.read()
+    assert data is not None and data["params"] == params, f"Depth {depth} lock must read"
+    info = stage_lock.path.stat()
+    identity = (info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns)
+    committed = lock._LockFile(stage_lock.path, identity).committed()
+    assert committed is not None and committed.data["params"] == params, (
+        f"Depth {depth} lock must decode"
+    )
+
+
+def test_record_instance_of_stack_allowed_params_records_membership(tmp_path: Path) -> None:
+    stage_lock = lock.StageLock("p/s@a", tmp_path)
+    stage_lock.write(_instance_lock_data())
+    data = stage_lock.read()
+    assert data is not None
+    depth = (sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 40) // 3
+    nested: object = 0
+    for _ in range(depth):
+        nested = [nested]
+    data["params"] = {"x": nested}
+    stage_lock.record_instance_of(data, "p/s")
+    restored = stage_lock.read()
+    assert restored is not None and "instance_of" in restored and restored["instance_of"] == "p/s"
+    assert restored["params"] == {"x": nested}

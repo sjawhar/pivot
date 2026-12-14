@@ -12,7 +12,7 @@ import dulwich.objects
 import dulwich.refs
 import dulwich.repo
 
-from pivot import exceptions, project
+from pivot import exceptions, gc_guard, project
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -148,7 +148,13 @@ def _read_blobs(
     for rel_path in rel_paths:
         full_path = _resolve_path(proj_prefix, rel_path)
         parts = [part for part in full_path.split("/") if part]
-        tree = _tree("/".join(parts[:-1])) if parts else None
+        try:
+            with gc_guard.pause_gc():
+                tree = _tree("/".join(parts[:-1])) if parts else None
+        except RecursionError:
+            raise exceptions.PivotError(
+                f"Git path '{rel_path}' is nested too deep to read"
+            ) from None
         if tree is None or parts[-1].encode() not in tree:
             logger.debug(f"File not found: {full_path}")
             continue

@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Annotated
+import subprocess
+import sys
+from typing import TYPE_CHECKING, Annotated, cast
 
 import pandas as pd
 import pytest
+import yaml
 
-from pivot import cli, compose, discovery, executor, loaders, project
+from pivot import cli, compose, discovery, executor, loaders, project, yaml_config
 from pivot.storage import cache, lock
+from tests import deep_input_support, recursion_gc_cases, recursion_gc_support
 
 if TYPE_CHECKING:
     import pathlib
@@ -18,6 +22,7 @@ if TYPE_CHECKING:
     from pytest_mock import MockerFixture
 
     from conftest import GitRepo
+    from pivot.types import DataDiffResult
 
 # =============================================================================
 # Module-level stage functions (required for pickling)
@@ -1362,3 +1367,386 @@ size: 14
     assert "Restored" in result.output
     assert data_file.is_symlink() is expect_symlink
     assert data_file.read_text() == "cached content"
+
+
+def _helper_data_snapshot(root: pathlib.Path) -> tuple[dict[str, bytes], list[str]]:
+    files = {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file()
+        and not ({".git", "__pycache__", "cache", "locks", "state.lmdb"} & set(path.parts))
+    }
+    status = [
+        line
+        for line in subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=all"],
+            cwd=root,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+        if not any(
+            skip in line
+            for skip in (".pivot/state.lmdb/", ".pivot/cache/", ".pivot/locks/", "__pycache__/")
+        )
+    ]
+    return files, status
+
+
+def _helper_seed_diff(
+    runner: click.testing.CliRunner,
+    monkeypatch: MonkeyPatch,
+    root: pathlib.Path,
+    commit: Callable[[str], str],
+    suffix: str,
+    old: str,
+) -> tuple[pathlib.Path, pathlib.Path]:
+    monkeypatch.setattr(project, "_project_root_cache", None)
+    (root / ".pivot").mkdir(exist_ok=True)
+    if suffix == "json":
+        (root / "pipeline.py").write_text(
+            "from typing import Annotated\n"
+            + "from pivot import Pipeline, loaders, stage\n"
+            + "@stage\n"
+            + "def make_data() -> Annotated[\n"
+            + "    list[dict[str, object]], loaders.JSON[list[dict[str, object]]](empty_factory=list)\n"
+            + "]:\n"
+            + '    return [{"id": 1, "val": 1}]\n'
+            + 'with Pipeline("p") as pipeline:\n'
+            + "    make_data()\n"
+        )
+    else:
+        (root / "pipeline.py").write_text(
+            "import pandas as pd\n"
+            + "from pivot import Pipeline, stage\n"
+            + "@stage\n"
+            + "def make_data() -> pd.DataFrame:\n"
+            + '    return pd.DataFrame([{"id": 1, "val": 1}])\n'
+            + 'with Pipeline("p") as pipeline:\n'
+            + "    make_data()\n"
+        )
+    output = root / "data" / "p" / f"make_data.{suffix}"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(old)
+    old_hash, _ = cache.hash_file(output)
+    committed = runner.invoke(cli.cli, ["--quiet", "commit"])
+    assert committed.exit_code == 0, committed.output
+    commit("Seed data without executing a stage")
+    old_blob = cache.resolve_cache_object_path(root / ".pivot" / "cache" / "files", old_hash)
+    assert old_blob is not None
+    assert old_blob.read_bytes() == old.encode()
+    return output, old_blob
+
+
+def _helper_nested_record(depth: int, leaf: int) -> str:
+    return '{"id":1,"val":' + "[" * depth + str(leaf) + "]" * depth + "}"
+
+
+@pytest.mark.parametrize(
+    ("suffix", "depth", "header"),
+    [
+        pytest.param("json", 500, "", id="json-500"),
+        pytest.param("jsonl", 500, "", id="jsonl-500"),
+        pytest.param("json", 15000, "", id="json-15000"),
+        pytest.param(
+            "jsonl",
+            15000,
+            '{"__pivot_dataframe_metadata__":{"version":1,'
+            + '"columns":[{"name":"id","dtype":"int64"},{"name":"val","dtype":"object"}],'
+            + '"temporal_columns":{}}}\n',
+            id="jsonl-header-15000",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "option",
+    [
+        pytest.param([], id="plain"),
+        pytest.param(["--json"], id="json"),
+        pytest.param(["--md"], id="md"),
+        pytest.param(["--positional"], id="positional"),
+        pytest.param(["--key", "id"], id="key"),
+        pytest.param(["--summary"], id="summary"),
+    ],
+)
+def test_diff_deep_json_and_jsonl_refuse_naming_file(
+    runner: click.testing.CliRunner,
+    git_repo: GitRepo,
+    monkeypatch: MonkeyPatch,
+    suffix: str,
+    depth: int,
+    header: str,
+    option: list[str],
+) -> None:
+    root, commit = git_repo
+    monkeypatch.chdir(root)
+    old = _helper_nested_record(depth, 1)
+    old = "[" + old + "]" if suffix == "json" else header + old + "\n"
+    output, old_blob = _helper_seed_diff(runner, monkeypatch, root, commit, suffix, old)
+    old_bytes = old_blob.read_bytes()
+    new = _helper_nested_record(depth, 2)
+    output.unlink()
+    output.write_text("[" + new + "]" if suffix == "json" else header + new + "\n")
+    before = _helper_data_snapshot(root)
+    rel_path = f"data/p/make_data.{suffix}"
+    result = runner.invoke(cli.cli, ["--quiet", "diff", "--no-tui", *option, rel_path])
+    deep_input_support.assert_cli_refusal(
+        result, f"Data file {rel_path} is nested too deep to compare"
+    )
+    assert _helper_data_snapshot(root) == before
+    assert old_blob.read_bytes() == old_bytes
+
+
+def _helper_seed_added_deep_row(
+    runner: click.testing.CliRunner,
+    monkeypatch: MonkeyPatch,
+    root: pathlib.Path,
+    commit: Callable[[str], str],
+    suffix: str,
+    depth: int,
+) -> tuple[pathlib.Path, pathlib.Path]:
+    shallow = '{"id":0,"val":0}'
+    old = "[" + shallow + "]" if suffix == "json" else shallow + "\n"
+    output, old_blob = _helper_seed_diff(runner, monkeypatch, root, commit, suffix, old)
+    deep = _helper_nested_record(depth, 2)
+    output.unlink()
+    # Unequal row counts bypass reorder comparison, leaving the deep value for the formatter.
+    output.write_text(
+        "[" + shallow + "," + deep + "]" if suffix == "json" else shallow + "\n" + deep + "\n"
+    )
+    return output, old_blob
+
+
+@pytest.mark.parametrize("suffix", ["json", "jsonl"])
+@pytest.mark.parametrize(
+    "option",
+    [
+        pytest.param(["--json"], id="json"),
+        pytest.param(["--json", "--positional"], id="json-positional"),
+        pytest.param(["--json", "--key", "id"], id="json-key"),
+    ],
+)
+def test_diff_added_deep_row_refuses_json_format_naming_file(
+    runner: click.testing.CliRunner,
+    git_repo: GitRepo,
+    monkeypatch: MonkeyPatch,
+    suffix: str,
+    option: list[str],
+) -> None:
+    root, commit = git_repo
+    monkeypatch.chdir(root)
+    _, old_blob = _helper_seed_added_deep_row(runner, monkeypatch, root, commit, suffix, 1200)
+    old_bytes = old_blob.read_bytes()
+    before = _helper_data_snapshot(root)
+    rel_path = f"data/p/make_data.{suffix}"
+
+    result = runner.invoke(cli.cli, ["--quiet", "diff", "--no-tui", *option, rel_path])
+
+    deep_input_support.assert_cli_refusal(
+        result, f"Data file {rel_path} is nested too deep to format"
+    )
+    assert _helper_data_snapshot(root) == before
+    assert old_blob.read_bytes() == old_bytes
+
+
+@pytest.mark.parametrize("suffix", ["json", "jsonl"])
+@pytest.mark.parametrize("option", [pytest.param([], id="plain"), pytest.param(["--md"], id="md")])
+def test_diff_added_deep_row_keeps_plain_and_markdown_summary(
+    runner: click.testing.CliRunner,
+    git_repo: GitRepo,
+    monkeypatch: MonkeyPatch,
+    suffix: str,
+    option: list[str],
+) -> None:
+    root, commit = git_repo
+    monkeypatch.chdir(root)
+    _, old_blob = _helper_seed_added_deep_row(runner, monkeypatch, root, commit, suffix, 1200)
+    old_bytes = old_blob.read_bytes()
+    before = _helper_data_snapshot(root)
+    rel_path = f"data/p/make_data.{suffix}"
+
+    result = runner.invoke(cli.cli, ["--quiet", "diff", "--no-tui", *option, rel_path])
+
+    assert result.exit_code == 0, result.output
+    assert result.stderr == ""
+    assert result.stdout == (
+        f"{rel_path}:\n"
+        "  Rows: 1 -> 2 (+1)\n"
+        "  Columns: 2 -> 2 (+0 added, -0 removed)\n"
+        "  Schema changes:\n"
+        "    ~ val: int64 -> object\n"
+        "  Row changes: +1 added\n"
+    )
+    assert _helper_data_snapshot(root) == before
+    assert old_blob.read_bytes() == old_bytes
+
+
+@pytest.mark.parametrize("suffix", ["json", "jsonl"])
+def test_diff_added_row_keeps_json_format_boundary_value(
+    runner: click.testing.CliRunner,
+    git_repo: GitRepo,
+    monkeypatch: MonkeyPatch,
+    suffix: str,
+) -> None:
+    root, commit = git_repo
+    monkeypatch.chdir(root)
+    # Base accepts margin 20 under pytest stack depth and overflows at margin 16.
+    depth = sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 20
+    _, old_blob = _helper_seed_added_deep_row(runner, monkeypatch, root, commit, suffix, depth)
+    old_bytes = old_blob.read_bytes()
+    before = _helper_data_snapshot(root)
+    rel_path = f"data/p/make_data.{suffix}"
+
+    result = runner.invoke(cli.cli, ["--quiet", "diff", "--no-tui", "--json", rel_path])
+
+    assert result.exit_code == 0, f"depth {depth}: {result.output}"
+    assert result.stderr == ""
+    diffs: list[DataDiffResult] = json.loads(result.stdout)
+    assert len(diffs) == 1
+    diff = diffs[0]
+    assert diff["path"] == rel_path
+    assert (diff["old_rows"], diff["new_rows"], diff["reorder_only"]) == (1, 2, False)
+    assert len(diff["row_changes"]) == 1
+    change = diff["row_changes"][0]
+    assert (change["key"], change["change_type"], change["old_values"]) == (1, "added", None)
+    new_values = change["new_values"]
+    assert new_values is not None
+    assert new_values["id"] == 1
+    value: object = new_values["val"]
+    for _ in range(depth):
+        assert isinstance(value, list)
+        items = cast("list[object]", value)
+        assert len(items) == 1
+        value = items[0]
+    assert value == 2
+    assert _helper_data_snapshot(root) == before
+    assert old_blob.read_bytes() == old_bytes
+
+
+@pytest.mark.parametrize("verbosity", [[], ["--verbose"]])
+def test_diff_existing_data_error_normal_and_verbose_have_no_unexpected_or_traceback(
+    runner: click.testing.CliRunner,
+    git_repo: GitRepo,
+    monkeypatch: MonkeyPatch,
+    verbosity: list[str],
+) -> None:
+    root, commit = git_repo
+    monkeypatch.chdir(root)
+    output, old_blob = _helper_seed_diff(
+        runner, monkeypatch, root, commit, "json", '[{"id":1,"val":1},{"id":1,"val":2}]'
+    )
+    old_bytes = old_blob.read_bytes()
+    output.unlink()
+    output.write_text('[{"id":1,"val":3}]')
+    before = _helper_data_snapshot(root)
+    result = runner.invoke(
+        cli.cli, [*verbosity, "diff", "--no-tui", "--key", "id", "data/p/make_data.json"]
+    )
+    message = (
+        "Duplicate key [1] in old file at rows 0 and 1. "
+        "Key columns must be unique for key-based diff."
+    )
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert result.stderr.endswith(f"Error: {message}\n")
+    deep_input_support.assert_no_generic_report(result.stderr)
+    assert "Unhandled exception" not in result.stderr
+    assert _helper_data_snapshot(root) == before
+    assert old_blob.read_bytes() == old_bytes
+
+
+def test_get_deep_git_tree_path_refuses_by_name(
+    runner: click.testing.CliRunner, git_repo: GitRepo, monkeypatch: MonkeyPatch
+) -> None:
+    repo_path, _ = git_repo
+    (repo_path / ".pivot" / "cache" / "files").mkdir(parents=True)
+    monkeypatch.chdir(repo_path)
+    monkeypatch.setattr(project, "_project_root_cache", repo_path)
+    deep_path = recursion_gc_cases._helper_storage_git_tree(repo_path, 1200)
+    before = recursion_gc_cases._helper_storage_snapshot(repo_path)
+    result = runner.invoke(cli.cli, ["--quiet", "get", "--rev", "HEAD", deep_path, "-o", "out.txt"])
+    deep_input_support.assert_cli_refusal(
+        result, f"Git path '{deep_path}.pvt' is nested too deep to read"
+    )
+    assert not (repo_path / "out.txt").exists()
+    assert recursion_gc_cases._helper_storage_snapshot(repo_path) == before
+
+
+def test_get_rev_deep_pvt_under_safeloader_reports_target_error_and_restores_valid_sibling(
+    runner: click.testing.CliRunner, git_repo: GitRepo, monkeypatch: MonkeyPatch
+) -> None:
+    monkeypatch.setattr(yaml_config, "Loader", yaml.SafeLoader)
+    repo_path, commit = git_repo
+    (repo_path / ".pivot" / "cache" / "files").mkdir(parents=True)
+    monkeypatch.chdir(repo_path)
+    monkeypatch.setattr(project, "_project_root_cache", repo_path)
+    (repo_path / "good.txt").write_text("good content")
+    bad_pvt = repo_path / "bad.txt.pvt"
+    bad_pvt_bytes = recursion_gc_cases._helper_storage_yaml(550).encode()
+    bad_pvt.write_bytes(bad_pvt_bytes)
+    head_sha = commit("Add good file and deep pvt")
+    (repo_path / "good.txt").unlink()
+    before_files, _ = _helper_data_snapshot(repo_path)
+    result = runner.invoke(cli.cli, ["--quiet", "get", "--rev", "HEAD", "bad.txt", "good.txt"])
+    assert result.exit_code == 1, result.output
+    assert result.stderr == ""
+    assert (
+        f"Error: {repo_path / 'bad.txt'} - bad.txt.pvt at HEAD is not a valid .pvt file: "
+        + "YAML is nested too deep"
+    ) in result.stdout
+    deep_input_support.assert_no_generic_report(result.output)
+    assert not (repo_path / "bad.txt").exists()
+    assert (repo_path / "good.txt").read_text() == "good content"
+    assert bad_pvt.read_bytes() == bad_pvt_bytes
+    committed_pvt = subprocess.run(
+        ["git", "show", "HEAD:bad.txt.pvt"], cwd=repo_path, check=True, capture_output=True
+    ).stdout
+    assert committed_pvt == bad_pvt_bytes
+    after_files, after_status = _helper_data_snapshot(repo_path)
+    assert after_files == {**before_files, "good.txt": b"good content"}
+    assert after_status == []
+    actual_head = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo_path, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    assert actual_head == head_sha
+
+
+def test_get_rev_deep_stage_lock_under_safeloader_names_lock_and_revision(
+    runner: click.testing.CliRunner,
+    git_repo: GitRepo,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    root, commit = git_repo
+    monkeypatch.chdir(root)
+    output, old_blob = _helper_seed_diff(
+        runner, monkeypatch, root, commit, "json", '[{"id":1,"val":1}]'
+    )
+    old_bytes = old_blob.read_bytes()
+    stage = "p/make_data"
+    lock_path = root / ".pivot" / "stages" / f"{stage}.lock"
+    deep_lock_bytes = recursion_gc_cases._helper_storage_yaml(550).encode()
+    lock_path.write_bytes(deep_lock_bytes)
+    head_sha = commit("Commit deep stage lock")
+    output.unlink()
+    monkeypatch.setattr(yaml_config, "Loader", yaml.SafeLoader)
+    before = _helper_data_snapshot(root)
+
+    result = runner.invoke(cli.cli, ["--quiet", "get", "--rev", "HEAD", stage])
+
+    warning = (
+        f"Failed to parse lock file .pivot/stages/{stage}.lock at HEAD: YAML is nested too deep"
+    )
+    assert result.exit_code == 1, result.output
+    assert result.stdout == ""
+    assert result.stderr == (
+        f"{warning}\nError: Stage '{stage}' has no lock file at revision 'HEAD'\n"
+    )
+    deep_input_support.assert_no_generic_report(result.output)
+    assert not output.exists()
+    assert lock_path.read_bytes() == deep_lock_bytes
+    assert old_blob.read_bytes() == old_bytes
+    assert _helper_data_snapshot(root) == before
+    actual_head = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=root, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    assert actual_head == head_sha

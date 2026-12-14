@@ -1,22 +1,25 @@
 from __future__ import annotations
 
 import errno
+import logging
 import multiprocessing
 import os
 import pathlib
 import queue
 import re
+import sys
 from typing import TYPE_CHECKING, cast
 
 import pytest
 import xxhash
 import yaml
 
-from pivot import exceptions, project, types
+from pivot import exceptions, project, types, yaml_config
 from pivot.cli import _checkout_restore
 from pivot.remote import sync as transfer
 from pivot.storage import cache, listing, lock, ownership, restore, state, track
 from pivot.types import DirHash, DirManifestEntry, FileHash, TransferResult
+from tests import deep_input_support, recursion_gc_cases, recursion_gc_support
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -1745,3 +1748,41 @@ def test_parse_pvt_data_rejects_a_manifest_that_is_not_a_list() -> None:
     content = b"path: data/\nhash: abc123\nsize: 1024\nmanifest:\n  a.txt: def456\n"
 
     assert restore._parse_pvt_data_from_bytes(content) == "field 'manifest' is not a list"
+
+
+@pytest.mark.parametrize("reader", ["lock", "pvt"])
+def test_parse_lock_and_pvt_deep_yaml_under_safeloader(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, reader: str
+) -> None:
+    monkeypatch.setattr(yaml_config, "Loader", yaml.SafeLoader)
+    content = recursion_gc_cases._helper_storage_yaml(550).encode()
+    if reader == "lock":
+        with caplog.at_level(logging.WARNING, logger="pivot.storage.restore"):
+            assert (
+                restore._parse_lock_data_from_bytes(
+                    content, location=".pivot/stages/p/s.lock at HEAD"
+                )
+                is None
+            )
+        assert caplog.messages == [
+            "Failed to parse lock file .pivot/stages/p/s.lock at HEAD: YAML is nested too deep"
+        ]
+        deep_input_support.assert_no_generic_report(caplog.text)
+    else:
+        result = restore._parse_pvt_data_from_bytes(content)
+        assert isinstance(result, str) and result == "YAML is nested too deep"
+        deep_input_support.assert_no_generic_report(result)
+
+
+def test_parse_lock_and_pvt_stack_allowed_yaml_parse(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(yaml_config, "Loader", yaml.SafeLoader)
+    depth = (sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 40) // 2
+    params = recursion_gc_cases._helper_storage_lock_params(depth)
+    lock_content = recursion_gc_cases._helper_storage_lock_yaml(depth).encode()
+    committed = restore._parse_lock_data_from_bytes(lock_content)
+    assert committed is not None and committed.data["params"] == params, (
+        f"Depth {depth} lock must parse"
+    )
+    # A parse that fell back would return its reason here, not None for a foreign format.
+    pvt_content = recursion_gc_cases._helper_storage_yaml(depth).encode()
+    assert restore._parse_pvt_data_from_bytes(pvt_content) is None

@@ -45,6 +45,7 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
 - **`test_callback_vulnerabilities.py`** - Tests documenting callback detection edge cases
 - **`test_determinism.py`** - Cross-process fingerprint stability tests (builtins, default_factory)
 - **`test_safe_fingerprinting.py`** - Tests for safe fingerprinting error guards (dynamic name access, unsafe fingerprinting and the run cache)
+- **`test_deep_input_refusals.py`** - Named non-downgradable refusals for deeply nested type hints, Pydantic model schemas (including nested model chains and `json_schema_extra` past pydantic's 255 serialization limit), model field annotations, and function/class/default-factory AST sources (direct API and `pivot status --json`, multi-refusal collection, pass-memo and AST-cache non-caching, manifest-cache replay misses), plus cache-miss/skip fallbacks for deeply nested stored `sm:` manifest JSON rows and Row 9 accepted-depth controls
 - **`test_literal_defaults.py`** - Literal default arguments: a default whose live value no longer equals its literal with the same types (assigned after load, or mutated by its own function) is recorded by value; one that still equals it records nothing
 - **`test_registry_default_values.py`** - A retained pipeline's fingerprint memo checks only the
   defaults the computation read, including reached helpers, loader methods and successful

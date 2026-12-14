@@ -4,17 +4,22 @@ import hashlib
 import hmac
 import json
 import subprocess
+import sys
 from typing import TYPE_CHECKING
 
 import pytest
 import yaml
 
 from conftest import isolated_pivot_dir
-from pivot import cli, compose, discovery, git, project, stage_def
-from tests import helpers
+from pivot import cli, compose, discovery, exceptions, git, project, stage_def, yaml_config
+from pivot.show import params as params_mod
+from pivot.types import ChangeType, OutputFormat
+from tests import deep_input_support, helpers
+from tests import recursion_gc_support as recursion_support
 
 if TYPE_CHECKING:
     import pathlib
+    from collections.abc import Callable
 
     import click.testing
     from pytest_mock import MockerFixture
@@ -963,3 +968,686 @@ def test_override_for_excluded_field_stage_keeps_the_registered_value(
 
     assert repro.exit_code == 0, repro.output
     assert (cwd / "data" / "p" / "alpha.txt").read_text() == "present:7"
+
+
+_DEEP_PARAMS_PIPELINE = """\
+from typing import Any
+import pydantic
+from pivot import Pipeline, StageParams, stage
+from pivot.decorators import no_fingerprint
+
+def deep(depth):
+    value = "private-leaf"
+    for _ in range(depth):
+        value = [value]
+    return value
+
+class P(StageParams):
+    data: Any = None
+
+@no_fingerprint()
+@stage
+def s(params: P) -> str:
+    return "must not run"
+
+with Pipeline("p") as pipeline:
+    s(params=P(data=VALUE))
+"""
+
+
+def _helper_project_files(root: pathlib.Path) -> dict[str, bytes]:
+    """Every project file but runtime state and coverage's data files (`.coverage*`), which a run
+    under `--cov` writes into the project from each pivot process."""
+    return {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file()
+        and not {".git", "__pycache__", "cache", "state.lmdb"} & set(path.relative_to(root).parts)
+        and not (path.name == ".coverage" or path.name.startswith(".coverage."))
+    }
+
+
+def _helper_git_snapshot(root: pathlib.Path) -> bytes:
+    return subprocess.run(
+        ["git", "status", "--porcelain", "--untracked-files=all"],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    ).stdout
+
+
+def _helper_commit_deep_project(root: pathlib.Path) -> None:
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True, capture_output=True)
+    (root / ".gitignore").write_text("__pycache__/\n.pivot/cache/\n.pivot/state.lmdb/\n")
+    subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    )
+
+
+@pytest.mark.parametrize("option", [[], ["--json"], ["--md"]], ids=["plain", "json", "md"])
+def test_params_show_deep_stage_params_refuses_by_stage_name(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, option: list[str]
+) -> None:
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        (cwd / "pipeline.py").write_text(_DEEP_PARAMS_PIPELINE.replace("VALUE", "deep(255)"))
+        _helper_commit_deep_project(cwd)
+        before, status = _helper_project_files(cwd), _helper_git_snapshot(cwd)
+        result = runner.invoke(cli.cli, ["--quiet", "params", "show", *option])
+        deep_input_support.assert_cli_refusal(
+            result, "Parameters for stage 'p/s' are nested too deep to serialize"
+        )
+        assert _helper_project_files(cwd) == before
+        assert _helper_git_snapshot(cwd) == status
+
+
+@pytest.mark.parametrize("option", [[], ["--json"]], ids=["plain", "json"])
+def test_repro_deep_stage_params_refuses_before_writing(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, option: list[str]
+) -> None:
+    refusal = "Parameters for stage 'p/s' are nested too deep to serialize"
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        (cwd / "pipeline.py").write_text(_DEEP_PARAMS_PIPELINE.replace("VALUE", "deep(255)"))
+        before = _helper_project_files(cwd)
+        result = runner.invoke(cli.cli, ["--quiet", "repro", *option])
+        deep_input_support.assert_no_generic_report(result.output)
+        assert result.exit_code == 1
+        if "--json" in option:
+            events = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+            completed = {
+                event["stage"]: event for event in events if event["type"] == "stage_complete"
+            }
+            assert completed["p/s"]["status"] == "failed"
+            assert completed["p/s"]["reason"] == refusal
+        else:
+            assert refusal in result.output
+        assert _helper_project_files(cwd) == before
+
+
+@pytest.mark.parametrize("option", [[], ["--json"], ["--md"]], ids=["plain", "json", "md"])
+def test_params_show_deep_secret_value_refuses_without_leaking_secret(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    option: list[str],
+) -> None:
+    monkeypatch.setenv("PIVOT_SECRET_KEY", "ab" * 32)
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        (cwd / "pipeline.py").write_text(
+            _DEEP_PARAMS_PIPELINE.replace("data: Any = None", "data: pydantic.Secret[Any]").replace(
+                "VALUE", "pydantic.Secret(deep(10005))"
+            )
+        )
+        _helper_commit_deep_project(cwd)
+        before, status = _helper_project_files(cwd), _helper_git_snapshot(cwd)
+        result = runner.invoke(cli.cli, ["--quiet", "params", "show", *option])
+        deep_input_support.assert_cli_refusal(
+            result, "Secret parameter for stage 'p/s' is nested too deep to hash"
+        )
+        assert "private-leaf" not in result.output
+        assert _helper_project_files(cwd) == before
+        assert _helper_git_snapshot(cwd) == status
+
+
+def test_params_show_stack_safe_secret_keeps_digest(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # CPython 3.13 Py_C_RECURSION_LIMIT=10000; base measured max=9977 via CliRunner (stack=32).
+    depth = 10_000 - recursion_support._helper_stack_depth() - 30
+    monkeypatch.setenv("PIVOT_SECRET_KEY", "ab" * 32)
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        (cwd / "pipeline.py").write_text(
+            _DEEP_PARAMS_PIPELINE.replace("data: Any = None", "data: pydantic.Secret[Any]").replace(
+                "VALUE", f"pydantic.Secret(deep({depth}))"
+            )
+        )
+        result = runner.invoke(cli.cli, ["--quiet", "params", "show", "--json"])
+    expected = (
+        "hmac:"
+        + hmac.new(
+            bytes.fromhex("ab" * 32),
+            ("[" * depth + '"private-leaf"' + "]" * depth).encode(),
+            hashlib.sha256,
+        ).hexdigest()[:16]
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {"p/s": {"data": expected}}
+    assert result.stderr == ""
+
+
+def test_deep_secret_status_refuses_without_leaking_secret(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PIVOT_SECRET_KEY", "ab" * 32)
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        (cwd / "pipeline.py").write_text(
+            _DEEP_PARAMS_PIPELINE.replace("data: Any = None", "data: pydantic.Secret[Any]").replace(
+                "VALUE", "pydantic.Secret(deep(10005))"
+            )
+        )
+        lock_path = cwd / ".pivot" / "stages" / "p" / "s.lock"
+        lock_path.parent.mkdir(parents=True)
+        lock_path.write_text(
+            "schema_version: 3\ncode_manifest: {}\nparams:\n  data: hmac:0000000000000000\n"
+            + "deps: []\nouts: []\n"
+        )
+        _helper_commit_deep_project(cwd)
+        before, status = _helper_project_files(cwd), _helper_git_snapshot(cwd)
+        result = runner.invoke(cli.cli, ["--quiet", "status"])
+        assert result.exit_code == 1, result.output
+        deep_input_support.assert_no_generic_report(result.output)
+        assert "Secret parameter for stage 'p/s' is nested too deep to hash" in result.output
+        assert "private-leaf" not in result.output
+        assert _helper_project_files(cwd) == before
+        assert _helper_git_snapshot(cwd) == status
+
+
+@pytest.mark.parametrize("force", [[], ["--force"]], ids=["normal", "force"])
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(["repro"], id="plain"),
+        pytest.param(["--quiet", "repro", "--json"], id="json"),
+    ],
+)
+def test_deep_secret_repro_refuses_without_leaking_secret(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    args: list[str],
+    force: list[str],
+) -> None:
+    refusal = (
+        "Pivot cannot send a value the stage carries to the worker: it is nested too deep to pickle"
+    )
+    monkeypatch.setenv("PIVOT_SECRET_KEY", "ab" * 32)
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        (cwd / "pipeline.py").write_text(
+            _DEEP_PARAMS_PIPELINE.replace("data: Any = None", "data: pydantic.Secret[Any]").replace(
+                "VALUE", "pydantic.Secret(deep(10005))"
+            )
+        )
+        before = _helper_project_files(cwd)
+        result = runner.invoke(cli.cli, [*args, *force])
+        assert result.exit_code == 1, result.output
+        deep_input_support.assert_no_generic_report(result.output)
+        if "--json" in args:
+            events = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+            completed = {
+                event["stage"]: event for event in events if event["type"] == "stage_complete"
+            }
+            assert completed["p/s"]["status"] == "failed"
+            assert completed["p/s"]["reason"] == refusal
+        else:
+            assert result.output.splitlines().count(f"Stage p/s failed: {refusal}") == 1, (
+                result.output
+            )
+        assert "private-leaf" not in result.output
+        assert _helper_project_files(cwd) == before
+
+
+@pytest.mark.parametrize("force", [[], ["--force"]], ids=["normal", "force"])
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(["repro"], id="plain"),
+        pytest.param(["--quiet", "repro", "--json"], id="json"),
+    ],
+)
+def test_repro_deep_param_refuses_sending_naming_stage(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, args: list[str], force: list[str]
+) -> None:
+    refusal = (
+        "Pivot cannot send a value the stage carries to the worker: it is nested too deep to pickle"
+    )
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        # 10,005 exceeds the base send-pickle boundary (4,989/4,990 under pytest): the base fails
+        # in the send, `Unexpected PicklingError: Could not pickle the task to send it to the
+        # workers.`, before W08's parameter serialization.
+        (cwd / "pipeline.py").write_text(_DEEP_PARAMS_PIPELINE.replace("VALUE", "deep(10005)"))
+        before = _helper_project_files(cwd)
+        result = runner.invoke(cli.cli, [*args, *force])
+        assert result.exit_code == 1, result.output
+        deep_input_support.assert_no_generic_report(result.output)
+        if "--json" in args:
+            events = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+            completed = {
+                event["stage"]: event for event in events if event["type"] == "stage_complete"
+            }
+            assert completed["p/s"]["status"] == "failed"
+            assert completed["p/s"]["reason"] == refusal
+        else:
+            assert result.output.splitlines().count(f"Stage p/s failed: {refusal}") == 1, (
+                result.output
+            )
+        assert "private-leaf" not in result.output
+        assert _helper_project_files(cwd) == before
+
+
+def test_repro_deep_param_verbose_keeps_named_line_and_engine_traceback(
+    tmp_path: pathlib.Path,
+) -> None:
+    """`--verbose` keeps the engine's traceback of a stage failure beside W37's named line."""
+    root = tmp_path / "project"
+    home = tmp_path / "home"
+    root.mkdir()
+    home.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    assert helpers.run_pivot(root, home, "init").returncode == 0
+    (root / "pipeline.py").write_text(_DEEP_PARAMS_PIPELINE.replace("VALUE", "deep(10005)"))
+    before = _helper_project_files(root)
+
+    result = helpers.run_pivot(root, home, "--verbose", "repro")
+
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, output
+    assert (
+        output.splitlines().count(
+            "Stage p/s failed: Pivot cannot send a value the stage carries to the worker: "
+            + "it is nested too deep to pickle"
+        )
+        == 1
+    ), output
+    assert "Traceback (most recent call last)" in output, output
+    assert "Unexpected PicklingError" not in output, output
+    assert "private-leaf" not in output
+    assert _helper_project_files(root) == before
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(["status", "--json"], id="status-json"),
+        pytest.param(["repro"], id="repro-plain"),
+        pytest.param(["repro", "--json"], id="repro-json"),
+    ],
+)
+def test_params_yaml_value_nested_too_deep_refuses_naming_key(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, command: list[str]
+) -> None:
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        (cwd / "pipeline.py").write_text(_DEEP_PARAMS_PIPELINE.replace("VALUE", "None"))
+        (cwd / "params.yaml").write_text(
+            "p/s:\n  data: &n0 [1]\n"
+            + "".join(f"  unused{i}: &n{i} [*n{i - 1}]\n" for i in range(1, 490))
+            + "  data: *n489\n"
+        )
+        _helper_commit_deep_project(cwd)
+        before, status = _helper_project_files(cwd), _helper_git_snapshot(cwd)
+        result = runner.invoke(cli.cli, ["--quiet", *command])
+        refusal = "params.yaml key 'p/s' is nested too deep to merge"
+        if command == ["repro", "--json"]:
+            assert result.exit_code == 1, result.output
+            deep_input_support.assert_no_generic_report(result.output)
+            assert result.stderr == f"Error: {refusal}\n"
+            events = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+            assert events[0] == {"type": "schema_version", "version": 4}
+            assert all(
+                event["type"] in {"schema_version", "engine_state_changed"} for event in events
+            ), events
+        else:
+            deep_input_support.assert_cli_refusal(result, refusal)
+        assert _helper_project_files(cwd) == before
+        assert _helper_git_snapshot(cwd) == status
+
+
+def test_params_default_nested_too_deep_with_override_refuses_naming_key(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        (cwd / "pipeline.py").write_text(_DEEP_PARAMS_PIPELINE.replace("VALUE", "deep(489)"))
+        (cwd / "params.yaml").write_text("p/s:\n  data: 1\n")
+        _helper_commit_deep_project(cwd)
+        before, status = _helper_project_files(cwd), _helper_git_snapshot(cwd)
+        result = runner.invoke(cli.cli, ["--quiet", "status", "--json"])
+        deep_input_support.assert_cli_refusal(
+            result, "params.yaml key 'p/s' is nested too deep to merge"
+        )
+        assert _helper_project_files(cwd) == before
+        assert _helper_git_snapshot(cwd) == status
+
+
+def test_params_nested_mappings_too_deep_to_merge_refuses_naming_key(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+) -> None:
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        source = _DEEP_PARAMS_PIPELINE.replace("value = [value]", 'value = {"x": value}')
+        (cwd / "pipeline.py").write_text(source.replace("VALUE", "deep(325)"))
+        (cwd / "params.yaml").write_text(
+            "p/s:\n  data: &n0 {x: 1}\n"
+            + "".join(f"  unused{i}: &n{i} {{x: *n{i - 1}}}\n" for i in range(1, 325))
+            + "  data: *n324\n"
+        )
+        _helper_commit_deep_project(cwd)
+        before, status = _helper_project_files(cwd), _helper_git_snapshot(cwd)
+        result = runner.invoke(cli.cli, ["--quiet", "status", "--json"])
+        deep_input_support.assert_cli_refusal(
+            result, "params.yaml key 'p/s' is nested too deep to merge"
+        )
+        assert _helper_project_files(cwd) == before
+        assert _helper_git_snapshot(cwd) == status
+
+
+@pytest.mark.parametrize(
+    ("option", "key", "action", "depth_margin"),
+    [
+        pytest.param([], "data", "compare", -100, id="plain"),
+        pytest.param(["--json"], "data", "compare", -100, id="json"),
+        pytest.param(["--md"], "data", "compare", -100, id="md"),
+        pytest.param([], "removed", "format", -100, id="removed-plain"),
+        pytest.param(["--json"], "removed", "format", 14, id="removed-json"),
+        pytest.param(["--md"], "removed", "format", -100, id="removed-md"),
+    ],
+)
+def test_params_diff_deep_head_lock_refuses_naming_stage_and_key(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    option: list[str],
+    key: str,
+    action: str,
+    depth_margin: int,
+) -> None:
+    # At test stack 32, the CLI formatter is at stack 42: depth 954 reaches JSON, not precision.
+    depth = sys.getrecursionlimit() - recursion_support._helper_stack_depth() - depth_margin
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        (cwd / "pipeline.py").write_text(_DEEP_PARAMS_PIPELINE.replace("VALUE", "1"))
+        lock_path = cwd / ".pivot" / "stages" / "p" / "s.lock"
+        lock_path.parent.mkdir(parents=True)
+        lock_path.write_text(
+            f"schema_version: 3\ncode_manifest: {{}}\ndeps: []\nouts: []\nparams:\n  {key}: &n0 [1]\n"
+            + "".join(f"  unused{i}: &n{i} [*n{i - 1}]\n" for i in range(1, depth))
+            + f"  {key}: *n{depth - 1}\n"
+        )
+        _helper_commit_deep_project(cwd)
+        before, status = _helper_project_files(cwd), _helper_git_snapshot(cwd)
+        result = runner.invoke(cli.cli, ["--quiet", "params", "diff", *option])
+        deep_input_support.assert_cli_refusal(
+            result, f"Parameter '{key}' of stage 'p/s' is nested too deep to {action}"
+        )
+        assert _helper_project_files(cwd) == before
+        assert _helper_git_snapshot(cwd) == status
+
+
+@pytest.mark.parametrize("option", [[], ["--json"]], ids=["plain", "json"])
+def test_params_diff_deep_head_yaml_under_safeloader_warns_and_treats_head_as_absent(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    option: list[str],
+) -> None:
+    monkeypatch.setattr(yaml_config, "Loader", yaml.SafeLoader)
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        (cwd / "pipeline.py").write_text(_DEEP_PARAMS_PIPELINE.replace("VALUE", "1"))
+        lock_path = cwd / ".pivot" / "stages" / "p" / "s.lock"
+        lock_path.parent.mkdir(parents=True)
+        lock_path.write_text(
+            "schema_version: 3\ncode_manifest: {}\ndeps: []\nouts: []\nparams:\n"
+            + "".join("  " * (level + 1) + f"unused: &n{level}\n" for level in range(550))
+            + "  " * 551
+            + "[1]\n  data: *n0\n"
+        )
+        _helper_commit_deep_project(cwd)
+        before, status = _helper_project_files(cwd), _helper_git_snapshot(cwd)
+        result = runner.invoke(cli.cli, ["--quiet", "params", "diff", *option])
+        assert result.exit_code == 0, result.output
+        assert result.stderr == (
+            "Failed to parse lock file .pivot/stages/p/s.lock at HEAD: YAML is nested too deep\n"
+        )
+        deep_input_support.assert_no_generic_report(result.output)
+        if "--json" in option:
+            assert json.loads(result.stdout) == [
+                {"stage": "p/s", "key": "data", "old": None, "new": 1, "change_type": "added"}
+            ]
+        else:
+            assert "p/s" in result.stdout
+            assert "data" in result.stdout
+            assert "added" in result.stdout
+            assert "p/s data - 1 added" in " ".join(result.stdout.split())
+        assert _helper_project_files(cwd) == before
+        assert _helper_git_snapshot(cwd) == status
+
+
+@pytest.mark.parametrize("output_format", [None, OutputFormat.JSON, OutputFormat.MD])
+def test_format_params_deep_value_refuses_naming_stage_and_key(
+    output_format: OutputFormat | None,
+) -> None:
+    value: params_mod.ParamValue = 1
+    for _ in range(1100):
+        value = [value]
+    with pytest.raises(exceptions.PivotError) as caught:
+        params_mod.format_params_table({"p/s": {"data": value}}, output_format)
+    assert str(caught.value) == "Parameter 'data' of stage 'p/s' is nested too deep to format"
+    deep_input_support.assert_no_generic_report(str(caught.value))
+
+
+def _helper_deep_param(depth: int) -> params_mod.ParamValue:
+    value: params_mod.ParamValue = 1
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+def _helper_format_params_json(depth: int) -> str:
+    return params_mod.format_params_table(
+        {"a": {"ok": 1}, "p/s": {"data": _helper_deep_param(depth)}}, OutputFormat.JSON
+    )
+
+
+def _helper_format_param_diffs_json(depth: int) -> str:
+    return params_mod.format_diff_table(
+        [
+            params_mod.ParamDiff(
+                stage="a", key="ok", old=1, new=2, change_type=ChangeType.MODIFIED
+            ),
+            params_mod.ParamDiff(
+                stage="p/s",
+                key="data",
+                old=None,
+                new=_helper_deep_param(depth),
+                change_type=ChangeType.ADDED,
+            ),
+        ],
+        OutputFormat.JSON,
+    )
+
+
+def _helper_format_refusal(call: Callable[[int], str], depth: int) -> str | None:
+    """The refusal ``call`` gives at ``depth``, or None when it formats; any other error escapes."""
+    try:
+        call(depth)
+    except exceptions.PivotError as error:
+        assert type(error) is exceptions.PivotError, f"Depth {depth}: {error!r}"
+        return str(error)
+    return None
+
+
+@pytest.mark.parametrize(
+    ("call", "expected"),
+    [
+        pytest.param(
+            _helper_format_params_json,
+            '{\n  "a": {\n    "ok": 1\n  },\n  "p/s": {\n    "data": VALUE\n  }\n}',
+            id="show",
+        ),
+        pytest.param(
+            _helper_format_param_diffs_json,
+            '[\n  {\n    "stage": "a",\n    "key": "ok",\n    "old": 1,\n    "new": 2,\n'
+            + '    "change_type": "modified"\n  },\n  {\n    "stage": "p/s",\n    "key": "data",\n'
+            + '    "old": null,\n    "new": VALUE,\n    "change_type": "added"\n  }\n]',
+            id="diff",
+        ),
+    ],
+)
+def test_format_params_json_base_boundary_keeps_formatted_value(
+    call: Callable[[int], str], expected: str
+) -> None:
+    # Highest passing offset at base 806b3ef, the same on CPython 3.13.5 and 3.13.18: -6 under
+    # `pytest` and `python -m pytest` (962 levels at stack 32), -7 under coverage (`pytest --cov`
+    # and CI's `pytest -n auto --cov`). Zero margin under coverage, so a frame the head adds to the
+    # walk fails it in CI; a later 3.13 release that costs more frames per level fails it too.
+    depth = sys.getrecursionlimit() - recursion_support._helper_stack_depth() - 7
+    value_json = (
+        "[\n"
+        + "".join("  " * (level + 2) + "[\n" for level in range(1, depth))
+        + "  " * (depth + 2)
+        + "1\n"
+        + "\n".join("  " * (level + 2) + "]" for level in range(depth - 1, -1, -1))
+    )
+    assert call(depth) == expected.replace("VALUE", value_json)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [_helper_format_params_json, _helper_format_param_diffs_json],
+    ids=["show", "diff"],
+)
+def test_format_params_json_boundary_window_names_deep_key(call: Callable[[int], str]) -> None:
+    # Near the first failing depth the overflow moves between the JSON encoder and the precision
+    # walk; each depth there must name the deep key, never the shallow sibling or a generic text.
+    start = sys.getrecursionlimit() - recursion_support._helper_stack_depth() - 100
+    first = next(
+        (depth for depth in range(start, start + 300) if _helper_format_refusal(call, depth)),
+        None,
+    )
+    assert first is not None, f"No refusal between depths {start} and {start + 300}"
+    expected = "Parameter 'data' of stage 'p/s' is nested too deep to format"
+    outcomes = {
+        depth: _helper_format_refusal(call, depth) for depth in range(first - 30, first + 31)
+    }
+    wrong = {
+        depth: outcome for depth, outcome in outcomes.items() if outcome not in (None, expected)
+    }
+    assert wrong == {}, f"Window around first failing depth {first} gave other outcomes: {wrong}"
+    assert _helper_format_refusal(call, first + 1) == expected
+
+
+def test_params_comparison_stack_safe_value_keeps_outcome() -> None:
+    depth = sys.getrecursionlimit() - recursion_support._helper_stack_depth() - 40
+    value: params_mod.ParamValue = 1
+    for _ in range(depth):
+        value = [value]
+    assert params_mod.diff_params({"p/s": {"data": value}}, {"p/s": {"data": value}}) == []
+
+
+@pytest.mark.parametrize("args", [["params", "show"], ["status", "--json"]])
+def test_params_show_deep_params_yaml_under_safeloader_refuses_by_name(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    args: list[str],
+) -> None:
+    monkeypatch.setattr(yaml_config, "Loader", yaml.SafeLoader)
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        (cwd / "pipeline.py").write_text(_DEEP_PARAMS_PIPELINE.replace("VALUE", "1"))
+        path = cwd / "params.yaml"
+        path.write_text("".join("  " * index + "x:\n" for index in range(550)))
+        _helper_commit_deep_project(cwd)
+        before, status = _helper_project_files(cwd), _helper_git_snapshot(cwd)
+        result = runner.invoke(cli.cli, ["--quiet", *args])
+        deep_input_support.assert_cli_refusal(
+            result, f"Failed to parse {path}: YAML is nested too deep"
+        )
+        assert _helper_project_files(cwd) == before
+        assert _helper_git_snapshot(cwd) == status
+
+
+_DEEP_ALIAS_PIPELINE = """\
+from typing import Annotated, TypeAliasType
+import pydantic
+from pivot import Pipeline, StageParams, stage
+from pivot.decorators import no_fingerprint
+
+class IntValidator:
+    def __get_pydantic_core_schema__(self, source, handler):
+        return handler(int)
+
+alias = pydantic.SecretStr
+for i in range(1100):
+    alias = TypeAliasType(f"A{i}", alias)
+
+class P(StageParams):
+    data: Annotated[alias, IntValidator()] = 1
+
+@no_fingerprint()
+@stage
+def s(params: P) -> str:
+    return "must not run"
+
+with Pipeline("p") as pipeline:
+    s(params=P())
+"""
+
+
+def test_cli_deep_param_annotation_refuses_without_leaking_input(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+) -> None:
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        (cwd / "pipeline.py").write_text(_DEEP_ALIAS_PIPELINE)
+        (cwd / "params.yaml").write_text("p/s:\n  data: never-echo-this-secret\n")
+        _helper_commit_deep_project(cwd)
+        before, status = _helper_project_files(cwd), _helper_git_snapshot(cwd)
+        result = runner.invoke(cli.cli, ["--quiet", "status", "--json"])
+        deep_input_support.assert_cli_refusal(
+            result,
+            "params.yaml key 'p/s': parameter 'data' of stage 'p/s' "
+            + "has an annotation nested too deep",
+        )
+        assert "never-echo-this-secret" not in result.output
+        assert _helper_project_files(cwd) == before
+        assert _helper_git_snapshot(cwd) == status
+
+
+_INT_PARAM_PIPELINE = """\
+from pivot import Pipeline, StageParams, stage
+
+class P(StageParams):
+    data: int = 1
+
+@stage
+def s(params: P) -> str:
+    return "must not run"
+
+with Pipeline("p") as pipeline:
+    s(params=P())
+"""
+
+
+@pytest.mark.parametrize("option", [[], ["--json"]], ids=["plain", "json"])
+def test_status_invalid_params_yaml_value_too_deep_to_describe_refuses_naming_key(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, option: list[str]
+) -> None:
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        (cwd / "pipeline.py").write_text(_INT_PARAM_PIPELINE)
+        # An earlier key holds every level, so deepcopy's memo keeps the merge shallow and only
+        # repr() of the invalid value passes CPython's C recursion limit, in linear time.
+        levels = ["&a0 [1]"] + [f"&a{i} [*a{i - 1}]" for i in range(1, 10010)]
+        (cwd / "params.yaml").write_text(
+            "p/s:\n  other: [" + ", ".join(levels) + "]\n  data: *a10009\n"
+        )
+        _helper_commit_deep_project(cwd)
+        before, status = _helper_project_files(cwd), _helper_git_snapshot(cwd)
+        result = runner.invoke(cli.cli, ["--quiet", "status", *option])
+        deep_input_support.assert_cli_refusal(
+            result,
+            "params.yaml key 'p/s': parameter 'data' of stage 'p/s' has a value nested too deep",
+        )
+        assert _helper_project_files(cwd) == before
+        assert _helper_git_snapshot(cwd) == status

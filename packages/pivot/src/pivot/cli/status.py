@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import click
 import tqdm
 
-from pivot import config, display, exceptions, expansion, project, types
+from pivot import config, display, exceptions, expansion, gc_guard, project, types
 from pivot import status as status_mod
 from pivot.cli import completion, console
 from pivot.cli import decorators as cli_decorators
@@ -497,7 +497,23 @@ def _output_explain_json(
     if suggestions:
         data["suggestions"] = suggestions
 
-    click.echo(display.to_json(data, indent=2))
+    try:
+        with gc_guard.pause_gc():
+            rendered = display.to_json(data, indent=2)
+    except RecursionError:
+        for exp in explanations:
+            stage_name = exp["stage_name"]
+            for change in exp["param_changes"]:
+                # Match ``data``'s 4-level wrapper depth so boundary depths still name the key.
+                display.to_json(
+                    {"s": [{"p": [change]}]},
+                    indent=2,
+                    source=f"Parameter '{change['key']}' of stage '{stage_name}'",
+                )
+        raise exceptions.PivotError(
+            "Status explanation is nested too deep to encode as JSON"
+        ) from None
+    click.echo(rendered)
 
 
 def _output_text(

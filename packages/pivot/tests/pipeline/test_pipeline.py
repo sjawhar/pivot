@@ -305,6 +305,35 @@ def test_include_keeps_one_stage_whose_function_binds_a_new_nan(
     assert combined.list_stages() == ["same/train"]
 
 
+def _deep_closure_cell() -> Callable[..., float]:
+    """A new function on every call, closing over a list nested too deep to write as text."""
+    deep: list[Any] = []
+    for _ in range(15000):
+        deep = [deep]
+
+    def drop_low() -> float:
+        return float(len(deep))
+
+    return drop_low
+
+
+def test_include_refuses_by_name_a_stage_whose_closure_value_is_too_deep(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Comparing two definitions of one stage writes their closure values as text: one nested too
+    deep for that refuses the stage by name."""
+    with pytest.raises(exceptions.StageDefinitionError) as caught:
+        _include_both(
+            tmp_path,
+            _make_stage_info("same/train", func=_deep_closure_cell()),
+            _make_stage_info("same/train", func=_deep_closure_cell()),
+        )
+    assert str(caught.value) == (
+        "A closure cell or default of '_deep_closure_cell.<locals>.drop_low' is nested too deep "
+        + "to fingerprint"
+    )
+
+
 def test_include_keeps_one_stage_whose_python_types_differ(tmp_path: pathlib.Path) -> None:
     """No run-time code reads ArtifactRef.python_type, and a re-imported user type is new."""
     again = _train_info(

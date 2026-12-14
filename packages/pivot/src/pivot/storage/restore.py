@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, NotRequired, TypedDict
 import xxhash
 import yaml
 
-from pivot import config, display, exceptions, git, project, types, yaml_config
+from pivot import config, display, exceptions, gc_guard, git, project, types, yaml_config
 from pivot import state_dir as state_dir_mod
 from pivot.storage import cache, listing, lock, naming, ownership, state, track
 from pivot.types import HashInfo, is_dir_hash
@@ -72,11 +72,20 @@ class StageTarget(TypedDict):
     """Fallback lock output key -> workspace path for older locks with no recorded path."""
 
 
-def _parse_lock_data_from_bytes(content: bytes) -> lock.CommittedLock | None:
+def _parse_lock_data_from_bytes(
+    content: bytes, *, location: str | None = None
+) -> lock.CommittedLock | None:
     """Parse committed lock file content from bytes, an older pivot's format included."""
     try:
-        data: object = yaml.load(content, Loader=yaml_config.Loader)
+        with gc_guard.pause_gc():
+            data: object = yaml.load(content, Loader=yaml_config.Loader)
     except yaml.YAMLError:
+        return None
+    except RecursionError:
+        if location is None:
+            logger.warning("Failed to parse lock file: YAML is nested too deep")
+        else:
+            logger.warning("Failed to parse lock file %s: YAML is nested too deep", location)
         return None
     parsed = lock.parse_committed(data)
     return parsed if isinstance(parsed, lock.CommittedLock) else None
@@ -89,9 +98,12 @@ def _parse_pvt_data_from_bytes(
     with an older pivot's inline directory listing, or why a restore cannot use it
     (``track.pvt_field_error``)."""
     try:
-        data: object = yaml.load(content, Loader=yaml_config.Loader)
+        with gc_guard.pause_gc():
+            data: object = yaml.load(content, Loader=yaml_config.Loader)
     except yaml.YAMLError:
         return None
+    except RecursionError:
+        return "YAML is nested too deep"
     return track.parse_pvt(data)
 
 
@@ -115,7 +127,7 @@ def get_lock_data_from_revision(
         if content is not None:
             if candidate != state_dir:
                 state_dir_mod.report_legacy_state_dir(state_dir)
-            committed = _parse_lock_data_from_bytes(content)
+            committed = _parse_lock_data_from_bytes(content, location=f"{rel_path} at {rev}")
             return None if committed is None else lock.LocatedLock(committed, stages_rel)
     return None
 

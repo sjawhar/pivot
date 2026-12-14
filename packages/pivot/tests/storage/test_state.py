@@ -17,6 +17,7 @@ import pytest
 from pivot import run_history
 from pivot.storage import cache, state
 from pivot.types import DeferredWrites, NoCommitRun
+from tests import recursion_gc_support
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -2259,3 +2260,20 @@ def test_a_record_that_already_names_the_stage_opens_no_write(
 
     assert agreeing == 0, opened
     assert len(opened) == 1, opened
+
+
+def test_json_object_deep_json_returns_none() -> None:
+    assert state._json_object(b'{"x":' + b"[" * 15000 + b"0" + b"]" * 15000 + b"}") is None
+
+
+def test_json_object_stack_allowed_json_keeps_object() -> None:
+    # CPython 3.13 C_RECURSION_LIMIT is 10000; measured base ceiling under pytest (32 frames) is
+    # 9982 for {"x":[...]} (9983 for [...]). Subtract current stack plus 20-frame margin.
+    depth = 10000 - recursion_gc_support._helper_stack_depth() - 20
+    parsed = state._json_object(b'{"x":' + b"[" * depth + b"0" + b"]" * depth + b"}")
+    assert parsed is not None
+    value: object = parsed["x"]
+    for _ in range(depth):
+        assert isinstance(value, list)
+        value = value[0]
+    assert value == 0

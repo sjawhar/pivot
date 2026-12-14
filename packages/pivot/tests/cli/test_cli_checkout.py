@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import pathlib
 import shutil
 import stat
+import subprocess
+import sys
 from typing import TYPE_CHECKING
 
 import click.testing
@@ -16,7 +19,7 @@ from pivot import cli, discovery, types
 from pivot.cli import _checkout_restore
 from pivot.cli import checkout as checkout_mod
 from pivot.storage import cache, lock, store, track
-from tests import helpers
+from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -1287,3 +1290,172 @@ def test_checkout_refuses_stage_output_with_tracked_child(
 
         assert tracked_path.read_text() == "user input"
         assert sidecar_path.exists()
+
+
+def test_checkout_only_missing_deep_directory_refuses_by_name(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    with isolated_pivot_dir(runner, tmp_path):
+        _setup_test_project()
+        data_dir = pathlib.Path("images")
+        data_dir.mkdir()
+        (data_dir / "cat.jpg").write_bytes(b"cat image")
+        (data_dir / "dog.jpg").write_bytes(b"dog image")
+        tracked = runner.invoke(cli.cli, ["--quiet", "track", "images"])
+        assert tracked.exit_code == 0, tracked.output
+        pvt = pathlib.Path("images.pvt")
+        pvt_listing = pathlib.Path("images.pvt.listing")
+        pvt_bytes = pvt.read_bytes()
+        listing_bytes = pvt_listing.read_bytes()
+        (data_dir / "dog.jpg").unlink()
+        extra = data_dir / "untracked"
+        with recursion_gc_cases._helper_storage_directory(extra, 1200) as leaf:
+            result = runner.invoke(cli.cli, ["--quiet", "checkout", "--only-missing", "images"])
+            deep_input_support.assert_cli_refusal(
+                result, f"Directory '{data_dir.resolve()}' is nested too deep to scan"
+            )
+            assert (data_dir / "cat.jpg").read_bytes() == b"cat image"
+            assert not (data_dir / "dog.jpg").exists()
+            assert leaf.read_bytes() == b"keep"
+            assert pvt.read_bytes() == pvt_bytes
+            assert pvt_listing.read_bytes() == listing_bytes
+
+
+def test_checkout_only_missing_stack_allowed_directory_keeps_local_changes_refusal(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    with isolated_pivot_dir(runner, tmp_path):
+        _setup_test_project()
+        data_dir = pathlib.Path("images")
+        data_dir.mkdir()
+        (data_dir / "cat.jpg").write_bytes(b"cat image")
+        tracked = runner.invoke(cli.cli, ["--quiet", "track", "images"])
+        assert tracked.exit_code == 0, tracked.output
+        depth = sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 60
+        extra = data_dir / "untracked"
+        with recursion_gc_cases._helper_storage_directory(extra, depth) as leaf:
+            result = runner.invoke(cli.cli, ["--quiet", "checkout", "--only-missing", "images"])
+            assert result.exit_code == 1, result.output
+            assert "untracked" in result.output and "leaf.txt" in result.output
+            deep_input_support.assert_no_generic_report(result.output)
+            assert leaf.read_bytes() == b"keep"
+
+
+def _helper_git_status(root: pathlib.Path) -> bytes:
+    return subprocess.run(
+        ["git", "status", "--porcelain", "--untracked-files=all"],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    ).stdout
+
+
+def _helper_setup_deep_pvt_project(
+    root: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[pathlib.Path, bytes]:
+    monkeypatch.setattr(track, "_Loader", yaml.SafeLoader)
+    _setup_stage_project(_PROCESS_PIPELINE)
+    pvt = pathlib.Path("data", "raw", "x.csv.pvt")
+    content = recursion_gc_cases._helper_storage_yaml(550).encode()
+    pvt.write_bytes(content)
+    # isolated_pivot_dir creates an empty .git placeholder; replace it with a real repository.
+    shutil.rmtree(root / ".git")
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True, capture_output=True)
+    (root / ".gitignore").write_text("__pycache__/\n.pivot/cache/\n.pivot/state.lmdb/\n")
+    subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    )
+    return pvt, content
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(["--quiet", "checkout"], id="checkout"),
+        pytest.param(["--quiet", "verify"], id="verify"),
+        pytest.param(["--quiet", "verify", "--json"], id="verify-json"),
+    ],
+)
+def test_checkout_deep_pvt_under_safeloader_refuses_by_name(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    args: list[str],
+) -> None:
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        pvt, content = _helper_setup_deep_pvt_project(root, monkeypatch)
+        before = recursion_gc_cases._helper_storage_snapshot(root)
+        git_before = _helper_git_status(root)
+        result = runner.invoke(cli.cli, args)
+        expected = (
+            f"Cannot read .pvt file {pvt.resolve()}: YAML is nested too deep; restore the "
+            + "sidecar from version control or run `pivot track --force "
+            + f"{pvt.resolve().with_suffix('')}` to repair it"
+        )
+        assert result.exit_code == 1, result.output
+        assert result.stdout == ""
+        assert result.stderr == (
+            f"Skipping {pvt.resolve()}: YAML is nested too deep\nError: {expected}\n"
+        )
+        deep_input_support.assert_no_generic_report(result.output)
+        assert pvt.read_bytes() == content
+        assert not pvt.with_suffix("").exists()
+        assert recursion_gc_cases._helper_storage_snapshot(root) == before
+        assert _helper_git_status(root) == git_before == b""
+
+
+def test_status_deep_pvt_under_safeloader_warns_and_falls_back(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        pvt, content = _helper_setup_deep_pvt_project(root, monkeypatch)
+        before = recursion_gc_cases._helper_storage_snapshot(root)
+        git_before = _helper_git_status(root)
+        result = runner.invoke(cli.cli, ["status"])
+        assert result.exit_code == 0, result.output
+        assert "Tracked Files\n  No tracked files\n" in result.stdout
+        assert result.stderr == (
+            f"Discovered {root / 'pipeline.py'}\n"
+            + f"Skipping {pvt.resolve()}: YAML is nested too deep\n"
+        )
+        deep_input_support.assert_no_generic_report(result.output)
+        assert pvt.read_bytes() == content
+        assert not pvt.with_suffix("").exists()
+        assert recursion_gc_cases._helper_storage_snapshot(root) == before
+        assert _helper_git_status(root) == git_before == b""
+
+
+def test_status_json_deep_pvt_under_safeloader_warns_and_falls_back(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        pvt, content = _helper_setup_deep_pvt_project(root, monkeypatch)
+        before = recursion_gc_cases._helper_storage_snapshot(root)
+        git_before = _helper_git_status(root)
+        result = runner.invoke(cli.cli, ["--quiet", "status", "--json"])
+        assert result.exit_code == 0, result.output
+        assert result.stderr == f"Skipping {pvt.resolve()}: YAML is nested too deep\n"
+        payload = json.loads(result.stdout)
+        assert payload["tracked_files"] == []
+        assert [
+            (stage["name"], stage["status"], stage["reason"]) for stage in payload["stages"]
+        ] == [("test/process", "stale", "No previous run")]
+        deep_input_support.assert_no_generic_report(result.output)
+        assert pvt.read_bytes() == content
+        assert not pvt.with_suffix("").exists()
+        assert recursion_gc_cases._helper_storage_snapshot(root) == before
+        assert _helper_git_status(root) == git_before == b""

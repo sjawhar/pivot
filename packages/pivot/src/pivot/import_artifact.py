@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, TypedDict, cast
 import aiohttp
 import yaml
 
-from pivot import config, discovery, display, exceptions, project, types
+from pivot import config, discovery, display, exceptions, gc_guard, project, types
 from pivot.config import io as config_io
 from pivot.remote import config as remote_config
 from pivot.remote import git_archive, github, protocol
@@ -372,10 +372,20 @@ async def read_remote_lock_file(
     raw = await _read_remote_file(repo_url, path, rev, token, session=session)
     if raw is None:
         return None
+    # Parsed here, not in a helper function: a frame between this coroutine and the walk would
+    # lower the deepest YAML the base accepts.
     try:
-        data = cast("object", yaml.safe_load(raw))
+        with gc_guard.pause_gc():
+            data = cast("object", yaml.safe_load(raw))
     except yaml.YAMLError:
         logger.warning("Failed to parse lock file for stage '%s'", stage_name)
+        return None
+    except RecursionError:
+        logger.warning(
+            "Failed to parse lock file '%s' for stage '%s': YAML is nested too deep",
+            path,
+            stage_name,
+        )
         return None
     parsed = storage_lock.parse_committed(data)
     if not isinstance(parsed, storage_lock.CommittedLock):

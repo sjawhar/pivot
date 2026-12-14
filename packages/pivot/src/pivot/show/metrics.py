@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, TypedDict, cast
 import flatten_dict
 import yaml
 
-from pivot import config, git, project, types, yaml_config
+from pivot import config, exceptions, gc_guard, git, project, types, yaml_config
 from pivot.show import common
 from pivot.storage import cache, regular_file
 from pivot.types import ChangeType, MetricData, MetricValue, OutputFormat
@@ -34,7 +34,7 @@ class MetricDiff(TypedDict):
     change_type: ChangeType
 
 
-class MetricsError(Exception):
+class MetricsError(exceptions.PivotError):
     """Error parsing or processing metrics."""
 
 
@@ -47,14 +47,17 @@ def parse_metric_file(path: pathlib.Path) -> MetricData:
     if suffix not in _METRIC_EXTENSIONS:
         raise MetricsError(f"Unsupported metric file format: {suffix}")
     try:
-        if suffix == ".json":
-            return _parse_json(path)
-        elif suffix in (".yaml", ".yml"):
-            return _parse_yaml(path)
-        else:  # .csv
-            return _parse_csv(path)
+        with gc_guard.pause_gc():
+            if suffix == ".json":
+                return _parse_json(path)
+            elif suffix in (".yaml", ".yml"):
+                return _parse_yaml(path)
+            else:  # .csv
+                return _parse_csv(path)
     except (OSError, json.JSONDecodeError, yaml.YAMLError, csv.Error, UnicodeDecodeError) as e:
         raise MetricsError(f"Failed to parse {path}: {e}") from e
+    except RecursionError:
+        raise MetricsError(f"Metric file {path} is nested too deep to parse") from None
 
 
 def _validate_and_flatten(data: object, format_name: str) -> MetricData:
@@ -204,7 +207,20 @@ def diff_metrics(
     new: Mapping[str, Mapping[str, MetricValue]],
 ) -> list[MetricDiff]:
     """Compare old vs new metrics. Returns list of diffs."""
-    raw_diffs = common.build_two_level_diff(old, new)
+    try:
+        with gc_guard.pause_gc():
+            raw_diffs = common.build_two_level_diff(old, new)
+    except RecursionError:
+        # Compare each file alone, at the same frame depth, to name the first one too deep.
+        for path in sorted(set(old.keys()) | set(new.keys())):
+            try:
+                with gc_guard.pause_gc():
+                    common.build_two_level_diff(
+                        {path: old.get(path, {})}, {path: new.get(path, {})}
+                    )
+            except RecursionError:
+                raise MetricsError(f"Metric file {path} is nested too deep to compare") from None
+        raise MetricsError("Metrics are nested too deep to compare") from None
     return [
         MetricDiff(path=path, key=key, old=old_val, new=new_val, change_type=change)
         for path, key, old_val, new_val, change in raw_diffs
@@ -218,12 +234,23 @@ def format_metrics_table(
 ) -> str:
     """Format metrics for display. output_format: None (plain), 'json', or 'md'."""
     if output_format == OutputFormat.JSON:
-        return common.format_json(dict(metrics))
+        try:
+            with gc_guard.pause_gc():
+                return common.format_json(dict(metrics))
+        except RecursionError:
+            for path, values in sorted(metrics.items()):
+                common.format_json({path: values}, source=f"Metric file {path}")
+            raise MetricsError("Metrics are nested too deep to format") from None
 
     rows = list[list[str]]()
-    for path, values in sorted(metrics.items()):
-        for key, value in sorted(values.items()):
-            rows.append([path, key, _format_value(value, precision)])
+    path = ""
+    try:
+        with gc_guard.pause_gc():
+            for path, values in sorted(metrics.items()):
+                for key, value in sorted(values.items()):
+                    rows.append([path, key, _format_value(value, precision)])
+    except RecursionError:
+        raise MetricsError(f"Metric file {path} is nested too deep to format") from None
 
     return common.format_table(rows, ["Path", "Key", "Value"], output_format, "No metrics found.")
 
@@ -236,19 +263,37 @@ def format_diff_table(
 ) -> str:
     """Format metric diffs for display. output_format: None (plain), 'json', or 'md'."""
     if output_format == OutputFormat.JSON:
-        return common.format_json(diffs)
+        try:
+            with gc_guard.pause_gc():
+                return common.format_json(diffs)
+        except RecursionError:
+            for diff in diffs:
+                try:
+                    with gc_guard.pause_gc():
+                        common.format_json([diff])
+                except RecursionError:
+                    raise MetricsError(
+                        f"Metric file {diff['path']} is nested too deep to format"
+                    ) from None
+            raise MetricsError("Metric diff is nested too deep to format") from None
 
     rows = list[list[str]]()
-    for diff in diffs:
-        row = [
-            diff["key"],
-            _format_value(diff["old"], precision),
-            _format_value(diff["new"], precision),
-            diff["change_type"],
-        ]
-        if show_path:
-            row.insert(0, diff["path"])
-        rows.append(row)
+    path = ""
+    try:
+        with gc_guard.pause_gc():
+            for diff in diffs:
+                path = diff["path"]
+                row = [
+                    diff["key"],
+                    _format_value(diff["old"], precision),
+                    _format_value(diff["new"], precision),
+                    diff["change_type"],
+                ]
+                if show_path:
+                    row.insert(0, path)
+                rows.append(row)
+    except RecursionError:
+        raise MetricsError(f"Metric file {path} is nested too deep to format") from None
 
     headers = ["Key", "Old", "New", "Change"]
     if show_path:
@@ -274,16 +319,19 @@ def parse_metric_content(content: str | bytes, path: str) -> MetricData:
     if suffix not in _METRIC_EXTENSIONS:
         raise MetricsError(f"Unsupported metric file format: {suffix}")
     try:
-        if suffix == ".json":
-            data = json.loads(content)
-            return _validate_and_flatten(data, "JSON")
-        elif suffix in (".yaml", ".yml"):
-            data: object = yaml.load(content, Loader=yaml_config.Loader)
-            return _validate_and_flatten(data, "YAML")
-        else:  # .csv
-            return _parse_csv_content(content)
+        with gc_guard.pause_gc():
+            if suffix == ".json":
+                data = json.loads(content)
+                return _validate_and_flatten(data, "JSON")
+            elif suffix in (".yaml", ".yml"):
+                data: object = yaml.load(content, Loader=yaml_config.Loader)
+                return _validate_and_flatten(data, "YAML")
+            else:  # .csv
+                return _parse_csv_content(content)
     except (json.JSONDecodeError, yaml.YAMLError, csv.Error, UnicodeDecodeError) as e:
         raise MetricsError(f"Failed to parse {path}: {e}") from e
+    except RecursionError:
+        raise MetricsError(f"Metric file {path} is nested too deep to parse") from None
 
 
 def _parse_csv_content(content: str) -> MetricData:

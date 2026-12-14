@@ -76,10 +76,13 @@ def load_params_yaml(
 
     if not path.exists():
         return {}
-
+    # Parsed here, not in a helper function: a frame between this function and the walk would
+    # lower the deepest YAML the base accepts.
     try:
-        with open(path) as f:
+        with gc_guard.pause_gc(), open(path) as f:
             data: object = yaml.load(f, Loader=yaml_config.Loader)
+    except RecursionError:
+        raise exceptions.ParamsError(f"Failed to parse {path}: YAML is nested too deep") from None
     except yaml.YAMLError as e:
         raise exceptions.ParamsError(f"Failed to parse {path}: {e}") from e
     except OSError as e:
@@ -179,7 +182,13 @@ def _override_errors(
         for error in exc.errors():
             loc = error["loc"]
             key = _override_key(params_cls, stage_name, loc[0] if loc else None, overrides)
-            found.append((key, f"params.yaml key '{key}': {_describe_error(params_cls, error)}"))
+            found.append(
+                (
+                    key,
+                    f"params.yaml key '{key}': "
+                    + _describe_error(params_cls, error, stage_name=stage_name, override_key=key),
+                )
+            )
     found.extend(
         (key, _unknown_field_message(key, path, owner))
         for key, path, owner in unknown
@@ -189,13 +198,25 @@ def _override_errors(
 
 
 def describe_validation_error(
-    params_cls: type[pydantic.BaseModel], exc: pydantic.ValidationError
+    params_cls: type[pydantic.BaseModel],
+    exc: pydantic.ValidationError,
+    *,
+    stage_name: str | None = None,
 ) -> str:
     """One line per error of validating ``params_cls``, never showing a secret's value."""
-    return display.join("\n", [_describe_error(params_cls, error) for error in exc.errors()])
+    return display.join(
+        "\n",
+        [_describe_error(params_cls, error, stage_name=stage_name) for error in exc.errors()],
+    )
 
 
-def _describe_error(params_cls: type[pydantic.BaseModel], error: pydantic_core.ErrorDetails) -> str:
+def _describe_error(
+    params_cls: type[pydantic.BaseModel],
+    error: pydantic_core.ErrorDetails,
+    *,
+    stage_name: str | None = None,
+    override_key: str | None = None,
+) -> str:
     """Describe a validation error of ``params_cls`` as ``field '<path>' ...``, with the
     message as ``config_models.error_message`` gives it.
 
@@ -208,10 +229,42 @@ def _describe_error(params_cls: type[pydantic.BaseModel], error: pydantic_core.E
     if error["type"] == "extra_forbidden":
         return f"field '{path}' is not a field of {params_cls.__name__}"
     field = _field_named(params_cls, loc[0]) if loc else None
-    secret = field is None or _holds_secret(field.annotation, set())
-    shown = "'**********'" if secret else repr(error["input"])
+    try:
+        with gc_guard.pause_gc():
+            secret = field is None or _holds_secret(field.annotation, set())
+    except RecursionError:
+        raise _too_deep_error(params_cls, path, "an annotation", stage_name, override_key) from None
+    if secret:
+        shown = "'**********'"
+    else:
+        try:
+            with gc_guard.pause_gc():
+                shown = repr(error["input"])
+        except RecursionError:
+            raise _too_deep_error(params_cls, path, "a value", stage_name, override_key) from None
     message = config_models.error_message(error)
     return f"field '{path}' value {shown} is invalid for {params_cls.__name__}: {message}"
+
+
+def _too_deep_error(
+    params_cls: type[pydantic.BaseModel],
+    path: str,
+    part: str,
+    stage_name: str | None,
+    override_key: str | None,
+) -> exceptions.PipelineConfigError:
+    """The refusal of field ``path`` of ``params_cls`` whose ``part`` (an annotation or a value)
+    is nested too deep, under the params.yaml key ``override_key`` when one is given."""
+    field_name = path or "<unknown>"
+    if override_key is not None and stage_name is not None:
+        return exceptions.PipelineConfigError(
+            f"params.yaml key '{override_key}': parameter '{field_name}' of stage "
+            + f"'{stage_name}' has {part} nested too deep"
+        )
+    owner = stage_name or params_cls.__name__
+    return exceptions.PipelineConfigError(
+        f"Stage '{owner}': parameter '{field_name}' has {part} nested too deep"
+    )
 
 
 def _field_named(
@@ -440,19 +493,24 @@ def _merge_overrides(
     for key in _override_keys(stage_name):
         if key not in overrides:
             continue
-        with gc_guard.pause_gc():
-            raw = copy.deepcopy(overrides[key])
-            try:
-                structure = _structure_of(params_cls, data, raw)
-            except pydantic.ValidationError as exc:
-                failed = {error["loc"][0] for error in exc.errors() if error["loc"]}
-                kept = {name: value for name, value in raw.items() if name not in failed}
-                with contextlib.suppress(pydantic.ValidationError):
-                    structure = _structure_of(params_cls, data, kept)
-            twice = list[str]()
-            normalized = _normalize(raw, structure, key, (), unknown, twice)
-            set_twice.extend((key, f"params.yaml key '{key}': {message}") for message in twice)
-            data = _params_merger.merge(data, normalized)
+        try:
+            with gc_guard.pause_gc():
+                raw = copy.deepcopy(overrides[key])
+                try:
+                    structure = _structure_of(params_cls, data, raw)
+                except pydantic.ValidationError as exc:
+                    failed = {error["loc"][0] for error in exc.errors() if error["loc"]}
+                    kept = {name: value for name, value in raw.items() if name not in failed}
+                    with contextlib.suppress(pydantic.ValidationError):
+                        structure = _structure_of(params_cls, data, kept)
+                twice = list[str]()
+                normalized = _normalize(raw, structure, key, (), unknown, twice)
+                set_twice.extend((key, f"params.yaml key '{key}': {message}") for message in twice)
+                data = _params_merger.merge(data, normalized)
+        except RecursionError:
+            raise exceptions.PipelineConfigError(
+                f"params.yaml key '{key}' is nested too deep to merge"
+            ) from None
     return data
 
 
@@ -567,10 +625,19 @@ def get_effective_params(
         return {}
 
     effective = apply_overrides(params_instance, stage_name, overrides)
-    return encode_params(effective)
+    return encode_params(effective, stage_name=stage_name)
 
 
-def encode_params(params: pydantic.BaseModel) -> Any:
+# Exact ValueError messages raised by pydantic-core on depth overflow (2.50.5+ and 2.50.1).
+SERIALIZATION_DEPTH_ERRORS = frozenset(
+    {
+        "Maximum serialization depth exceeded",
+        "Circular reference detected (depth exceeded)",
+    }
+)
+
+
+def encode_params(params: pydantic.BaseModel, *, stage_name: str) -> Any:
     """Return ``params`` as the lock file records them: a JSON-mode dump with every set's
     members sorted and every secret replaced by a keyed digest of its value.
 
@@ -590,7 +657,20 @@ def encode_params(params: pydantic.BaseModel) -> Any:
             key = _secret_key()
         return _secret_digest(key, secret)
 
-    return _encode(params, params.model_dump(mode="json"), digest)
+    try:
+        dumped = params.model_dump(mode="json")
+    except ValueError as exc:
+        if str(exc) in SERIALIZATION_DEPTH_ERRORS:
+            raise exceptions.PipelineConfigError(
+                f"Parameters for stage '{stage_name}' are nested too deep to serialize"
+            ) from None
+        raise
+    try:
+        return _encode(params, dumped, digest)
+    except RecursionError:
+        raise exceptions.PipelineConfigError(
+            f"Secret parameter for stage '{stage_name}' is nested too deep to hash"
+        ) from None
 
 
 def is_secret(
@@ -710,7 +790,8 @@ def _secret_digest(
     elif isinstance(value, bytes):
         data = value
     else:
-        data = json.dumps(value, sort_keys=True, default=str).encode()
+        with gc_guard.pause_gc():
+            data = json.dumps(value, sort_keys=True, default=str).encode()
     return "hmac:" + hmac.new(key, data, hashlib.sha256).hexdigest()[:16]
 
 

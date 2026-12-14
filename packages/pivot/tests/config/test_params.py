@@ -9,13 +9,26 @@ import subprocess
 import sys
 import threading
 import time
+import typing
 from typing import TYPE_CHECKING, Annotated, ClassVar, cast
 
 import pydantic
 import pytest
+import yaml
 from pydantic import BaseModel, ValidationError
+from tests import deep_input_support, helpers
+from tests import recursion_gc_support as recursion_support
 
-from pivot import exceptions, fingerprint, parameters, project, stage_def
+from pivot import (
+    exceptions,
+    explain,
+    fingerprint,
+    parameters,
+    project,
+    stage_def,
+    types,
+    yaml_config,
+)
 from pivot.compose import Pipeline, stage
 
 if TYPE_CHECKING:
@@ -1241,3 +1254,270 @@ def test_params_deep_merge_replaces_nested_lists() -> None:
 
     # Nested list should be replaced
     assert result.config["items"] == ["x", "y", "z"], "Nested list should be replaced"
+
+
+class _HelperDeepParams(stage_def.StageParams):
+    data: typing.Any = None
+
+
+class _HelperSecretValueParams(stage_def.StageParams):
+    token: pydantic.Secret[typing.Any]
+
+
+class _HelperIntValidator:
+    def __get_pydantic_core_schema__(
+        self, _source: object, handler: pydantic.GetCoreSchemaHandler
+    ) -> typing.Any:
+        return handler(int)
+
+
+def _helper_deep_value(depth: int, leaf: object = "private-leaf") -> typing.Any:
+    value = leaf
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+def _helper_alias_params(depth: int) -> type[pydantic.BaseModel]:
+    make_alias: typing.Any = typing.TypeAliasType
+    make_annotated: typing.Any = Annotated
+    annotation: typing.Any = pydantic.SecretStr
+    for index in range(depth):
+        annotation = make_alias(f"SecretAlias{index}", annotation)
+    field_type: typing.Any = make_annotated[annotation, _HelperIntValidator()]
+    return pydantic.create_model("AliasParams", data=(field_type, 1))
+
+
+def test_holds_secret_deep_annotation_refuses_naming_stage_and_parameter() -> None:
+    params_cls = _helper_alias_params(1100)
+    with pytest.raises(exceptions.PipelineConfigError) as caught:
+        parameters._override_errors(
+            params_cls(), "p/s", {"p/s": {"data": "never-echo-this-secret"}}
+        )
+    assert str(caught.value) == (
+        "params.yaml key 'p/s': parameter 'data' of stage 'p/s' has an annotation nested too deep"
+    )
+    deep_input_support.assert_no_generic_report(str(caught.value))
+    assert "never-echo-this-secret" not in str(caught.value)
+
+
+def test_describe_validation_error_deep_annotation_names_stage() -> None:
+    params_cls = _helper_alias_params(1100)
+    with pytest.raises(pydantic.ValidationError) as invalid:
+        params_cls.model_validate({"data": "never-echo-this-secret"})
+    with pytest.raises(exceptions.PipelineConfigError) as caught:
+        parameters.describe_validation_error(params_cls, invalid.value, stage_name="p/s")
+    assert str(caught.value) == ("Stage 'p/s': parameter 'data' has an annotation nested too deep")
+    deep_input_support.assert_no_generic_report(str(caught.value))
+
+
+def test_describe_validation_error_deep_value_names_stage() -> None:
+    params_cls = pydantic.create_model("ValueParams", data=(int, 1))
+    with pytest.raises(pydantic.ValidationError) as invalid:
+        params_cls.model_validate({"data": _helper_deep_value(15000)})
+    with pytest.raises(exceptions.PipelineConfigError) as unnamed:
+        parameters.describe_validation_error(params_cls, invalid.value)
+    assert str(unnamed.value) == "Stage 'ValueParams': parameter 'data' has a value nested too deep"
+    with pytest.raises(exceptions.PipelineConfigError) as caught:
+        parameters.describe_validation_error(params_cls, invalid.value, stage_name="p/s")
+    assert str(caught.value) == "Stage 'p/s': parameter 'data' has a value nested too deep"
+    deep_input_support.assert_no_generic_report(str(caught.value))
+    assert "private-leaf" not in str(caught.value)
+
+
+def test_describe_validation_error_stack_safe_value_keeps_description() -> None:
+    # Highest passing offset at base 806b3ef, the same on CPython 3.13.5 and 3.13.18: +14 under
+    # `pytest` and `pytest --cov` (stack 32, 9,982 lists), +13 under `python -m pytest`, +12 under
+    # CI's `pytest -n auto --cov`. Offset +2 keeps a margin of 10 below the shallowest.
+    depth = 10 * sys.getrecursionlimit() - recursion_support._helper_stack_depth() + 2
+    params_cls = pydantic.create_model("ValueParams", data=(int, 1))
+    with pytest.raises(pydantic.ValidationError) as invalid:
+        params_cls.model_validate({"data": _helper_deep_value(depth)})
+    shown = "[" * depth + "'private-leaf'" + "]" * depth
+    assert parameters.describe_validation_error(params_cls, invalid.value) == (
+        f"field 'data' value {shown} is invalid for ValueParams: Input should be a valid integer"
+    )
+
+
+def test_holds_secret_stack_safe_annotation_keeps_masked_validation_error() -> None:
+    depth = sys.getrecursionlimit() - recursion_support._helper_stack_depth() - 40
+    params_cls = _helper_alias_params(depth)
+    assert parameters._override_errors(params_cls(), "p/s", {"p/s": {"data": "private"}}) == [
+        (
+            "p/s",
+            "params.yaml key 'p/s': field 'data' value '**********' is invalid for AliasParams: "
+            + "Input should be a valid integer, unable to parse string as an integer",
+        )
+    ]
+
+
+type _HelperCyclicAlias = list[_HelperCyclicAlias] | pydantic.SecretStr
+type _HelperCyclicPlainAlias = list[_HelperCyclicPlainAlias] | int
+
+
+class _HelperCyclicModel(pydantic.BaseModel):
+    child: _HelperCyclicModel | None = None
+    secret: pydantic.SecretStr
+
+
+class _HelperCyclicPlainModel(pydantic.BaseModel):
+    child: _HelperCyclicPlainModel | None = None
+    count: int = 1
+
+
+def test_holds_secret_preserves_cyclic_aliases_and_models() -> None:
+    assert parameters._holds_secret(_HelperCyclicAlias, set()) is True
+    assert parameters._holds_secret(_HelperCyclicPlainAlias, set()) is False
+    assert parameters._holds_secret(_HelperCyclicModel, set()) is True
+    assert parameters._holds_secret(_HelperCyclicPlainModel, set()) is False
+
+
+def test_explain_deep_param_annotation_refuses_naming_stage_and_parameter(
+    tmp_path: Path,
+) -> None:
+    params_cls = _helper_alias_params(1100)
+    state_dir = tmp_path / ".pivot"
+    (state_dir / "stages" / "p").mkdir(parents=True)
+    lock_data = types.LockData(
+        code_manifest={"self:s": "abc"},
+        params={"data": 1},
+        dep_hashes={},
+        output_hashes={},
+    )
+    with pytest.raises(exceptions.PipelineConfigError) as caught:
+        explain.get_stage_explanation(
+            stage_name="p/s",
+            fingerprint={"self:s": "abc"},
+            deps={},
+            outs=[],
+            params_instance=params_cls(),
+            overrides={"p/s": {"data": "never-echo-this-secret"}},
+            state_dir=state_dir,
+            store=helpers.workspace_store(tmp_path, {}),
+            lock_data=lock_data,
+        )
+    assert str(caught.value) == "Stage 'p/s': parameter 'data' has an annotation nested too deep"
+    deep_input_support.assert_no_generic_report(str(caught.value))
+    assert "never-echo-this-secret" not in str(caught.value)
+
+
+def test_load_params_yaml_deep_file_under_safeloader_refuses_by_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "params.yaml"
+    path.write_text("".join("  " * index + "x:\n" for index in range(550)))
+    before = path.read_bytes()
+    monkeypatch.setattr(yaml_config, "Loader", yaml.SafeLoader)
+    with pytest.raises(exceptions.ParamsError) as caught:
+        parameters.load_params_yaml(_pipeline(tmp_path), path)
+    assert str(caught.value) == f"Failed to parse {path}: YAML is nested too deep"
+    deep_input_support.assert_no_generic_report(str(caught.value))
+    assert path.read_bytes() == before
+
+
+def test_load_params_yaml_stack_safe_safeloader_keeps_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    depth = (sys.getrecursionlimit() - recursion_support._helper_stack_depth() - 40) // 2
+    path = tmp_path / "params.yaml"
+    path.write_text(
+        "unloaded/s:\n  data:\n"
+        + "".join("  " * (index + 2) + "x:\n" for index in range(depth - 4))
+    )
+    monkeypatch.setattr(yaml_config, "Loader", yaml.SafeLoader)
+    loaded = parameters.load_params_yaml(_pipeline(tmp_path), path)
+    value = loaded["unloaded/s"]["data"]
+    for _ in range(depth - 4):
+        assert isinstance(value, dict)
+        value = value["x"]
+    assert value is None
+
+
+def test_encode_params_deep_secret_refuses_by_stage_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PIVOT_SECRET_KEY", _SECRET_KEY)
+    params = _HelperSecretValueParams(token=pydantic.Secret(_helper_deep_value(10005)))
+    with pytest.raises(exceptions.PipelineConfigError) as caught:
+        parameters.get_effective_params(params, "p/s")
+    assert str(caught.value) == "Secret parameter for stage 'p/s' is nested too deep to hash"
+    deep_input_support.assert_no_generic_report(str(caught.value))
+    assert "private-leaf" not in str(caught.value)
+
+
+def test_secret_digest_library_boundary_keeps_digest() -> None:
+    # CPython 3.13 Py_C_RECURSION_LIMIT=10000; base measured max=9983 under pytest (stack=32).
+    depth = 10_000 - recursion_support._helper_stack_depth() - 20
+    secret = pydantic.Secret(_helper_deep_value(depth, 1))
+    digest = parameters._secret_digest(bytes.fromhex(_SECRET_KEY), secret)
+    expected = _hmac_digest(_SECRET_KEY, ("[" * depth + "1" + "]" * depth).encode())
+    assert digest == expected
+
+
+def test_encode_params_pydantic_boundary_keeps_values() -> None:
+    params = _HelperDeepParams(data=_helper_deep_value(254, 1))
+    encoded = parameters.get_effective_params(params, "p/s")
+    value = encoded["data"]
+    for _ in range(254):
+        assert isinstance(value, list)
+        value = value[0]
+    assert value == 1
+
+
+def test_merge_overrides_stack_safe_copy_keeps_value_and_input() -> None:
+    depth = (sys.getrecursionlimit() - recursion_support._helper_stack_depth() - 40) // 2
+    value = _helper_deep_value(depth - 4, 1)
+    params = _HelperDeepParams()
+    changed = parameters.apply_overrides(params, "p/s", {"p/s": {"data": value}})
+    assert params.data is None
+    assert changed.data is not value
+    copied = changed.data
+    for _ in range(depth - 4):
+        copied = copied[0]
+    assert copied == 1
+
+
+def test_merge_overrides_stack_safe_mapping_keeps_values() -> None:
+    depth = (sys.getrecursionlimit() - recursion_support._helper_stack_depth() - 40) // 3
+    value: typing.Any = 1
+    for _ in range(depth - 4):
+        value = {"x": value}
+    changed = parameters.apply_overrides(
+        _HelperDeepParams(data=value), "p/s", {"p/s": {"data": value}}
+    )
+    copied = changed.data
+    for _ in range(depth - 4):
+        copied = copied["x"]
+    assert copied == 1
+
+
+class _HelperBadDumpParams(stage_def.StageParams):
+    x: int = 1
+
+    @pydantic.model_serializer
+    def _fail(self) -> dict[str, int]:
+        raise ValueError("custom serialization failure")
+
+
+def test_encode_params_propagates_non_depth_value_error() -> None:
+    with pytest.raises(ValueError, match="custom serialization failure"):
+        parameters.get_effective_params(_HelperBadDumpParams(), "p/s")
+    cycle = list[typing.Any]()
+    cycle.append(cycle)
+    with pytest.raises(ValueError, match="id repeated"):
+        parameters.get_effective_params(_HelperDeepParams(data=cycle), "p/s")
+
+
+class _HelperTwoFieldDeepParams(stage_def.StageParams):
+    data: typing.Any = None
+    other: int = 0
+
+
+def test_merge_overrides_preserves_cyclic_deepcopy_memo() -> None:
+    cycle = list[typing.Any]()
+    cycle.append(cycle)
+    changed = parameters.apply_overrides(
+        _HelperTwoFieldDeepParams(data=cycle), "p/s", {"p/s": {"other": 2}}
+    )
+    assert changed.other == 2
+    assert changed.data[0] is changed.data

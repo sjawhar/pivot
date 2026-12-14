@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, TypedDict, T
 
 import yaml
 
-from pivot import config, exceptions, project
+from pivot import config, exceptions, gc_guard, project
 from pivot.storage import cache, listing, mounts, regular_file
 
 logger = logging.getLogger(__name__)
@@ -287,10 +287,12 @@ def _load_pvt(
     its fields are read but refused (``parse_pvt``), for a caller to name.
     """
     try:
-        with open(pvt_path) as f:
+        with open(pvt_path) as f, gc_guard.pause_gc():
             data: object = yaml.load(f, Loader=_Loader)
     except (FileNotFoundError, PermissionError, UnicodeDecodeError, yaml.YAMLError):
         return None
+    except RecursionError:
+        return "YAML is nested too deep"
     parsed = parse_pvt(data)
     if isinstance(parsed, str):
         return parsed
@@ -668,9 +670,9 @@ def refuse_unreadable_pvt_files(
         if os.fspath(path) in tracked:
             continue
         try:
-            with path.open() as stream:
+            with path.open() as stream, gc_guard.pause_gc():
                 raw: object = yaml.load(stream, Loader=_Loader)
-        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        except (OSError, UnicodeDecodeError, yaml.YAMLError, RecursionError):
             current_format = True
         else:
             current_format = raw is None or (
