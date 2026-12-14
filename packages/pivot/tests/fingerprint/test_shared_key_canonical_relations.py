@@ -8,6 +8,7 @@ import pathlib
 import subprocess
 import sys
 import types
+import typing
 from typing import TYPE_CHECKING, TypedDict, cast
 
 import pytest
@@ -240,6 +241,21 @@ def _helper_write_project(root: pathlib.Path, values: tuple[int, int] = (1, 2)) 
     (root / "marker-defaults.txt").write_text(f"{values[0]} {values[1]}\n")
 
 
+def _helper_noise_reads(
+    root: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> frozenset[types.FunctionType]:
+    route = source_races.Route(root, "noise", "project")
+    readers = [route.load(monkeypatch) for _ in range(2)]
+    for reader, value in zip(readers, (1, 2), strict=True):
+        monkeypatch.setattr(reader.marker, "__defaults__", (value,))
+        # Return metadata the relation digest reads, outside the readers' form texts, tells the
+        # readers apart: with nothing readable apart from their marker defaults, they take the
+        # non-deterministic fallback.
+        tag = typing.Annotated[int, f"noise-{value}"]
+        monkeypatch.setattr(reader.read, "__annotations__", {"return": tag})
+    return frozenset(cast("types.FunctionType", reader.read) for reader in readers)
+
+
 def _helper_load_project(
     root: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -278,14 +294,8 @@ def _helper_load_project(
     module = pipeline_route.load(monkeypatch)
     bound = functools.partial(module._helper_collect, components)
     if mode == "unweighted":
-        noise_route = source_races.Route(root, "noise", "project")
-        noise = [noise_route.load(monkeypatch) for _ in range(2)]
-        for reader, value in zip(noise, (1, 2), strict=True):
-            monkeypatch.setattr(reader.marker, "__defaults__", (value,))
         bound = functools.partial(
-            module._helper_collect_with_noise,
-            components,
-            frozenset(reader.read for reader in noise),
+            module._helper_collect_with_noise, components, _helper_noise_reads(root, monkeypatch)
         )
     monkeypatch.setattr(module, "_BOUND", bound)
     return _Witness(
@@ -403,19 +413,12 @@ def _helper_capture_relation_graph(
 def test_relation_graph_connects_function_globals_without_value_families(
     same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    reader_route = source_races.Route(same_stat_project, "noise", "project")
-    reader_route.write(_NOISE_SOURCE)
-    readers = [reader_route.load(monkeypatch) for _ in range(2)]
-    for reader, value in zip(readers, (1, 2), strict=True):
-        monkeypatch.setattr(reader.marker, "__defaults__", (value,))
+    source_races.Route(same_stat_project, "noise", "project").write(_NOISE_SOURCE)
+    readers = _helper_noise_reads(same_stat_project, monkeypatch)
     pipeline_route = source_races.Route(same_stat_project, "pipeline", "project")
     pipeline_route.write(_PIPELINE_SOURCE)
     module = pipeline_route.load(monkeypatch)
-    monkeypatch.setattr(
-        module,
-        "_BOUND",
-        functools.partial(module._helper_collect, frozenset(reader.read for reader in readers)),
-    )
+    monkeypatch.setattr(module, "_BOUND", functools.partial(module._helper_collect, readers))
     info = cast("api.RegistryStageInfo", module.pipeline.get_stage(_STAGE_NAME))
     assert info["func"]() == "3"
     graphs = list[_RelationGraph]()
@@ -525,22 +528,13 @@ def test_interchangeable_equal_closures_visit_one_leaf(
     closure_route.write(_EQUAL_CLOSURE_SOURCE)
     closures = closure_route.load(monkeypatch)
     members = frozenset(cast("types.FunctionType", closures.make(7)) for _ in range(10))
-    noise_route = source_races.Route(same_stat_project, "noise", "project")
-    noise_route.write(_NOISE_SOURCE)
-    noise = [noise_route.load(monkeypatch) for _ in range(2)]
-    for reader, value in zip(noise, (1, 2), strict=True):
-        monkeypatch.setattr(reader.marker, "__defaults__", (value,))
+    source_races.Route(same_stat_project, "noise", "project").write(_NOISE_SOURCE)
+    noise = _helper_noise_reads(same_stat_project, monkeypatch)
     pipeline_route = source_races.Route(same_stat_project, "pipeline", "project")
     pipeline_route.write(_PIPELINE_SOURCE)
     module = pipeline_route.load(monkeypatch)
     monkeypatch.setattr(
-        module,
-        "_BOUND",
-        functools.partial(
-            module._helper_collect_with_noise,
-            members,
-            frozenset(reader.read for reader in noise),
-        ),
+        module, "_BOUND", functools.partial(module._helper_collect_with_noise, members, noise)
     )
     info = cast("api.RegistryStageInfo", module.pipeline.get_stage(_STAGE_NAME))
     assert len(members) == 10
@@ -561,7 +555,8 @@ def _helper_snapshot_relation_holders(
     snapshots: list[_HolderRecords], frame: types.FrameType, event: str, _arg: object
 ) -> None:
     if event == "call" and frame.f_code is fingerprint._relation_digest.__code__:
-        holders = cast("_RelationHolders", frame.f_locals["holders"])
+        projection = cast("types.FrameType", frame.f_back)
+        holders = cast("_RelationHolders", projection.f_locals["holders"])
         snapshots.append(
             {
                 key: collections.Counter(
@@ -616,6 +611,7 @@ def _helper_block_container[T](
             raise AssertionError(f"Unexpected member container: {name}")
 
 
+@pytest.mark.usefixtures("rewired_relations")
 @pytest.mark.parametrize(
     "container",
     [pytest.param("set", id="set"), pytest.param("frozenset", id="frozenset")],
@@ -629,10 +625,7 @@ def test_interchangeable_member_multiplicity_changes_manifest(
     members = tuple(cast("types.FunctionType", closures.make(7)) for _ in range(3))
     noise_route = source_races.Route(same_stat_project, "noise", "project")
     noise_route.write(_NOISE_SOURCE)
-    noise = [noise_route.load(monkeypatch) for _ in range(2)]
-    for reader, value in zip(noise, (1, 2), strict=True):
-        monkeypatch.setattr(reader.marker, "__defaults__", (value,))
-    noise_members = frozenset(reader.read for reader in noise)
+    noise_members = _helper_noise_reads(same_stat_project, monkeypatch)
     pipeline_route = source_races.Route(same_stat_project, "pipeline", "project")
     pipeline_route.write(_PIPELINE_SOURCE)
     module = pipeline_route.load(monkeypatch)

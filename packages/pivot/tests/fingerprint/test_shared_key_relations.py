@@ -318,6 +318,7 @@ _PROCESS_MANIFEST = """import functools
 import json
 import pathlib
 import sys
+import typing
 
 import pytest
 from tests.fingerprint import source_races
@@ -334,9 +335,14 @@ with api.project_scope(root), pytest.MonkeyPatch.context() as patch:
     value_route = source_races.Route(root, "held_value", "project")
     labels = [label_route.load(patch) for _ in range(3)]
     values = [value_route.load(patch) for _ in range(3)]
+    # Return metadata the relation digest reads, outside every holder's form text, tells the
+    # holders apart without breaking their tie; with nothing readable apart from their eligible
+    # values, they take the non-deterministic fallback.
     for index, (label, value) in enumerate(zip(labels, values, strict=True)):
         patch.setattr(label, "LABEL", "abc"[index])
         patch.setattr(value, "VALUE", index + 1)
+        tag = typing.Annotated[str, "label-" + "abc"[index]]
+        patch.setattr(label.helper, "__annotations__", {"return": tag})
     module = source_races.Route(root, "pipeline", "project").load(patch)
     shared = frozenset(
         functools.partial(module._helper_pair, label.helper, value.helper)
@@ -349,6 +355,8 @@ with api.project_scope(root), pytest.MonkeyPatch.context() as patch:
     by_helper = {loaded.helper: loaded for loaded in marker_modules}
     for marker, (_, helper) in zip(order, outer, strict=True):
         patch.setattr(by_helper[helper], "MARKER", marker)
+        tag = typing.Annotated[str, "marker-" + marker]
+        patch.setattr(helper, "__annotations__", {"return": tag})
     first_formed = next(iter(outer))[1]()
     assert first_formed == order[0]
     patch.setattr(module, "_BOUND", functools.partial(module._helper_collect_repeated, outer))
@@ -372,6 +380,7 @@ _NAMESPACE_PROCESS_MANIFEST = """import functools
 import json
 import pathlib
 import sys
+import typing
 
 import pytest
 from tests.fingerprint import source_races
@@ -391,6 +400,10 @@ with api.project_scope(root), pytest.MonkeyPatch.context() as patch:
         helper = helper_route.load(patch)
         patch.setattr(helper, "LABEL", label)
         patch.setattr(helper, "CFG", configs["abc".index(label) % namespace_count])
+        # Return metadata outside the helpers' form texts tells apart holders that otherwise
+        # differ only in eligible values, which take the non-deterministic fallback.
+        tag = typing.Annotated[tuple[str, int], "held-" + label]
+        patch.setattr(helper.helper, "__annotations__", {"return": tag})
         helpers.append(helper.helper)
     module = source_races.Route(root, "pipeline", "project").load(patch)
     patch.setattr(module, "_BOUND", functools.partial(module._helper_collect, container(helpers)))
@@ -826,6 +839,7 @@ def test_equal_form_dict_callable_values_preserve_pairing(
     _helper_assert_swap(before_output, after_output, before, after, _MAPPING_KEYS)
 
 
+@pytest.mark.usefixtures("rewired_relations")
 @pytest.mark.parametrize(
     "changed_ordinary",
     [
@@ -929,6 +943,7 @@ def _helper_shared_member_binder(
             raise AssertionError(shape)
 
 
+@pytest.mark.usefixtures("rewired_relations")
 @pytest.mark.parametrize("shape", ["rebuilt-partial-wrappers", "retained-source-functions"])
 @pytest.mark.parametrize("container", _CONTAINERS)
 @pytest.mark.parametrize(
@@ -1473,6 +1488,7 @@ def test_alias_free_callee_code_bindings_preserve_value_pairing(
     )
 
 
+@pytest.mark.usefixtures("rewired_relations")
 @pytest.mark.parametrize(
     "container",
     [
@@ -1521,6 +1537,7 @@ def _helper_manifest_cache_rows(root: pathlib.Path) -> list[tuple[bytes, bytes]]
         return db.iter_prefix(b"sm:probe/result\x00")
 
 
+@pytest.mark.usefixtures("rewired_relations")
 @pytest.mark.parametrize(
     "second_indices",
     [
@@ -1575,6 +1592,7 @@ def test_ordered_duplicate_functions_preserve_value_pairing(
     _helper_assert_swap(before_output, after_output, before, after, ("values:const:held.VALUE",))
 
 
+@pytest.mark.usefixtures("rewired_relations")
 @pytest.mark.parametrize(
     ("before_order", "after_order", "before_second", "after_second"),
     [

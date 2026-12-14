@@ -126,6 +126,11 @@ with at least one eligible `values:` key therefore computes one relation digest 
 every eligible key's records (both distinct-tag and tied-tag records). Projections with no eligible
 key compute no relation digest and keep their manifests byte for byte.
 
+Inside the relation graph, each holder vertex carries the holder's complete record: one site per
+binding member and key, with the member's view, binding kind, lens and path, and every value it
+wrote there, or none. The count of writes, a key one site writes and another does not, and which
+site wrote which value all stay apart, which the per-key observation sets above do not keep.
+
 The relation graph retains every vertex reachable from the projection root: walk-node views,
 binding holders, identity hubs, ambiguous member or mapping-entry occurrences, and read-caused leaf
 vertices (`byname:`, `module:`, `submodule:`). Each callable's code, contributions and coverage
@@ -155,11 +160,19 @@ ordinary entry, admission or refusal.
 `Annotated` metadata has a separate relation-only read. Function hints retain their parameter
 and generic-argument positions (`hm:<parameter>/…/m:<index>`); class annotations retain their
 field positions (`an:<field>/…/m:<index>`). Pydantic fields also retain `FieldInfo.metadata`
-(`field:<field>/m:<index>`), including items appended after class creation. The metadata uses
-the value's existing form text and identity reports. Resolving function hints with
+(`field:<field>/m:<index>`), including items appended after class creation. A pydantic field's
+`FieldInfo` (`field:<field>/info`) and a dataclass's own `Field` (`dataclass-field:<field>`) are
+also labelled by their readable slots, except the default and default factory, which the class's
+field bindings read already, and the private slots, which can hold the default too: so a field's
+`metadata`, `description` or `serialization_alias` tells holders apart. The metadata uses the
+value's existing form text and identity reports. Resolving function hints with
 `include_extras=True` uses a separate cache: ordinary hint classes, library-module entries,
 `hc:`/`fc:` indices and replay tokens stay unchanged. The read runs only inside a relation
-digest, never for a projection without an eligible key or the singleton shortcut.
+digest, never for a projection without an eligible key or the singleton shortcut, and adds
+nothing to the stage's source evidence, so it writes no ordinary entry such as
+`unreadable-source:`. The annotation walk asks `typing.get_origin` only about a typing
+construct, decided by the module of its real type, so no `__class__` property of a user object
+runs. A type alias's value (`type Alias = …`) is never evaluated, as that runs user code.
 
 An unreadable part of a metadata or existing identity form cannot distinguish two holders by
 its type-only text. Such a part instead gets an id-based fallback label, as user code whose
@@ -175,6 +188,27 @@ class no node walks takes the fallback for its `__call__`; any other unread part
 still does. A helper declared `@fingerprint_by_name` keeps its declared
 module-and-name equivalence and does not take this fallback; see
 [the declaration's contract](../concepts/fingerprinting.md#pivotfingerprint_by_name).
+
+A swap of eligible values between holders that only unread state tells apart leaves the exact
+relation graph isomorphic, so its digest would not change. The relation digest therefore also
+builds a value-blind graph, which masks every eligible key's values and their copies: every
+recorded value in holder records, as another key's value can hash a form that holds an eligible
+one, and the eligible values in node entries; a walk path's member ranks and dict key texts, with
+each member reaching a member vertex of its own so that what one member reaches stays together;
+each owner of an eligible key inside a form, which is written as a label without its state; a
+key's digest of a class's state (`<name>@<digest>`) and the code digest of a class with no
+source, as both hash the class's namespace; and every edge below an eligible binding's path, as
+everything there is that binding's value. A label stays unmasked only if it cannot change when
+only eligible values change, with code and source held fixed: a copy left unmasked would make the
+value-blind graph less symmetric than the swap, and the swap would stay stale. When an
+automorphism of the value-blind graph maps a holder onto a holder with another complete record,
+every holder is labelled by its object, with the same warning, and the stage reruns every time.
+Only holders of one refined colour can share an orbit, and two of them do exactly when the
+graph's canonical certificate with one of them individualized equals that with the other, which
+also finds a rotation that no swap of two holders shows. The check stops at the first such pair.
+A stage whose holders differ only in their values, such as same-code readers in a set that
+`sum(reader() for reader in readers)` adds up, therefore reruns every time, even where its output
+cannot depend on which holder holds which value.
 
 Classes named only in metadata receive relation labels, not a new ordinary code walk.
 

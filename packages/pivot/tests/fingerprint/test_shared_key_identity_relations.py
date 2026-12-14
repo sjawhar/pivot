@@ -715,6 +715,7 @@ def test_fast_enum_member_observations_preserve_their_class_identity(
     assert before != after, "The enum observation must retain the actual member class"
 
 
+@pytest.mark.usefixtures("rewired_relations")
 @pytest.mark.parametrize(
     ("before_index", "after_index", "expected_before", "expected_after"), _IDENTITY_DIRECTIONS
 )
@@ -739,6 +740,7 @@ def test_fast_enum_value_form_preserves_reached_identity_references(
     assert before != after, "References inside an enum value must retain their reached identities"
 
 
+@pytest.mark.usefixtures("rewired_relations")
 @pytest.mark.parametrize(
     ("before_index", "after_index", "expected_before", "expected_after"), _IDENTITY_DIRECTIONS
 )
@@ -768,6 +770,7 @@ def test_loader_declaring_owner_identity_survives_an_equal_layout_base_switch(
         module.Reader.__bases__ = original_bases
 
 
+@pytest.mark.usefixtures("rewired_relations")
 @pytest.mark.parametrize(
     ("before_index", "after_index", "expected_before", "expected_after"), _IDENTITY_DIRECTIONS
 )
@@ -792,6 +795,7 @@ def test_scalar_slot_declaring_class_identity_survives_an_equal_layout_class_swi
     assert before != after, "A scalar slot must retain its reached declaring-class identity"
 
 
+@pytest.mark.usefixtures("rewired_relations")
 @pytest.mark.parametrize(
     ("before_index", "after_index", "expected_before", "expected_after"), _IDENTITY_DIRECTIONS
 )
@@ -836,6 +840,7 @@ def test_held_user_module_identity_joins_its_namespace_value_holders(
         pytest.param(_NATIVE_FORM_BODY, id="callable-in-partial-arguments"),
     ],
 )
+@pytest.mark.usefixtures("rewired_relations")
 @pytest.mark.parametrize(
     ("before_index", "after_index", "expected_before", "expected_after"), _IDENTITY_DIRECTIONS
 )
@@ -861,6 +866,7 @@ def test_native_callable_retains_its_reached_user_class_receiver(
     assert before != after, "A library callable must retain its independently reached user receiver"
 
 
+@pytest.mark.usefixtures("rewired_relations")
 @pytest.mark.parametrize(
     ("before_index", "after_index", "expected_before", "expected_after"), _IDENTITY_DIRECTIONS
 )
@@ -885,6 +891,7 @@ def test_class_identity_metadata_preserves_reached_namespace_references(
     assert before != after, "A class identity's namespace metadata must retain reached references"
 
 
+@pytest.mark.usefixtures("rewired_relations")
 @pytest.mark.parametrize(
     ("before_index", "after_index", "expected_before", "expected_after"), _IDENTITY_DIRECTIONS
 )
@@ -1148,6 +1155,7 @@ with api.project_scope(root), pytest.MonkeyPatch.context() as patch:
 """
 
 
+@pytest.mark.usefixtures("rewired_relations")
 @pytest.mark.parametrize(
     ("before_index", "after_index", "expected_before", "expected_after"), _IDENTITY_DIRECTIONS
 )
@@ -1177,6 +1185,7 @@ def test_slot_declaring_base_class_identity_survives_base_switch(
     assert before != after, "Unanchored loader subclasses must retain slot-declaring base identity"
 
 
+@pytest.mark.usefixtures("rewired_relations")
 @pytest.mark.parametrize(
     ("before_index", "after_index", "expected_before", "expected_after"), _IDENTITY_DIRECTIONS
 )
@@ -1217,6 +1226,7 @@ def test_two_same_named_user_modules_in_one_form_preserve_order(
     assert before != after, "Two same-named user modules in one form must keep distinct identities"
 
 
+@pytest.mark.usefixtures("rewired_relations")
 @pytest.mark.parametrize(
     ("before_index", "after_index", "expected_before", "expected_after"), _IDENTITY_DIRECTIONS
 )
@@ -1249,6 +1259,7 @@ def test_class_attribute_user_module_preserves_namespace_identity(
     assert before != after, "A user module reached with chain=None must keep namespace identity"
 
 
+@pytest.mark.usefixtures("rewired_relations")
 @pytest.mark.parametrize(
     ("before_index", "after_index", "expected_before", "expected_after"),
     [
@@ -1312,6 +1323,7 @@ def test_builtin_callable_bound_to_user_module_preserves_namespace_identity(
         ),
     ],
 )
+@pytest.mark.usefixtures("rewired_relations")
 @pytest.mark.parametrize(
     ("before_index", "after_index", "expected_before", "expected_after"), _IDENTITY_DIRECTIONS
 )
@@ -1361,6 +1373,7 @@ def test_by_name_and_cached_external_callables_preserve_user_class_receivers(
         ),
     ],
 )
+@pytest.mark.usefixtures("rewired_relations")
 @pytest.mark.parametrize(
     ("before_index", "after_index", "expected_before", "expected_after"), _IDENTITY_DIRECTIONS
 )
@@ -1601,6 +1614,7 @@ def _helper_result():
 """
 
 
+@pytest.mark.usefixtures("rewired_relations")
 @pytest.mark.parametrize("site", ["FUNCTION_METADATA", "SCHEMA_METADATA"])
 def test_annotation_list_aliases_retain_each_reached_target_occurrence(
     same_stat_project: pathlib.Path,

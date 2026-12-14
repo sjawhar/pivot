@@ -1,8 +1,11 @@
-"""Fixtures that several fingerprint test modules request. None is autouse: a module opts in."""
+"""Fixtures that several fingerprint test modules request. Only `value_blind_relations` is autouse,
+and it checks only the shared-key modules (`test_shared_key_*.py`); a module opts in to any
+other fixture."""
 
 import pathlib
 import sys
 from collections.abc import Generator
+from typing import Any
 
 import pytest
 
@@ -42,3 +45,50 @@ def isolated_record(monkeypatch: pytest.MonkeyPatch) -> None:
     """Each test starts from an empty record, as a new process does."""
     monkeypatch.setattr(loaded_source, "_state", loaded_source._Publication(source_types.Payload()))
     monkeypatch.setattr(loaded_source, "_warned", set[str]())
+
+
+@pytest.fixture
+def rewired_relations() -> None:
+    """Opts a shared-key test out of `value_blind_relations`: it rebinds which objects relate to
+    which, a change of structure the value-blind graph must see, not a swap of values."""
+
+
+@pytest.fixture(autouse=True)
+def value_blind_relations(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> Generator[None]:
+    """In a shared-key module, every value-blind relation graph one test builds for one stage,
+    root, set of eligible keys and count of their owners has one canonical certificate: a swap of
+    eligible values changes nothing that graph sees, or the orbit check that reads it misses a
+    symmetry the swap breaks (`fingerprint._relation_graph`). The certificates are computed after
+    the test, so a test that counts the relation search's calls counts only its own."""
+    if (
+        not request.path.name.startswith("test_shared_key_")
+        or "rewired_relations" in request.fixturenames
+    ):
+        yield
+        return
+    graphs = list[tuple[tuple[object, ...], list[str], list[list[tuple[str, int]]]]]()
+    build = fingerprint._relation_graph
+
+    def recorded(*args: Any) -> Any:
+        graph = build(*args)
+        nodes, blind = args[0], args[4]
+        if blind is not None:
+            scope = (
+                fingerprint._current_stage_name.get(),
+                nodes[0].key,
+                blind.keys,
+                len(blind.owners),
+            )
+            graphs.append((scope, list(graph.local), [list(row) for row in graph.edges]))
+        return graph
+
+    monkeypatch.setattr(fingerprint, "_relation_graph", recorded)
+    yield
+    certificates = dict[tuple[object, ...], set[str]]()
+    for scope, local, edges in graphs:
+        certificate = fingerprint._canonical_relation_digest(local, edges)
+        certificates.setdefault(scope, set[str]()).add(certificate)
+    changed = [scope for scope, found in certificates.items() if len(found) > 1]
+    assert not changed, f"Eligible values changed the value-blind relation graph of {changed}"

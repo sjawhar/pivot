@@ -104,6 +104,7 @@ _PROCESS_MANIFEST = """import importlib.util
 import json
 import pathlib
 import sys
+import typing
 
 from pivot import api, discovery
 
@@ -117,6 +118,12 @@ with api.project_scope(root):
     module = importlib.util.module_from_spec(spec)
     sys.modules["pipeline"] = module
     loader.exec_module(module)
+    # Return metadata the relation digest reads, outside every holder's form text, tells the
+    # holders apart without breaking their tie; with nothing readable apart from their eligible
+    # values, they take the non-deterministic fallback.
+    for holder in module._BOUND.args[0]:
+        label = holder.__globals__["LABEL"]
+        holder.__annotations__ = {"return": typing.Annotated[tuple[str, int], "holder-" + label]}
     info = module.pipeline.get_stage("probe/result")
     assert info["func"]() == [("a", 1), ("b", 2), ("c", 3)]
     manifest = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest

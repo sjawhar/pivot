@@ -149,6 +149,7 @@ def test_repeated_function_paths_preserve_their_globals_holder_partition(
     assert replayed == fresh, "Every repeated function path must observe its globals holder"
 
 
+@pytest.mark.usefixtures("rewired_relations")
 def test_an_intermediate_alias_split_with_the_same_holders_declines_and_rebuilds(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -271,6 +272,7 @@ def test_a_persisted_holder_program_with_an_oversized_integer_misses_and_rebuild
     assert info["func"]() == "1:1:1"
 
 
+@pytest.mark.usefixtures("rewired_relations")
 @pytest.mark.parametrize(
     ("initial", "replacement"),
     [
