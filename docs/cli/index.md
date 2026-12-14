@@ -199,22 +199,46 @@ A path that leaves the project, including `link/../x.csv`, is refused by `checko
 `diff`, `repro` and `dag`.
 
 **A `.pvt` restores its file only inside the project.** `checkout`, `pull` and
-`repro --checkout-missing` read every `.pvt` under the project root and restore the file its
-`path:` names. Discovery warns about unreadable files and leaves them out. An all-target
-checkout or `verify` refuses damaged metadata in a supported schema, naming the sidecar; restore
-it from version control or use `pivot track --force <data-path>` to rebuild it from local data.
+`repro --checkout-missing` discover `.pvt` tracking sidecars under the project root and restore
+the file each sidecar's `path:` names. Discovery warns about unreadable sidecars and leaves them out.
+An all-target checkout or `verify` refuses damaged metadata in a supported schema, naming the sidecar;
+restore it from version control or use `pivot track --force <data-path>` to rebuild it from local data.
 Schemas with unknown fields remain inert, so an older Pivot can still work on unrelated paths.
 Scalar `.pvt` payloads also remain inert, including copies left beside an output by an interrupted
 worker.
-A recorded `.pvt` payload file, or a `.pvt` member listed by a tracked directory or stage output,
-is data, not a tracking sidecar. Ownership checks still refuse to overwrite a user's sidecar.
+A file or directory may itself end in `.pvt`: `old.pvt.pvt` tracks `old.pvt`. When
+`old.pvt.pvt` exists as a directory entry, `old.pvt` is data, not a tracking sidecar. This holds
+even when its own sidecar is corrupt, unreadable, a dangling symlink or another entry kind:
+discovery never parses the payload as metadata. `checkout`, `push`, `fetch` and `pull` accept
+either `old.pvt` or `old.pvt.pvt`; `update` accepts both for an import. Without its own sidecar,
+these commands remove one `.pvt` ending only when the remaining basename is a usable filename:
+neither empty, `.` (the current directory) nor `..` (the parent directory).
+`checkout`, `push`, `fetch` and `pull` refuse the literal targets `.pvt`, `..pvt` and
+`...pvt` without their own sidecars. They never select the current or parent directory,
+including at the project root.
+`update` reads such a target as the literal record. It refuses an import whose record name
+has no usable data filename, including during untargeted discovery and `--dry-run`, and names
+the record. Move that record beside its data and give it the data's name plus `.pvt`.
+Other valid imports still update; the refused record and its payload stay unchanged.
+If appending another `.pvt` would exceed a filesystem name or path limit, a valid
+tracking sidecar still resolves to the file it tracks.
+Discovery still reads records named `.pvt`, `..pvt` or `...pvt` when they have no own sidecar.
+It uses each record's stored `path:` field, keeps the name-mismatch warning, and collection
+retains the objects that a valid record names.
+Recovery diagnostics name the record and do not suggest tracking the current or parent directory,
+including for directory records written by older Pivot versions.
+These names can also be data: `pivot track ..pvt`, for example, writes `..pvt.pvt`.
+A tracked directory records these names as members, not as standalone tracked paths.
+A stage's recorded members keep their ownership semantics. Ownership checks still refuse to
+overwrite a user's sidecar. Garbage collection retains its existing refusal for unreadable
+sidecar candidates, including those inside a tracked directory.
 A valid `.pvt` is skipped, with
 a warning naming it and exit code 0, when its `path:` names no file (`.`, `./` or empty), or
 names a file whose directory really lies outside the project through a symlink.
 `pivot track` and `pivot import` write `path:` as the name of the file beside the `.pvt`, which
-is always restored; any other value is warned about, because `checkout x.pvt`, `get`, `update`
-and `push` take the file beside the
-`.pvt` while `checkout` with no target takes `path:`.
+is always restored. Other values are warned about: for a sidecar with a usable data filename,
+`checkout x.pvt`, `get`, `update` and `push` take the file beside the `.pvt`, while `checkout`
+with no target takes `path:`.
 
 ---
 

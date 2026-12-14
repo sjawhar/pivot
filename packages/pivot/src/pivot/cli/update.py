@@ -55,18 +55,21 @@ def update(targets: tuple[str, ...], rev: str | None, dry_run: bool) -> None:
 
     root = project.get_project_root()
     errors = 0
+    unusable_imports = list[pathlib.Path]()
 
     if targets:
         pairs = list[tuple[pathlib.Path, track.PvtData]]()
         for t in targets:
-            t_path = pathlib.Path(t)
-            if t_path.suffix == ".pvt":
-                pvt_path = project.normalize_path(t_path, base=root)
-            else:
-                pvt_path = track.get_pvt_path(project.normalize_path(t_path, base=root))
+            pvt_path = project.normalize_path(t, base=root)
             try:
+                data_path = track.data_path_for(pvt_path)
+                if data_path == pvt_path:
+                    pvt_path = track.get_pvt_path(pvt_path)
                 # Opening a FIFO would wait for a writer.
                 pvt_data = track.read_pvt_file(pvt_path) if pvt_path.is_file() else None
+                if data_path is None and pvt_data is not None and track.is_import(pvt_data):
+                    unusable_imports.append(pvt_path)
+                    continue
             except OSError:
                 pvt_data = None
             if pvt_data is None:
@@ -91,13 +94,27 @@ def update(targets: tuple[str, ...], rev: str | None, dry_run: bool) -> None:
             )
 
         def skip(path: pathlib.Path, data: track.PvtData | None) -> bool:
-            return own_member_skip()(path, data)
+            if own_member_skip()(path, data):
+                return True
+            if data is not None and track.data_path_for(path) is None:
+                unusable_imports.append(path)
+                return True
+            return False
 
         imports = track.discover_import_pvt_files(root, skip=skip)
         pairs = list[tuple[pathlib.Path, track.PvtData]]()
         for data_path_str, pvt_data in imports.items():
             pvt_path = track.get_pvt_path(pathlib.Path(data_path_str))
             pairs.append((pvt_path, pvt_data))
+
+    for pvt_path in unusable_imports:
+        errors += 1
+        message = display.compose(
+            "Cannot update {path}: its name has no data filename before '.pvt'. "
+            + "Move the .pvt beside its data and give it the data's name plus '.pvt'.",
+            path=pvt_path,
+        )
+        click.echo(display.terminal_message(message), err=True)
 
     if not pairs:
         if errors:

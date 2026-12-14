@@ -236,11 +236,15 @@ def _mapped_source_listing(
 
 
 def _relative_target(target: str, proj_root: pathlib.Path) -> tuple[str, str]:
-    """``target`` without a ``.pvt`` suffix, and its path relative to ``proj_root``."""
-    target_path = pathlib.Path(target)
-    if target_path.suffix == ".pvt":
-        target = str(track.get_data_path(target_path))
-    return target, project.to_relative_path(str(project.normalize_path(target)), proj_root)
+    """The data target in its original spelling and relative to ``proj_root``."""
+    target_path = project.normalize_path(target, base=proj_root)
+    data_path = track.data_path_for(target_path)
+    if data_path is not None and data_path != target_path:
+        original = pathlib.Path(target)
+        target = str(original.with_name(data_path.name))
+    return target, project.to_relative_path(
+        project.normalize_path(target, base=proj_root), proj_root
+    )
 
 
 def _output_identities(
@@ -361,7 +365,6 @@ def get_target_hashes(
                 unresolved.append(original_target)
             continue
 
-        # Strip .pvt suffix if present (CLI normalizes these, but be defensive)
         target, rel_path = _relative_target(target, proj_root)
         target_identity = types.identity_from_key(target)
 

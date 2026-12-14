@@ -112,8 +112,10 @@ Every command that hashes, commits or restores a workspace file saves its hash, 
 
 ## `.pvt` discovery
 
-`track.discover_pvt_files` walks the whole project as `os.walk` does and reads every `.pvt` it
-finds. The repro/run pre-flight (`executor/core.py` `verify_tracked_files`) records a memo: for
+`track.discover_pvt_files` walks the whole project as `os.walk` does and considers every `.pvt`
+candidate. A candidate whose own sidecar name (`<name>.pvt`) exists as a directory entry is data;
+discovery reads the remaining file candidates as tracking metadata. The repro/run pre-flight
+(`executor/core.py` `verify_tracked_files`) records a memo: for
 each directory that changed at least 2 s before the walk, its subdirectory and `.pvt` names under
 its stamp (`st_dev`, `st_ino`, `st_mtime_ns`, `st_ctime_ns`). A later walk still stats each
 directory and lists only those whose stamp changed, or changed in the last 2 s. A stamp whose
