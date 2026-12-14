@@ -815,7 +815,8 @@ class _Node:
     child view for replay. Relation labels use only `own_entries` and `own_contributions`, so
     callee code stays on its own vertex; `read_edges` and `relation_reaches` retain non-callable
     reads too. `occurrences` groups the latter without changing replay paths; `form_children`
-    identifies ordinary edges already represented by their raw report occurrences. `metadata`
+    marks children already in `relation_reaches`, through a form report or a registration
+    occurrence (`_record_registration`). `metadata`
     names owners whose `Annotated` metadata only a relation digest reads (`_metadata_items`)."""
 
     obj: Any  # held, so its id is not reused while the walk lives
@@ -2997,7 +2998,7 @@ def _relation_digest(
     holders: dict[str, dict[int, tuple[tuple[str, ...], set[str]]]],
     families: dict[str, set[str]],
 ) -> str:
-    """Hash the exact rooted relation graph without changing its extraction. Each node's
+    """Hash the exact rooted relation graph. Each node's
     `Annotated` metadata is read here, so only a projection with an eligible key reads it. A part
     no row reads, and no other reader reads (`_relation_descriptor_form`, or the class node of a
     callable loader, `_relation_callable_form`), is labelled by its object, so the stage reruns,
@@ -4079,7 +4080,9 @@ def _class_edge(target: type, step: str, *, in_value: bool = False) -> None:
 def _record_registration(
     owner: type, implementation: Any, registered_type: type
 ) -> Generator[None]:
-    """Keep colliding labels from separating registered types and implementation reaches."""
+    """Group, as one `registration` occurrence, the owner, implementation and registered-type
+    identities with every child, read edge and nested occurrence that walking the
+    implementation adds."""
     node = _current_node()
     start = len(node.relation_reaches)
     child_start = len(node.children)

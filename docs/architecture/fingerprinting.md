@@ -170,8 +170,9 @@ the eligible projection, even if another path already distinguishes its holders,
 force additional reruns. Readable metadata and identity forms remain portable. A slot descriptor
 or a pydantic private attribute is labelled by the state its existing reader reads. A Pivot
 loader whose class defines `__call__` is labelled by its class when the walk holds that class's
-node, which walks `__call__`; its fields are already in its form. Only a loader whose class no
-node walks takes the fallback. A helper declared `@fingerprint_by_name` keeps its declared
+node, which walks `__call__`; its fields are already in its form. Only a callable loader whose
+class no node walks takes the fallback for its `__call__`; any other unread part of a loader
+still does. A helper declared `@fingerprint_by_name` keeps its declared
 module-and-name equivalence and does not take this fallback; see
 [the declaration's contract](../concepts/fingerprinting.md#pivotfingerprint_by_name).
 
