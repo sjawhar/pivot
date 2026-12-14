@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import functools
 import json
+import logging
 import os
 import pathlib
 import subprocess
 import sys
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, cast, final, override
 
 import pytest
 from tests.fingerprint import source_races
@@ -169,16 +170,43 @@ with Pipeline("probe") as pipeline:
     result()
 """
 
+_FALLBACK = "Using non-deterministic fallback"
+
+
+@final
+class _WarningRecords(logging.Handler):
+    """The messages `pivot.fingerprint` warns while it is attached."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.WARNING)
+        self.messages = list[str]()
+
+    @override
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
 
 def _helper_manifest(
     info: api.RegistryStageInfo, expected_output: str, value_key: str
 ) -> dict[str, str]:
     assert info["func"]() == expected_output
-    fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
-    cached = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    logger = logging.getLogger("pivot.fingerprint")
+    records = _WarningRecords()
+    level = logger.level
+    logger.addHandler(records)
+    logger.setLevel(logging.WARNING)
+    try:
+        fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+        cached = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    finally:
+        logger.removeHandler(records)
+        logger.setLevel(level)
     assert cached == fresh, "Cache-enabled and fresh calls must return the same complete manifest"
     assert value_key in fresh, "Both holders of the shared default key must be observed"
     assert not any(key.startswith("unreadable-source:") for key in fresh)
+    assert not any(_FALLBACK in message for message in records.messages), (
+        "Readable identities, slots included, must not take the per-object fallback"
+    )
     return fresh
 
 

@@ -800,7 +800,9 @@ _active_binding: contextvars.ContextVar[_BindingMember | None] = contextvars.Con
 class _IdentityTarget:
     obj: object
     form: "_Form | None" = None
-    unread: bool = False
+    # The kind of report whose state no row reads (`_UNREAD_KINDS`), or DEEP for a part too deep to
+    # form; None for an identity a reader reads.
+    unread: "_ReportKind | None" = None
 
 
 @dataclasses.dataclass(slots=True, eq=False)
@@ -2624,12 +2626,12 @@ def _index_identity_target(
 ) -> None:
     identity = id(target.obj)
     if identity not in objects:
-        if not target.unread:
+        if target.unread is None:
             return
         objects[identity] = target.obj
     index = _relation_object_index(identity, object_indices, local, edges)
     indices[target] = index
-    if target.unread:
+    if target.unread is not None:
         pending.append((index, '["metadata"]', target))
     elif target.form is not None:
         pending.append((index, '["metadata"]', target.form))
@@ -2997,9 +2999,9 @@ def _relation_digest(
 ) -> str:
     """Hash the exact rooted relation graph without changing its extraction. Each node's
     `Annotated` metadata is read here, so only a projection with an eligible key reads it. A part
-    no row reads, and no other reader reads (`_relation_descriptor_form`), is labelled by its
-    object, so the stage reruns, with the warning a function with no source gives
-    (`_compute_function_hash`)."""
+    no row reads, and no other reader reads (`_relation_descriptor_form`, or the class node of a
+    callable loader, `_relation_callable_form`), is labelled by its object, so the stage reruns,
+    with the warning a function with no source gives (`_compute_function_hash`)."""
     indices = dict[_Node | str | _IdentityTarget, int](
         (node, index) for index, node in enumerate(nodes)
     )
@@ -3078,7 +3080,8 @@ def _relation_digest(
                     target, indices, objects, object_indices, pending, local, edges
                 )
     unread = list[object]()
-    descriptor_forms = dict[int, _Form]()
+    walked_classes = {id(node.obj) for node in nodes if node.kind is _NodeKind.CLASS}
+    unread_forms = dict[tuple[int, _ReportKind | None], _Form]()
     # Held until the digest ends: `seen_forms` keys each form by its id.
     metadata_forms = list[_Form]()
     for node in nodes:
@@ -3094,16 +3097,19 @@ def _relation_digest(
         source, label, value = pending.popleft()
         if isinstance(value, _IdentityTarget):
             obj = value.obj
-            original = descriptor_forms.get(id(obj))
+            original = unread_forms.get((id(obj), value.unread))
             if original is None:
-                original = _relation_descriptor_form(obj)
+                if value.unread is _ReportKind.CALLABLE:
+                    original = _relation_callable_form(obj, walked_classes)
+                else:
+                    original = _relation_descriptor_form(obj)
                 if original is None:
                     unread.append(obj)
                     original = _Form(
                         json.dumps(("unread", xxhash.xxh64(str(id(obj)).encode()).hexdigest())),
                         (),
                     )
-                descriptor_forms[id(obj)] = original
+                unread_forms[id(obj), value.unread] = original
         else:
             original = value
         key = (source, label, id(original))
@@ -7358,8 +7364,9 @@ class _ReportKind(enum.Enum):
 
 
 # A part whose state no row reads: an admitted form refuses the stage at each (`_admit`), and an
-# identity form keeps it as an identity a relation digest labels by its object. A tuple, so `in`
-# compares by identity and runs no `Enum.__hash__`.
+# identity form keeps it as an identity a relation digest labels by its object, except a callable
+# loader whose class node the walk holds (`_relation_callable_form`). A tuple, so `in` compares by
+# identity and runs no `Enum.__hash__`.
 _UNREAD_KINDS = (
     _ReportKind.OPAQUE,
     _ReportKind.MARK,
@@ -7416,7 +7423,7 @@ def _identity_form(form: _Form) -> _Form:
             target = obj if type(obj) is _IdentityTarget else _identity_target(obj)
             reports.append((path, _ReportKind.IDENTITY, target))
         elif kind in _UNREAD_KINDS:
-            reports.append((path, _ReportKind.IDENTITY, _IdentityTarget(obj, unread=True)))
+            reports.append((path, _ReportKind.IDENTITY, _IdentityTarget(obj, unread=kind)))
         elif kind is _ReportKind.DEEP:
             reports.append((path, kind, obj))
         positions.append(len(reports))
@@ -7463,6 +7470,16 @@ def _relation_descriptor_form(value: object) -> _Form | None:
         return None
 
 
+def _relation_callable_form(value: object, walked_classes: set[int]) -> _Form | None:
+    """A pivot loader whose class defines `__call__`, as the identity of that class when the walk
+    holds its class node, which walks `__call__`; the loader's fields are already in the form
+    `loader_rows` writes. None when no node walks `__call__`."""
+    cls = type(value)
+    if id(cls) not in walked_classes:
+        return None
+    return _Form(json.dumps(["callable"]), (((), _ReportKind.IDENTITY, _identity_target(cls)),))
+
+
 def _metadata_form(item: object) -> _Form:
     """Keep metadata identity reports; a depth refusal takes the object's fallback label."""
     try:
@@ -7470,7 +7487,7 @@ def _metadata_form(item: object) -> _Form:
     except _DeepInputRefusal:
         return _Form(
             json.dumps(_TOO_DEEP),
-            (((), _ReportKind.IDENTITY, _IdentityTarget(item, unread=True)),),
+            (((), _ReportKind.IDENTITY, _IdentityTarget(item, unread=_ReportKind.DEEP)),),
         )
 
 
@@ -7685,7 +7702,7 @@ class _FormBuilder:
     def report(self, kind: _ReportKind, obj: Any, *steps: str) -> None:
         if self.quiet and kind not in (_ReportKind.IDENTITY, _ReportKind.DEEP):
             if kind in _UNREAD_KINDS:
-                obj = _IdentityTarget(obj, unread=True)
+                obj = _IdentityTarget(obj, unread=kind)
             elif kind not in (_ReportKind.FUNCTION, _ReportKind.CLASS, _ReportKind.LOADER):
                 return
             kind = _ReportKind.IDENTITY

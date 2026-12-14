@@ -108,12 +108,15 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
 - **`test_shared_key_identity_relations.py`** - Identity-sensitive enum, loader, slot, module,
   external-receiver, schema and hint references, including structured quiet private metadata,
   cold/warm/second-process class-identity controls, and cyclic, deep and repeated annotation lists.
+  Every manifest read asserts that no readable identity, slot descriptors included, takes the
+  per-object fallback.
 - **`test_shared_key_hint_routes.py`** - Generic hint, dispatch and loader-MRO identity routes;
   `Annotated` function, class, dataclass, TypedDict, NamedTuple and pydantic field metadata.
   Equal-form set/frozenset holders retain metadata/default pairings, with ordered controls,
   future function annotations and fresh/cache-enabled parity. Readable library metadata keeps
-  process-stable bytes without a warning; opaque metadata, unread enum values and metadata-only
-  classes too deep to identify use a per-object fallback instead of staying stale.
+  process-stable bytes without a warning; a callable loader whose class the walk reads keeps its
+  bytes too. Opaque metadata, unread enum values, a callable loader that only metadata holds, and
+  metadata-only classes too deep to identify use a per-object fallback instead of staying stale.
 - **`test_shared_key_canonical_relations.py`** - Undirected prism/K3,3 marker pairings,
   complete-manifest process determinism with opposite regular-component creation orders, and
   root-component connectivity without unused namespace-owner hubs. Equal closures pin one
@@ -377,6 +380,9 @@ These rows cover distinct holders of a shared value key. Ordinary entries remain
 | Different opaque metadata or enum values distinguish holders only by their unread state | Yes, within one process: the per-object fallback changes the complete manifest, with one warning | `test_shared_key_hint_routes.py::test_opaque_metadata_takes_a_per_object_fallback`, `::test_opaque_enum_value_takes_a_per_object_fallback` |
 | A class named only in metadata has an identity too deep to form | Per-object fallback, not a new refusal | `test_shared_key_hint_routes.py::test_metadata_only_class_too_deep_to_identify_takes_a_per_object_fallback` |
 | An eligible stage keeps readable Pivot loader metadata and an `annotated_types.Ge` constraint unchanged | Complete manifest bytes agree between fresh processes, without a fallback warning | `test_shared_key_hint_routes.py::test_readable_library_metadata_keeps_an_eligible_manifest_stable` |
+| Swapping defaults between holders whose metadata holds different instances of a Pivot loader with `__call__`, whose class walked code names | Yes, without a fallback warning; complete manifest bytes agree between fresh processes | `test_shared_key_hint_routes.py::test_callable_loader_metadata_falls_back_only_when_its_class_is_not_walked[walked-class]`, `::test_walked_callable_loader_metadata_keeps_manifest_bytes_across_processes` |
+| The same swap when only the metadata holds the loader, so no node walks its `__call__` | Yes, within one process: the per-object fallback changes the complete manifest, with one warning | `test_shared_key_hint_routes.py::test_callable_loader_metadata_falls_back_only_when_its_class_is_not_walked[metadata-only]` |
+| A slot holder's declaring class switches under an eligible key | Yes, without a fallback warning: the slot keeps its declaring class and name | `test_shared_key_identity_relations.py::test_declaring_class_identity_preserves_scalar_default_pairing[slot-declaring-class]`, `::test_scalar_slot_declaring_class_identity_survives_an_equal_layout_class_switch`, `::test_slot_declaring_base_class_identity_survives_base_switch` |
 | Distinct-tag tuple holders swap non-first values while their first ordinary value is not the minimum | Yes (ordinary first value retained) | `test_shared_key_rank_ties.py::test_tuple_holder_swaps_change_the_manifest` |
 | Equal VALUE observations share tied tags beside differing LABEL observations | No VALUE aggregate (eligibility remains per key) | `test_shared_key_rank_ties.py::test_tied_holder_equal_observations_add_no_value_entry` |
 | A factory-local loader subclass inherits a member from a base with the same qualified name, held in a partial | No key change (ordinary member keeps the loader node's identity suffix) | `test_shared_key_rank_ties.py::test_same_named_held_loader_inheritance_keeps_ordinary_keys` |

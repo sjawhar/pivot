@@ -959,3 +959,141 @@ def test_readable_library_metadata_keeps_an_eligible_manifest_stable(
     assert manifests[0] == manifests[1], (
         "Readable library metadata must keep complete manifest bytes across processes"
     )
+
+
+_CALLABLE_PIPELINE_SOURCE = (
+    _PIPELINE_SOURCE
+    + b"""
+import dataclasses
+from pivot import loaders
+
+@dataclasses.dataclass(frozen=True)
+class CallLoader(loaders.Text):
+    tag: str = "x"
+
+    def __call__(self):
+        return self.tag
+"""
+)
+_CALLABLE_HELD_TEMPLATE = """import typing
+import order
+import pipeline
+
+META = order.METAS.pop(0)
+
+def hinted() -> typing.Annotated[int, META]:
+    return 0
+
+def marker(value=0):
+    return value
+
+def read():
+    meta = typing.get_type_hints(hinted, include_extras=True)["return"].__metadata__[0]
+    return marker() * (1 if {test} else 2)
+"""
+# Whether walked code names the loader's class, which walks its `__call__`, or only the metadata
+# holds an instance of it.
+_CALLABLE_TESTS = {
+    "walked-class": 'isinstance(meta, pipeline.CallLoader) and meta.tag == "left"',
+    "metadata-only": 'meta.tag == "left"',
+}
+_CALLABLE_PROCESS_MANIFEST = """import functools
+import json
+import pathlib
+import sys
+
+import pytest
+from tests.fingerprint import source_races
+
+from pivot import api
+
+
+root = pathlib.Path(sys.argv[1])
+with api.project_scope(root), pytest.MonkeyPatch.context() as patch:
+    module = source_races.Route(root, "pipeline", "project").load(patch)
+    order = source_races.Route(root, "order", "project").load(patch)
+    patch.setattr(order, "METAS", [module.CallLoader("left"), module.CallLoader("right")])
+    held_route = source_races.Route(root, "held", "project")
+    left, right = held_route.load(patch), held_route.load(patch)
+    patch.setattr(left.marker, "__defaults__", (1,))
+    patch.setattr(right.marker, "__defaults__", (2,))
+    bound = functools.partial(module._helper_collect, {left.read, right.read})
+    patch.setattr(module, "_BOUND", bound)
+    info = module.pipeline.get_stage("probe/result")
+    assert info["func"]() == "5"
+    manifest = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    assert "values:default:held.marker.value" in manifest, manifest
+    print(json.dumps(manifest, sort_keys=True, separators=(",", ":")))
+"""
+
+
+@pytest.mark.parametrize(
+    ("reach", "fallbacks"),
+    [
+        pytest.param("walked-class", 0, id="walked-class"),
+        pytest.param("metadata-only", 1, id="metadata-only"),
+    ],
+)
+@pytest.mark.parametrize(_SWAP_NAMES, _SWAPS)
+def test_callable_loader_metadata_falls_back_only_when_its_class_is_not_walked(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    reach: str,
+    fallbacks: int,
+    container: Callable[[Iterable[Callable[[], int]]], Iterable[Callable[[], int]]],
+    before_values: tuple[int, int],
+    after_values: tuple[int, int],
+    expected_before: str,
+    expected_after: str,
+) -> None:
+    module, left, right = _helper_metadata_holders(
+        same_stat_project,
+        monkeypatch,
+        _CALLABLE_HELD_TEMPLATE.format(test=_CALLABLE_TESTS[reach]),
+        lambda module: (module.CallLoader("left"), module.CallLoader("right")),
+        pipeline_source=_CALLABLE_PIPELINE_SOURCE,
+    )
+    caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
+    _helper_assert_metadata_swap(
+        module,
+        left,
+        right,
+        monkeypatch,
+        caplog,
+        (container, before_values, after_values, expected_before, expected_after),
+        fallbacks=fallbacks,
+    )
+
+
+def test_walked_callable_loader_metadata_keeps_manifest_bytes_across_processes(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _helper_metadata_holders(
+        same_stat_project,
+        monkeypatch,
+        _CALLABLE_HELD_TEMPLATE.format(test=_CALLABLE_TESTS["walked-class"]),
+        lambda module: (module.CallLoader("left"), module.CallLoader("right")),
+        pipeline_source=_CALLABLE_PIPELINE_SOURCE,
+    )
+    manifests = list[bytes]()
+    tests_path = str(pathlib.Path(source_races.__file__).resolve().parents[2])
+    for seed in ("1", "2"):
+        result = subprocess.run(
+            [sys.executable, "-c", _CALLABLE_PROCESS_MANIFEST, str(same_stat_project)],
+            cwd=same_stat_project,
+            env={
+                **os.environ,
+                "PYTHONPATH": os.pathsep.join((tests_path, *sys.path)),
+                "PYTHONHASHSEED": seed,
+                "PYTHONDONTWRITEBYTECODE": "1",
+            },
+            capture_output=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr.decode()
+        assert _FALLBACK not in result.stderr.decode()
+        manifests.append(result.stdout)
+    assert manifests[0] == manifests[1], (
+        "A callable loader whose class the walk reads must keep complete manifest bytes"
+    )

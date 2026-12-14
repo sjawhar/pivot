@@ -167,9 +167,13 @@ source cannot be read does. The warning says “Using non-deterministic fallback
 will re-run every time.” Labels distinguish different unread objects within one process and
 change between processes; no new stage refusal is added. This applies to any unread part in
 the eligible projection, even if another path already distinguishes its holders, so it can
-force additional reruns. Readable metadata and identity forms remain portable. A helper
-declared `@fingerprint_by_name` keeps its declared module-and-name equivalence and does not
-take this fallback; see [the declaration's contract](../concepts/fingerprinting.md#pivotfingerprint_by_name).
+force additional reruns. Readable metadata and identity forms remain portable. A slot descriptor
+or a pydantic private attribute is labelled by the state its existing reader reads. A Pivot
+loader whose class defines `__call__` is labelled by its class when the walk holds that class's
+node, which walks `__call__`; its fields are already in its form. Only a loader whose class no
+node walks takes the fallback. A helper declared `@fingerprint_by_name` keeps its declared
+module-and-name equivalence and does not take this fallback; see
+[the declaration's contract](../concepts/fingerprinting.md#pivotfingerprint_by_name).
 
 Classes named only in metadata receive relation labels, not a new ordinary code walk.
 
