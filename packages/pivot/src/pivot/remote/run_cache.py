@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, cast
 
 import yaml
 
-from pivot import display, exceptions, run_history, skip, types, yaml_config
+from pivot import display, exceptions, gc_guard, run_history, skip, types, yaml_config
 from pivot.remote import batch, blobs, keys
 from pivot.remote import config as remote_config
 from pivot.storage import cache, listing, lock, state
@@ -548,7 +548,7 @@ def _unreadable_lock(path: pathlib.Path) -> str | None:
     (``lock.unread_reason``): it does not parse as YAML, cannot be read, was written by a newer
     pivot, or is not a lock this pivot reads. None when there is no lock at ``path``."""
     try:
-        with open(path) as f:
+        with open(path) as f, gc_guard.pause_gc():
             document: object = yaml.load(f, Loader=yaml_config.Loader)  # noqa: S506 - a safe loader
     except (FileNotFoundError, NotADirectoryError):
         return None
@@ -556,6 +556,8 @@ def _unreadable_lock(path: pathlib.Path) -> str | None:
         return safe_detail(
             f"the lock {path} does not parse as YAML: {yaml_config.parse_problem(e)}"
         )
+    except RecursionError:
+        return safe_detail(f"the lock {path} does not parse as YAML: YAML is nested too deep")
     except OSError as e:
         return safe_detail(f"the lock {path} cannot be read: {exceptions.describe_error(e)}")
     reason = lock.unread_reason(document)
@@ -605,9 +607,25 @@ def stage_row(
     if unrecorded:
         why = f"its lock records no hash of the dependency {', '.join(unrecorded)}"
         return StageRow("", None, objects, safe_detail(why))
-    run_key = run_history.stage_run_key(
-        lock_data["code_manifest"], lock_data["params"], declared, lock_data["dep_hashes"], outs
-    )
+    try:
+        with gc_guard.pause_gc():
+            run_key = run_history.stage_run_key(
+                lock_data["code_manifest"],
+                lock_data["params"],
+                declared,
+                lock_data["dep_hashes"],
+                outs,
+            )
+    except RecursionError:
+        lock_path = lock.resolve_stage_lock_path(stage_lock.stages_dir, stage_name)
+        return RowPush(
+            "failed",
+            0,
+            safe_detail(
+                f"the lock {lock_path} for stage '{stage_name}' "
+                + "has parameters nested too deep to hash"
+            ),
+        )
     if not run_history.run_cache_restores(outs):
         return StageRow(run_key, None, objects, _METRIC_OUTPUT)
     if skip.records_no_executable_bits(lock_data):

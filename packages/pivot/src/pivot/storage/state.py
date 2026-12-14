@@ -435,7 +435,7 @@ def _json_object(value: bytes | None) -> dict[str, object] | None:
         return None
     try:
         data: object = json.loads(value)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
         return None
     return typing.cast("dict[str, object]", data) if isinstance(data, dict) else None
 

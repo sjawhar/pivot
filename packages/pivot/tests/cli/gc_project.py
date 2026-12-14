@@ -4,8 +4,8 @@ A test publishes objects and whole-directory trees as a stage does (``publish``,
 ``publish_tree``), links an output to a tree as a whole-directory symlink checkout does
 (``link_tree``), writes the records that name them (``write_lock``, ``write_run_cache_row``)
 and the runs a history prune counts (``record_runs``), runs `pivot gc` through the CLI
-(``run``, ``run_json``) and reads what the cache still holds (``keys``, ``trees``). A listing
-that hashes to its directory but decodes as none is ``undecodable_bytes_of``.
+(``run``, ``run_json``) and reads what the cache still holds (``keys``, ``objects``, ``trees``).
+A listing that hashes to its directory but decodes as none is ``undecodable_bytes_of``.
 """
 
 from __future__ import annotations
@@ -214,6 +214,13 @@ def _store_keys(store: pathlib.Path) -> set[str]:
 def keys(space: Workspace) -> set[str]:
     """Every cache key still in the object store."""
     return _store_keys(space["object_root"])
+
+
+def objects(space: Workspace) -> dict[str, bytes]:
+    """Every cache object's key and bytes, excluding runtime locks and temporary entries."""
+    return {
+        key: cache.get_cache_path(space["object_root"], key).read_bytes() for key in keys(space)
+    }
 
 
 def trees(space: Workspace) -> set[str]:

@@ -20,7 +20,7 @@ logical keys to hashes:
 | `default:<module>.<qualname>.<parameter>` | Default argument values the AST does not record |
 | `ext:<module>.<name>` | Library functions and classes a stage reads (`agg = np.mean`), recorded by name (`numpy.mean`); Pivot does not hash their code (a library installed from git or a local path is hashed by its installed files instead: `dist:`) |
 | `byname:<module>` | A module the stage's worker imports by name and whose code is not hashed: a library module the stage reads as a global (`np.mean(x)` with `import numpy as np`) or imports in its body, the module that defines each `ext:` callable, and the library module of a base class of your class, of a class in a type hint or a class annotation, of a class, instance, enum member or exception inside a value (a partial, a default, a loader's config), of a pivot loader class, of a stage function that a library defines, and of a library callable whose `__module__` is not a string. In those places Pivot records no standard-library module and none of its own. Pivot checks it is the module the worker will import ([Same module in the worker](#same-module-in-the-worker)); the lock file does not record it |
-| `dist:<name>` | The installed files of a library installed from git, from a local directory or from a local wheel or sdist, not editable, that owns one of the stage's `byname:` modules, and of each library installed that way that such a library depends on, directly or through other libraries. `<name>` is the library's distribution name in lower case, each run of `-`, `_` and `.` made one `-` (PEP 503): `Fix_Lib` gives `dist:fix-lib`. The lock file records it. See [Libraries Installed from Git or a Local Path](../architecture/fingerprinting.md#libraries-installed-from-git-or-a-local-path) |
+| `dist:<name>` | The installed files of a non-editable library installed from git, a local directory, a local wheel or sdist, or a package index under a name in `core.keyed_index_distributions`, that owns one of the stage's `byname:` modules, and of each such library a reached library depends on, directly or through other libraries. `<name>` is the library's distribution name in lower case, each run of `-`, `_` and `.` made one `-` (PEP 503): `Fix_Lib` gives `dist:fix-lib`. The lock file records it. See [Libraries Installed from Git or a Local Path](../architecture/fingerprinting.md#libraries-installed-from-git-or-a-local-path) |
 | `schema:<module>.<qualname>` | Pydantic model JSON schemas |
 | `wire:<parameter>` | Call-site artifact wiring: a direct identity, or a collection's kind and ordered identities; input path bindings use `wire:<parameter>:path` or `:paths` |
 | `dep:…:loader:<module>.<class>:…`, `out:…:loader:<module>.<class>:…`, `out:…:tag` | Reader/Writer method ASTs and config for each input and output, plus each output's placement and write semantics |
@@ -262,7 +262,7 @@ raises `StageDefinitionError`; use [StageParams](parameters.md) instead.
 | Change a library installed from git, a local directory or a local wheel or sdist that your stage uses, or a library installed that way that it depends on, and reinstall it | Yes |
 | Edit such a library's installed files in place (in `site-packages`) | Yes |
 | Reinstall the same files of such a library from another commit or path, with pip or uv, into another virtual environment, or with only its version changed | **No** |
-| Upgrade or downgrade a library installed from a package index | **No**, as before: Pivot records such a library by name (a stage function or a loader's `load`, `save` and `empty` that it defines is still hashed) |
+| Upgrade or downgrade a library installed from a package index | Yes when `core.keyed_index_distributions` lists its name and its installed files change; otherwise **No**: Pivot records such a library by name (a stage function or a loader's `load`, `save` and `empty` that it defines is still hashed) |
 | Edit the source of a library installed editable from a directory outside the virtual environment and outside every `site-packages` directory | Yes (it is your code) |
 | Edit the source of a library that flit's `install --symlink` links into `site-packages` (an editable install) | Yes (it is your code). A link into `site-packages` that no editable install's RECORD lists is a library's to Pivot, so an edit through it reruns nothing, where Pivot 0.10.4 saw it: flit before 3.0 wrote no `direct_url.json`, so Pivot takes a module file it linked as a package-index library's (reinstall with flit 3.0 or later); an editable install whose RECORD is lost lists none of its links (reinstall it); and Pivot takes a link to your own file made by hand in `site-packages` as a library's too (install your code editable instead) ([Files Linked into site-packages](../architecture/fingerprinting.md#files-linked-into-site-packages)) |
 | Reinstall the same libraries with uv's `UV_LINK_MODE=symlink`, which links each installed file into uv's cache, in place of copies | **No**: Pivot takes a file linked into `site-packages` as library code, as it takes a copy there, unless an editable install's RECORD lists it, also when your project reaches it through a link of its own, and refuses a broken install there as it refuses a copied one ([Files Linked into site-packages](../architecture/fingerprinting.md#files-linked-into-site-packages)) |
@@ -437,8 +437,9 @@ once by the watch or server process, so its edit is loaded when Pivot starts
 again; until then a worker that imports it after the edit runs the edit, and
 the stages that use it warn and rerun on every run.
 
-A library installed from git, a local directory or a local wheel or sdist is
-read once per Pivot process (and again if the workers' `sys.path` changes):
+A library installed from git, a local directory, a local wheel or sdist, or from a
+package index under a name in `core.keyed_index_distributions`, is read once per
+Pivot process (and again if the workers' `sys.path` or the configured names change):
 Pivot hashes its installed files when a stage first reaches it. A reinstall
 while Pivot runs is not seen by that process, so `pivot repro --watch`, with
 or without `--serve`, sees it when Pivot starts again. The next process reads
@@ -450,9 +451,10 @@ library with compiled extensions has files whose names carry the platform and
 whose bytes differ by platform and build, so its key differs between machines.
 A library whose build writes a version file that holds the commit
 (setuptools-scm, hatch-vcs) gets a new key at every commit, so every stage that
-uses it reruns at every commit. A library installed from git on one machine and
-from a package index on another gets a key on the first and none on the second,
-so each machine reads the other's lock as stale.
+uses it reruns at every commit. Unless `core.keyed_index_distributions` lists its
+name, a library installed from git on one machine and from a package index on
+another gets a key on the first and none on the second, so each machine reads
+the other's lock as stale.
 
 A user module whose source Pivot cannot read (a sourceless `.pyc`, or a module
 from a loader that gives no source) is never trusted: Pivot cannot tell which
@@ -778,10 +780,10 @@ Results are cached at two levels:
    seen
 
 The `dist:` keys are not cached in StateDB: Pivot reads the installed files of
-each library installed from git or a local path once per process, when a stage
-first reaches it. When no library on the workers' `sys.path` is installed that
-way, and none has a `direct_url.json` Pivot cannot classify, Pivot does not look
-up where a stage's library modules come from at all.
+each keyed library once per process, when a stage first reaches it. This includes
+package-index installs whose names `core.keyed_index_distributions` lists. When
+no library on the workers' `sys.path` can give a key or a classification refusal,
+Pivot does not look up where a stage's library modules come from at all.
 
 When a manifest is rebuilt, tracked globals and closure cells are read from
 their live bindings again, not from the values an earlier walk captured.

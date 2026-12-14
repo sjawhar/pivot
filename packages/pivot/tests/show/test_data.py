@@ -5,6 +5,7 @@ import json
 import math
 import random
 import struct
+import sys
 import typing
 from typing import TYPE_CHECKING
 
@@ -27,6 +28,7 @@ from pivot.types import (
     RowChange,
     SchemaChange,
 )
+from tests import deep_input_support, recursion_gc_support
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -2327,3 +2329,143 @@ def test_select_data_files_head_outs_not_list(
     result = _select(["."])["head_hashes"]
 
     assert result == {"data/process_data.csv": None}
+
+
+def _helper_assert_nested_cell(value: object, depth: int, leaf: int) -> None:
+    for _ in range(depth):
+        assert isinstance(value, list)
+        items = typing.cast("list[object]", value)
+        assert len(items) == 1
+        value = items[0]
+    assert value == leaf
+
+
+def test_read_jsonl_keeps_decoder_boundary(tmp_path: Path) -> None:
+    # CPython 3.13 C JSON decoder limit is 10 * sys.getrecursionlimit() (measured base max 9982 at
+    # stack depth 31 under pytest, 9997 standalone); margin 10 keeps the boundary close to base.
+    path = tmp_path / "deep.jsonl"
+    depth = 10 * sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 10
+    path.write_text('{"val":' + "[" * depth + "1" + "]" * depth + "}\n")
+    frame = data.load_dataframe(path, DataFileFormat.JSONL)
+    assert (len(frame), list(frame.columns)) == (1, ["val"])
+    _helper_assert_nested_cell(frame.at[0, "val"], depth, 1)
+
+
+@pytest.mark.parametrize("suffix", ["json", "jsonl"])
+def test_diff_data_files_keeps_stack_safe_deep_rows(tmp_path: Path, suffix: str) -> None:
+    depth = (sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 60) // 2
+    old = tmp_path / f"old.{suffix}"
+    new = tmp_path / f"new.{suffix}"
+    record = '{"id":1,"val":' + "[" * depth + "LEAF" + "]" * depth + "}"
+    text = "[" + record + "]" if suffix == "json" else record + "\n"
+    old.write_text(text.replace("LEAF", "1"))
+    new.write_text(text.replace("LEAF", "2"))
+    result = data.diff_data_files(
+        old,
+        new,
+        "data/p/deep." + suffix,
+        data_format=data.detect_format(old),
+        change_type=ChangeType.MODIFIED,
+    )
+    assert (result["old_rows"], result["new_rows"], result["reorder_only"]) == (1, 1, False)
+    assert [change["change_type"] for change in result["row_changes"]] == [ChangeType.MODIFIED]
+    change = result["row_changes"][0]
+    assert change["old_values"] is not None
+    assert change["new_values"] is not None
+    _helper_assert_nested_cell(change["old_values"]["val"], depth, 1)
+    _helper_assert_nested_cell(change["new_values"]["val"], depth, 2)
+
+
+def test_format_diff_table_deep_value_refuses_naming_file() -> None:
+    value: object = 1
+    for _ in range(1000):
+        value = [value]
+    result = DataDiffResult(
+        path="data/p/deep.json",
+        change_type=ChangeType.MODIFIED,
+        old_rows=1,
+        new_rows=1,
+        old_cols=["val"],
+        new_cols=["val"],
+        schema_changes=[],
+        row_changes=[
+            RowChange(
+                key=0,
+                change_type=ChangeType.MODIFIED,
+                old_values={"val": value},
+                new_values={"val": 1},
+            )
+        ],
+        reorder_only=False,
+        truncated=False,
+        summary_only=False,
+    )
+    with pytest.raises(data.DataError) as refused:
+        data.format_diff_table([result], OutputFormat.JSON)
+    assert str(refused.value) == "Data file data/p/deep.json is nested too deep to format"
+    deep_input_support.assert_no_generic_report(str(refused.value))
+
+
+def test_diff_keeps_shallow_value_error_quoting_depth_message(tmp_path: Path) -> None:
+    old = tmp_path / "old.jsonl"
+    new = tmp_path / "new.jsonl"
+    old.write_text('{"x":"2026-01-01"}\n')
+    header = {
+        "__pivot_dataframe_metadata__": {
+            "version": 1,
+            "columns": [{"name": "x", "dtype": "object"}],
+            "temporal_columns": {"x": {"kind": "Reached object decoding depth limit"}},
+        }
+    }
+    new.write_text(json.dumps(header) + '\n{"x":"2026-01-01"}\n')
+    with pytest.raises(
+        ValueError,
+        match="Unsupported DataFrameJSONL temporal metadata kind: 'Reached object decoding depth limit'",
+    ):
+        data.diff_data_files(
+            old,
+            new,
+            "data/p/make_data.jsonl",
+            data_format=DataFileFormat.JSONL,
+            change_type=ChangeType.MODIFIED,
+        )
+
+
+def test_diff_keeps_invalid_json_when_path_holds_depth_message(tmp_path: Path) -> None:
+    root = tmp_path / "Reached object decoding depth limit"
+    root.mkdir()
+    old = root / "old.jsonl"
+    new = root / "new.jsonl"
+    old.write_text('{"x":1}\n')
+    new.write_text("not-json\n")
+    with pytest.raises(ValueError, match="Invalid JSON at .*new.jsonl:1"):
+        data.diff_data_files(
+            old,
+            new,
+            "data/p/make_data.jsonl",
+            data_format=DataFileFormat.JSONL,
+            change_type=ChangeType.MODIFIED,
+        )
+
+
+def _helper_raise_pandas_three(*_args: object, **_kwargs: object) -> pandas.DataFrame:
+    raise ValueError("Reached object decoding depth limit at position 1027")
+
+
+def test_diff_refuses_pandas_three_depth_error_naming_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """pandas 3 adds " at position <n>" to its depth error; the refusal still names the file."""
+    monkeypatch.setattr(pandas, "read_json", _helper_raise_pandas_three)
+    old = tmp_path / "old.json"
+    new = tmp_path / "new.json"
+    old.write_text('[{"x":1}]')
+    new.write_text('[{"x":' + "[" * 15000 + "1" + "]" * 15000 + "}]")
+    with pytest.raises(data.DataError, match="^Data file data/p/make_data.json is nested too deep"):
+        data.diff_data_files(
+            old,
+            new,
+            "data/p/make_data.json",
+            data_format=DataFileFormat.JSON,
+            change_type=ChangeType.MODIFIED,
+        )

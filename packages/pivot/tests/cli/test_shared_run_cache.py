@@ -55,7 +55,7 @@ from gcloud.aio import storage as gcloud_storage
 from pivot import loaders, run_history, skip, types
 from pivot.remote import keys
 from pivot.storage import cache, listing, lock, state
-from tests import helpers
+from tests import deep_input_support, helpers
 from tests.cli import map_removal_project
 
 if TYPE_CHECKING:
@@ -1514,49 +1514,132 @@ def _yaml_problem(text: str) -> str:
     raise AssertionError(f"{text!r} parses as YAML")
 
 
+def _helper_deep_params_yaml(depth: int) -> str:
+    """YAML ``params:`` block nesting ``x`` ``depth`` lists deep via anchors."""
+    lines = ["params:\n  x: &a0 [0]\n"]
+    lines.extend(f"  x: &a{i} [*a{i - 1}]\n" for i in range(1, depth))
+    return "".join(lines)
+
+
+def _helper_spoil_unparseable_lock(clone: pathlib.Path, _key: str) -> str:
+    lock_path = _stage_lock_path(clone, "p/second")
+    lock_path.write_text("outs: [unclosed\n")
+    return f"the lock {lock_path} does not parse as YAML: {_yaml_problem('outs: [unclosed')}"
+
+
+def _helper_spoil_non_json_row(clone: pathlib.Path, key: str) -> str:
+    with state.StateDB(clone / ".pivot") as db:
+        db.put_raw(f"runcache:p/second:{key}".encode(), b"not json")
+    return f"the local run-cache row p/second:{key} cannot be read: " + _json_error(b"not json")
+
+
+def _helper_spoil_deep_row(clone: pathlib.Path, key: str) -> str:
+    payload = b"[" * 15000 + b"0" + b"]" * 15000
+    with state.StateDB(clone / ".pivot") as db:
+        db.put_raw(f"runcache:p/second:{key}".encode(), payload)
+    return (
+        f"the local run-cache row p/second:{key} cannot be read: "
+        + "run-cache entry is nested too deep to parse"
+    )
+
+
+def _helper_spoil_deep_lock_params(clone: pathlib.Path, _key: str) -> str:
+    lock_path = _stage_lock_path(clone, "p/second")
+    lock_text = lock_path.read_text()
+    assert "params: {}\n" in lock_text
+    lock_path.write_text(lock_text.replace("params: {}\n", _helper_deep_params_yaml(10005), 1))
+    return f"the lock {lock_path} for stage 'p/second' has parameters nested too deep to hash"
+
+
 @pytest.mark.parametrize(
-    ("broken", "resent"),
-    [pytest.param("lock", False, id="lock"), pytest.param("row", True, id="row")],
+    ("spoil", "resent"),
+    [
+        pytest.param(_helper_spoil_unparseable_lock, False, id="lock"),
+        pytest.param(_helper_spoil_non_json_row, True, id="row"),
+        pytest.param(_helper_spoil_deep_row, True, id="deep-row"),
+        pytest.param(_helper_spoil_deep_lock_params, True, id="deep-lock-params"),
+    ],
 )
 def test_a_push_whose_lock_or_row_cannot_be_read_fails_that_stage(
-    tmp_path: pathlib.Path, moto_services: dict[str, str], broken: str, resent: bool
+    tmp_path: pathlib.Path,
+    moto_services: dict[str, str],
+    spoil: Callable[[pathlib.Path, str], str],
+    resent: bool,
 ) -> None:
-    """B48: clone A pushed its objects, then p/second's lock no longer parses, or its local row
-    is not JSON; the remote has lost p/second's output. `pivot push --remote-run-cache` of the
-    chain pushes the rows of p/first and p/third, fails p/second's push naming the file or the
-    row key and the error, and exits 1. With the lock broken, the push reads it as no lock and
-    names none of p/second's objects, so the lost one stays off the remote. With the row broken,
-    the lock still names that object: the object transfer asks the remote, which lacks it, and
-    sends it again; the row push still fails on the row."""
+    """B48: clone A pushed its objects, then p/second's lock no longer parses, its lock has
+    parameters nested too deep to hash, or its local row is not JSON or nested too deep; the
+    remote has lost p/second's output. `pivot push --remote-run-cache` of the chain pushes the
+    rows of p/first and p/third, fails p/second's push naming the file or the row key and the
+    error without generic reports, leaves failed local and remote data intact, and exits 1. With
+    the lock unparseable, the push reads it as no lock and names none of p/second's objects, so
+    the lost one stays off the remote. Otherwise the lock still names that object: the object
+    transfer asks the remote, which lacks it, and sends it again; the row push still fails."""
     bucket = _s3_bucket(moto_services["s3"])
     made = _ran_chain(bucket, tmp_path)
     _push(made.a, made, bucket.remote.env)
-    key = _local_run_key(made.a, "p/second")
+    second_run_key = helpers.lock_run_key(made.a, "p/second")
+    key = run_history.local_run_cache_key(second_run_key)
+    row_db_key = f"runcache:p/second:{key}".encode()
     (lost,) = _output_hashes(made.a, "p/second")
-    if broken == "lock":
-        lock_path = lock.StageLock("p/second", lock.get_stages_dir(made.a / ".pivot")).path
-        lock_path.write_text("outs: [unclosed\n")
-        detail = f"the lock {lock_path} does not parse as YAML: {_yaml_problem('outs: [unclosed')}"
-    else:
-        with state.StateDB(made.a / ".pivot") as db:
-            db.put_raw(f"runcache:p/second:{key[:16]}".encode(), b"not json")
-        detail = f"the local run-cache row p/second:{key[:16]} cannot be read: " + _json_error(
-            b"not json"
-        )
-    bucket.client.delete_object(Bucket=bucket.name, Key=keys.hash_to_key(_PREFIX, lost))
+    lost_key = keys.hash_to_key(_PREFIX, lost)
+    healthy_stages = ("p/first", "p/third")
+    healthy_row_keys = {
+        stage: keys.run_cache_key(_PREFIX, stage, helpers.lock_run_key(made.a, stage))
+        for stage in healthy_stages
+    }
+    healthy_local_rows = {stage: _local_row(made.a, stage) for stage in healthy_stages}
+    detail = spoil(made.a, key)
+    bucket.client.delete_object(Bucket=bucket.name, Key=lost_key)
+    locks_before = {stage: _stage_lock_path(made.a, stage).read_bytes() for stage in _CHAIN}
+    cache_dir = made.a / ".pivot" / "cache" / "files"
+    local_cache_before = {
+        content_hash: cache.get_cache_path(cache_dir, content_hash).read_bytes()
+        for content_hash in _cached(made.a)
+    }
+    with state.StateDB(made.a / ".pivot", readonly=True) as db:
+        second_row_before = db.get_raw(row_db_key)
+        rows_before = db.list_run_cache_rows()
+    assert second_row_before is not None
+    remote_files_before = {
+        object_key: _bucket_read(bucket, object_key)
+        for object_key in _bucket_keys(bucket, f"{_PREFIX}files/")
+    }
+    assert _bucket_keys(bucket, f"{_PREFIX}ac/") == []
 
     pushed = helpers.run_pivot(
         made.a, made.home, "push", "--remote-run-cache", *_CHAIN, extra_env=bucket.remote.env
     )
 
     assert pushed.returncode == 1, pushed.stdout + pushed.stderr
+    deep_input_support.assert_no_generic_report(pushed.stdout + pushed.stderr)
     assert pushed.stdout.splitlines()[-1] == rows_line("origin", created=2, failed=1)
-    assert pushed.stderr.splitlines()[-1] == f"  Error: p/second: {detail}", pushed.stderr
-    assert _bucket_keys(bucket, f"{_PREFIX}ac/") == sorted(
-        keys.run_cache_key(_PREFIX, stage, helpers.lock_run_key(made.a, stage))
-        for stage in ("p/first", "p/third")
+    assert _lines_starting(pushed.stderr, "  Error: ") == [f"  Error: p/second: {detail}"], (
+        pushed.stderr
     )
-    assert (keys.hash_to_key(_PREFIX, lost) in _bucket_keys(bucket, f"{_PREFIX}files/")) is resent
+    assert pushed.stderr.splitlines()[-1] == f"  Error: p/second: {detail}", pushed.stderr
+    assert _bucket_keys(bucket, f"{_PREFIX}ac/") == sorted(healthy_row_keys.values())
+    assert keys.run_cache_key(_PREFIX, "p/second", second_run_key) not in _bucket_keys(
+        bucket, f"{_PREFIX}ac/"
+    )
+    for stage in healthy_stages:
+        assert _bucket_read(bucket, healthy_row_keys[stage]) == healthy_local_rows[stage], stage
+    expected_remote_files = (
+        {**remote_files_before, lost_key: local_cache_before[lost]}
+        if resent
+        else remote_files_before
+    )
+    assert {
+        object_key: _bucket_read(bucket, object_key)
+        for object_key in _bucket_keys(bucket, f"{_PREFIX}files/")
+    } == expected_remote_files
+    assert {stage: _stage_lock_path(made.a, stage).read_bytes() for stage in _CHAIN} == locks_before
+    assert {
+        content_hash: cache.get_cache_path(cache_dir, content_hash).read_bytes()
+        for content_hash in _cached(made.a)
+    } == local_cache_before
+    with state.StateDB(made.a / ".pivot", readonly=True) as db:
+        assert db.get_raw(row_db_key) == second_row_before
+        assert db.list_run_cache_rows() == rows_before
 
 
 # A chain of six stages, p/one -> ... -> p/six, over the input in.txt

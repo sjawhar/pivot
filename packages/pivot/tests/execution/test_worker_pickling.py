@@ -7972,8 +7972,9 @@ def test_a_refused_protocol_keeps_the_c_constructor_error(
         ),
     ],
 )
+@pytest.mark.parametrize("stage_task", [False, True], ids=["function", "stage-task"])
 def test_a_reducers_recursion_error_keeps_its_outward_contract_without_replay(
-    monkeypatch: pytest.MonkeyPatch, expression: str, expected: str
+    monkeypatch: pytest.MonkeyPatch, expression: str, expected: str, stage_task: bool
 ) -> None:
     source = """\
 ERROR = RecursionError("own reducer exhausted recursion")
@@ -8000,8 +8001,11 @@ def helper():
     copies = _helper_held_copies(
         monkeypatch, source + f"def call():\n    return {expression}\n", "wp_recursion"
     )
+    sent: object = copies["call"]
+    if stage_task:
+        sent = loky.process_executor._CallItem(1, executor_core.StageCall(), (sent,), {})
     with pytest.raises(pickle.PicklingError) as raised:
-        executor_core.Pickler(io.BytesIO()).dump(copies["call"])
+        executor_core.Pickler(io.BytesIO()).dump(sent)
 
     assert str(raised.value) == expected, "only directly read failures should be contextualized"
     assert raised.value.__cause__ is copies["ERROR"], "the original recursion error must cause it"

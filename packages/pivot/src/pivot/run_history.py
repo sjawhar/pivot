@@ -8,6 +8,7 @@ import re
 import uuid
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, cast
 
+from pivot import gc_guard
 from pivot.storage import cache
 from pivot.types import (
     ArtifactTag,
@@ -393,7 +394,11 @@ def deserialize_run_manifest(data: bytes) -> RunManifest:
 
 def deserialize_run_cache_entry(data: bytes) -> RunCacheEntry:
     """Deserialize bytes to RunCacheEntry with validation."""
-    parsed: dict[str, Any] = json.loads(data.decode())
+    try:
+        with gc_guard.pause_gc():
+            parsed: dict[str, Any] = json.loads(data.decode())
+    except RecursionError:
+        raise ValueError("run-cache entry is nested too deep to parse") from None
     required = {"run_id", "output_hashes"}
     missing = required - parsed.keys()
     if missing:

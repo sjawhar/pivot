@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 import tabulate
 import yaml
 
-from pivot import display, exceptions, git, project, types, yaml_config
+from pivot import display, exceptions, gc_guard, git, project, types, yaml_config
 from pivot import state_dir as state_dir_mod
 from pivot.storage import lock
 from pivot.types import ChangeType, OutputFormat, StorageLockData
@@ -34,12 +34,19 @@ def _parse_lock_contents(
             continue
 
         try:
-            data: object = yaml.load(content, Loader=yaml_config.Loader)
+            with gc_guard.pause_gc():
+                data: object = yaml.load(content, Loader=yaml_config.Loader)
         except yaml.YAMLError as e:
             logger.debug(f"Failed to parse lock file for {stage_name}: {e}")
             result[stage_name] = None
             continue
-
+        except RecursionError:
+            logger.warning(
+                "Failed to parse lock file %s at HEAD: YAML is nested too deep",
+                lock_path,
+            )
+            result[stage_name] = None
+            continue
         parsed = lock.parse_committed(data)
         if isinstance(parsed, lock.UnsafeLockPath):
             raise exceptions.SecurityValidationError(f"Refusing lock file {lock_path}: {parsed}")
@@ -138,9 +145,9 @@ def format_table(
     return tabulate.tabulate(escaped, headers=headers, tablefmt=tablefmt, disable_numparse=True)
 
 
-def format_json(data: Mapping[str, Any] | list[Any]) -> str:
+def format_json(data: Mapping[str, Any] | list[Any], *, source: str | None = None) -> str:
     """Format data as indented JSON string."""
-    return display.to_json(data, indent=2)
+    return display.to_json(data, indent=2, source=source)
 
 
 def build_two_level_diff[V](

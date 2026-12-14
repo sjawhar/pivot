@@ -99,6 +99,12 @@ even before an instance expands. `pivot params`, `pivot commit` and watch
 startup or reload also retain the up-front value check. Values are checked as
 each stage sees them, with the base key merged under its variant's key.
 
+Parameter values in code or in `params.yaml`, the `params.yaml` file itself, and parameter
+annotations that nest too deep for Python's stack or past Pydantic's serialization depth limit
+are refused with an error naming the stage, the parameter or the file. The error never shows a
+secret's value. A parameter recorded in a stage's lock file that is nested too deep to compare
+marks the stage as changed.
+
 ## Change Detection
 
 Pivot serializes the effective parameters (code values plus `params.yaml`

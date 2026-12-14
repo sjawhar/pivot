@@ -27,7 +27,7 @@ import subprocess
 import time
 from typing import TYPE_CHECKING, NamedTuple, TypedDict, cast
 
-from pivot import config, display, exceptions
+from pivot import config, display, exceptions, gc_guard
 from pivot import state_dir as state_dir_mod
 from pivot.storage import cache
 from pivot.storage import mounts as mounts_mod
@@ -811,8 +811,10 @@ def _mounts_under(points: frozenset[str] | None, bases: Iterable[pathlib.Path]) 
 def entry_from_file(path: pathlib.Path) -> dict[str, object] | None:
     """A readable JSON object at ``path``, or None when absent or unusable."""
     try:
-        data: object = json.loads(path.read_text())
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        text = path.read_text()
+        with gc_guard.pause_gc():
+            data: object = json.loads(text)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError):
         return None
     return cast("dict[str, object]", data) if isinstance(data, dict) else None
 

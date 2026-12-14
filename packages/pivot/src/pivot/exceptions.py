@@ -551,6 +551,10 @@ class ParamsError(PivotError):
     """Raised when parameter validation or loading fails."""
 
 
+class LoaderError(PivotError):
+    """Raised when a loader cannot read or write a stage's file, naming the file and why."""
+
+
 class PlotsError(PivotError):
     """Raised when plot processing fails."""
 

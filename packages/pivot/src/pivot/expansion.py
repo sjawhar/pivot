@@ -191,11 +191,14 @@ def plan_instances(
         if unknown:
             return _unknown_keys_reason(name, unknown, wanted)
         keys = [(key, file_key) for key, file_key in keys if key in wanted]
-    planned = {
-        info["name"]: info
-        for info in (registry.instantiate(template, key, file_key) for key, file_key in keys)
-    }
     project_root = project.get_project_root()
+    try:
+        planned = {
+            info["name"]: info
+            for info in (registry.instantiate(template, key, file_key) for key, file_key in keys)
+        }
+    except registry.InstanceParametersTooDeepError as error:
+        return refusal_reason(template["source"], error)
     refusal: exceptions.PivotError | None
     try:
         refusal = (

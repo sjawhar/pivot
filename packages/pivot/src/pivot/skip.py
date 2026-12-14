@@ -5,7 +5,7 @@ import enum
 import json
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
-from pivot import exceptions, types
+from pivot import exceptions, gc_guard, types
 from pivot.types import (
     ArtifactIdentity,
     ChangeDecision,
@@ -244,7 +244,9 @@ def decide(
             "cannot_run",
             display.compose(
                 "Invalid params.yaml:\n{error}",
-                error=parameters.describe_validation_error(type(stage.params_instance), error),
+                error=parameters.describe_validation_error(
+                    type(stage.params_instance), error, stage_name=stage.name
+                ),
             ),
             force=force,
             run_key=None,
@@ -777,7 +779,13 @@ def params_equal(old: object, new: object) -> bool:
     (``parameters.get_effective_params``), so the text is the canonical encoding. Python
     equality alone would call a NaN param changed on every run, because nan != nan.
     """
-    return json.dumps(old, sort_keys=True) == json.dumps(new, sort_keys=True)
+    try:
+        with gc_guard.pause_gc():
+            return json.dumps(old, sort_keys=True) == json.dumps(new, sort_keys=True)
+    except RecursionError:
+        # Current params are capped at depth 254 by Pydantic, so a value past CPython's C JSON
+        # recursion limit cannot equal them.
+        return False
 
 
 def diff_dep_hashes(

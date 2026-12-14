@@ -5,7 +5,7 @@ from typing import NamedTuple, TextIO
 
 import click
 
-from pivot import display, types
+from pivot import display, exceptions, gc_guard, types
 from pivot.types import ArtifactIdentity, StageExplanation, identity_key
 
 # ANSI color codes
@@ -28,6 +28,18 @@ def _supports_color(stream: TextIO) -> bool:
         return False
     # Check for NO_COLOR environment variable
     return not os.environ.get("NO_COLOR")
+
+
+def _format_change_value(value: object, *, key: object, stage_name: str) -> str:
+    """Format one change value for terminal display, refusing values too deep for ``str()``."""
+    try:
+        with gc_guard.pause_gc():
+            text = str(value)
+    except RecursionError:
+        raise exceptions.PivotError(
+            f"Parameter '{key}' of stage '{stage_name}' is nested too deep to display"
+        ) from None
+    return display.escape_control(text)
 
 
 class ExplainRowKind(NamedTuple):
@@ -119,6 +131,7 @@ class Console:
         old_field: str,
         new_field: str,
         *,
+        stage_name: str,
         same_values: str | None = None,
     ) -> None:
         """Print a list of changes with consistent formatting. ``same_values`` is printed, with
@@ -139,18 +152,26 @@ class Console:
             self._echo(f"    {display.escape_control(str(key))}")
 
             if change_type == "modified" and same_values is not None and old_val == new_val:
-                same = display.escape_control(str(new_val))
+                same = _format_change_value(new_val, key=key, stage_name=stage_name)
                 self._echo(f"      {self._color(same_values, 'yellow')} {same}")
             elif change_type == "modified":
-                old_text = display.escape_control(str(old_val) if old_val is not None else "N/A")
-                new_text = display.escape_control(str(new_val) if new_val is not None else "N/A")
+                old_text = (
+                    _format_change_value(old_val, key=key, stage_name=stage_name)
+                    if old_val is not None
+                    else "N/A"
+                )
+                new_text = (
+                    _format_change_value(new_val, key=key, stage_name=stage_name)
+                    if new_val is not None
+                    else "N/A"
+                )
                 self._echo(f"      Old: {self._color(old_text, 'red')}")
                 self._echo(f"      New: {self._color(new_text, 'green')}")
             elif change_type == "added":
-                added = display.escape_control(str(new_val))
+                added = _format_change_value(new_val, key=key, stage_name=stage_name)
                 self._echo(f"      {self._color('(added)', 'green')} {added}")
             else:
-                removed = display.escape_control(str(old_val))
+                removed = _format_change_value(old_val, key=key, stage_name=stage_name)
                 self._echo(f"      {self._color('(removed)', 'red')} {removed}")
 
     def explain_stage(self, explanation: StageExplanation) -> None:
@@ -185,10 +206,20 @@ class Console:
             self._echo(f"  Reason: {display.terminal_message(reason)}")
 
         self._print_changes(
-            "Code Changes:", explanation["code_changes"], "key", "old_hash", "new_hash"
+            "Code Changes:",
+            explanation["code_changes"],
+            "key",
+            "old_hash",
+            "new_hash",
+            stage_name=name,
         )
         self._print_changes(
-            "Param Changes:", explanation["param_changes"], "key", "old_value", "new_value"
+            "Param Changes:",
+            explanation["param_changes"],
+            "key",
+            "old_value",
+            "new_value",
+            stage_name=name,
         )
         # A file dependency whose bytes are the same and whose executable bit changed is modified
         # with two equal hashes (``skip.diff_dep_hashes``), as the RPC's ``DepChange`` keeps them
@@ -199,6 +230,7 @@ class Console:
             "old_hash",
             "new_hash",
             same_values="(executable bit changed)",
+            stage_name=name,
         )
 
     def explain_row(self, row: ExplainRow) -> None:

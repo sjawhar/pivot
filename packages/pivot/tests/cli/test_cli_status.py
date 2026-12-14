@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import io
 import itertools
 import json
 import os
 import pathlib
 import stat
-from typing import TYPE_CHECKING, NamedTuple, Protocol
+import subprocess
+import sys
+from typing import TYPE_CHECKING, NamedTuple, Protocol, cast
 from unittest.mock import AsyncMock
 
 import boto3
@@ -15,11 +18,12 @@ import pytest
 import yaml
 
 from conftest import isolated_pivot_dir
-from pivot import cli, compose, import_artifact
+from pivot import cli, compose, import_artifact, project, types, yaml_config
 from pivot import status as status_mod
+from pivot.cli import console
 from pivot.storage import cache, track
 from pivot.types import RemoteSyncInfo
-from tests import helpers
+from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
@@ -2017,3 +2021,266 @@ def test_status_agrees_with_repro_for_directory_output_with_executable(
         assert result.exit_code == 0, result.output
         assert "2 stages: 2 cached, 0 stale" in result.output, result.output
         assert "Input dependencies changed" not in result.output, result.output
+
+
+_DEEP_LOCK_PIPELINE = """\
+from pivot import Pipeline, StageParams, stage
+
+class Params(StageParams):
+    x: int = 1
+
+@stage
+def s(params: Params) -> str:
+    return "ok"
+
+with Pipeline("p") as pipeline:
+    s(params=Params())
+"""
+
+
+def _helper_status_snapshot(root: pathlib.Path) -> tuple[dict[str, bytes], list[str]]:
+    files = {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file()
+        and not ({".git", "__pycache__", "cache", "locks", "state.lmdb"} & set(path.parts))
+    }
+    status = [
+        line
+        for line in subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=all"],
+            cwd=root,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+        if not any(
+            skip in line
+            for skip in (
+                ".pivot/state.lmdb/",
+                ".pivot/cache/",
+                ".pivot/locks/",
+                ".pivot-custom/state.lmdb/",
+                ".pivot-custom/cache/",
+                ".pivot-custom/locks/",
+                "__pycache__/",
+            )
+        )
+    ]
+    return files, status
+
+
+def _helper_deep_status_lock(
+    runner: click.testing.CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    root: pathlib.Path,
+    depth: int,
+    key: str,
+) -> None:
+    monkeypatch.setattr(project, "_project_root_cache", None)
+    (root / ".pivot").mkdir(exist_ok=True)
+    (root / "pipeline.py").write_text(_DEEP_LOCK_PIPELINE)
+    output = root / "data" / "p" / "s.txt"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text("ok")
+    committed = runner.invoke(cli.cli, ["--quiet", "commit"])
+    assert committed.exit_code == 0, committed.output
+    lock_path = root / ".pivot" / "stages" / "p" / "s.lock"
+    document = yaml.safe_load(lock_path.read_text())
+    del document["params"]
+    anchors = "_a0: &a0 [1]\n" + "".join(f"_a{i}: &a{i} [*a{i - 1}]\n" for i in range(1, depth))
+    lock_path.write_text(anchors + yaml.safe_dump(document) + f"params:\n  {key}: *a{depth - 1}\n")
+
+
+@pytest.mark.parametrize("depth", [980, 981, 982, 1000])
+def test_status_explain_json_deep_removed_param_refuses_naming_stage_and_key(
+    runner: click.testing.CliRunner,
+    git_repo: tuple[pathlib.Path, object],
+    monkeypatch: pytest.MonkeyPatch,
+    depth: int,
+) -> None:
+    root, _ = git_repo
+    monkeypatch.chdir(root)
+    _helper_deep_status_lock(runner, monkeypatch, root, depth, "a_deep")
+    before = _helper_status_snapshot(root)
+    result = runner.invoke(cli.cli, ["--quiet", "status", "--explain", "--json"])
+    deep_input_support.assert_cli_refusal(
+        result, "Parameter 'a_deep' of stage 'p/s' is nested too deep to encode as JSON"
+    )
+    assert _helper_status_snapshot(root) == before
+
+
+def test_status_json_deep_lock_under_safeloader_keeps_malformed_lock_outcome(
+    runner: click.testing.CliRunner,
+    git_repo: tuple[pathlib.Path, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, _ = git_repo
+    monkeypatch.chdir(root)
+    _helper_deep_status_lock(runner, monkeypatch, root, 1, "x")
+    lock_path = root / ".pivot" / "stages" / "p" / "s.lock"
+    content = recursion_gc_cases._helper_storage_lock_yaml(550).encode()
+    lock_path.write_bytes(content)
+    before = _helper_status_snapshot(root)
+    monkeypatch.setattr(yaml_config, "Loader", yaml.SafeLoader)
+
+    result = runner.invoke(cli.cli, ["--quiet", "status", "--json"])
+
+    assert result.exit_code == 0, result.stderr
+    assert result.stderr == f"Failed to parse lock file {lock_path}: YAML is nested too deep\n"
+    stages = json.loads(result.stdout)["stages"]
+    assert [(stage["name"], stage["status"], stage["reason"]) for stage in stages] == [
+        ("p/s", "stale", "No previous run")
+    ]
+    deep_input_support.assert_no_generic_report(result.output)
+    assert lock_path.read_bytes() == content
+    assert _helper_status_snapshot(root) == before
+
+
+def test_status_json_dual_state_dir_deep_lock_under_safeloader_keeps_malformed_lock_outcome(
+    runner: click.testing.CliRunner,
+    git_repo: tuple[pathlib.Path, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, _ = git_repo
+    monkeypatch.chdir(root)
+    _helper_deep_status_lock(runner, monkeypatch, root, 1, "x")
+    other_lock = root / ".pivot" / "stages" / "p" / "s.lock"
+    other_before = other_lock.read_bytes()
+    (root / ".pivot" / "config.yaml").write_text("core:\n  state_dir: .pivot-custom\n")
+    deep_lock = root / ".pivot-custom" / "stages" / "p" / "s.lock"
+    deep_lock.parent.mkdir(parents=True, exist_ok=True)
+    content = recursion_gc_cases._helper_storage_lock_yaml(550).encode()
+    deep_lock.write_bytes(content)
+    before = _helper_status_snapshot(root)
+    monkeypatch.setattr(yaml_config, "Loader", yaml.SafeLoader)
+
+    result = runner.invoke(cli.cli, ["--quiet", "status", "--json"])
+
+    assert result.exit_code == 0, result.stderr
+    assert result.stderr == f"Failed to parse lock file {deep_lock}: YAML is nested too deep\n"
+    stages = json.loads(result.stdout)["stages"]
+    assert [(stage["name"], stage["status"], stage["reason"]) for stage in stages] == [
+        ("p/s", "stale", "No previous run")
+    ]
+    deep_input_support.assert_no_generic_report(result.output)
+    assert deep_lock.read_bytes() == content
+    assert other_lock.read_bytes() == other_before
+    assert _helper_status_snapshot(root) == before
+
+
+@pytest.mark.parametrize(
+    ("option", "expected_exit"),
+    [pytest.param([], 1, id="plain"), pytest.param(["--json"], 0, id="json")],
+)
+def test_status_plain_deep_modified_lock_param_marks_stage_stale(
+    runner: click.testing.CliRunner,
+    git_repo: tuple[pathlib.Path, object],
+    monkeypatch: pytest.MonkeyPatch,
+    option: list[str],
+    expected_exit: int,
+) -> None:
+    root, _ = git_repo
+    monkeypatch.chdir(root)
+    _helper_deep_status_lock(runner, monkeypatch, root, 10005, "x")
+    before = _helper_status_snapshot(root)
+    result = runner.invoke(cli.cli, ["--quiet", "status", *option])
+    assert result.exit_code == expected_exit, result.stderr
+    assert result.stderr == ""
+    if option == ["--json"]:
+        stages = json.loads(result.stdout)["stages"]
+        assert [(s["name"], s["status"], s["reason"]) for s in stages] == [
+            ("p/s", "stale", "Params changed")
+        ]
+    deep_input_support.assert_no_generic_report(result.output)
+    assert _helper_status_snapshot(root) == before
+
+
+@pytest.mark.parametrize("command", ["status", "repro"])
+@pytest.mark.parametrize("key", ["a_deep", "x"])
+def test_status_explain_plain_deep_param_refuses_naming_stage_and_key(
+    runner: click.testing.CliRunner,
+    git_repo: tuple[pathlib.Path, object],
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    key: str,
+) -> None:
+    root, _ = git_repo
+    monkeypatch.chdir(root)
+    _helper_deep_status_lock(runner, monkeypatch, root, 10005, key)
+    before = _helper_status_snapshot(root)
+    result = runner.invoke(cli.cli, [command, "--explain"])
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    expected_line = f"Error: Parameter '{key}' of stage 'p/s' is nested too deep to display"
+    lines = result.stderr.splitlines()
+    assert lines.count(expected_line) == 1, result.stderr
+    assert lines[-1] == expected_line, result.stderr
+    assert [line for line in lines if line.startswith("Error:")] == [expected_line], result.stderr
+    deep_input_support.assert_no_generic_report(result.output)
+    assert _helper_status_snapshot(root) == before
+
+
+def test_status_explain_json_keeps_stack_safe_removed_param(
+    runner: click.testing.CliRunner,
+    git_repo: tuple[pathlib.Path, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, _ = git_repo
+    monkeypatch.chdir(root)
+    depth = sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 40
+    _helper_deep_status_lock(runner, monkeypatch, root, depth, "a_deep")
+    before = _helper_status_snapshot(root)
+    result = runner.invoke(cli.cli, ["--quiet", "status", "--explain", "--json"])
+    assert result.exit_code == 0, result.stderr
+    assert result.stderr == ""
+    changes = json.loads(result.stdout)["stages"][0]["param_changes"]
+    assert changes[0]["key"] == "a_deep"
+    assert changes[0]["change_type"] == "removed"
+    value = changes[0]["old_value"]
+    for _ in range(depth):
+        assert isinstance(value, list)
+        (value,) = cast("list[object]", value)
+    assert value == 1
+    assert _helper_status_snapshot(root) == before
+
+
+def test_status_plain_keeps_encoder_boundary(
+    runner: click.testing.CliRunner,
+    git_repo: tuple[pathlib.Path, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, _ = git_repo
+    monkeypatch.chdir(root)
+    # CPython 3.13 C JSON encoder limit is 10 * sys.getrecursionlimit() (measured base max 9983
+    # direct at stack 31, 9995 standalone CLI); margin 50 covers Click/CliRunner/status frames.
+    depth = 10 * sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 50
+    _helper_deep_status_lock(runner, monkeypatch, root, depth, "x")
+    result = runner.invoke(cli.cli, ["--quiet", "status"])
+    assert (result.exit_code, result.stdout, result.stderr) == (1, "", "")
+
+
+def test_console_explanation_keeps_repr_boundary() -> None:
+    # CPython 3.13 C repr limit is 10 * sys.getrecursionlimit() (measured base max 9983 at
+    # stack depth 31 under pytest, 9998 standalone); margin 10 keeps the boundary close to base.
+    depth = 10 * sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 10
+    value: object = 1
+    for _ in range(depth):
+        value = [value]
+    explanation = types.StageExplanation(
+        stage_name="p/s",
+        will_run=True,
+        is_forced=False,
+        reason="Params changed",
+        code_changes=[],
+        param_changes=[
+            types.ParamChange(
+                key="x", old_value=value, new_value=1, change_type=types.ChangeType.MODIFIED
+            )
+        ],
+        dep_changes=[],
+        upstream_stale=[],
+    )
+    stream = io.StringIO()
+    console.Console(stream=stream, color=False).explain_stage(explanation)
+    assert f"Old: {'[' * depth}1{']' * depth}" in stream.getvalue()

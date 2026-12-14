@@ -7,6 +7,7 @@ from pivot.config.io import get_config_path as get_config_path
 from pivot.config.io import get_config_value as get_config_value
 from pivot.config.io import get_diff_max_rows as get_diff_max_rows
 from pivot.config.io import get_display_precision as get_display_precision
+from pivot.config.io import get_keyed_index_distributions as get_keyed_index_distributions
 from pivot.config.io import get_local_config_path as get_local_config_path
 from pivot.config.io import get_max_workers as get_max_workers
 from pivot.config.io import get_merged_config as get_merged_config

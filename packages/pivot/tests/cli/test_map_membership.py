@@ -11,12 +11,20 @@ from typing import TYPE_CHECKING
 import pytest
 import yaml
 
-from pivot.storage import state
-from tests import helpers
+from pivot import cli, discovery
+from pivot.engine import worker_pool
+from pivot.storage import cache, lock, state
+from pivot.storage import store as store_mod
+from pivot.types import FileHash, LockData
+from tests import deep_input_support, helpers
 from tests.cli import map_removal_project
+from tests.conftest import isolated_pivot_dir
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+
+    from click.testing import CliRunner
+    from pytest_mock import MockerFixture
 
 
 def _kept_bytes(root: pathlib.Path, instances: tuple[str, ...]) -> dict[str, bytes]:
@@ -284,6 +292,76 @@ def test_a_planned_instance_whose_lock_lacks_instance_of_gets_it_and_still_skips
 
     assert "p/pack: expanded into 1 stage; removed p/pack@c, whose key left the plan" in dropped
     assert map_removal_project.instance_files(root, "p/pack@c") == []
+
+
+def test_a_skipped_variant_keeps_a_deep_old_instance_lock_and_warns(
+    runner: CliRunner,
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+) -> None:
+    mocker.patch.object(
+        worker_pool.WorkerPool,
+        "start",
+        autospec=True,
+        side_effect=AssertionError("a cached variant must not start workers"),
+    )
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        config_path = root / ".pivot" / "config.yaml"
+        config_path.write_text("core:\n  state_dir: .state\n")
+        pipeline_path = root / "pipeline.py"
+        pipeline_path.write_text(
+            "from pivot import compose\n\n"
+            + "@compose.stage\n"
+            + "def s() -> str:\n"
+            + "    raise AssertionError('cached stage must not run')\n\n"
+            + "with compose.Pipeline('p') as pipeline:\n"
+            + "    with pipeline.variant('a'):\n"
+            + "        s()\n"
+        )
+        pipeline = discovery.discover_pipeline()
+        assert pipeline is not None
+        out = pipeline.get_stage("p/s@a")["outs"][0]
+        store = store_mod.WorkspaceStore(
+            project_root=root, pipeline_name=pipeline.name, input_bindings=pipeline.input_bindings
+        )
+        output_path = store.resolve_display_path(out)
+        output_path.parent.mkdir(parents=True)
+        output_path.write_text("preserved\n")
+        output_hash, _ = cache.hash_file(output_path, None)
+        stage_lock = lock.StageLock("p/s@a", root / ".state" / "stages")
+        stage_lock.write(
+            LockData(
+                code_manifest=pipeline.ensure_fingerprint("p/s@a"),
+                params={},
+                dep_hashes={},
+                output_hashes={out.identity: FileHash(hash=output_hash, isexec=False)},
+            )
+        )
+        old_lock = root / ".pivot" / "stages" / "p" / "s@a.lock"
+        old_lock.parent.mkdir(parents=True)
+        current = stage_lock.path.read_text()
+        assert "params: {}\n" in current
+        # A current lock cannot hold these params: Pydantic caps them at depth 254. The old
+        # layout's lock is independent of the variant's skip comparison and still needs clearing.
+        old_lock.write_text(
+            current.replace("params: {}\n", "params:\n  x: " + "[" * 350 + "0" + "]" * 350 + "\n")
+            + "instance_of: p/s\n"
+        )
+        protected = (old_lock, stage_lock.path, output_path, pipeline_path, config_path)
+        before = {path: path.read_bytes() for path in protected}
+
+        result = runner.invoke(cli.cli, ["repro"])
+
+        assert result.exit_code == 0, result.output
+        assert "0 ran, 1 cached" in result.output, result.output
+        warning = (
+            f"Could not record in {old_lock} that 'p/s@a' is an instance of no mapped stage: "
+            + "YAML is nested too deep"
+        )
+        assert warning in result.stderr.splitlines(), result.stderr
+        deep_input_support.assert_no_generic_report(result.output)
+        assert {path: path.read_bytes() for path in protected} == before
+        assert output_path.read_text() == "preserved\n"
 
 
 def test_a_no_commit_run_of_an_upgraded_project_changes_no_lock(tmp_path: pathlib.Path) -> None:

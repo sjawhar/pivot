@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, NamedTuple, cast, final, override
 
 import yaml
 
-from pivot import exceptions, path_policy, yaml_config
+from pivot import exceptions, gc_guard, path_policy, yaml_config
 from pivot import state_dir as state_dir_mod
 from pivot.storage import cache, listing
 from pivot.types import (
@@ -246,10 +246,13 @@ class _LockFile:
         if not self._read:
             self._read = True
             try:
-                with open(self.path) as f:
+                with open(self.path) as f, gc_guard.pause_gc():
                     document: object = yaml.load(f, Loader=yaml_config.Loader)
                 parsed = parse_committed(document)
             except (OSError, UnicodeError, yaml.YAMLError, ValueError, exceptions.PivotError):
+                return None
+            except RecursionError:
+                logger.debug("Failed to parse lock file %s: YAML is nested too deep", self.path)
                 return None
             if isinstance(parsed, CommittedLock):
                 self._document = document
@@ -1348,12 +1351,15 @@ class StageLock:
         if ordered is not None:
             return ordered
         try:
-            with open(read_path) as f:
+            with open(read_path) as f, gc_guard.pause_gc():
                 return yaml.load(f, Loader=yaml_config.Loader)
         except FileNotFoundError:
             return None  # Normal case - lock doesn't exist yet
         except (UnicodeDecodeError, yaml.YAMLError) as e:
             logger.warning("Failed to parse lock file %s: %s", read_path, e)
+            return None
+        except RecursionError:
+            logger.warning("Failed to parse lock file %s: YAML is nested too deep", read_path)
             return None
 
     def read(
@@ -1680,11 +1686,12 @@ class StageLock:
         else:
             updated["instance_of"] = instance_of
         try:
-            serialized = yaml.dump(
-                _to_document(updated),
-                Dumper=yaml_config.Dumper,
-                sort_keys=False,
-            )
+            with gc_guard.pause_gc():
+                serialized = yaml.dump(
+                    _to_document(updated),
+                    Dumper=yaml_config.Dumper,
+                    sort_keys=False,
+                )
             _write_serialized(path, serialized)
         except (OSError, yaml.YAMLError) as e:
             logger.warning(
@@ -1693,6 +1700,13 @@ class StageLock:
                 self.stage_name,
                 "no mapped stage" if instance_of is None else f"'{instance_of}'",
                 e,
+            )
+        except RecursionError:
+            logger.warning(
+                "Could not record in %s that '%s' is an instance of %s: YAML is nested too deep",
+                path,
+                self.stage_name,
+                "no mapped stage" if instance_of is None else f"'{instance_of}'",
             )
 
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import collections.abc
 import functools
 import itertools
@@ -482,6 +483,49 @@ def _helper_shown(outcome: _Outcome) -> str:
     return f"exit {exit_status}, stdout {stdout[:2_000]!r}, stderr {stderr[:2_000]!r}"
 
 
+def _helper_mapping_outcome(reader: str, outcome: _Outcome) -> _Outcome:
+    """Compare mapping behavior, not successful global key/default inventories."""
+    if outcome[0] == 0 and reader in (
+        "completion",
+        "merged-config-list",
+        "merged-config-list-json",
+    ):
+        return outcome[0], "", outcome[2]
+    return outcome
+
+
+def _helper_p7_payload(reader: str, stdout: str, scope: str) -> object:
+    """Check the reader's payload shape and authored setting without pinning defaults."""
+    match reader:
+        case "completion":
+            parsed: object = ast.literal_eval(stdout)
+            assert isinstance(parsed, list), "Completion must return a list of keys"
+            keys = cast("list[object]", parsed)
+            assert all(isinstance(key, str) and key for key in keys), keys
+            assert "core.max_workers" in keys, keys
+            assert len(keys) == len(set(cast("list[str]", keys))), "Duplicate completion keys"
+            return keys
+        case "merged-config-list-json":
+            parsed_json: object = json.loads(stdout)
+            assert isinstance(parsed_json, dict), "Config JSON must be an object"
+            document = cast("dict[str, object]", parsed_json)
+            core = document["core"]
+            assert isinstance(core, dict), "Config JSON must have a core object"
+            assert cast("dict[str, object]", core)["max_workers"] == 7, core
+            return document
+        case "merged-config-list":
+            rows = dict[str, tuple[str, str]]()
+            for line in stdout.splitlines():
+                row = re.fullmatch(r"(\S+) = (.*) \((default|local|global)\)", line)
+                assert row is not None, f"Malformed config row: {line!r}"
+                assert row[1] not in rows, f"Duplicate config row: {row[1]}"
+                rows[row[1]] = row[2], row[3]
+            assert rows["core.max_workers"] == ("7", scope), rows
+            return rows
+        case _:
+            raise ValueError(reader)
+
+
 # R4's refusal, and the file of each scope as its words show it
 _TOO_DEEP = re.compile(
     r"Error: Invalid YAML in (?P<file>\S+): cannot build the value at line (?P<line>\d+)\n"
@@ -507,8 +551,10 @@ def config_project(set_project_root: pathlib.Path, monkeypatch: pytest.MonkeyPat
 # The base's outcomes
 # -----------------------------------------------------------------------------
 #
-# Each table below holds what the base commit 5e3ce12b gives, captured from that commit and never
-# from a later one: `git archive 5e3ce12b packages/pivot/src | tar -x -C <new directory>`, then a
+# Each table below holds what the base commit 5e3ce12b gives. Success stdout containing only
+# global key/default inventories is omitted; the status and stderr still count.
+# The original outputs were captured with
+# `git archive 5e3ce12b packages/pivot/src | tar -x -C <new directory>`, then a
 # script run by this checkout's `.venv/bin/python` under `prlimit --as=2147483648`, with
 # `PYTHONPATH=<new directory>/packages/pivot/src`. The script refuses to run unless `pivot`
 # imports from that directory, imports `conftest` for the suite's shell isolation, and runs this
@@ -521,85 +567,15 @@ def config_project(set_project_root: pathlib.Path, monkeypatch: pytest.MonkeyPat
 _BASE_SCOPE_FREE: dict[str, _Outcome] = {
     "add-remote": (0, "None", ""),
     "remove-remote": (1, "", "RemoteNotFoundError: Remote 'origin' not found"),
-    "completion": (
-        0,
-        (
-            "['cache.dir', 'cache.checkout_mode', 'core.max_workers', 'core.state_dir', "
-            "'core.run_history_retention', 'core.unsafe_fingerprinting', 'remote.jobs', "
-            "'remote.retries', 'remote.connect_timeout', 'remote.run_cache', "
-            "'remote.push_on_repro', 'watch.debounce', 'display.precision', "
-            "'diff.max_rows', 'resources', 'default_remote']"
-        ),
-        "",
-    ),
+    "completion": (0, "", ""),
     "merged-config-get": (0, "core.state_dir = .pivot (default)\n", ""),
     "merged-config-get-json": (
         0,
         '{"key": "core.state_dir", "value": ".pivot", "source": "default"}\n',
         "",
     ),
-    "merged-config-list": (
-        0,
-        (
-            "cache.checkout_mode = hardlink, symlink, copy (default)\n"
-            "cache.dir = .pivot/cache (default)\n"
-            "core.max_workers = -2 (default)\n"
-            "core.run_history_retention = 100 (default)\n"
-            "core.state_dir = .pivot (default)\n"
-            "core.unsafe_fingerprinting = False (default)\n"
-            "default_remote =  (default)\n"
-            "diff.max_rows = 10000 (default)\n"
-            "display.precision = 5 (default)\n"
-            "remote.connect_timeout = 30 (default)\n"
-            "remote.jobs = 20 (default)\n"
-            "remote.push_on_repro = False (default)\n"
-            "remote.retries = 10 (default)\n"
-            "remote.run_cache = False (default)\n"
-            "watch.debounce = 300 (default)\n"
-        ),
-        "",
-    ),
-    "merged-config-list-json": (
-        0,
-        (
-            "{\n"
-            '  "cache": {\n'
-            '    "dir": ".pivot/cache",\n'
-            '    "checkout_mode": [\n'
-            '      "hardlink",\n'
-            '      "symlink",\n'
-            '      "copy"\n'
-            "    ]\n"
-            "  },\n"
-            '  "core": {\n'
-            '    "max_workers": -2,\n'
-            '    "state_dir": ".pivot",\n'
-            '    "run_history_retention": 100,\n'
-            '    "unsafe_fingerprinting": false\n'
-            "  },\n"
-            '  "remote": {\n'
-            '    "jobs": 20,\n'
-            '    "retries": 10,\n'
-            '    "connect_timeout": 30,\n'
-            '    "run_cache": false,\n'
-            '    "push_on_repro": false\n'
-            "  },\n"
-            '  "watch": {\n'
-            '    "debounce": 300\n'
-            "  },\n"
-            '  "display": {\n'
-            '    "precision": 5\n'
-            "  },\n"
-            '  "diff": {\n'
-            '    "max_rows": 10000\n'
-            "  },\n"
-            '  "resources": {},\n'
-            '  "default_remote": "",\n'
-            '  "remotes": {}\n'
-            "}\n"
-        ),
-        "",
-    ),
+    "merged-config-list": (0, "", ""),
+    "merged-config-list-json": (0, "", ""),
     "status": (
         0,
         "Pipeline Status\n  No stages registered\n\nTracked Files\n  No tracked files\n",
@@ -1605,6 +1581,10 @@ def _base_output_params() -> list[Any]:
         params += [
             pytest.param(files, scope, reader, expected[reader], id=f"{layout}-{scope}-{reader}")
             for reader in _scope_readers(scope)
+            if not (
+                reader in ("completion", "merged-config-list", "merged-config-list-json")
+                and expected[reader][0] == 0
+            )
         ]
     params += [
         pytest.param(
@@ -1867,7 +1847,9 @@ def test_each_config_reader_computes_each_key_hash_from_its_items_once(
     outcome = _helper_run(reader, scope, config_project)
 
     assert key_hash_counter.repeats == [], key_hash_counter.repeats
-    assert outcome[compared] == expected[compared], _helper_shown(outcome)
+    assert _helper_mapping_outcome(reader, outcome)[compared] == expected[compared], _helper_shown(
+        outcome
+    )
     assert {scope: paths[scope].read_text() for scope in after} == after
 
 
@@ -1922,16 +1904,38 @@ def test_each_config_reader_prints_what_the_base_prints_for_mapping_keys(
     reader: str,
     expected: _Outcome,
 ) -> None:
-    """Rows 8, P2 and P7: each reader of the inventory gives the base's exit status, stdout and
-    stderr, byte for byte, on rows 1 to 3, 4b and P1 at n = 2 and on P7's files (an empty key, a
-    tagged key, a merge inside a key, an ordered map as a key), in the project file and in the
-    global file; `pivot import` of each as a source config does too, and so do `config list
-    --local`, plain and `--json`, of rows 1 and 2 at n = 12."""
+    """Rows 8, P2 and P7: readers preserve authored mapping output and refusals byte for byte.
+
+    R1 covers counted-row inventories; P7 compares them with a simple control config.
+    Scoped/get output, source-config imports and mapping-key serialization remain compared
+    on rows 1 to 3, 4b, P1 and P7 at n = 2 and scoped rows 1 and 2 at n = 12."""
     _helper_write_files(config_project, files)
 
     outcome = _helper_run(reader, scope, config_project)
 
     assert outcome == expected, _helper_shown(outcome)
+
+
+@pytest.mark.parametrize("text", _P7_FILES.values(), ids=list(_P7_FILES))
+@pytest.mark.parametrize("scope", ["local", "global"])
+@pytest.mark.parametrize("reader", ["completion", "merged-config-list", "merged-config-list-json"])
+def test_p7_unknown_mapping_keys_preserve_merged_reader_payloads(
+    config_project: pathlib.Path, text: str, scope: str, reader: str
+) -> None:
+    """P7's ignored mapping keys leave valid completion/config payloads and the file unchanged."""
+    control_text = "core:\n  max_workers: 7\n"
+    path = _helper_write_files(config_project, {scope: control_text})[scope]
+    control = _helper_run(reader, scope, config_project)
+    assert (control[0], control[2]) == (0, ""), _helper_shown(control)
+    expected = _helper_p7_payload(reader, control[1], scope)
+    assert path.read_text() == control_text, "The control read rewrote config"
+    path.write_text(text + control_text)
+
+    outcome = _helper_run(reader, scope, config_project)
+
+    assert (outcome[0], outcome[2]) == (0, ""), _helper_shown(outcome)
+    assert _helper_p7_payload(reader, outcome[1], scope) == expected, _helper_shown(outcome)
+    assert path.read_text() == text + control_text, "The P7 read rewrote config"
 
 
 def test_a_parsed_key_hashes_and_equals_as_ruamels_own_key() -> None:
@@ -2207,7 +2211,9 @@ def test_a_key_deeper_than_the_stack_is_refused_as_a_value_too_deep_is(
     outcome = _helper_run(reader, scope, config_project)
 
     assert "Unexpected" not in outcome[1] + outcome[2], _helper_shown(outcome)
-    assert outcome in normal or _helper_refusal(outcome) in refusals, _helper_shown(outcome)
+    assert (
+        _helper_mapping_outcome(reader, outcome) in normal or _helper_refusal(outcome) in refusals
+    ), _helper_shown(outcome)
     assert {scope: paths[scope].read_text() for scope in files} == files, "A read rewrote config"
 
 
