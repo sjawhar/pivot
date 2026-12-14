@@ -3265,7 +3265,7 @@ async def test_a_freed_worker_starts_a_later_stage_past_one_waiting_for_its_reso
                 await events.wait_for(
                     lambda: events.started(_HELPER_GPU_FIRST) and events.started(_HELPER_FIRST)
                 )
-                observed.append((list(pool.submitted), engine._get_stage_state(_HELPER_LATE)))
+                observed.append((sorted(pool.submitted), engine._get_stage_state(_HELPER_LATE)))
                 first_future.set_result(_helper_ran())
                 await events.wait_for(lambda: (_HELPER_LATE, StageStatus.RAN) in events.completed())
                 observed.append((gpu_future.done(), events.started(_HELPER_GPU_SECOND)))
@@ -3284,11 +3284,13 @@ async def test_a_freed_worker_starts_a_later_stage_past_one_waiting_for_its_reso
                 )
                 await events.close()
 
+    # gpu_first and first settle side by side, so either may reach the pool first
     assert observed == [
-        ([_HELPER_GPU_FIRST, _HELPER_FIRST], StageExecutionState.READY),
+        (sorted([_HELPER_GPU_FIRST, _HELPER_FIRST]), StageExecutionState.READY),
         (False, False),
     ], "late waited for gpu_first, or gpu_second took the gpu while gpu_first held it"
-    assert pool.submitted == [_HELPER_GPU_FIRST, _HELPER_FIRST, _HELPER_LATE, _HELPER_GPU_SECOND]
+    assert sorted(pool.submitted[:2]) == sorted([_HELPER_GPU_FIRST, _HELPER_FIRST])
+    assert pool.submitted[2:] == [_HELPER_LATE, _HELPER_GPU_SECOND]
     assert {name: result["status"] for name, result in results.items()} == dict.fromkeys(
         names, StageStatus.RAN
     )
