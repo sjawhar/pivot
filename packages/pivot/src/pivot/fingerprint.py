@@ -6249,18 +6249,16 @@ def _is_user_enum_member(value: Any) -> bool:
 
 
 def _enum_member_text(member: enum.Enum, *, relating: bool = False, recording: bool = False) -> str:
-    """Keep enum identity relations beside its constant text; recording reads collect deep
-    refusals without hiding the value's other parts."""
+    """Keep enum identity relations separate from deep refusals rooted at the member's value."""
     form = _form(member.value, recording=recording)
+    for path, kind, message in form.reports:
+        if kind is _ReportKind.DEEP:
+            with _walking(*path):
+                _record_refusal(message, downgradable=False)
     if relating:
         _record_identity(type(member), "enum-class")
         with _walking("enum-value"):
-            _attach_form(_identity_form(form), {}, {}, admitted=False)
-    else:
-        for path, kind, message in form.reports:
-            if kind is _ReportKind.DEEP:
-                with _walking(*path):
-                    _record_refusal(message, downgradable=False)
+            _attach_form(_identity_form(form), {}, {})
     return f"{type(member).__qualname__}.{member.name}={form.text}"
 
 

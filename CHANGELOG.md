@@ -19,6 +19,8 @@ https://github.com/sjawhar/pivot/releases
 
 ### Bug Fixes
 
+- Keep collected deep enum-value refusals at their original value-root paths while
+  retaining the enum's identity relationships.
 - Keep deferred TUI header title updates within the App and Header pump lifetimes,
   including initial callbacks during partial Header removal. A missing title
   in a live, attached Header still reports its error.
