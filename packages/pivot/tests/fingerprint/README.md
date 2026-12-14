@@ -1000,3 +1000,21 @@ The coordinator sends original absolute declared spellings as transient `WorkerS
 21. **Loggers silently skipped**: `logging.Logger` instances captured in closures are skipped. Module-level loggers (`_logger = logging.getLogger(__name__)`) are functionally irrelevant for cache invalidation — their repr can change based on logging configuration.
 
 22. **User-defined generic origins tracked**: For generic types like `MyContainer[int]`, the origin class (`MyContainer`) is now fingerprinted if it's user code. Previously only the type arguments were walked.
+
+## Shared-key identity route regressions
+
+Identity references retain the role by which an already-reached object connects to a
+shared-value holder. They add no code walks and leave ordinary manifest entries unchanged.
+
+| Association | Public-API regression in `test_shared_key_hint_routes.py` |
+|---|---|
+| User-class positions in function type hints | `test_user_class_generic_hint_routes_preserve_scalar_default_pairing` |
+| User-class positions in pydantic field annotations, including fields omitted from JSON schema | `test_pydantic_field_user_class_routes_preserve_scalar_default_pairing` |
+| Registered types paired with partial implementations | `test_singledispatchmethod_partial_registrations_preserve_type_pairing` |
+| Registered types paired with bound-classmethod receivers | `test_singledispatchmethod_bound_classmethod_registrations_preserve_type_pairing` |
+| Loader MRO classes paired with shared-value holders | `test_loader_class_user_mro_routes_preserve_scalar_default_pairing` |
+
+These cases swap scalar defaults without changing source or object bindings. Stage output
+changes in both directions; the complete manifest must change too. Ordered-container and
+plain-function controls retain their existing detection.
+

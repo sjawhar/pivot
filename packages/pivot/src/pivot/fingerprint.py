@@ -3919,16 +3919,35 @@ def _class_edge(target: type, step: str, *, in_value: bool = False) -> None:
         _add_callable(target, in_value=in_value)
 
 
-def _record_registration(owner: type, implementation: Any, registered_type: type) -> None:
+@contextlib.contextmanager
+def _record_registration(
+    owner: type, implementation: Any, registered_type: type
+) -> Generator[None]:
+    """Keep colliding labels from separating registered types and implementation reaches."""
     node = _current_node()
     start = len(node.relation_reaches)
+    child_start = len(node.children)
+    read_start = len(node.read_edges)
+    root_start = len(node.occurrence_roots)
+    path = _walk_path.get()
     _record_identity(owner, "owner")
     _record_identity(implementation, "implementation")
     _record_identity(registered_type, "registered-type")
-    node.occurrence_roots.append(len(node.occurrences))
-    node.occurrences.append(
-        _FormOccurrence("registration", _walk_path.get(), (), start, len(node.relation_reaches), ())
-    )
+    try:
+        yield
+    finally:
+        for position in range(child_start, len(node.children)):
+            if position not in node.form_children:
+                node.relation_reaches.append(node.children[position])
+                node.form_children.add(position)
+        node.relation_reaches.extend(node.read_edges[read_start:])
+        del node.read_edges[read_start:]
+        children = tuple(node.occurrence_roots[root_start:])
+        del node.occurrence_roots[root_start:]
+        node.occurrence_roots.append(len(node.occurrences))
+        node.occurrences.append(
+            _FormOccurrence("registration", path, (), start, len(node.relation_reaches), children)
+        )
 
 
 def _process_user_methods(cls: type) -> None:
@@ -3941,9 +3960,15 @@ def _process_user_methods(cls: type) -> None:
         _record_read(cls, step)
         binding_ref = f"{class_ref}.{label}"
         with _binding_scope("class-member", binding_ref, step, cls), _walking(step):
-            if registered_type is not None:
-                _record_registration(cls, member, registered_type)
-            _process_captured_value(binding_ref, binding_ref, member, cls, stage_name, chain=None)
+            if registered_type is None:
+                _process_captured_value(
+                    binding_ref, binding_ref, member, cls, stage_name, chain=None
+                )
+            else:
+                with _record_registration(cls, member, registered_type):
+                    _process_captured_value(
+                        binding_ref, binding_ref, member, cls, stage_name, chain=None
+                    )
 
 
 def _own_dataclass_fields(cls: type) -> tuple[Mapping[str, "dataclasses.Field[Any]"], list[str]]:
@@ -4906,8 +4931,12 @@ def _expand_loader_class(loader_type: type[Any], key: str) -> None:
         with _binding_scope("loader-member", binding, step, owner), _walking(step):
             _record_identity(owner, "declaring-owner")
             if registered_type is not None:
-                _record_registration(owner, member, registered_type)
-            if member is not _UNREAD:
+                with _record_registration(owner, member, registered_type):
+                    if member is not _UNREAD:
+                        _process_captured_value(
+                            binding, binding, member, loader_type, stage_name, chain=None
+                        )
+            elif member is not _UNREAD:
                 _process_captured_value(
                     binding, binding, member, loader_type, stage_name, chain=None
                 )
@@ -4915,6 +4944,8 @@ def _expand_loader_class(loader_type: type[Any], key: str) -> None:
     entries = _entries()
     node = _current_node()
     for index, klass in enumerate(mro):
+        # Keep already-read identities without classifying bases the library fast path skips.
+        _record_identity(klass, f"mro:{index}")
         # A class whose plain metadata (a `str` label naming a loaded plain module whose
         # `__file__` is a `str` or absent) already makes `_reached_library_module` drop its entry
         # (the standard library, pivot's own packages) gets no entry whatever classifying it
@@ -6618,6 +6649,7 @@ def _collect_hint_class(cls: type[Any], parts: _HintParts, route: tuple[str, ...
     """Keep user classes for code traversal and library modules at their hint positions."""
     if is_user_code(cls):
         parts.classes.append(cls)
+        parts.identities.append((route, cls))
     elif (name := _reached_library_module(cls)) is not None:
         parts.module_paths.append((route, name))
 
@@ -6781,6 +6813,8 @@ def _annotation_classes(
     if issubclass(type(annotation), type):
         if not is_user_code(annotation):
             return []
+        if identities is not None:
+            identities.append((route, annotation))
         return [cast("type[Any]", annotation)]
     if type(annotation) is list:
         if identities is not None:
