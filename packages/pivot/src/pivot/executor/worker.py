@@ -476,8 +476,8 @@ def _tracked_reload(module: ModuleType) -> ModuleType:
 def install_import_hooks() -> None:
     """Route `builtins.__import__` and `importlib.import_module` through the stage-import check,
     and every thread start in `_THREAD_START_HOOKS` through the covered thread rule.
-    The worker initializer (`executor.core._init_worker`) calls this; nothing else in Pivot's
-    own process installs it. The hooks record nothing while no stage is running.
+    The worker initializer (`executor.core._init_worker`) calls this, and `_track_stage_imports`
+    for a stage run without it. The hooks record nothing while no stage is running.
     """
     global _original_import, _original_import_module, _original_reload, _hooks_installed
     global _original_start_new_thread, _original_start_joinable_thread
