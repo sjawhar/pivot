@@ -149,9 +149,10 @@ def _validate_and_build_files(
     is. A path target restores the tracked path's own content when the path is tracked, and the
     stage output otherwise.
 
-    Targets should already have .pvt sidecar paths converted by _dedupe_targets(), except
-    sidecars whose listing lookup failed. Those remain known failed targets, returned
-    separately for control-path validation, never preflight or restore.
+    Sidecar targets with usable data filenames should already be converted by _dedupe_targets().
+    Targets with no usable derived filename remain literal for ordinary target validation.
+    Sidecars whose listing lookup failed stay known failed targets, returned separately for
+    control-path validation, never preflight or restore.
 
     Raises:
         click.ClickException: For path traversal or unknown targets.

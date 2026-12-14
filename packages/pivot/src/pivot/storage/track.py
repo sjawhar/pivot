@@ -976,11 +976,12 @@ def discover_pvt_files(
     unreadable: list[tuple[pathlib.Path, str]] | None = None,
     warned: set[str] | None = None,
 ) -> dict[str, PvtData]:
-    """Find all readable .pvt files under root, returning {data_path: PvtData}.
+    """Find readable .pvt tracking sidecars under root, returning {data_path: PvtData}.
 
     Finds what ``os.walk`` over the whole tree finds. Directories the memo vouches for are stat'ed
-    instead of listed; every .pvt found is read. Never writes or creates the memo: only the
-    repro/run pre-flight does (``discover_pvt_files_and_update_memo``). A .pvt whose ``path:``
+    instead of listed. A candidate with its own sidecar entry is data; remaining file candidates
+    are read as metadata. Never writes or creates the memo: only the repro/run pre-flight does
+    (``discover_pvt_files_and_update_memo``). A .pvt whose ``path:``
     names no file, or a file outside the project, is left out with a warning, so no command it
     feeds writes there (see ``restore_target``). ``skip`` receives None for unreadable files.
     Those left out are warned about and optionally collected in ``unreadable``; the command's
