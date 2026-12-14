@@ -145,15 +145,12 @@ _PYTHON_VERSION = f"{sys.version_info.major}.{sys.version_info.minor}"
 # `cls.__annotations__`, and the `__slotnames__` list a copy or a pickle writes where it is the
 # canonical list `copyreg._slotnames` computes, out of the class's identity and of the hash of a
 # class with no source, so such a class's hash changes once.
-# Version 49 on main takes as the globals of the code nested in a function only the names its
-# instructions read as globals (`_collect_nested_code_globals`), not every name its `co_names`
-# holds, so a cached manifest that recorded the same-named global of an attribute that code reads,
-# or of a name it only assigns or deletes, misses once.
-# Version 49 on the shared-value branch records shared-key values and their replay holders; only
-# name-resolving objects use persistent AST rows.
-# Version 50 combines both changes and invalidates rows from either version-49 lineage: main's
-# manifests lack shared-value observations, and shared-value branch rows can retain false nested
-# globals. It also keys persistent AST rows anew.
+# Version 49 takes as the globals of the code nested in a function only the names its instructions
+# read as globals (`_collect_nested_code_globals`), not every name its `co_names` holds, so a cached
+# manifest that recorded the same-named global of an attribute that code reads, or of a name it
+# only assigns or deletes, misses once.
+# Version 50 invalidates manifests missing shared-value observations and persistent AST rows
+# that can conflate distinct objects sharing a qualified name.
 _CACHE_SCHEMA_VERSION = 50
 
 _SCALAR_TYPES = (bool, int, float, str, bytes, type(None))

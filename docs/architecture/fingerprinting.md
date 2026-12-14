@@ -192,11 +192,6 @@ repeating equivalent branches. Sharing and equal-content copies can therefore ha
 manifests when `values:` is present. Projections without an eligible `values:` key perform
 neither refinement nor search and retain their existing manifests.
 
-At source `7d4004f6`, a same-code chain of 1,000 forwarders took a median 2.01 seconds of whole-digest
-CPU over nine direct samples. Initial two-way refinement took 501 rounds and produced 2,023 singleton
-classes: no search individualization or search-refinement round was needed, and one discrete
-certificate leaf was built. This measured worst case is below the accepted 8-second bound.
-
 For the measured equal-member-set family of size N, search leaves stay constant,
 verification work grows as O(N²), and refinement's sorting makes the total cost O(N² log N).
 At source `8075c741`, equal-member sets of size 10, 50, 100 and 200 took median whole-digest
@@ -275,15 +270,12 @@ they do not stop at an intermediate that owns no value itself.
 confined to `values:` is a holder-replay defect; ordinary-entry or code-hash differences concern
 code-node replay, which this trace does not replace.
 
-Schema 50 keys persistent AST and manifest rows anew. Main's schema 49 had instruction-based
-nested-global discovery but no shared-value observations. The shared-value branch's schema 49
-had shared-value and holder observations and the name-resolution gate, but could retain false
-nested-global reads. Rows from either lineage must miss, as must schema-47 and schema-48 rows.
-The legacy-row regression covers 47, 48 and 49. The shared program is stored in a
-`holder-program` read record; draft rows without it miss. Malformed programs, including JSON
-integer-conversion failures, also miss. These observations change neither ordinary manifest
-entries, ordinary read tokens nor `values:` rendering. Value reads are not synthesized from
-binding-member paths: missing-name replay still uses explicit producer reads.
+Schema 50 keys persistent AST and manifest rows anew, rejecting rows stored under 47, 48 and 49.
+A cached no-values manifest must include its `holder-program` read record. A missing or malformed
+program, including a JSON integer-conversion failure, makes the lookup miss. Holder validation
+does not change ordinary manifest entries, ordinary read tokens or `values:` rendering.
+Value reads are not synthesized from binding-member paths: missing-name replay still uses
+explicit producer reads.
 
 Loader-member cache reads use `lr:INDEX:REF`, where `INDEX` is the defining owner's MRO position
 and `REF` is its manifest reference. Replaying `lr:REF` alone would merge same-named bases: a
@@ -291,13 +283,6 @@ present `Base.X` could hide another base's missing `Base.X`. `_owned_loader_memb
 indexes all present and absent members once per loader class per fingerprint pass; each replay
 then looks up `(INDEX, REF)` in O(1) time. `_reachable_loader_members` keeps its present-pair view
 for other callers. Refusal messages show only the member reference, not the index.
-
-The D32 regression holds a `Reads(_FIRST_BASE, Base)` loader in a partial, with two same-named
-`Base` classes. One supplies `X = 1`; its `load` reads `self.X` and catches a missing `super().X`
-on the other. Adding `Base.X = 1` invalidates the stored manifest and removes
-`values:const:pipeline.Base.X`; deleting it invalidates the row and restores that entry.
-Unchanged states replay, and each cold, invalidated or replayed manifest matches a fresh walk.
-Schema 50 rejects stale schema-47, schema-48 and schema-49 rows that lack shared-value entries.
 
 Missing-name observations follow the producer's existing read paths:
 
@@ -665,7 +650,7 @@ a thread native code starts outside `_thread`. Each has a remedy:
 | A module created without a source file (CPython's `pyexpat.errors`, Cython's `_cython_3_3_0`) | It has no source to fingerprint; a change to it is a change to the library or interpreter that created it |
 | `pivot repro --no-commit`, then `pivot commit` of outputs edited by hand since that run | `pivot commit` records them against the static fingerprint, the "trust me" path, with the marks of the lock and of that run's record that were set for the same static code. When neither the lock nor the record is of the static code and the inputs on disk now, it refuses the stage over an `uncovered-import:` or `unreadable-source:` mark either holds for other code, which the commit has no source for, unless it carries such a mark anyway; an `edited-source:` mark alone refuses nothing, since it says only that the run's modules changed after Pivot loaded them, and a run of the code on disk now in a new pivot process records the same fingerprint without it. Outputs the run wrote, unchanged since, are recorded with the manifest the run kept in StateDB (`nocommit:<stage>`), its mark included, so the stage still reruns; when an input or a param of that run changed since, `pivot commit` refuses the stage, unless the record is stale and the lock already records those outputs with the current inputs: then it records the lock's manifest plus the run's marks when the static code is the same (`skip.carry_rerun_marks`) |
 | A result cached by an earlier Pivot version | If its static fingerprint is unchanged, it may be reused from its lock, which Pivot reads as it is, when that lock records only directories. An earlier Pivot recorded no executable bit for a single file, so a lock that records one holds a file entry with no `isexec`: `skip.check_stage` calls its stage changed, with the reason `Lock written before Pivot recorded executable bits` when no other reason applies (`--force`, code, params, a dependency's bytes, output paths, a rerun mark, unavailable reads), and `worker.can_skip_via_generation` declines to skip it, so the stage runs once and the check sees that run. No run-cache entry or shared row an earlier Pivot wrote is read: every run key holds each file dependency's executable bit and a marker of this key format (`run_history.compute_run_key`), so it matches no key an earlier version computed. `_CACHE_SCHEMA_VERSION` keys only the fingerprint caches in state.lmdb, not the lock or run cache. A stage whose static walk reaches a user class method or a user module gains entries in its manifest, so it reruns once as Code changed after the upgrade. That accepted one-time rerun writes the current manifest; later runs reuse it until code or inputs change. Run `pivot repro --force <stage>` once to re-check a stage you know imports dynamically. Upgrading from 0.10.4, a stage that reaches a library installed from git, a local path or a local archive gains that library's `dist:` key, so it reruns once as Code changed; so does a stage that reads the project's module through a library package (`company.local.f()` after `import company.local`, where `company` is a namespace package shared with an installed library), which gains that module's `module:` and `func:` entries (0.10.4 ran such a stage without them where its worker imported the module by name, from a `PYTHONPATH` entry or a `src` layout, and failed it in the worker where discovery sent the module by value); a stage that reaches neither keeps its code manifest, unless its recorded class identity or sourceless hash included an exact empty `__annotations__` dict, or an exact `__slotnames__` list of exact strings matching the list Pivot computes from `__slots__` without user or metaclass code. Those entries no longer count, so it reruns once as Code changed. A stage whose nested code (a lambda, a generator expression, a nested function or class body) reads an attribute named like a module-level value, or only assigns or deletes a global, loses that value's false entry and reruns once as Code changed (a stage Pivot refused for that value now runs). A global that nested code reads is still recorded. The same upgrade moves `_CACHE_SCHEMA_VERSION` from 43 to 50, so each stage's manifest and each function's AST hash are computed once more instead of read from their caches; that alone reruns nothing, because the `byname:` and `submodule:` entries the new version records never reach a lock, and the names of each function's defaults, which a manifest-cache entry now records, are in no manifest. Upgrading from 0.5.6 or earlier, every stage with outputs reruns once as Code changed, because each output's tag (`out:<key>:tag`) joined the manifest; that run is checked, so it marks a stage that imports dynamically |
-| Fingerprint caches written before schema 50 | Schema 50 keys persistent AST rows (`fp:`) and stage manifests (`sm:`) anew, including rows written under 47, 48 and either prior meaning of 49. Main's 49 records instruction-based nested globals but no shared-value observations; the shared-value branch's 49 records shared-key values, replay holders and name-resolution eligibility but can retain false nested-global reads. A stage reruns once where shared-key observations differ, including value beside absence, or where an old warm walk of a shared code key lost an `owner:` contribution. Objects whose qualified names do not resolve to them are hashed in each process instead of sharing an AST row: displaced redefined functions and classes, property accessors, unresolved `singledispatchmethod` functions, and a function replaced by a decorator without `functools.wraps`. Lambdas retain their line-and-column cache-name exemption. Stage and cache-wrapper chains retain the underlying function's old cache eligibility where resolution through builtin wrapper links reaches it; existing closure, wrapped-function and sourceless-class exclusions still apply |
+| Fingerprint caches written before schema 50 | Schema 50 keys persistent AST rows (`fp:`) and stage manifests (`sm:`) anew, rejecting rows stored under 47, 48 and 49. A stage reruns once where shared-key observations differ, including value beside absence, or where an old warm walk of a shared code key lost an `owner:` contribution. Objects whose qualified names do not resolve to them are hashed in each process instead of sharing an AST row: displaced redefined functions and classes, property accessors, unresolved `singledispatchmethod` functions, and a function replaced by a decorator without `functools.wraps`. Lambdas retain their line-and-column cache-name exemption. Stage and cache-wrapper chains retain the underlying function's cache eligibility where resolution through builtin wrapper links reaches it; existing closure, wrapped-function and sourceless-class exclusions still apply |
 
 ### Code Edited After Discovery
 

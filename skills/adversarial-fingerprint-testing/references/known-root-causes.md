@@ -60,33 +60,24 @@ or a first-reached entry across nodes used to hide another object's default, con
 callable, partial arguments or schema. A same-named object could also reuse another object's
 persistent AST row, losing a code `owner:` contribution on a warm walk.
 
-`_binding_scope` retains considered bindings even when `_put_value` writes nothing. `_project`
-groups holders by object identity across producer sites. Each holder observes its set of written
-values, or explicit absence if it wrote none. A `values:<key>`
-digest is added only with at least two holders and at least two distinct members in their
-observation union. Stable reach-path tags distinguish the holders without hashing addresses;
-ordinary entries stay unchanged. Missing global, class, receiver, module and loader-member
-reads retain absence, as do declared parameters without defaults and own dataclass fields
-without defaults or factories. Dataclass fields remain a separate producer; skipped reads,
-unreadable paths and refusals gain no extra missing-name members.
+`_binding_scope` retains considered bindings even when `_put_value` writes nothing. Each holder
+observes its written values, or explicit absence if it wrote none. A `values:<key>` digest is
+added only with at least two holders and at least two distinct observations in their union.
+Reach-path tags need not be unique, so every emitted key also includes one exact canonical
+relation digest for the projection. This preserves pairings across holders and unordered paths
+without hashing addresses. Ordinary keys stay unchanged; only an emitted key whose tags tie
+selects the least final node value instead of the first-reached value.
 
-Every projection with at least one eligible `values:` key computes one counting-colour-refinement
-relation digest over all root-reachable vertices and includes it in every eligible key's records.
-Every read-caused write attaches to its step in the relation graph: callee code digests,
-contributions and coverage sit on the callee vertex, and library-module (`byname:`), coverage
-(`module:`) and submodule (`submodule:`) writes become step-labelled leaf vertices (`dist:` stays
-post-projection metadata). Manifests containing `values:` are neither stored in nor replayed from
-the manifest cache; rows without `values:` keep holder-program validation to catch transitions into
-`values:`.
+Manifests containing `values:` are neither stored in nor replayed from the manifest cache.
+Rows without `values:` retain holder validation to detect a live transition into `values:`.
+The graph encoding, identity associations and replay rules are described in
+[Shared value keys](../../../../docs/architecture/fingerprinting.md#shared-value-keys).
 
 Held-loader replay retains the defining owner's MRO position in `lr:INDEX:REF` reads. Without
 that index, same-named bases collapse in a reference-only lookup: a present member can hide
 another base's absence, so adding an equal value wrongly replays the old row. One pass-memoized
 `_owned_loader_member_lookup` indexes present and absent members by `(INDEX, REF)` for O(1)
 replay lookups. The present-pair `_reachable_loader_members` interface stays unchanged.
-D32 holds such a loader in a partial: its unchanged equal-value state hits; deleting a member
-invalidates that no-values row and restores `values:`. Values-bearing states always walk afresh.
-Each cache-enabled result matches a fresh walk.
 
 Value tokens alone also lost the holder partition on manifest replay. An equal-valued own
 class attribute or `model_config` added or removed changes the raw-MRO defining class; an
@@ -97,39 +88,15 @@ repeated partial argument that `_admit` acts on only at its first path. Distinct
 share or split equal globals namespaces while remaining distinct themselves; distinct loader
 classes can share or split equal same-definition bases without changing their MRO indices.
 
-Recording compiles the renderer's eligible binding members and every child/report occurrence
-into shared object programs with separate root-reachable node-view blocks. Observe instructions
-carry a relative value-or-owner lens and expected holder label; Follow references compose those
-lenses under every occurrence without copying descendant sets. `_binding_scope` supplies the
-lens, and `_read_step(..., binding_owner=True)` resolves semantic owners, including raw globals
-for `g`, the cell-owning function for `c`, defining classes for `ca`/`mc` and indexed MRO owners
-for `lr`. All owners of a family with a written key are eligible, including owners that wrote
-nothing themselves. Labels are assigned once in renderer member-consumption order with the
-root seed. Intermediates without values gain no holder labels, but their descendant namespaces
-and class holders are still checked beneath every incoming occurrence.
-
-Reverse reachability removes blocks without an eligible Observe beneath them. Replay installs
-a bidirectional cold-program/live-receiver correspondence before following references, then
-executes each view once and validates normalized terminal holders against expected labels by
-bijection. A split or merge conservatively misses even with equal terminal holders; fresh
-manifests still decide stage reuse, and rebuilt unchanged rows without `values:` can hit.
-Selector tries are local to exact receivers. Ambiguous rank/key paths decline rather than
-conflating occurrences.
-Compilation/pruning is O(C) for the complete input; retained storage and replay bookkeeping are
-O(S), including selector steps, plus existing accessor/token costs. Cycles use back-references.
-
-Wrappers retain `wr` children (`u` for native library wrappers), form-safe `ns` reads and
-`:schema`/`:config` binding suffixes. Explicit producer reads still check missing values. The
-program is a `holder-program` read record; draft rows without it miss. `_value_token` and
-`function_identity` describe content, not alias identity. No process-global owner state is stored.
+The replay validator compares runtime holder sharing as well as value tokens. Equal-content
+functions and namespaces can split or merge without changing a scalar read's token.
+Rows without `values:` therefore retain their holder relationships in a `holder-program`
+read record. Missing or invalid programs miss; no process-global owner state is stored.
 
 `_resolves_to` and `_should_skip_persistent_cache` keep unresolved objects out of persistent AST
 rows. Lambdas retain their line-and-column exemption, and builtin wrapper links preserve the
 existing eligibility of stage/cache inner functions. Schema 50 keys persistent AST and manifest
-rows anew, including schema-47, schema-48 and both schema-49 lineages. Main's 49 records
-instruction-based nested globals but lacks shared-value observations; the shared-value branch's
-49 records shared-key values, replay holders and name-resolution eligibility but can retain false
-nested-global reads. The legacy-row regression covers 47, 48 and 49.
+rows anew, rejecting rows stored under 47, 48 and 49.
 
 Limit: one holder that writes two values under one key still gets no `values:` entry, so an
 earlier write can remain hidden. This is not a new code-multiplicity fix: repeated code bodies
@@ -140,7 +107,7 @@ code-hash difference concerns code-node alias replay.
 Regression: `test_shared_key_values.py::test_a_value_change_under_a_shared_key_reruns_the_stage`,
 `::test_a_shared_key_value_in_a_loader_reruns_the_stage`,
 `::test_missing_name_invalidates_manifest_cache`,
-`::test_held_loader_same_named_mro_owners_invalidate_manifest_cache` (D32),
+`::test_held_loader_same_named_mro_owners_invalidate_manifest_cache`,
 `::test_live_loader_missing_name_changes_manifest`,
 `::test_a_second_process_on_a_warm_state_gives_the_cold_manifest`,
 `::test_only_an_object_its_name_holds_uses_the_persistent_row`,

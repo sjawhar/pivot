@@ -43,7 +43,6 @@ def _helper_after(case: _Case) -> str:
     return case["after"]
 
 
-# Sources are the approved row-fixtures.json v17 literals. Reused sources stay byte-identical.
 _CASES: dict[str, _Case] = {
     "row1-add-default": _Case(
         before='from pivot import Pipeline, stage\n\ndef _helper(x=1):\n    return x\n\n_FIRST = _helper\n\ndef _helper(x=2):\n    return x\n\n@stage\ndef result() -> str:\n    return str(_FIRST()) + ":" + str(_helper())\n\nwith Pipeline("probe") as pipeline:\n    result()\n',
@@ -870,13 +869,13 @@ _MISSING_BRANCHES: dict[str, tuple[tuple[str, str, str, str], ...]] = {
     ),
 }
 _NO_MISSING_BRANCH: dict[str, str] = {
-    "cache-parameters": "no branch: _expand_function :2563-2565 (unreadable settings use _admit)",
-    "wrapper-target": "no branch: _callable_ref :7428-7429; unreadable cache-wrapper source",
-    "cell": "no branch: _closure_vars :2507-2510 refuses the stage",
-    "class-member": "no branch: _process_user_methods :2711 lists held members",
-    "model-config": "no branch: _process_instance_class_attributes :4163-4174; Pydantic construction :129",
+    "cache-parameters": "no branch: _expand_function uses _admit for unreadable settings",
+    "wrapper-target": "no branch: _callable_ref changes when a Python wrapper loses its target",
+    "cell": "no branch: _closure_vars refuses an empty cell",
+    "class-member": "no branch: _process_user_methods lists held members",
+    "model-config": "no branch: _process_instance_class_attributes routes present model_config",
     "schema": "no branch: _process_model_schema reads no name",
-    "body-import": "no branch: _process_body_imports :3396-3402 refuses or marks by name",
+    "body-import": "no branch: _process_body_imports refuses or marks missing imports by name",
     "loader-config": "no branch: _expand_loader reads no name",
     "sourceless-namespace": "no branch: _process_sourceless_namespace iterates held entries",
 }
