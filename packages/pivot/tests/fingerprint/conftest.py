@@ -3,8 +3,10 @@ and it checks only the shared-key modules (`test_shared_key_*.py`); a module opt
 other fixture."""
 
 import inspect
+import json
 import pathlib
 import sys
+import types
 from collections.abc import Generator
 from typing import Any
 
@@ -54,6 +56,17 @@ def rewired_relations() -> None:
     which, a change of structure the value-blind graph must see, not a swap of values."""
 
 
+def _helper_holder_pin(owner: object) -> list[object]:
+    """Where a holder is defined, which no swap of eligible values moves: its holder name
+    (`_relation_holder_ref`) and, for a function or a class from source, its first line."""
+    line: object = None
+    if type(owner) is types.FunctionType:
+        line = owner.__code__.co_firstlineno
+    elif issubclass(type(owner), type):
+        line = vars(owner).get("__firstlineno__")
+    return [fingerprint._relation_holder_ref(owner), line]
+
+
 @pytest.fixture(autouse=True)
 def value_blind_relations(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
@@ -63,6 +76,10 @@ def value_blind_relations(
     eligible values, at run time or by a source edit of each holder's own expression that writes
     it (a literal or a name, as the source-swap tests make), changes nothing that graph sees, or
     the orbit check that reads it misses a symmetry the swap breaks (`fingerprint._relation_graph`).
+    The graph must also keep one certificate with each holder pinned to where it is defined
+    (`_helper_holder_pin`): a graph whose shape follows the values can stay isomorphic across a
+    swap while it tells the holders apart differently, as when a swap changes which two of three
+    holders share a value.
     The certificates are computed after the test, so a test that counts the relation search's calls
     counts only its own. It reads private `fingerprint` functions, against
     `docs/contributing/testing.md`, because no public surface shows the value-blind graph this
@@ -89,7 +106,13 @@ def value_blind_relations(
                 blind.keys,
                 len(blind.owners),
             )
-            graphs.append((scope, list(graph.local), [list(row) for row in graph.edges]))
+            edges = [list(row) for row in graph.edges]
+            graphs.append(((*scope, "isomorphic"), list(graph.local), edges))
+            owners = {id(member.owner): member.owner for node in nodes for member in node.members}
+            pinned = list(graph.local)
+            for identity, index in graph.holders.items():
+                pinned[index] = json.dumps([pinned[index], _helper_holder_pin(owners[identity])])
+            graphs.append(((*scope, "pinned"), pinned, edges))
         return graph
 
     monkeypatch.setattr(fingerprint, "_relation_graph", recorded)

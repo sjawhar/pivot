@@ -1518,13 +1518,13 @@ def _helper_holders_source(kind: str, values: tuple[int, int], collect: str, con
     )
 
 
-def _helper_moved_manifests(
+def _helper_moved_manifests[Values: tuple[int, ...]](
     root: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
-    source: Callable[[tuple[int, int]], str],
+    source: Callable[[Values], str],
     move: str,
-    steps: Iterable[tuple[tuple[int, int], str, int]],
+    steps: Iterable[tuple[Values, str, int]],
     value_key: str | None,
 ) -> list[dict[str, str]]:
     """The manifest after each step `(values of _H0 and _H1, expected output, fallback warnings
@@ -1680,6 +1680,97 @@ def test_holders_as_dict_keys_swapping_their_defaults_rerun_with_the_fallback(
         _DEFAULT_VALUE_KEY,
     )
     assert manifests[0] != manifests[1], "Holders as dict keys must keep their default pairing"
+
+
+# Three `_helper` holders of one key, told apart only by an unread `weight`, which weighs each
+# holder's value in the stage's output.
+_THREE_HOLDERS_TEMPLATE = """import functools
+
+from pivot import Pipeline, stage
+
+_HS = []
+
+
+def _helper(x={values[0]}):
+    return x
+
+
+_helper.weight = 1
+_HS.append(_helper)
+
+
+def _helper(x={values[1]}):
+    return x
+
+
+_helper.weight = 10
+_HS.append(_helper)
+
+
+def _helper(x={values[2]}):
+    return x
+
+
+_helper.weight = 100
+_HS.append(_helper)
+
+
+def _helper_collect(holders):
+    return sum(holder() * holder.weight for holder in holders)
+
+
+_BOUND = functools.partial(_helper_collect, {container})
+
+
+@stage
+def result() -> str:
+    return str(_BOUND())
+
+
+with Pipeline("probe") as pipeline:
+    result()
+"""
+_THREE_HOLDER_OUTPUTS = {(1, 1, 2): "211", (1, 2, 1): "121", (2, 1, 1): "112"}
+
+
+@pytest.mark.parametrize(
+    ("container", "fallbacks"),
+    [
+        pytest.param("frozenset(_HS)", 1, id="frozenset"),
+        pytest.param("{holder: 0 for holder in _HS}", 1, id="dict-keys"),
+        pytest.param("tuple(_HS)", 0, id="tuple-control"),
+    ],
+)
+@pytest.mark.parametrize("after_values", [(1, 2, 1), (2, 1, 1)])
+def test_three_holders_with_a_repeated_value_rerun_on_a_swap(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    container: str,
+    fallbacks: int,
+    after_values: tuple[int, int, int],
+) -> None:
+    """Two of three holders share a value, and a source edit moves the other value to another
+    holder. Which members' or keys' exact texts are equal follows the values, so the value-blind
+    graph groups the members and keys by their value-blind texts, which tie all three: in a
+    frozenset and as dict keys the swap takes the fallback, and a tuple's indices change the
+    manifest with no fallback."""
+    manifests = _helper_moved_manifests(
+        same_stat_project,
+        monkeypatch,
+        caplog,
+        lambda values: _THREE_HOLDERS_TEMPLATE.format(values=values, container=container),
+        "source",
+        [
+            (values, _THREE_HOLDER_OUTPUTS[values], fallbacks)
+            for values in ((1, 1, 2), (1, 1, 2), after_values)
+        ],
+        _DEFAULT_VALUE_KEY,
+    )
+    assert (manifests[1] == manifests[0]) is (fallbacks == 0), (
+        "Only the fallback reruns an unchanged stage"
+    )
+    assert manifests[0] != manifests[2], "A moved value must change the manifest"
 
 
 @pytest.mark.parametrize("kind", ["lambda-literal", "lambda-name"])
@@ -1882,6 +1973,110 @@ def test_holders_told_apart_by_a_body_constant_take_no_fallback(
     assert manifests[0] != manifests[2], "Swapped defaults must change the manifest"
 
 
+# Each reader holds one of `_H0` and `_H1` in its closure and one of two classes, both named
+# `Cfg`, only as its return hint's metadata, which the walk reads; the reader weighs its holder's
+# value by its class's `V`. `{classes}` binds the classes to `_CA` and `_CB`.
+_CLASS_METADATA_READERS_TEMPLATE = """import functools
+import typing
+
+from pivot import Pipeline, stage
+
+{classes}
+
+
+def _helper(x={first}):
+    return x
+
+
+_H0 = _helper
+
+
+def _helper(x={second}):
+    return x
+
+
+_H1 = _helper
+
+
+def make(cfg, helper):
+    def read() -> typing.Annotated[int, cfg]:
+        meta = typing.get_type_hints(read, include_extras=True)["return"].__metadata__[0]
+        return helper() * meta.V
+
+    return read
+
+
+def _helper_collect(readers):
+    return sum(reader() for reader in readers)
+
+
+_BOUND = functools.partial(_helper_collect, frozenset((make(_CA, _H0), make(_CB, _H1))))
+
+
+@stage
+def result() -> str:
+    return str(_BOUND())
+
+
+with Pipeline("probe") as pipeline:
+    result()
+"""
+_METADATA_CLASSES = {
+    # `del Cfg` leaves neither class held by the name `Cfg`, as with the sourceless classes.
+    "source": (
+        "class Cfg:\n    V = {left}\n\n\n_CA = Cfg\n\n\n"
+        "class Cfg:\n    V = {right}\n\n\n_CB = Cfg\ndel Cfg"
+    ),
+    "sourceless": "_CA = type('Cfg', (), {{'V': {left}}})\n_CB = type('Cfg', (), {{'V': {right}}})",
+}
+
+
+@pytest.mark.parametrize("kind", ["source", "sourceless"])
+@pytest.mark.parametrize(
+    ("weights", "fallbacks", "outputs"),
+    [
+        pytest.param((10, 20), 0, {(1, 2): "50", (2, 1): "40"}, id="weights-differ"),
+        pytest.param((10, 10), 1, {(1, 2): "30", (2, 1): "30"}, id="equal-weights-control"),
+    ],
+)
+@pytest.mark.parametrize(("before_values", "after_values"), _FORWARD_REVERSE)
+def test_readers_told_apart_by_a_metadata_class_namespace_take_no_fallback(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    kind: str,
+    weights: tuple[int, int],
+    fallbacks: int,
+    outputs: dict[tuple[int, int], str],
+    before_values: tuple[int, int],
+    after_values: tuple[int, int],
+) -> None:
+    """Two classes of one name, from source or with none, that differ in their namespace tell
+    the readers apart through their hint metadata, which the walk reads: the value-blind graph
+    labels each class by its value-blind identity, so a swap of the holders' defaults changes the
+    manifest with no fallback, and an unchanged reload keeps it. Classes with equal namespaces
+    tell the readers apart only by identity, so the control takes the fallback."""
+    classes = _METADATA_CLASSES[kind].format(left=weights[0], right=weights[1])
+    manifests = _helper_moved_manifests(
+        same_stat_project,
+        monkeypatch,
+        caplog,
+        lambda values: _CLASS_METADATA_READERS_TEMPLATE.format(
+            classes=classes, first=values[0], second=values[1]
+        ),
+        "source",
+        [
+            (values, outputs[values], fallbacks)
+            for values in (before_values, before_values, after_values)
+        ],
+        _DEFAULT_VALUE_KEY,
+    )
+    assert (manifests[1] == manifests[0]) is (fallbacks == 0), (
+        "Only the fallback reruns an unchanged stage"
+    )
+    assert manifests[0] != manifests[2], "Swapped defaults must change the manifest"
+
+
 @pytest.mark.parametrize("kind", ["default-literal", "default-name"])
 @pytest.mark.parametrize(
     ("container", "fallbacks"),
@@ -2012,10 +2207,10 @@ def test_a_tuple_of_computed_value_pairs_changes_the_manifest_on_a_swap(
     after_values: tuple[int, int],
 ) -> None:
     """A tuple of the pairs `(_H0() * 10, _H0)` and `(_H1() * 10, _H1)` keeps each pair at its
-    index, so a source swap of the defaults changes the manifest, with no fallback, and a forced
-    run after the swap gives another output than the cached one. In a dict, the same keys are a
-    named limit (`test_shared_key_named_limits.py`)."""
-    (cached_output, before), (forced_output, after) = _helper_recorded_runs(
+    index, so a source swap of the defaults, which changes the stage's output, changes the
+    manifest, with no fallback. In a dict, the same keys are a named limit
+    (`test_shared_key_named_limits.py`)."""
+    (before_output, before), (after_output, after) = _helper_recorded_runs(
         same_stat_project,
         monkeypatch,
         caplog,
@@ -2025,9 +2220,8 @@ def test_a_tuple_of_computed_value_pairs_changes_the_manifest_on_a_swap(
         (before_values, after_values),
         0,
     )
-    assert cached_output == _TENFOLD_OUTPUTS[before_values]
-    assert forced_output == _TENFOLD_OUTPUTS[after_values]
-    assert forced_output != cached_output, "A forced run after the swap must give a new output"
+    assert before_output == _TENFOLD_OUTPUTS[before_values]
+    assert after_output == _TENFOLD_OUTPUTS[after_values]
     assert before != after, "A tuple of pairs must keep each pair's index through the swap"
 
 
@@ -2053,10 +2247,10 @@ def test_dict_keys_copied_from_the_other_holders_value_rerun_with_the_fallback(
     equal to any eligible observation, whichever holder it reaches
     (dispatch://BET-2642/comment/a987a8b9-0c24-4cb3-86cf-cdc0c6cbbded), so the holders
     look symmetric and a source swap of the defaults, which moves each key with the value it
-    copies, takes the fallback. The cached output before the swap and a forced run's output after
-    it differ, and so do the manifests. A tuple of the same pairs keeps its indices, so there the
-    swap changes the manifest with no fallback."""
-    (cached_output, before), (forced_output, after) = _helper_recorded_runs(
+    copies, takes the fallback, and the swap, which changes the stage's output, changes the
+    manifest. A tuple of the same pairs keeps its indices, so there the swap changes the manifest
+    with no fallback."""
+    (before_output, before), (after_output, after) = _helper_recorded_runs(
         same_stat_project,
         monkeypatch,
         caplog,
@@ -2066,9 +2260,8 @@ def test_dict_keys_copied_from_the_other_holders_value_rerun_with_the_fallback(
         (before_values, after_values),
         fallbacks,
     )
-    assert cached_output == _TAGGED_OUTPUTS[before_values]
-    assert forced_output == _TAGGED_OUTPUTS[after_values]
-    assert forced_output != cached_output, "A forced run after the swap must give a new output"
+    assert before_output == _TAGGED_OUTPUTS[before_values]
+    assert after_output == _TAGGED_OUTPUTS[after_values]
     assert before != after, "Dict keys copying the other holder's value must keep their pairing"
 
 

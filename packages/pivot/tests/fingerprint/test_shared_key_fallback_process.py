@@ -450,12 +450,14 @@ def _helper_fresh_runs[Values: tuple[int, ...]](
     script: str,
     moves: tuple[Values, Values],
     outputs: dict[Values, str],
+    fallbacks: dict[Values, int],
 ) -> tuple[list[dict[str, str]], dict[str, object]]:
     """The manifests `script` prints, run in a fresh process, each with a hash seed of its own,
     after `write` writes the sources of the values `moves` gives before the edit, again, and after
     it, with a record of each run's fallback warnings and whether the unchanged run kept the
-    manifest, printed, not asserted; after checking that each run gives the output `outputs`
-    names for its values and that the edit changes the manifest."""
+    manifest; after checking that each run gives the output `outputs` names for its values and
+    the fallback warnings `fallbacks` names, that the unchanged run keeps the manifest exactly
+    when it takes no fallback, and that the edit changes the manifest."""
     runs = list[tuple[Values, str, dict[str, str], int]]()
     for seed, values in (("1", moves[0]), ("2", moves[0]), ("3", moves[1])):
         write(values)
@@ -466,10 +468,13 @@ def _helper_fresh_runs[Values: tuple[int, ...]](
         "fallback warnings": [(values, warnings) for values, _, _, warnings in runs],
         "unchanged run kept the manifest": runs[1][2] == runs[0][2],
     }
-    print(record)
     assert [output for _, output, _, _ in runs] == [outputs[values] for values, _, _, _ in runs], (
         record
     )
+    assert record == {
+        "fallback warnings": [(values, fallbacks[values]) for values, _, _, _ in runs],
+        "unchanged run kept the manifest": fallbacks[moves[0]] == 0,
+    }, record
     assert runs[2][2] != runs[0][2], f"The edit must change the manifest; {record}"
     return [manifest for _, _, manifest, _ in runs], record
 
@@ -480,10 +485,11 @@ def _helper_assert_fresh_runs[Values: tuple[int, ...]](
     script: str,
     moves: tuple[Values, Values],
     outputs: dict[Values, str],
+    fallbacks: dict[Values, int],
     value_key: str,
 ) -> None:
     """`_helper_fresh_runs`, each run's manifest holding `value_key`."""
-    manifests, record = _helper_fresh_runs(root, write, script, moves, outputs)
+    manifests, record = _helper_fresh_runs(root, write, script, moves, outputs, fallbacks)
     assert all(value_key in manifest for manifest in manifests), record
 
 
@@ -702,6 +708,35 @@ def test_each_holder_gets_a_value_blind_code_digest(
     )
 
 
+# A tuple nested 1,500 deep, past Python's default recursion limit, which the holders' frozenset
+# holds beside them.
+_DEEP_DEPTH = 1500
+_DEEP_PRELUDE = f"_DEEP = 0\nfor _ in range({_DEEP_DEPTH}):\n    _DEEP = (_DEEP,)\n"
+
+
+def test_a_member_nested_past_the_recursion_limit_beside_the_holders_takes_the_fallback(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The value-blind graph re-forms each member of the holders' frozenset with the copies of
+    their values masked. A member nested past the recursion limit is written as too deep there,
+    so the stage takes the fallback as it does beside a shallow member, with no error."""
+    assert sys.getrecursionlimit() < _DEEP_DEPTH, "The member must nest past the limit"
+    caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
+    source = (
+        _helper_definitions(1, 2, _DEEP_PRELUDE)
+        .replace(b"for holder in holders)", b"for holder in holders if callable(holder))")
+        .replace(b"frozenset(_HOLDERS.values())", b"frozenset((*_HOLDERS.values(), _DEEP))")
+    )
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    route.write(source)
+    module = route.load(monkeypatch)
+    info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
+    assert info["func"]() == "5"
+    routes._helper_metadata_manifest(info, caplog, 1, routes._DEFAULT_VALUE_KEY)
+
+
 def test_verify_in_a_fresh_process_fails_a_fallback_stage_and_its_downstream_stage(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -749,9 +784,8 @@ def test_literal_dict_keys_equal_to_reached_holder_values_rerun_on_a_swap(
     """In `{1: _H0, 2: _H1}`, holders whose defaults a source edit swaps and which only an unread
     tag tells apart, each fingerprint taken in a fresh process: the swap changes the manifest.
     Each literal key equals an observation of the shared key on both sides of the swap, so the
-    value-blind graph masks it as it would a copy and a run can take the fallback, a cost of
-    masking every label equal to any observation; the warnings each run gives are recorded in
-    the messages, not asserted."""
+    value-blind graph masks it as it would a copy and every run takes the fallback, a cost of
+    masking every label equal to any observation."""
     route = source_races.Route(same_stat_project, "pipeline", "project")
     _helper_assert_fresh_runs(
         same_stat_project,
@@ -763,6 +797,7 @@ def test_literal_dict_keys_equal_to_reached_holder_values_rerun_on_a_swap(
         _STAGE_PROCESS_RUN,
         (before, after),
         routes._KEYED_OUTPUTS,
+        {(1, 2): 1, (2, 1): 1},
         routes._DEFAULT_VALUE_KEY,
     )
 
@@ -783,9 +818,9 @@ def test_dict_keys_equal_to_the_other_holders_value_record_their_fallback(
     other holder's value, and which only an unread tag tells apart, each fingerprint taken in a
     fresh process: a source edit that changes the first default to 3, or back, changes the
     manifest. While the defaults are 2 and 1 each key equals an observation of the shared key,
-    so the value-blind graph masks both whichever holder they reach and a run can take the
+    so the value-blind graph masks both whichever holder they reach and each run takes the
     fallback, a cost of that mask; with 3 and 1 the key 2 equals no observation and tells the
-    holders apart. The warnings each run gives are recorded in the messages, not asserted."""
+    holders apart, so a run takes no fallback."""
     route = source_races.Route(same_stat_project, "pipeline", "project")
     _helper_assert_fresh_runs(
         same_stat_project,
@@ -799,6 +834,7 @@ def test_dict_keys_equal_to_the_other_holders_value_record_their_fallback(
         _STAGE_PROCESS_RUN,
         (before, after),
         _CROSSED_KEYS_OUTPUTS,
+        {(2, 1): 1, (3, 1): 0},
         routes._DEFAULT_VALUE_KEY,
     )
 
@@ -813,8 +849,7 @@ def test_a_literal_beside_a_copied_value_reruns_on_a_swap(
     `order` swaps and which only an unread tag tells apart, each fingerprint taken in a fresh
     process: the swap changes the manifest. The first member's copy is masked, and so is the
     literal 1, which equals one holder's value on both sides of the swap, so the members tie and
-    a run can take the fallback; the warnings each run gives are recorded in the messages, not
-    asserted."""
+    every run takes the fallback."""
     source_races.Route(same_stat_project, "held", "project").write(_LOADS_HELD_SOURCE)
     source_races.Route(same_stat_project, "pipeline", "project").write(
         _COPY_AND_LITERAL_PIPELINE_SOURCE
@@ -831,6 +866,7 @@ def test_a_literal_beside_a_copied_value_reruns_on_a_swap(
         _LOADS_PROCESS_RUN,
         (before, after),
         _COPY_AND_LITERAL_OUTPUTS,
+        {(1, 2): 1, (2, 1): 1},
         _SCALAR_VALUE_KEY,
     )
 

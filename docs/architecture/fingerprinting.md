@@ -214,8 +214,11 @@ walk path's set ranks and dict key texts, and the keys they render, each written
 the rank among the members' texts, and the key's text, with each owner of an eligible key written
 as a label without its state and each part, at any depth and scalar or not, whose text equals any
 eligible observation masked as a copy, so a key copied from a holder's value, whole or inside a
-tuple, is masked and a literal key that equals no observation stays, with each member reaching a
-member vertex of its own so that what one member reaches stays together; every name or attribute
+tuple, is masked and a literal key that equals no observation stays, and a form too deep to write
+again is written as too deep; members and entries grouped by their twins, as the walk groups
+those whose exact texts are equal, which follows the values, with each path's twin prefix reaching
+a member vertex of its own, so what one member reaches stays together and which members share a
+vertex does not move with a value; every name or attribute
 step label whose text equals any eligible observation, and the keys it renders, so a name set
 from a holder's value at load (`setattr(Registry, h.NAME, h)`) is masked (an index is never
 masked, as a tuple whose holders' values equal their positions would otherwise rerun every
@@ -223,7 +226,10 @@ time); each owner of an eligible key inside a form, which is written as a label 
 state, and each part of any other form the graph writes, an ambiguous dict entry's key and value
 and a metadata or identity form among them, whose text equals an eligible observation; a key's
 digest of a class's state (`<name>@<digest>`), in node entries and code contributions alike, and
-the code digest of a class with no source, as both hash the class's namespace; every edge below
+the code digest of a class with no source, as both hash the class's namespace, while a class a
+form names and no node walks is labelled by its value-blind identity, its bases and namespace with
+the owners and copies masked, so a namespace the walk reads still tells holders apart; every edge
+below
 an eligible binding's path, as everything there is that binding's value; and, on the nodes of
 such a value and what they reach, the plain `<name>` key and the identity form, as whether a
 module holds a value class by its name moves with the value. The copy mask follows label texts

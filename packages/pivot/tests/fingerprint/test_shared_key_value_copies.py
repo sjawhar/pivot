@@ -45,6 +45,10 @@ order.LOADS.append(sys.modules[__name__])
 """
 _VALUE_HELD_SOURCE = _HELD_TEMPLATE.format(name="VALUE", parameters="", amount="VALUE").encode()
 _SUM_HELD_SOURCE = _HELD_TEMPLATE.format(name="VALUE", parameters="", amount="sum(VALUE)").encode()
+# `read` weighs the length of its load's value's repr, so any scalar type can be the value.
+_LENGTH_HELD_SOURCE = _HELD_TEMPLATE.format(
+    name="VALUE", parameters="", amount="len(repr(VALUE))"
+).encode()
 _NAME_HELD_SOURCE = _HELD_TEMPLATE.format(name="NAME", parameters="", amount="len(NAME)").encode()
 # `read` holds its load's value as its default, so the value sits in `read`'s own form.
 _DEFAULT_HELD_SOURCE = _HELD_TEMPLATE.format(
@@ -221,6 +225,23 @@ _SCALAR_MOVES = [
     pytest.param((3, 2), (2, 3), ("7", "8"), id="reverse"),
 ]
 _MOVE_NAMES = ("before", "after", "outputs")
+# Two values of each scalar type but `int` (`_SCALAR_MOVES`) whose reprs differ in length, and
+# the stage's output for the first pair and for it reversed: the left load weighs its length by
+# 1, the right by 2.
+_TYPED_MOVES = [
+    pytest.param(values, values[::-1], outputs, id=f"{name}-{direction}")
+    for name, pair, pair_outputs in (
+        ("str", ("ab", "abc"), ("14", "13")),
+        ("bytes", (b"ab", b"abc"), ("17", "16")),
+        ("float", (2.5, 13.5), ("11", "10")),
+        ("bool", (True, False), ("14", "13")),
+        ("none", (None, 23), ("8", "10")),
+    )
+    for direction, values, outputs in (
+        ("forward", pair, pair_outputs),
+        ("reverse", pair[::-1], pair_outputs[::-1]),
+    )
+]
 
 
 def _helper_import(route: source_races.Route) -> types.ModuleType:
@@ -334,6 +355,47 @@ def test_module_scalars_copied_into_keys_or_members_rerun_with_the_fallback(
         monkeypatch,
         caplog,
         (_VALUE_HELD_SOURCE, _ENTRIES_PIPELINE_TEMPLATE.format(container=container).encode()),
+        (before, after),
+        fallbacks,
+        _VALUE_KEY,
+    )
+    assert [output for output, _ in steps] == [outputs[0], outputs[0], outputs[1]]
+    first, reloaded, moved = (manifest for _, manifest in steps)
+    assert (reloaded == first) is (fallbacks == 0), "Only the fallback reruns an unchanged stage"
+    assert moved != first, "A move of the values must change the manifest"
+
+
+@pytest.mark.parametrize(
+    ("container", "fallbacks"),
+    [
+        pytest.param("{H0.VALUE: H0.read, H1.VALUE: H1.read}", 1, id="dict-keys"),
+        pytest.param("{(H0.VALUE,): H0.read, (H1.VALUE,): H1.read}", 1, id="tuple-keys"),
+        pytest.param(
+            "frozenset(((H0.VALUE, H0.read), (H1.VALUE, H1.read)))", 1, id="frozenset-pairs"
+        ),
+        pytest.param("((H0.VALUE, H0.read), (H1.VALUE, H1.read))", 0, id="tuple-control"),
+    ],
+)
+@pytest.mark.parametrize(_MOVE_NAMES, _TYPED_MOVES)
+def test_scalars_of_each_type_copied_into_keys_or_members_rerun_with_the_fallback(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    container: str,
+    fallbacks: int,
+    before: tuple[object, object],
+    after: tuple[object, object],
+    outputs: tuple[str, str],
+) -> None:
+    """A copy of a holder's value is a copy whatever its scalar type: a `bytes` value, which a
+    form writes as `["bytes", <repr>]` and the manifest as its repr, is masked as a `str`, `float`,
+    `bool` or `None` value is, so a move of the values takes the fallback. The tuple control
+    changes the manifest with no fallback."""
+    steps = _helper_steps(
+        same_stat_project,
+        monkeypatch,
+        caplog,
+        (_LENGTH_HELD_SOURCE, _ENTRIES_PIPELINE_TEMPLATE.format(container=container).encode()),
         (before, after),
         fallbacks,
         _VALUE_KEY,
