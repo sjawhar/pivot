@@ -244,13 +244,22 @@ each call of a path outside `Pipeline.ensure_fingerprint`'s memo, which are
 `pivot.api.stage_fingerprint` and direct calls of `fingerprint.get_stage_fingerprint` and
 `get_stage_fingerprint_cached`. Status, commit, the run, the engine's reload, the stage queries and
 the executor read the memo, so within one loaded pipeline they read one label and a second run is
-cached. A fallback stage's manifest holds a `values:` entry, so the manifest cache never stores or
-replays it (`_has_values_entries`). `pivot verify` fingerprints in a fresh process, so it fails
-the fallback stage and every stage downstream of it ("Upstream stale"): a CI step that runs
-`pivot verify` fails on every run, and running `pivot repro` and committing the locks does not
-help. The fallback stage's run in each fresh process and after each watch reload also writes its
-lock with new bytes, so a committed lock changes with each such run; a downstream stage whose
-inputs are unchanged stays cached.
+cached. A `Pipeline.map` instance is the exception: each run removes the instances and expands
+them afresh (`StageRegistry.reset_expansions`), so a mapped instance that takes the fallback is
+fingerprinted, and reruns, on every run. A fallback stage's manifest holds a `values:` entry, so
+the manifest cache never stores or replays it (`_has_values_entries`). `pivot verify` fingerprints
+in a fresh process, so it fails the fallback stage and every stage downstream of it ("Upstream
+stale"): a CI step that runs `pivot verify` fails on every run, and running `pivot repro` and
+committing the locks does not help. The fallback stage's run in each fresh process and after each
+watch reload also writes its lock with new bytes, so a committed lock changes with each such run; a
+downstream stage whose inputs are unchanged stays cached. The run-cache key hashes the code manifest
+(`run_history.stage_input_hash`), whose `values:` entry changes with each drawn token, so no
+run-cache row from an earlier process or from before a watch reload restores the fallback stage,
+and each row such a run writes for it is new. `pivot pull` recovers nothing at or below the
+fallback stage: a stage that must run has no recovery, and neither has a stage downstream of it
+(`status._compute_explanations_with_upstream`). To end these costs, give the holders distinct
+names, or make what tells them apart state the walk reads, such as a scalar or a dataclass of
+scalars; the warning says the same.
 Only holders of one refined colour can share an orbit, and two of them do exactly when the
 graph's canonical certificate with one of them individualized equals that with the other, which
 also finds a rotation that no swap of two holders shows. The check stops at the first such pair.
@@ -1678,7 +1687,7 @@ A lambda without accessible source is hashed by its code object: `marshal` of `_
 
 **Workaround:** Prefer named functions, whose AST hash ignores formatting and comments.
 
-A stage that takes the per-object fallback of [Shared value keys](#shared-value-keys) also reruns in every session, on purpose: its label is drawn at each fingerprint, so it reruns in each fresh process and after each watch reload, and is cached only on a second run against one loaded pipeline. `pivot verify` fails it and every stage downstream of it ("Upstream stale"), so a CI step that runs `pivot verify` fails on every run, and its run in each fresh process and after each watch reload writes its lock with new bytes, so a committed lock changes with each such run. Pivot logs a warning naming the stage, the shared key and two holders.
+A stage that takes the per-object fallback of [Shared value keys](#shared-value-keys) also reruns in every session, on purpose: its label is drawn at each fingerprint, so it reruns in each fresh process and after each watch reload, and is cached only on a second run against one loaded pipeline; a `Pipeline.map` instance, which each run expands afresh, reruns on every run. `pivot verify` fails it and every stage downstream of it ("Upstream stale"), so a CI step that runs `pivot verify` fails on every run; its run in each fresh process and after each watch reload writes its lock with new bytes, so a committed lock changes with each such run; no run-cache row from an earlier process or from before a reload restores it, and each row such a run writes for it is new; and `pivot pull` recovers nothing at or below it. Pivot logs a warning naming the stage, the shared key and two holders. To end the reruns, give the holders distinct names, or make what tells them apart state the walk reads.
 
 ### Dynamic Patterns
 

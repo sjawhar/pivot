@@ -197,12 +197,10 @@ with Pipeline("owners") as pipeline:
     result()
 """
 
-# The stages c-r2 leaves out of R2, by `<project>/<stage>`: each reaches two distinct objects under
-# one key whose observations differ (R1's condition), declared from the stage's source with that
-# key and the two observations as the source writes them. The condition is read from the source,
-# not from the manifest or the fallback's warning, so a stage that takes the fallback without it
-# is not left out. Only these may hold a `values:` entry
-# (dispatch://BET-36/comment/8d1d4194-ce37-47f7-be6f-908965dd6fe8 item 4).
+# Stays empty under Verification v12: a corpus stage that meets R1's condition (two distinct
+# objects under one key whose observations differ) fails c-r2 and goes to BET-36's architect as a
+# spec change, never into this list
+# (dispatch://BET-36/comment/9fab8d99-c677-4a22-8f01-bd80be3e61ac item 3).
 R2_EXCLUDED = dict[str, tuple[str, tuple[str, str]]]()
 
 OWNER_OBJECTS = {

@@ -3877,9 +3877,9 @@ def _relation_digest(
         _logger.warning(
             "Stage '%s': no state Pivot reads tells '%s' apart from '%s' under %s. Using "
             + "non-deterministic fallback — this stage will re-run in every new process and "
-            + "after every watch reload, and pivot verify will not pass. Make what tells them "
-            + "apart a value Pivot reads, such as a scalar or a dataclass of scalars, for stable "
-            + "fingerprinting.",
+            + "after every watch reload, and pivot verify will not pass. Give them distinct "
+            + "names, or make what tells them apart a value Pivot reads, such as a scalar or a "
+            + "dataclass of scalars, for stable fingerprinting.",
             _current_stage_name.get() or "<unknown>",
             _relation_holder_ref(objects[first]),
             _relation_holder_ref(objects[second]),

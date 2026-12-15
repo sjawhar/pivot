@@ -79,8 +79,13 @@ Changes that trigger re-runs:
 - Any reload, for a stage that takes the per-object fallback (Pivot warns "Using non-deterministic
   fallback"): its holders differ only in values and in state Pivot does not read, so its label is
   drawn at each fingerprint and every reload reruns it, even after an edit that changes nothing it
-  reads, and each such run writes its lock with new bytes. A downstream stage whose inputs are
-  unchanged stays cached ([Shared value keys](../architecture/fingerprinting.md#shared-value-keys))
+  reads; a `Pipeline.map` instance in this case reruns on every run, since each run expands it
+  afresh. Each such run writes its lock with new bytes, no run-cache row from before the reload
+  restores the stage, and each row such a run writes for it is new; `pivot verify` fails the stage
+  and every stage downstream of it, and `pivot pull` recovers nothing at or below it. A downstream
+  stage whose inputs are unchanged stays cached. To end the reruns, give the holders distinct
+  names, or make what tells them apart state Pivot reads
+  ([Shared value keys](../architecture/fingerprinting.md#shared-value-keys))
 
 Changes that do **not** trigger re-runs:
 
