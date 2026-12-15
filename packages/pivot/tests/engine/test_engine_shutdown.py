@@ -314,6 +314,7 @@ async def test_an_unreachable_remote_is_named_once_while_the_run_sends_stages(
         held=None,
         remote_miss=line,
         remote_unreachable=True,
+        file_hash_entries=[],
     )
     async with engine_mod.Engine(pipeline=minimal_pipeline) as eng:
         eng._run_remote_run_cache = remote

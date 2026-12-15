@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import collections.abc
 import contextlib
+import copy
 import errno
 import fcntl
 import json
@@ -549,6 +550,7 @@ class StateDB:
     _write_timeout: float
     _write_lock_path: pathlib.Path
     _identity_devices: dict[int, bool]
+    _known: dict[str, FileHashEntry]
 
     def __init__(
         self,
@@ -572,6 +574,7 @@ class StateDB:
         self._write_timeout = write_timeout
         self._write_lock_path = lmdb_path / "pivot-write.lock"
         self._identity_devices = dict[int, bool]()
+        self._known = dict[str, FileHashEntry]()
 
     @property
     def _env(self) -> lmdb.Environment:
@@ -651,12 +654,24 @@ class StateDB:
         """Return cached hash if file metadata matches, else None (see ``get_many``)."""
         return self.get_many([(path, fs_stat)])[path]
 
+    def with_known_file_hashes(self, entries: collections.abc.Iterable[FileHashEntry]) -> Self:
+        """A view of this database whose file-hash lookups match ``entries`` first: hashes read
+        and not saved yet, each serving its own path at the stat fields a stored entry is
+        matched by (``_match_cached_hash``), the later of two for one path winning. They take no
+        part in identity lookups (``_make_key_file_identity``). The view shares this database's
+        environment and writes none of ``entries``: use it only while this database is open, and
+        close this database, never the view."""
+        view = copy.copy(self)
+        view._known = {**self._known, **{os.path.abspath(entry[0]): entry for entry in entries}}
+        return view
+
     def get_many(
         self, items: list[tuple[pathlib.Path, os.stat_result]]
     ) -> dict[pathlib.Path, str | None]:
         """Batch query for multiple files.
 
-        A file whose own path has no matching entry is looked up by its identity, the entry
+        A file whose own path has a known hash (``with_known_file_hashes``) at its stat takes
+        it. A file whose own path has no matching entry is looked up by its identity, the entry
         of another path that names the same inode, when its filesystem is on the allowlist
         (``_make_key_file_identity`` says when that entry is served). The transaction holds
         only the database reads; the ``stat`` that confirms each identity match comes after it.
@@ -665,6 +680,22 @@ class StateDB:
         if not items:
             return {}
         results = dict[pathlib.Path, str | None]()
+        if self._known:
+            stored = list[tuple[pathlib.Path, os.stat_result]]()
+            for path, fs_stat in items:
+                entry = self._known.get(os.path.abspath(path))
+                if entry is not None and entry[1:5] == (
+                    fs_stat.st_mtime_ns,
+                    fs_stat.st_size,
+                    fs_stat.st_dev,
+                    fs_stat.st_ino,
+                ):
+                    results[path] = entry[5]
+                else:
+                    stored.append((path, fs_stat))
+            items = stored
+            if not items:
+                return results
         by_identity = list[tuple[pathlib.Path, os.stat_result, bytes, str]]()
         # Decided before the transaction: storage.mounts reads /proc and may resolve a path, and
         # neither may run while a read transaction pins a snapshot. Each device is decided once,
@@ -1404,6 +1435,11 @@ class StateDB:
         self.close()
 
 
+def has_database(state_dir: pathlib.Path) -> bool:
+    """Whether ``state_dir`` holds a state database: the one a save without ``create`` writes."""
+    return (state_dir / "state.lmdb").exists()
+
+
 def save_best_effort(
     state_dir: pathlib.Path,
     write: Callable[[StateDB], None],
@@ -1422,7 +1458,7 @@ def save_best_effort(
     (0 makes one attempt), a database this user cannot write, a read-only filesystem, a full
     map. Without ``create``, a state directory that has no database is left without one.
     """
-    if not create and not (state_dir / "state.lmdb").exists():
+    if not create and not has_database(state_dir):
         return False
     try:
         with StateDB(state_dir, write_timeout=timeout) as state_db:

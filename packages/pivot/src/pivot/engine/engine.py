@@ -830,6 +830,12 @@ class Engine:
     _settled: anyio.Event
     _held_artifact_locks: dict[str, artifact_lock.LockHandle]
     _decisions: dict[str, skip.Decision]
+    # The state directory and the file hashes each stage's settle read that its result does not
+    # carry (``settle.Settled.file_hash_entries``): a stage sent to run has its worker match them
+    # first (``worker.WorkerStageInfo.known_file_hashes``), the stage's completion saves them
+    # with its writes and drops them once the write that holds them has run (``_complete_stage``),
+    # and the run's end saves those still here before it lets go of the locks stages still hold
+    _unsaved_file_hashes: dict[str, tuple[pathlib.Path, list[types.FileHashEntry]]]
     # The wake-up of the main loop's thread wait in progress (``_wait_for_progress``), which
     # ``_notify_progress`` resolves on the event loop; None while no such wait runs
     _wake: concurrent.futures.Future[None] | None
@@ -995,6 +1001,7 @@ class Engine:
         self._settled = anyio.Event()
         self._held_artifact_locks = dict[str, artifact_lock.LockHandle]()
         self._decisions = dict[str, skip.Decision]()
+        self._unsaved_file_hashes = dict[str, tuple[pathlib.Path, list[types.FileHashEntry]]]()
         self._wake = None
         self._pool_lock = anyio.Lock()
         self._pool_refusal = None
@@ -2368,6 +2375,7 @@ class Engine:
         self._settling.clear()
         self._held_artifact_locks.clear()
         self._decisions.clear()
+        self._unsaved_file_hashes.clear()
         self._wake = None
         self._start_again = False
         self._pool_refusal = None
@@ -2500,6 +2508,8 @@ class Engine:
                         await anyio.to_thread.run_sync(self._worker_pool.hard_cancel)
                     except OSError as exc:
                         _logger.debug("Stopping the workers failed (may already be dead): %s", exc)
+                if self._unsaved_file_hashes:
+                    await anyio.to_thread.run_sync(self._save_unsaved_file_hashes)
                 for handle in self._held_artifact_locks.values():
                     handle.release()
                 self._held_artifact_locks.clear()
@@ -2871,6 +2881,11 @@ class Engine:
                         read_dbs=scope.read_dbs,
                     )
                 )
+                if settled.file_hash_entries:
+                    self._unsaved_file_hashes[stage_name] = (
+                        worker_info["state_dir"],
+                        settled.file_hash_entries,
+                    )
                 if self._get_stage_state(stage_name) == StageExecutionState.WAITING_ON_LOCK:
                     await self._set_stage_state(stage_name, StageExecutionState.PREPARING)
                 self._report_remote_read(settled)
@@ -2901,6 +2916,13 @@ class Engine:
             self._settling.discard(stage_name)
             self._notify_progress()
         await self._start_ready_stages(scope)
+
+    def _save_unsaved_file_hashes(self) -> None:
+        """Save, best-effort, the file hashes settles read that no completion of their stage
+        saved (``_unsaved_file_hashes``)."""
+        for state_dir, entries in self._unsaved_file_hashes.values():
+            state_mod.save_file_hashes(state_dir, entries, create=False)
+        self._unsaved_file_hashes.clear()
 
     def _submitted(self, stage_name: str) -> bool:
         """Whether a worker took ``stage_name``'s call and its result is not collected yet: the
@@ -2973,6 +2995,8 @@ class Engine:
         )
         worker_info["artifact_locks_held"] = True
         worker_info["decided"] = worker.DecidedRun(reason=decision.reason, run_key=decision.run_key)
+        if settled.file_hash_entries:
+            worker_info["known_file_hashes"] = settled.file_hash_entries
 
         active_after_parent = len(self._futures)
         prestart_limit = self._effective_max_workers - active_after_parent
@@ -3146,11 +3170,15 @@ class Engine:
         on_lock: bool,
     ) -> None:
         """The one path a stage's result takes, a worker's or its settle's: its StateDB writes
-        and file hashes, the lock it wrote recorded for the rest of the run, its record in the
-        run's results, its completion (``_handle_stage_completion``: its event, its artifact
-        locks and resources let go, the stages it makes ready) and its push. The writes come
-        first, so no stage below it starts before they are applied. ``on_lock``: a stage cached
-        on its matching lock (``_queue_push``)."""
+        and file hashes (those of its settle's earlier decisions among them,
+        ``_unsaved_file_hashes``), the lock it wrote recorded for the rest of the run, its record
+        in the run's results, its completion (``_handle_stage_completion``: its event, its
+        artifact locks and resources let go, the stages it makes ready) and its push. The writes
+        come first, so no stage below it starts before they are applied. ``on_lock``: a stage
+        cached on its matching lock (``_queue_push``)."""
+        unsaved = self._unsaved_file_hashes.get(stage_name)
+        if unsaved is not None:
+            result = settle.with_file_hashes(result, unsaved[1])
         writes, file_hash_entries = _deferred_writes_to_apply(result, no_commit=scope.no_commit)
         if writes is not None or file_hash_entries:
             stage_info = self._get_stage(stage_name)
@@ -3160,6 +3188,9 @@ class Engine:
                     writes, stage_state_dir, scope.state_dir
                 )
                 scope.state_db(stage_state_dir).apply_deferred_writes(stage_name, writes)
+                if not file_hash_entries:
+                    # It held the settle's hashes: a failure after it must not save them again
+                    self._unsaved_file_hashes.pop(stage_name, None)
                 if project_writes is not None:
                     scope.state_db(scope.state_dir).apply_deferred_writes(
                         stage_name, project_writes
@@ -3170,6 +3201,7 @@ class Engine:
                         state_mod.save_file_hashes, stage_state_dir, file_hash_entries, create=False
                     )
                 )
+                self._unsaved_file_hashes.pop(stage_name, None)
             if "lock_written" in result and result["lock_written"]:
                 # The expansion of a mapped stage and every other read later in this run take
                 # the lock this stage just wrote, before any run record names it.

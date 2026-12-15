@@ -291,6 +291,7 @@ def plan(  # noqa: C901, PLR0912, PLR0913, PLR0915 - the run's steps, in its ord
         on_inputs_met()
 
     left_out_targets = dict[str, exceptions.DependencyNotFoundError]()
+    stage_dag = engine_graph.get_stage_dag(graph)
     nothing = Start(
         found=found,
         stages=runnable,
@@ -299,7 +300,7 @@ def plan(  # noqa: C901, PLR0912, PLR0913, PLR0915 - the run's steps, in its ord
         left_out_targets=left_out_targets,
         store=store,
         graph=graph,
-        stage_dag=engine_graph.get_stage_dag(graph),
+        stage_dag=stage_dag,
         execution_order=[],
         run_templates=[],
         stage_order=[],
@@ -329,7 +330,7 @@ def plan(  # noqa: C901, PLR0912, PLR0913, PLR0915 - the run's steps, in its ord
         targets, stages, wanted = kept.targets, kept.stages, kept.wanted
     if dep_errors:
         graph = engine_graph.build_graph(runnable)
-    stage_dag = engine_graph.get_stage_dag(graph)
+        stage_dag = engine_graph.get_stage_dag(graph)
 
     if stages:
         registered = set(stage_dag.nodes())

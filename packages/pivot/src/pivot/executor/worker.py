@@ -1113,6 +1113,9 @@ class WorkerStageInfo(TypedDict):
     # What the coordinator's decision said about the stage it sends to run (`skip.decide`): the
     # reason a run reports, and the run key its result names.
     decided: NotRequired[DecidedRun]
+    # The file hashes the coordinator's decisions read and has not saved yet: the worker's
+    # dependency hashing matches them first.
+    known_file_hashes: NotRequired[list[types.FileHashEntry]]
 
 
 def _error_on_one_line(exc: BaseException) -> str:
@@ -1343,7 +1346,14 @@ def _execute_stage(
                     )
                     hashed_dirs = dict[str, listing.HashedDirectory]()
                     dep_hashes, missing, unreadable, file_hash_entries = hash_dependencies(
-                        stage_info["deps"], store, state_db, hashed_dirs=hashed_dirs
+                        stage_info["deps"],
+                        store,
+                        state_db.with_known_file_hashes(
+                            stage_info["known_file_hashes"]
+                            if "known_file_hashes" in stage_info
+                            else []
+                        ),
+                        hashed_dirs=hashed_dirs,
                     )
 
                 if missing:

@@ -272,6 +272,36 @@ def test_state_get_many_mixed(tmp_path: pathlib.Path) -> None:
     assert results[uncached] is None
 
 
+def test_known_file_hashes_serve_only_their_stat_and_write_nothing(tmp_path: pathlib.Path) -> None:
+    """A view's known hashes answer a lookup only at the stat they were read with, the stored
+    entries answering the rest; a file rewritten since gets no hash. The view saves none."""
+    stored = tmp_path / "stored.txt"
+    stored.write_text("stored")
+    known = tmp_path / "known.txt"
+    known.write_text("known")
+    known_stat = known.stat()
+    entry = (
+        str(known),
+        known_stat.st_mtime_ns,
+        known_stat.st_size,
+        known_stat.st_dev,
+        known_stat.st_ino,
+        "known_hash",
+    )
+
+    with state.StateDB(tmp_path) as db:
+        db.save(stored, stored.stat(), "stored_hash")
+        view = db.with_known_file_hashes([entry])
+        found = view.get_many([(known, known_stat), (stored, stored.stat())])
+        known.write_text("rewritten since it was read")
+        rewritten = view.get(known, known.stat())
+        saved = db.get(known, known_stat)
+
+    assert found == {known: "known_hash", stored: "stored_hash"}
+    assert rewritten is None, "a known hash serves only the stat it was read with"
+    assert saved is None, "the view wrote nothing"
+
+
 def test_state_get_many_empty(tmp_path: pathlib.Path) -> None:
     """Batch get with empty list returns empty dict."""
     db_path = tmp_path

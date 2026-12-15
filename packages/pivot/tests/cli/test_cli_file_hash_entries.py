@@ -324,6 +324,18 @@ def test_coordinator_skip_check_records_the_dependency_and_output_it_read(
     assert _helper_recorded(root, root / _SHOUT), "The output checked is recorded"
 
 
+def test_a_stage_that_runs_records_the_dependency_its_settle_read(tmp_path: pathlib.Path) -> None:
+    """A stage whose input changed is decided on the input's hash, read in the coordinator; once
+    the stage has run, that hash is recorded."""
+    root = _helper_input_project(tmp_path / "project")
+    (root / _INPUT).write_text("bye\n")
+
+    out = _ok(_pivot(root, "repro"))
+
+    assert "1 ran" in out, out
+    assert _helper_recorded(root, root / _INPUT), "The dependency read to decide is recorded"
+
+
 def test_coordinator_restore_records_the_output_it_restored(tmp_path: pathlib.Path) -> None:
     """A skip check that finds the output gone restores it from the cache under a write lock,
     and records the restored file."""

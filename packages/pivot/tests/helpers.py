@@ -1724,24 +1724,27 @@ def settle_and_execute(
 ) -> tuple[types.StageResult, settle.Settled]:
     """Settle the stage as the coordinator does (``settle.settle_stage``), then, when it must
     run, run it in the worker under the artifact locks the settle holds for it, with the
-    decision that sent it, and let the locks go. ``between`` changes the workspace or the stage
-    the worker gets after the decision and before the run. The stage's result, the settle's or
-    the worker's, and the settle."""
+    decision that sent it and the file hashes the settle read, and let the locks go. ``between``
+    changes the workspace or the stage the worker gets after the decision and before the run.
+    The stage's result, the settle's or the worker's, with the settle's file hashes it does not
+    carry ahead of its own, as the coordinator's completion saves them; and the settle."""
     settled = settle.settle_stage(
         stage_name, info, cache_dir, remote=remote, remote_unreachable=threading.Event()
     )
     if settled.result is not None:
-        return settled.result, settled
+        return settle.with_file_hashes(settled.result, settled.file_hash_entries), settled
     assert settled.held is not None, "a stage the settle sends to run has its locks held"
     run_info = info.copy()
     run_info["artifact_locks_held"] = True
     run_info["decided"] = worker.DecidedRun(
         reason=settled.decision.reason, run_key=settled.decision.run_key
     )
+    run_info["known_file_hashes"] = settled.file_hash_entries
     with settled.held:
         if between is not None:
             between(run_info)
-        return worker.execute_stage(stage_name, run_info, cache_dir, output_queue), settled
+        result = worker.execute_stage(stage_name, run_info, cache_dir, output_queue)
+    return settle.with_file_hashes(result, settled.file_hash_entries), settled
 
 
 def run_and_apply(

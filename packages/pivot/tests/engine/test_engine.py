@@ -2642,6 +2642,7 @@ def _helper_settled_run(
         held=artifact_lock.LockHandle([]) if held is None else held,
         remote_miss=None,
         remote_unreachable=False,
+        file_hash_entries=[],
     )
 
 
@@ -2665,6 +2666,7 @@ def _helper_settled_cached(
         held=None,
         remote_miss=None,
         remote_unreachable=False,
+        file_hash_entries=[],
     )
 
 
@@ -2683,6 +2685,7 @@ def _helper_settled_failed(stage_name: str, reason: str) -> settle.Settled:
         held=None,
         remote_miss=None,
         remote_unreachable=False,
+        file_hash_entries=[],
     )
 
 

@@ -75,6 +75,8 @@ that should be cached in StateDB for future O(1) lookups.
 
 The solution: workers collect these entries in `file_hash_entries` (returned from `hash_dependencies()`) and include them in `DeferredWrites`. The coordinator writes them back to StateDB after stage completion via `apply_deferred_writes()`. This gives the performance benefit of hash caching without requiring workers to hold write locks on StateDB.
 
+The coordinator's settle hashes the dependencies to decide under read locks; a stage it does not skip or refuse there is decided again under write locks. The settle saves nothing itself unless it fails after its first decision. The entries its decisions read, where the stage's state directory holds a database to save them in, go to its later decision when that decision reads the database, and to the worker of a stage it sends to run (`WorkerStageInfo.known_file_hashes`); each matches them before the database (`StateDB.with_known_file_hashes`). Where the directory holds no database, each later reader reads the files itself. The entries a settle's result does not carry (`Settled.file_hash_entries`) are saved with the stage's own writes when it completes; the run's end saves those of a stage whose completion never reached its write.
+
 `DeferredWrites.file_hash_entries` is a list of `(path, mtime_ns, size, dev, inode, hash)` tuples (`types.FileHashEntry`). The coordinator writes these entries back to StateDB as provided. If a file changed between the worker's read and the coordinator's write, the entry may contain stale metadata — the next run will detect the mismatch and re-hash (self-healing).
 
 ## Logical Path vs Physical Identity

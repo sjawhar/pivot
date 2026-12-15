@@ -64,6 +64,23 @@ class Settled(NamedTuple):
     held: artifact_lock.LockHandle | None  # run: READ on deps and WRITE on outs, held until it ends
     remote_miss: str | None  # why the remote's row restored nothing (``run_cache.describe_miss``)
     remote_unreachable: bool  # this settle's row read found the remote unreachable
+    # The file hashes the decisions read that ``result`` does not carry, kept where the stage's
+    # state directory holds a database to save them in (``_Settle._kept``), for the coordinator to
+    # save with the stage's writes when it ends
+    file_hash_entries: list[FileHashEntry]
+
+
+def with_file_hashes(result: StageResult, entries: list[FileHashEntry]) -> StageResult:
+    """``result`` with ``entries`` (``Settled.file_hash_entries``) ahead of its own file hashes
+    in its deferred writes: the stage's completion saves both, its own winning for one path."""
+    if not entries:
+        return result
+    deferred = result["deferred_writes"].copy() if "deferred_writes" in result else DeferredWrites()
+    own = deferred["file_hash_entries"] if "file_hash_entries" in deferred else []
+    deferred["file_hash_entries"] = [*entries, *own]
+    merged = result.copy()
+    merged["deferred_writes"] = deferred
+    return merged
 
 
 def settle_stage(
@@ -89,10 +106,14 @@ def settle_stage(
     writes the outputs from the cache; a row is restored, its lock and deferred writes written,
     inside one naming unit, where the local row is read again (a row a prune removed, or one the
     restore cannot use, sends the settle back to decide once more); a run keeps the locks for the
-    worker. Every result carries the decision's outcome and run key, and the file hashes the
-    decisions and the restore read, for the coordinator to save. A restore that finds nothing to
-    restore again after that second decision raises ``exceptions.CacheRestoreError``, its
-    artifact locks released.
+    worker. Every result carries the decision's outcome and run key, and the file hashes that
+    decision and the restore read. ``Settled.file_hash_entries`` holds those the earlier
+    decisions read (all of them for a stage sent to run) where the stage's state directory holds
+    a database to save them in, for the coordinator to save with the stage's other writes; each
+    decision under WRITE that reads that database matches them first
+    (``state.StateDB.with_known_file_hashes``), and a settle that fails after its decision under
+    READ saves them itself. A restore that finds nothing to restore again after that second
+    decision raises ``exceptions.CacheRestoreError``, its artifact locks released.
 
     ``cache_dir`` is the cache root the engine resolved (the directory holding ``files/``),
     whose naming lock a restore takes. ``remote`` is the run's remote whose run-cache rows the
@@ -298,27 +319,24 @@ class _Settle(NamedTuple):
                 result = self._apply(decided, state_db)
                 assert result is not None, "a skip or a refusal always applies"
                 return self._settled(decided.decision, result)
-        state.save_file_hashes(self.state_dir, decided.file_hash_entries, create=False)
-        held: artifact_lock.LockHandle | None = self._locked(
-            artifact_lock.LockMode.WRITE, on_lock_status
-        )
+        known = self._kept([], decided.file_hash_entries)
+        held: artifact_lock.LockHandle | None = None
         try:
+            held = self._locked(artifact_lock.LockMode.WRITE, on_lock_status)
             # The first decision under WRITE, and one more when what the first found to apply was
             # gone when it applied it (a row a prune removed, a remote row the restore cannot use)
             for _ in range(2):
                 with self._state_db() as state_db:
-                    decided = self._decide(state_db, read_remote=True)
+                    reader = None if state_db is None else state_db.with_known_file_hashes(known)
+                    decided = self._decide(reader, read_remote=True)
                     result = (
-                        None
-                        if decided.decision.outcome == "run"
-                        else self._apply(decided, state_db)
+                        None if decided.decision.outcome == "run" else self._apply(decided, reader)
                     )
                 if result is not None:
-                    return self._settled(decided.decision, result)
-                # Save what this decision read, for the next decision and the stage's worker
-                state.save_file_hashes(self.state_dir, decided.file_hash_entries, create=False)
+                    return self._settled(decided.decision, result, file_hash_entries=known)
+                known = self._kept(known, decided.file_hash_entries)
                 if decided.decision.outcome == "run":
-                    settled = self._settled(decided.decision, None, held)
+                    settled = self._settled(decided.decision, None, held, known)
                     held = None
                     return settled
             raise exceptions.CacheRestoreError(
@@ -326,9 +344,25 @@ class _Settle(NamedTuple):
                 + "apply twice; what it found to restore was gone each time the restore read it "
                 + "again"
             )
+        except BaseException:
+            # A settle that fails has no result to carry the hashes its decisions read
+            state.save_file_hashes(self.state_dir, known, create=False)
+            raise
         finally:
             if held is not None:
                 held.release()
+
+    def _kept(
+        self, known: list[FileHashEntry], entries: list[FileHashEntry]
+    ) -> list[FileHashEntry]:
+        """``known`` with ``entries``, a decision's file hashes, one entry for each path, the
+        later winning, where the stage's state directory holds a database now, the one a save
+        without ``create`` writes (``state.has_database``); where it holds none, the settle
+        neither saves nor hands on what that decision read, and each later reader reads it
+        again."""
+        if not state.has_database(self.state_dir):
+            return known
+        return list({entry[0]: entry for entry in [*known, *entries]}.values())
 
     def _locked(
         self, outs_mode: artifact_lock.LockMode, on_lock_status: artifact_lock.StatusCallback | None
@@ -563,6 +597,7 @@ class _Settle(NamedTuple):
         decision: skip.Decision,
         result: StageResult | None,
         held: artifact_lock.LockHandle | None = None,
+        file_hash_entries: list[FileHashEntry] | None = None,
     ) -> Settled:
         remote_miss = None
         if self.rows is not None:
@@ -576,4 +611,5 @@ class _Settle(NamedTuple):
             held=held,
             remote_miss=remote_miss,
             remote_unreachable=self.rows is not None and self.rows.unreachable_miss is not None,
+            file_hash_entries=[] if file_hash_entries is None else file_hash_entries,
         )
