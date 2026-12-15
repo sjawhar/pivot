@@ -296,14 +296,15 @@ with api.project_scope(root), pytest.MonkeyPatch.context() as patch:
     manifest = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
     print(json.dumps([output, manifest], sort_keys=True, separators=(",", ":")))
 """
-# Each holder carries an opaque `random.Random`, which no row reads, beside a text the walk reads.
-_TAGGED_HELD_SOURCE = b"""import typing
+# Each holder's metadata holds an object no row reads, of a type of its own: that type alone tells
+# the two holders apart.
+_TYPED_HELD_SOURCE = b"""import typing
 import order
 
-META, TAG = order.METAS.pop(0)
+META = order.METAS.pop(0)
 
 
-def hinted() -> typing.Annotated[int, META, TAG]:
+def hinted() -> typing.Annotated[int, META]:
     return 0
 
 
@@ -312,10 +313,10 @@ def marker(value=0):
 
 
 def read():
-    tag = typing.get_type_hints(hinted, include_extras=True)["return"].__metadata__[1]
-    return marker() * (1 if tag == "left" else 2)
+    meta = typing.get_type_hints(hinted, include_extras=True)["return"].__metadata__[0]
+    return marker() * (1 if type(meta).__name__ == "Random" else 2)
 """
-_TAGGED_PROCESS_MANIFEST = """import functools
+_TYPED_PROCESS_MANIFEST = """import functools
 import json
 import pathlib
 import random
@@ -330,7 +331,7 @@ from pivot import api
 root = pathlib.Path(sys.argv[1])
 with api.project_scope(root), pytest.MonkeyPatch.context() as patch:
     order = source_races.Route(root, "order", "project").load(patch)
-    patch.setattr(order, "METAS", [(random.Random(1), "left"), (random.Random(2), "right")])
+    patch.setattr(order, "METAS", [random.Random(1), random.SystemRandom()])
     held_route = source_races.Route(root, "held", "project")
     left, right = held_route.load(patch), held_route.load(patch)
     patch.setattr(left.marker, "__defaults__", (1,))
@@ -739,14 +740,14 @@ def test_a_literal_beside_a_copied_value_reruns_on_a_swap(
 def test_unread_state_without_symmetry_is_cached_in_a_fresh_process(
     same_stat_project: pathlib.Path,
 ) -> None:
-    """Holders that a text the walk reads tells apart take no fallback though each carries state
-    no row reads: that state's label is its kind and class, never its address, so two fresh
-    processes write the same manifest bytes."""
+    """Holders that only the types of their unread state tell apart (a `random.Random` and a
+    `random.SystemRandom`, which no row reads) take no fallback: that state's label is its kind
+    and class, never its address, so two fresh processes write the same manifest bytes."""
     source_races.Route(same_stat_project, "order", "project").write(routes._METADATA_ORDER_SOURCE)
-    source_races.Route(same_stat_project, "held", "project").write(_TAGGED_HELD_SOURCE)
+    source_races.Route(same_stat_project, "held", "project").write(_TYPED_HELD_SOURCE)
     source_races.Route(same_stat_project, "pipeline", "project").write(routes._PIPELINE_SOURCE)
     results = [
-        _helper_process(same_stat_project, _TAGGED_PROCESS_MANIFEST, seed) for seed in ("1", "2")
+        _helper_process(same_stat_project, _TYPED_PROCESS_MANIFEST, seed) for seed in ("1", "2")
     ]
     for result in results:
         assert routes._FALLBACK not in result.stderr, result.stderr
