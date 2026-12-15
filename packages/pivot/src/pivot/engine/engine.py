@@ -522,6 +522,7 @@ def _read_map_keys(source: types.ArtifactIdentity, map_run: _MapRun) -> list[tup
             holds, or (``--no-commit``) the directory is missing.
         CorruptListingError: That listing cannot be used.
         PipelineConfigError: A file's key cannot name a stage, or two files share a key.
+        OSError: The producer's lock, or the cache's listing object, cannot be looked up.
     """
     producer = map_run.all_stages[source.producer]
     files_dir = map_run.cache_dir / "files"
@@ -654,8 +655,9 @@ def _remove_orphans(
 
     The producer's listing is read again holding READ on its directory, the lock a run writing
     it holds, and kept until every removal ends: another run that wrote the producer since this
-    one read it may have brought a key back, and none can while the lock is held. A listing that
-    cannot be read then removes nothing, with a warning.
+    one read it may have brought a key back, and none can while the lock is held. A lock or
+    listing that cannot be read then removes nothing, with a warning: this read decides removal
+    alone, after the template has expanded.
     """
     name = template["info"]["name"]
     default_state_dir = map_run.default_state_dir
@@ -686,6 +688,13 @@ def _remove_orphans(
                 "Cannot remove the instances of '%s' whose key left the plan: %s",
                 name,
                 expansion.refusal_reason(source, exc),
+            )
+            return []
+        except OSError as exc:
+            _logger.warning(
+                "Cannot remove the instances of '%s' whose key left the plan: %s",
+                name,
+                expansion.lookup_refusal_reason(source.producer, exc),
             )
             return []
         keep = planned | {f"{name}@{key}" for key, _ in current}
@@ -2208,7 +2217,6 @@ class Engine:
         if cache_dir is None:
             cache_dir = config.get_cache_dir()
         project_root = project.get_project_root()
-        default_state_dir = config.get_state_dir()
         pipeline = self._pipeline
         if pipeline is None:
             raise exceptions.PipelineNotFoundError("No active pipeline registered.")
@@ -2281,6 +2289,8 @@ class Engine:
             await _end_the_wait_for_inputs()
             raise
         await _end_the_wait_for_inputs()
+        # After the start, whose checks come before it creates the state directory
+        default_state_dir = config.get_state_dir()
 
         self._left_out_targets = started.left_out_targets
         self._graph = started.graph
@@ -3246,11 +3256,12 @@ class Engine:
         ``expansion.plan_instances`` plans over the run's checks (``_MapRun.checks``), each added
         to the registry, the run's graph and its schedule. The template then completes, so a
         template mapped over its instances can expand next. A refusal (a listing that cannot be
-        read, a file whose key cannot name a stage, a refusal of ``expansion.plan_instances``,
-        an instance whose name or output path another stage holds) fails the template with the
-        reason and adds none of its instances. When the expansion succeeds, each instance whose
-        key left the producer's listing is removed (``_remove_orphans``) before the new instances
-        are scheduled, unless the run commits nothing; a refused expansion removes nothing.
+        read, or a lock of the producer or a listing lookup that raises ``OSError``, a file whose
+        key cannot name a stage, a refusal of ``expansion.plan_instances``, an instance whose name
+        or output path another stage holds) fails the template with the reason and adds none of
+        its instances. When the expansion succeeds, each instance whose key left the producer's
+        listing is removed (``_remove_orphans``) before the new instances are scheduled, unless
+        the run commits nothing; a refused expansion removes nothing.
         """
         pipeline = self._require_pipeline()
         template = pipeline.get_template(name)
@@ -3263,17 +3274,24 @@ class Engine:
             if keys is None:
                 keys = await anyio.to_thread.run_sync(_read_map_keys, source, map_run)
                 map_run.keys[source] = keys
-            planned = await anyio.to_thread.run_sync(
-                expansion.plan_instances, template, keys, map_run.checks
-            )
-            if isinstance(planned, str):
-                reason = planned
-            else:
-                # Adding instances waits for a thread reading the registry, as a run start does
-                await self._wait_for_registry_readers()
-                added = pipeline.expand_template(name, planned)
+        except OSError as exc:
+            reason = expansion.lookup_refusal_reason(source.producer, exc)
         except exceptions.PivotError as exc:
             reason = expansion.refusal_reason(source, exc)
+        else:
+            try:
+                planned = await anyio.to_thread.run_sync(
+                    expansion.plan_instances, template, keys, map_run.checks
+                )
+                if isinstance(planned, str):
+                    reason = planned
+                else:
+                    # Adding instances waits for a thread reading the registry, as a run start
+                    # does
+                    await self._wait_for_registry_readers()
+                    added = pipeline.expand_template(name, planned)
+            except exceptions.PivotError as exc:
+                reason = expansion.refusal_reason(source, exc)
         if reason is not None:
             _logger.error("Stage %s failed: %s", name, reason)
             self._expansion_failures[name] = reason

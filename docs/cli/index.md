@@ -436,6 +436,11 @@ pivot status [STAGES...] [OPTIONS]
 | `--remote-run-cache` / `--no-remote-run-cache` | Add the default remote's rows to predictions; eligible local rows are considered with or without this option. No outputs are restored and no remote objects enter the local cache; missing directory listings are read into a temporary directory. When enabled, resolved cached JSON rows end with `source`: `local` for the lock or a local row, `remote` for a remote row. Default: `remote.run_cache` |
 | `--all` | Show status across all pipelines in the project. A failed pipeline load is reported on stderr and makes an otherwise successful command exit 1. |
 
+Each tracked path's `status` (JSON `tracked_files`, and the text section) is `clean`,
+`modified`, `missing` or `unreadable`: `unreadable` is a tracked path that is present but that
+this user cannot read, or that has a member this user cannot read. A stage that reads it cannot
+run, and `pivot status --tracked-only` refuses it with the read's error instead of listing it.
+
 #### Decision fields and output words
 
 Execution and predictions use `pivot.skip.decide`. The six `outcome` strings
@@ -493,7 +498,9 @@ JSON adds `outcome` and `run_key` without removing existing fields:
   mapped stage the run fails has the outcome `cannot_run`, and one blocked
   behind it `waits`, with the `waits_on` that `pivot.api.stage_decisions`
   names; both have a null `run_key`. The optional `would_remove` mapping names
-  orphaned instances.
+  orphaned instances. Under fail-fast, a failing stage can end the run before
+  a mapped stage expands, so a listed removal may not happen; with
+  `--keep-going` it does.
 - Execution's `repro --json` and `run --json` emit `stage_complete` JSONL
   events with `outcome` and `run_key` after `reason` when a decision was made.
   JSONL schema version stays **4**.
@@ -514,7 +521,7 @@ Commit current workspace state for stages. Hashes deps and outputs on disk, writ
 pivot commit [STAGES...] [OPTIONS]
 ```
 
-Without arguments, commits all stale stages. With stage names, unconditionally commits those stages.
+Without arguments, commits all stale stages. With stage names, unconditionally commits those stages. Without arguments, a mapped stage whose producer is current but which cannot expand (its producer's lock or listing cannot be read or looked up) fails with the reason, and the command exits 1.
 
 A `.pvt` file inside an output is the stage's only when the stage's lock lists it there, or
 Pivot recorded it there before writing it (a `pivot repro` run, `--no-commit` included, or
@@ -1121,6 +1128,8 @@ pivot push [TARGETS...] [OPTIONS]
 - `TARGETS` - Stage names or file paths to push (optional, pushes all if not specified). A target sends what `pivot pull` of the same target fetches: the stage's outputs and the objects its lock lists under `reads`, or the file's or tracked path's objects. A mapped stage's instance also sends the producer listing a clone needs to expand it. Push fetches nothing, so a mapped stage whose producer listing is neither committed nor cached cannot expand, and a push of it or of an instance, by name or output path, fails saying so. A target that is not a stage, stage output or tracked path fails, naming it.
 
 Before it skips a file, the push asks the remote whether it holds it: it asks about every file it considers, in one batch, whatever the remote index records ([Push Outputs](../guides/remote-storage.md#push-outputs)). A file deleted from the remote is sent again from the local cache. A file the remote lacks and the local cache does not hold fails the push (exit 1), naming its hash.
+
+With `--remote-run-cache` and no targets, a mapped stage that cannot expand is named on stderr, with why, and its instances' rows are not pushed.
 
 **Options:**
 

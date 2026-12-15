@@ -15,8 +15,10 @@ and it is a sidecar Pivot cannot parse or a file whose content the stage recorde
 adds a member to that record before it writes the file (``record_members``), so no member it
 writes is ever unrecorded. A member is no tracked file: discovery leaves it out
 (``member_skip.own_member_skip``). Every other ``*.pvt`` under an output is the user's, for
-``pivot commit`` too. ``forced_restore_refusal`` is the one decision behind every forced restore,
-and ``swap_refusal`` makes it again at each target's swap, over the entry the swap removes.
+``pivot commit`` too, but where a run, its predictions and ``pivot status`` decide what runs, an
+output whose stage's lock cannot be read: each ``*.pvt`` there is that stage's, which its decision
+then fails (``members_reader``). ``forced_restore_refusal`` is the one decision behind every forced
+restore, and ``swap_refusal`` makes it again at each target's swap, over the entry the swap removes.
 """
 
 from __future__ import annotations
@@ -1132,6 +1134,9 @@ class LockedOutput(NamedTuple):
     """The hash the lock records for the output; None when it records none."""
     read_listing: Callable[[], listing.DirListing] | None
     """A reader of the directory's listing (committed beside the lock, else the cache's copy)."""
+    unreadable: OSError | None = None
+    """The error reading the stage's lock raised (``locked_output``), else None. The lock then
+    records nothing here, and ``members_reader`` says what that leaves the output's members."""
 
 
 @final
@@ -1149,12 +1154,30 @@ class ListingLookupError(OSError):
         self.error = error
 
 
+def _members_on_disk(output_path: pathlib.Path) -> StageMembers:
+    """Each ``*.pvt`` file under ``output_path`` with its content now, as a member: what a stage
+    whose lock cannot be read claims (``members_reader``'s ``claim_unreadable``). A file whose
+    content cannot be read is listed with none, which still claims it while it does not parse."""
+    members = dict[pathlib.Path, frozenset[str]]()
+    for dirpath, _dirnames, filenames in os.walk(normalized(output_path)):
+        for name in filenames:
+            if not name.endswith(".pvt"):
+                continue
+            path = pathlib.Path(dirpath) / name
+            try:
+                members[path] = frozenset([cache.hash_file(path)[0]])
+            except OSError:
+                members[path] = frozenset[str]()
+    return members
+
+
 def members_reader(
     project_root: pathlib.Path,
     locked: Callable[[pathlib.Path], LockedOutput],
     cache_dir: pathlib.Path,
     *,
     attribute_listing_errors: bool = False,
+    claim_unreadable: bool = False,
 ) -> Callable[[pathlib.Path], StageMembers]:
     """A reader of an output's own ``*.pvt`` members: ``stage_members`` of the claims that
     ``locked`` gives for the output (the hash its stage's lock records and that directory's
@@ -1163,11 +1186,23 @@ def members_reader(
 
     With ``attribute_listing_errors`` (checkout's), an ``OSError`` from looking up that listing
     raises ``ListingLookupError`` naming the output, rather than leaving every ``*.pvt`` in it
-    to be decided without the listing. Every other caller reads as before."""
+    to be decided without the listing. Every other caller reads as before.
+
+    An output whose stage's lock raises ``OSError`` (``LockedOutput.unreadable``) raises that
+    error, naming the lock: a command that acts on the files (checkout, verify, track, push,
+    pull) cannot tell its stage's members from a user's tracked files without it. With
+    ``claim_unreadable`` (a run's start, its predictions and ``pivot status``, which decide what
+    runs) each ``*.pvt`` under that output is the stage's instead: the stage's own decision reads
+    the lock again and gives it ``cannot_run``, so the run fails it alone, and none of those
+    files is taken for a missing tracked file that would stop the run."""
 
     @functools.cache
     def members_of(output_path: pathlib.Path) -> StageMembers:
         output = locked(output_path)
+        if output.unreadable is not None:
+            if not claim_unreadable:
+                raise output.unreadable
+            return _members_on_disk(output_path)
         if (
             attribute_listing_errors
             and output.output_hash is not None
@@ -1226,9 +1261,13 @@ def registry_outputs(
 def locked_output(
     output_path: pathlib.Path, output: RegistryOutput, cache_dir: pathlib.Path
 ) -> LockedOutput:
-    """What the stage's lock (``StageLock.read``) records for a registered output."""
+    """What the stage's lock (``StageLock.read``) records for a registered output: nothing, with
+    the error, when reading that lock raises ``OSError`` (``LockedOutput.unreadable``)."""
     stage_lock = lock.StageLock(output.stage_name, lock.get_stages_dir(output.state_dir))
-    lock_data = stage_lock.read(cache_dir=cache_dir)
+    try:
+        lock_data = stage_lock.read(cache_dir=cache_dir)
+    except OSError as error:
+        return LockedOutput(output.stage_name, output.state_dir, None, None, unreadable=error)
     output_hash = (
         lock_data["output_hashes"][output.identity]
         if lock_data is not None and output.identity in lock_data["output_hashes"]
@@ -1249,11 +1288,16 @@ def saved_input_warnings(
 
     A stage's own ``*.pvt`` members (``stage_members``, with ``cache_dir`` the cache object
     root) draw no warning. The stage's claims are read only for an output that holds a
-    ``*.pvt``, so a project with none pays one walk per directory output.
+    ``*.pvt``, so a project with none pays one walk per directory output. Only a run's start, its
+    predictions and ``pivot status`` warn, so a stage whose lock raises ``OSError`` claims each
+    ``*.pvt`` in its outputs (``members_reader``'s ``claim_unreadable``).
     """
     outputs = registry_outputs(stages, workspace.resolve_display_path, default_state_dir)
     members_of = members_reader(
-        project_root, lambda path: locked_output(path, outputs[path], cache_dir), cache_dir
+        project_root,
+        lambda path: locked_output(path, outputs[path], cache_dir),
+        cache_dir,
+        claim_unreadable=True,
     )
     replacements = [stage_output(path, output.stage_name) for path, output in outputs.items()]
     return [

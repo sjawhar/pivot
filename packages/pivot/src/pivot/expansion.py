@@ -162,6 +162,16 @@ def refusal_reason(source: types.ArtifactIdentity, error: exceptions.PivotError)
     )
 
 
+def lookup_refusal_reason(producer: str, error: OSError) -> str:
+    """Why a template cannot expand over a directory output of ``producer`` whose lock or
+    listing the run cannot read (``error``), in the one wording a run and every command use."""
+    return display.compose(
+        "the listing of '{producer}' cannot be looked up: {why}",
+        producer=producer,
+        why=exceptions.describe_error(error),
+    )
+
+
 def plan_instances(
     template: registry.MapTemplate, keys: list[tuple[str, str]], checks: InstanceChecks
 ) -> list[tuple[str, str]] | str:
@@ -177,8 +187,10 @@ def plan_instances(
     output is, lies inside or contains a missing tracked file, whose sidecar its write would
     delete (``ownership.tracked_output_refusal``), and when an incremental output on disk is not
     in the cache or was restarted by an older pivot (``incremental_checks.incremental_refusal``),
-    each given by ``refusal_reason``. Adding the instances can still fail, on a name or an
-    output path another stage holds (``registry.StageRegistry.expand``).
+    each given by ``refusal_reason``. An instance whose lock raises ``OSError`` fails none of
+    them: the run adds it, and its own decision gives it ``cannot_run``. Adding the instances can
+    still fail, on a name or an output path another stage holds
+    (``registry.StageRegistry.expand``).
     """
     name = template["info"]["name"]
     if name in checks.wanted:
@@ -445,9 +457,9 @@ def expand_current(
     in the workspace (``workspace_keys``), for a producer the run skips. The run hashes the
     directory that skip leaves at the lock's record, so a listing any of them holds lists the
     same files.
-    ``listing_errors``, which only checkout passes, receives the ``OSError`` of a source whose
-    listing lookup raises one, by source: its templates stay unexpanded and refused, and the
-    templates after them still expand. Without it, that ``OSError`` propagates.
+    A source whose listing lookup raises ``OSError`` leaves its templates unexpanded and refused
+    (``lookup_refusal_reason``), as a run fails them, and the templates after them still expand.
+    ``listing_errors``, which only checkout passes, receives that ``OSError``, by source.
     """
     pipeline.reset_expansions()
     result = empty_expansion()
@@ -483,16 +495,12 @@ def expand_current(
                     workspace=workspace,
                 )
             except OSError as error:
-                if listing_errors is None:
-                    raise
-                read = listing_errors[source] = error
+                read = error
+                if listing_errors is not None:
+                    listing_errors[source] = error
             read_by_source[source] = read
         if isinstance(read, OSError):
-            result["not_expanded"][name] = display.compose(
-                "the listing of '{producer}' cannot be looked up: {why}",
-                producer=producer,
-                why=exceptions.describe_error(read),
-            )
+            result["not_expanded"][name] = lookup_refusal_reason(producer, read)
             result["refused"].add(name)
             continue
         if read.missing is not None:

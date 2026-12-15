@@ -20,6 +20,7 @@ import pytest
 import xxhash
 import yaml
 
+from pivot.storage import cache
 from pivot.storage import listing as listing_mod
 from tests import helpers
 from tests.cli import map_removal_project
@@ -27,7 +28,7 @@ from tests.cli import map_removal_project
 if TYPE_CHECKING:
     import pathlib
     import subprocess
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
 _PIPELINE = """\
 from typing import Annotated
@@ -392,6 +393,62 @@ def test_commit_refuses_an_instance_whose_file_changed_since_its_no_commit_run(
     assert _status_rows(root, home)["p/cut@a"] != "cached"
 
 
+def _corrupt_listing(root: pathlib.Path) -> pathlib.Path:
+    """Make `p/plan`'s listing unusable: the cache loses its copy, and the committed file beside
+    the lock holds bytes that are no listing. Returns that file, which a refusal names."""
+    map_removal_project.drop_cached_listing(root)
+    committed = root / ".pivot" / "stages" / "p" / "plan=.listing"
+    committed.write_bytes(b"not a listing\n")
+    return committed
+
+
+def _unsearchable_listing(root: pathlib.Path) -> pathlib.Path:
+    """Make the cache directory that holds `p/plan`'s listing object unsearchable (mode 0o000),
+    so a lookup of that object raises ``OSError``. Returns that directory, inside which the
+    error's path lies."""
+    listing_hash = map_removal_project.recorded_listing(root / ".pivot" / "stages" / "p/plan.lock")
+    held = cache.get_cache_path(root / ".pivot" / "cache" / "files", listing_hash)
+    objects = [entry.name for entry in held.parent.iterdir() if not entry.name.startswith(".")]
+    assert objects == [held.name], "no other object shares the directory of p/plan's listing"
+    held.parent.chmod(0)
+    return held.parent
+
+
+_LISTING_DAMAGE = [
+    pytest.param(_corrupt_listing, id="corrupt"),
+    pytest.param(
+        _unsearchable_listing,
+        id="lookup-raises",
+        marks=pytest.mark.skipif(os.geteuid() == 0, reason="root searches a mode-0 directory"),
+    ),
+]
+"""What leaves `p/cut` refused while `p/plan` is current: a listing that cannot be used, or one
+whose lookup raises ``OSError``. Each returns the path the refusal names."""
+
+
+def _naming_lines(out: str, *words: str) -> list[str]:
+    """Each line of ``out`` that holds every one of ``words``."""
+    return [line for line in out.splitlines() if all(word in line for word in words)]
+
+
+@pytest.mark.parametrize("damage", _LISTING_DAMAGE)
+def test_commit_fails_a_mapped_stage_whose_listing_cannot_be_read(
+    tmp_path: pathlib.Path, damage: Callable[[pathlib.Path], pathlib.Path]
+) -> None:
+    """`p/plan` is current and nothing is stale, but `p/cut` cannot expand: `pivot commit` lists
+    it among the stages it failed, with the reason, which names the listing, and exits 1."""
+    root, home = _project(tmp_path, {"a": 1, "b": 2})
+    _ok(helpers.run_pivot(root, home, "repro"))
+    named = str(damage(root))
+
+    refused = helpers.run_pivot(root, home, "commit")
+
+    out = refused.stdout + refused.stderr
+    assert refused.returncode == 1, out
+    assert "Failed 1 stage(s):\n  p/cut\n" in refused.stdout, out
+    assert len(_naming_lines(out, "Stage 'p/cut': ", named, " — skipping")) == 1, out
+
+
 def test_params_show_takes_a_mapped_stage_once_it_expands(tmp_path: pathlib.Path) -> None:
     root, home = _project(tmp_path, {"a": 1, "b": 2})
 
@@ -528,6 +585,21 @@ def test_verify_fails_a_mapped_stage_not_expanded(tmp_path: pathlib.Path) -> Non
     assert "Not yet expanded: waits for 'p/plan'" in failed.stdout, failed.stdout
 
 
+@pytest.mark.parametrize("damage", _LISTING_DAMAGE)
+def test_verify_fails_a_mapped_stage_whose_listing_cannot_be_read(
+    tmp_path: pathlib.Path, damage: Callable[[pathlib.Path], pathlib.Path]
+) -> None:
+    root, home = _project(tmp_path, {"a": 1})
+    _ok(helpers.run_pivot(root, home, "repro"))
+    named = str(damage(root))
+
+    failed = helpers.run_pivot(root, home, "verify")
+
+    out = failed.stdout + failed.stderr
+    assert failed.returncode == 1, out
+    assert named in out, out
+
+
 def _s3_remote(root: pathlib.Path, home: pathlib.Path, endpoint: str) -> dict[str, str]:
     """Make a moto bucket the project's default remote, and return the env that reaches it."""
     env = {
@@ -548,6 +620,27 @@ def _s3_remote(root: pathlib.Path, home: pathlib.Path, endpoint: str) -> dict[st
     _ok(helpers.run_pivot(root, home, "config", "set", "remotes.origin", f"s3://{bucket}/cache"))
     _ok(helpers.run_pivot(root, home, "config", "set", "default_remote", "origin"))
     return env
+
+
+@pytest.mark.usefixtures("moto_services")
+@pytest.mark.parametrize("damage", _LISTING_DAMAGE)
+def test_a_row_push_warns_of_a_mapped_stage_whose_listing_cannot_be_read(
+    tmp_path: pathlib.Path,
+    moto_services: dict[str, str],
+    damage: Callable[[pathlib.Path], pathlib.Path],
+) -> None:
+    """`pivot push --remote-run-cache` pushes the row of each stage, an instance's too, once the
+    mapped stages expand. `p/cut` cannot, so the push leaves its instances' rows out, and says so
+    once, naming `p/cut` and the reason, which names the listing."""
+    root, home = _project(tmp_path, {"a": 1, "b": 2})
+    _ok(helpers.run_pivot(root, home, "repro"))
+    env = _s3_remote(root, home, moto_services["s3"])
+    named = str(damage(root))
+
+    pushed = helpers.run_pivot(root, home, "push", "--remote-run-cache", extra_env=env)
+
+    out = pushed.stdout + pushed.stderr
+    assert len(_naming_lines(out, "'p/cut'", "run-cache rows", named)) == 1, out
 
 
 def _clone(root: pathlib.Path, home: pathlib.Path, dest: pathlib.Path) -> pathlib.Path:

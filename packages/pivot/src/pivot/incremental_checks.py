@@ -26,7 +26,8 @@ def check_uncached_incremental_outputs(
     execution_order: list[str],
     all_stages: dict[str, RegistryStageInfo],
 ) -> list[tuple[str, str]]:
-    """Check for incremental artifacts that exist without a recorded cache hash."""
+    """Check for incremental artifacts that exist without a recorded cache hash. A stage whose
+    lock raises ``OSError`` is left out (``incremental_refusal``)."""
     uncached = list[tuple[str, str]]()
     default_state_dir = config.locate_state_dir()
     workspace = store_mod.WorkspaceStore(project.get_project_root(), "", {})
@@ -41,7 +42,10 @@ def check_uncached_incremental_outputs(
             continue
         stage_state_dir = registry.get_stage_state_dir(stage_info, default_state_dir)
         stage_lock = lock.StageLock(stage_name, lock.get_stages_dir(stage_state_dir))
-        lock_data = stage_lock.read(cache_dir=cache_dir)
+        try:
+            lock_data = stage_lock.read(cache_dir=cache_dir)
+        except OSError:
+            continue
         output_hashes = lock_data["output_hashes"] if lock_data else {}
 
         for out in incremental:
@@ -74,7 +78,8 @@ def check_restarted_incremental_outputs(
 ) -> list[str]:
     """Why each stage in ``execution_order`` is refused by the rule ``skip.decide`` gives
     ``cannot_run`` by (``skip.restart_refusal``): unless ``force``, a stage whose current lock an
-    older pivot rewrote over this pivot's, with this pivot's restart proofs still beside it."""
+    older pivot rewrote over this pivot's, with this pivot's restart proofs still beside it. A
+    stage whose lock raises ``OSError`` is left out (``incremental_refusal``)."""
     refused = list[str]()
     default_state_dir = config.locate_state_dir()
     cache_dir = config.locate_cache_dir() / "files"
@@ -85,12 +90,12 @@ def check_restarted_incremental_outputs(
             continue
         stage_state_dir = registry.get_stage_state_dir(stage_info, default_state_dir)
         stages_dir = lock.get_stages_dir(stage_state_dir)
+        try:
+            lock_data = lock.StageLock(stage_name, stages_dir).read(cache_dir=cache_dir)
+        except OSError:
+            continue
         reason = skip.restart_refusal(
-            stage_name,
-            stage_info["outs"],
-            lock.StageLock(stage_name, stages_dir).read(cache_dir=cache_dir),
-            _StagesDirProofs(stages_dir),
-            force=force,
+            stage_name, stage_info["outs"], lock_data, _StagesDirProofs(stages_dir), force=force
         )
         if reason is not None:
             refused.append(f"{stage_name}: {reason}")
@@ -109,7 +114,11 @@ def incremental_refusal(
     or an incremental stage whose lock an older pivot rewrote over this pivot's, as that pivot may
     have restarted the output from empty (unless ``force``, which accepts its lock on purpose).
     A run checks its stages before it starts and each mapped stage's instances before it adds
-    them; each prediction of the run checks the same."""
+    them; each prediction of the run checks the same.
+
+    A stage whose lock raises ``OSError`` gives neither refusal: its own decision reads that lock
+    and gives it ``cannot_run``, so the run fails it alone, runs nothing of it (its incremental
+    output stays), and goes on with every other stage, as for any lock it cannot read."""
     if not allow_uncached_incremental:
         uncached = check_uncached_incremental_outputs(stage_order, stages)
         if uncached:

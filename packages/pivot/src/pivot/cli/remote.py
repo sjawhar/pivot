@@ -575,12 +575,13 @@ def push(
     remote lacks and the local cache does not hold fails the push, naming it. With
     --remote-run-cache, the run-cache row of each stage pushed follows its objects: each stage
     whose row cannot be pushed is named on stderr and fails the push, and each whose row on the
-    remote this pivot cannot read is named there and left as it is. With --dry-run too, the dry
-    run asks the remote itself for each stage's objects, reads the row already at the stage's key
-    and checks it as the push does, and writes nothing: it names on stderr each stage the push
-    would name, in the same words, and fails where the push would fail: a stage's records cannot
-    be read, one of its objects is in neither the local cache nor the remote, or the row at its
-    key cannot be read or its objects checked.
+    remote this pivot cannot read is named there and left as it is. With no targets, a mapped
+    stage that cannot expand is named there too, with why, and its instances' rows stay out. With
+    --dry-run too, the dry run asks the remote itself for each stage's objects, reads the row
+    already at the stage's key and checks it as the push does, and writes nothing: it names on
+    stderr each stage the push would name, in the same words, and fails where the push would
+    fail: a stage's records cannot be read, one of its objects is in neither the local cache nor
+    the remote, or the row at its key cannot be read or its objects checked.
     """
     cli_ctx = cli_helpers.get_cli_context(ctx)
     quiet = cli_ctx["quiet"]
@@ -608,7 +609,20 @@ def push(
     if rows_on and not targets and pipeline is not None:
         # Every stage's row goes: each mapped stage's instances' too, which a pipeline lists
         # once expanded, as `pivot pull --remote-run-cache` expands them
-        cli_helpers.expand_mapped_stages(pullable=True)
+        expanded, _ = cli_helpers.expand_mapped_stages(pullable=True)
+        for name in pipeline.list_templates():
+            if name in expanded["refused"]:
+                click.echo(
+                    display.terminal_message(
+                        display.compose(
+                            "Warning: '{name}' cannot expand, so the run-cache rows of its "
+                            + "instances are not pushed: {why}",
+                            name=name,
+                            why=expanded["not_expanded"][name],
+                        )
+                    ),
+                    err=True,
+                )
     all_stages = cli_helpers.get_all_stages() if pipeline is not None else None
     templates = _templates(pipeline)
 

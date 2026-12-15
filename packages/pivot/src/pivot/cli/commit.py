@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import logging
+
 import click
 
 from pivot import exceptions, names
 from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
 from pivot.executor import commit
+
+logger = logging.getLogger(__name__)
 
 
 def _split_targets(stages: tuple[str, ...]) -> tuple[list[str] | None, list[str] | None]:
@@ -60,6 +64,8 @@ def commit_command(ctx: click.Context, stages: tuple[str, ...]) -> None:
     Without arguments, commits all stale stages. A stage mapped over a directory output
     (`pipeline.map`) is committed as its instances once its producer is current, so its
     producer is committed first; a target may name the mapped stage or one of its instances.
+    Without arguments, a mapped stage whose producer is current but which cannot expand (its
+    listing cannot be read or looked up, or another refusal) fails, with the reason.
     """
     cli_ctx = cli_helpers.get_cli_context(ctx)
     quiet = cli_ctx["quiet"]
@@ -90,6 +96,13 @@ def commit_command(ctx: click.Context, stages: tuple[str, ...]) -> None:
                 )
                 committed.extend(more_committed)
                 failed.extend(more_failed)
+            if mapped is None:
+                for name in pipeline.list_templates():
+                    if name in result["refused"]:
+                        logger.error(
+                            "Stage '%s': %s — skipping", name, result["not_expanded"][name]
+                        )
+                        failed.append(name)
     except (exceptions.PivotError, click.ClickException):
         # What was committed before the refusal stays committed: say so before the error
         if not quiet and (committed or failed):

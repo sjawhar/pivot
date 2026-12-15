@@ -24,12 +24,16 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
+import pytest
+
+from pivot import api, discovery
 from pivot.storage import cache, state
 from tests import helpers
 from tests.cli import map_removal_project
 
 if TYPE_CHECKING:
     import pathlib
+    from collections.abc import Callable
 
 _REASON = "its key left the listing of 'p/plan'"
 
@@ -515,6 +519,167 @@ def test_a_mapped_stage_refused_at_expansion_promises_no_removal(tmp_path: pathl
     assert map_removal_project.removals(ran.stdout + ran.stderr) == [], ran.stdout
     for instance in map_removal_project.DROPPED:
         map_removal_project.assert_kept_whole(root, instance)
+
+
+_ORPHAN_BESIDE_INCREMENTAL_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, StageParams, directory, incremental, stage
+
+
+class ValueParams(StageParams):
+    value: str = "a"
+
+
+@stage
+def plan(params: ValueParams) -> Annotated[dict[str, str], directory]:
+    return {f"{name}.txt": name for name in params.value.split()}
+
+
+@stage
+def read(raw: str) -> str:
+    return raw.upper()
+
+
+@stage
+def grow(raw: str, previous: str) -> Annotated[str, incremental]:
+    return previous + raw
+
+
+with Pipeline("test") as pipeline:
+    read(raw=pipeline.map(plan(params=ValueParams())))
+    grow(raw=pipeline.input("input.txt"), previous=pipeline.previous())
+"""
+
+
+def _orphan_beside_an_incremental_stage(
+    tmp_path: pathlib.Path,
+) -> tuple[pathlib.Path, pathlib.Path]:
+    """`_ORPHAN_BESIDE_INCREMENTAL_PIPELINE` run over keys a and b, then `pivot run test/plan`
+    over key a alone, which expands nothing: test/read@b is orphaned."""
+    home = tmp_path / "home"
+    home.mkdir()
+    root = tmp_path / "project"
+    root.mkdir()
+    for args in (
+        ("git", "init", "-q"),
+        ("git", "config", "user.email", "t@example.com"),
+        ("git", "config", "user.name", "t"),
+    ):
+        map_removal_project.ok(helpers.run_cli(root, home, *args))
+    map_removal_project.ok(helpers.run_pivot(root, home, "init"))
+    (root / "pipeline.py").write_text(_ORPHAN_BESIDE_INCREMENTAL_PIPELINE)
+    (root / "data" / "raw").mkdir(parents=True)
+    (root / "data" / "raw" / "input.txt").write_text("x\n")
+    (root / "params.yaml").write_text("test/plan:\n  value: a b\n")
+    map_removal_project.ok(helpers.run_pivot(root, home, "repro"))
+    (root / "params.yaml").write_text("test/plan:\n  value: a\n")
+    map_removal_project.ok(helpers.run_pivot(root, home, "run", "test/plan"))
+    return root, home
+
+
+def _replaced_by_a_directory(lock_file: pathlib.Path) -> None:
+    lock_file.unlink()
+    lock_file.mkdir()
+
+
+def _incremental_lock_unreadable(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    """`_orphan_beside_an_incremental_stage` with test/grow's lock a directory: the run start's
+    check of test/grow's incremental output reads it, and so does test/grow's decision."""
+    root, home = _orphan_beside_an_incremental_stage(tmp_path)
+    _replaced_by_a_directory(root / ".pivot" / "stages" / "test" / "grow.lock")
+    return root, home
+
+
+def _instance_lock_unreadable(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    """Key b left `p/plan`'s listing, and the lock of `p/cut@a`, whose output is incremental, is
+    a directory: the expansion of `p/cut` reads it, and so does `p/cut@a`'s decision."""
+    root, home = map_removal_project.project(tmp_path, _INCREMENTAL_CUT_PIPELINE)
+    map_removal_project.write_plan(root, {"a": 1, "c": 3})
+    map_removal_project.ok(helpers.run_pivot(root, home, "repro", "p/plan"))
+    _replaced_by_a_directory(root / ".pivot" / "stages" / "p" / "cut@a.lock")
+    return root, home
+
+
+def _decided(root: pathlib.Path) -> dict[str, str]:
+    """Each stage's outcome as `pivot.api.stage_decisions` names it, of the pipeline at
+    ``root`` loaded in this process as a command loads it."""
+    with pytest.MonkeyPatch.context() as patch, api.project_scope(root):
+        patch.chdir(root)
+        patch.syspath_prepend(str(root))
+        pipeline = discovery.discover_pipeline(project_root=root)
+        assert pipeline is not None, "the project defines a pipeline"
+        return {row["stage"]: row["outcome"] for row in api.stage_decisions(pipeline)}
+
+
+@pytest.mark.parametrize(
+    ("setup", "run_options", "orphans", "removed", "stage", "outcome"),
+    [
+        pytest.param(
+            _orphan_beside_an_incremental_stage,
+            (),
+            ("test/read@b",),
+            ["test/read@b"],
+            "test/grow",
+            "skip",
+            id="every-lock-readable",
+        ),
+        pytest.param(
+            _incremental_lock_unreadable,
+            ("--keep-going",),
+            ("test/read@b",),
+            ["test/read@b"],
+            "test/grow",
+            "cannot_run",
+            id="incremental-lock-unreadable",
+        ),
+        pytest.param(
+            _instance_lock_unreadable,
+            (),
+            map_removal_project.DROPPED,
+            sorted(map_removal_project.DROPPED),
+            "p/cut@a",
+            "cannot_run",
+            id="instance-lock-unreadable",
+        ),
+    ],
+)
+def test_status_promises_an_orphans_removal_exactly_when_the_run_removes_it(
+    tmp_path: pathlib.Path,
+    setup: Callable[[pathlib.Path], tuple[pathlib.Path, pathlib.Path]],
+    run_options: tuple[str, ...],
+    orphans: tuple[str, ...],
+    removed: list[str],
+    stage: str,
+    outcome: str,
+) -> None:
+    """`pivot status --json` lists an orphaned instance exactly when `pivot repro` of the same
+    state removes it, and names every stage's outcome as `pivot.api.stage_decisions` does. A lock
+    the run cannot read fails that stage alone, test/grow or `p/cut@a`, and the run still removes
+    the orphans of each mapped stage it expands.
+
+    Status lists the removals of a run that nothing stops early. Under fail-fast, test/grow's
+    failure can end the run before test/read expands, as its settle and test/plan's run at once,
+    so that removal is then timing's: that state runs with `--keep-going`. `p/cut` and `p/pack`
+    both expand before `p/cut@a` settles, so that state runs as `pivot repro` alone."""
+    root, home = setup(tmp_path)
+    assert all(map_removal_project.instance_files(root, orphan) for orphan in orphans), orphans
+
+    shown = json.loads(
+        map_removal_project.stdout(helpers.run_pivot(root, home, "status", "--json"))
+    )
+    decided = _decided(root)
+    ran = helpers.run_pivot(root, home, "repro", *run_options)
+
+    promised = sorted(row["name"] for row in shown["stages"] if row["status"] == "orphaned")
+    gone = sorted(
+        orphan for orphan in orphans if not map_removal_project.instance_files(root, orphan)
+    )
+    assert promised == gone, ran.stdout + ran.stderr
+    assert gone == removed, ran.stdout + ran.stderr
+    named = {row["name"]: row["outcome"] for row in shown["stages"] if row["status"] != "orphaned"}
+    assert named == decided, shown
+    assert named[stage] == outcome, shown
 
 
 def test_a_no_commit_record_in_the_old_state_directory_is_removed_from_it(
