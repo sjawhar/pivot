@@ -787,8 +787,9 @@ def _status_disagreements(
     causes is a kind they refuse (``Kind.status_refuses``, ``Kind.decisions_refuse``), each with
     the error, class and whole message, that one such cause alone gives it (``alone``: of each
     cause of a pair, what status and ``stage_decisions`` refuse it with, alone, with the case's
-    targets; a case of one cause is that cause alone); which of two such causes each meets
-    first is no rule. Where neither refuses they name each stage's outcome alike."""
+    targets, the causes in params.yaml together, ``_refused_alone``; a case of one cause is that
+    cause alone); which of two such causes each meets first is no rule. Where neither refuses
+    they name each stage's outcome alike."""
     kinds = start_agreement_cases.KINDS
     status_error, message, _ = _error_parts(status, roots)
     status_refusal = None if status_error is None else (status_error, message)
@@ -931,24 +932,32 @@ def _refused_alone(
     """What `pivot status --json` and ``stage_decisions`` refuse each cause of ``case`` with
     that status or ``stage_decisions`` refuses (``Kind.status_refuses``,
     ``Kind.decisions_refuse``), set up alone in a copy of ``base`` under ``scratch``, with the
-    case's targets; and the root of each copy."""
+    case's targets; and the root of each copy. The causes set in params.yaml (step 11) are set
+    up together: every reader loads the file whole and refuses it with one error naming each
+    problem."""
     targets = case.target_names()
+    kinds = start_agreement_cases.KINDS
+    refusing = [
+        cause
+        for cause in case.causes
+        if kinds[cause.kind].status_refuses or kinds[cause.kind].decisions_refuse
+    ]
+    params = tuple(c for c in refusing if kinds[c.kind].reaches.startswith("step 11"))
+    groups = [(c,) for c in refusing if c not in params] + ([params] if params else [])
     found = dict[start_agreement_cases.Cause, tuple[_Refusal | None, _Refusal | None]]()
     roots = list[pathlib.Path]()
-    for index, cause in enumerate(case.causes):
-        kind = start_agreement_cases.KINDS[cause.kind]
-        if not (kind.status_refuses or kind.decisions_refuse):
-            continue
-        alone = case._replace(causes=(cause,))
+    for index, group in enumerate(groups):
+        alone = case._replace(causes=group)
         root = scratch / f"alone-{index}"
         _prepare(alone, base, root)
         roots.append(root)
         status = _invoke(root, ["status", *targets, "--json"], alone)
         error, message, _ = _error_parts(status, [root])
-        found[cause] = (
+        refusals = (
             None if error is None else (error, message),
             _decided_refusal(_decided(alone, root, targets), [root]),
         )
+        found.update(dict.fromkeys(group, refusals))
     return found, roots
 
 
