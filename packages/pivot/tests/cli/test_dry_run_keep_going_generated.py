@@ -75,6 +75,9 @@ _FIXED_SEEDS = (
     # an instance of the stage mapped over it: every mode hashed the producer's inputs to expand
     # the mapped stage, and the hash opened the FIFO and waited on it for ever
     559,
+    # A blocked row: a mapped stage that waits, whose outcome and waits_on are compared with
+    # what the run did
+    291,
 )
 
 _REMOTE = "s3://bucket/differential"
@@ -531,7 +534,8 @@ def test_dry_run_keep_going_agrees_with_the_run_on_generated_projects(
     )
     ran, _ = helpers.run_keep_going(roots[1], home, *case.options, *case.targets)
 
-    found = keep_going_agreement.disagreements(dry, ran, roots=roots)
+    mapped = {item.name for item in case.project.stages if item.kind in ("mapped", "chained")}
+    found = keep_going_agreement.disagreements(dry, ran, roots=roots, mapped=mapped)
     assert not found, _report(case, roots[0], found, dry, ran)
 
 

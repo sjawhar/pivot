@@ -994,7 +994,7 @@ def test_checkout_missing_leave_out_dry_run_agrees_with_the_run_on_a_mapped_stag
     assert _entries(root) == before, dry.stdout + dry.stderr
     ran, events = helpers.run_keep_going(root, home, "--checkout-missing", *tree.args)
 
-    found = keep_going_agreement.disagreements(dry, ran, roots=(root,))
+    found = keep_going_agreement.disagreements(dry, ran, roots=(root,), mapped=("p/cut",))
     shown = f"{dry.stdout}{dry.stderr}\n--- the run\n{ran.stdout}{ran.stderr}"
     assert found == [], f"{found}\n{shown}"
     expanded = any(

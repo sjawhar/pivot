@@ -21,6 +21,7 @@ import pytest
 import yaml
 
 from pivot import api, compose, config, discovery, executor, loaders
+from pivot.cli import _run_common
 from pivot.compose import Pipeline
 from pivot.engine import rpc_wire, sinks, sources, stage_queries
 from pivot.engine.agent_rpc import (
@@ -49,7 +50,7 @@ from tests.cli import test_shared_run_cache as shared
 from tests.integration import serve_test_support
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from pivot.registry import PipelineLike
 
@@ -1030,8 +1031,9 @@ def test_an_instance_the_runs_targets_left_out_is_decided_as_stage_decisions_dec
     """A run targeted at `p/_helper_cut@a` runs `p/_helper_plan` and adds that instance alone.
     `p/_helper_cut@b` is a file it read, and `explain` of it expands the mapped stage whole, as
     `stage_decisions` with no targets does, so both decide that instance on the same files: it
-    never ran, with the same run key. The answer adds no instance to the engine's registry, so
-    `stage_info` still names it not yet expanded; a key no file has is still refused."""
+    never ran, with the same run key, the one a run with no target then gives it. The answer
+    adds no instance to the engine's registry, so `stage_info` still names it not yet
+    expanded; a key no file has is still refused."""
     explain, info, unknown = _helper_run_then_query(
         set_project_root,
         monkeypatch,
@@ -1043,12 +1045,14 @@ def test_an_instance_the_runs_targets_left_out_is_decided_as_stage_decisions_dec
         ],
     )
     decided = _decisions(set_project_root, chain=False)
+    ran = _ran(set_project_root, chain=False)
 
     assert (decided["p/_helper_cut@a"][0], decided["p/_helper_cut@b"][0]) == ("skip", "run"), (
         decided
     )
     assert isinstance(decided["p/_helper_cut@b"][2], str), decided
     _decided_as(explain, decided["p/_helper_cut@b"])
+    _ran_as(explain, ran)
     assert isinstance(explain, dict), explain
     assert (explain["stage_name"], explain["will_run"]) == ("p/_helper_cut@b", True), explain
     why = "'p/_helper_cut' added only the instances its run's targets name"
@@ -1064,8 +1068,9 @@ def test_explain_of_a_mapped_stage_whose_producer_is_current_names_its_instances
     """A run targeted at `p/_helper_plan` expands nothing, and leaves it current. `explain` of
     `p/_helper_cut` expands it as `pivot status --explain` does: it would run, and its summary
     names each instance, with no outcome of its own, as `stage_decisions` gives no row for an
-    expanded mapped stage. `explain` of each instance decides it as `stage_decisions` does: it
-    never ran. The engine's registry keeps no instance of it."""
+    expanded mapped stage. `explain` of each instance decides it as `stage_decisions` does and
+    as a run with no target then decides it: it never ran. The engine's registry keeps no
+    instance of it."""
     instances = ["p/_helper_cut@a", "p/_helper_cut@b"]
     template, *explained, info = _helper_run_then_query(
         set_project_root,
@@ -1078,11 +1083,13 @@ def test_explain_of_a_mapped_stage_whose_producer_is_current_names_its_instances
         ],
     )
     decided = _decisions(set_project_root, chain=False)
+    ran = _ran(set_project_root, chain=False)
 
     assert "p/_helper_cut" not in decided, decided
     assert [decided[name][0] for name in instances] == ["run", "run"], decided
     for explanation, name in zip(explained, instances, strict=True):
         _decided_as(explanation, decided[name])
+        _ran_as(explanation, ran)
     assert isinstance(template, dict), template
     assert template["will_run"] is True, template
     assert [name for name in instances if name in template["reason"]] == instances, template
@@ -1097,7 +1104,8 @@ def test_explain_of_a_mapped_stage_over_one_that_waits_waits_on_it(
     """`p/_helper_build` is mapped over the instances of `p/_helper_cut`. A run targeted at
     `p/_helper_plan` expands neither, and its input changes after the run: `p/_helper_cut` waits
     for its producer, and `p/_helper_build`, whose producer is no stage, waits for
-    `p/_helper_cut`. `explain` decides both as `stage_decisions` does."""
+    `p/_helper_cut`. `explain` decides both as `stage_decisions` does, and as a run with no
+    target then does: it runs `p/_helper_plan`, then the instances of `p/_helper_cut`."""
     cut, build = _helper_run_then_query(
         set_project_root,
         monkeypatch,
@@ -1108,6 +1116,7 @@ def test_explain_of_a_mapped_stage_over_one_that_waits_waits_on_it(
         replan="a: 2\n",
     )
     decided = _decisions(set_project_root, chain=True)
+    ran = _ran(set_project_root, chain=True)
 
     names = ("p/_helper_cut", "p/_helper_build")
     assert {name: (decided[name][0], decided[name][3]) for name in names} == {
@@ -1116,6 +1125,7 @@ def test_explain_of_a_mapped_stage_over_one_that_waits_waits_on_it(
     }, decided
     for explanation, name in zip((cut, build), names, strict=True):
         _decided_as(explanation, decided[name])
+        _ran_as(explanation, ran)
         assert isinstance(explanation, dict), explanation
         assert explanation["will_run"] is True, explanation
 
@@ -1168,6 +1178,65 @@ def _decided_as(explanation: object, decided: tuple[object, ...]) -> None:
     ) == (shown, outcome, run_key, waits_on), (explanation, decided)
 
 
+def _ran(root: Path, *, chain: bool) -> dict[str, dict[str, object]]:
+    """The `stage_complete` record `--jsonl` writes for each stage that a run of the mapped
+    pipeline at ``root`` with no target reports, by stage: the run of the state that an RPC
+    answer was given in."""
+    records = list[dict[str, object]]()
+
+    async def _run() -> None:
+        async with Engine(pipeline=_helper_mapped_pipeline(root, chain=chain)) as eng:
+            eng.add_sink(_run_common.JsonlSink(callback=records.append))
+            eng.add_source(sources.OneShotSource(stages=None, force=False, reason="test"))
+            await eng.run(exit_on_completion=True)
+
+    anyio.run(_run)
+    return {
+        str(record["stage"]): record for record in records if record["type"] == "stage_complete"
+    }
+
+
+def _not_current(stage: str, ran: Mapping[str, Mapping[str, object]]) -> bool:
+    """Whether the run ``ran`` (``_ran``) found ``stage`` not current: it ran, failed or blocked
+    it, or, a mapped stage, ran an instance of it."""
+    if stage in ran:
+        return ran[stage]["status"] in ("ran", "failed", "blocked")
+    return any(
+        name.startswith(f"{stage}@") and event["status"] == "ran" for name, event in ran.items()
+    )
+
+
+def _ran_as(explanation: object, ran: Mapping[str, Mapping[str, object]]) -> None:
+    """``explanation``, an RPC answer, decides its stage as the run ``ran`` (``_ran``) does: a
+    stage the run decides, with the run's outcome and run key; a mapped stage the run fails as
+    it expands it (no decision), or an instance of it, `cannot_run` with no run key and the
+    run's reason after `Not yet expanded: `; and a stage that waits, with no run key, on stages
+    the run finds not current (``_not_current``)."""
+    answer = cast("StageExplanation", explanation)
+    assert isinstance(explanation, dict), explanation
+    assert "outcome" in answer and "run_key" in answer and "waits_on" in answer, answer
+    if answer["outcome"] == "waits":
+        assert answer["run_key"] is None and answer["waits_on"] != [], answer
+        assert all(_not_current(name, ran) for name in answer["waits_on"]), (answer, ran)
+        return
+    stage = answer["stage_name"]
+    reported = stage if stage in ran else stage.partition("@")[0]
+    assert reported in ran, (answer, ran)
+    event = ran[reported]
+    if "outcome" in event:
+        assert (answer["outcome"], answer["run_key"]) == (event["outcome"], event["run_key"]), (
+            answer,
+            event,
+        )
+        return
+    assert (answer["outcome"], answer["run_key"], answer["reason"], event["status"]) == (
+        "cannot_run",
+        None,
+        f"Not yet expanded: {event['reason']}",
+        "failed",
+    ), (answer, event)
+
+
 @pytest.mark.parametrize("replan", [None, "a: 1\nc: 2\n"], ids=["still-refused", "fixed"])
 def test_explain_decides_a_mapped_stage_the_run_failed_as_stage_decisions_does(
     set_project_root: Path, monkeypatch: pytest.MonkeyPatch, replan: str | None
@@ -1193,11 +1262,16 @@ def test_explain_decides_a_mapped_stage_the_run_failed_as_stage_decisions_does(
         replan=replan,
     )
     decided = _decisions(set_project_root, chain=True)
+    ran = _ran(set_project_root, chain=True)
 
     assert decided["p/_helper_cut"][0] == ("cannot_run" if replan is None else "waits"), decided
-    _decided_as(template, decided["p/_helper_cut"])
-    _decided_as(instance, decided["p/_helper_cut"])
-    _decided_as(chained, decided["p/_helper_build"])
+    for explanation, name in (
+        (template, "p/_helper_cut"),
+        (instance, "p/_helper_cut"),
+        (chained, "p/_helper_build"),
+    ):
+        _decided_as(explanation, decided[name])
+        _ran_as(explanation, ran)
     if replan is None:
         assert isinstance(template, dict), template
         assert "'a b.yaml'" in template["reason"], template
@@ -1227,9 +1301,11 @@ def test_explain_decides_the_instance_of_a_mapped_stage_expanded_since_the_run_t
     params: dict[str, object] = {"stage": "p/_helper_cut@a"}
     explanation = anyio.run(handler.handle_query, "explain", params)
     decided = _decisions(set_project_root, chain=False)
+    ran = _ran(set_project_root, chain=False)
 
     assert decided["p/_helper_cut@a"][0] == "skip", decided
     _decided_as(explanation, decided["p/_helper_cut@a"])
+    _ran_as(explanation, ran)
 
 
 def test_a_run_waits_for_an_rpc_explain_reading_the_stages(
@@ -2470,8 +2546,10 @@ def test_explain_names_the_serving_sessions_run_of_a_stage_only_the_remote_has_a
     )
     stage = "test/explained"
 
-    async def _run_and_push() -> None:
+    async def _run_and_push() -> dict[str, StageCompleted]:
         async with Engine(pipeline=test_pipeline) as eng:
+            collector = sinks.ResultCollectorSink()
+            eng.add_sink(collector)
             eng.add_source(
                 sources.OneShotSource(
                     stages=None,
@@ -2481,9 +2559,11 @@ def test_explain_names_the_serving_sessions_run_of_a_stage_only_the_remote_has_a
                 )
             )
             await eng.run(exit_on_completion=True)
+            return await collector.get_results()
 
-    anyio.run(_run_and_push)
-    key = helpers.lock_run_key(set_project_root, stage)
+    pushed = anyio.run(_run_and_push)[stage]
+    key = pushed.get("run_key")
+    assert pushed.get("outcome") == "run" and isinstance(key, str), pushed
     assert keys.run_cache_key(shared._PREFIX, stage, key) in shared._bucket_keys(
         bucket, shared._PREFIX
     )
