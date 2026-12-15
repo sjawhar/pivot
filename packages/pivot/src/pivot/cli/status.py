@@ -258,9 +258,6 @@ def status(  # noqa: PLR0913 - one value per option
 
     if show_stages and pipeline is not None:
         order = cli_helpers.run_order(given_targets)
-        refusal = cli_helpers.run_resource_refusal(order, resource_capacity={})
-        if refusal is not None:
-            raise refusal
         all_stages = cli_helpers.get_all_stages()
         graph = engine_graph.build_graph(all_stages)
         not_expanded = status_mod.not_expanded_status(expansion_result, shown_templates)

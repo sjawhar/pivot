@@ -2097,17 +2097,16 @@ def test_dry_run_keep_going_negative_control_without_keep_going_still_raises(
     runner: CliRunner, tmp_path: pathlib.Path
 ) -> None:
     """c4's negative control: the A1 dry run across all pipelines without --keep-going still
-    raises DependencyNotFoundError for the reader, as in 0.10.4, and prints no document."""
+    refuses, with the error its run stops on before any stage (the missing tracked file), and
+    prints no document."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         _helper_reader_project(cwd)
 
         result = runner.invoke(cli.cli, ["repro", "--all", "--dry-run", "--jsonl"])
 
         assert result.exit_code == 1, result.output
-        assert (
-            "Error: Stage 'broken/read_0' depends on input 'missing.txt' "
-            + "(path data/raw/missing.txt), which does not exist"
-        ) in result.stderr, result.output
+        assert "The following tracked files are missing" in result.stderr, result.output
+        assert "data/raw/missing.txt" in result.stderr, result.output
         assert "Skipping:" not in result.output, result.output
         assert result.stdout == "", result.output
 

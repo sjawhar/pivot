@@ -64,7 +64,6 @@ from pivot import (
     parameters,
     project,
     registry,
-    resources,
     run_history,
     skip,
 )
@@ -990,13 +989,7 @@ def stage_decisions(
     force: bool,
     remote: run_cache.RemoteRef | None,
 ) -> list[StageDecision]:
-    """The public API's decisions, including unexpanded templates at their graph positions.
-
-    Raises:
-        ValidationError: A stage or template of the order requests more of a resource than its
-            capacity, which a run of the same order refuses before any stage starts
-            (``resources.refusal``).
-    """
+    """The public API's decisions, including unexpanded templates at their graph positions."""
     if targets == []:
         return []
     if not single_stage or targets is None:
@@ -1027,9 +1020,6 @@ def stage_decisions(
                 raise exceptions.StageNotFoundError([name], available_stages=[*stages, *templates])
     stage_dag = engine_graph.get_stage_dag(engine_graph.build_graph(graph_stages))
     order = engine_graph.get_execution_order(stage_dag, named, single_stage=single_stage)
-    refusal = resources.refusal([graph_stages[name] for name in order], {})
-    if refusal is not None:
-        raise refusal
     decided_order = [name for name in order if name in stages]
     walked = walk_run_cache(
         decided_order,

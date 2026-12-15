@@ -465,8 +465,8 @@ stage's output), an incremental output on disk that the cache does not hold,
 unless `--allow-uncached-incremental`, an incremental stage whose lock an older
 pivot rewrote beside this pivot's restart proof, unless `--force`, and a stage
 that requests more of a resource than its capacity (`--resources` included).
-`pivot status` and `pivot.api.stage_decisions` refuse that last one too, with
-the configured capacities. A mapped stage whose instances the run refuses when it
+`pivot status` and `pivot.api.stage_decisions` take none of these refusals:
+they name each stage's outcome. A mapped stage whose instances the run refuses when it
 expands is shown as `would fail` (`WILL FAIL`) with the run's reason, and each
 mapped stage mapped over it as `would be blocked` (`WILL BE BLOCKED`). Both
 have `would_run: true`, as `cannot_run` and a `waits` below it do.

@@ -177,10 +177,8 @@ def stage_decisions(
 
     Raises ``PipelineConfigError`` if a fingerprinted source file changed, disappeared or cannot
     be read on disk, or the state directory moved since load; ``StageNotFoundError`` for unknown
-    targets; ``RemoteError`` for an unusable requested remote; ``ValidationError`` when a stage
-    requests more of a resource than its capacity, as the run refuses it before any stage; and
-    ``ValueError`` for ``single_stage=True, remote_run_cache=True``. Mapped targets refuse
-    single-stage mode.
+    targets; ``RemoteError`` for an unusable requested remote; and ``ValueError`` for
+    ``single_stage=True, remote_run_cache=True``. Mapped targets refuse single-stage mode.
     A value reassigned in the caller's own process, with no source file changed, is not followed.
     A caller that changes code must load the pipeline again; this function never reloads it.
     """

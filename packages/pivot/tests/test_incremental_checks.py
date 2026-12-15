@@ -530,9 +530,9 @@ def test_each_prediction_refuses_a_request_over_its_capacity_exactly_when_its_ru
 ) -> None:
     """`p/copy` requests 2 units of `gpu`, whose capacity is 1. `pivot repro` and `pivot run
     p/copy` refuse before any stage starts, naming the stage, the resource and its capacity, and
-    so does each prediction of them, `pivot status` and `stage_decisions` too. With
-    `--resources gpu=2`, which `repro` and `run` take, no prediction refuses, and each run runs
-    `p/copy`."""
+    so does each prediction of them. `pivot status` and `stage_decisions`, which take none of a
+    run's refusals before any stage, name `p/copy`'s outcome: the one the run gives it with
+    `--resources gpu=2`, which `repro` and `run` take, and with which no prediction refuses."""
     root, home = _project(tmp_path)
     (root / "pipeline.py").write_text(_GPU_PIPELINE)
     message = "Stage 'p/copy' requests 2 units of resource 'gpu', but its capacity is 1"
@@ -544,19 +544,16 @@ def test_each_prediction_refuses_a_request_over_its_capacity_exactly_when_its_ru
     runs = {"repro": ("repro", "--json"), "run": ("run", "p/copy", "--json")}
     statuses = {"status": ("status", "--json"), "status explain": ("status", "--explain", "--json")}
 
-    refused = {
-        name: helpers.run_pivot(root, home, *args)
-        for name, args in {**predictions, **statuses}.items()
-    }
+    refused = {name: helpers.run_pivot(root, home, *args) for name, args in predictions.items()}
     refused |= {
         name: _ran(root, home, tmp_path / f"refused-{index}", *args)
         for index, (name, args) in enumerate(runs.items())
     }
+    shown = {name: helpers.run_pivot(root, home, *args) for name, args in statuses.items()}
     with contextlib.chdir(root), api.project_scope(root):
         pipeline = discovery.discover_pipeline(project_root=root)
         assert pipeline is not None
-        with pytest.raises(exceptions.ValidationError) as decided:
-            api.stage_decisions(pipeline)
+        decided = {row["stage"]: row["outcome"] for row in api.stage_decisions(pipeline)}
     allowed = {
         name: helpers.run_pivot(root, home, *args, "--resources", "gpu=2")
         for name, args in predictions.items()
@@ -566,7 +563,6 @@ def test_each_prediction_refuses_a_request_over_its_capacity_exactly_when_its_ru
         for index, (name, args) in enumerate(runs.items())
     }
 
-    assert str(decided.value) == message
     for name, proc in refused.items():
         output = proc.stdout + proc.stderr
         assert proc.returncode == 1, (name, output)
@@ -576,6 +572,11 @@ def test_each_prediction_refuses_a_request_over_its_capacity_exactly_when_its_ru
             assert _started(proc) == [], (name, output)
     ran = _completed(allowed["repro"])["p/copy"]["outcome"]
     assert _completed(allowed["run"])["p/copy"]["outcome"] == ran
+    assert decided["p/copy"] == ran, decided
+    for name, proc in shown.items():
+        assert proc.returncode == 0, (name, proc.stdout + proc.stderr)
+        rows = {row["name"]: row.get("outcome") for row in json.loads(proc.stdout)["stages"]}
+        assert rows["p/copy"] == ran, (name, rows)
     for name, proc in allowed.items():
         output = proc.stdout + proc.stderr
         assert proc.returncode == 0, (name, output)

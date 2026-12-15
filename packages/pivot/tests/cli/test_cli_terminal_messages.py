@@ -833,14 +833,16 @@ def test_terminal_missing_tracked_tip_keeps_its_authored_lines(
     tracked = probe.run(root, "track", field)
     assert tracked.status == 0, tracked
     (root / field).unlink()
-    result = probe.run(root, "repro", "--dry-run")
-    assert result.status == 1, result
-    expected = (
-        f"Error: Stage 'demo/read' depends on input '{visible}' "
-        + f"(path {visible}), which does not exist\n\n"
-        + "Tip: Ensure the file exists or is produced by another stage\n"
-    )
-    assert result.stderr.endswith(expected.encode()), result
+    predicted = probe.run(root, "repro", "--dry-run")
+    ran = probe.run(root, "repro")
+    assert (predicted.status, ran.status) == (1, 1), (predicted, ran)
+    # The dry run refuses with the run's own error and tip
+    error = ran.stderr[ran.stderr.rindex(b"Error: ") :]
+    assert predicted.stderr.endswith(error), (predicted, ran)
+    assert error.startswith(b"Error: The following tracked files are missing:\n"), ran
+    assert f"  - {root}/{visible}\n".encode() in error, ran
+    assert f"Tip: Run 'pivot checkout {root}/{visible}' to restore".encode() in error, ran
+    assert field.encode() not in error, ran
 
 
 def test_terminal_transfer_errors_keep_list_layout_and_raw_input(

@@ -1351,10 +1351,8 @@ def _drive_rpc_explain(text: str, env: _Env) -> _Shown:
 
 def _want_rpc_explain(shown: str, text: str) -> _Wanted:
     reason = f"Not yet expanded: 'p/_helper_cut' failed in the latest run: {shown}"
-    explanation = dict(_helper_explanation("p/_helper_cut", reason))
-    # An expansion failure carries no decision
-    for key in ("outcome", "run_key", "waits_on"):
-        del explanation[key]
+    # The mapped stage the latest run failed is cannot_run, as stage_decisions names it
+    explanation = {**_helper_explanation("p/_helper_cut", reason), "outcome": "cannot_run"}
     reply = {"jsonrpc": "2.0", "result": explanation, "id": 1}
     return _Wanted(printed=[reply], inputs=[], lines=[])
 
