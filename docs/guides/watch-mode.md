@@ -81,7 +81,8 @@ Changes that trigger re-runs:
   drawn at each fingerprint and every reload reruns it, even after an edit that changes nothing it
   reads; a `Pipeline.map` instance in this case reruns on every run, since each run expands it
   afresh. Each such run writes its lock with new bytes, no run-cache row from before the reload
-  restores the stage, and each row such a run writes for it is new; `pivot verify` fails the stage
+  restores the stage (a row written since the reload, for the same inputs, can), and each row
+  such a run writes for it is new; `pivot verify` fails the stage
   and every stage downstream of it, and `pivot pull` recovers nothing at or below it. A downstream
   stage whose inputs are unchanged stays cached. To end the reruns, give the holders distinct
   names, or make what tells them apart state Pivot reads

@@ -69,6 +69,45 @@ def after(text: str) -> str:
 with Pipeline("probe") as pipeline:
     after(result())
 """
+# Both definitions of `_helper` keep the default their source writes, `(1,)`, which records an
+# explicit absence, until the module sets one holder's `__defaults__` to `(2,)` at run time: one
+# holder observes a value and the other an absence, and only `tag`, which no walk reads, tells them
+# apart. The output pairs each tag with its holder's value.
+_VALUE_AND_ABSENCE_PIPELINE_TEMPLATE = """import functools
+
+from pivot import Pipeline, stage
+
+
+def _helper_collect(holders):
+    return repr(sorted((holder.tag, holder()) for holder in holders))
+
+
+def _helper(x=(1,)):
+    return x
+
+
+_helper.tag = "left"
+_HOLDERS = {{"left": _helper}}
+
+
+def _helper(x=(1,)):
+    return x
+
+
+_helper.tag = "right"
+_HOLDERS["right"] = _helper
+_HOLDERS[{valued!r}].__defaults__ = (2,)
+_BOUND = functools.partial(_helper_collect, frozenset(_HOLDERS.values()))
+
+
+@stage
+def result() -> str:
+    return str(_BOUND())
+
+
+with Pipeline("probe") as pipeline:
+    result()
+"""
 _SCALAR_ORDER_SOURCE = b"METAS = []\nREADERS = []\n"
 # Each load of `held` takes its own value and tag; only the tag, an attribute of `read` that no
 # walk reads, tells two loads' namespaces apart, so the fallback labels the namespaces that hold
@@ -488,9 +527,8 @@ def test_hint_metadata_keeps_no_old_module_alive_after_a_reload(
     # after a re-import, a retention outside the fallback's labels that BET-36 files
     # (dispatch://BET-36/comment/65565314-b595-4081-a639-b7f0a54a0ee9).
     fingerprint._getclosurevars_cache.clear()
-    # The cache of plain type hints, older than this change, keeps `hinted`'s alias, and through
-    # the function that evaluates the alias's value the old modules, alive: a retention outside
-    # this change, like the one above.
+    # The cache of plain type hints keeps `hinted`'s alias, and through the function that
+    # evaluates the alias's value the old modules, alive after a re-import (BET-2714).
     fingerprint._get_type_hints_cache.clear()
     _helper_import(held_route)
     _helper_import(held_route)
@@ -510,6 +548,26 @@ def test_a_move_along_the_symmetry_reruns_in_a_fresh_process(tmp_path: pathlib.P
     status, output, warnings = _helper_repro(root, home)
     assert output == "4", "A move between two processes must rerun the stage, not keep its output"
     assert (status, warnings) == ("ran", 1)
+
+
+def test_a_value_and_an_absence_swapped_at_run_time_rerun_in_a_fresh_process(
+    tmp_path: pathlib.Path,
+) -> None:
+    """`pivot repro`, an edit that moves the run-time `__defaults__` of `(2,)` from one holder to
+    the other, so the value and the explicit absence swap holders while both definitions still
+    write `x=(1,)`, and `pivot repro` in a new process: the value-blind graph masks the absence
+    as it masks the value, so the stage runs again and writes the moved output, with one fallback
+    warning in each run."""
+    source = _VALUE_AND_ABSENCE_PIPELINE_TEMPLATE.format
+    root, home = _helper_cli_project(tmp_path, source(valued="right").encode())
+    before = _helper_repro(root, home)
+    (root / "pipeline.py").write_text(source(valued="left"))
+    after = _helper_repro(root, home)
+    assert [before[1], after[1]] == [
+        "[('left', (1,)), ('right', 2)]",
+        "[('left', 2), ('right', (1,))]",
+    ], "A value and an absence that swap holders must rerun the stage, not keep its output"
+    assert [before, after] == [("ran", before[1], 1), ("ran", after[1], 1)]
 
 
 def test_a_move_along_the_symmetry_reruns_after_a_watch_reload(tmp_path: pathlib.Path) -> None:
@@ -607,6 +665,41 @@ def test_each_fingerprint_off_the_memo_draws_a_label_of_its_own(
     memo = [module.pipeline.ensure_fingerprint("probe/result") for _ in range(2)]
     assert memo[1] == memo[0], "One loaded pipeline must keep one label"
     assert routes._helper_fallback_count(caplog) == 1
+
+
+def test_each_holder_gets_a_value_blind_code_digest(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each function that holds an eligible observation has its own code entry
+    (`fingerprint._code_entry`), and the value-blind graph's code lookup
+    (`_relation_holder_codes`) finds it and gives it a code digest without the expression that
+    writes the observation. Were the lookup to miss it, the holder's digest would keep that
+    expression, and a source swap of the holders' values would go stale with no error."""
+    lookups = list[tuple[list[typing.Any], dict[str, str]]]()
+    lookup = fingerprint._relation_holder_codes
+
+    def recorded(*args: typing.Any) -> dict[str, str]:
+        codes = lookup(*args)
+        lookups.append((list(args[0]), codes))
+        return codes
+
+    monkeypatch.setattr(fingerprint, "_relation_holder_codes", recorded)
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    route.write(_helper_definitions(1, 2))
+    module = route.load(monkeypatch)
+    info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
+    api.stage_fingerprint("probe/result", info, use_manifest_cache=False)
+    assert len(lookups) == 1, lookups
+    nodes, codes = lookups[0]
+    holders = [node for node in nodes if node.obj in module._HOLDERS.values()]
+    assert len(holders) == 2, holders
+    digests = [
+        node.own_entries.get(fingerprint._code_entry(node.kind, node.key)) for node in holders
+    ]
+    assert all(digests), f"Each holder must hold its own code digest: {digests}"
+    assert all(digest in codes for digest in digests), (
+        f"The value-blind code lookup must find each holder's code: {digests} not all in {codes}"
+    )
 
 
 def test_verify_in_a_fresh_process_fails_a_fallback_stage_and_its_downstream_stage(

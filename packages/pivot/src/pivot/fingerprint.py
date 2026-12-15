@@ -2802,10 +2802,6 @@ def _relation_under(
     return any(other is not member and path[: len(other.path)] == other.path for other in held)
 
 
-# The prefix of the entry that holds a node's own code digest (`_add_callable`).
-_RELATION_CODE_PREFIXES = {_NodeKind.FUNCTION: "func", _NodeKind.CLASS: "class"}
-
-
 def _relation_values(
     nodes: list[_Node], families: Mapping[str, set[str]], keys: frozenset[str]
 ) -> frozenset[_Node]:
@@ -3097,9 +3093,10 @@ def _index_identity_target(
 
 
 def _relation_unread_label(obj: object, kind: "_ReportKind") -> object:
-    """The label `_form` writes for a part whose state no row reads: its kind and class, so two
-    such parts of one class look alike and the orbit check (`_relation_orbit_fallback`) decides
-    whether their holders must take the fallback."""
+    """The label a relation graph gives a part whose state no row reads: its kind and class, as
+    `_form` writes the opaque, hooked, mark, proxy and too-deep rows, with a `callable` label of
+    its own for a callable loader. Two such parts of one class look alike, so the orbit check
+    (`_relation_orbit_fallback`) decides whether their holders must take the fallback."""
     match kind:
         case _ReportKind.DEEP:
             return _TOO_DEEP
@@ -3563,15 +3560,7 @@ def _relation_graph(
     change when only eligible runtime values change, with code and source held fixed: a label
     that changes with a holder's value and stays unmasked makes the value-blind graph less
     symmetric, which can leave a swap stale, while a mask on a label that cannot change only adds
-    fallbacks. So the value-blind graph masks each eligible key's values and the values' copies:
-    in node entries (`_relation_node_label`), where a holder's code digest leaves out the
-    expressions that write its observations, and holder records (`_relation_holder_label`); in a
-    walk path's member ranks and key texts, and the keys they render, each written as its twin
-    (`_RelationTwins`, `_RelationEdges`); in forms, where each owner of an eligible key is a
-    label without its state (`_FormBuilder.masked`, `_relation_blind_identity`), so their own
-    ranks and key texts are value-blind, and each part equal to an eligible observation is a copy
-    (`_relation_masked_copies`), in an ambiguous entry's key and value and in a metadata or
-    identity form alike; and below each eligible binding's path (`_relation_view`)."""
+    fallbacks."""
     grouped = blind is not None
     views = [_relation_view(node, families, metadata[node], blind) for node in nodes]
     indices = dict[_Node | str | _IdentityTarget, int](
@@ -3781,9 +3770,12 @@ def _relation_holder_codes(
                 steps.setdefault(id(member.owner), set[str]()).add(member.path[-1])
     owned = dict[str, tuple[_Node, set[str]]]()
     for node in nodes:
-        prefix = _RELATION_CODE_PREFIXES.get(node.kind)
         found = steps.get(id(_binding_owner(node.obj)))
-        digest = None if prefix is None else node.own_entries.get(f"{prefix}:{node.key}")
+        digest = (
+            node.own_entries.get(_code_entry(node.kind, node.key))
+            if node.kind in _CODE_ENTRY_PREFIXES
+            else None
+        )
         if digest and found:
             owned.setdefault(digest, (node, set[str]()))[1].update(found)
     codes = dict[str, str]()
@@ -3896,8 +3888,9 @@ def _project(
     Ordinary entries keep their first-reached value unless an eligible key's holder tags tie;
     that key uses the least final node value. Binding members retain every write and absence
     across producer sites, grouped by binding and owner identity. Only a key with at least two
-    holders and at least two distinct observations gains `values:<key>`, hashed with stable
-    first-reach tags and one projection-wide relation digest, never owner addresses.
+    holders and at least two distinct observations gains `values:<key>`, hashed with first-reach
+    tags and one projection-wide relation digest. No owner address enters it, but where the
+    relation digest takes the per-object fallback, a label drawn at each fingerprint does.
     Code contributions stay separate. Refusals and, with `recording`, reads use each node's
     first-reach path as before.
 
@@ -4529,6 +4522,16 @@ def _add_child(obj: Any, kind: _NodeKind, key: str) -> _Node:
     return child
 
 
+# The prefix of the entry that holds a function or class node's own code digest.
+_CODE_ENTRY_PREFIXES = {_NodeKind.FUNCTION: "func", _NodeKind.CLASS: "class"}
+
+
+def _code_entry(kind: _NodeKind, key: str) -> str:
+    """The entry, `func:<key>` or `class:<key>`, that holds the own code digest of a function or
+    class node keyed by `key` (`_CODE_ENTRY_PREFIXES`), as `_add_callable` writes it."""
+    return f"{_CODE_ENTRY_PREFIXES[kind]}:{key}"
+
+
 def _add_callable(value: Any, binding_ref: str = "", *, in_value: bool = False) -> None:
     """Add an edge from the node being expanded to user function or class `value`, at the current
     path, with the expanding node's entry for it: `func:<key>` or `class:<key>`, its code hash, and
@@ -4548,10 +4551,10 @@ def _add_callable(value: Any, binding_ref: str = "", *, in_value: bool = False) 
         except _DeepInputRefusal as error:
             refusal = str(error)
             key = f"{_definition_ref(value)}@{_TOO_DEEP}"
-        prefix, kind = "class", _NodeKind.CLASS
+        kind = _NodeKind.CLASS
         module_name = _class_module(value)
     else:
-        prefix, kind = "func", _NodeKind.FUNCTION
+        kind = _NodeKind.FUNCTION
         key = _callable_ref(value, binding_ref)
         module_name = getattr(value, "__module__", None)
     entries = _entries()
@@ -4567,7 +4570,7 @@ def _add_callable(value: Any, binding_ref: str = "", *, in_value: bool = False) 
     if refusal is not None:
         _record_refusal(refusal, downgradable=False)
         return
-    entry = f"{prefix}:{child.key}"
+    entry = _code_entry(kind, child.key)
     entries[entry] = digest
     child.own_entries[entry] = digest
     child.own_entries.update((name, "") for name in covered)
@@ -7517,9 +7520,9 @@ def _resolve_annotations_individually(func: Callable[..., Any]) -> dict[str, Any
 
 def _resolved_type_hints(func: Callable[..., Any], *, extras: bool = False) -> dict[str, Any]:
     """Return `func`'s type hints, resolved once per function per process; with `extras`, with
-    their `Annotated` metadata, resolved on each call: such hints can hold a `type` alias whose
-    function's globals hold `func`, so a cache weakly keyed by `func` would keep its module
-    alive after a re-import, and only a relation digest reads them."""
+    their `Annotated` metadata, resolved on each call and never cached: such hints can hold a
+    `type` alias whose function's globals hold `func`, so a cache weakly keyed by `func` would
+    keep its module alive after a re-import, and only a relation digest reads them."""
     _t = metrics.start()
     # Check cache first. TypeError raised for non-weakly-referenceable functions (builtins).
     try:
@@ -8237,7 +8240,7 @@ def _identity_form(form: _Form) -> _Form:
     )
 
 
-def _relation_descriptor_form(value: object, mask: frozenset[int] | None = None) -> _Form | None:
+def _relation_descriptor_form(value: object, mask: frozenset[int] | None) -> _Form | None:
     """The state another reader already reads, for a descriptor `_form` writes as opaque or a
     proxy: a slot by its declaring class and name (`_slot_values`), and a pydantic private
     attribute by its default and default factory (`_pydantic_model_parts`). None for any other
@@ -8272,7 +8275,7 @@ def _relation_callable_form(value: object, walked_classes: set[int]) -> _Form | 
     return _Form(json.dumps(["callable"]), (((), _ReportKind.IDENTITY, _identity_target(cls)),))
 
 
-def _metadata_form(item: object, mask: frozenset[int] | None = None) -> _Form:
+def _metadata_form(item: object, mask: frozenset[int] | None) -> _Form:
     """Keep metadata identity reports; a depth refusal takes the object's fallback label."""
     try:
         return _identity_form(_form(item, mask=mask))

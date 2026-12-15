@@ -38,6 +38,33 @@ def result() -> str:
 with Pipeline("row7") as pipeline:
     result()
 """,
+    "row7-equal-cell-closures-frozenset": """import functools
+
+from pivot import Pipeline, stage
+
+
+def _make(n):
+    def h():
+        return n
+
+    return h
+
+
+def _collect(holders):
+    return sum(h() for h in holders)
+
+
+_BOUND = functools.partial(_collect, frozenset((_make(1), _make(1))))
+
+
+@stage
+def result() -> str:
+    return str(_BOUND())
+
+
+with Pipeline("row7") as pipeline:
+    result()
+""",
     "row7-property": """from pivot import Pipeline, stage
 
 

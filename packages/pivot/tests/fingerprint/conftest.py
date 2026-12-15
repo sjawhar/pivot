@@ -2,6 +2,7 @@
 and it checks only the shared-key modules (`test_shared_key_*.py`); a module opts in to any
 other fixture."""
 
+import inspect
 import pathlib
 import sys
 from collections.abc import Generator
@@ -74,10 +75,13 @@ def value_blind_relations(
         return
     graphs = list[tuple[tuple[object, ...], list[str], list[list[tuple[str, int]]]]]()
     build = fingerprint._relation_graph
+    signature = inspect.signature(build)
 
-    def recorded(*args: Any) -> Any:
-        graph = build(*args)
-        nodes, blind = args[0], args[4]
+    def recorded(*args: Any, **kwargs: Any) -> Any:
+        graph = build(*args, **kwargs)
+        # By name, so a renamed or reordered parameter fails here instead of hiding the check.
+        arguments = signature.bind(*args, **kwargs).arguments
+        nodes, blind = arguments["nodes"], arguments["blind"]
         if blind is not None:
             scope = (
                 fingerprint._current_stage_name.get(),

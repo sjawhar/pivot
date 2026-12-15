@@ -19,8 +19,9 @@ https://github.com/sjawhar/pivot/releases
   them. Where only state Pivot cannot read, or a copy of their values, tells those objects
   apart, the stage reruns in every new process and after every watch reload, and logs a warning
   naming the stage, the key and the two objects; a second run against one loaded pipeline is
-  cached. Each run in a new process or after a watch reload writes its lock with new bytes, and
-  `pivot verify` fails the stage and every stage downstream of it.
+  cached, except for a `Pipeline.map` instance, which reruns on every run. Each run in a new
+  process or after a watch reload writes its lock with new bytes, and `pivot verify` fails the
+  stage and every stage downstream of it.
 - Keep deferred TUI header title updates within the App and Header pump lifetimes,
   including initial callbacks during partial Header removal. A missing title
   in a live, attached Header still reports its error.

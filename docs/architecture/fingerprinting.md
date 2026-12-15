@@ -118,7 +118,9 @@ set. The tag is the lexicographically smallest full path to that holder's member
 family includes the key, using walk steps such as `g:_FIRST`, `m:method` and `ca:SCALE`. A
 loader-member tag also includes `mro:<i>`, the defining class's index on the queried loader
 class's method resolution order (MRO), to distinguish same-named bases. Sorting the records
-before hashing makes the digest independent of object addresses and process identity.
+before hashing keeps object addresses out of the digest, and the digest is the same in every
+process, except where the stage takes the per-object fallback described below: that fallback
+draws a new label at each fingerprint, so its digest differs in each new process.
 
 Equal-form set members, equal-form mapping keys, and repeated objects across ordered or anchored
 paths can lose cross-holder relationships if only per-key holder tags are hashed. Every projection
@@ -255,8 +257,9 @@ watch reload also writes its lock with new bytes, so a committed lock changes wi
 downstream stage whose inputs are unchanged stays cached. The run-cache key hashes the code manifest
 (`run_history.stage_input_hash`), whose `values:` entry changes with each drawn token, so no
 run-cache row from an earlier process or from before a watch reload restores the fallback stage,
-and each row such a run writes for it is new. `pivot pull` recovers nothing at or below the
-fallback stage: a stage that must run has no recovery, and neither has a stage downstream of it
+and each row such a run writes for it is new; within one loaded pipeline the memo keeps the label,
+so a row written there for the same inputs can restore it. `pivot pull` recovers nothing at or
+below the fallback stage: a stage that must run has no recovery, and neither has a stage downstream of it
 (`status._compute_explanations_with_upstream`). To end these costs, give the holders distinct
 names, or make what tells them apart state the walk reads, such as a scalar or a dataclass of
 scalars; the warning says the same.
