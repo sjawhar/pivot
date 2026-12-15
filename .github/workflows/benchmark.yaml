@@ -1,6 +1,6 @@
 name: Benchmark
-# A dispatch's request_id, which `legion gh` sends and finds this run by after a lost answer
-# (cybermonklabs/legion, docs/deployment.md); a run of any other start keeps GitHub's own title.
+# A dispatch's request_id, which `legion gh` sends once cybermonklabs/legion#9592 lands, and
+# finds this run by after a lost answer; a run of any other start keeps GitHub's own title.
 run-name: ${{ inputs.request_id && format('{0} · {1}', github.workflow, inputs.request_id) || '' }}
 
 # A pull request runs the benchmark only when it carries the `benchmark` label (AGENTS.md says
