@@ -274,7 +274,8 @@ def test_state_get_many_mixed(tmp_path: pathlib.Path) -> None:
 
 def test_known_file_hashes_serve_only_their_stat_and_write_nothing(tmp_path: pathlib.Path) -> None:
     """A view's known hashes answer a lookup only at the stat they were read with, the stored
-    entries answering the rest; a file rewritten since gets no hash. The view saves none."""
+    entries answering the rest; a file replaced since by one of the same size and mtime gets no
+    hash, and neither does a file rewritten since. The view saves none."""
     stored = tmp_path / "stored.txt"
     stored.write_text("stored")
     known = tmp_path / "known.txt"
@@ -288,16 +289,29 @@ def test_known_file_hashes_serve_only_their_stat_and_write_nothing(tmp_path: pat
         known_stat.st_ino,
         "known_hash",
     )
+    replacement = tmp_path / "replacement.txt"
 
     with state.StateDB(tmp_path) as db:
         db.save(stored, stored.stat(), "stored_hash")
         view = db.with_known_file_hashes([entry])
         found = view.get_many([(known, known_stat), (stored, stored.stat())])
+        replacement.write_text("KNOWN")
+        os.utime(replacement, ns=(known_stat.st_atime_ns, known_stat.st_mtime_ns))
+        os.replace(replacement, known)
+        replaced_stat = known.stat()
+        replaced = view.get(known, replaced_stat)
         known.write_text("rewritten since it was read")
         rewritten = view.get(known, known.stat())
         saved = db.get(known, known_stat)
 
     assert found == {known: "known_hash", stored: "stored_hash"}
+    assert (replaced_stat.st_size, replaced_stat.st_mtime_ns, replaced_stat.st_dev) == (
+        known_stat.st_size,
+        known_stat.st_mtime_ns,
+        known_stat.st_dev,
+    ), "the replacement has the size and mtime the hash was read with"
+    assert replaced_stat.st_ino != known_stat.st_ino, "the replacement is a new inode"
+    assert replaced is None, "a known hash serves only the inode it was read from"
     assert rewritten is None, "a known hash serves only the stat it was read with"
     assert saved is None, "the view wrote nothing"
 

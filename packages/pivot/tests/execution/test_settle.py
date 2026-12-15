@@ -19,7 +19,7 @@ import pytest
 from pivot import config, exceptions, run_history, skip
 from pivot.executor import settle, worker
 from pivot.remote import run_cache
-from pivot.storage import artifact_lock, naming, state
+from pivot.storage import artifact_lock, cache, naming, state
 from pivot.types import OutputMessage, StageResult, StageStatus
 from tests import helpers
 
@@ -62,6 +62,7 @@ def _helper_settle(
     *,
     remote: run_cache.RemoteRef | None = None,
     unreachable: threading.Event | None = None,
+    on_lock_status: artifact_lock.StatusCallback | None = None,
     on_decided: Callable[[skip.Decision], None] | None = None,
 ) -> settle.Settled:
     return settle.settle_stage(
@@ -70,14 +71,36 @@ def _helper_settle(
         cache_dir,
         remote=remote,
         remote_unreachable=threading.Event() if unreachable is None else unreachable,
+        on_lock_status=on_lock_status,
         on_decided=on_decided,
     )
 
 
 def _helper_settle_into(
-    settled: list[settle.Settled], info: worker.WorkerStageInfo, cache_dir: pathlib.Path
+    settled: list[settle.Settled],
+    ended: threading.Event,
+    info: worker.WorkerStageInfo,
+    cache_dir: pathlib.Path,
+    on_lock_status: artifact_lock.StatusCallback,
 ) -> None:
-    settled.append(_helper_settle(info, cache_dir))
+    """``_helper_settle`` into ``settled``, then set ``ended``, also when it raises."""
+    try:
+        settled.append(_helper_settle(info, cache_dir, on_lock_status=on_lock_status))
+    finally:
+        ended.set()
+
+
+def _helper_note_wait(
+    waits: list[tuple[str, artifact_lock.LockMode]],
+    waited: threading.Event,
+    key: str,
+    mode: artifact_lock.LockMode,
+    _elapsed: float,
+) -> None:
+    """An ``on_lock_status`` that notes the key and mode of each lock not free yet in ``waits``
+    and sets ``waited``."""
+    waits.append((key, mode))
+    waited.set()
 
 
 def _helper_decided(result: StageResult) -> tuple[str, str | None]:
@@ -149,9 +172,9 @@ def test_settle_restores_a_hand_edited_output_under_write_locks(
     output_queue: mp.Queue[OutputMessage],
 ) -> None:
     """An output edited by hand is restored from the cache, under WRITE on it, never under the
-    READ the decision takes: while another process reads the output, the restore waits and the
-    edit stays. Once that reader lets go, the output is restored, the stage is cached, and
-    nothing stays held."""
+    READ the decision takes: while another process reads the output, the settle waits for WRITE
+    on it, and on nothing else, and the edit stays. Once that reader lets go, the output is
+    restored, the stage is cached, and nothing stays held."""
     info = _helper_info(project, worker_env)
     _helper_ran(info, worker_env, output_queue)
     output = helpers.worker_output_path(project)
@@ -161,16 +184,28 @@ def test_settle_restores_a_hand_edited_output_under_write_locks(
         [artifact_lock.LockRequest(key=helpers.WORKER_STAGE, mode=artifact_lock.LockMode.READ)]
     )
     settled = list[settle.Settled]()
+    waits = list[tuple[str, artifact_lock.LockMode]]()
+    # Set at the settle's first wait for a lock, or at its end where it waits for none
+    progressed = threading.Event()
     settling = threading.Thread(
-        target=functools.partial(_helper_settle_into, settled, info, worker_env), daemon=True
+        target=functools.partial(
+            _helper_settle_into,
+            settled,
+            progressed,
+            info,
+            worker_env,
+            functools.partial(_helper_note_wait, waits, progressed),
+        ),
+        daemon=True,
     )
 
     with reader:
         settling.start()
-        settling.join(timeout=1)
-        assert (settling.is_alive(), output.read_text()) == (True, "EDITED"), settled
+        assert progressed.wait(timeout=30), "the settle neither waited for a lock nor ended"
+        while_read = (set(waits), output.read_text(), list(settled))
     settling.join(timeout=30)
 
+    assert while_read == ({(helpers.WORKER_STAGE, artifact_lock.LockMode.WRITE)}, "EDITED", [])
     assert not settling.is_alive(), "the restore never took WRITE on the output"
     (only,) = settled
     assert only.result is not None, only
@@ -341,9 +376,14 @@ def test_settle_fails_a_stage_whose_restore_finds_nothing_twice(
     restore each time. The settle decides once more after the first restore, then raises an
     error that names the stage and the outcome. Every decision the caller is told before the
     error is the stage's run_cache decision, with the run key of the row's run, so the caller
-    holds the one the failed restore came after. The output and the lock stay as they were, and
-    no artifact lock stays held."""
+    holds the one the failed restore came after. The settle saves the hash its decisions read of
+    the dependency, which no result carries. The output and the lock stay as they were, and no
+    artifact lock stays held."""
     restored_key, replaced_key = _helper_revisited(project, worker_env, output_queue)
+    info = _helper_info(project, worker_env)
+    raw = project / "raw.txt"
+    with state.StateDB(info["state_dir"], readonly=True) as state_db:
+        assert state_db.get(raw, raw.stat()) is None, "no run saved raw.txt's hash at its stat"
     restores = list[run_history.RunCacheEntry]()
     mocker.patch.object(
         worker,
@@ -353,7 +393,7 @@ def test_settle_fails_a_stage_whose_restore_finds_nothing_twice(
     decided = list[skip.Decision]()
 
     with pytest.raises(exceptions.CacheRestoreError) as raised:
-        _helper_settle(_helper_info(project, worker_env), worker_env, on_decided=decided.append)
+        _helper_settle(info, worker_env, on_decided=decided.append)
 
     assert str(raised.value) == (
         f"Stage '{helpers.WORKER_STAGE}': its run_cache decision failed to apply twice; what it "
@@ -364,6 +404,8 @@ def test_settle_fails_a_stage_whose_restore_finds_nothing_twice(
         for decision in decided
     } == {(helpers.WORKER_STAGE, "run_cache", restored_key)}
     assert (len(restores), restores[0] == restores[-1]) == (2, True), restores
+    with state.StateDB(info["state_dir"], readonly=True) as state_db:
+        assert state_db.get(raw, raw.stat()) == cache.hash_file(raw)[0]
     assert _helper_seen(project) == _Seen("V2", replaced_key)
     assert _helper_output_free(project), "the settle left an artifact lock held"
 

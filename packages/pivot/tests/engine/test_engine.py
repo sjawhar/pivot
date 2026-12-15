@@ -3949,6 +3949,47 @@ async def test_a_one_shot_pool_refusal_is_raised_once_after_the_settles_finish(
     assert (settling, resources_free, submit.call_count) == (set(), True, 0)
 
 
+async def _helper_refuse_the_start() -> None:
+    """A pool start refused as ``admission.refuse_hidden_dependencies`` refuses it."""
+    raise exceptions.HiddenDependencyError(_HELPER_HIDDEN)
+
+
+@pytest.mark.anyio
+async def test_a_one_shot_run_saves_at_its_end_the_hashes_a_settle_read_for_a_stage_never_run(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
+) -> None:
+    """scale's real settle reads raw.json's hash and sends scale to run, and the pool's start is
+    refused: scale never runs, so no completion of it saves that hash. The run's end saves it in
+    scale's state database, which held one before the run, at the stat raw.json has."""
+    pipeline = _helper_watch_pipeline(tmp_path, monkeypatch)
+    raw = tmp_path / "data" / "raw" / "raw.json"
+    state_dir = tmp_path / ".pivot"
+    with state_mod.StateDB(state_dir) as state_db:
+        assert state_db.get(raw, raw.stat()) is None, "raw.json's hash was saved before the run"
+    settles = mocker.spy(settle, "settle_stage")
+    pool = _HelperRunPool(on_start=_helper_refuse_the_start)
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+
+    async with Engine(pipeline=pipeline) as engine:
+        events = _HelperEvents(engine)
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                with pytest.raises(exceptions.HiddenDependencyError):
+                    await _helper_orchestrate(engine, tmp_path, on_error=OnError.FAIL)
+                await events.close()
+
+    (settled,) = settles.spy_return_list
+    assert (
+        settled.decision.explanation["stage_name"],
+        settled.decision.outcome,
+        settled.result,
+    ) == ("watch/_helper_watch_scale", "run", None)
+    assert (pool.starts, pool.submitted, events.completed()) == (1, [], [])
+    with state_mod.StateDB(state_dir, readonly=True) as state_db:
+        assert state_db.get(raw, raw.stat()) == cache.hash_file(raw)[0]
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("late", ["late_cached", "late_run"])
 async def test_a_late_result_of_a_finished_stage_only_releases_its_handle(
