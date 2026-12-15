@@ -331,18 +331,23 @@ from pivot import api
 root = pathlib.Path(sys.argv[1])
 with api.project_scope(root), pytest.MonkeyPatch.context() as patch:
     order = source_races.Route(root, "order", "project").load(patch)
-    patch.setattr(order, "METAS", [random.Random(1), random.SystemRandom()])
     held_route = source_races.Route(root, "held", "project")
-    left, right = held_route.load(patch), held_route.load(patch)
-    patch.setattr(left.marker, "__defaults__", (1,))
-    patch.setattr(right.marker, "__defaults__", (2,))
     module = source_races.Route(root, "pipeline", "project").load(patch)
-    bound = functools.partial(module._helper_collect, {left.read, right.read})
-    patch.setattr(module, "_BOUND", bound)
     info = module.pipeline.get_stage("probe/result")
-    assert info["func"]() == "5", info["func"]()
-    manifest = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
-    print(json.dumps(manifest, sort_keys=True, separators=(",", ":")))
+    manifests = []
+    # The first pair of holders stays alive, so the second pair's unread objects sit at other
+    # addresses: a label drawn from an address would differ between the two fingerprints.
+    kept = []
+    for _ in range(2):
+        patch.setattr(order, "METAS", [random.Random(1), random.SystemRandom()])
+        left, right = held_route.load(patch), held_route.load(patch)
+        kept.append((left, right))
+        patch.setattr(left.marker, "__defaults__", (1,))
+        patch.setattr(right.marker, "__defaults__", (2,))
+        patch.setattr(module, "_BOUND", functools.partial(module._helper_collect, {left.read, right.read}))
+        assert info["func"]() == "5", info["func"]()
+        manifests.append(api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest)
+    print(json.dumps(manifests, sort_keys=True, separators=(",", ":")))
 """
 
 
@@ -742,7 +747,8 @@ def test_unread_state_without_symmetry_is_cached_in_a_fresh_process(
 ) -> None:
     """Holders that only the types of their unread state tell apart (a `random.Random` and a
     `random.SystemRandom`, which no row reads) take no fallback: that state's label is its kind
-    and class, never its address, so two fresh processes write the same manifest bytes."""
+    and class, never its address, so a second fingerprint with new unread objects at other
+    addresses, and two fresh processes, write the same manifest bytes."""
     source_races.Route(same_stat_project, "order", "project").write(routes._METADATA_ORDER_SOURCE)
     source_races.Route(same_stat_project, "held", "project").write(_TYPED_HELD_SOURCE)
     source_races.Route(same_stat_project, "pipeline", "project").write(routes._PIPELINE_SOURCE)
@@ -751,7 +757,9 @@ def test_unread_state_without_symmetry_is_cached_in_a_fresh_process(
     ]
     for result in results:
         assert routes._FALLBACK not in result.stderr, result.stderr
-        assert routes._VALUE_KEY in json.loads(result.stdout), result.stdout
+        first, second = json.loads(result.stdout)
+        assert routes._VALUE_KEY in first, result.stdout
+        assert first == second, "New unread objects of the same types must keep the manifest"
     assert results[0].stdout == results[1].stdout, (
         "Unread state with no symmetry must keep complete manifest bytes across processes"
     )
