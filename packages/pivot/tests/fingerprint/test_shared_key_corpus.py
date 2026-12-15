@@ -47,13 +47,19 @@ def test_corpus_manifests_agree_cold_warm_and_replayed(
         json.loads(_helper_command(root, home, "twice", str(root))),
     )
     cold, warm, replay = captures
-    assert sorted(cold) == expected[project]
-    assert warm == cold
-    assert replay == cold
+    declared = {
+        stage: shared_key_corpus.R2_EXCLUDED[f"{project}/{stage}"][0]
+        for stage in cold
+        if f"{project}/{stage}" in shared_key_corpus.R2_EXCLUDED
+    }
+    assert sorted(cold) == sorted(warm) == sorted(replay) == expected[project]
+    for stage in set(cold) - set(declared):
+        assert warm[stage] == cold[stage], stage
+        assert replay[stage] == cold[stage], stage
     assert sorted(twice) == expected[project]
     for stage, manifests in twice.items():
         assert len(manifests) == 3, stage
-        assert all(manifest == cold[stage] for manifest in manifests), stage
+        assert stage in declared or all(manifest == cold[stage] for manifest in manifests), stage
     expected_owners = dict[str, str]()
     owner_objects = (
         shared_key_corpus.OWNER_OBJECTS[project]
@@ -76,5 +82,8 @@ def test_corpus_manifests_agree_cold_warm_and_replayed(
             if key.startswith("owner:")
         }
         assert owners == expected_owners
-        for manifest in capture.values():
-            assert not any(key.startswith("values:") or ":values:" in key for key in manifest)
+        for stage, manifest in capture.items():
+            if stage in declared:
+                assert f"values:{declared[stage]}" in manifest, stage
+            else:
+                assert not any(key.startswith("values:") or ":values:" in key for key in manifest)

@@ -1,0 +1,283 @@
+from __future__ import annotations
+
+import functools
+import typing
+
+import pytest
+from tests import helpers
+from tests.fingerprint import test_shared_key_hint_routes as routes
+
+if typing.TYPE_CHECKING:
+    import pathlib
+    from collections.abc import Callable
+
+# A swap keeps each file's size, so bytecode written in the same second would still match the
+# swapped source and run the old values.
+_ENV = {"PYTHONDONTWRITEBYTECODE": "1"}
+# Each load of `held` takes its value and tag from `order`. Only the tag, a function attribute
+# no walk reads, tells the loads apart, and `_helper_weighted` weights each reader's value by it,
+# so the stage's output shows which load holds which value. The swap edits `order.py`, which no
+# stage reads.
+_HELD_SOURCE = """import order
+
+VALUE, TAG = order.VALUES.pop(0)
+
+
+def read():
+    return VALUE
+
+
+read.tag = TAG
+"""
+_LOADS_HEAD = """import functools
+import sys
+
+from pivot import Pipeline, stage
+
+import held as H0
+
+del sys.modules["held"]
+import held as H1
+
+
+def _helper_weighted(reader):
+    return reader() * (1 if reader.tag == "left" else 2)
+"""
+_STAGE_TAIL = """
+
+@stage
+def result() -> str:
+    return str({output})
+
+
+with Pipeline("probe") as pipeline:
+    result()
+"""
+_COLLECT = """
+
+def _helper_collect(entries):
+    pairs = entries.items() if type(entries) is dict else entries
+    return sum(_helper_weighted(reader) for _, reader in pairs)
+
+
+_BOUND = functools.partial(_helper_collect, {container})
+"""
+_COMPUTED_KEY_PIPELINE = (
+    _LOADS_HEAD
+    + _COLLECT.format(container="{H0.VALUE * 10: H0.read, H1.VALUE * 10: H1.read}")
+    + _STAGE_TAIL.format(output="_BOUND()")
+)
+_COMPUTED_NAME_PIPELINE = (
+    _LOADS_HEAD
+    + """
+
+class Registry:
+    pass
+
+
+setattr(Registry, f"h{H0.VALUE * 10}", H0.read)
+setattr(Registry, f"h{H1.VALUE * 10}", H1.read)
+"""
+    + _STAGE_TAIL.format(
+        output="_helper_weighted(Registry.h10) + 10 * _helper_weighted(Registry.h20)"
+    )
+)
+_INDEX_PIPELINE = (
+    _LOADS_HEAD
+    + """
+
+def _helper_slots(slots):
+    return _helper_weighted(slots[1]) + 10 * _helper_weighted(slots[2])
+
+
+slots = [None] * 3
+slots[H0.VALUE] = H0.read
+slots[H1.VALUE] = H1.read
+_BOUND = functools.partial(_helper_slots, slots)
+"""
+    + _STAGE_TAIL.format(output="_BOUND()")
+)
+_SET_PIPELINE = (
+    _LOADS_HEAD
+    + _COLLECT.format(
+        container=(
+            "frozenset(((frozenset({1, H0.VALUE}), H0.read), (frozenset({1, H1.VALUE}), H1.read)))"
+        )
+    )
+    + _STAGE_TAIL.format(output="_BOUND()")
+)
+_SWAP = ((1, 2), (2, 1))
+_LIMIT = "Named limit placed on BET-1969: the swap leaves the stage cached with the old output"
+
+
+def _helper_loads_project(pipeline: str, values: tuple[int, int]) -> dict[str, str]:
+    """The files of a project whose `pipeline` loads `held` twice, `order` giving the first load
+    (tag `left`) the first of `values` and the second (tag `right`) the second."""
+    first, second = values
+    return {
+        "order.py": f'VALUES = [({first}, "left"), ({second}, "right")]\n',
+        "held.py": _HELD_SOURCE,
+        "pipeline.py": pipeline,
+    }
+
+
+def _helper_holders_project(
+    collect: str, container: str, values: tuple[int, int]
+) -> dict[str, str]:
+    """A one-file project whose two `_helper` definitions hold `values` as their defaults, told
+    apart only by a `tag` no walk reads; `collect` reads them from `container`."""
+    return {
+        "pipeline.py": routes._helper_holders_source("default-literal", values, collect, container)
+    }
+
+
+def _helper_pivot(root: pathlib.Path, home: pathlib.Path, *args: str) -> None:
+    """Run `pivot` with `args`. A nonzero exit, such as a refusal by BET-1969, fails the test
+    through `pytest.fail`, which an expected `AssertionError` does not cover."""
+    ran = helpers.run_pivot(root, home, *args, extra_env=_ENV)
+    if ran.returncode != 0:
+        pytest.fail(f"`pivot {' '.join(args)}` exited {ran.returncode}:\n{ran.stdout}{ran.stderr}")
+
+
+def _helper_write(root: pathlib.Path, files: dict[str, str]) -> None:
+    for name, text in files.items():
+        (root / name).write_text(text)
+
+
+def _helper_cached_and_forced(
+    tmp_path: pathlib.Path,
+    project: Callable[[tuple[int, int]], dict[str, str]],
+    swap: tuple[tuple[int, int], tuple[int, int]],
+    outputs: dict[tuple[int, int], str],
+) -> tuple[str, str]:
+    """In a new CLI project, run `pivot repro` on `project`'s files for the first values of
+    `swap`, then on those for the second, keeping the output that run leaves, then
+    `pivot repro --force`; return the kept output and the forced one. The first run must write
+    `outputs`' output for the first values, and the forced run the one for the second, or the
+    test fails through `pytest.fail`: a fixture whose output does not change with the swap proves
+    nothing."""
+    before, after = swap
+    root = tmp_path / "project"
+    root.mkdir()
+    home = tmp_path / "home"
+    initialized = helpers.run_cli(root, home, "git", "init", "-q")
+    if initialized.returncode != 0:
+        pytest.fail(f"`git init` exited {initialized.returncode}:\n{initialized.stderr}")
+    _helper_pivot(root, home, "init")
+    _helper_pivot(root, home, "config", "set", "core.max_workers", "1")
+    output = root / "data" / "probe" / "result.txt"
+
+    _helper_write(root, project(before))
+    _helper_pivot(root, home, "repro")
+    if (first := output.read_text()) != outputs[before]:
+        pytest.fail(f"The first run must write {outputs[before]!r}, not {first!r}")
+    _helper_write(root, project(after))
+    _helper_pivot(root, home, "repro")
+    cached = output.read_text()
+    _helper_pivot(root, home, "repro", "--force")
+    if (forced := output.read_text()) != outputs[after]:
+        pytest.fail(f"The forced run after the swap must write {outputs[after]!r}, not {forced!r}")
+    return cached, forced
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_LIMIT)
+@pytest.mark.parametrize(
+    ("project", "outputs"),
+    [
+        pytest.param(
+            functools.partial(_helper_loads_project, _COMPUTED_KEY_PIPELINE),
+            {(1, 2): "5", (2, 1): "4"},
+            id="module-value",
+        ),
+        pytest.param(
+            functools.partial(
+                _helper_holders_project, "_helper_keyed", "{_H0() * 10: _H0, _H1() * 10: _H1}"
+            ),
+            {(1, 2): "90", (2, 1): "60"},
+            id="default",
+        ),
+    ],
+)
+def test_a_swap_of_values_under_dict_keys_computed_from_them_reruns_the_stage(
+    tmp_path: pathlib.Path,
+    project: Callable[[tuple[int, int]], dict[str, str]],
+    outputs: dict[tuple[int, int], str],
+) -> None:
+    """A named limit, decision 3 (dispatch://BET-36/comment/737ee864-d974-4fea-8953-08947e969d21),
+    placed on BET-1969 (dispatch://BET-1969): a dict key computed from the value of the holder it
+    reaches, `{h.VALUE * 10: h.read}` for two loads of one module or `{_H0() * 10: _H0}` for two
+    `_helper` defaults, equals no observation, so the value-blind graph does not mask it as a copy,
+    and it moves with the value. A source swap of the values leaves the manifest as it was, so
+    `pivot repro` keeps the old output while `pivot repro --force` writes the new one: the last
+    assertion fails until BET-1969 sees the read."""
+    cached, forced = _helper_cached_and_forced(tmp_path, project, _SWAP, outputs)
+    assert cached == forced, "The swap must rerun the stage: the cached output is the old one"
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_LIMIT)
+def test_a_swap_of_values_under_crossed_dict_keys_computed_from_them_reruns_the_stage(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A named limit, decision 3 (dispatch://BET-36/comment/737ee864-d974-4fea-8953-08947e969d21),
+    placed on BET-1969 (dispatch://BET-1969): a dict key computed from the other holder's value,
+    `{_H1() * 10: _H0, _H0() * 10: _H1}` for two `_helper` defaults, equals no observation, so the
+    value-blind graph does not mask it as a copy. A source swap of the defaults leaves the
+    manifest as it was, so `pivot repro` keeps the old output while `pivot repro --force` writes
+    the new one: the last assertion fails until BET-1969 sees the read."""
+    project = functools.partial(
+        _helper_holders_project, "_helper_valued", "{_H1() * 10: _H0, _H0() * 10: _H1}"
+    )
+    cached, forced = _helper_cached_and_forced(tmp_path, project, _SWAP, {(1, 2): "5", (2, 1): "4"})
+    assert cached == forced, "The swap must rerun the stage: the cached output is the old one"
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_LIMIT)
+def test_a_swap_of_values_under_attribute_names_computed_from_them_reruns_the_stage(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A named limit, decision 3 (dispatch://BET-36/comment/737ee864-d974-4fea-8953-08947e969d21),
+    placed on BET-1969 (dispatch://BET-1969): a class attribute named from the value of the holder
+    it holds, `setattr(Registry, f"h{h.VALUE * 10}", h.read)` read as `Registry.h10`, equals no
+    observation, so the value-blind graph does not mask it as a copy, and it moves with the value.
+    A source swap of the values leaves the manifest as it was, so `pivot repro` keeps the old
+    output while `pivot repro --force` writes the new one: the last assertion fails until
+    BET-1969 sees the read."""
+    project = functools.partial(_helper_loads_project, _COMPUTED_NAME_PIPELINE)
+    cached, forced = _helper_cached_and_forced(
+        tmp_path, project, _SWAP, {(1, 2): "41", (2, 1): "22"}
+    )
+    assert cached == forced, "The swap must rerun the stage: the cached output is the old one"
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_LIMIT)
+def test_a_swap_of_values_under_indexes_set_from_them_reruns_the_stage(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A named limit, decision 3 (dispatch://BET-36/comment/737ee864-d974-4fea-8953-08947e969d21),
+    placed on BET-1969 (dispatch://BET-1969): an index set from the value of the holder it holds,
+    `slots[h.VALUE] = h.read` read as `slots[1]`, is never masked, because masking an index equal
+    to its holder's value would rerun every tuple of holders whose values equal their positions.
+    The index moves with the value, and a source swap of the values leaves the manifest as it was,
+    so `pivot repro` keeps the old output while `pivot repro --force` writes the new one: the last
+    assertion fails until BET-1969 sees the read."""
+    project = functools.partial(_helper_loads_project, _INDEX_PIPELINE)
+    cached, forced = _helper_cached_and_forced(
+        tmp_path, project, _SWAP, {(1, 2): "41", (2, 1): "22"}
+    )
+    assert cached == forced, "The swap must rerun the stage: the cached output is the old one"
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_LIMIT)
+def test_a_swap_of_values_in_sets_built_from_them_reruns_the_stage(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A named limit, decision 3 (dispatch://BET-36/comment/737ee864-d974-4fea-8953-08947e969d21),
+    placed on BET-1969 (dispatch://BET-1969): two holders with the values 1 and 2, each held with
+    its own `frozenset({1, h.VALUE})`. The set built at load time has one member where the value
+    is 1, so its size tells the holders apart even once every scalar in it is masked, and it moves
+    with the value. A source swap of the values leaves the manifest as it was, so `pivot repro`
+    keeps the old output while `pivot repro --force` writes the new one: the last assertion fails
+    until BET-1969 sees the read."""
+    project = functools.partial(_helper_loads_project, _SET_PIPELINE)
+    cached, forced = _helper_cached_and_forced(tmp_path, project, _SWAP, {(1, 2): "5", (2, 1): "4"})
+    assert cached == forced, "The swap must rerun the stage: the cached output is the old one"

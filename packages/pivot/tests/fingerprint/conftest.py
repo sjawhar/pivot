@@ -59,9 +59,13 @@ def value_blind_relations(
 ) -> Generator[None]:
     """In a shared-key module, every value-blind relation graph one test builds for one stage,
     root, set of eligible keys and count of their owners has one canonical certificate: a swap of
-    eligible values changes nothing that graph sees, or the orbit check that reads it misses a
-    symmetry the swap breaks (`fingerprint._relation_graph`). The certificates are computed after
-    the test, so a test that counts the relation search's calls counts only its own."""
+    eligible values, at run time or by a source edit of each holder's own expression that writes
+    it (a literal or a name, as the source-swap tests make), changes nothing that graph sees, or
+    the orbit check that reads it misses a symmetry the swap breaks (`fingerprint._relation_graph`).
+    The certificates are computed after the test, so a test that counts the relation search's calls
+    counts only its own. It reads private `fingerprint` functions, against
+    `docs/contributing/testing.md`, because no public surface shows the value-blind graph this
+    check is about."""
     if (
         not request.path.name.startswith("test_shared_key_")
         or "rewired_relations" in request.fixturenames

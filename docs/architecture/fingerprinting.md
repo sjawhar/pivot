@@ -165,53 +165,101 @@ field positions (`an:<field>/…/m:<index>`). Pydantic fields also retain `Field
 also labelled by their readable slots, except the default and default factory, which the class's
 field bindings read already, and the private slots, which can hold the default too: so a field's
 `metadata`, `description` or `serialization_alias` tells holders apart. The metadata uses the
-value's existing form text and identity reports. Resolving function hints with
-`include_extras=True` uses a separate cache: ordinary hint classes, library-module entries,
-`hc:`/`fc:` indices and replay tokens stay unchanged. The read runs only inside a relation
+value's existing form text and identity reports. Function hints with `include_extras=True` are
+resolved on each read and kept by no cache: such a hint can hold a `type` alias whose function's
+globals hold the hinted function, so a cache keyed by that function would keep its module alive
+after a re-import. Ordinary hint classes, library-module entries, `hc:`/`fc:` indices and replay
+tokens stay unchanged. The read runs only inside a relation
 digest, never for a projection without an eligible key or the singleton shortcut, and adds
 nothing to the stage's source evidence, so it writes no ordinary entry such as
-`unreadable-source:`. The annotation walk asks `typing.get_origin` only about a typing
-construct, decided by the module of its real type, so no `__class__` property of a user object
-runs. A type alias's value (`type Alias = …`) is never evaluated, as that runs user code.
+`unreadable-source:`. The annotation walk, ordinary hint walks included, asks
+`typing.get_origin` only about a typing construct (a type from `typing`, `types`,
+`typing_extensions` or `collections.abc`), decided by the module of its real type, so no
+`__class__` property of a user object runs. A type alias's value (`type Alias = …`) is never
+evaluated, as that runs user code.
 
-An unreadable part of a metadata or existing identity form cannot distinguish two holders by
-its type-only text. Such a part instead gets an id-based fallback label, as user code whose
-source cannot be read does. The warning says “Using non-deterministic fallback — this stage
-will re-run every time.” Labels distinguish different unread objects within one process and
-change between processes; no new stage refusal is added. This applies to any unread part in
-the eligible projection, even if another path already distinguishes its holders, so it can
-force additional reruns. Readable metadata and identity forms remain portable. A slot descriptor
-or a pydantic private attribute is labelled by the state its existing reader reads. A Pivot
-loader whose class defines `__call__` is labelled by its class when the walk holds that class's
-node, which walks `__call__`; its fields are already in its form. Only a callable loader whose
-class no node walks takes the fallback for its `__call__`; any other unread part of a loader
-still does. A helper declared `@fingerprint_by_name` keeps its declared
-module-and-name equivalence and does not take this fallback; see
+An unreadable part of a metadata or existing identity form gets the label `_form` already writes
+for it, its kind and type (`["opaque", <type>]`, `["hooked", <class>]`, `["mark", <type>]`, or
+the too-deep marker), so two unread parts of one type look alike and the check below decides
+whether their holders need the fallback; no unread part gets a label of its own, and no new stage
+refusal is added. Readable metadata and identity forms remain portable. A slot descriptor or a
+pydantic private attribute is labelled by the state its existing reader reads. A Pivot loader
+whose class defines `__call__` is labelled by its class when the walk holds that class's node,
+which walks `__call__`; its fields are already in its form. A helper declared
+`@fingerprint_by_name` keeps its declared module-and-name equivalence; see
 [the declaration's contract](../concepts/fingerprinting.md#pivotfingerprint_by_name).
+
+Keys can also follow the values themselves, and then no key has two holders. A set member's rank
+orders the members' texts, a dict key's text is the key's form, and a class's `<name>@<digest>`
+key hashes the class's namespace, so where same-code holders differ only in their observations
+(closures of one `make(value)` in a set, each holding its cell), each holder's keys move with its
+value. Where only state the walk does not read tells such holders apart, a swap of their values
+leaves the manifest as it was. Labels that load-time code computes from a shared-key value and
+that equal no value are the same limit: a computed key (`{h.VALUE * 10: h.read}`), a computed
+name, an index set from a value (`slots[h.VALUE] = h`) and a set built from a value
+(`frozenset({1, h.VALUE})`). Tests record each of them: a stage reads only what it declares, and
+state the walk does not read is not such a read.
 
 A swap of eligible values between holders that only unread state tells apart leaves the exact
 relation graph isomorphic, so its digest would not change. The relation digest therefore also
 builds a value-blind graph, which masks every eligible key's values and their copies: every
 recorded value in holder records, as another key's value can hash a form that holds an eligible
-one, and the eligible values in node entries; a walk path's member ranks and dict key texts, with
-each member reaching a member vertex of its own so that what one member reaches stays together;
-each owner of an eligible key inside a form, which is written as a label without its state; a
-key's digest of a class's state (`<name>@<digest>`), in node entries and code contributions alike,
-and the code digest of a class with no source, as both hash the class's namespace; every edge
-below an eligible binding's path, as everything there is that binding's value; and, on the nodes
-of such a value and what they reach, the plain `<name>` key and the identity form, as whether a
-module holds a value class by its name moves with the value. A label stays unmasked only if it
-cannot change when only eligible values change, with code and source held fixed: a copy left
-unmasked would make the value-blind graph less symmetric than the swap, and the swap would stay
-stale. When an automorphism of the value-blind graph maps a holder onto a holder with another
-complete record, every holder is labelled by its object, with the same warning, and the stage
-reruns every time.
+one, and the eligible values in node entries; a holder's own code digest, without the source
+expression that writes each of its eligible observations (a parameter default, a class
+statement's assignment, an `lru_cache` decorator's arguments), as a source edit moves a value with
+its expression, while body constants, other source and every other node's code stay whole; a
+walk path's set ranks and dict key texts, and the keys they render, each written as its twin:
+the rank among the members' texts, and the key's text, with each owner of an eligible key written
+as a label without its state and each part, at any depth and scalar or not, whose text equals any
+eligible observation masked as a copy, so a key copied from a holder's value, whole or inside a
+tuple, is masked and a literal key that equals no observation stays, with each member reaching a
+member vertex of its own so that what one member reaches stays together; every name or attribute
+step label whose text equals any eligible observation, and the keys it renders, so a name set
+from a holder's value at load (`setattr(Registry, h.NAME, h)`) is masked (an index is never
+masked, as a tuple whose holders' values equal their positions would otherwise rerun every
+time); each owner of an eligible key inside a form, which is written as a label without its
+state, and each part of any other form the graph writes, an ambiguous dict entry's key and value
+and a metadata or identity form among them, whose text equals an eligible observation; a key's
+digest of a class's state (`<name>@<digest>`), in node entries and code contributions alike, and
+the code digest of a class with no source, as both hash the class's namespace; every edge below
+an eligible binding's path, as everything there is that binding's value; and, on the nodes of
+such a value and what they reach, the plain `<name>` key and the identity form, as whether a
+module holds a value class by its name moves with the value. The copy mask follows label texts
+and the set of eligible observations alone, whichever holder a label reaches: a swap leaves that
+set as it was, so a copy that moves with its value, also one that copies another holder's value,
+is masked before and after it. Pivot cannot tell a literal from a copy, so a literal label equal
+to any eligible observation is masked too: where that leaves the holders symmetric, the stage
+takes the fallback, as `{1: h1.read, 2: h2.read}` with values 1 and 2 does, and `None`,
+booleans, 0 and 1 collide most often. A label stays unmasked only if it cannot change when only
+eligible values change, at run time or by a source edit of a holder's own value-writing
+expression: a copy left unmasked would make the value-blind graph less symmetric than the swap,
+and the swap would stay stale. When an automorphism of the value-blind graph maps a holder onto a
+holder with another complete record, the stage takes the per-object fallback, with one warning per
+fingerprint that names the stage, the shared key and the two holders the check found: every binding
+owner the projection reaches is labelled by a token drawn from `os.urandom` for this fingerprint and
+by its order of first visit in the walk. Nothing outlives the fingerprint, so no label can pass to
+another object after a re-import, and Pivot keeps no reference to a labelled holder. The stage
+reruns wherever it is fingerprinted again: in each fresh process, after each watch reload, and on
+each call of a path outside `Pipeline.ensure_fingerprint`'s memo, which are
+`pivot.api.stage_fingerprint` and direct calls of `fingerprint.get_stage_fingerprint` and
+`get_stage_fingerprint_cached`. Status, commit, the run, the engine's reload, the stage queries and
+the executor read the memo, so within one loaded pipeline they read one label and a second run is
+cached. A fallback stage's manifest holds a `values:` entry, so the manifest cache never stores or
+replays it (`_has_values_entries`). `pivot verify` fingerprints in a fresh process, so it fails
+the fallback stage and every stage downstream of it ("Upstream stale"): a CI step that runs
+`pivot verify` fails on every run, and running `pivot repro` and committing the locks does not
+help. The fallback stage's run in each fresh process and after each watch reload also writes its
+lock with new bytes, so a committed lock changes with each such run; a downstream stage whose
+inputs are unchanged stays cached.
 Only holders of one refined colour can share an orbit, and two of them do exactly when the
 graph's canonical certificate with one of them individualized equals that with the other, which
 also finds a rotation that no swap of two holders shows. The check stops at the first such pair.
-A stage whose holders differ only in their values, such as same-code readers in a set that
-`sum(reader() for reader in readers)` adds up, therefore reruns every time, even where its output
-cannot depend on which holder holds which value.
+A stage whose holders share a key and differ only in their values therefore reruns at every new
+fingerprint, even where its output cannot depend on which holder holds which value: same-code
+readers in a set that `sum(reader() for reader in readers)` adds up, and same-code readers under
+dict keys or set ranks that copy their values. Holders that a body constant or two string dict keys
+tell apart take no fallback. The value-blind graph, the holders' code digests without their
+expressions and the orbit search run only for an eligible projection.
 
 Classes named only in metadata receive relation labels, not a new ordinary code walk.
 
@@ -1629,6 +1677,8 @@ process = eval("lambda x: x + 1")  # No source: hashed by its code object
 A lambda without accessible source is hashed by its code object: `marshal` of `__code__` with the source path removed, so bytecode and constants (`x + 1` against `x + 100`) count. The hash is the same in every interpreter session. Only a callable with neither source nor `__code__` is hashed by its `id()`, which differs between sessions; Pivot logs a warning for a user callable hashed that way.
 
 **Workaround:** Prefer named functions, whose AST hash ignores formatting and comments.
+
+A stage that takes the per-object fallback of [Shared value keys](#shared-value-keys) also reruns in every session, on purpose: its label is drawn at each fingerprint, so it reruns in each fresh process and after each watch reload, and is cached only on a second run against one loaded pipeline. `pivot verify` fails it and every stage downstream of it ("Upstream stale"), so a CI step that runs `pivot verify` fails on every run, and its run in each fresh process and after each watch reload writes its lock with new bytes, so a committed lock changes with each such run. Pivot logs a warning naming the stage, the shared key and two holders.
 
 ### Dynamic Patterns
 

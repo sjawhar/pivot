@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import cmath
 import functools
+import logging
 import math
 import os
 import pathlib
 import subprocess
 import sys
+import typing
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -20,8 +22,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
 
 _PIVOT_SOURCE_ISOLATION = True
-pytestmark = pytest.mark.usefixtures("isolated_record")
+pytestmark = pytest.mark.usefixtures("isolated_record", "fallback_warnings")
 
+_FALLBACK = "Using non-deterministic fallback"
 _CONTAINERS = [
     pytest.param("set", id="set"),
     pytest.param("frozenset", id="frozenset"),
@@ -30,6 +33,22 @@ _CONTAINERS = [
 _DIRECTIONS = [
     pytest.param((1, 2, 3), (1, 3, 2), id="forward"),
     pytest.param((1, 3, 2), (1, 2, 3), id="reverse"),
+]
+_PAIR_DIRECTIONS = [
+    pytest.param((1, 2), (2, 1), id="forward"),
+    pytest.param((2, 1), (1, 2), id="reverse"),
+]
+# A tuple's VALUE entry is its first member's, which a swap between two members changes; tied
+# set members keep the least VALUE, which the swap does not.
+_CFG_PAIR_CONTAINERS = [
+    pytest.param("set", (), id="set"),
+    pytest.param("frozenset", (), id="frozenset"),
+    pytest.param("tuple", ("const:cfg.VALUE",), id="tuple-control"),
+]
+_HELD_VALUE_PAIR_CONTAINERS = [
+    pytest.param("set", (), id="set"),
+    pytest.param("frozenset", (), id="frozenset"),
+    pytest.param("tuple", ("const:held_value.VALUE",), id="tuple-control"),
 ]
 _CROSS_KEYS = ("values:const:held.LABEL", "values:const:cfg.VALUE")
 _SPLIT_KEYS = ("values:const:held_label.LABEL", "values:const:held_value.VALUE")
@@ -418,6 +437,29 @@ with api.project_scope(root), pytest.MonkeyPatch.context() as patch:
 """
 
 
+@pytest.fixture
+def fallback_warnings(caplog: pytest.LogCaptureFixture) -> None:
+    """Captures the fingerprint warnings that `_helper_fallback_count` counts."""
+    caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
+
+
+def _helper_fallback_count(caplog: pytest.LogCaptureFixture) -> int:
+    count = sum(_FALLBACK in record.getMessage() for record in caplog.records)
+    caplog.clear()
+    return count
+
+
+def _helper_tag_labels(
+    functions: Iterable[Callable[..., object]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gives each label function its own return metadata (`label-x`, `label-y`, `label-z`), which
+    the relation graph reads and no observation equals: it tells the label holders apart, so only
+    the relation under test tells apart the value holders paired with them."""
+    for index, function in enumerate(functions):
+        tag = typing.Annotated[object, "label-" + "xyz"[index]]
+        monkeypatch.setattr(function, "__annotations__", {"return": tag})
+
+
 def _helper_container[T](name: str, members: Iterable[T]) -> set[T] | frozenset[T] | tuple[T, ...]:
     match name:
         case "set":
@@ -469,31 +511,31 @@ def _helper_anchor_native_members[T](
     }
     ordered = [holders[member] for member in members]
     for index, (label, value) in enumerate(ordered):
-        monkeypatch.setattr(label, "LABEL", "abc"[index])
+        monkeypatch.setattr(label, "LABEL", "ab"[index])
         monkeypatch.setattr(value, "VALUE", index + 1)
+    _helper_tag_labels([label.helper for label, _ in ordered], monkeypatch)
     return [value for _, value in ordered]
 
 
 def _helper_cross_owner(
     root: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[list[types.ModuleType], list[types.ModuleType]]:
-    configs = _helper_modules(root, monkeypatch, "cfg", _CONFIG_SOURCE)
-    helpers = _helper_modules(root, monkeypatch, "held", _HELD_SOURCE)
-    for label, helper, config in zip("abc", helpers, configs, strict=True):
+    configs = _helper_modules(root, monkeypatch, "cfg", _CONFIG_SOURCE, 2)
+    helpers = _helper_modules(root, monkeypatch, "held", _HELD_SOURCE, 2)
+    for label, helper, config in zip("ab", helpers, configs, strict=True):
         monkeypatch.setattr(helper, "LABEL", label)
         monkeypatch.setattr(helper, "CFG", config)
+    _helper_tag_labels([helper.helper for helper in helpers], monkeypatch)
     return helpers, configs
 
 
 def _helper_split_holders(
-    root: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    label_source: bytes = _LABEL_SOURCE,
-    value_source: bytes = _VALUE_SOURCE,
+    root: pathlib.Path, monkeypatch: pytest.MonkeyPatch, labels_text: str = "abc"
 ) -> tuple[list[types.ModuleType], list[types.ModuleType]]:
-    labels = _helper_modules(root, monkeypatch, "held_label", label_source)
-    values = _helper_modules(root, monkeypatch, "held_value", value_source)
-    for label, module in zip("abc", labels, strict=True):
+    count = len(labels_text)
+    labels = _helper_modules(root, monkeypatch, "held_label", _LABEL_SOURCE, count)
+    values = _helper_modules(root, monkeypatch, "held_value", _VALUE_SOURCE, count)
+    for label, module in zip(labels_text, labels, strict=True):
         monkeypatch.setattr(module, "LABEL", label)
     return labels, values
 
@@ -517,14 +559,17 @@ def _helper_bind_members(
 
 
 def _helper_key_functions(
-    root: pathlib.Path, monkeypatch: pytest.MonkeyPatch, distinct_keys: bool
+    root: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    distinct_keys: bool,
+    labels_text: str = "abc",
 ) -> list[Callable[[], str]]:
-    keys = _helper_modules(root, monkeypatch, "held_key", _KEY_SOURCE)
-    for label, key in zip("abc", keys, strict=True):
+    keys = _helper_modules(root, monkeypatch, "held_key", _KEY_SOURCE, len(labels_text))
+    for label, key in zip(labels_text, keys, strict=True):
         monkeypatch.setattr(key, "LABEL", label)
     return [
         cast("Callable[[], str]", getattr(key, f"key_{label}") if distinct_keys else key.helper)
-        for label, key in zip("abc", keys, strict=True)
+        for label, key in zip(labels_text, keys, strict=True)
     ]
 
 
@@ -534,12 +579,12 @@ def _helper_transitive(
     source: bytes,
     label_binding: str,
 ) -> tuple[list[types.ModuleType], list[types.ModuleType]]:
-    configs = _helper_modules(root, monkeypatch, "cfg", _CONFIG_SOURCE)
-    values = _helper_modules(root, monkeypatch, "held_value", _CALLED_VALUE_SOURCE)
-    labels = _helper_modules(root, monkeypatch, "held_label", _LABEL_SOURCE)
-    helpers = _helper_modules(root, monkeypatch, "held", source)
+    configs = _helper_modules(root, monkeypatch, "cfg", _CONFIG_SOURCE, 2)
+    values = _helper_modules(root, monkeypatch, "held_value", _CALLED_VALUE_SOURCE, 2)
+    labels = _helper_modules(root, monkeypatch, "held_label", _LABEL_SOURCE, 2)
+    helpers = _helper_modules(root, monkeypatch, "held", source, 2)
     for label, outer, label_module, value_module, config in zip(
-        "abc", helpers, labels, values, configs, strict=True
+        "ab", helpers, labels, values, configs, strict=True
     ):
         monkeypatch.setattr(label_module, "LABEL", label)
         monkeypatch.setattr(value_module, "CFG", config)
@@ -548,6 +593,8 @@ def _helper_transitive(
             monkeypatch.setattr(outer, "LABEL", label)
         else:
             monkeypatch.setattr(outer, "LABEL_FN", label_module.helper)
+    label_holders = helpers if label_binding == "held.LABEL" else labels
+    _helper_tag_labels([module.helper for module in label_holders], monkeypatch)
     return helpers, configs
 
 
@@ -557,9 +604,10 @@ def _helper_mapping(
     context: str,
     distinct_keys: bool,
 ) -> tuple[api.RegistryStageInfo, list[types.ModuleType]]:
-    key_functions = _helper_key_functions(root, monkeypatch, distinct_keys)
-    configs = _helper_modules(root, monkeypatch, "cfg", _CONFIG_SOURCE)
-    values = _helper_modules(root, monkeypatch, "held_value", _CALLED_VALUE_SOURCE)
+    key_functions = _helper_key_functions(root, monkeypatch, distinct_keys, "ab")
+    _helper_tag_labels(key_functions, monkeypatch)
+    configs = _helper_modules(root, monkeypatch, "cfg", _CONFIG_SOURCE, 2)
+    values = _helper_modules(root, monkeypatch, "held_value", _CALLED_VALUE_SOURCE, 2)
     for value, config in zip(values, configs, strict=True):
         monkeypatch.setattr(value, "CFG", config)
     mapping = {key: value.helper for key, value in zip(key_functions, values, strict=True)}
@@ -593,10 +641,12 @@ def _helper_ring(
     monkeypatch.setattr(module, "_BOUND", bound)
     for node in nodes:
         monkeypatch.setattr(node, "BOUND", bound)
+    _helper_tag_labels([nodes[0].walk], monkeypatch)
     return info, nodes
 
 
 def _helper_assert_swap(
+    caplog: pytest.LogCaptureFixture,
     before_output: object,
     after_output: object,
     before: dict[str, str],
@@ -604,6 +654,9 @@ def _helper_assert_swap(
     values_keys: tuple[str, ...],
     changed_ordinary: tuple[str, ...] = (),
 ) -> None:
+    assert _helper_fallback_count(caplog) == 0, (
+        "No fingerprint may take the fallback: the relation under test tells the holders apart"
+    )
     assert after_output != before_output, "The pairing swap must change the executed output"
     for manifest in (before, after):
         assert not any(key.startswith("unreadable-source:") for key in manifest), manifest
@@ -627,8 +680,8 @@ def _helper_assert_swap(
         )
 
 
-@pytest.mark.parametrize("container", _CONTAINERS)
-@pytest.mark.parametrize(("before_values", "after_values"), _DIRECTIONS)
+@pytest.mark.parametrize(("container", "changed_ordinary"), _CFG_PAIR_CONTAINERS)
+@pytest.mark.parametrize(("before_values", "after_values"), _PAIR_DIRECTIONS)
 @pytest.mark.parametrize(
     ("source", "label_binding"),
     [
@@ -639,12 +692,17 @@ def _helper_assert_swap(
 def test_transitive_cross_owner_tied_members_preserve_pairing(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     container: str,
+    changed_ordinary: tuple[str, ...],
     before_values: tuple[int, ...],
     after_values: tuple[int, ...],
     source: bytes,
     label_binding: str,
 ) -> None:
+    """Two tied members each read a label and, through called helpers, a VALUE in a namespace of
+    their own. Label metadata tells the label holders apart; only the cross-owner relation tells
+    the VALUE holders apart, so a VALUE swap changes the manifest with no fallback."""
     helpers, configs = _helper_transitive(same_stat_project, monkeypatch, source, label_binding)
     module, info = _helper_pipeline(same_stat_project, monkeypatch)
     monkeypatch.setattr(
@@ -657,37 +715,44 @@ def test_transitive_cross_owner_tied_members_preserve_pairing(
     )
     _helper_values(configs, before_values, monkeypatch)
     before_output = info["func"]()
-    assert before_output == list(zip("abc", before_values, strict=True))
+    assert before_output == list(zip("ab", before_values, strict=True))
     before = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
 
     _helper_values(configs, after_values, monkeypatch)
     after_output = info["func"]()
-    assert after_output == list(zip("abc", after_values, strict=True))
+    assert after_output == list(zip("ab", after_values, strict=True))
     after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
     _helper_assert_swap(
+        caplog,
         before_output,
         after_output,
         before,
         after,
         (f"values:const:{label_binding}", "values:const:cfg.VALUE"),
+        changed_ordinary,
     )
 
 
-@pytest.mark.parametrize("container", _CONTAINERS)
-@pytest.mark.parametrize(("before_values", "after_values"), _DIRECTIONS)
+@pytest.mark.parametrize(("container", "changed_ordinary"), _CFG_PAIR_CONTAINERS)
+@pytest.mark.parametrize(("before_values", "after_values"), _PAIR_DIRECTIONS)
 def test_depth_three_tied_members_preserve_pairing(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     container: str,
+    changed_ordinary: tuple[str, ...],
     before_values: tuple[int, ...],
     after_values: tuple[int, ...],
 ) -> None:
-    configs = _helper_modules(same_stat_project, monkeypatch, "cfg", _CONFIG_SOURCE)
-    leaves = _helper_modules(same_stat_project, monkeypatch, "held_p", _CALLED_VALUE_SOURCE)
+    """Two tied members reach their VALUEs through two same-code forwarding helpers. Label
+    metadata tells the members apart; only the depth-three chain tells the VALUE holders apart,
+    so a VALUE swap changes the manifest with no fallback."""
+    configs = _helper_modules(same_stat_project, monkeypatch, "cfg", _CONFIG_SOURCE, 2)
+    leaves = _helper_modules(same_stat_project, monkeypatch, "held_p", _CALLED_VALUE_SOURCE, 2)
     intermediates = _helper_modules(
-        same_stat_project, monkeypatch, "held_g", _FORWARDED_VALUE_SOURCE
+        same_stat_project, monkeypatch, "held_g", _FORWARDED_VALUE_SOURCE, 2
     )
-    helpers = _helper_modules(same_stat_project, monkeypatch, "held", _DIRECT_LABEL_SOURCE)
+    helpers = _helper_modules(same_stat_project, monkeypatch, "held", _DIRECT_LABEL_SOURCE, 2)
     for helper, intermediate, leaf, config in zip(
         helpers, intermediates, leaves, configs, strict=True
     ):
@@ -701,89 +766,107 @@ def test_depth_three_tied_members_preserve_pairing(
     monkeypatch.setattr(module, "_BOUND", functools.partial(module._helper_collect, members))
     _helper_values(configs, before_values, monkeypatch)
     before_output = info["func"]()
-    assert before_output == list(zip("abc", before_values, strict=True))
+    assert before_output == list(zip("ab", before_values, strict=True))
     before = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
 
     _helper_values(configs, after_values, monkeypatch)
     after_output = info["func"]()
-    assert after_output == list(zip("abc", after_values, strict=True))
+    assert after_output == list(zip("ab", after_values, strict=True))
     after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
-    _helper_assert_swap(before_output, after_output, before, after, _CROSS_KEYS)
+    _helper_assert_swap(
+        caplog, before_output, after_output, before, after, _CROSS_KEYS, changed_ordinary
+    )
 
 
-@pytest.mark.parametrize("container", _CONTAINERS)
-@pytest.mark.parametrize(("before_values", "after_values"), _DIRECTIONS)
+@pytest.mark.parametrize(("container", "changed_ordinary"), _HELD_VALUE_PAIR_CONTAINERS)
+@pytest.mark.parametrize(("before_values", "after_values"), _PAIR_DIRECTIONS)
 def test_multi_report_unordered_members_preserve_pairing(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     container: str,
+    changed_ordinary: tuple[str, ...],
     before_values: tuple[int, ...],
     after_values: tuple[int, ...],
 ) -> None:
-    labels, values = _helper_split_holders(same_stat_project, monkeypatch)
+    """Two equal-form partials each pair a label function with a VALUE function. Label metadata
+    tells the label holders apart; only the member occurrence that pairs each label with its
+    VALUE tells the VALUE holders apart, so a VALUE swap changes the manifest with no fallback."""
+    labels, values = _helper_split_holders(same_stat_project, monkeypatch, "ab")
+    _helper_tag_labels([label.helper for label in labels], monkeypatch)
     module, info = _helper_pipeline(same_stat_project, monkeypatch)
     _helper_bind_members(module, labels, values, container, monkeypatch)
     _helper_values(values, before_values, monkeypatch)
     before_output = info["func"]()
-    assert before_output == list(zip("abc", before_values, strict=True))
+    assert before_output == list(zip("ab", before_values, strict=True))
     before = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
 
     _helper_values(values, after_values, monkeypatch)
     after_output = info["func"]()
-    assert after_output == list(zip("abc", after_values, strict=True))
+    assert after_output == list(zip("ab", after_values, strict=True))
     after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
-    _helper_assert_swap(before_output, after_output, before, after, _SPLIT_KEYS)
+    _helper_assert_swap(
+        caplog, before_output, after_output, before, after, _SPLIT_KEYS, changed_ordinary
+    )
 
 
-@pytest.mark.parametrize("container", _CONTAINERS)
-@pytest.mark.parametrize(("before_values", "after_values"), _DIRECTIONS)
+@pytest.mark.parametrize(("container", "changed_ordinary"), _HELD_VALUE_PAIR_CONTAINERS)
+@pytest.mark.parametrize(("before_values", "after_values"), _PAIR_DIRECTIONS)
 def test_library_module_context_preserves_value_pairing(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     container: str,
+    changed_ordinary: tuple[str, ...],
     before_values: tuple[int, ...],
     after_values: tuple[int, ...],
 ) -> None:
+    """Two members' label branches differ only by the library module (`math`, `cmath`) each reads
+    as a global. Only that `byname:` label tells the VALUE holders apart, so a VALUE swap changes
+    the manifest with no fallback."""
     info, labels, values = _helper_label_context(
         same_stat_project, monkeypatch, container, _LIBRARY_LABEL_SOURCE
     )
-    for library, label in zip((math, math, cmath), labels, strict=True):
+    for library, label in zip((math, cmath), labels, strict=True):
         monkeypatch.setattr(label, "LIB", library)
     _helper_values(values, before_values, monkeypatch)
     before_output = info["func"]()
-    assert before_output == [
-        ("(2+0j)", before_values[2]),
-        ("2.0", before_values[0]),
-        ("2.0", before_values[1]),
-    ]
+    assert before_output == [("(2+0j)", before_values[1]), ("2.0", before_values[0])]
     _helper_assert_library_context(info)
     before = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
 
     _helper_values(values, after_values, monkeypatch)
     after_output = info["func"]()
-    assert after_output == [
-        ("(2+0j)", after_values[2]),
-        ("2.0", after_values[0]),
-        ("2.0", after_values[1]),
-    ]
+    assert after_output == [("(2+0j)", after_values[1]), ("2.0", after_values[0])]
     _helper_assert_library_context(info)
     after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
     _helper_assert_swap(
-        before_output, after_output, before, after, ("values:const:held_value.VALUE",)
+        caplog,
+        before_output,
+        after_output,
+        before,
+        after,
+        ("values:const:held_value.VALUE",),
+        changed_ordinary,
     )
 
 
-@pytest.mark.parametrize("container", _CONTAINERS)
-@pytest.mark.parametrize(("before_values", "after_values"), _DIRECTIONS)
+@pytest.mark.parametrize(("container", "changed_ordinary"), _HELD_VALUE_PAIR_CONTAINERS)
+@pytest.mark.parametrize(("before_values", "after_values"), _PAIR_DIRECTIONS)
 def test_nested_unordered_groups_preserve_pairing(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     container: str,
+    changed_ordinary: tuple[str, ...],
     before_values: tuple[int, ...],
     after_values: tuple[int, ...],
 ) -> None:
-    labels = _helper_modules(same_stat_project, monkeypatch, "held_label", _TAGGED_LABEL_SOURCE)
-    values = _helper_modules(same_stat_project, monkeypatch, "held_value", _TAGGED_VALUE_SOURCE)
+    """Two inner sets each group a label function with a VALUE function. Label metadata tells the
+    label holders apart; only the nested occurrence that groups each label with its VALUE tells
+    the VALUE holders apart, so a VALUE swap changes the manifest with no fallback."""
+    labels = _helper_modules(same_stat_project, monkeypatch, "held_label", _TAGGED_LABEL_SOURCE, 2)
+    values = _helper_modules(same_stat_project, monkeypatch, "held_value", _TAGGED_VALUE_SOURCE, 2)
     groups = [
         frozenset({label.helper, value.helper}) for label, value in zip(labels, values, strict=True)
     ]
@@ -798,14 +881,16 @@ def test_nested_unordered_groups_preserve_pairing(
     )
     _helper_values(values, before_values, monkeypatch)
     before_output = info["func"]()
-    assert before_output == list(zip("abc", before_values, strict=True))
+    assert before_output == list(zip("ab", before_values, strict=True))
     before = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
 
     _helper_values(values, after_values, monkeypatch)
     after_output = info["func"]()
-    assert after_output == list(zip("abc", after_values, strict=True))
+    assert after_output == list(zip("ab", after_values, strict=True))
     after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
-    _helper_assert_swap(before_output, after_output, before, after, _SPLIT_KEYS)
+    _helper_assert_swap(
+        caplog, before_output, after_output, before, after, _SPLIT_KEYS, changed_ordinary
+    )
 
 
 @pytest.mark.parametrize(
@@ -816,27 +901,40 @@ def test_nested_unordered_groups_preserve_pairing(
         pytest.param("dict-holding-set", id="dict-holding-set"),
     ],
 )
-@pytest.mark.parametrize("distinct_keys", [False, True], ids=["equal-keys", "distinct-key-control"])
-@pytest.mark.parametrize(("before_values", "after_values"), _DIRECTIONS)
+@pytest.mark.parametrize(
+    ("distinct_keys", "changed_ordinary"),
+    [
+        pytest.param(False, (), id="equal-keys"),
+        pytest.param(True, ("const:cfg.VALUE",), id="distinct-key-control"),
+    ],
+)
+@pytest.mark.parametrize(("before_values", "after_values"), _PAIR_DIRECTIONS)
 def test_equal_form_dict_callable_values_preserve_pairing(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     context: str,
     distinct_keys: bool,
+    changed_ordinary: tuple[str, ...],
     before_values: tuple[int, ...],
     after_values: tuple[int, ...],
 ) -> None:
+    """Two equal-form callable keys each map to a function reading a VALUE. Key metadata tells the
+    key holders apart; only the mapping entry that pairs each key with its value tells the VALUE
+    holders apart, so a VALUE swap changes the manifest with no fallback."""
     info, configs = _helper_mapping(same_stat_project, monkeypatch, context, distinct_keys)
     _helper_values(configs, before_values, monkeypatch)
     before_output = info["func"]()
-    assert before_output == list(zip("abc", before_values, strict=True))
+    assert before_output == list(zip("ab", before_values, strict=True))
     before = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
 
     _helper_values(configs, after_values, monkeypatch)
     after_output = info["func"]()
-    assert after_output == list(zip("abc", after_values, strict=True))
+    assert after_output == list(zip("ab", after_values, strict=True))
     after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
-    _helper_assert_swap(before_output, after_output, before, after, _MAPPING_KEYS)
+    _helper_assert_swap(
+        caplog, before_output, after_output, before, after, _MAPPING_KEYS, changed_ordinary
+    )
 
 
 @pytest.mark.usefixtures("rewired_relations")
@@ -851,6 +949,7 @@ def test_equal_form_dict_callable_values_preserve_pairing(
 def test_equal_form_dict_scalar_values_preserve_pairing(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     changed_ordinary: tuple[str, ...],
     before_values: tuple[int, ...],
     after_values: tuple[int, ...],
@@ -880,6 +979,7 @@ def test_equal_form_dict_scalar_values_preserve_pairing(
     after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
     assert before["const:held_key.LABEL"] == after["const:held_key.LABEL"]
     _helper_assert_swap(
+        caplog,
         before_output,
         after_output,
         before,
@@ -956,6 +1056,7 @@ def _helper_shared_member_binder(
 def test_shared_descendant_unordered_members_preserve_pairing(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     container: str,
     shape: str,
     before_indices: tuple[int, ...],
@@ -963,10 +1064,15 @@ def test_shared_descendant_unordered_members_preserve_pairing(
     before_values: tuple[int, ...],
     after_values: tuple[int, ...],
 ) -> None:
+    """Three members, two of which share one VALUE function, are rebuilt so another labelled
+    member shares it. Label metadata tells the three label holders apart, and only which labels
+    reach each VALUE function tells the two VALUE holders apart, so the rebuild changes the
+    manifest with no fallback."""
     labels = _helper_modules(same_stat_project, monkeypatch, "held_label", _LABEL_SOURCE)
     values = _helper_modules(same_stat_project, monkeypatch, "held_value", _VALUE_SOURCE, 2)
     for label, module in zip("abc", labels, strict=True):
         monkeypatch.setattr(module, "LABEL", label)
+    _helper_tag_labels([label.helper for label in labels], monkeypatch)
     _helper_values(values, (1, 2), monkeypatch)
     module, info = _helper_pipeline(same_stat_project, monkeypatch)
     bind_members = _helper_shared_member_binder(
@@ -981,7 +1087,7 @@ def test_shared_descendant_unordered_members_preserve_pairing(
     after_output = info["func"]()
     assert after_output == list(zip("abc", after_values, strict=True))
     after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
-    _helper_assert_swap(before_output, after_output, before, after, _SPLIT_KEYS)
+    _helper_assert_swap(caplog, before_output, after_output, before, after, _SPLIT_KEYS)
 
 
 @pytest.mark.parametrize("container", _CONTAINERS)
@@ -991,12 +1097,17 @@ def test_shared_descendant_unordered_members_preserve_pairing(
 def test_cyclic_six_ring_tied_members_preserve_pairing(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     container: str,
     before_values: tuple[int, ...],
     after_values: tuple[int, ...],
     expected_before: list[tuple[tuple[int, int], ...]],
     expected_after: list[tuple[tuple[int, int], ...]],
 ) -> None:
+    """Six tied members form a directed dependency ring, and a VALUE swap changes their
+    depth-three results. Metadata on one ring node breaks the ring's rotations; only each node's
+    distance from it along the ring tells the other VALUE holders apart, so the swap changes the
+    manifest with no fallback."""
     info, nodes = _helper_ring(same_stat_project, monkeypatch, container)
     _helper_values(nodes, before_values, monkeypatch)
     before_output = info["func"]()
@@ -1008,19 +1119,24 @@ def test_cyclic_six_ring_tied_members_preserve_pairing(
     assert after_output == expected_after
     after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
     _helper_assert_swap(
-        before_output, after_output, before, after, ("values:const:held_ring.VALUE",)
+        caplog, before_output, after_output, before, after, ("values:const:held_ring.VALUE",)
     )
 
 
-@pytest.mark.parametrize("container", _CONTAINERS)
-@pytest.mark.parametrize(("before_values", "after_values"), _DIRECTIONS)
+@pytest.mark.parametrize(("container", "changed_ordinary"), _CFG_PAIR_CONTAINERS)
+@pytest.mark.parametrize(("before_values", "after_values"), _PAIR_DIRECTIONS)
 def test_value_form_cycle_back_to_set_preserves_pairing(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     container: str,
+    changed_ordinary: tuple[str, ...],
     before_values: tuple[int, ...],
     after_values: tuple[int, ...],
 ) -> None:
+    """Two boxed members each hold a helper and a list that holds their enclosing set again.
+    Label metadata tells the helpers apart; only the cross-owner relation beneath that cycle
+    tells the VALUE holders apart, so a VALUE swap changes the manifest with no fallback."""
     helpers, configs = _helper_cross_owner(same_stat_project, monkeypatch)
     module, info = _helper_pipeline(same_stat_project, monkeypatch)
     back_reference = list[object]()
@@ -1031,14 +1147,16 @@ def test_value_form_cycle_back_to_set_preserves_pairing(
     monkeypatch.setattr(module, "_BOUND", functools.partial(module._helper_collect_nodes, group))
     _helper_values(configs, before_values, monkeypatch)
     before_output = info["func"]()
-    assert before_output == list(zip("abc", before_values, strict=True))
+    assert before_output == list(zip("ab", before_values, strict=True))
     before = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
 
     _helper_values(configs, after_values, monkeypatch)
     after_output = info["func"]()
-    assert after_output == list(zip("abc", after_values, strict=True))
+    assert after_output == list(zip("ab", after_values, strict=True))
     after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
-    _helper_assert_swap(before_output, after_output, before, after, _CROSS_KEYS)
+    _helper_assert_swap(
+        caplog, before_output, after_output, before, after, _CROSS_KEYS, changed_ordinary
+    )
 
 
 @pytest.mark.parametrize("container", ["set", "frozenset"])
@@ -1162,10 +1280,10 @@ def _helper_replay_graph(
     object,
     tuple[str, ...],
 ]:
-    before_values: tuple[int, ...] = (1, 2, 3)
-    after_values: tuple[int, ...] = (1, 3, 2)
-    expected_before: object = [("a", 1), ("b", 2), ("c", 3)]
-    expected_after: object = [("a", 1), ("b", 3), ("c", 2)]
+    before_values: tuple[int, ...] = (1, 2)
+    after_values: tuple[int, ...] = (2, 1)
+    expected_before: object = [("a", 1), ("b", 2)]
+    expected_after: object = [("a", 2), ("b", 1)]
     match relation:
         case "cross-owner":
             helpers, targets = _helper_cross_owner(root, monkeypatch)
@@ -1180,7 +1298,8 @@ def _helper_replay_graph(
             )
             keys = _CROSS_KEYS
         case "multi-report":
-            labels, targets = _helper_split_holders(root, monkeypatch)
+            labels, targets = _helper_split_holders(root, monkeypatch, "ab")
+            _helper_tag_labels([label.helper for label in labels], monkeypatch)
             module, info = _helper_pipeline(root, monkeypatch)
             _helper_bind_members(module, labels, targets, container, monkeypatch)
             keys = _SPLIT_KEYS
@@ -1226,10 +1345,13 @@ def _helper_replay_graph(
 def test_tied_relation_cached_replay_matches_fresh_walk(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     relation: str,
     container: str,
     direction: str,
 ) -> None:
+    """The rebuilt relation fixtures, fingerprinted through the manifest cache before and after a
+    VALUE swap, take no fallback, and each cache-enabled manifest equals the fresh one."""
     info, targets, before_values, after_values, expected_before, expected_after, keys = (
         _helper_replay_graph(same_stat_project, monkeypatch, relation, container, direction)
     )
@@ -1241,6 +1363,7 @@ def test_tied_relation_cached_replay_matches_fresh_walk(
     fingerprint.flush_manifest_cache()
     replayed_before = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
     fresh_before = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    assert _helper_fallback_count(caplog) == 0, "No fingerprint may take the fallback"
     assert replayed_before == fresh_before == before
 
     _helper_values(targets, after_values, monkeypatch)
@@ -1248,8 +1371,9 @@ def test_tied_relation_cached_replay_matches_fresh_walk(
     assert after_output == expected_after
     replayed_after = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
     fresh_after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    assert _helper_fallback_count(caplog) == 0, "No fingerprint may take the fallback"
     assert replayed_after == fresh_after
-    _helper_assert_swap(before_output, after_output, before, fresh_after, keys)
+    _helper_assert_swap(caplog, before_output, after_output, before, fresh_after, keys)
 
 
 def _helper_label_context(
@@ -1258,9 +1382,9 @@ def _helper_label_context(
     container: str,
     label_source: bytes,
 ) -> tuple[api.RegistryStageInfo, list[types.ModuleType], list[types.ModuleType]]:
-    labels = _helper_modules(root, monkeypatch, "held_label", label_source)
-    values = _helper_modules(root, monkeypatch, "held_value", _VALUE_SOURCE)
-    members = _helper_modules(root, monkeypatch, "held", _INTERMEDIATE_SOURCE)
+    labels = _helper_modules(root, monkeypatch, "held_label", label_source, 2)
+    values = _helper_modules(root, monkeypatch, "held_value", _VALUE_SOURCE, 2)
+    members = _helper_modules(root, monkeypatch, "held", _INTERMEDIATE_SOURCE, 2)
     for label, value, member in zip(labels, values, members, strict=True):
         monkeypatch.setattr(member, "LABEL_FN", label.helper)
         monkeypatch.setattr(member, "VALUE_FN", value.helper)
@@ -1321,29 +1445,31 @@ def _helper_bind_anchored_pairing(
     )
 
 
-@pytest.mark.parametrize("container", _CONTAINERS)
-@pytest.mark.parametrize(("before_values", "after_values"), _DIRECTIONS)
+@pytest.mark.parametrize(("container", "changed_ordinary"), _HELD_VALUE_PAIR_CONTAINERS)
+@pytest.mark.parametrize(("before_values", "after_values"), _PAIR_DIRECTIONS)
 def test_library_module_bindings_preserve_value_pairing(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     container: str,
+    changed_ordinary: tuple[str, ...],
     before_values: tuple[int, ...],
     after_values: tuple[int, ...],
 ) -> None:
+    """Two members' label branches bind the same two library modules to globals `A` and `B`, in
+    opposite order. Only those `byname:` binding steps tell the VALUE holders apart, so a VALUE
+    swap changes the manifest with no fallback."""
     info, labels, values = _helper_label_context(
         same_stat_project, monkeypatch, container, _LIBRARY_BINDING_LABEL_SOURCE
     )
-    for label, (first, second) in zip(
-        labels, ((math, cmath), (math, cmath), (cmath, math)), strict=True
-    ):
+    for label, (first, second) in zip(labels, ((math, cmath), (cmath, math)), strict=True):
         monkeypatch.setattr(label, "A", first)
         monkeypatch.setattr(label, "B", second)
     _helper_values(values, before_values, monkeypatch)
     before_output = info["func"]()
     assert before_output == [
-        (("(2+0j)", "2.0"), before_values[2]),
+        (("(2+0j)", "2.0"), before_values[1]),
         (("2.0", "(2+0j)"), before_values[0]),
-        (("2.0", "(2+0j)"), before_values[1]),
     ]
     _helper_assert_library_context(info)
     before = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
@@ -1351,32 +1477,42 @@ def test_library_module_bindings_preserve_value_pairing(
     _helper_values(values, after_values, monkeypatch)
     after_output = info["func"]()
     assert after_output == [
-        (("(2+0j)", "2.0"), after_values[2]),
+        (("(2+0j)", "2.0"), after_values[1]),
         (("2.0", "(2+0j)"), after_values[0]),
-        (("2.0", "(2+0j)"), after_values[1]),
     ]
     _helper_assert_library_context(info)
     after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
     _helper_assert_swap(
-        before_output, after_output, before, after, ("values:const:held_value.VALUE",)
+        caplog,
+        before_output,
+        after_output,
+        before,
+        after,
+        ("values:const:held_value.VALUE",),
+        changed_ordinary,
     )
 
 
-@pytest.mark.parametrize("container", _CONTAINERS)
-@pytest.mark.parametrize(("before_values", "after_values"), _DIRECTIONS)
+@pytest.mark.parametrize(("container", "changed_ordinary"), _HELD_VALUE_PAIR_CONTAINERS)
+@pytest.mark.parametrize(("before_values", "after_values"), _PAIR_DIRECTIONS)
 def test_callee_code_bindings_preserve_value_pairing(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     container: str,
+    changed_ordinary: tuple[str, ...],
     before_values: tuple[int, ...],
     after_values: tuple[int, ...],
 ) -> None:
+    """Two members' label branches bind the same two same-qualified-name callees to globals `A`
+    and `B`, in opposite order. Only those binding steps to the callees' own code tell the VALUE
+    holders apart, so a VALUE swap changes the manifest with no fallback."""
     leaves = _helper_modules(same_stat_project, monkeypatch, "labels", _CALLEE_LABEL_SOURCE, 1)[0]
     info, labels, values = _helper_label_context(
         same_stat_project, monkeypatch, container, _CALLEE_BINDING_LABEL_SOURCE
     )
     for label, (first, second) in zip(
-        labels, ((leaves.X, leaves.Y), (leaves.X, leaves.Y), (leaves.Y, leaves.X)), strict=True
+        labels, ((leaves.X, leaves.Y), (leaves.Y, leaves.X)), strict=True
     ):
         monkeypatch.setattr(label, "A", first)
         monkeypatch.setattr(label, "B", second)
@@ -1385,8 +1521,7 @@ def test_callee_code_bindings_preserve_value_pairing(
     before_output = info["func"]()
     assert before_output == [
         (("x", "y", "z"), before_values[0]),
-        (("x", "y", "z"), before_values[1]),
-        (("y", "x", "z"), before_values[2]),
+        (("y", "x", "z"), before_values[1]),
     ]
     before = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
 
@@ -1394,28 +1529,46 @@ def test_callee_code_bindings_preserve_value_pairing(
     after_output = info["func"]()
     assert after_output == [
         (("x", "y", "z"), after_values[0]),
-        (("x", "y", "z"), after_values[1]),
-        (("y", "x", "z"), after_values[2]),
+        (("y", "x", "z"), after_values[1]),
     ]
     after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
     _helper_assert_swap(
-        before_output, after_output, before, after, ("values:const:held_value.VALUE",)
+        caplog,
+        before_output,
+        after_output,
+        before,
+        after,
+        ("values:const:held_value.VALUE",),
+        changed_ordinary,
     )
 
 
-@pytest.mark.parametrize("container", _CONTAINERS)
-@pytest.mark.parametrize(("before_values", "after_values"), _DIRECTIONS)
+@pytest.mark.parametrize(
+    ("container", "ordinary_values"),
+    [
+        pytest.param("set", {"1"}, id="set"),
+        pytest.param("frozenset", {"1"}, id="frozenset"),
+        pytest.param("tuple", {"1", "2"}, id="tuple-control"),
+    ],
+)
+@pytest.mark.parametrize(("before_values", "after_values"), _PAIR_DIRECTIONS)
 def test_alias_free_callee_code_bindings_preserve_value_pairing(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     container: str,
+    ordinary_values: set[str],
     before_values: tuple[int, ...],
     after_values: tuple[int, ...],
 ) -> None:
+    """Two members' label branches bind alias-free callees `_x` and `_y`, chosen before import, to
+    `A` and `B` in opposite order. Only the callees' own code under those bindings tells the
+    VALUE holders apart, so a VALUE swap changes the manifest with no fallback, and each
+    cache-enabled manifest equals the fresh one."""
     route = source_races.Route(same_stat_project, "held_label", "project")
     route.write(_ALIAS_FREE_CALLEE_BINDING_SOURCE)
-    labels = [route.create() for _ in range(3)]
-    for label, reversed_bindings in zip(labels, (False, False, True), strict=True):
+    labels = [route.create() for _ in range(2)]
+    for label, reversed_bindings in zip(labels, (False, True), strict=True):
         monkeypatch.setattr(label, "REVERSED", reversed_bindings, raising=False)
         monkeypatch.setitem(sys.modules, route.name, label)
         route.execute(label)
@@ -1427,11 +1580,11 @@ def test_alias_free_callee_code_bindings_preserve_value_pairing(
             "REVERSED" not in function.__code__.co_names
             for function in (label.A, label.B, label.helper)
         ), "The import-time flag must not be read by a reached function"
-    assert len({id(function) for label in labels for function in (label.A, label.B)}) == 6, (
+    assert len({id(function) for label in labels for function in (label.A, label.B)}) == 4, (
         "Each A/B binding must reach its own function object, with no cross-module aliases"
     )
-    values = _helper_modules(same_stat_project, monkeypatch, "held_value", _VALUE_SOURCE)
-    members = _helper_modules(same_stat_project, monkeypatch, "held", _INTERMEDIATE_SOURCE)
+    values = _helper_modules(same_stat_project, monkeypatch, "held_value", _VALUE_SOURCE, 2)
+    members = _helper_modules(same_stat_project, monkeypatch, "held", _INTERMEDIATE_SOURCE, 2)
     for label, value, member in zip(labels, values, members, strict=True):
         monkeypatch.setattr(member, "LABEL_FN", label.helper)
         monkeypatch.setattr(member, "VALUE_FN", value.helper)
@@ -1446,24 +1599,18 @@ def test_alias_free_callee_code_bindings_preserve_value_pairing(
     )
     _helper_values(values, before_values, monkeypatch)
     before_output = info["func"]()
-    assert before_output == [
-        (("x", "y"), before_values[0]),
-        (("x", "y"), before_values[1]),
-        (("y", "x"), before_values[2]),
-    ]
+    assert before_output == [(("x", "y"), before_values[0]), (("y", "x"), before_values[1])]
     before = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
     fresh_before = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    assert _helper_fallback_count(caplog) == 0, "No fingerprint may take the fallback"
     assert before == fresh_before, "Cache-enabled and fresh manifests must agree before the swap"
 
     _helper_values(values, after_values, monkeypatch)
     after_output = info["func"]()
-    assert after_output == [
-        (("x", "y"), after_values[0]),
-        (("x", "y"), after_values[1]),
-        (("y", "x"), after_values[2]),
-    ]
+    assert after_output == [(("x", "y"), after_values[0]), (("y", "x"), after_values[1])]
     after = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
     fresh_after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    assert _helper_fallback_count(caplog) == 0, "No fingerprint may take the fallback"
     assert after == fresh_after, "Cache-enabled and fresh manifests must agree after the swap"
     assert before_output != after_output, "Only the VALUE pairing must change the executed output"
     value_key = "values:const:held_value.VALUE"
@@ -1475,12 +1622,21 @@ def test_alias_free_callee_code_bindings_preserve_value_pairing(
         assert value_key in manifest, (
             "Distinct VALUE holders must exercise the eligible values path"
         )
-        assert manifest["const:held_value.VALUE"] == "1"
         assert manifest["func:held_label._x"] != manifest["func:held_label._y"], (
             "Both distinct callee code entries must survive ordinary entry selection"
         )
-    assert {key: value for key, value in before.items() if not key.startswith("values:")} == {
-        key: value for key, value in after.items() if not key.startswith("values:")
+    ordinary_key = "const:held_value.VALUE"
+    assert {before[ordinary_key], after[ordinary_key]} == ordinary_values, (
+        "Tied VALUE holders keep the least VALUE; a tuple's first member's VALUE follows the swap"
+    )
+    assert {
+        key: value
+        for key, value in before.items()
+        if not key.startswith("values:") and key != ordinary_key
+    } == {
+        key: value
+        for key, value in after.items()
+        if not key.startswith("values:") and key != ordinary_key
     }, "The swap must not be detected by an incidental ordinary entry or code change"
     assert before != after, "Alias-free callee code must preserve the changed VALUE pairing"
     assert before[value_key] != after[value_key], (
@@ -1501,6 +1657,7 @@ def test_alias_free_callee_code_bindings_preserve_value_pairing(
 def test_outside_anchors_preserve_secondary_pairing(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     container: str,
     before_values: tuple[int, ...],
     after_values: tuple[int, ...],
@@ -1526,7 +1683,7 @@ def test_outside_anchors_preserve_secondary_pairing(
     after_output = info["func"]()
     assert after_output == list(zip("abc", after_values, strict=True))
     after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
-    _helper_assert_swap(before_output, after_output, before, after, _SPLIT_KEYS)
+    _helper_assert_swap(caplog, before_output, after_output, before, after, _SPLIT_KEYS)
 
 
 def _helper_manifest_cache_rows(root: pathlib.Path) -> list[tuple[bytes, bytes]]:
@@ -1555,6 +1712,7 @@ def _helper_manifest_cache_rows(root: pathlib.Path) -> list[tuple[bytes, bytes]]
 def test_ordered_duplicate_functions_preserve_value_pairing(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     second_indices: tuple[int, ...],
     before_order: tuple[int, ...],
     after_order: tuple[int, ...],
@@ -1589,7 +1747,9 @@ def test_ordered_duplicate_functions_preserve_value_pairing(
     after_output = info["func"]()
     assert after_output == [(1, 2), after_second]
     after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
-    _helper_assert_swap(before_output, after_output, before, after, ("values:const:held.VALUE",))
+    _helper_assert_swap(
+        caplog, before_output, after_output, before, after, ("values:const:held.VALUE",)
+    )
 
 
 @pytest.mark.usefixtures("rewired_relations")
@@ -1603,6 +1763,7 @@ def test_ordered_duplicate_functions_preserve_value_pairing(
 def test_values_manifest_is_not_cached_after_code_branch_reordering(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     before_order: tuple[int, ...],
     after_order: tuple[int, ...],
     before_second: tuple[str, ...],
@@ -1661,7 +1822,12 @@ def test_values_manifest_is_not_cached_after_code_branch_reordering(
     )
     reordered_rows = _helper_manifest_cache_rows(same_stat_project)
     _helper_assert_swap(
-        before_output, after_output, before, fresh_after, ("values:const:held_value.VALUE",)
+        caplog,
+        before_output,
+        after_output,
+        before,
+        fresh_after,
+        ("values:const:held_value.VALUE",),
     )
     assert cold_rows == unchanged_rows == reordered_rows == [], (
         "Values-bearing calls must not store manifest-cache rows"

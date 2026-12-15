@@ -246,11 +246,6 @@ _SUPPRESS_TYPE_ERROR = contextlib.suppress(TypeError)
 _get_type_hints_cache: weakref.WeakKeyDictionary[Callable[..., Any], dict[str, Any]] = (
     weakref.WeakKeyDictionary()
 )
-# The same hints with their `Annotated` metadata, which only a relation digest reads
-# (`_metadata_items`), kept apart so every other reader still gets the stripped hints.
-_get_type_hints_extras_cache: weakref.WeakKeyDictionary[Callable[..., Any], dict[str, Any]] = (
-    weakref.WeakKeyDictionary()
-)
 
 
 # Module-level state for persistent AST hash caching, in the process that fingerprints stages,
@@ -788,7 +783,7 @@ class _BindingMember:
     owner: object
     path: tuple[str, ...]
     lens: str
-    written: list[tuple[str, str]] = dataclasses.field(default_factory=list[tuple[str, str]])
+    written: list[tuple[str, str]] = dataclasses.field(default_factory=list)
 
 
 _active_binding: contextvars.ContextVar[_BindingMember | None] = contextvars.ContextVar(
@@ -822,39 +817,29 @@ class _Node:
     obj: Any  # held, so its id is not reused while the walk lives
     kind: _NodeKind
     key: str  # the reference its entries and its children's bindings are keyed by
-    entries: dict[str, str] = dataclasses.field(default_factory=dict[str, str])
-    own_entries: dict[str, str] = dataclasses.field(default_factory=dict[str, str])
+    # Plain constructors: calling a parameterized alias such as `list[int]` costs about ten times
+    # as much, and a walk builds a node for every object it reaches.
+    entries: dict[str, str] = dataclasses.field(default_factory=dict)
+    own_entries: dict[str, str] = dataclasses.field(default_factory=dict)
     own_contributions: CodeContributions = dataclasses.field(default_factory=dict)
-    read_edges: list[tuple[tuple[str, ...], str]] = dataclasses.field(
-        default_factory=list[tuple[tuple[str, ...], str]]
-    )
-    members: list[_BindingMember] = dataclasses.field(default_factory=list[_BindingMember])
-    reads: list[tuple[tuple[str, ...], Any, str]] = dataclasses.field(
-        default_factory=list[tuple[tuple[str, ...], Any, str]]
-    )
-    children: list[tuple[tuple[str, ...], "_Node"]] = dataclasses.field(
-        default_factory=list[tuple[tuple[str, ...], "_Node"]]
-    )
-    reaches: list[tuple[tuple[str, ...], "_Node"]] = dataclasses.field(
-        default_factory=list[tuple[tuple[str, ...], "_Node"]]
-    )
+    read_edges: list[tuple[tuple[str, ...], str]] = dataclasses.field(default_factory=list)
+    members: list[_BindingMember] = dataclasses.field(default_factory=list)
+    reads: list[tuple[tuple[str, ...], Any, str]] = dataclasses.field(default_factory=list)
+    children: list[tuple[tuple[str, ...], "_Node"]] = dataclasses.field(default_factory=list)
+    reaches: list[tuple[tuple[str, ...], "_Node"]] = dataclasses.field(default_factory=list)
     relation_reaches: list[tuple[tuple[str, ...], "_Node | str | _IdentityTarget"]] = (
-        dataclasses.field(
-            default_factory=list[tuple[tuple[str, ...], "_Node | str | _IdentityTarget"]]
-        )
+        dataclasses.field(default_factory=list)
     )
-    form_children: set[int] = dataclasses.field(default_factory=set[int])
-    occurrences: list["_FormOccurrence"] = dataclasses.field(
-        default_factory=list["_FormOccurrence"]
-    )
-    occurrence_roots: list[int] = dataclasses.field(default_factory=list[int])
-    namespaces: list[object] = dataclasses.field(default_factory=list[object])
-    identity_forms: list["_Form"] = dataclasses.field(default_factory=list["_Form"])
+    form_children: set[int] = dataclasses.field(default_factory=set)
+    occurrences: list["_FormOccurrence"] = dataclasses.field(default_factory=list)
+    occurrence_roots: list[int] = dataclasses.field(default_factory=list)
+    namespaces: list[object] = dataclasses.field(default_factory=list)
+    identity_forms: list["_Form"] = dataclasses.field(default_factory=list)
     metadata: list[tuple[tuple[str, ...], Any, "_MetadataKind"]] = dataclasses.field(
-        default_factory=list[tuple[tuple[str, ...], Any, "_MetadataKind"]]
+        default_factory=list
     )
-    refusals: list[_Refusal] = dataclasses.field(default_factory=list[_Refusal])
-    sources: dict[str, str] = dataclasses.field(default_factory=dict[str, str])
+    refusals: list[_Refusal] = dataclasses.field(default_factory=list)
+    sources: dict[str, str] = dataclasses.field(default_factory=dict)
     contributions: CodeContributions = dataclasses.field(default_factory=dict)
 
 
@@ -2528,19 +2513,30 @@ type _RelationSite = tuple[str, str, str, tuple[str, ...], str, list[str] | None
 
 
 def _relation_records(
-    nodes: Sequence[_Node], families: Mapping[str, set[str]]
+    nodes: Sequence[_Node],
+    families: Mapping[str, set[str]],
+    blind: "_RelationBlind | None" = None,
 ) -> tuple[dict[int, list[_RelationSite]], dict[int, object]]:
     """Each holder's complete record, by its owner's id: one site per member and key, so the
     count of writes, a key one site writes and another does not, and which site wrote which
-    value all stay apart. Also each owner by its id."""
+    value all stay apart. Also each owner by its id. With `blind`, each site's path and key are
+    their twins (`_RelationTwins`, `_relation_twin_keys`)."""
     records = dict[int, list[_RelationSite]]()
     owners = dict[int, object]()
     for node in nodes:
         for member in node.members:
+            path = member.path if blind is None else blind.twins.steps(node, member.path)
             for key in sorted(families[member.binding_ref]):
                 values = sorted(value for written, value in member.written if written == key)
                 records.setdefault(id(member.owner), []).append(
-                    (node.kind.value, member.kind, member.lens, member.path, key, values or None)
+                    (
+                        node.kind.value,
+                        member.kind,
+                        member.lens,
+                        path,
+                        key if blind is None else blind.key(key),
+                        values or None,
+                    )
                 )
                 owners[id(member.owner)] = member.owner
     for record in records.values():
@@ -2549,43 +2545,248 @@ def _relation_records(
 
 
 @dataclasses.dataclass(slots=True)
-class _RelationBlind:
-    """What the value-blind relation graph masks: the eligible keys, the ids of their owners,
-    the nodes of eligible values (`_relation_values`), and node keys by their masked names
-    (`renames`): each key that ends in a digest of its class's state (`<name>@<digest>`), which
-    can hold an eligible value, and each value node's key and its plain `<name>`, as which of
-    two same-named values its module holds by name moves with the value."""
+class _RelationRenames:
+    """Key texts rewritten by `renames` in one pass, longest name first, so a rewritten name is
+    not rewritten again, and a name is rewritten only where it stands whole, not as the start of
+    a longer one."""
 
-    keys: frozenset[str]
-    owners: frozenset[int]
-    values: frozenset[_Node]
     renames: dict[str, str]
-    identities: dict[int, "_Form"] = dataclasses.field(default_factory=dict[int, "_Form"])
     pattern: re.Pattern[str] | None = dataclasses.field(init=False, default=None)
 
     def __post_init__(self) -> None:
         if self.renames:
-            # One pass, longest name first, so a masked name is not masked again, and a name
-            # is masked only where it stands whole, not as the start of a longer one.
             names = "|".join(map(re.escape, sorted(self.renames, key=len, reverse=True)))
             self.pattern = re.compile(rf"(?<![\w.@])(?:{names})(?![\w@])")
 
-    def key(self, key: str) -> str:
+    def __call__(self, key: str) -> str:
         if self.pattern is None:
             return key
         return self.pattern.sub(lambda match: self.renames[match[0]], key)
+
+
+# What the value-blind relation graph writes for a label, or a part of a form, that equals an
+# observation it masks (`_RelationTwins`).
+_RELATION_COPY = ["copy"]
+_RELATION_COPY_TEXT = json.dumps(_RELATION_COPY)
+
+
+def _relation_copied_parts(
+    value: object, copies: frozenset[str], mask: frozenset[int]
+) -> list[object]:
+    """The forms, as `json.loads` reads them and written with the owners in `mask` masked, of
+    `value` and of each part nested in it through exact tuples and frozensets that is not a
+    scalar and whose observation text is in `copies`: its form text, as an exact tuple or
+    frozenset of scalars records (`_immutable_value_text`), or that text's digest, as any other
+    value records. Each part is read by its exact type, so no user code runs."""
+    found = list[object]()
+    pending = [value]
+    while pending:
+        part = pending.pop()
+        if id(type(part)) in _EXACT_SCALAR_TYPE_IDS:
+            continue
+        text = _form(part).text
+        if text in copies or xxhash.xxh64(text.encode()).hexdigest() in copies:
+            found.append(json.loads(_form(part, mask=mask).text))
+        elif type(part) is tuple or type(part) is frozenset:
+            pending.extend(cast("tuple[object, ...] | frozenset[object]", part))
+    return found
+
+
+def _relation_masked_copies(form: object, copies: frozenset[str], parts: list[object]) -> object:
+    """`form` (as `json.loads` reads a form's text) with each part, at any depth, replaced by
+    `_RELATION_COPY` where it equals one of `parts` (`_relation_copied_parts`), where its text
+    (written as a form's text is) or that text's digest is in `copies`, or, for a scalar, where
+    its manifest text (`repr`, as `_immutable_value_text` writes a scalar) is."""
+    if any(form == part for part in parts):
+        return _RELATION_COPY
+    if type(form) in (list, dict):
+        text = json.dumps(form)
+        if text in copies or xxhash.xxh64(text.encode()).hexdigest() in copies:
+            return _RELATION_COPY
+    if type(form) is list:
+        return [_relation_masked_copies(part, copies, parts) for part in cast("list[object]", form)]
+    if type(form) is dict:
+        return {
+            name: _relation_masked_copies(part, copies, parts)
+            for name, part in cast("dict[str, object]", form).items()
+        }
+    return _RELATION_COPY if repr(form) in copies else form
+
+
+@dataclasses.dataclass(slots=True)
+class _RelationTwins:
+    """The twin of each step on a node's walk path (`steps`). A member step's twin is read again
+    from the node's object (`_read_step`): a set member's rank among the members' twin texts
+    (`_ranked`, so equal texts share one rank), and a dict key's twin text. A twin text is the
+    member's or key's form with each owner in `mask` written without its state
+    (`_FormBuilder.masked`), and with each part of it, at any depth, that equals an eligible
+    observation (`copies`) written as `_RELATION_COPY` (`_relation_masked_copies`). Any other step
+    whose label, a name or an attribute, equals one has the label `_RELATION_COPY` (`named`). The
+    mask follows label texts and the set of observations alone, whichever holder a label reaches:
+    a swap leaves that set as it was, so a copy that moves with its value is masked before and
+    after it, and a literal equal to an observation looks the same as a copy. A step that cannot
+    be read again, and each member step after it, is `*`, which only adds symmetry."""
+
+    mask: frozenset[int]
+    copies: frozenset[str] = dataclasses.field(default_factory=frozenset[str])
+    parts: dict[int, tuple[object, list[Any], list[str], list[int]]] = dataclasses.field(
+        default_factory=dict[int, tuple[object, list[Any], list[str], list[int]]]
+    )
+    twins: dict[int, list[str]] = dataclasses.field(default_factory=dict[int, list[str]])
+
+    def text(self, value: object) -> str:
+        try:
+            return _form(value, mask=self.mask).text
+        except (_DeepInputRefusal, RecursionError):
+            return json.dumps(_TOO_DEEP)
+
+    def twin(self, value: object) -> str:
+        """`value`'s form with the owners masked and each copy of an observation masked."""
+        text = self.text(value)
+        if not self.copies:
+            return text
+        with gc_guard.pause_gc():
+            try:
+                parts = _relation_copied_parts(value, self.copies, self.mask)
+            except (_DeepInputRefusal, RecursionError):
+                parts = list[object]()
+            return json.dumps(_relation_masked_copies(json.loads(text), self.copies, parts))
+
+    def steps(self, node: _Node, path: Sequence[str]) -> tuple[str, ...]:
+        member_steps = any(map(_relation_member_step, path))
+        if not member_steps and not self.copies:
+            return tuple(path)
+        twins = list[str]()
+        current: Any = node.obj if member_steps else _UNREAD
+        for step in path:
+            kind, _, arg = step.partition(":")
+            if kind not in ("s", "k", "kk"):
+                twins.append(self.named(kind, arg) or step)
+                if current is not _UNREAD:
+                    current = _read_step(current, step)
+                continue
+            twin, current = (None, _UNREAD) if current is _UNREAD else self.step(current, kind, arg)
+            twins.append(twin or f"{kind}:*")
+        return tuple(twins)
+
+    def named(self, kind: str, arg: str) -> str | None:
+        """The twin of a step that is no member step, where its label, a name or an attribute,
+        copies an observation, as a string's text (`repr`); else None. An index is never masked:
+        a tuple whose holders' values equal their positions would rerun every time."""
+        text = repr(arg)
+        if not arg or arg.isdecimal() or text not in self.copies:
+            return None
+        return f"{kind}:{_RELATION_COPY_TEXT}"
+
+    def step(self, container: Any, kind: str, arg: str) -> tuple[str | None, Any]:
+        """The twin of one member step from `container`, and what the step reaches; or None and
+        `_UNREAD` where nothing is."""
+        try:
+            _, parts, exact, ranks = self.parts_of(container, kind)
+            texts = self.twin_texts(container, kind)
+            if kind == "s":
+                twins = _ranked(texts)[1]
+                indices = [index for index, rank in enumerate(ranks) if rank == int(arg)]
+                twin = str(min(twins[index] for index in indices))
+                reached = parts[indices[0]]
+            else:
+                index = exact.index(arg)
+                twin = texts[index]
+                key, item = parts[index]
+                reached = item if kind == "k" else key
+            return f"{kind}:{twin}", reached
+        except (*_READ_ERRORS, _DeepInputRefusal, ValueError):
+            return None, _UNREAD
+
+    def parts_of(self, container: Any, kind: str) -> tuple[object, list[Any], list[str], list[int]]:
+        """A set's members, or a mapping's items, with their exact texts (a member's form, a
+        key's form) and, for a set, the ranks the walk gave them (`_ranked`)."""
+        found = self.parts.get(id(container))
+        if found is None:
+            if kind == "s":
+                parts: list[Any] = (
+                    container.items if type(container) is _Contents else list(container)
+                )
+                exact = [_form(member).text for member in parts]
+                ranks = _ranked(exact)[1]
+            else:
+                parts = list(_mapping_items(container))
+                exact = [_form(key).text for key, _ in parts]
+                ranks = list[int]()
+            found = self.parts[id(container)] = (container, parts, exact, ranks)
+        return found
+
+    def twin_texts(self, container: Any, kind: str) -> list[str]:
+        found = self.twins.get(id(container))
+        if found is None:
+            _, parts, _, _ = self.parts_of(container, kind)
+            values = parts if kind == "s" else [key for key, _ in parts]
+            found = self.twins[id(container)] = [self.twin(value) for value in values]
+        return found
+
+
+def _relation_twin_keys(
+    nodes: Sequence[_Node],
+    reached: Mapping[_Node, tuple[_Node, tuple[str, ...]]],
+    twins: _RelationTwins,
+) -> dict[str, str]:
+    """Each node key that changes when its path is written as its twin steps
+    (`_RelationTwins`): the parts the edge that first reached the node renders (`_binding_text`)
+    from its first member step or copied label on, after its parent's twin key where the rest of
+    the key starts with the parent's. A key whose tail that edge does not render is `*`, which
+    only adds symmetry."""
+    renames = dict[str, str]()
+    for node in nodes:
+        found = reached.get(node)
+        if found is None:
+            continue
+        parent, path = found
+        steps = twins.steps(parent, path)
+        position = next(
+            (
+                index
+                for index, step in enumerate(path)
+                if _relation_member_step(step) or steps[index] != step
+            ),
+            len(path),
+        )
+        tail = _binding_text("", path[position:])
+        if not node.key.endswith(tail):
+            renames.setdefault(node.key, "*")
+            continue
+        head = node.key[: len(node.key) - len(tail)]
+        if parent.key in renames and head.startswith(parent.key):
+            head = renames[parent.key] + head[len(parent.key) :]
+        twin = head + _binding_text("", steps[position:])
+        if twin != node.key:
+            renames.setdefault(node.key, twin)
+    return renames
+
+
+@dataclasses.dataclass(slots=True)
+class _RelationBlind:
+    """What the value-blind relation graph masks: the eligible keys, the ids of their owners,
+    the nodes of eligible values (`_relation_values`), node keys by their masked names
+    (`renames`): each key that ends in a digest of its class's state (`<name>@<digest>`), which
+    can hold an eligible value, each value node's key and its plain `<name>`, as which of two
+    same-named values its module holds by name moves with the value, and each key with its member
+    parts written as their twins (`_relation_twin_keys`); the member steps of each walk path
+    (`twins`); and each holder's code digest by the digest with the expressions that write its
+    eligible observations left out (`codes`, `_relation_holder_code`)."""
+
+    keys: frozenset[str]
+    owners: frozenset[int]
+    values: frozenset[_Node]
+    key: _RelationRenames
+    twins: _RelationTwins
+    codes: dict[str, str]
+    identities: dict[int, "_Form"] = dataclasses.field(default_factory=dict[int, "_Form"])
 
     def identity(self, obj: object) -> "_Form":
         found = self.identities.get(id(obj))
         if found is None:
             found = self.identities[id(obj)] = _relation_blind_identity(obj, self.owners)
         return found
-
-    def text(self, value: object) -> str:
-        try:
-            return _form(value, mask=self.owners).text
-        except _DeepInputRefusal:
-            return json.dumps(_TOO_DEEP)
 
 
 def _relation_held(
@@ -2599,6 +2800,10 @@ def _relation_under(
     path: tuple[str, ...], held: list[_BindingMember], member: _BindingMember | None = None
 ) -> bool:
     return any(other is not member and path[: len(other.path)] == other.path for other in held)
+
+
+# The prefix of the entry that holds a node's own code digest (`_add_callable`).
+_RELATION_CODE_PREFIXES = {_NodeKind.FUNCTION: "func", _NodeKind.CLASS: "class"}
 
 
 def _relation_values(
@@ -2630,49 +2835,60 @@ def _relation_member_step(step: str) -> bool:
     return step.startswith(("s:", "k:", "kk:"))
 
 
-def _relation_blind_steps(path: Sequence[str]) -> tuple[str, ...]:
-    return tuple(
-        step.partition(":")[0] + ":*" if _relation_member_step(step) else step for step in path
-    )
-
-
 @dataclasses.dataclass(slots=True)
 class _RelationEdges:
     """Adds a relation graph's labelled edges. A `grouped` path, a walk's path in the value-blind
     graph, is cut after each member step (`_relation_member_step`), and each exact prefix that
-    ends at one reaches a member vertex of its own: what one set member or dict entry reaches
-    stays together while the step's text is masked."""
+    ends at one reaches a member vertex of its own; every part of the path is labelled with its
+    twin steps (`twins`, given the node the path starts from, by its index, and the node's path
+    to the `anchor`): what one set member or dict entry reaches stays together, tied members'
+    vertices look alike, and a copied label is masked."""
 
     local: list[str]
     edges: list[list[tuple[str, int]]]
+    twins: Callable[[int, Sequence[str]], tuple[str, ...]] | None = None
     members: dict[tuple[int, tuple[str, ...]], int] = dataclasses.field(
         default_factory=dict[tuple[int, tuple[str, ...]], int]
     )
 
     def add(
-        self, source: int, kind: str, path: Sequence[str], target: int, *, grouped: bool
+        self,
+        source: int,
+        kind: str,
+        path: Sequence[str],
+        target: int,
+        *,
+        grouped: bool,
+        anchor: tuple[int, tuple[str, ...]] | None = None,
     ) -> None:
         if grouped:
-            source, path = self.route(source, path)
+            source, path = self.route(source, path, anchor)
         self.edges[source].append((json.dumps((kind, path), separators=(",", ":")), target))
 
-    def route(self, source: int, path: Sequence[str]) -> tuple[int, Sequence[str]]:
+    def route(
+        self,
+        source: int,
+        path: Sequence[str],
+        anchor: tuple[int, tuple[str, ...]] | None = None,
+    ) -> tuple[int, Sequence[str]]:
+        node, prefix = (source, ()) if anchor is None else anchor
+        twins = path if self.twins is None else self.twins(node, (*prefix, *path))[len(prefix) :]
         vertex = source
         start = 0
         for position, step in enumerate(path):
             if not _relation_member_step(step):
                 continue
-            prefix = tuple(path[: position + 1])
-            member = self.members.get((source, prefix))
+            exact = tuple(path[: position + 1])
+            member = self.members.get((source, exact))
             if member is None:
-                member = self.members[source, prefix] = len(self.local)
+                member = self.members[source, exact] = len(self.local)
                 self.local.append('["member"]')
                 self.edges.append([])
-                label = ("member", _relation_blind_steps(path[start : position + 1]))
+                label = ("member", twins[start : position + 1])
                 self.edges[vertex].append((json.dumps(label, separators=(",", ":")), member))
             vertex = member
             start = position + 1
-        return vertex, path[start:]
+        return vertex, twins[start:]
 
 
 @dataclasses.dataclass(slots=True)
@@ -2697,7 +2913,7 @@ def _relation_view(
     """The node's edges, members, reaches and occurrences. The value-blind graph drops each one
     whose path lies under an eligible binding's path, as everything there is that binding's value,
     which a swap moves to another holder; only the binding member's own edge to its holder
-    stays. Its tied entries are formed again with the owners masked."""
+    stays. Its tied entries are formed again with the owners and the copies masked."""
     children = [
         edge for position, edge in enumerate(node.children) if position not in node.form_children
     ]
@@ -2730,7 +2946,11 @@ def _relation_view(
         _FormOccurrence(
             occurrence.kind,
             occurrence.path,
-            tuple(map(blind.text, occurrence.values)) if occurrence.values else occurrence.texts,
+            (
+                tuple(map(blind.twins.twin, occurrence.values))
+                if occurrence.values
+                else occurrence.texts
+            ),
             positions[occurrence.start],
             positions[occurrence.end],
             tuple(numbers[child] for child in occurrence.children if kept[child]),
@@ -2760,10 +2980,13 @@ def _relation_edges(
     source: int,
     adder: _RelationEdges,
     grouped: bool,
+    node: int,
 ) -> None:
-    """Keep each reach in its original member or entry incidence."""
+    """Keep each reach in its original member or entry incidence. `node` is the vertex the
+    paths start from, under `prefix`."""
     cursor, end = span
     base = len(prefix)
+    anchor = (node, prefix)
 
     def reach_edges(start: int, stop: int) -> None:
         for position in range(start, stop):
@@ -2777,13 +3000,18 @@ def _relation_edges(
                     if type(target) is _IdentityTarget
                     else "reach"
                 )
-                adder.add(source, kind, path[base:], index, grouped=grouped)
+                adder.add(source, kind, path[base:], index, grouped=grouped, anchor=anchor)
 
     for child in children:
         occurrence = occurrences[child]
         reach_edges(cursor, occurrence.start)
         adder.add(
-            source, "reach", occurrence.path[base:], occurrence_offset + child, grouped=grouped
+            source,
+            "reach",
+            occurrence.path[base:],
+            occurrence_offset + child,
+            grouped=grouped,
+            anchor=anchor,
         )
         cursor = occurrence.end
     reach_edges(cursor, end)
@@ -2805,7 +3033,17 @@ def _relation_occurrences(
         )
         adder.edges.append([])
     _relation_edges(
-        reaches, occurrences, roots, (0, len(reaches)), (), indices, offset, source, adder, grouped
+        reaches,
+        occurrences,
+        roots,
+        (0, len(reaches)),
+        (),
+        indices,
+        offset,
+        source,
+        adder,
+        grouped,
+        source,
     )
     for position, occurrence in enumerate(occurrences):
         _relation_edges(
@@ -2819,6 +3057,7 @@ def _relation_occurrences(
             offset + position,
             adder,
             grouped,
+            source,
         )
 
 
@@ -2857,20 +3096,31 @@ def _index_identity_target(
         pending.append((index, '["metadata"]', target))
 
 
-# The label the value-blind graph gives a part whose state no reader reads: an object's address
-# tells nothing that holds across a swap.
-_RELATION_BLIND_UNREAD = json.dumps(["unread"])
+def _relation_unread_label(obj: object, kind: "_ReportKind") -> object:
+    """The label `_form` writes for a part whose state no row reads: its kind and class, so two
+    such parts of one class look alike and the orbit check (`_relation_orbit_fallback`) decides
+    whether their holders must take the fallback."""
+    match kind:
+        case _ReportKind.DEEP:
+            return _TOO_DEEP
+        case _ReportKind.HOOKED:
+            return ["hooked", _definition_ref(cast("type[Any]", obj))]
+        case _ReportKind.MARK:
+            return ["mark", _definition_ref(_type_of(obj))]
+        case _ReportKind.PROXY:
+            return ["proxy", _definition_ref(_type_of(obj))]
+        case _ReportKind.CALLABLE:
+            return ["callable", _definition_ref(_type_of(obj))]
+        case _:
+            return ["opaque", _definition_ref(_type_of(obj))]
 
 
 def _relation_target_form(
-    target: _IdentityTarget,
-    walked_classes: set[int],
-    blind: _RelationBlind | None,
-    unread: list[object],
+    target: _IdentityTarget, walked_classes: set[int], blind: _RelationBlind | None
 ) -> "_Form":
     """The form a relation graph labels an identity target by: its identity form (value-blind in
     the value-blind graph), or, for a part no row reads, what another reader reads of it
-    (`_relation_callable_form`, `_relation_descriptor_form`), else a label by its object."""
+    (`_relation_callable_form`, `_relation_descriptor_form`), else its kind and class."""
     obj = target.obj
     if target.unread is None:
         return cast("_Form", target.form) if blind is None else blind.identity(obj)
@@ -2880,10 +3130,7 @@ def _relation_target_form(
         form = _relation_descriptor_form(obj, None if blind is None else blind.owners)
     if form is not None:
         return form
-    if blind is not None:
-        return _Form(_RELATION_BLIND_UNREAD, ())
-    unread.append(obj)
-    return _Form(json.dumps(("unread", xxhash.xxh64(str(id(obj)).encode()).hexdigest())), ())
+    return _Form(json.dumps(_relation_unread_label(obj, target.unread)), ())
 
 
 type _RelationCertificate = tuple[
@@ -3258,13 +3505,12 @@ def _canonical_relation_digest(
 
 @dataclasses.dataclass(slots=True)
 class _RelationGraph:
-    """One relation graph: each vertex's label and labelled out-edges, each holder's vertex by
-    its owner's id, and the objects it labels by their address, as no reader reads them."""
+    """One relation graph: each vertex's label and labelled out-edges, and each holder's vertex
+    by its owner's id."""
 
     local: list[str]
     edges: list[list[tuple[str, int]]]
     holders: dict[int, int]
-    unread: list[object]
 
 
 def _relation_node_label(node: _Node, blind: _RelationBlind | None) -> str:
@@ -3275,11 +3521,19 @@ def _relation_node_label(node: _Node, blind: _RelationBlind | None) -> str:
         # The code digest of a class with no source hashes its namespace (`_has_no_source`).
         sourceless = issubclass(type(node.obj), type) and _has_no_source(node.obj)
         entries = sorted(
-            (blind.key(key), "*" if sourceless or key in blind.keys else value)
+            (
+                blind.key(key),
+                "*" if sourceless or key in blind.keys else blind.codes.get(value, value),
+            )
             for key, value in entries
         )
         contributions = (
-            "*" if sourceless else sorted([blind.key(key), *rest] for key, *rest in serialized)
+            "*"
+            if sourceless
+            else sorted(
+                [blind.key(key), owner, sorted(blind.codes.get(code, code) for code in codes)]
+                for key, owner, codes in cast("list[tuple[str, str | None, list[str]]]", serialized)
+            )
         )
     return json.dumps(("node", node.kind.value, entries, contributions), separators=(",", ":"))
 
@@ -3287,12 +3541,10 @@ def _relation_node_label(node: _Node, blind: _RelationBlind | None) -> str:
 def _relation_holder_label(sites: list[_RelationSite], blind: _RelationBlind | None) -> str:
     if blind is not None:
         # Every value goes, not only an eligible key's: another key's value can hash a form that
-        # holds an eligible value, such as a partial's arguments holding a holder.
+        # holds an eligible value, such as a partial's arguments holding a holder. The sites'
+        # paths and keys are their twins already (`_relation_records`).
         sites = sorted(
-            (
-                (kind, binding, lens, _relation_blind_steps(path), blind.key(key), None)
-                for kind, binding, lens, path, key, _ in sites
-            ),
+            ((kind, binding, lens, path, key, None) for kind, binding, lens, path, key, _ in sites),
             key=json.dumps,
         )
     return json.dumps(("holder", sites), separators=(",", ":"))
@@ -3312,17 +3564,24 @@ def _relation_graph(
     that changes with a holder's value and stays unmasked makes the value-blind graph less
     symmetric, which can leave a swap stale, while a mask on a label that cannot change only adds
     fallbacks. So the value-blind graph masks each eligible key's values and the values' copies:
-    in node entries (`_relation_node_label`) and holder records (`_relation_holder_label`); in a
-    walk path's member ranks and key texts (`_RelationEdges`); in forms, where each
-    owner of an eligible key is a label without its state (`_FormBuilder.masked`,
-    `_relation_blind_identity`), so their own ranks and key texts are value-blind; and below
-    each eligible binding's path (`_relation_view`)."""
+    in node entries (`_relation_node_label`), where a holder's code digest leaves out the
+    expressions that write its observations, and holder records (`_relation_holder_label`); in a
+    walk path's member ranks and key texts, and the keys they render, each written as its twin
+    (`_RelationTwins`, `_RelationEdges`); in forms, where each owner of an eligible key is a
+    label without its state (`_FormBuilder.masked`, `_relation_blind_identity`), so their own
+    ranks and key texts are value-blind, and each part equal to an eligible observation is a copy
+    (`_relation_masked_copies`), in an ambiguous entry's key and value and in a metadata or
+    identity form alike; and below each eligible binding's path (`_relation_view`)."""
     grouped = blind is not None
     views = [_relation_view(node, families, metadata[node], blind) for node in nodes]
     indices = dict[_Node | str | _IdentityTarget, int](
         (node, index) for index, node in enumerate(nodes)
     )
-    adder = _RelationEdges([_relation_node_label(node, blind) for node in nodes], [])
+    adder = _RelationEdges(
+        [_relation_node_label(node, blind) for node in nodes],
+        [],
+        None if blind is None else lambda index, path: blind.twins.steps(nodes[index], path),
+    )
     local, edges = adder.local, adder.edges
     objects = dict[int, object]()
     for node in nodes:
@@ -3381,7 +3640,6 @@ def _relation_graph(
             metadata_forms.append(form)
             source, route = adder.route(index, path) if grouped else (index, path)
             pending.append((source, json.dumps(("metadata", route), separators=(",", ":")), form))
-    unread = list[object]()
     walked_classes = {id(node.obj) for node in nodes if node.kind is _NodeKind.CLASS}
     unread_forms = dict[tuple[int, _ReportKind], _Form]()
     seen_forms = set[tuple[int, str, int]]()
@@ -3390,11 +3648,11 @@ def _relation_graph(
         if not isinstance(value, _IdentityTarget):
             original = value
         elif value.unread is None:
-            original = _relation_target_form(value, walked_classes, blind, unread)
+            original = _relation_target_form(value, walked_classes, blind)
         else:
             original = unread_forms.get((id(value.obj), value.unread))
             if original is None:
-                original = _relation_target_form(value, walked_classes, blind, unread)
+                original = _relation_target_form(value, walked_classes, blind)
                 unread_forms[id(value.obj), value.unread] = original
         key = (source, label, id(original))
         if key in seen_forms:
@@ -3402,7 +3660,10 @@ def _relation_graph(
         seen_forms.add(key)
         form = _identity_form(original)
         index = len(local)
-        local.append(json.dumps(("metadata", form.text), separators=(",", ":")))
+        text = form.text
+        if blind is not None and blind.twins.copies:
+            text = json.dumps(_relation_masked_copies(json.loads(text), blind.twins.copies, []))
+        local.append(json.dumps(("metadata", text), separators=(",", ":")))
         edges.append([])
         edges[source].append((label, index))
         reaches = list[tuple[tuple[str, ...], _Node | str | _IdentityTarget]]()
@@ -3421,7 +3682,7 @@ def _relation_graph(
         _relation_occurrences(
             view.reaches, view.occurrences, view.roots, indices[node], indices, adder, grouped
         )
-    return _RelationGraph(local, edges, holders, unread)
+    return _RelationGraph(local, edges, holders)
 
 
 def _relation_blind_identity(obj: object, owners: frozenset[int]) -> "_Form":
@@ -3452,9 +3713,11 @@ def _relation_blind_identity(obj: object, owners: frozenset[int]) -> "_Form":
         return _Form(json.dumps(_TOO_DEEP), ())
 
 
-def _relation_orbit_fallback(graph: _RelationGraph, records: Mapping[int, str]) -> int | None:
-    """The owner id of a holder that an automorphism of the value-blind graph `graph` maps onto
-    a holder with another complete record, or None when there is none.
+def _relation_orbit_fallback(
+    graph: _RelationGraph, records: Mapping[int, str]
+) -> tuple[int, int] | None:
+    """The owner ids of two holders that an automorphism of the value-blind graph `graph` maps
+    onto each other while their complete records differ, or None when there are none.
 
     An automorphism keeps refined colours, so only holders of one colour can share an orbit.
     Within one colour, two holders share an orbit exactly when the graph's canonical certificate
@@ -3467,14 +3730,15 @@ def _relation_orbit_fallback(graph: _RelationGraph, records: Mapping[int, str]) 
     for members in classes.values():
         if len({records[identity] for identity in members}) < 2:
             continue
-        seen = dict[_RelationCertificate, str]()
+        seen = dict[_RelationCertificate, int]()
         for identity in members:
             individual = _relation_refine(
                 _relation_individualize(colours, graph.holders[identity]), outgoing, incoming
             )
             leaf = _least_relation_leaf(graph.local, outgoing, incoming, counted, individual, 0)
-            if seen.setdefault(leaf.certificate, records[identity]) != records[identity]:
-                return identity
+            other = seen.setdefault(leaf.certificate, identity)
+            if records[other] != records[identity]:
+                return identity, other
     return None
 
 
@@ -3503,24 +3767,58 @@ def _detached_sources() -> Generator[None]:
         _active_evidence.reset(evidence)
 
 
+def _relation_holder_codes(
+    nodes: Sequence[_Node], families: Mapping[str, set[str]], keys: frozenset[str]
+) -> dict[str, str]:
+    """Each holder's code digest, by the digest with the expressions that write its eligible
+    observations left out (`_relation_holder_code`): the digest of the function or class node
+    that owns a member binding an eligible key, by the steps of those members. Two holders with
+    one digest leave out the expressions of both."""
+    steps = dict[int, set[str]]()
+    for node in nodes:
+        for member in _relation_held(node, families, keys):
+            if member.path:
+                steps.setdefault(id(member.owner), set[str]()).add(member.path[-1])
+    owned = dict[str, tuple[_Node, set[str]]]()
+    for node in nodes:
+        prefix = _RELATION_CODE_PREFIXES.get(node.kind)
+        found = steps.get(id(_binding_owner(node.obj)))
+        digest = None if prefix is None else node.own_entries.get(f"{prefix}:{node.key}")
+        if digest and found:
+            owned.setdefault(digest, (node, set[str]()))[1].update(found)
+    codes = dict[str, str]()
+    for digest, (node, found) in owned.items():
+        try:
+            codes[digest] = _relation_holder_code(node.obj, frozenset(found))
+        except _DeepInputRefusal:
+            codes[digest] = "*"
+    return codes
+
+
 def _relation_digest(
     nodes: list[_Node],
     families: dict[str, set[str]],
+    reached: Mapping[_Node, tuple[_Node, tuple[str, ...]]],
     owners: frozenset[int],
-    keys: frozenset[str],
+    eligible: frozenset[str],
 ) -> str:
-    """Hash the exact rooted relation graph. Each node's
-    `Annotated` metadata is read here, so only a projection with an eligible key reads it. A part
-    no row reads, and no other reader reads (`_relation_descriptor_form`, or the class node of a
-    callable loader, `_relation_callable_form`), is labelled by its object, so the stage reruns,
-    with the warning a function with no source gives (`_compute_function_hash`).
+    """Hash the exact rooted relation graph. Each node's `Annotated` metadata is read here, so
+    only a projection with an eligible key reads it. A part no row reads, and no other reader
+    reads (`_relation_descriptor_form`, or the class node of a callable loader,
+    `_relation_callable_form`), is labelled by its kind and class (`_relation_unread_label`).
+    `eligible` holds the eligible keys, and `reached` each node's first-reach parent and path.
 
     A swap of eligible values between holders that only state the graph does not hold tells
     apart leaves the exact graph isomorphic, so its digest would not change. So the value-blind
     graph (`_relation_graph`) is built too, and when one of its automorphisms maps a holder onto
-    a holder with another complete record (`_relation_orbit_fallback`), every holder is labelled
-    by its object, with the same warning. Otherwise any change to the assignment of values
-    changes the exact graph's canonical form."""
+    a holder with another complete record (`_relation_orbit_fallback`), every binding owner is
+    labelled by a token drawn for this fingerprint and its order of first visit, with one
+    warning that names the stage, the shared key and the two holders. Nothing outlives the
+    fingerprint, so the stage reruns wherever it is fingerprinted again: in a new process, after
+    a watch reload, and on each call outside `Pipeline.ensure_fingerprint`'s memo, such as
+    `pivot.api.stage_fingerprint`; within one loaded pipeline, status, commit and the run read
+    the memo's one fingerprint. Otherwise any change to the assignment of values changes the
+    exact graph's canonical form."""
     with _detached_sources():
         records, objects = _relation_records(nodes, families)
         metadata = {
@@ -3532,44 +3830,60 @@ def _relation_digest(
             for node in nodes
         }
         graph = _relation_graph(nodes, families, records, metadata, None)
-        values = _relation_values(nodes, families, keys)
-        renames = dict[str, str]()
+        values = _relation_values(nodes, families, eligible)
+        twins = _RelationTwins(
+            owners,
+            copies=frozenset(
+                value
+                for node in nodes
+                for member in node.members
+                for key, value in member.written
+                if key in eligible
+            ),
+        )
+        twin_keys = _RelationRenames(_relation_twin_keys(nodes, reached, twins))
+        renames = dict(twin_keys.renames)
         for node in nodes:
             name = node.key.partition("@")[0]
             if "@" in node.key:
-                renames[node.key] = f"{name}@*"
+                renames[node.key] = f"{twin_keys(name)}@*"
             if node in values and name:
-                renames[name] = f"{name}@*"
-        blind = _relation_graph(
-            nodes, families, records, metadata, _RelationBlind(keys, owners, values, renames)
+                renames[name] = f"{twin_keys(name)}@*"
+        blind = _RelationBlind(
+            eligible,
+            owners,
+            values,
+            _RelationRenames(renames),
+            twins,
+            _relation_holder_codes(nodes, families, eligible),
         )
+        blind_records, _ = _relation_records(nodes, families, blind)
+        value_blind = _relation_graph(nodes, families, blind_records, metadata, blind)
         texts = {
             identity: json.dumps(sites, separators=(",", ":"))
             for identity, sites in records.items()
         }
-        symmetric = _relation_orbit_fallback(blind, texts)
+        symmetric = _relation_orbit_fallback(value_blind, texts)
     if symmetric is not None:
-        for identity, vertex in graph.holders.items():
-            label = ("unread", xxhash.xxh64(str(identity).encode()).hexdigest())
+        token = os.urandom(8).hex()
+        for order, (identity, vertex) in enumerate(graph.holders.items()):
             graph.local[vertex] = json.dumps(
-                ("holder", records[identity], label), separators=(",", ":")
+                ("holder", records[identity], ("object", token, order)), separators=(",", ":")
             )
-    if graph.unread:
-        first = graph.unread[0]
-        _logger.warning(
-            "Cannot read the state of '%s', which tells apart the objects under one manifest "
-            + "key. Using non-deterministic fallback — this stage will re-run every time. Make it "
-            + "a value Pivot reads, such as a scalar or a dataclass of scalars, for stable "
-            + "fingerprinting.",
-            _definition_ref(first if issubclass(type(first), type) else type(first)),
+        first, second = symmetric
+        shared = sorted(
+            {site[4] for site in records[first]} & {site[4] for site in records[second]} & eligible
         )
-    elif symmetric is not None:
         _logger.warning(
-            "No state Pivot reads tells '%s' apart from another object under one manifest key. "
-            + "Using non-deterministic fallback — this stage will re-run every time. Make what "
-            + "tells them apart a value Pivot reads, such as a scalar or a dataclass of scalars, "
-            + "for stable fingerprinting.",
-            _relation_holder_ref(objects[symmetric]),
+            "Stage '%s': no state Pivot reads tells '%s' apart from '%s' under %s. Using "
+            + "non-deterministic fallback — this stage will re-run in every new process and "
+            + "after every watch reload, and pivot verify will not pass. Make what tells them "
+            + "apart a value Pivot reads, such as a scalar or a dataclass of scalars, for stable "
+            + "fingerprinting.",
+            _current_stage_name.get() or "<unknown>",
+            _relation_holder_ref(objects[first]),
+            _relation_holder_ref(objects[second]),
+            ", ".join(f"'values:{key}'" for key in shared),
         )
     return _canonical_relation_digest(graph.local, graph.edges)
 
@@ -3596,6 +3910,7 @@ def _project(
     reads = list[tuple[tuple[str, ...], str]]()
     queue = collections.deque([(root, tuple[str, ...]())])
     seen = {id(root)}
+    reached = dict[_Node, tuple[_Node, tuple[str, ...]]]()
     bindings = dict[str, list[tuple[_BindingMember, _Node, tuple[str, ...]]]]()
     nodes = list[_Node]()
     edges = dict[_Node, list[tuple[tuple[str, ...], _Node]]]()
@@ -3641,6 +3956,7 @@ def _project(
         for steps, child in children:
             if id(child) not in seen:
                 seen.add(id(child))
+                reached[child] = (node, steps)
                 queue.append((child, (*path, *steps)))
     eligible = dict[str, set[tuple[str, ...]]]()
     # Each binding member has one holder, however many values it writes.
@@ -3705,6 +4021,7 @@ def _project(
         _relation_digest(
             nodes,
             families,
+            reached,
             frozenset(identity for key in eligible for identity in holders[key]),
             frozenset(eligible),
         )
@@ -7200,15 +7517,15 @@ def _resolve_annotations_individually(func: Callable[..., Any]) -> dict[str, Any
 
 def _resolved_type_hints(func: Callable[..., Any], *, extras: bool = False) -> dict[str, Any]:
     """Return `func`'s type hints, resolved once per function per process; with `extras`, with
-    their `Annotated` metadata, from a cache of their own."""
+    their `Annotated` metadata, resolved on each call: such hints can hold a `type` alias whose
+    function's globals hold `func`, so a cache weakly keyed by `func` would keep its module
+    alive after a re-import, and only a relation digest reads them."""
     _t = metrics.start()
-    cache = _get_type_hints_extras_cache if extras else _get_type_hints_cache
     # Check cache first. TypeError raised for non-weakly-referenceable functions (builtins).
     try:
-        hints = cache.get(func)
+        hints = None if extras else _get_type_hints_cache.get(func)
     except TypeError:
         hints = None  # Not in cache and can't be cached
-
     if hints is None:
         # The walk enters no marked function, so a mark on `func`'s chain is below it.
         marked = _mark_on_chain(func)
@@ -7232,9 +7549,10 @@ def _resolved_type_hints(func: Callable[..., Any], *, extras: bool = False) -> d
                     hints = typing.get_type_hints(func, globalns=globalns, include_extras=extras)
             except Exception:
                 hints = _resolve_annotations_individually(func)
-        # Cache result if function is weakly referenceable
-        with contextlib.suppress(TypeError):
-            cache[func] = hints
+        if not extras:
+            # Cache result if function is weakly referenceable
+            with contextlib.suppress(TypeError):
+                _get_type_hints_cache[func] = hints
 
     metrics.end("fingerprint.get_type_hints", _t)
     return hints
@@ -7834,9 +8152,9 @@ class _ReportKind(enum.Enum):
 
 
 # A part whose state no row reads: an admitted form refuses the stage at each (`_admit`), and an
-# identity form keeps it as an identity a relation digest labels by its object, except a callable
-# loader whose class node the walk holds (`_relation_callable_form`). A tuple, so `in` compares by
-# identity and runs no `Enum.__hash__`.
+# identity form keeps it as an identity, which a relation digest labels by its kind and class
+# (`_relation_unread_label`), except a callable loader whose class node the walk holds
+# (`_relation_callable_form`). A tuple, so `in` compares by identity and runs no `Enum.__hash__`.
 _UNREAD_KINDS = (
     _ReportKind.OPAQUE,
     _ReportKind.MARK,
@@ -7855,7 +8173,7 @@ type _Report = tuple[tuple[str, ...], _ReportKind, Any]
 class _FormOccurrence:
     """One ambiguous member or entry, with report bounds and explicit nested occurrence indices.
     An entry keeps its key and value (`values`), which the value-blind relation graph forms again
-    with its owners masked (`_relation_graph`)."""
+    with its owners and the copies of eligible observations masked (`_relation_graph`)."""
 
     kind: str
     path: tuple[str, ...]
@@ -8382,8 +8700,10 @@ class _FormBuilder:
 
     def masked(self, value: Any) -> Any:
         """An owner of an eligible shared key in a value-blind form (`mask`): a function by its
-        name and code, a class by its definition name, anything else by its class, so the label
-        holds none of the state a swap of eligible values changes. Its parts are not formed."""
+        name and its code with the expressions that write its state left out
+        (`_relation_holder_code`), an `lru_cache` wrapper by its function's, a class by its
+        definition name, anything else by its class, so the label holds none of the state a swap
+        of eligible values changes. Its parts are not formed."""
         value_type: type[Any] = type(value)  # pyright: ignore[reportUnknownVariableType] - any class
         if issubclass(value_type, type):
             if not is_user_code(value):
@@ -8392,15 +8712,16 @@ class _FormBuilder:
                 return self.hooked(value)
             self.report(_ReportKind.CLASS, value)
             return ["masked-class", _definition_ref(value)]
-        if value_type is types.FunctionType:
-            if is_user_code(value):
+        function = _read_step(value, "wr") if value_type is _LRU_CACHE_TYPE else value
+        if type(function) is types.FunctionType:
+            if value_type is types.FunctionType and is_user_code(value):
                 self.report(_ReportKind.FUNCTION, value)
             try:
-                code = hash_function_ast(value)
+                code = _relation_holder_code(function, None)
             except _DeepInputRefusal as error:
                 self.too_deep(error)
                 code = _TOO_DEEP
-            return ["masked-function", _definition_ref(value), code]
+            return ["masked-function", _definition_ref(function), code]
         return ["masked", _definition_ref(value_type)]
 
     def external(self, value: Any) -> Any:
@@ -10901,6 +11222,85 @@ def _compute_function_hash(
         return xxhash.xxh64(ast_str.encode()).hexdigest()
     finally:
         metrics.end("fingerprint._compute_function_hash", _t)
+
+
+def _relation_mask_expressions(tree: ast.Module, steps: frozenset[str] | None) -> None:
+    """Replace, in the first definition of `tree`, the expression that writes each observation
+    `steps` names (each one it can write for None) by one placeholder: a parameter's default
+    (`d:<name>`), the arguments of its decorators' calls (`lc`, an `lru_cache`'s settings), a
+    class statement's assigned value (`ca:`, `fd:`, `m:<name>`, `mc` for `model_config`)."""
+    definition = next(
+        (
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef))
+        ),
+        None,
+    )
+    if definition is None:
+        return
+
+    def wanted(*names: str) -> bool:
+        return steps is None or not steps.isdisjoint(names)
+
+    if isinstance(definition, ast.ClassDef):
+        for statement in definition.body:
+            if isinstance(statement, ast.Assign):
+                targets = [
+                    target.id for target in statement.targets if isinstance(target, ast.Name)
+                ]
+            elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
+                targets = [statement.target.id] if isinstance(statement.target, ast.Name) else []
+            else:
+                continue
+            if any(
+                wanted(f"ca:{name}", f"fd:{name}", f"m:{name}")
+                or (name == "model_config" and wanted("mc"))
+                for name in targets
+            ):
+                statement.value = ast.Name(id="*", ctx=ast.Load())
+        return
+    arguments = definition.args
+    positional = [*arguments.posonlyargs, *arguments.args]
+    first = len(positional) - len(arguments.defaults)
+    for index, argument in enumerate(positional[first:]):
+        if wanted(f"d:{argument.arg}"):
+            arguments.defaults[index] = ast.Name(id="*", ctx=ast.Load())
+    for index, argument in enumerate(arguments.kwonlyargs):
+        if arguments.kw_defaults[index] is not None and wanted(f"d:{argument.arg}"):
+            arguments.kw_defaults[index] = ast.Name(id="*", ctx=ast.Load())
+    if not isinstance(definition, ast.Lambda) and wanted("lc"):
+        for decorator in definition.decorator_list:
+            if isinstance(decorator, ast.Call):
+                decorator.args = [ast.Name(id="*", ctx=ast.Load()) for _ in decorator.args]
+                for keyword in decorator.keywords:
+                    keyword.value = ast.Name(id="*", ctx=ast.Load())
+
+
+def _relation_holder_code(obj: Any, steps: frozenset[str] | None) -> str:
+    """The code digest of holder `obj` in the value-blind relation graph: the digest of its
+    source (`_compute_function_hash`) with the expression that writes each of its eligible
+    observations `steps` one placeholder (`_relation_mask_expressions`), as a source edit can move
+    a value between holders with its expression. Code read other than as source, a code object
+    or a name, holds no such expression and keeps its digest."""
+    target = _source_object(obj)
+    if target is None or (hasattr(obj, "__wrapped__") and hasattr(obj, "__code__")):
+        return hash_function_ast(obj)
+    try:
+        source = loaded_source.getsource(target, follow_wrapped=False)
+    except (OSError, TypeError):
+        return hash_function_ast(obj)
+    try:
+        with gc_guard.pause_gc():
+            tree = ast.parse(textwrap.dedent(source))
+            _strip_stage_decorator(tree, cast("dict[str, Any]", getattr(obj, "__globals__", {})))
+            _relation_mask_expressions(tree, steps)
+            text = ast.dump(_normalize_ast(tree), annotate_fields=True, include_attributes=False)
+    except SyntaxError:
+        return hash_function_ast(obj)
+    except RecursionError:
+        return "*"
+    return xxhash.xxh64(text.encode()).hexdigest()
 
 
 # Namespace entries pydantic generates for a model from what `_pydantic_model_parts` records

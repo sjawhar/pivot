@@ -227,6 +227,7 @@ Common causes:
 | Symptom | Cause | Fix |
 |---------|-------|-----|
 | Stage is "stale" | Code or params changed without re-running | Run `pivot repro` locally, commit lock files |
+| A stage is "stale" on every run, and Pivot warns "Using non-deterministic fallback"; every stage downstream of it fails as "Upstream stale" | The stage takes the per-object fallback: same-code holders under one key differ only in their values and in state Pivot does not read, so each new process, `pivot verify` included, draws a new label for it. Its run in each new process also writes its lock with new bytes | Running `pivot repro` and committing the locks does not help: the next process draws another label, so a CI step that runs `pivot verify` fails on every run, and the committed lock changes with each run in a new process. Make what tells the holders apart a value Pivot reads, such as a scalar or a dataclass of scalars; the warning names the stage, the key and two holders |
 | Missing output files | Outputs weren't pushed to remote | Run `pivot push` after `pivot repro` |
 | Dep hash mismatch | Input data changed without re-running | Run `pivot repro` to regenerate outputs |
 

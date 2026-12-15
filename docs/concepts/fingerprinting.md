@@ -259,6 +259,7 @@ raises `StageDefinitionError`; use [StageParams](parameters.md) instead.
 | Add/remove comments | **No** |
 | Change whitespace/formatting | **No** |
 | Change an unused import | **No** |
+| Nothing, in a stage whose same-code holders share a key and differ only in their values and in state Pivot does not read (Pivot warns "Using non-deterministic fallback", naming the stage, the key and two holders) | Yes, in every new process and after every watch reload, because its label is drawn at each fingerprint; a second run against one loaded pipeline is cached. Each such rerun writes its lock with new bytes, so a committed lock changes with each one, and `pivot verify` fails the stage and every stage downstream of it ([Shared value keys](../architecture/fingerprinting.md#shared-value-keys)) |
 | Change a library installed from git, a local directory or a local wheel or sdist that your stage uses, or a library installed that way that it depends on, and reinstall it | Yes |
 | Edit such a library's installed files in place (in `site-packages`) | Yes |
 | Reinstall the same files of such a library from another commit or path, with pip or uv, into another virtual environment, or with only its version changed | **No** |

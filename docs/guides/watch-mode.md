@@ -76,6 +76,11 @@ Changes that trigger re-runs:
 - Editing through a symlinked path reruns every stage that consumes the same underlying input file
 - Editing a stage's Python source code (detected by [fingerprinting](../concepts/fingerprinting.md))
 - Editing parameter files
+- Any reload, for a stage that takes the per-object fallback (Pivot warns "Using non-deterministic
+  fallback"): its holders differ only in values and in state Pivot does not read, so its label is
+  drawn at each fingerprint and every reload reruns it, even after an edit that changes nothing it
+  reads, and each such run writes its lock with new bytes. A downstream stage whose inputs are
+  unchanged stays cached ([Shared value keys](../architecture/fingerprinting.md#shared-value-keys))
 
 Changes that do **not** trigger re-runs:
 

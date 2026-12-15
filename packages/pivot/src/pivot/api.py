@@ -126,6 +126,9 @@ def stage_fingerprint(
     its manifest as a lock records it, whether unsafe fingerprinting downgraded a refusal, and
     the submodules it reads through library packages. As a run computes it, the manifest cache
     included; ``use_manifest_cache=False`` walks the stage's code even where that cache holds it.
+    Each call fingerprints the stage anew, outside a loaded pipeline's ``ensure_fingerprint``
+    memo, so a stage that takes the per-object fallback (its holders differ only in values and
+    state Pivot does not read; Pivot logs a warning) gives another manifest on every call.
     Raises ``pivot.exceptions.PivotError`` naming the stage when Pivot refuses to fingerprint it.
     """
     computed, _evidence = fingerprint.until_current(

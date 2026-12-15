@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import re
 import subprocess
@@ -151,13 +152,26 @@ def _helper_load_holders(
     return info, holders
 
 
+def _helper_fallback_count(caplog: pytest.LogCaptureFixture) -> int:
+    count = sum(
+        "Using non-deterministic fallback" in record.getMessage() for record in caplog.records
+    )
+    caplog.clear()
+    return count
+
+
 def _helper_assert_holder_swap(
     info: api.RegistryStageInfo,
     holders: tuple[types.FunctionType, ...],
     monkeypatch: pytest.MonkeyPatch,
-    before_order: tuple[int, int],
-    after_order: tuple[int, int],
+    caplog: pytest.LogCaptureFixture,
+    swap: tuple[tuple[int, int], tuple[int, int]],
+    fallbacks: int,
 ) -> tuple[dict[str, str], dict[str, str]]:
+    """Swap two holders' VALUEs; each fingerprint of the swap warns of the fallback
+    `fallbacks` times."""
+    before_order, after_order = swap
+    caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
     original = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
     first = next(
         holder
@@ -170,12 +184,16 @@ def _helper_assert_holder_swap(
     for holder, index in zip(others, before_order, strict=True):
         monkeypatch.setitem(holder.__globals__, "VALUE", values[index])
     before_output = info["func"]()
+    caplog.clear()
     before = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    assert _helper_fallback_count(caplog) == fallbacks
 
     for holder, index in zip(others, after_order, strict=True):
         monkeypatch.setitem(holder.__globals__, "VALUE", values[index])
     after_output = info["func"]()
+    caplog.clear()
     after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    assert _helper_fallback_count(caplog) == fallbacks
 
     assert after_output != before_output, "Swapping VALUE must change the executed stage's output"
     assert {key: value for key, value in before.items() if not key.startswith("values:")} == {
@@ -233,12 +251,17 @@ def test_same_named_held_loader_inheritance_keeps_ordinary_keys(
 def test_unordered_holder_swaps_change_the_manifest(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     container: str,
     before_order: tuple[int, int],
     after_order: tuple[int, int],
 ) -> None:
+    """Holders that only their values tell apart take the fallback: one warning per
+    fingerprint."""
     info, holders = _helper_load_holders(same_stat_project, monkeypatch, container)
-    _helper_assert_holder_swap(info, holders, monkeypatch, before_order, after_order)
+    _helper_assert_holder_swap(
+        info, holders, monkeypatch, caplog, (before_order, after_order), fallbacks=1
+    )
 
 
 @pytest.mark.parametrize(
@@ -251,6 +274,7 @@ def test_unordered_holder_swaps_change_the_manifest(
 def test_tuple_holder_swaps_change_the_manifest(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     before_order: tuple[int, int],
     after_order: tuple[int, int],
 ) -> None:
@@ -260,7 +284,7 @@ def test_tuple_holder_swaps_change_the_manifest(
     assert info["func"]() == [("a", 3), ("b", 1), ("c", 2)]
 
     before, after = _helper_assert_holder_swap(
-        info, holders, monkeypatch, before_order, after_order
+        info, holders, monkeypatch, caplog, (before_order, after_order), fallbacks=0
     )
     assert before["const:pipeline.VALUE"] == after["const:pipeline.VALUE"] == "3", (
         "Untied tuple holders must retain their non-minimal first ordinary value"

@@ -3,6 +3,7 @@ from __future__ import annotations
 import collections
 import functools
 import json
+import logging
 import os
 import pathlib
 import subprocess
@@ -25,6 +26,7 @@ pytestmark = pytest.mark.usefixtures("isolated_record")
 _STAGE_NAME = "canonical/result"
 _VALUE_KEY = "values:default:component.marker.value"
 _NOISE_KEY = "values:default:noise.marker.value"
+_FALLBACK = "Using non-deterministic fallback"
 type _Edges = frozenset[frozenset[types.FunctionType]]
 type _RelationGraph = tuple[list[str], list[list[tuple[str, int]]], int]
 
@@ -567,9 +569,23 @@ def _helper_snapshot_relation_holders(
         )
 
 
+def _helper_counted_values_entry(key: str) -> bool:
+    """Whether `fingerprint._has_values_entries` counts `key`: a `values:` key, or a `:values:` key
+    inside a loader entry."""
+    return key.startswith("values:") or ":values:" in key
+
+
 def _helper_block_manifest(
-    info: api.RegistryStageInfo, value_keys: tuple[str, ...]
+    info: api.RegistryStageInfo,
+    value_keys: tuple[str, ...],
+    caplog: pytest.LogCaptureFixture,
+    fallbacks: int,
 ) -> tuple[dict[str, str], _HolderRecords]:
+    """The fresh manifest and holder records, after checking that each of a cache-enabled and a
+    fresh call warned of the fallback `fallbacks` times and that the two agree: on every entry, or,
+    where the stage takes the fallback, on every entry but those `_helper_counted_values_entry`
+    counts, which differ as each fingerprint draws its own label."""
+    caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
     results = list[api.ComputedFingerprint]()
     records = list[_HolderRecords]()
     for use_manifest_cache in (True, False):
@@ -580,6 +596,9 @@ def _helper_block_manifest(
                 api.stage_fingerprint, _STAGE_NAME, info, use_manifest_cache=use_manifest_cache
             ),
         )
+        warnings = sum(_FALLBACK in record.getMessage() for record in caplog.records)
+        caplog.clear()
+        assert warnings == fallbacks, "Each fingerprint must warn of the fallback where it fires"
         assert result.unsafe is False, "The real stage must be fingerprintable without unsafe mode"
         assert not any(key.startswith("unreadable-source:") for key in result.manifest)
         assert all(key in result.manifest for key in value_keys), (
@@ -588,13 +607,23 @@ def _helper_block_manifest(
         assert len(snapshots) == 1, "Observe one actual relation digest per public API call"
         results.append(result)
         records.append(snapshots[0])
-    assert results[0].manifest == results[1].manifest, (
-        "Cache-enabled and fresh calls must agree on every manifest entry"
-    )
+    cached, fresh = results[0].manifest, results[1].manifest
+    if fallbacks:
+        assert cached.keys() == fresh.keys()
+        assert {
+            key: value for key, value in cached.items() if not _helper_counted_values_entry(key)
+        } == {key: value for key, value in fresh.items() if not _helper_counted_values_entry(key)}
+        assert {
+            key: value for key, value in cached.items() if _helper_counted_values_entry(key)
+        } != {key: value for key, value in fresh.items() if _helper_counted_values_entry(key)}, (
+            "Each fingerprint of a fallback stage must draw its own label"
+        )
+    else:
+        assert cached == fresh, "Cache-enabled and fresh calls must agree on every manifest entry"
     assert records[0] == records[1], (
         "Cache-enabled and fresh calls must expose identical actual holder records"
     )
-    return results[1].manifest, records[1]
+    return fresh, records[1]
 
 
 def _helper_block_container[T](
@@ -617,7 +646,10 @@ def _helper_block_container[T](
     [pytest.param("set", id="set"), pytest.param("frozenset", id="frozenset")],
 )
 def test_interchangeable_member_multiplicity_changes_manifest(
-    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, container: str
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    container: str,
 ) -> None:
     closure_route = source_races.Route(same_stat_project, "equal_closures", "project")
     closure_route.write(_EQUAL_CLOSURE_SOURCE)
@@ -638,7 +670,7 @@ def test_interchangeable_member_multiplicity_changes_manifest(
     )
     assert len(before_members) == 2
     assert info["func"]() == "17"
-    before, _ = _helper_block_manifest(info, (_NOISE_KEY,))
+    before, _ = _helper_block_manifest(info, (_NOISE_KEY,), caplog, 0)
 
     after_members = _helper_block_container(container, members)
     monkeypatch.setattr(
@@ -648,7 +680,7 @@ def test_interchangeable_member_multiplicity_changes_manifest(
     )
     assert len(after_members) == 3
     assert info["func"]() == "24"
-    after, _ = _helper_block_manifest(info, (_NOISE_KEY,))
+    after, _ = _helper_block_manifest(info, (_NOISE_KEY,), caplog, 0)
 
     assert closure_route.path.read_bytes() == _EQUAL_CLOSURE_SOURCE
     assert noise_route.path.read_bytes() == _NOISE_SOURCE
@@ -661,11 +693,11 @@ def test_interchangeable_member_multiplicity_changes_manifest(
 
 
 @pytest.mark.parametrize(
-    ("container", "same_holder_records"),
+    ("container", "same_holder_records", "fallbacks"),
     [
-        pytest.param("set", True, id="set"),
-        pytest.param("frozenset", True, id="frozenset"),
-        pytest.param("tuple", False, id="tuple-control"),
+        pytest.param("set", True, 1, id="set"),
+        pytest.param("frozenset", True, 1, id="frozenset"),
+        pytest.param("tuple", False, 0, id="tuple-control"),
     ],
 )
 @pytest.mark.parametrize(
@@ -678,8 +710,10 @@ def test_interchangeable_member_multiplicity_changes_manifest(
 def test_interchangeable_member_class_multiplicity_changes_values_digest(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     container: str,
     same_holder_records: bool,
+    fallbacks: int,
     before_pairs: tuple[tuple[str, int], ...],
     after_pairs: tuple[tuple[str, int], ...],
 ) -> None:
@@ -712,7 +746,7 @@ def test_interchangeable_member_class_multiplicity_changes_values_digest(
     assert before_output == list(before_pairs)
     assert collections.Counter(label for label, _ in before_output) == {"a": 3, "b": 3}
     assert collections.Counter(value for _, value in before_output) == {1: 3, 2: 3}
-    before, before_records = _helper_block_manifest(info, _MEMBER_VALUE_KEYS)
+    before, before_records = _helper_block_manifest(info, _MEMBER_VALUE_KEYS, caplog, fallbacks)
 
     for label, value, (label_text, scalar) in zip(labels, values, after_pairs, strict=True):
         monkeypatch.setattr(label, "LABEL", label_text)
@@ -722,7 +756,7 @@ def test_interchangeable_member_class_multiplicity_changes_values_digest(
     assert collections.Counter(label for label, _ in after_output) == {"a": 3, "b": 3}
     assert collections.Counter(value for _, value in after_output) == {1: 3, 2: 3}
     assert before_output != after_output
-    after, after_records = _helper_block_manifest(info, _MEMBER_VALUE_KEYS)
+    after, after_records = _helper_block_manifest(info, _MEMBER_VALUE_KEYS, caplog, fallbacks)
 
     assert module._BOUND is bound, "Only existing scalar bindings may change"
     assert label_route.path.read_bytes() == _MEMBER_LABEL_SOURCE
