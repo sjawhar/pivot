@@ -11,7 +11,9 @@ the pipeline's load, or the command's resolution of its targets, both before the
 ``full`` generates each cause alone on each of its subjects, each pair of causes of two kinds
 that change different things, each pair of one kind on two subjects, each in the target modes
 that reach its causes, with the flags that reach them (``Kind.flags``) and those they need
-(``Kind.needs``). ``fixed`` is the covering subset the normal test job runs.
+(``Kind.needs``), and the pairs of ``_FURTHER_PAIRS``. ``fixed`` is the subset the normal test
+job runs: each kind alone, and each pair type, target mode and flag once; the seeded run of
+``full`` holds the rest (``full_coverage``).
 """
 
 from __future__ import annotations
@@ -37,9 +39,9 @@ type TargetMode = Literal["none", "given", "reversed"]
 type Group = Literal["repro", "run", "leave-out"]
 """A run and its predictions: `pivot repro`, `pivot run` and `pivot repro --all --keep-going`."""
 
-type Effect = Literal["start", "expansion", "decision", "restored"]
+type Effect = Literal["start", "expansion", "decision", "restored", "copied"]
 """What a run does with a cause: refuses at its start, fails a mapped stage's expansion, decides
-that a stage cannot run, or restores a tracked path."""
+that a stage cannot run, restores a tracked path, or restores it as a copy of its cache object."""
 
 FLAG_ARGS: Mapping[Flag, tuple[str, ...]] = {
     "checkout-missing": ("--checkout-missing",),
@@ -58,6 +60,9 @@ _RESOURCE_FLAGS: frozenset[Flag] = frozenset(
 
 TARGET_MODES: tuple[TargetMode, ...] = ("none", "given", "reversed")
 
+INSTANCES: Mapping[str, tuple[str, ...]] = {"p/cut": ("p/cut@a", "p/cut@b")}
+"""The pipeline's mapped stage and its instances, one for each file its producer writes."""
+
 
 class Kind(NamedTuple):
     """A kind of refusal."""
@@ -70,8 +75,9 @@ class Kind(NamedTuple):
     names to reach it, the stage, mapped stage or instance it changes, or, where no stage holds
     the cause, a stage of the pipeline."""
     footprint: tuple[str, ...]
-    """What it changes, with ``{subject}``, and ``{stage}`` (an instance's mapped stage), filled
-    in: two causes that change one thing do not pair."""
+    """What it changes, with ``{subject}``, ``{stage}`` (an instance's mapped stage) and
+    ``{instance}`` (each instance of a mapped stage, ``INSTANCES``; an instance is its own)
+    filled in: two causes that change one thing do not pair."""
     alone: tuple[Group, Effect]
     """What the run of the group does with it alone on its default subject, in the first target
     mode it is emitted in, with no flag but those it needs: a case that does not set its cause
@@ -87,6 +93,11 @@ class Kind(NamedTuple):
     """`pivot status --json` refuses it too, as the documentation and the tests say it does."""
     decisions_refuse: bool = False
     """`pivot.api.stage_decisions` refuses it too, as its docstring and the tests say it does."""
+    refusal: tuple[str, str] = ("", "")
+    """Of a kind whose run alone refuses at its start (``alone``), the class of the error that
+    run raises, and what its message names: the path, stage, key or option the cause changes,
+    with ``{subject}``, ``{stage}``, ``{tracked}`` (the subject's tracked path) and ``{input}``
+    (the input of the subject's stage) filled in, each copy's root read as ``<root>``."""
 
 
 _PLAIN = ("p/copy", "p/other", "p/make", "p/score", "p/cut", "p/cut@a")
@@ -95,6 +106,11 @@ one reading the other's output, the mapped stage, and the mapped stage through a
 
 _TRACKED_READERS = ("p/reada", "p/readb")
 """The stages that each read a tracked file of their own."""
+
+_CONFIG_ERROR = "pivot.exceptions.PipelineConfigError"
+_CACHE_ERROR = "pivot.exceptions.CacheError"
+_TRACKED_MISSING = "pivot.exceptions.TrackedFileMissingError"
+_INVALID = "pivot.exceptions.ValidationError"
 
 KINDS: Mapping[str, Kind] = {
     # The check of the loaded pipeline's state directory, which an embedder's `after_load` hook
@@ -107,6 +123,7 @@ KINDS: Mapping[str, Kind] = {
         ("config:core.state_dir",),
         ("repro", "start"),
         decisions_refuse=True,
+        refusal=(_CONFIG_ERROR, "<root>/.state"),
     ),
     # Each command refuses it as it loads the pipeline (discovery), before the start, so the
     # start's own check of it (step 1), for a pipeline loaded earlier, meets none
@@ -117,12 +134,14 @@ KINDS: Mapping[str, Kind] = {
         ("repro", "start"),
         status_refuses=True,
         decisions_refuse=True,
+        refusal=(_CONFIG_ERROR, "<root>/data"),
     ),
     "own_mount_store": Kind(
         "step 2: a cache whose object store is a mount of its own",
         ("p/copy",),
         ("mount:store",),
         ("repro", "start"),
+        refusal=(_CACHE_ERROR, "<root>/.pivot/cache/files"),
     ),
     "missing_tracked_unread": Kind(
         "step 4: a missing tracked file no stage reads",
@@ -130,6 +149,7 @@ KINDS: Mapping[str, Kind] = {
         ("tracked:ghost",),
         ("repro", "start"),
         flags=("checkout-missing",),
+        refusal=(_TRACKED_MISSING, "<root>/data/raw/ghost.txt"),
     ),
     "missing_tracked_output": Kind(
         "step 4: a missing tracked file at a stage's output",
@@ -137,6 +157,7 @@ KINDS: Mapping[str, Kind] = {
         ("tracked:output:{subject}",),
         ("repro", "start"),
         flags=("checkout-missing",),
+        refusal=(_TRACKED_MISSING, "<root>/data/{stage}.txt"),
     ),
     "missing_tracked_read": Kind(
         "step 4 (no targets), step 6 (targets): a missing tracked file a stage reads",
@@ -144,13 +165,17 @@ KINDS: Mapping[str, Kind] = {
         ("tracked:{subject}",),
         ("repro", "start"),
         flags=("checkout-missing",),
+        refusal=(_TRACKED_MISSING, "{tracked}"),
     ),
+    # The mapped stage, named itself or through an instance, loses its producer's input, so a
+    # run in leave-out mode with targets leaves it out through ``registry.run_target``
     "missing_input": Kind(
         "step 6: a missing input; in leave-out mode with targets, expansion.keep_targets",
-        ("p/other",),
-        ("input:{subject}",),
+        ("p/other", "p/cut@a", "p/cut"),
+        ("input:{stage}",),
         ("repro", "start"),
         flags=("keep-going",),
+        refusal=("pivot.exceptions.DependencyNotFoundError", "{input}"),
     ),
     "uncached": Kind(
         "step 9: an incremental output the cache does not hold",
@@ -158,6 +183,7 @@ KINDS: Mapping[str, Kind] = {
         ("lock:{subject}",),
         ("repro", "start"),
         flags=("allow-uncached",),
+        refusal=("pivot.exceptions.UncachedIncrementalOutputError", "{subject}"),
     ),
     "restart_proof": Kind(
         "step 9: an incremental lock an older pivot rewrote beside a restart proof",
@@ -165,6 +191,7 @@ KINDS: Mapping[str, Kind] = {
         ("lock:{subject}",),
         ("repro", "start"),
         flags=("force",),
+        refusal=("pivot.exceptions.RestartedIncrementalOutputError", "{subject}"),
     ),
     "resource_over": Kind(
         "step 10: a request over its resource's capacity",
@@ -172,6 +199,7 @@ KINDS: Mapping[str, Kind] = {
         ("pipeline:{stage}",),
         ("repro", "start"),
         flags=("resources-lift",),
+        refusal=(_INVALID, "{stage}"),
     ),
     "resource_lowered": Kind(
         "step 10: a request over the capacity --resources lowers",
@@ -179,6 +207,7 @@ KINDS: Mapping[str, Kind] = {
         ("pipeline:{stage}",),
         ("repro", "start"),
         needs=("resources-lower",),
+        refusal=(_INVALID, "{stage}"),
     ),
     # `pivot status` and `stage_decisions` read params.yaml as the run does, and refuse a key no
     # stage or field has as it does
@@ -190,6 +219,7 @@ KINDS: Mapping[str, Kind] = {
         ("repro", "start"),
         status_refuses=True,
         decisions_refuse=True,
+        refusal=(_CONFIG_ERROR, "p/nosuchstage"),
     ),
     "params_unknown_field": Kind(
         "step 11: a params.yaml field an instance's params class lacks",
@@ -198,11 +228,13 @@ KINDS: Mapping[str, Kind] = {
         ("repro", "start"),
         status_refuses=True,
         decisions_refuse=True,
+        refusal=(_CONFIG_ERROR, "{subject}"),
     ),
+    # On the mapped stage, a restart proof beside each instance's lock, the mapped stage named
     "instance_restart_proof": Kind(
         "expansion.plan_instances: an instance's restart proof",
-        ("p/cut@a", "p/cut@b"),
-        ("lock:{subject}",),
+        ("p/cut@a", "p/cut@b", "p/cut"),
+        ("lock:{instance}",),
         ("repro", "expansion"),
         flags=("force", "keep-going"),
     ),
@@ -263,6 +295,7 @@ KINDS: Mapping[str, Kind] = {
         ("tracked:{subject}",),
         ("repro", "start"),
         needs=("checkout-missing",),
+        refusal=(_TRACKED_MISSING, "{tracked}"),
     ),
     "object_unreadable": Kind(
         "step 4: a tracked file's object this user cannot read",
@@ -271,6 +304,7 @@ KINDS: Mapping[str, Kind] = {
         ("repro", "start"),
         needs=("checkout-missing",),
         not_root=True,
+        refusal=("builtins.PermissionError", "<root>/.pivot/cache/files/"),
     ),
     "listing_unavailable": Kind(
         "step 4: a tracked directory whose listing is stale with no cached copy",
@@ -278,20 +312,27 @@ KINDS: Mapping[str, Kind] = {
         ("tracked:{subject}",),
         ("repro", "start"),
         needs=("checkout-missing",),
+        refusal=("pivot.exceptions.ListingUnavailableError", "{tracked}.pvt.listing"),
     ),
+    # Of ``state_dir.nearest_entry_problem``'s branches a tracked restore reaches only an
+    # existing directory it cannot write in: the `.pvt` beside a tracked path
+    # (``track.get_pvt_path``), where ``track.discover_pvt_files`` finds it, keeps the path's
+    # parent a directory, so "must be a directory" and a missing parent below an unwritable
+    # directory have no case
     "restore_target_read_only": Kind(
-        "step 4: a tracked file whose directory this user cannot write in",
-        _TRACKED_READERS,
+        "step 4: a tracked file or directory whose directory this user cannot write in",
+        (*_TRACKED_READERS, "p/scan"),
         ("tracked:{subject}",),
         ("repro", "start"),
         needs=("checkout-missing",),
         not_root=True,
+        refusal=(_CACHE_ERROR, "{tracked}"),
     ),
     "register_read_only_copy": Kind(
         "step 4: a cache register on a read-only mount, COPY among the checkout modes",
         _TRACKED_READERS,
         ("tracked:{subject}", "register", "config:cache.checkout_mode"),
-        ("repro", "restored"),
+        ("repro", "copied"),
         needs=("checkout-missing",),
     ),
     "register_read_only_no_copy": Kind(
@@ -300,6 +341,7 @@ KINDS: Mapping[str, Kind] = {
         ("tracked:{subject}", "register", "config:cache.checkout_mode"),
         ("repro", "start"),
         needs=("checkout-missing",),
+        refusal=(_CACHE_ERROR, "{tracked}"),
     ),
     # Refused as the command resolves its targets, before the run's start
     "unknown_target": Kind(
@@ -310,6 +352,7 @@ KINDS: Mapping[str, Kind] = {
         needs_targets=True,
         status_refuses=True,
         decisions_refuse=True,
+        refusal=("click.exceptions.ClickException", "{subject}"),
     ),
     "mapped_target_run": Kind(
         "target resolution: a mapped stage or instance under pivot run "
@@ -318,6 +361,7 @@ KINDS: Mapping[str, Kind] = {
         ("target:mapped",),
         ("run", "start"),
         needs_targets=True,
+        refusal=(_CONFIG_ERROR, "{subject}"),
     ),
     "malformed_resources": Kind(
         "target resolution: a malformed --resources",
@@ -325,6 +369,7 @@ KINDS: Mapping[str, Kind] = {
         ("flag:resources",),
         ("repro", "start"),
         needs=("resources-malformed",),
+        refusal=("click.exceptions.BadParameter", "--resources"),
     ),
 }
 
@@ -352,7 +397,9 @@ class Cause(NamedTuple):
     def footprint(self) -> frozenset[str]:
         stage = self.subject.partition("@")[0]
         return frozenset(
-            item.format(subject=self.subject, stage=stage) for item in KINDS[self.kind].footprint
+            item.format(subject=self.subject, stage=stage, instance=instance)
+            for item in KINDS[self.kind].footprint
+            for instance in INSTANCES.get(self.subject, (self.subject,))
         )
 
     @override
@@ -475,9 +522,16 @@ def _first_compatible(first: str, second: str) -> tuple[Cause, ...] | None:
     return None
 
 
+# Pairs beside the first compatible one of their two kinds (``_first_compatible``): a restart
+# proof on each instance of the mapped stage, which is named, beside one on a plain stage, so a
+# mapped stage is named ahead of a plain stage (given) and after it (reversed)
+_FURTHER_PAIRS = ((Cause("instance_restart_proof", "p/cut"), Cause("restart_proof", "p/grow")),)
+
+
 def full(*, locked_out: bool) -> list[Case]:
-    """Every case: each cause alone, each pair of kinds, each kind on two subjects. A user who
-    is not root (``locked_out``) gets the kinds that need one too."""
+    """Every case: each cause alone, each pair of kinds, each kind on two subjects, and the
+    pairs of ``_FURTHER_PAIRS``. A user who is not root (``locked_out``) gets the kinds that need
+    one too."""
     names = _kinds(locked_out)
     found = [
         case
@@ -494,6 +548,9 @@ def full(*, locked_out: bool) -> list[Case]:
             causes = (Cause(name, one), Cause(name, two))
             if _compatible(causes):
                 found += _cases(causes, every_subset=False)
+    for causes in _FURTHER_PAIRS:
+        if all(cause.kind in names for cause in causes):
+            found += _cases(causes, every_subset=False)
     return found
 
 
@@ -517,117 +574,50 @@ def _same(name: str, one: str, two: str) -> tuple[Cause, ...]:
     return (Cause(name, first), Cause(name, second))
 
 
-# Pairs of causes of two kinds, each given its causes' subjects as targets. The start refuses at
-# the first of its steps either reaches, so most pair two steps; each expansion refusal and
-# decision is paired with a start refusal, which comes first, and each kind with another
-_FIXED_PAIRS = (
-    _pair("state_dir_moved", "own_mount_store"),
-    _pair("cache_overlap", "missing_tracked_output"),
-    _pair("own_mount_store", "missing_tracked_unread"),
-    _pair("missing_tracked_read", "missing_input"),
-    _pair("missing_input", "uncached"),
-    _pair("restart_proof", "resource_over"),
-    _pair("resource_over", "params_unknown_key"),
-    _pair("resource_lowered", "params_unknown_field"),
-    _pair("object_missing", "restart_proof"),
-    _pair("register_read_only_no_copy", "resource_over"),
-    _pair("fifo", "missing_input"),
-    _pair("unknown_target", "resource_over"),
-    _pair("mapped_target_run", "uncached"),
-    _pair("malformed_resources", "missing_tracked_output"),
-    _pair("instance_restart_proof", "resource_over"),
-    _pair("instance_uncached", "restart_proof"),
-    _pair("listing_missing", "missing_input"),
-    _pair("listing_unreadable", "params_unknown_key"),
-    _pair("instance_value_rejected", "own_mount_store"),
-    _pair("instance_value_rejected", "missing_input"),
-    _pair("socket", "restart_proof"),
-    _pair("symlink_to_fifo", "resource_over"),
-    _pair("object_unreadable", "uncached"),
-    _pair("listing_unavailable", "params_unknown_key"),
-    _pair("restore_target_read_only", "resource_lowered"),
-    _pair("register_read_only_copy", "missing_input"),
-    # A restart proof on an instance and one on a plain stage: the plain stage's is refused at
-    # the start, ahead of the mapped stage's expansion, the mapped stage's instance named first
-    # or last
-    _pair("instance_restart_proof", "restart_proof"),
-)
-
-# One kind on two subjects, with the target modes each runs in: two plain stages, given and
-# reversed; a stage that reads the other's output, downstream first when reversed; a mapped
-# stage ahead of a plain stage (reversed); an instance target; two instances; an instance and
-# its mapped stage; two tracked files
-_FIXED_SAME: tuple[tuple[tuple[Cause, ...], tuple[TargetMode, ...]], ...] = (
-    (_same("resource_over", "p/copy", "p/other"), ("given", "reversed")),
-    (_same("resource_over", "p/make", "p/score"), ("given", "reversed")),
-    (_same("resource_over", "p/copy", "p/cut"), ("reversed",)),
-    (_same("resource_over", "p/other", "p/cut@a"), ("given",)),
-    (_same("resource_lowered", "p/other", "p/copy"), ("given",)),
-    (_same("restart_proof", "p/grow", "p/grow2"), ("given", "reversed")),
-    (_same("uncached", "p/grow", "p/grow2"), ("given",)),
-    (_same("instance_restart_proof", "p/cut@a", "p/cut@b"), ("given",)),
-    (_same("instance_uncached", "p/cut@a", "p/cut@b"), ("given",)),
-    (_same("instance_value_rejected", "p/cut@a", "p/cut"), ("given",)),
-    (_same("missing_tracked_read", "p/reada", "p/readb"), ("given",)),
-    *(
-        (_same(name, "p/reada", "p/readb"), ("given",))
-        for name in (
-            "fifo",
-            "socket",
-            "symlink_to_fifo",
-            "object_missing",
-            "object_unreadable",
-            "restore_target_read_only",
-        )
-    ),
-)
-
-
 def fixed(*, locked_out: bool) -> list[Case]:
-    """The cases the normal test job runs: each kind alone on its default subject in each target
-    mode, and with each flag that reaches it; the pairs above, with no flag but those they need;
-    each other subject alone, given as a target, where no pair holds it; and, for each flag
-    that lifts or lowers a refusal, a pair of kinds it reaches."""
-    names = _kinds(locked_out)
+    """The cases the normal test job runs with every command in the test's process: each kind
+    alone on its default subject, in its first target mode, with only the flags it needs, the
+    case whose run ``Kind.alone`` describes; then the fewest cases that hold each other pair
+    type, the reversed target mode and each other flag."""
     found = list[Case]()
-    for name in names:
-        kind = KINDS[name]
+    for name in _kinds(locked_out):
         causes = _alone(name)
-        found += [Case(causes, targets, kind.needs) for targets in target_modes(causes)]
-        first = target_modes(causes)[0]
-        found += [Case(causes, first, (*kind.needs, flag)) for flag in kind.flags]
+        found.append(Case(causes, target_modes(causes)[0], KINDS[name].needs))
     found += [
-        Case(causes, "given", _needs(causes))
-        for causes in _FIXED_PAIRS
-        if all(cause.kind in names for cause in causes)
+        # One kind on two subjects, reversed: p/score reads p/make's output, so the run checks
+        # p/make first though it is named last
+        Case(_same("resource_over", "p/make", "p/score"), "reversed", ()),
+        # An expansion refusal beside the start refusal the flag lifts
+        Case(_pair("uncached", "instance_restart_proof"), "given", ("allow-uncached",)),
+        # Two kinds of the start, the flag lifting the one the run meets first
+        Case(_pair("resource_over", "params_unknown_key"), "none", ("resources-lift",)),
+        Case(_alone("instance_restart_proof"), "none", ("force", "keep-going")),
     ]
-    found += [
-        Case(causes, targets, _needs(causes))
-        for causes, modes in _FIXED_SAME
-        if causes[0].kind in names
-        for targets in modes
+    return found
+
+
+def processes() -> list[Case]:
+    """The cases the normal test job runs with every prediction and run a process of its own
+    (``helpers.run_pivot``), as a user runs them: each names targets, so each of the five
+    predictions, `--explain` (text) and `--dry-run --json` (JSON), runs beside its run, and the
+    leave-out pair too. One refuses at the start and one runs its stages. Neither cause is set
+    up in the test's process (a mount table, a register, a hook), which no process of its own
+    sees."""
+    return [
+        Case(_alone("resource_over"), "given", ()),
+        Case(_alone("uncached"), "given", ("allow-uncached",)),
     ]
-    held = {cause for case in found for cause in case.causes}
-    found += [
-        Case(_alone(name, subject), "given", KINDS[name].needs)
-        for name in names
-        for subject in KINDS[name].subjects
-        if Cause(name, subject) not in held
-    ]
-    found += [
-        Case(_pair("resource_over", "params_unknown_key"), "none", ()),
-        Case(_pair("resource_over", "uncached"), "none", ("resources-lift",)),
-        Case(_pair("resource_over", "uncached"), "given", ("allow-uncached",)),
-        Case(_pair("restart_proof", "resource_lowered"), "none", ("resources-lower", "force")),
-        Case(_pair("missing_tracked_read", "resource_over"), "given", ("checkout-missing",)),
-        Case(_same("resource_over", "p/copy", "p/other"), "reversed", ("resources-lift",)),
-        Case(_pair("instance_restart_proof", "missing_input"), "given", ("keep-going",)),
-    ]
-    return list(dict.fromkeys(found))
+
+
+def _shape(target: str) -> str:
+    if target in INSTANCES:
+        return "mapped"
+    return "instance" if "@" in target else "plain"
 
 
 def covered(cases: Iterable[Case]) -> set[str]:
-    """What ``cases`` hold between them, in the words of ``expected_coverage``."""
+    """What ``cases`` hold between them, in the words of ``expected_coverage`` and
+    ``full_coverage``."""
     found = set[str]()
     for case in cases:
         pair = case.pair_kind()
@@ -638,8 +628,12 @@ def covered(cases: Iterable[Case]) -> set[str]:
         kinds = sorted({cause.kind for cause in case.causes})
         if pair == "alone":
             (cause,) = case.causes
+            kind = KINDS[cause.kind]
             found.add(f"alone {cause}")
             found.update(f"alone {cause.kind} {flag}" for flag in case.flags)
+            first = target_modes(case.causes)[0]
+            if (cause.subject, case.targets, case.flags) == (kind.subjects[0], first, kind.needs):
+                found.add(f"proves {cause.kind}")
         elif pair == "same":
             found.add(f"same {kinds[0]} {case.targets}")
         else:
@@ -650,22 +644,36 @@ def covered(cases: Iterable[Case]) -> set[str]:
                 for kind in kinds
                 if kind in EXPANSION_KINDS
             )
+        by_subject = {cause.subject: cause.kind for cause in case.causes}
+        names = case.target_names()
+        if len(names) > 1:
+            found.add("order " + " ".join(f"{by_subject[n]}:{_shape(n)}" for n in names))
     return found
 
 
 def expected_coverage(*, locked_out: bool) -> set[str]:
-    """What the fixed cases must hold between them: each pair kind and target mode, each flag,
-    each kind alone on its default subject and with each flag that reaches it, each subject of
-    each kind, each kind paired with another, each expansion refusal and decision paired with a
-    start refusal, and the resource request and the restart proof each on two subjects, given
-    and reversed."""
-    names = _kinds(locked_out)
+    """What the fixed cases must hold between them: each kind alone in the case whose run
+    ``Kind.alone`` describes, each pair type, each target mode and each flag."""
     return {
+        *(f"proves {name}" for name in _kinds(locked_out)),
         *(f"pair {pair}" for pair in ("alone", "same", "expansion+start", "different")),
         *(f"targets {targets}" for targets in TARGET_MODES),
         *(f"flag {flag}" for flag in FLAG_ARGS),
-        *(f"alone {name}@{KINDS[name].subjects[0]}" for name in names),
-        *(f"subject {name}@{subject}" for name in names for subject in KINDS[name].subjects),
+    }
+
+
+def full_coverage(*, locked_out: bool) -> set[str]:
+    """What the full grid must hold beside ``expected_coverage``: each kind alone on each of
+    its subjects and with each flag that reaches it, each kind paired with another, each
+    expansion refusal and decision paired with a start refusal; the resource request and the
+    restart proof each on two plain stages, given and reversed; a request on the mapped stage
+    named ahead of one on a plain stage, and on a plain stage beside an instance; and a restart
+    proof on an instance named after and ahead of one on a plain stage, and on the mapped stage
+    named ahead of one on a plain stage."""
+    names = _kinds(locked_out)
+    return {
+        *expected_coverage(locked_out=locked_out),
+        *(f"alone {name}@{subject}" for name in names for subject in KINDS[name].subjects),
         *(f"alone {name} {flag}" for name in names for flag in KINDS[name].flags),
         *(f"paired {name}" for name in names),
         *(f"expansion {name} with a start refusal" for name in names if name in EXPANSION_KINDS),
@@ -674,4 +682,9 @@ def expected_coverage(*, locked_out: bool) -> set[str]:
             for name in ("resource_over", "restart_proof")
             for targets in ("given", "reversed")
         ),
+        "order resource_over:mapped resource_over:plain",
+        "order resource_over:plain resource_over:instance",
+        "order restart_proof:plain instance_restart_proof:instance",
+        "order instance_restart_proof:instance restart_proof:plain",
+        "order instance_restart_proof:mapped restart_proof:plain",
     }

@@ -8,7 +8,10 @@ nothing and decides each stage as if each such file were present with its `.pvt`
 each way a stage reads it: the file or directory itself, a file of the directory's listing, a
 subdirectory of a restored directory, a directory that holds a restored path, and a path that
 reaches one through a symlink. A file the restore does not bring back stays missing, as in the
-run. Each test name holds ``checkout_missing``.
+run. A tracked file a stage reads itself, missing, its object missing from the cache, or a FIFO
+in its place, is the start-agreement grid's (``test_start_agreement``); here only the leave-out
+run's `--explain`, which that grid does not run, runs on it. Each test name holds
+``checkout_missing``.
 """
 
 from __future__ import annotations
@@ -247,9 +250,6 @@ class _Tree(NamedTuple):
 
 
 _TREES = {
-    "a-tracked-file": _Tree(
-        'read(pipeline.input("input.txt", t=str))', _tracked_file, "skip", ("data/raw/input.txt",)
-    ),
     "a-file-of-a-restored-directory": _Tree(
         'read(pipeline.input("corpus/a.txt", t=str))',
         _file_of_a_restored_directory,
@@ -304,14 +304,23 @@ _TREES = {
         None,
         (),
     ),
-    "a-tracked-file-the-cache-lacks": _Tree(
-        'read(pipeline.input("input.txt", t=str))', _tracked_file_the_cache_lacks, None, ()
-    ),
     "a-directory-holding-a-file-the-cache-lacks": _Tree(
         'listed(pipeline.input("dir", t=pathlib.Path))',
         _directory_holding_a_file_the_cache_lacks,
         None,
         (),
+    ),
+}
+
+# The trees the start-agreement grid sets up with --checkout-missing and compares on each
+# prediction it runs (``test_start_agreement``: missing_tracked_read, object_missing and fifo on
+# p/reada), but for the leave-out run's `--explain`, which it does not run
+_GRID_TREES = {
+    "a-tracked-file": _Tree(
+        'read(pipeline.input("input.txt", t=str))', _tracked_file, "skip", ("data/raw/input.txt",)
+    ),
+    "a-tracked-file-the-cache-lacks": _Tree(
+        'read(pipeline.input("input.txt", t=str))', _tracked_file_the_cache_lacks, None, ()
     ),
     "a-fifo-in-a-tracked-file-s-place": _Tree(
         'read(pipeline.input("input.txt", t=str))',
@@ -424,6 +433,30 @@ def test_checkout_missing_predictions_agree_with_the_run(
     if name == "a-directory-holding-a-tree-the-restore-links":
         inner = leave_out_root / "data/raw/outer/inner"
         assert inner.is_symlink(), "the restore links the cache's whole tree"
+
+
+@pytest.mark.parametrize("name", list(_GRID_TREES))
+def test_checkout_missing_leave_out_explain_agrees_with_the_run(
+    tmp_path: pathlib.Path, initialized: pathlib.Path, name: str
+) -> None:
+    """On each tree of ``_GRID_TREES``, `pivot repro --all --keep-going --explain
+    --checkout-missing`, on one copy of the tree, leaves each entry of the workspace as it was
+    (``_entries``) and agrees with the run it predicts on another (``_assert_agree``), and the
+    run gives the stage of interest the tree's outcome."""
+    tree = _GRID_TREES[name]
+    stage = "test/" + tree.call.partition("(")[0]
+    surface = _surfaces(stage)["leave_out_explain"]
+    (predicting, home), (root, run_home) = _projects(initialized, tmp_path, tree, 1)
+    before = _entries(predicting)
+
+    predicted = helpers.run_pivot(predicting, home, *surface.prediction, "--checkout-missing")
+    ran = helpers.run_pivot(root, run_home, *surface.run, "--checkout-missing")
+
+    assert _entries(predicting) == before, f"{name}\n{predicted.stdout}{predicted.stderr}"
+    _assert_agree(name, predicted, surface, ran, (predicting, root))
+    completed = helpers.completed_stages(ran.stdout)
+    outcome = completed[stage]["outcome"] if stage in completed else None
+    assert outcome == tree.outcome, ran.stdout + ran.stderr
 
 
 # =============================================================================
