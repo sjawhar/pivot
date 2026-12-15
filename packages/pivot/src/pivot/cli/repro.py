@@ -1398,7 +1398,7 @@ def repro(
             + "with a missing input"
         )
     if allow_missing and not dry_run and not explain:
-        raise click.ClickException("--allow-missing can only be used with --dry-run or --explain")
+        raise click.UsageError("--allow-missing can only be used with --dry-run or --explain")
 
     # A pipeline with no stage runs nothing: refused in text mode, while in JSON mode the run and
     # its dry run each report that empty run

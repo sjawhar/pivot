@@ -773,15 +773,15 @@ def test_repro_allow_missing_requires_dry_run_or_explain(
     mock_discovery: compose.Pipeline,
     runner: click.testing.CliRunner,
 ) -> None:
-    """repro --allow-missing without --dry-run or --explain errors."""
+    """repro --allow-missing without --dry-run or --explain is a usage error (exit 2): the option
+    applies only to the predictions, so no run reaches the start with it."""
     _write_input(mock_discovery)
     _register_process(mock_discovery)
 
     result = runner.invoke(cli.cli, ["repro", "--allow-missing"])
 
-    assert result.exit_code != 0
-    assert "--allow-missing" in result.output
-    assert "--dry-run" in result.output or "--explain" in result.output
+    assert result.exit_code == 2, result.output
+    assert "--allow-missing can only be used with --dry-run or --explain" in result.output
 
 
 @pytest.mark.parametrize(
