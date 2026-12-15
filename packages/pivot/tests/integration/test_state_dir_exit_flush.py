@@ -571,13 +571,29 @@ with service.acquire_many(requests):
 """
 
 
+async def _helper_connect(
+    socket_path: pathlib.Path, run: _NativeTuiRun
+) -> serve_test_support.Connection:
+    """A connection to the TUI session's RPC socket once its listener accepts one.
+
+    Binding creates the socket file before the listener accepts connections, so a connect as soon
+    as the file exists can be refused; this retries, as long as the session runs, until the
+    caller's deadline."""
+    while True:
+        try:
+            return await serve_test_support.Connection.open(socket_path)
+        except (ConnectionRefusedError, FileNotFoundError):
+            assert run.proc.poll() is None, run.diagnostics()
+            await anyio.sleep(0.01)
+
+
 async def _helper_wait_for_engine_event(
     root: pathlib.Path, run: _NativeTuiRun, event_type: str, state_value: str | int
 ) -> None:
     version = 0
     socket_path = root / ".pivot" / "agent.sock"
     with anyio.fail_after(30):
-        async with await serve_test_support.Connection.open(socket_path) as connection:
+        async with await _helper_connect(socket_path, run) as connection:
             while True:
                 await connection.send(
                     {
@@ -822,9 +838,7 @@ async def _helper_reload_until_write_open_or_reloaded(
     version = 0
     completed_run: str | None = None
     with anyio.fail_after(30):
-        async with await serve_test_support.Connection.open(
-            root / "s1" / "agent.sock"
-        ) as connection:
+        async with await _helper_connect(root / "s1" / "agent.sock", run) as connection:
             startup_done = False
             while not startup_done:
                 version, events = await _helper_read_rpc_events(connection, run, version)
