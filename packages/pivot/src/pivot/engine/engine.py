@@ -261,6 +261,10 @@ class _RunScope:
     project_root: pathlib.Path
     state_dir: pathlib.Path  # the run's default state directory
     pickle_trials: executor_core.PickleTrials
+    # The threads of the run's settles: as many as the worker count admits settling at once, so
+    # a settle that waits for an artifact lock takes none of the threads the run's other work
+    # (its waits for results, its output drain, its saves) takes from anyio's default limiter
+    settle_limiter: anyio.CapacityLimiter
     results: dict[str, executor_core.ExecutionSummary] = field(
         default_factory=dict[str, executor_core.ExecutionSummary]
     )
@@ -322,10 +326,12 @@ class _RunRecord:
 
 
 def _file_identity(path: pathlib.Path) -> tuple[int, int, int] | None:
-    """``path``'s (inode, mtime, size), or None when it does not exist."""
+    """``path``'s (inode, mtime, size), or None when it cannot be stat'ed: absent, or under a
+    directory this user cannot search, a file in a directory's place or a symbolic link loop.
+    The stage whose lock it is fails on its own read of it."""
     try:
         info = path.stat()
-    except FileNotFoundError:
+    except OSError:
         return None
     return (info.st_ino, info.st_mtime_ns, info.st_size)
 
@@ -831,10 +837,10 @@ class Engine:
     # event a settle task sets once it has announced a stage it dispatched and once it ends
     # (``_notify_progress``; the main loop renews it), the artifact locks each stage sent to a
     # worker holds until it ends, and each stage's latest decision, which a failure after that
-    # decision keeps (``_fail_stage``, ``_collect``) and the stage's completion drops. The
-    # settle's thread records the decision (``settle_stage``'s ``on_decided``) with one atomic
-    # item assignment, and the event loop reads it only after that thread's call has returned or
-    # raised.
+    # decision keeps (``_fail_stage``, ``_collect``), the start of the settle's next decision
+    # drops, and the stage's completion drops. The settle's thread records and drops the
+    # decision (``settle_stage``'s ``on_decided``) with one atomic item assignment or pop, and
+    # the event loop reads it only after that thread's call has returned or raised.
     _settling: set[str]
     _settled: anyio.Event
     _held_artifact_locks: dict[str, artifact_lock.LockHandle]
@@ -858,6 +864,9 @@ class Engine:
     _start_again: bool
     # Set once a settle of the running run finds its remote unreachable: no settle reads it after
     _remote_unreachable: threading.Event
+    # Set once the running run is cancelled, or ends: a settle's wait for an artifact lock and
+    # its read of a remote row end (``exceptions.RunStopped``), so the run never waits on them
+    _settle_stop: threading.Event
     # What the running run's start passes, settle tasks and result path share
     _run_scope: _RunScope | None
 
@@ -1017,6 +1026,7 @@ class Engine:
         self._start_lock = anyio.Lock(fast_acquire=True)
         self._start_again = False
         self._remote_unreachable = threading.Event()
+        self._settle_stop = threading.Event()
         self._run_scope = None
 
         # Run state machine (Task 10/11)
@@ -2380,8 +2390,8 @@ class Engine:
         run_push = await self._start_pushes(push, cache_dir, no_commit=no_commit)
         self._run_push = run_push
         # This run settles anew: no stage settles or holds artifact locks yet, no wait of the
-        # main loop is in progress, no settle found the remote unreachable, and no start of the
-        # pool was refused
+        # main loop is in progress, no settle found the remote unreachable, the run has not
+        # stopped, and no start of the pool was refused
         self._settling.clear()
         self._held_artifact_locks.clear()
         self._decisions.clear()
@@ -2390,6 +2400,7 @@ class Engine:
         self._start_again = False
         self._pool_refusal = None
         self._remote_unreachable = threading.Event()
+        self._settle_stop = threading.Event()
         store_spec = store_mod.StoreSpec(
             cache_dir=str(cache_dir / "files"),
             project_root=str(project_root),
@@ -2436,6 +2447,7 @@ class Engine:
                     project_root=project_root,
                     state_dir=default_state_dir,
                     pickle_trials=pickle_trials,
+                    settle_limiter=anyio.CapacityLimiter(self._effective_max_workers),
                     results=results,
                     start_times=stage_start_times,
                     durations=stage_durations,
@@ -2489,6 +2501,10 @@ class Engine:
                                 run_id=run_id,
                             )
                 finally:
+                    # The task group waits for each settle task, and a settle's thread may wait
+                    # for an artifact lock or a remote row with no end: a run that ends cancelled
+                    # or on an error stops it first. A run that ends otherwise has no settle left.
+                    self._settle_stop.set()
                     # The shutdown event and the sentinel tell the output drain to stop once the
                     # queue is idle; the sentinel wakes a waiting read. Cancellation abandons only
                     # its blocking read.
@@ -2760,16 +2776,21 @@ class Engine:
 
     async def _cancel_unsubmitted(self, stage_name: str, scope: _RunScope) -> bool:
         """End ``stage_name``, settled to run but not submitted, as cancelled when this run
-        starts no more stages: it was cancelled, or a stage failed under fail-fast. Its resources
-        are released; the settle task lets its artifact locks go."""
+        starts no more stages: it was cancelled, or a stage failed under fail-fast
+        (``_end_cancelled``)."""
         if not (self._cancel_event.is_set() or self._scheduler.stop_starting_new):
             return False
+        await self._end_cancelled(stage_name, scope)
+        return True
+
+    async def _end_cancelled(self, stage_name: str, scope: _RunScope) -> None:
+        """End ``stage_name``, which no worker took, as cancelled, with no decision. Its
+        resources are released; the settle task lets its artifact locks go."""
         self._scheduler.release_resources(stage_name)
         await self._set_stage_state(stage_name, StageExecutionState.COMPLETED)
         await self._emit_terminal_stage(
             stage_name, StageStatus.CANCELLED, "cancelled", scope.results, run_id=scope.run_id
         )
-        return True
 
     async def _start_ready_stages(self, scope: _RunScope) -> None:
         """Start the ready stages the worker count leaves room for, each settled in a task of its
@@ -2872,9 +2893,12 @@ class Engine:
         error's text as its reason, and no sibling is cancelled. Once a worker took it (the run's
         record of its call, ``_submitted``), the handle is the call's, also when the stage's
         announcement is cancelled or fails: an error then ends the run, whose cleanup stops the
-        workers before it lets their artifact locks go. Whatever happens, a handle no worker took
-        is let go, the stage stops counting as settling, and the main loop's wait is woken
-        (``_notify_progress``); unless the task ends the run, the next ready stages are started."""
+        workers before it lets their artifact locks go. A settle that the run's stop ended
+        (``exceptions.RunStopped``) is no error: its stage ends cancelled, with no decision.
+        Whatever happens, a handle no worker took is let go, the stage stops counting as
+        settling, and the main loop's wait is woken (``_notify_progress``); unless the task ends
+        the run, the next ready stages are started. The settle runs on one of the run's own
+        threads (``_RunScope.settle_limiter``)."""
         settled: settle.Settled | None = None
         try:
             try:
@@ -2887,9 +2911,11 @@ class Engine:
                         remote=self._run_remote_run_cache,
                         remote_unreachable=self._remote_unreachable,
                         on_lock_status=self._lock_waiter(stage_name),
-                        on_decided=functools.partial(self._decisions.__setitem__, stage_name),
+                        on_decided=functools.partial(self._note_decision, stage_name),
                         read_dbs=scope.read_dbs,
-                    )
+                        stop=self._settle_stop,
+                    ),
+                    limiter=scope.settle_limiter,
                 )
                 if settled.file_hash_entries:
                     self._unsaved_file_hashes[stage_name] = (
@@ -2915,6 +2941,9 @@ class Engine:
                     scope.on_error == OnError.FAIL
                 ):
                     await self._apply_fail_fast(scope.results, scope.run_id)
+            except exceptions.RunStopped:
+                if stage_name not in scope.results:
+                    await self._end_cancelled(stage_name, scope)
             except Exception as exc:
                 await anyio.lowlevel.checkpoint_if_cancelled()
                 if self._submitted(stage_name):
@@ -2926,6 +2955,14 @@ class Engine:
             self._settling.discard(stage_name)
             self._notify_progress()
         await self._start_ready_stages(scope)
+
+    def _note_decision(self, stage_name: str, decision: skip.Decision | None) -> None:
+        """``settle_stage``'s ``on_decided`` for ``stage_name``: keep its decision, or drop the
+        one kept as the settle starts its next decision (None)."""
+        if decision is None:
+            self._decisions.pop(stage_name, None)
+        else:
+            self._decisions[stage_name] = decision
 
     def _save_unsaved_file_hashes(self) -> None:
         """Save, best-effort, the file hashes settles read that no completion of their stage
@@ -3837,7 +3874,8 @@ class Engine:
         """Handle cancel with explicit state machine.
 
         IDLE → no-op (nothing to cancel).
-        RUNNING → transition to CANCELLING, set cancel event, stop accepting.
+        RUNNING → transition to CANCELLING, set cancel event, stop the settles' waits, stop
+        accepting.
         CANCELLING → no-op (already cancelling, avoid duplicate work).
         """
         if self._run_state == _RunState.CANCELLING:
@@ -3846,6 +3884,7 @@ class Engine:
             return
         self._run_state = _RunState.CANCELLING
         self._cancel_event.set()
+        self._settle_stop.set()
         if self._worker_pool is not None:
             self._worker_pool.stop_accepting()
 

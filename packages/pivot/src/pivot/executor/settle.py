@@ -91,8 +91,9 @@ def settle_stage(
     remote: run_cache.RemoteRef | None,
     remote_unreachable: threading.Event,
     on_lock_status: artifact_lock.StatusCallback | None = None,
-    on_decided: Callable[[skip.Decision], None] | None = None,
+    on_decided: Callable[[skip.Decision | None], None] | None = None,
     read_dbs: ReadStateDBs | None = None,
+    stop: threading.Event | None = None,
 ) -> Settled:
     """Decide ``stage_name`` and do what the decision says, in the coordinator's process.
 
@@ -111,9 +112,9 @@ def settle_stage(
     decisions read (all of them for a stage sent to run) where the stage's state directory holds
     a database to save them in, for the coordinator to save with the stage's other writes; each
     decision under WRITE that reads that database matches them first
-    (``state.StateDB.with_known_file_hashes``), and a settle that fails after its decision under
-    READ saves them itself. A restore that finds nothing to restore again after that second
-    decision raises ``exceptions.CacheRestoreError``, its artifact locks released.
+    (``state.StateDB.with_known_file_hashes``), and a settle that fails after a decision, in its
+    apply or after it, saves them itself. A restore that finds nothing to restore again after
+    that second decision raises ``exceptions.CacheRestoreError``, its artifact locks released.
 
     ``cache_dir`` is the cache root the engine resolved (the directory holding ``files/``),
     whose naming lock a restore takes. ``remote`` is the run's remote whose run-cache rows the
@@ -122,11 +123,14 @@ def settle_stage(
     row: a row only turns a run into a run-cache restore, and both go on to WRITE. Once any
     settle of the run finds the remote unreachable, it sets ``remote_unreachable``, and no settle
     reads the remote after that. ``on_lock_status`` is told each time an artifact lock is not
-    free yet (``artifact_lock.LocalFlockLockService.acquire_many``). ``on_decided`` is told each
-    decision the settle makes (the params' refusal and each ``skip.decide``) as soon as the
-    settle has it and before the settle applies it, so the caller holds the decision that a
-    failed restore came after. ``read_dbs`` holds the run's read-only state databases, shared by
-    its settles; without it, the settle opens the stage's own for each decision.
+    free yet (``artifact_lock.LocalFlockLockService.acquire_many``). ``on_decided`` is told None
+    before each decision, as the settle starts it, and then the decision (the params' refusal and
+    each ``skip.decide``) as soon as the settle has it and before the settle applies it: the
+    caller holds the decision that a failed restore came after, and none for an error before a
+    decision returned, as the settle's error rule names it. ``read_dbs`` holds the run's
+    read-only state databases, shared by its settles; without it, the settle opens the stage's
+    own for each decision. Once ``stop`` is set, a wait for an artifact lock and a read of the
+    remote's row end with ``exceptions.RunStopped``.
     """
     try:
         store = store_mod.store_from_spec(stage_info["store_spec"])
@@ -145,7 +149,7 @@ def settle_stage(
         rows = (
             None
             if remote is None or store.cache_dir is None
-            else _RemoteRows(stage, remote, remote_unreachable, store.cache_dir)
+            else _RemoteRows(stage, remote, remote_unreachable, store.cache_dir, stop)
         )
         return _Settle(
             info=stage_info,
@@ -157,6 +161,7 @@ def settle_stage(
             rows=rows,
             read_dbs=read_dbs,
             on_decided=on_decided,
+            stop=stop,
         ).settle(on_lock_status)
     finally:
         # An exception that leaves pivot's own I/O here, as a failed write of the lock, is kept in
@@ -199,11 +204,13 @@ class _RemoteRows:
         remote: run_cache.RemoteRef,
         unreachable: threading.Event,
         objects_root: pathlib.Path,
+        stop: threading.Event | None,
     ) -> None:
         self._stage: skip.DecisionStage = stage
         self._remote: run_cache.RemoteRef = remote
         self._unreachable: threading.Event = unreachable
         self._objects_root: pathlib.Path = objects_root
+        self._stop: threading.Event | None = stop
         self._read: dict[str, tuple[run_cache.RowHit | run_cache.RowMiss | None, list[str]]] = {}
         self.unreachable_miss: str | None = None  # the line of this settle's unreachable finding
 
@@ -218,7 +225,12 @@ class _RemoteRows:
         storage = protocol.open_remote(self._remote.url)
         found, fetched = reads.run_async(
             lambda: run_cache.fetch_row(
-                storage, self._stage.name, run_key, self._stage.outs, self._objects_root
+                storage,
+                self._stage.name,
+                run_key,
+                self._stage.outs,
+                self._objects_root,
+                stop=self._stop,
             )
         )
         if isinstance(found, run_cache.RowMiss) and found.kind == "unreachable":
@@ -292,7 +304,8 @@ class _Settle(NamedTuple):
     project_state_dir: pathlib.Path
     rows: _RemoteRows | None
     read_dbs: ReadStateDBs | None
-    on_decided: Callable[[skip.Decision], None] | None
+    on_decided: Callable[[skip.Decision | None], None] | None
+    stop: threading.Event | None
 
     @property
     def state_dir(self) -> pathlib.Path:
@@ -316,7 +329,14 @@ class _Settle(NamedTuple):
         ):
             decided = self._decide(state_db, read_remote=False)
             if decided.decision.outcome in ("skip", "cannot_run"):
-                result = self._apply(decided, state_db)
+                try:
+                    result = self._apply(decided, state_db)
+                except BaseException:
+                    # A settle that fails has no result to carry the hashes its decision read
+                    state.save_file_hashes(
+                        self.state_dir, self._kept([], decided.file_hash_entries), create=False
+                    )
+                    raise
                 assert result is not None, "a skip or a refusal always applies"
                 return self._settled(decided.decision, result)
         known = self._kept([], decided.file_hash_entries)
@@ -372,18 +392,21 @@ class _Settle(NamedTuple):
             self.stage.deps, self.stage.outs, self.project_root, outs_mode=outs_mode
         )
         service = artifact_lock.LocalFlockLockService(self.state_dir / "locks")
-        return service.acquire_many(requests, on_status=on_lock_status)
+        return service.acquire_many(requests, on_status=on_lock_status, stop=self.stop)
 
-    def _tell(self, decision: skip.Decision) -> None:
-        """Tell the caller's ``on_decided`` the decision the settle just made."""
+    def _tell(self, decision: skip.Decision | None) -> None:
+        """Tell the caller's ``on_decided`` the decision the settle just made, or None as the
+        settle starts a decision."""
         if self.on_decided is not None:
             self.on_decided(decision)
 
     def _decide(self, state_db: state.StateDB | None, *, read_remote: bool) -> _Decided:
         """Read the stage's lock and decide the stage on it (``skip.decide``), dependencies
         hashed from the workspace through the file-hash cache; with ``read_remote``, a key with
-        no local row reads the remote's row (``_RemoteRows``). The decision is told to
-        ``on_decided`` before it is returned."""
+        no local row reads the remote's row (``_RemoteRows``). ``on_decided`` is told None
+        first, so a decision made on another read of the lock is not the one an error here comes
+        after, and the decision before it is returned."""
+        self._tell(None)
         stage_lock = lock.StageLock(self.stage.name, lock.get_stages_dir(self.state_dir))
         lock_data = stage_lock.read(cache_dir=self.store.cache_dir)
         entries = list[FileHashEntry]()

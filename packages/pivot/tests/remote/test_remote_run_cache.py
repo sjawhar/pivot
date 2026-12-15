@@ -2309,6 +2309,57 @@ def test_a_remote_that_never_answers_a_row_read_is_unreachable(
             assert text not in miss.detail, text
 
 
+def _helper_locks_free(info: worker.WorkerStageInfo) -> bool:
+    """Whether every artifact lock the stage of ``info`` takes can be taken at once: none is
+    held. A set stop flag ends the attempt where one is held."""
+    taken = threading.Event()
+    taken.set()
+    service = artifact_lock.LocalFlockLockService(info["state_dir"] / "locks")
+    requests = artifact_lock.expand_lock_requests(info["deps"], info["outs"], info["project_root"])
+    try:
+        service.acquire_many(requests, stop=taken).release()
+    except exceptions.RunStopped:
+        return False
+    return True
+
+
+def test_a_stopped_run_ends_a_settles_row_read_the_remote_never_answers(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
+) -> None:
+    """A remote that accepts each connection and never answers, whose row read times out only
+    after 30 s: a settle reading the stage's row there ends with ``RunStopped`` once its run's
+    stop flag is set, 1 s in, long before that timeout, and holds no artifact lock."""
+    monkeypatch.setattr(storage, "STREAM_READ_TIMEOUT", 30)
+    mocker.patch.object(config, "get_remote_retries", return_value=0)
+    clone = _clone(tmp_path / "project")
+    info = _info(clone)
+    stop = threading.Event()
+    stopper = threading.Timer(1, stop.set)
+    with _silent_server() as url:
+        for name, value in {"AWS_ENDPOINT_URL": url, **_AWS_KEYS}.items():
+            monkeypatch.setenv(name, value)
+        remote = run_cache.RemoteRef(_REMOTE, storage.S3Remote("s3://silent-bucket/cache/").url)
+        started = time.monotonic()
+        stopper.start()
+        try:
+            with pytest.raises(exceptions.RunStopped):
+                settle.settle_stage(
+                    _STAGE,
+                    info,
+                    clone.cache,
+                    remote=remote,
+                    remote_unreachable=threading.Event(),
+                    stop=stop,
+                )
+            took = time.monotonic() - started
+        finally:
+            stopper.cancel()
+            stopper.join()
+
+    assert took < 10, f"the settle read the row for {took:.1f} s"
+    assert _helper_locks_free(info), "the stopped settle left an artifact lock held"
+
+
 # =============================================================================
 # A stage the run cache never restores, and the option off (A17, A22)
 # =============================================================================

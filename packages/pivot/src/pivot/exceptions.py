@@ -304,6 +304,12 @@ class ExecutionError(PivotError):
     """Raised when pipeline execution fails."""
 
 
+class RunStopped(BaseException):  # noqa: N818 - names the event, as KeyboardInterrupt does
+    """A stopped run ended a wait of a stage's settle: for an artifact lock, or for the read of
+    the stage's remote run-cache row. It is no ``Exception``, so a stage's error rule passes it
+    as it passes cancellation: the stage ends cancelled, with no decision."""
+
+
 class UnsendableValueError(PivotError, pickle.PicklingError):
     """Raised while the coordinator pickles a stage for its worker, before the stage runs, for an
     object the stage reads from outside its own body that the worker cannot import as the same

@@ -11,10 +11,11 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, TypedDict, final
 
 import pivot.types as types
-from pivot import config
+from pivot import config, exceptions
 
 if TYPE_CHECKING:
     import pathlib
+    import threading
 
 
 class LockMode(enum.IntEnum):
@@ -117,11 +118,13 @@ class LocalFlockLockService:
         self,
         requests: list[LockRequest],
         on_status: StatusCallback | None = None,
+        stop: threading.Event | None = None,
     ) -> LockHandle:
         """Acquire locks for *requests*, returning a `LockHandle`.
 
         Requests are normalized to the strongest mode per key (WRITE > READ)
-        and acquired in sorted key order to avoid deadlocks.
+        and acquired in sorted key order to avoid deadlocks. A wait for a lock that is not free
+        ends with ``exceptions.RunStopped`` once ``stop`` is set, every lock taken let go.
         """
         # Normalize: strongest mode per key
         key_to_mode = dict[str, LockMode]()
@@ -135,7 +138,7 @@ class LocalFlockLockService:
         try:
             for key in sorted(key_to_mode):
                 mode = key_to_mode[key]
-                fd = self._acquire_one(key, mode, on_status)
+                fd = self._acquire_one(key, mode, on_status, stop)
                 fds.append((fd, key))
         except BaseException:
             # Release already-acquired locks on failure
@@ -153,6 +156,7 @@ class LocalFlockLockService:
         key: str,
         mode: LockMode,
         on_status: StatusCallback | None,
+        stop: threading.Event | None,
     ) -> int:
         filename = hashlib.sha256(key.encode()).hexdigest()
         lock_path = self._lock_dir / filename
@@ -169,7 +173,12 @@ class LocalFlockLockService:
                     elapsed = time.monotonic() - start
                     if on_status is not None:
                         on_status(key, mode, elapsed)
-                    time.sleep(_RETRY_INTERVAL)
+                    if stop is None:
+                        time.sleep(_RETRY_INTERVAL)
+                    elif stop.wait(_RETRY_INTERVAL):
+                        raise exceptions.RunStopped(
+                            f"stopped while waiting for the artifact lock of {key}"
+                        ) from None
         except BaseException:
             os.close(fd)
             raise

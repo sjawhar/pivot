@@ -1,7 +1,8 @@
 """A lock Pivot cannot read fails that stage alone, in the run and on every surface.
 
 Each test runs a pipeline once with the installed ``pivot``, then takes one lock from it: a
-directory in its place, or the file at mode 0o000. Where the run first reads that lock differs:
+directory in its place, the file at mode 0o000, or a symbolic link to itself, which even a stat
+of the lock cannot follow. Where the run first reads that lock differs:
 the stage's own decision (a mapped stage's producer), the run start's check of an incremental
 stage's outputs, the expansion's check of an instance's, or the run start's search for the
 ``*.pvt`` files in a stage's directory output. Wherever it is, the run fails that stage with the
@@ -151,6 +152,11 @@ def _as_directory(path: pathlib.Path) -> None:
 
 def _mode_zero(path: pathlib.Path) -> None:
     path.chmod(0)
+
+
+def _symlink_loop(path: pathlib.Path) -> None:
+    path.unlink()
+    path.symlink_to(path.name)
 
 
 class _Case(NamedTuple):
@@ -315,10 +321,12 @@ def _rows(document: dict[str, Any]) -> dict[str, Seen]:
         pytest.param(
             _INCREMENTAL, _mode_zero, id="incremental-mode-zero", marks=_ROOT_READS_ANY_FILE
         ),
+        pytest.param(_INCREMENTAL, _symlink_loop, id="incremental-symlink-loop"),
         pytest.param(_INSTANCE, _as_directory, id="instance-directory"),
         pytest.param(_INSTANCE, _mode_zero, id="instance-mode-zero", marks=_ROOT_READS_ANY_FILE),
         pytest.param(_PRODUCER, _as_directory, id="producer-directory"),
         pytest.param(_PRODUCER, _mode_zero, id="producer-mode-zero", marks=_ROOT_READS_ANY_FILE),
+        pytest.param(_PRODUCER, _symlink_loop, id="producer-symlink-loop"),
         pytest.param(_LISTING, _mode_zero, id="listing-mode-zero", marks=_ROOT_READS_ANY_FILE),
         pytest.param(_MEMBER, _as_directory, id="member-directory"),
         pytest.param(_MEMBER, _mode_zero, id="member-mode-zero", marks=_ROOT_READS_ANY_FILE),

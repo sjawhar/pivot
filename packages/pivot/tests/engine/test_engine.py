@@ -31,6 +31,7 @@ import networkx as nx
 import pytest
 
 from pivot import (
+    api,
     config,
     exceptions,
     loaders,
@@ -1229,8 +1230,9 @@ async def test_engine_cancel_during_coordinator_settle_releases_resources_withou
             remote: run_cache.RemoteRef | None,
             remote_unreachable: threading.Event,
             on_lock_status: artifact_lock.StatusCallback | None = None,
-            on_decided: Callable[[skip.Decision], None] | None = None,
+            on_decided: Callable[[skip.Decision | None], None] | None = None,
             read_dbs: settle.ReadStateDBs | None = None,
+            stop: threading.Event | None = None,
         ) -> settle.Settled:
             anyio.from_thread.run(engine._handle_cancel_requested)
             return _helper_settled_run(stage_name)
@@ -2385,6 +2387,7 @@ async def _helper_settle_ready(
             project_root=tmp_path,
             state_dir=tmp_path / ".pivot",
             pickle_trials={},
+            settle_limiter=anyio.CapacityLimiter(engine._effective_max_workers),
         )
         scopes.append(scope)
         await engine._start_ready_stages(scope)
@@ -2757,8 +2760,9 @@ class _HelperSettles:
         remote: run_cache.RemoteRef | None,
         remote_unreachable: threading.Event,
         on_lock_status: artifact_lock.StatusCallback | None = None,
-        on_decided: Callable[[skip.Decision], None] | None = None,
+        on_decided: Callable[[skip.Decision | None], None] | None = None,
         read_dbs: settle.ReadStateDBs | None = None,
+        stop: threading.Event | None = None,
     ) -> settle.Settled:
         with self._lock:
             self.calls.append(stage_name)
@@ -2794,8 +2798,9 @@ class _HelperHeldSettle:
         remote: run_cache.RemoteRef | None,
         remote_unreachable: threading.Event,
         on_lock_status: artifact_lock.StatusCallback | None = None,
-        on_decided: Callable[[skip.Decision], None] | None = None,
+        on_decided: Callable[[skip.Decision | None], None] | None = None,
         read_dbs: settle.ReadStateDBs | None = None,
+        stop: threading.Event | None = None,
     ) -> settle.Settled:
         if stage_name == self.held:
             self.entered.set()
@@ -2809,6 +2814,7 @@ class _HelperHeldSettle:
             on_lock_status=on_lock_status,
             on_decided=on_decided,
             read_dbs=read_dbs,
+            stop=stop,
         )
 
 
@@ -3124,6 +3130,202 @@ async def test_a_stage_waiting_for_a_lock_holds_up_no_other_stage(
         _HELPER_OTHER: StageStatus.RAN,
     }
     assert pool.submitted == [_HELPER_OTHER, _HELPER_FIRST]
+
+
+async def _helper_cancel_the_task(_engine: Engine, run: anyio.CancelScope) -> None:
+    """Cancel the run's task, as a stop of a session or Ctrl-C does."""
+    run.cancel()
+
+
+async def _helper_request_a_cancel(engine: Engine, _run: anyio.CancelScope) -> None:
+    """Cancel the run as a `cancel` request does."""
+    await engine._handle_cancel_requested()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "cancel",
+    [
+        pytest.param(_helper_cancel_the_task, id="task-cancelled"),
+        pytest.param(_helper_request_a_cancel, id="cancel-requested"),
+    ],
+)
+async def test_a_run_cancelled_while_a_settle_waits_for_its_lock_stops_at_once(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel: Callable[[Engine, anyio.CancelScope], Awaitable[None]],
+) -> None:
+    """Another process holds WRITE on first's output for 30 s, so first's settle waits for its
+    artifact locks while other runs. The run is cancelled then. Its settle stops waiting
+    (``exceptions.RunStopped``), so the run ends within 5 s of the cancel, not when that process
+    lets go; first ends with no decision, cancelled where the run reports its stages, and no
+    artifact lock on its output stays held."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
+    pool = _HelperRunPool()
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+    first_key = _helper_out_key(pipeline, _HELPER_FIRST)
+    holder = _helper_take_write(tmp_path, first_key)
+    late_release = threading.Timer(30, holder.release)
+    late_release.daemon = True
+    results = dict[str, executor_core.ExecutionSummary]()
+    cancelled_at = list[float]()
+    ended_at = list[float]()
+    try:
+        late_release.start()
+        async with Engine(pipeline=pipeline) as engine:
+            engine._run_state = engine_mod._RunState.RUNNING
+            events = _HelperEvents(engine)
+            run = anyio.CancelScope()
+
+            async def _cancel_once_first_waits() -> None:
+                await events.wait_for(
+                    lambda: (_HELPER_OTHER, StageStatus.RAN) in events.completed()
+                    and events.entered(_HELPER_FIRST, StageExecutionState.WAITING_ON_LOCK)
+                )
+                cancelled_at.append(time.monotonic())
+                await cancel(engine, run)
+
+            with anyio.fail_after(60):
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(events.capture)
+                    tg.start_soon(_cancel_once_first_waits)
+                    with run:
+                        results = await _helper_orchestrate(engine, tmp_path)
+                    ended_at.append(time.monotonic())
+                    await events.close()
+            decided = set(engine._decisions)
+    finally:
+        late_release.cancel()
+        late_release.join()
+        holder.release()
+
+    stopped_in = ended_at[0] - cancelled_at[0]
+    assert stopped_in < 5, f"the run ended {stopped_in:.1f} s after its cancel"
+    assert _HELPER_FIRST not in decided, "first was decided after its run stopped"
+    assert _HELPER_FIRST not in results or (
+        _helper_statuses(results)[_HELPER_FIRST] == (StageStatus.CANCELLED, "cancelled")
+        and "outcome" not in results[_HELPER_FIRST]
+    ), results
+    assert _helper_write_free(tmp_path, first_key), "an artifact lock on first's output is held"
+
+
+@pytest.mark.anyio
+async def test_each_settle_the_worker_count_admits_waits_for_its_lock_on_a_thread_of_the_run(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another process holds WRITE on the outputs of first and other, the two stages a run of two
+    workers settles at once, and anyio's default limiter, which the run's other thread work
+    takes, holds one thread, as when other work of the process takes the rest. Each settle waits
+    on a thread of the run's own: both stages wait for their locks at once, and both run once
+    the locks are let go."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
+    pool = _HelperRunPool()
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+    names = (_HELPER_FIRST, _HELPER_OTHER)
+    holders = [_helper_take_write(tmp_path, _helper_out_key(pipeline, name)) for name in names]
+    both_waited = list[bool]()
+    results = dict[str, executor_core.ExecutionSummary]()
+    try:
+        async with Engine(pipeline=pipeline) as engine:
+            events = _HelperEvents(engine)
+            anyio.to_thread.current_default_thread_limiter().total_tokens = 1
+
+            async def _release_once_both_wait() -> None:
+                try:
+                    with anyio.move_on_after(10):
+                        await events.wait_for(
+                            lambda: all(
+                                events.entered(name, StageExecutionState.WAITING_ON_LOCK)
+                                for name in names
+                            )
+                        )
+                        both_waited.append(True)
+                finally:
+                    for holder in holders:
+                        holder.release()
+
+            with anyio.fail_after(60):
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(events.capture)
+                    tg.start_soon(_release_once_both_wait)
+                    results = await _helper_orchestrate(engine, tmp_path)
+                    await events.close()
+    finally:
+        for holder in holders:
+            holder.release()
+
+    assert both_waited == [True], "a settle waited for a thread of anyio's default limiter"
+    assert {name: result["status"] for name, result in results.items()} == dict.fromkeys(
+        names, StageStatus.RAN
+    )
+
+
+@final
+class _HelperLockTakenAfterDecision:
+    """Stands for ``settle.settle_stage``, which it calls (``real``): once ``stage_name``'s settle
+    tells its first decision, a directory takes the place of that stage's lock (``lock_path``),
+    as another process can put something there between the settle's decisions."""
+
+    def __init__(
+        self, real: Callable[..., settle.Settled], stage_name: str, lock_path: pathlib.Path
+    ) -> None:
+        self.real = real
+        self.stage_name = stage_name
+        self.lock_path = lock_path
+
+    def _take_lock(
+        self, on_decided: Callable[[skip.Decision | None], None], told: skip.Decision | None
+    ) -> None:
+        on_decided(told)
+        if told is not None and not self.lock_path.is_dir():
+            self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+            self.lock_path.mkdir()
+
+    def __call__(
+        self,
+        stage_name: str,
+        *args: object,
+        on_decided: Callable[[skip.Decision | None], None],
+        **kwargs: object,
+    ) -> settle.Settled:
+        if stage_name == self.stage_name:
+            on_decided = functools.partial(self._take_lock, on_decided)
+        return self.real(stage_name, *args, on_decided=on_decided, **kwargs)
+
+
+@pytest.mark.anyio
+async def test_a_lock_taken_between_a_settles_decisions_fails_its_stage_as_stage_decisions_names_it(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """first has no lock, so its settle's decision under READ sends it to run. Before the
+    decision under WRITE, a directory takes the lock's place, and that decision's read of the
+    lock fails. The run fails first with the outcome and run key ``stage_decisions`` gives it on
+    that lock, cannot_run with no run key, not with those of the decision the settle made before
+    the lock was taken."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
+    pool = _HelperRunPool()
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+    lock_path = lock.StageLock(_HELPER_FIRST, lock.get_stages_dir(tmp_path / ".pivot")).path
+    monkeypatch.setattr(
+        settle,
+        "settle_stage",
+        _HelperLockTakenAfterDecision(settle.settle_stage, _HELPER_FIRST, lock_path),
+    )
+
+    async with Engine(pipeline=pipeline) as engine:
+        with anyio.fail_after(30):
+            results = await _helper_orchestrate(engine, tmp_path)
+    (decided,) = [row for row in api.stage_decisions(pipeline) if row["stage"] == _HELPER_FIRST]
+
+    first = results[_HELPER_FIRST]
+    ran = (
+        first["status"],
+        first["outcome"] if "outcome" in first else None,
+        first["run_key"] if "run_key" in first else None,
+    )
+    assert ran == (StageStatus.FAILED, decided["outcome"], decided["run_key"]), first
+    assert (decided["outcome"], decided["run_key"]) == ("cannot_run", None), decided
+    assert results[_HELPER_OTHER]["status"] == StageStatus.RAN, results
 
 
 @pytest.mark.anyio

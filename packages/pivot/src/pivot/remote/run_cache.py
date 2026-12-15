@@ -15,6 +15,7 @@ run. Both decide a row already at the key by one rule (``_existing_row``).
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import pathlib
@@ -29,12 +30,15 @@ from pivot.remote import config as remote_config
 from pivot.storage import cache, listing, lock, state
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Mapping
+    import threading
+    from collections.abc import Callable, Collection, Coroutine, Iterable, Mapping
 
     from pivot.remote import protocol
 
 # At most this many objects are named in one miss; the rest are counted
 _NAMED_OBJECTS = 10
+# How often a row read looks at its run's stop flag
+_STOP_POLL_SECONDS = 0.1
 
 
 class RemoteRef(NamedTuple):
@@ -384,6 +388,8 @@ async def fetch_row(
     run_key: str,
     stage_outs: list[types.ArtifactRef],
     cache_dir: pathlib.Path,
+    *,
+    stop: threading.Event | None = None,
 ) -> tuple[RowHit | RowMiss, list[str]]:
     """Read the row of ``stage_name`` at ``run_key`` (its 64-hex run key) on ``remote``, and bring
     into the cache at ``cache_dir`` (the object root) every object it names, so the stage, whose
@@ -395,8 +401,36 @@ async def fetch_row(
     backends' default number of requests at once (``batch.DEFAULT_CONCURRENCY``). Returns the
     hit, or the miss that names why the row restores nothing (``no_row`` when the remote holds no
     row at the key), and each object downloaded into the cache, in order, the listings first, a
-    miss's too.
+    miss's too. Once ``stop`` is set, the read's requests are cancelled and it raises
+    ``exceptions.RunStopped``: a row read can wait out a remote's timeouts and retries.
     """
+    fetching = _fetch_row(remote, stage_name, run_key, stage_outs, cache_dir)
+    if stop is None:
+        return await fetching
+    return await _until_stopped(fetching, stop)
+
+
+async def _until_stopped[T](work: Coroutine[object, object, T], stop: threading.Event) -> T:
+    """What ``work`` returns, or ``exceptions.RunStopped`` once ``stop`` is set, ``work``
+    cancelled and ended first."""
+    task = asyncio.ensure_future(work)
+    while not stop.is_set():
+        done, _ = await asyncio.wait({task}, timeout=_STOP_POLL_SECONDS)
+        if done:
+            return task.result()
+    task.cancel()
+    await asyncio.wait({task})
+    raise exceptions.RunStopped("stopped while reading a run-cache row from the remote")
+
+
+async def _fetch_row(
+    remote: protocol.RemoteStorage,
+    stage_name: str,
+    run_key: str,
+    stage_outs: list[types.ArtifactRef],
+    cache_dir: pathlib.Path,
+) -> tuple[RowHit | RowMiss, list[str]]:
+    """``fetch_row``'s read, which nothing stops."""
     downloaded = list[str]()
     checked = await _checked_row(
         remote,

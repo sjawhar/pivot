@@ -9,9 +9,11 @@ that must run comes back with its artifact locks held for the worker that runs i
 from __future__ import annotations
 
 import contextlib
+import errno
 import functools
 import os
 import threading
+import time
 from typing import TYPE_CHECKING, NamedTuple
 
 import pytest
@@ -19,7 +21,7 @@ import pytest
 from pivot import config, exceptions, run_history, skip
 from pivot.executor import settle, worker
 from pivot.remote import run_cache
-from pivot.storage import artifact_lock, cache, naming, state
+from pivot.storage import artifact_lock, cache, lock, naming, state
 from pivot.types import OutputMessage, StageResult, StageStatus
 from tests import helpers
 
@@ -63,7 +65,8 @@ def _helper_settle(
     remote: run_cache.RemoteRef | None = None,
     unreachable: threading.Event | None = None,
     on_lock_status: artifact_lock.StatusCallback | None = None,
-    on_decided: Callable[[skip.Decision], None] | None = None,
+    on_decided: Callable[[skip.Decision | None], None] | None = None,
+    stop: threading.Event | None = None,
 ) -> settle.Settled:
     return settle.settle_stage(
         helpers.WORKER_STAGE,
@@ -73,6 +76,7 @@ def _helper_settle(
         remote_unreachable=threading.Event() if unreachable is None else unreachable,
         on_lock_status=on_lock_status,
         on_decided=on_decided,
+        stop=stop,
     )
 
 
@@ -374,11 +378,11 @@ def test_settle_fails_a_stage_whose_restore_finds_nothing_twice(
 ) -> None:
     """The local row passes the decision's check each time, and its restore finds nothing to
     restore each time. The settle decides once more after the first restore, then raises an
-    error that names the stage and the outcome. Every decision the caller is told before the
-    error is the stage's run_cache decision, with the run key of the row's run, so the caller
-    holds the one the failed restore came after. The settle saves the hash its decisions read of
-    the dependency, which no result carries. The output and the lock stay as they were, and no
-    artifact lock stays held."""
+    error that names the stage and the outcome. Every decision the caller is told is the stage's
+    run_cache decision, with the run key of the row's run, and the last thing it is told before
+    the error is that decision, so the caller holds the one the failed restore came after. The
+    settle saves the hash its decisions read of the dependency, which no result carries. The
+    output and the lock stay as they were, and no artifact lock stays held."""
     restored_key, replaced_key = _helper_revisited(project, worker_env, output_queue)
     info = _helper_info(project, worker_env)
     raw = project / "raw.txt"
@@ -390,7 +394,7 @@ def test_settle_fails_a_stage_whose_restore_finds_nothing_twice(
         "try_skip_via_run_cache",
         functools.partial(_helper_restore_nothing, restores, worker.try_skip_via_run_cache),
     )
-    decided = list[skip.Decision]()
+    decided = list[skip.Decision | None]()
 
     with pytest.raises(exceptions.CacheRestoreError) as raised:
         _helper_settle(info, worker_env, on_decided=decided.append)
@@ -402,7 +406,9 @@ def test_settle_fails_a_stage_whose_restore_finds_nothing_twice(
     assert {
         (decision.explanation["stage_name"], decision.outcome, decision.run_key)
         for decision in decided
+        if decision is not None
     } == {(helpers.WORKER_STAGE, "run_cache", restored_key)}
+    assert decided[-1] is not None, "the caller was told to forget the decision before the error"
     assert (len(restores), restores[0] == restores[-1]) == (2, True), restores
     with state.StateDB(info["state_dir"], readonly=True) as state_db:
         assert state_db.get(raw, raw.stat()) == cache.hash_file(raw)[0]
@@ -454,6 +460,130 @@ def test_settle_fails_cannot_run_without_a_worker(
     ) == ("cannot_run", StageStatus.FAILED, "Missing deps: raw", None)
     assert _helper_decided(settled.result) == ("cannot_run", None)
     executions.assert_not_called()
+    assert _helper_output_free(project), "the settle left an artifact lock held"
+
+
+def _helper_lock_unreadable_once_decided(
+    decided: list[skip.Decision | None], lock_path: pathlib.Path, told: skip.Decision | None
+) -> None:
+    """An ``on_decided`` that notes what it is told in ``decided``, and puts a directory in
+    place of the stage's lock once it is told a decision, as another process can between the
+    settle's decisions: each later read of the lock fails."""
+    decided.append(told)
+    if told is not None and not lock_path.is_dir():
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path.mkdir()
+
+
+def test_settle_forgets_its_decision_before_it_decides_again(
+    project: pathlib.Path, worker_env: pathlib.Path
+) -> None:
+    """No previous run: the decision under READ sends the stage to run. Before the decision
+    under WRITE, a directory takes the lock's place, and that decision's read of the lock fails.
+    The caller is told to forget the decision it holds (None) before each decision, so the
+    error comes after no decision: a run names the stage cannot_run with no run key, as each
+    prediction of the same lock does. No artifact lock stays held."""
+    info = _helper_info(project, worker_env)
+    lock_path = lock.StageLock(helpers.WORKER_STAGE, lock.get_stages_dir(info["state_dir"])).path
+    decided = list[skip.Decision | None]()
+
+    with pytest.raises(IsADirectoryError):
+        _helper_settle(
+            info,
+            worker_env,
+            on_decided=functools.partial(_helper_lock_unreadable_once_decided, decided, lock_path),
+        )
+
+    assert [None if told is None else (told.outcome, told.reason) for told in decided] == [
+        None,
+        ("run", "No previous run"),
+        None,
+    ]
+    assert _helper_output_free(project), "the settle left an artifact lock held"
+
+
+def test_settle_saves_the_hashes_its_skip_read_when_applying_the_skip_fails(
+    project: pathlib.Path,
+    worker_env: pathlib.Path,
+    output_queue: mp.Queue[OutputMessage],
+    mocker: MockerFixture,
+) -> None:
+    """raw.txt's stat changed and its bytes did not, so the decision under READ reads it again
+    and skips the stage. Recording the stage's membership then fails: the settle raises that
+    error, after the skip it reported, and saves the hash it read of raw.txt, which no result
+    carries. No artifact lock stays held."""
+    info = _helper_info(project, worker_env)
+    _helper_ran(info, worker_env, output_queue)
+    raw = project / "raw.txt"
+    before = raw.stat()
+    os.utime(raw, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
+    with state.StateDB(info["state_dir"], readonly=True) as state_db:
+        assert state_db.get(raw, raw.stat()) is None, "no run saved raw.txt's hash at its stat"
+    refused = OSError(errno.EROFS, os.strerror(errno.EROFS))
+    mocker.patch.object(worker, "record_membership", autospec=True, side_effect=refused)
+    decided = list[skip.Decision | None]()
+
+    with pytest.raises(OSError) as raised:
+        _helper_settle(info, worker_env, on_decided=decided.append)
+
+    assert raised.value is refused
+    assert [told.outcome for told in decided if told is not None] == ["skip"]
+    with state.StateDB(info["state_dir"], readonly=True) as state_db:
+        assert state_db.get(raw, raw.stat()) == cache.hash_file(raw)[0]
+    assert _helper_output_free(project), "the settle left an artifact lock held"
+
+
+def _helper_wait_into(
+    raised: list[BaseException],
+    info: worker.WorkerStageInfo,
+    cache_dir: pathlib.Path,
+    on_lock_status: artifact_lock.StatusCallback,
+    stop: threading.Event,
+) -> None:
+    """``_helper_settle`` with ``stop``, noting in ``raised`` what it raises."""
+    try:
+        _helper_settle(info, cache_dir, on_lock_status=on_lock_status, stop=stop)
+    except BaseException as exc:  # noqa: BLE001 - the test reads what the settle raised
+        raised.append(exc)
+
+
+def test_a_stopped_run_ends_its_settles_wait_for_an_artifact_lock(
+    project: pathlib.Path, worker_env: pathlib.Path
+) -> None:
+    """Another process holds WRITE on the stage's output, so the settle waits for READ on it.
+    Once the run's stop flag is set, the settle raises ``RunStopped`` long before that process
+    lets go, and holds no artifact lock."""
+    info = _helper_info(project, worker_env)
+    holder = artifact_lock.LocalFlockLockService(project / ".pivot" / "locks").acquire_many(
+        [artifact_lock.LockRequest(key=helpers.WORKER_STAGE, mode=artifact_lock.LockMode.WRITE)]
+    )
+    waits = list[tuple[str, artifact_lock.LockMode]]()
+    waiting = threading.Event()
+    stop = threading.Event()
+    raised = list[BaseException]()
+    settling = threading.Thread(
+        target=functools.partial(
+            _helper_wait_into,
+            raised,
+            info,
+            worker_env,
+            functools.partial(_helper_note_wait, waits, waiting),
+            stop,
+        ),
+        daemon=True,
+    )
+    with holder:
+        settling.start()
+        assert waiting.wait(timeout=30), "the settle never waited for the held lock"
+        stopped_at = time.monotonic()
+        stop.set()
+        settling.join(timeout=10)
+        stopped_in = time.monotonic() - stopped_at
+    settling.join(timeout=30)
+
+    assert stopped_in < 5, f"the settle waited {stopped_in:.1f} s after its run stopped"
+    assert [type(exc) for exc in raised] == [exceptions.RunStopped], raised
+    assert set(waits) == {(helpers.WORKER_STAGE, artifact_lock.LockMode.READ)}
     assert _helper_output_free(project), "the settle left an artifact lock held"
 
 

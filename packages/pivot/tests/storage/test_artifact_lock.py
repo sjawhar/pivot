@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import enum
+import fcntl
+import hashlib
 import importlib
 import os
 import pathlib
@@ -9,7 +11,7 @@ import threading
 import time
 from typing import Any, Protocol, cast
 
-from pivot import loaders, types
+from pivot import exceptions, loaders, types
 
 
 class _LockMode(enum.IntEnum):
@@ -324,6 +326,74 @@ def test_flock_status_callback_invoked(tmp_path: pathlib.Path) -> None:
     assert callback_calls[0][0] == key
     assert callback_calls[0][1] is _FlockLockMode.WRITE
     assert callback_calls[0][2] >= 0.0
+
+
+def _helper_free_at_once(lock_dir: pathlib.Path, key: str) -> bool:
+    """Whether WRITE on ``key`` can be taken without waiting, on the lock file the service uses
+    for it: nothing holds a lock on it."""
+    fd = os.open(lock_dir / hashlib.sha256(key.encode()).hexdigest(), os.O_CREAT | os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(fd)
+    return True
+
+
+def test_flock_wait_ends_when_its_stop_flag_is_set(tmp_path: pathlib.Path) -> None:
+    """A wait for a lock another holder keeps ends once its stop flag is set, long before the
+    holder lets go: the waiter raises ``RunStopped`` and gives back the lock it took first."""
+    lock_dir = tmp_path / "locks"
+    holder = _FlockLockService(lock_dir).acquire_many(
+        [_helper_make_request("held", _FlockLockMode.WRITE)]
+    )
+    stop = threading.Event()
+    waiting = threading.Event()
+    raised = list[BaseException]()
+
+    def _on_status(_key: str, _mode: object, _elapsed: float) -> None:
+        waiting.set()
+
+    def _waiter() -> None:
+        try:
+            _FlockLockService(lock_dir).acquire_many(
+                [
+                    _helper_make_request("first", _FlockLockMode.WRITE),
+                    _helper_make_request("held", _FlockLockMode.READ),
+                ],
+                on_status=_on_status,
+                stop=stop,
+            )
+        except BaseException as exc:  # noqa: BLE001 - the test reads what the wait raised
+            raised.append(exc)
+
+    thread = threading.Thread(target=_waiter, daemon=True)
+    try:
+        thread.start()
+        assert waiting.wait(timeout=10), "the waiter never waited for the held lock"
+        assert not _helper_free_at_once(lock_dir, "first"), "the waiter took first before held"
+        stop.set()
+        thread.join(timeout=5)
+        ended = not thread.is_alive()
+        first_free = _helper_free_at_once(lock_dir, "first")
+    finally:
+        holder.release()
+    thread.join(timeout=10)
+
+    assert ended, "the wait went on after its stop flag was set"
+    assert [type(exc) for exc in raised] == [exceptions.RunStopped], raised
+    assert first_free, "the stopped waiter kept the lock it took first"
+
+
+def test_flock_stop_flag_takes_a_free_lock(tmp_path: pathlib.Path) -> None:
+    """A stop flag ends only a wait: a lock that is free is taken while it is set."""
+    stop = threading.Event()
+    stop.set()
+    with _FlockLockService(tmp_path / "locks").acquire_many(
+        [_helper_make_request("free", _FlockLockMode.WRITE)], stop=stop
+    ):
+        assert not _helper_free_at_once(tmp_path / "locks", "free")
 
 
 def test_flock_crash_recovery_fd_close(tmp_path: pathlib.Path) -> None:
