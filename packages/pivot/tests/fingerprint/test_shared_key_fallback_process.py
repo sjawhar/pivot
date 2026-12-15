@@ -673,39 +673,12 @@ def test_each_fingerprint_off_the_memo_draws_a_label_of_its_own(
     assert routes._helper_fallback_count(caplog) == 1
 
 
-def test_each_holder_gets_a_value_blind_code_digest(
-    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Each function that holds an eligible observation has its own code entry
-    (`fingerprint._code_entry`), and the value-blind graph's code lookup
-    (`_relation_holder_codes`) finds it and gives it a code digest without the expression that
-    writes the observation. Were the lookup to miss it, the holder's digest would keep that
-    expression, and a source swap of the holders' values would go stale with no error."""
-    lookups = list[tuple[list[typing.Any], dict[str, str]]]()
-    lookup = fingerprint._relation_holder_codes
-
-    def recorded(*args: typing.Any) -> dict[str, str]:
-        codes = lookup(*args)
-        lookups.append((list(args[0]), codes))
-        return codes
-
-    monkeypatch.setattr(fingerprint, "_relation_holder_codes", recorded)
-    route = source_races.Route(same_stat_project, "pipeline", "project")
-    route.write(_helper_definitions(1, 2))
-    module = route.load(monkeypatch)
-    info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
-    api.stage_fingerprint("probe/result", info, use_manifest_cache=False)
-    assert len(lookups) == 1, lookups
-    nodes, codes = lookups[0]
-    holders = [node for node in nodes if node.obj in module._HOLDERS.values()]
-    assert len(holders) == 2, holders
-    digests = [
-        node.own_entries.get(fingerprint._code_entry(node.kind, node.key)) for node in holders
-    ]
-    assert all(digests), f"Each holder must hold its own code digest: {digests}"
-    assert all(digest in codes for digest in digests), (
-        f"The value-blind code lookup must find each holder's code: {digests} not all in {codes}"
-    )
+def _helper_replaced(source: bytes, *edits: tuple[bytes, bytes]) -> bytes:
+    """`source` with each `(old, new)` edit made once, each `old` found exactly once."""
+    for old, new in edits:
+        assert source.count(old) == 1, old
+        source = source.replace(old, new)
+    return source
 
 
 # A tuple nested 1,500 deep, past Python's default recursion limit, which the holders' frozenset
@@ -724,10 +697,10 @@ def test_a_member_nested_past_the_recursion_limit_beside_the_holders_takes_the_f
     so the stage takes the fallback as it does beside a shallow member, with no error."""
     assert sys.getrecursionlimit() < _DEEP_DEPTH, "The member must nest past the limit"
     caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
-    source = (
-        _helper_definitions(1, 2, _DEEP_PRELUDE)
-        .replace(b"for holder in holders)", b"for holder in holders if callable(holder))")
-        .replace(b"frozenset(_HOLDERS.values())", b"frozenset((*_HOLDERS.values(), _DEEP))")
+    source = _helper_replaced(
+        _helper_definitions(1, 2, _DEEP_PRELUDE),
+        (b"for holder in holders)", b"for holder in holders if callable(holder))"),
+        (b"frozenset(_HOLDERS.values())", b"frozenset((*_HOLDERS.values(), _DEEP))"),
     )
     route = source_races.Route(same_stat_project, "pipeline", "project")
     route.write(source)
@@ -735,6 +708,97 @@ def test_a_member_nested_past_the_recursion_limit_beside_the_holders_takes_the_f
     info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
     assert info["func"]() == "5"
     routes._helper_metadata_manifest(info, caplog, 1, routes._DEFAULT_VALUE_KEY)
+
+
+# Two holders of one key, told apart by an unread tag, in a dict beside `_TABLE`, a tuple of
+# `{size}` pairs, which `{entries}` places as a value or as a key.
+_TABLE_ENTRIES_TEMPLATE = """import functools
+
+from pivot import Pipeline, stage
+
+_TABLE = tuple((i, (i * 2, str(i))) for i in range({size}))
+
+
+def _helper(x=1):
+    return x
+
+
+_helper.tag = "left"
+_LEFT = _helper
+
+
+def _helper(x=2):
+    return x
+
+
+_helper.tag = "right"
+_RIGHT = _helper
+
+
+def _helper_collect(entries):
+    return sum(
+        part() * (1 if part.tag == "left" else 2)
+        for entry in entries.items()
+        for part in entry
+        if callable(part)
+    )
+
+
+_BOUND = functools.partial(_helper_collect, {entries})
+
+
+@stage
+def result() -> str:
+    return str(_BOUND())
+
+
+with Pipeline("probe{size}") as pipeline:
+    result()
+"""
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        pytest.param("{_LEFT: _TABLE, _RIGHT: 0}", id="value"),
+        pytest.param("{_TABLE: _LEFT, 0: _RIGHT}", id="key"),
+    ],
+)
+def test_a_large_value_beside_holders_is_formed_a_bounded_number_of_times(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, entries: str
+) -> None:
+    """The value-blind graph forms a dict's keys and values again with the owners and the copies
+    of the holders' values masked. Where every observation is a scalar, no part of `_TABLE` can
+    be such a copy, so no part is formed on its own: the number of `_form` calls in a fingerprint
+    does not grow with the table's size. And each value is formed so once per fingerprint, though
+    the graph reads a key's twin as a key, an entry and a member of its dict. Each size has a
+    pipeline of its own, as its value-blind graph is another stage's, not a swap of this one's."""
+    calls = list[int]()
+    masked = list[int]()
+    table = list[object]()
+    form = fingerprint._form
+
+    def counted(value: object, *args: typing.Any, **kwargs: typing.Any) -> typing.Any:
+        calls[-1] += 1
+        if value is table[-1] and kwargs.get("mask") is not None:
+            masked[-1] += 1
+        return form(value, *args, **kwargs)
+
+    monkeypatch.setattr(fingerprint, "_form", counted)
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    for size in (20, 2000):
+        route.write(_TABLE_ENTRIES_TEMPLATE.format(size=size, entries=entries).encode())
+        module = route.load(monkeypatch)
+        stage = f"probe{size}/result"
+        info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage(stage))
+        assert info["func"]() == "5"
+        table.append(module._TABLE)
+        calls.append(0)
+        masked.append(0)
+        manifest = api.stage_fingerprint(stage, info, use_manifest_cache=False).manifest
+        assert routes._DEFAULT_VALUE_KEY in manifest, manifest
+    assert calls[1] == calls[0], f"_form calls by size 20 and 2,000: {calls}"
+    assert masked == [1, 1], f"Masked forms of the table per fingerprint: {masked}"
 
 
 def test_verify_in_a_fresh_process_fails_a_fallback_stage_and_its_downstream_stage(

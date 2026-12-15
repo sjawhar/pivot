@@ -2568,6 +2568,15 @@ class _RelationRenames:
 # observation it masks (`_RelationTwins`).
 _RELATION_COPY = ["copy"]
 _RELATION_COPY_TEXT = json.dumps(_RELATION_COPY)
+# A digest an observation records for a value other than an exact tuple or frozenset of scalars.
+_RELATION_DIGEST = re.compile(r"[0-9a-f]{16}")
+
+
+def _relation_structured(copies: frozenset[str]) -> bool:
+    """Whether an observation in `copies` is a form text (a JSON list, object or string) or a
+    digest, which a part other than a scalar can equal: none is, where every one is a scalar's
+    `repr`, so no such part needs forming or comparing."""
+    return any(copy[:1] in '[{"' or _RELATION_DIGEST.fullmatch(copy) for copy in copies)
 
 
 def _relation_copied_parts(
@@ -2578,6 +2587,8 @@ def _relation_copied_parts(
     scalar and whose observation text is in `copies`: its form text, as an exact tuple or
     frozenset of scalars records (`_immutable_value_text`), or that text's digest, as any other
     value records. Each part is read by its exact type, so no user code runs."""
+    if not _relation_structured(copies):
+        return []
     found = list[object]()
     pending = [value]
     while pending:
@@ -2592,15 +2603,18 @@ def _relation_copied_parts(
     return found
 
 
-def _relation_masked_copies(form: object, copies: frozenset[str], parts: list[object]) -> object:
+def _relation_masked_copies(
+    form: object, copies: frozenset[str], parts: list[object], *, structured: bool
+) -> object:
     """`form` (as `json.loads` reads a form's text) with each part, at any depth, replaced by
     `_RELATION_COPY` where it equals one of `parts` (`_relation_copied_parts`), where its text
-    (written as a form's text is) or that text's digest is in `copies`, or, for a scalar, where
-    its manifest text (`repr`, as `_immutable_value_text` writes a scalar) is. A `bytes` scalar
-    is a form of its own, `["bytes", <repr>]`, so it is matched by that `repr`."""
+    (written as a form's text is) or that text's digest is in `copies`, which only a `structured`
+    set of copies can hold (`_relation_structured`), or, for a scalar, where its manifest text
+    (`repr`, as `_immutable_value_text` writes a scalar) is. A `bytes` scalar is a form of its
+    own, `["bytes", <repr>]`, so it is matched by that `repr`."""
     if any(form == part for part in parts):
         return _RELATION_COPY
-    if type(form) in (list, dict):
+    if structured and type(form) in (list, dict):
         text = json.dumps(form)
         if text in copies or xxhash.xxh64(text.encode()).hexdigest() in copies:
             return _RELATION_COPY
@@ -2608,10 +2622,12 @@ def _relation_masked_copies(form: object, copies: frozenset[str], parts: list[ob
         items = cast("list[object]", form)
         if len(items) == 2 and items[0] == "bytes" and items[1] in copies:
             return _RELATION_COPY
-        return [_relation_masked_copies(part, copies, parts) for part in items]
+        return [
+            _relation_masked_copies(part, copies, parts, structured=structured) for part in items
+        ]
     if type(form) is dict:
         return {
-            name: _relation_masked_copies(part, copies, parts)
+            name: _relation_masked_copies(part, copies, parts, structured=structured)
             for name, part in cast("dict[str, object]", form).items()
         }
     return _RELATION_COPY if repr(form) in copies else form
@@ -2620,32 +2636,45 @@ def _relation_masked_copies(form: object, copies: frozenset[str], parts: list[ob
 def _relation_masked_text(text: str, copies: frozenset[str], parts: list[object]) -> str:
     """A form's `text` with its copies masked (`_relation_masked_copies`); a form too deep to
     re-form here is `_TOO_DEEP`, which only adds symmetry to the value-blind graph."""
+    structured = _relation_structured(copies)
     try:
-        return json.dumps(_relation_masked_copies(json.loads(text), copies, parts))
+        return json.dumps(
+            _relation_masked_copies(json.loads(text), copies, parts, structured=structured)
+        )
     except RecursionError:
         return json.dumps(_TOO_DEEP)
 
 
 @dataclasses.dataclass(slots=True)
 class _RelationTwins:
-    """The twin of each step on a node's walk path (`steps`). A member step's twin is read again
-    from the node's object (`_read_step`): a set member's rank among the members' twin texts
-    (`_ranked`, so equal texts share one rank), and a dict key's twin text. A twin text is the
-    member's or key's form with each owner in `mask` written without its state
-    (`_FormBuilder.masked`), and with each part of it, at any depth, that equals an eligible
-    observation (`copies`) written as `_RELATION_COPY` (`_relation_masked_copies`). Any other step
-    whose label, a name or an attribute, equals one has the label `_RELATION_COPY` (`named`). The
-    mask follows label texts and the set of observations alone, whichever holder a label reaches:
-    a swap leaves that set as it was, so a copy that moves with its value is masked before and
-    after it, and a literal equal to an observation looks the same as a copy. A step that cannot
-    be read again, and each member step after it, is `*`, which only adds symmetry."""
+    """The twin of each step on a path (`steps_from`), a node's walk path (`steps`) or a path in
+    a form the value-blind graph writes. A member step's twin is read again from the path's start
+    (`_relation_read_step`): a set member's rank among the members' twin texts (`_ranked`, so
+    equal texts share one rank), and a dict key's twin text. A twin text is the member's or key's
+    form with each owner in `mask` written without its state (`_FormBuilder.masked`), and with
+    each part of it, at any depth, that equals an eligible observation (`copies`) written as
+    `_RELATION_COPY` (`_relation_masked_copies`). Any other step whose label, a name or an
+    attribute, equals one has the label `_RELATION_COPY` (`named`). The mask follows label texts
+    and the set of observations alone, whichever holder a label reaches: a swap leaves that set
+    as it was, so a copy that moves with its value is masked before and after it, and a literal
+    equal to an observation looks the same as a copy. A step that cannot be read again, and each
+    member step after it, is `*`, which only adds symmetry. A `masked` path is one a form built
+    with the owners masked wrote, whose ranks and key texts were taken from masked forms."""
 
     mask: frozenset[int]
     copies: frozenset[str] = dataclasses.field(default_factory=frozenset[str])
-    parts: dict[int, tuple[object, list[Any], list[str], list[int]]] = dataclasses.field(
-        default_factory=dict[int, tuple[object, list[Any], list[str], list[int]]]
+    parts: dict[int, tuple[object, list[Any]]] = dataclasses.field(
+        default_factory=dict[int, tuple[object, list[Any]]]
+    )
+    exact: dict[tuple[int, bool], tuple[list[str], list[int]]] = dataclasses.field(
+        default_factory=dict[tuple[int, bool], tuple[list[str], list[int]]]
     )
     twins: dict[int, list[str]] = dataclasses.field(default_factory=dict[int, list[str]])
+    # Each value's twin by its id, with the value, which keeps the id from being reused: a value
+    # is often twinned again as a member, a key and an occurrence's text.
+    memo: dict[int, tuple[object, str]] = dataclasses.field(
+        default_factory=dict[int, tuple[object, str]]
+    )
 
     def text(self, value: object) -> str:
         try:
@@ -2655,55 +2684,68 @@ class _RelationTwins:
 
     def twin(self, value: object) -> str:
         """`value`'s form with the owners masked and each copy of an observation masked."""
+        found = self.memo.get(id(value))
+        if found is not None and found[0] is value:
+            return found[1]
         text = self.text(value)
-        if not self.copies:
-            return text
-        with gc_guard.pause_gc():
-            try:
-                parts = _relation_copied_parts(value, self.copies, self.mask)
-            except (_DeepInputRefusal, RecursionError):
-                parts = list[object]()
-            return _relation_masked_text(text, self.copies, parts)
+        if self.copies:
+            with gc_guard.pause_gc():
+                try:
+                    parts = _relation_copied_parts(value, self.copies, self.mask)
+                except (_DeepInputRefusal, RecursionError):
+                    parts = list[object]()
+                text = _relation_masked_text(text, self.copies, parts)
+        self.memo[id(value)] = (value, text)
+        return text
 
     def steps(self, node: _Node, path: Sequence[str]) -> tuple[str, ...]:
+        return self.steps_from(node.obj, path)
+
+    def steps_from(
+        self, start: object, path: Sequence[str], *, masked: bool = False
+    ) -> tuple[str, ...]:
         member_steps = any(map(_relation_member_step, path))
         if not member_steps and not self.copies:
             return tuple(path)
         twins = list[str]()
-        current: Any = node.obj if member_steps else _UNREAD
+        current: Any = start if member_steps else _UNREAD
         for step in path:
             kind, _, arg = step.partition(":")
             if kind not in ("s", "k", "kk"):
                 twins.append(self.named(kind, arg) or step)
                 if current is not _UNREAD:
-                    current = _read_step(current, step)
+                    current = _relation_read_step(current, step)
                 continue
-            twin, current = (None, _UNREAD) if current is _UNREAD else self.step(current, kind, arg)
+            twin, current = (
+                (None, _UNREAD)
+                if current is _UNREAD
+                else self.step(current, kind, arg, masked=masked)
+            )
             twins.append(twin or f"{kind}:*")
         return tuple(twins)
 
-    def reached(self, node: _Node, path: Sequence[str]) -> Any:
-        """What `path` reaches from the node's object, read again as `steps` reads it, or
+    def reached(self, start: object, path: Sequence[str], *, masked: bool) -> Any:
+        """What `path` reaches from `start`, read again as `steps_from` reads it, or
         `_UNREAD`."""
-        current: Any = node.obj
+        current: Any = start
         for step in path:
             kind, _, arg = step.partition(":")
             if kind in ("s", "k", "kk"):
-                current = self.step(current, kind, arg)[1]
+                current = self.step(current, kind, arg, masked=masked)[1]
             else:
-                current = _read_step(current, step)
+                current = _relation_read_step(current, step)
             if current is _UNREAD:
                 break
         return current
 
-    def shared(self, node: _Node, occurrence: "_FormOccurrence") -> bool:
-        """Whether the member or entry of the node's `occurrence` has a twin text, a member's
-        form or an entry's key, that another member or key of its container shares, as equal
-        exact texts tie members for the walk; True where the container cannot be read again,
-        which only adds symmetry."""
+    def shared(self, start: object, occurrence: "_FormOccurrence", *, masked: bool) -> bool:
+        """Whether the member or entry of `occurrence`, on a path from `start`, has a twin text,
+        a member's form or an entry's key, that another member or key of its container shares,
+        as equal exact texts tie members for the walk; True where the container cannot be read
+        again, which only adds symmetry."""
         kind = "k" if occurrence.kind == "entry" else "s"
         path = occurrence.path if kind == "k" else occurrence.path[:-1]
-        container = self.reached(node, path)
+        container = self.reached(start, path, masked=masked)
         if container is _UNREAD:
             return True
         try:
@@ -2711,7 +2753,7 @@ class _RelationTwins:
             if kind == "k":
                 text = self.twin(occurrence.values[0])
             else:
-                ranks = self.parts_of(container, kind)[3]
+                ranks = self.exact_of(container, kind, masked=masked)[1]
                 text = texts[ranks.index(int(occurrence.path[-1].partition(":")[2]))]
         except (*_READ_ERRORS, _DeepInputRefusal, ValueError, IndexError):
             return True
@@ -2726,11 +2768,14 @@ class _RelationTwins:
             return None
         return f"{kind}:{_RELATION_COPY_TEXT}"
 
-    def step(self, container: Any, kind: str, arg: str) -> tuple[str | None, Any]:
+    def step(
+        self, container: Any, kind: str, arg: str, *, masked: bool = False
+    ) -> tuple[str | None, Any]:
         """The twin of one member step from `container`, and what the step reaches; or None and
         `_UNREAD` where nothing is."""
         try:
-            _, parts, exact, ranks = self.parts_of(container, kind)
+            parts = self.parts_of(container, kind)
+            exact, ranks = self.exact_of(container, kind, masked=masked)
             texts = self.twin_texts(container, kind)
             if kind == "s":
                 twins = _ranked(texts)[1]
@@ -2746,31 +2791,59 @@ class _RelationTwins:
         except (*_READ_ERRORS, _DeepInputRefusal, ValueError):
             return None, _UNREAD
 
-    def parts_of(self, container: Any, kind: str) -> tuple[object, list[Any], list[str], list[int]]:
-        """A set's members, or a mapping's items, with their exact texts (a member's form, a
-        key's form) and, for a set, the ranks the walk gave them (`_ranked`)."""
+    def parts_of(self, container: Any, kind: str) -> list[Any]:
+        """A set's members, or a mapping's items."""
         found = self.parts.get(id(container))
         if found is None:
+            parts: list[Any] = (
+                (container.items if type(container) is _Contents else list(container))
+                if kind == "s"
+                else list(_mapping_items(container))
+            )
+            found = self.parts[id(container)] = (container, parts)
+        return found[1]
+
+    def exact_of(self, container: Any, kind: str, *, masked: bool) -> tuple[list[str], list[int]]:
+        """The texts the path's steps were written from, a member's form or a key's form, with
+        the owners masked where the path is `masked`, and, for a set, the ranks they give
+        (`_ranked`)."""
+        found = self.exact.get((id(container), masked))
+        if found is None:
+            parts = self.parts_of(container, kind)
+            mask = self.mask if masked else None
             if kind == "s":
-                parts: list[Any] = (
-                    container.items if type(container) is _Contents else list(container)
-                )
-                exact = [_form(member).text for member in parts]
+                exact = [_form(member, mask=mask).text for member in parts]
                 ranks = _ranked(exact)[1]
             else:
-                parts = list(_mapping_items(container))
-                exact = [_form(key).text for key, _ in parts]
+                exact = [_form(key, mask=mask).text for key, _ in parts]
                 ranks = list[int]()
-            found = self.parts[id(container)] = (container, parts, exact, ranks)
+            found = self.exact[id(container), masked] = (exact, ranks)
         return found
 
     def twin_texts(self, container: Any, kind: str) -> list[str]:
         found = self.twins.get(id(container))
         if found is None:
-            _, parts, _, _ = self.parts_of(container, kind)
+            parts = self.parts_of(container, kind)
             values = parts if kind == "s" else [key for key, _ in parts]
             found = self.twins[id(container)] = [self.twin(value) for value in values]
         return found
+
+
+def _relation_read_step(owner: Any, step: str) -> Any:
+    """What `step` reaches from `owner`, as `_read_step` reads it, and also a class's base
+    (`base:<index>`) and namespace entry (`namespace:<name>`), the steps of a class's identity
+    form (`_relation_blind_identity`); `_UNREAD` where nothing is."""
+    kind, _, arg = step.partition(":")
+    if kind not in ("base", "namespace"):
+        return _read_step(owner, step)
+    try:
+        if not issubclass(type(owner), type):
+            return _UNREAD
+        if kind == "base":
+            return _class_bases(owner)[int(arg)]
+        return dict(_class_identity_items(owner)).get(arg, _UNREAD)
+    except (*_READ_ERRORS, _DeepInputRefusal, ValueError):
+        return _UNREAD
 
 
 def _relation_twin_keys(
@@ -2995,7 +3068,8 @@ def _relation_view(
         node.occurrences,
         node.occurrence_roots,
         [
-            not under(occurrence.path) and (occurrence.tied or blind.twins.shared(node, occurrence))
+            not under(occurrence.path)
+            and (occurrence.tied or blind.twins.shared(node.obj, occurrence, masked=False))
             for occurrence in node.occurrences
         ],
     )
@@ -3039,6 +3113,44 @@ def _relation_kept_occurrences(
         else:
             places.append(children)
     return kept, [number for root in roots for number in places[root]]
+
+
+def _relation_twin_form(
+    form: "_Form",
+    start: object,
+    reaches: list[tuple[tuple[str, ...], _Node | str | _IdentityTarget]],
+    twins: _RelationTwins,
+) -> tuple[
+    list[tuple[tuple[str, ...], _Node | str | _IdentityTarget]], list["_FormOccurrence"], list[int]
+]:
+    """A metadata or identity form's reaches and occurrences as the value-blind graph writes
+    them, as `_relation_view` writes a walk's: each path as its twin steps read again from
+    `start`, the object the form's paths start from, and each occurrence kept that is tied or
+    whose twin text another member or key shares (`_RelationTwins.shared`), its entry formed
+    again with the copies masked. The form was built with the owners masked, so its ranks and key
+    texts are read again from masked forms."""
+    kept, roots = _relation_kept_occurrences(
+        form.occurrences,
+        form.roots,
+        [
+            occurrence.tied or twins.shared(start, occurrence, masked=True)
+            for occurrence in form.occurrences
+        ],
+    )
+    occurrences = [
+        dataclasses.replace(
+            occurrence,
+            path=twins.steps_from(start, occurrence.path, masked=True),
+            texts=(
+                tuple(map(twins.twin, occurrence.values)) if occurrence.values else occurrence.texts
+            ),
+        )
+        for occurrence in kept
+    ]
+    twin_reaches = [
+        (twins.steps_from(start, path, masked=True), target) for path, target in reaches
+    ]
+    return twin_reaches, occurrences, roots
 
 
 def _relation_edges(
@@ -3153,7 +3265,7 @@ def _index_identity_target(
     indices: dict[_Node | str | _IdentityTarget, int],
     objects: dict[int, object],
     object_indices: dict[int, int],
-    pending: "collections.deque[tuple[int, str, _Form | _IdentityTarget]]",
+    pending: "collections.deque[tuple[int, str, _Form | _IdentityTarget, object]]",
     local: list[str],
     edges: list[list[tuple[str, int]]],
     *,
@@ -3170,7 +3282,7 @@ def _index_identity_target(
     index = _relation_object_index(identity, object_indices, local, edges)
     indices[target] = index
     if target.unread is not None or target.form is not None:
-        pending.append((index, '["metadata"]', target))
+        pending.append((index, '["metadata"]', target, target.obj))
 
 
 def _relation_unread_label(obj: object, kind: "_ReportKind") -> object:
@@ -3195,20 +3307,22 @@ def _relation_unread_label(obj: object, kind: "_ReportKind") -> object:
 
 def _relation_target_form(
     target: _IdentityTarget, walked_classes: set[int], blind: _RelationBlind | None
-) -> "_Form":
-    """The form a relation graph labels an identity target by: its identity form (value-blind in
-    the value-blind graph), or, for a part no row reads, what another reader reads of it
-    (`_relation_callable_form`, `_relation_descriptor_form`), else its kind and class."""
+) -> tuple["_Form", object]:
+    """The form a relation graph labels an identity target by, and the object its paths start
+    from: its identity form (value-blind in the value-blind graph), or, for a part no row reads,
+    what another reader reads of it (`_relation_callable_form`, `_relation_descriptor_form`),
+    else its kind and class."""
     obj = target.obj
     if target.unread is None:
-        return cast("_Form", target.form) if blind is None else blind.identity(obj)
+        return (cast("_Form", target.form) if blind is None else blind.identity(obj)), obj
     if target.unread is _ReportKind.CALLABLE:
-        form = _relation_callable_form(obj, walked_classes)
+        form, start = _relation_callable_form(obj, walked_classes), obj
     else:
         form = _relation_descriptor_form(obj, None if blind is None else blind.owners)
+        start = _relation_descriptor_state(obj)
     if form is not None:
-        return form
-    return _Form(json.dumps(_relation_unread_label(obj, target.unread)), ())
+        return form, start
+    return _Form(json.dumps(_relation_unread_label(obj, target.unread)), ()), obj
 
 
 type _RelationCertificate = tuple[
@@ -3679,7 +3793,8 @@ def _relation_graph(
     for identity, index in holders.items():
         hub = _relation_object_index(identity, object_indices, local, edges)
         edges[index].append(('["holder-of"]', hub))
-    pending = collections.deque[tuple[int, str, _Form | _IdentityTarget]]()
+    # Each form the graph labels, with the object its paths start from.
+    pending = collections.deque[tuple[int, str, _Form | _IdentityTarget, object]]()
     # Held until the graph is built: `seen_forms` keys each form by its id.
     metadata_forms = list[_Form]()
     for node, view in zip(nodes, views, strict=True):
@@ -3689,11 +3804,11 @@ def _relation_graph(
         hub = _relation_object_index(id(_binding_owner(node.obj)), object_indices, local, edges)
         edges[index].append((json.dumps(("view", node.kind.value), separators=(",", ":")), hub))
         if blind is None:
-            pending.extend((hub, '["metadata"]', form) for form in node.identity_forms)
+            pending.extend((hub, '["metadata"]', form, node.obj) for form in node.identity_forms)
         elif node.identity_forms and node not in blind.values:
             # Whether a value node has an identity form depends on whether its module holds it
             # by name, which moves with the value; its key is masked for the same reason.
-            pending.append((hub, '["metadata"]', blind.identity(node.obj)))
+            pending.append((hub, '["metadata"]', blind.identity(node.obj), node.obj))
         for path, entry in view.read_edges:
             adder.add(index, "read", path, indices[entry], grouped=grouped)
         for member in view.members:
@@ -3709,21 +3824,23 @@ def _relation_graph(
             form = _metadata_form(item, None if blind is None else blind.owners)
             metadata_forms.append(form)
             source, route = adder.route(index, path) if grouped else (index, path)
-            pending.append((source, json.dumps(("metadata", route), separators=(",", ":")), form))
+            label = json.dumps(("metadata", route), separators=(",", ":"))
+            pending.append((source, label, form, item))
     walked_classes = {id(node.obj) for node in nodes if node.kind is _NodeKind.CLASS}
-    unread_forms = dict[tuple[int, _ReportKind], _Form]()
+    unread_forms = dict[tuple[int, _ReportKind], tuple[_Form, object]]()
     seen_forms = set[tuple[int, str, int]]()
     while pending:
-        source, label, value = pending.popleft()
+        source, label, value, start = pending.popleft()
         if not isinstance(value, _IdentityTarget):
             original = value
         elif value.unread is None:
-            original = _relation_target_form(value, walked_classes, blind)
+            original, start = _relation_target_form(value, walked_classes, blind)
         else:
-            original = unread_forms.get((id(value.obj), value.unread))
-            if original is None:
-                original = _relation_target_form(value, walked_classes, blind)
-                unread_forms[id(value.obj), value.unread] = original
+            found = unread_forms.get((id(value.obj), value.unread))
+            if found is None:
+                found = _relation_target_form(value, walked_classes, blind)
+                unread_forms[id(value.obj), value.unread] = found
+            original, start = found
         key = (source, label, id(original))
         if key in seen_forms:
             continue
@@ -3750,11 +3867,12 @@ def _relation_graph(
                 blind=grouped,
             )
             reaches.append((path, identity_target))
-        # A value-blind graph's forms are built with the owners masked: their ranks and key
-        # texts are value-blind already.
-        occurrences, roots = _relation_kept_occurrences(
-            form.occurrences, form.roots, [occurrence.tied for occurrence in form.occurrences]
-        )
+        if blind is None:
+            occurrences, roots = _relation_kept_occurrences(
+                form.occurrences, form.roots, [occurrence.tied for occurrence in form.occurrences]
+            )
+        else:
+            reaches, occurrences, roots = _relation_twin_form(form, start, reaches, blind.twins)
         _relation_occurrences(reaches, occurrences, roots, index, indices, adder, grouped=False)
     for node, view in zip(nodes, views, strict=True):
         _relation_occurrences(
@@ -8283,7 +8401,8 @@ class _FormOccurrence:
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class _Form:
-    """A value's JSON text, flat reports, and ambiguous occurrence hierarchy."""
+    """A value's JSON text, flat reports, and the hierarchy of its members and entries with
+    reports (`_FormOccurrence`)."""
 
     text: str
     reports: tuple[_Report, ...]
@@ -8319,15 +8438,8 @@ def _identity_form(form: _Form) -> _Form:
         form.text,
         tuple(reports),
         tuple(
-            _FormOccurrence(
-                occurrence.kind,
-                occurrence.path,
-                occurrence.texts,
-                positions[occurrence.start],
-                positions[occurrence.end],
-                occurrence.children,
-                occurrence.values,
-                occurrence.tied,
+            dataclasses.replace(
+                occurrence, start=positions[occurrence.start], end=positions[occurrence.end]
             )
             for occurrence in form.occurrences
         ),
@@ -8337,27 +8449,33 @@ def _identity_form(form: _Form) -> _Form:
 
 def _relation_descriptor_form(value: object, mask: frozenset[int] | None) -> _Form | None:
     """The state another reader already reads, for a descriptor `_form` writes as opaque or a
-    proxy: a slot by its declaring class and name (`_slot_values`), and a pydantic private
-    attribute by its default and default factory (`_pydantic_model_parts`). None for any other
-    value, whose state no row reads."""
-    value_type = type(value)
-    if value_type is types.MemberDescriptorType:
-        declared = (
-            object.__getattribute__(value, "__objclass__"),
-            object.__getattribute__(value, "__name__"),
-        )
-    else:
-        fields = sys.modules.get("pydantic.fields")
-        if fields is None or value_type is not getattr(fields, "ModelPrivateAttr", None):
-            return None
-        declared = (
-            object.__getattribute__(value, "default"),
-            object.__getattribute__(value, "default_factory"),
-        )
+    proxy (`_relation_descriptor_state`), as a form; None for any other value, whose state no
+    row reads."""
+    declared = _relation_descriptor_state(value)
+    if declared is None:
+        return None
     try:
         return _identity_form(_form(declared, mask=mask))
     except _DeepInputRefusal:
         return None
+
+
+def _relation_descriptor_state(value: object) -> tuple[object, object] | None:
+    """A slot by its declaring class and name (`_slot_values`), and a pydantic private attribute
+    by its default and default factory (`_pydantic_model_parts`); None for any other value."""
+    value_type = type(value)
+    if value_type is types.MemberDescriptorType:
+        return (
+            object.__getattribute__(value, "__objclass__"),
+            object.__getattribute__(value, "__name__"),
+        )
+    fields = sys.modules.get("pydantic.fields")
+    if fields is None or value_type is not getattr(fields, "ModelPrivateAttr", None):
+        return None
+    return (
+        object.__getattribute__(value, "default"),
+        object.__getattribute__(value, "default_factory"),
+    )
 
 
 def _relation_callable_form(value: object, walked_classes: set[int]) -> _Form | None:
@@ -8476,7 +8594,7 @@ class _Frame:
     """One value `_FormBuilder.run` is forming: its row, the value (held, so its id is not reused
     while the memo keeps its form) and its id (None for a row that forms no value of its own:
     `_FormBuilder.parts`), its depth on the path, the `low` of the value that holds it, and where
-    its reports and ambiguous occurrences start."""
+    its reports and occurrences start."""
 
     __slots__ = ("depth", "key", "low", "mark", "occurrence_mark", "row", "value")
 
@@ -8621,15 +8739,12 @@ class _FormBuilder:
         occurrence_offset = len(self.occurrences)
         self.reports.extend(((*prefix, *path), kind, obj) for path, kind, obj in form.reports)
         self.occurrences.extend(
-            _FormOccurrence(
-                occurrence.kind,
-                (*prefix, *occurrence.path),
-                occurrence.texts,
-                occurrence.start + report_offset,
-                occurrence.end + report_offset,
-                tuple(child + occurrence_offset for child in occurrence.children),
-                occurrence.values,
-                occurrence.tied,
+            dataclasses.replace(
+                occurrence,
+                path=(*prefix, *occurrence.path),
+                start=occurrence.start + report_offset,
+                end=occurrence.end + report_offset,
+                children=tuple(child + occurrence_offset for child in occurrence.children),
             )
             for occurrence in form.occurrences
         )
@@ -8722,15 +8837,12 @@ class _FormBuilder:
                         children = tuple(child + occurrence_offset for child in occurrence.children)
                         nested.update(children)
                         self.occurrences.append(
-                            _FormOccurrence(
-                                occurrence.kind,
-                                prefix + occurrence.path[base:],
-                                occurrence.texts,
-                                occurrence.start + report_offset,
-                                occurrence.end + report_offset,
-                                children,
-                                occurrence.values,
-                                occurrence.tied,
+                            dataclasses.replace(
+                                occurrence,
+                                path=prefix + occurrence.path[base:],
+                                start=occurrence.start + report_offset,
+                                end=occurrence.end + report_offset,
+                                children=children,
                             )
                         )
                     self.roots.extend(
@@ -9165,17 +9277,20 @@ class _FormBuilder:
             entries, items, keys, spans, strict=True
         ):
             if end > start:
+                tied = counts[key_text] > 1
                 self.roots.append(len(self.occurrences))
                 self.occurrences.append(
                     _FormOccurrence(
                         "entry",
                         tuple(self.path),
-                        (key_text, self.text(entry[1])),
+                        # Only a tied entry's texts label it: the exact graph keeps tied
+                        # occurrences alone, and the value-blind graph forms its own.
+                        (key_text, self.text(entry[1])) if tied else (),
                         start,
                         end,
                         nested,
                         pair,
-                        tied=counts[key_text] > 1,
+                        tied=tied,
                     )
                 )
             else:
@@ -10228,7 +10343,7 @@ def _admit(form: _Form, binding: str, opaque: Callable[[tuple[str, ...], Any], s
     by-name mark refuses it as main refused it. Each object is acted on once, at the first of its
     paths in sorted order, so many instances of one class add one edge, and the edges and
     messages follow no visit order. Each report retains its child view at every raw path, with
-    ambiguous member and entry boundaries kept independently of ordinary admission."""
+    member and entry boundaries kept independently of ordinary admission."""
     node = _current_node()
     prefix = _walk_path.get()
     targets = dict[tuple[_ReportKind, object], _Node]()
@@ -10330,15 +10445,12 @@ def _attach_form(
         occurrence_offset = len(node.occurrences)
         for occurrence in form.occurrences:
             node.occurrences.append(
-                _FormOccurrence(
-                    occurrence.kind,
-                    (*prefix, *occurrence.path),
-                    occurrence.texts,
-                    positions[occurrence.start],
-                    positions[occurrence.end],
-                    tuple(child + occurrence_offset for child in occurrence.children),
-                    occurrence.values,
-                    occurrence.tied,
+                dataclasses.replace(
+                    occurrence,
+                    path=(*prefix, *occurrence.path),
+                    start=positions[occurrence.start],
+                    end=positions[occurrence.end],
+                    children=tuple(child + occurrence_offset for child in occurrence.children),
                 )
             )
         node.occurrence_roots.extend(child + occurrence_offset for child in form.roots)

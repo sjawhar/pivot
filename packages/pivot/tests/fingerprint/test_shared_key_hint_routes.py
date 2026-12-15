@@ -1527,10 +1527,10 @@ def _helper_moved_manifests[Values: tuple[int, ...]](
     steps: Iterable[tuple[Values, str, int]],
     value_key: str | None,
 ) -> list[dict[str, str]]:
-    """The manifest after each step `(values of _H0 and _H1, expected output, fallback warnings
-    per fingerprint)`. The first step, and with the `source` move each step, writes
-    `source(values)` and loads it as a new module; the `runtime` move writes each closure
-    holder's cell."""
+    """The manifest after each step `(holders' values, expected output, fallback warnings per
+    fingerprint)`. The first step, and with the `source` move each step, writes `source(values)`
+    and loads it as a new module, with as many holders as values; the `runtime` move writes the
+    cells of two closure holders, `_H0` and `_H1`."""
     caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
     route = source_races.Route(root, "pipeline", "project")
     module: types.ModuleType | None = None
@@ -1764,6 +1764,120 @@ def test_three_holders_with_a_repeated_value_rerun_on_a_swap(
         [
             (values, _THREE_HOLDER_OUTPUTS[values], fallbacks)
             for values in ((1, 1, 2), (1, 1, 2), after_values)
+        ],
+        _DEFAULT_VALUE_KEY,
+    )
+    assert (manifests[1] == manifests[0]) is (fallbacks == 0), (
+        "Only the fallback reruns an unchanged stage"
+    )
+    assert manifests[0] != manifests[2], "A moved value must change the manifest"
+
+
+# Holders of one key in `_HS`, told apart only by an unread `weight`, which weighs each holder's
+# value in the stage's output; the stage reaches them through a frozenset and through the
+# `Annotated` metadata `META` of `read`'s return hint, which `{metadata}` binds.
+_METADATA_COPIES_HEAD = """import functools
+import typing
+
+from pivot import Pipeline, stage
+
+_HS = []
+"""
+_METADATA_COPIES_HOLDER = """
+
+def _helper(x={value}):
+    return x
+
+
+_helper.weight = {weight}
+_HS.append(_helper)
+"""
+_METADATA_COPIES_TAIL = """
+
+def _helper_collect(holders):
+    return sum(holder() * holder.weight for holder in holders)
+
+
+_BOUND = functools.partial(_helper_collect, frozenset(_HS))
+{metadata}
+
+
+def read() -> typing.Annotated[int, META]:
+    return _BOUND()
+
+
+@stage
+def result() -> str:
+    return str(read())
+
+
+with Pipeline("probe") as pipeline:
+    result()
+"""
+# Where the metadata holds the container of copies: as the metadata itself, as a namespace
+# entry of a class with no source, and as one of a class from source, which a form names by its
+# definition and the walk knows by its code, so the walk reads no part of its namespace.
+_METADATA_PLACEMENTS = {
+    "metadata": "META = {container}",
+    "sourceless-class": "META = type('Registry', (), {{'ITEMS': {container}}})",
+    "class": "\n\nclass META:\n    ITEMS = {container}",
+}
+# Each container holds every holder with a copy of its value: as a frozenset of pairs, as the
+# keys of a dict, and, the control, as a tuple of pairs, which keeps each holder at its index.
+_METADATA_CONTAINERS = {
+    "frozenset-pairs": "frozenset((h.__defaults__[0], h) for h in _HS)",
+    "dict-keys": "{h.__defaults__[0]: h for h in _HS}",
+    "tuple-control": "tuple((h.__defaults__[0], h) for h in _HS)",
+}
+_WEIGHTED_OUTPUTS: dict[tuple[int, ...], str] = {
+    (1, 2): "21",
+    (2, 1): "12",
+    (1, 1, 2): "211",
+    (1, 2, 1): "121",
+}
+
+
+def _helper_metadata_copies_source(values: tuple[int, ...], placement: str, container: str) -> str:
+    holders = "".join(
+        _METADATA_COPIES_HOLDER.format(value=value, weight=10**index)
+        for index, value in enumerate(values)
+    )
+    metadata = _METADATA_PLACEMENTS[placement].format(container=_METADATA_CONTAINERS[container])
+    return _METADATA_COPIES_HEAD + holders + _METADATA_COPIES_TAIL.format(metadata=metadata)
+
+
+@pytest.mark.parametrize("container", list(_METADATA_CONTAINERS))
+@pytest.mark.parametrize("placement", list(_METADATA_PLACEMENTS))
+@pytest.mark.parametrize(
+    ("before_values", "after_values"),
+    [pytest.param((1, 2), (2, 1), id="two"), pytest.param((1, 1, 2), (1, 2, 1), id="three")],
+)
+def test_copies_of_holder_values_inside_metadata_rerun_on_a_swap(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    placement: str,
+    container: str,
+    before_values: tuple[int, ...],
+    after_values: tuple[int, ...],
+) -> None:
+    """Metadata that holds each holder beside a copy of its value, in a frozenset of pairs or as
+    dict keys, directly or in a class's namespace (with source or none): a member's rank and a
+    key's text inside that form follow the values, so the value-blind graph writes them as their
+    twins, which tie, and a source swap of the values takes the fallback; with three holders, two
+    of which share a value, the grouping of tied members follows the values too. A tuple of pairs
+    keeps each holder at its index, so there the swap changes the manifest with no fallback,
+    except in a class from source, whose namespace the walk does not read."""
+    fallbacks = 0 if container == "tuple-control" and placement != "class" else 1
+    manifests = _helper_moved_manifests(
+        same_stat_project,
+        monkeypatch,
+        caplog,
+        lambda values: _helper_metadata_copies_source(values, placement, container),
+        "source",
+        [
+            (values, _WEIGHTED_OUTPUTS[values], fallbacks)
+            for values in (before_values, before_values, after_values)
         ],
         _DEFAULT_VALUE_KEY,
     )

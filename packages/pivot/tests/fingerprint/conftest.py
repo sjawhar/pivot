@@ -58,7 +58,9 @@ def rewired_relations() -> None:
 
 def _helper_holder_pin(owner: object) -> list[object]:
     """Where a holder is defined, which no swap of eligible values moves: its holder name
-    (`_relation_holder_ref`) and, for a function or a class from source, its first line."""
+    (`_relation_holder_ref`) and, for a function or a class from source, its first line. Two
+    loads of one module define their holders at one place, so for those holders the pinned
+    certificate checks no more than the isomorphic one."""
     line: object = None
     if type(owner) is types.FunctionType:
         line = owner.__code__.co_firstlineno

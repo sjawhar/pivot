@@ -209,8 +209,9 @@ recorded value in holder records, as another key's value can hash a form that ho
 one, and the eligible values in node entries; a holder's own code digest, without the source
 expression that writes each of its eligible observations (a parameter default, a class
 statement's assignment, an `lru_cache` decorator's arguments), as a source edit moves a value with
-its expression, while body constants, other source and every other node's code stay whole; a
-walk path's set ranks and dict key texts, and the keys they render, each written as its twin:
+its expression, while body constants, other source and every other node's code stay whole; the
+set ranks and dict key texts of a walk path, and of each path inside a metadata or identity form
+the graph writes, and the keys they render, each written as its twin:
 the rank among the members' texts, and the key's text, with each owner of an eligible key written
 as a label without its state and each part, at any depth and scalar or not, whose text equals any
 eligible observation masked as a copy, so a key copied from a holder's value, whole or inside a
@@ -218,19 +219,18 @@ tuple, is masked and a literal key that equals no observation stays, and a form 
 again is written as too deep; members and entries grouped by their twins, as the walk groups
 those whose exact texts are equal, which follows the values, with each path's twin prefix reaching
 a member vertex of its own, so what one member reaches stays together and which members share a
-vertex does not move with a value; every name or attribute
-step label whose text equals any eligible observation, and the keys it renders, so a name set
+vertex does not move with a value; every name or attribute step label whose text equals any
+eligible observation, and the keys it renders, so a name set
 from a holder's value at load (`setattr(Registry, h.NAME, h)`) is masked (an index is never
 masked, as a tuple whose holders' values equal their positions would otherwise rerun every
 time); each owner of an eligible key inside a form, which is written as a label without its
-state, and each part of any other form the graph writes, an ambiguous dict entry's key and value
+state, and each part of any other form the graph writes, a dict entry's key and value
 and a metadata or identity form among them, whose text equals an eligible observation; a key's
 digest of a class's state (`<name>@<digest>`), in node entries and code contributions alike, and
 the code digest of a class with no source, as both hash the class's namespace, while a class a
 form names and no node walks is labelled by its value-blind identity, its bases and namespace with
 the owners and copies masked, so a namespace the walk reads still tells holders apart; every edge
-below
-an eligible binding's path, as everything there is that binding's value; and, on the nodes of
+below an eligible binding's path, as everything there is that binding's value; and, on the nodes of
 such a value and what they reach, the plain `<name>` key and the identity form, as whether a
 module holds a value class by its name moves with the value. The copy mask follows label texts
 and the set of eligible observations alone, whichever holder a label reaches: a swap leaves that
