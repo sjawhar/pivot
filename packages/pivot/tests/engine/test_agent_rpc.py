@@ -20,7 +20,7 @@ import anyio.to_thread
 import pytest
 import yaml
 
-from pivot import compose, config, discovery, executor, loaders
+from pivot import api, compose, config, discovery, executor, loaders
 from pivot.compose import Pipeline
 from pivot.engine import rpc_wire, sinks, sources, stage_queries
 from pivot.engine.agent_rpc import (
@@ -867,15 +867,16 @@ def _helper_mapped_pipeline(root: Path, *, chain: bool = False) -> Pipeline:
     return pipeline
 
 
-def _helper_mapped_handler(pipeline: Pipeline) -> AgentRpcHandler:
+def _helper_mapped_handler(pipeline: Pipeline, *, failed: str | None = None) -> AgentRpcHandler:
+    """A handler over ``pipeline`` whose engine's latest run read none of the producer's files
+    and failed the mapped stage ``failed`` alone, if any (``Engine.expansion_failure``)."""
     engine = MagicMock()
     engine._pipeline = pipeline
     engine.wait_for_fingerprints = AsyncMock()
     # The session's runs read no remote run-cache row (`Engine.session_request`)
     engine.session_request = MagicMock(return_value={"remote_run_cache": None})
-    # No run has read the producer's files, or failed a mapped stage
     engine.expansion_keys = MagicMock(return_value=None)
-    engine.expansion_failure = MagicMock(return_value=None)
+    engine.expansion_failure = MagicMock(side_effect={failed: "cannot expand over the files"}.get)
     return AgentRpcHandler(engine=engine)
 
 
@@ -975,10 +976,12 @@ def _helper_run_then_query(
     plan: str = "a: 1\nb: 2\n",
     *,
     chain: bool = False,
+    replan: str | None = None,
 ) -> list[object]:
     """Run the mapped pipeline (``chain``: with `p/_helper_build` mapped over `p/_helper_cut`)
-    over the files of ``plan`` (by default a and b) in one engine (targets ``stages``), then ask
-    its handler each (method, stage) of ``queries``: each answer, or the ValueError it raised."""
+    over the files of ``plan`` (by default a and b) in one engine (targets ``stages``), write
+    ``replan`` as the plan when given, then ask its handler each (method, stage) of
+    ``queries``: each answer, or the ValueError it raised."""
     monkeypatch.chdir(root)
     (root / ".git").mkdir(exist_ok=True)
     (root / "data" / "raw").mkdir(parents=True)
@@ -988,6 +991,8 @@ def _helper_run_then_query(
         async with Engine(pipeline=_helper_mapped_pipeline(root, chain=chain)) as eng:
             eng.add_source(sources.OneShotSource(stages=stages, force=False, reason="test"))
             await eng.run(exit_on_completion=True)
+            if replan is not None:
+                (root / "data" / "raw" / "plan.yaml").write_text(replan)
             handler = AgentRpcHandler(engine=eng)
             answers = list[object]()
             for method, stage in queries:
@@ -1137,14 +1142,42 @@ def test_the_engine_keeps_the_keys_its_run_read_for_each_template(
     assert after == frozenset({"a", "b"})
 
 
-def test_explain_gives_the_failure_of_the_mapped_stage_the_run_failed(
-    set_project_root: Path, monkeypatch: pytest.MonkeyPatch
+def _decisions(root: Path, *, chain: bool) -> dict[str, tuple[object, ...]]:
+    """Each row of `stage_decisions` for the mapped pipeline at ``root``, by stage: its outcome,
+    reason, run key and `waits_on`."""
+    with api.project_scope(root):
+        rows = api.stage_decisions(_helper_mapped_pipeline(root, chain=chain))
+    return {
+        row["stage"]: (row["outcome"], row["reason"], row["run_key"], row["waits_on"])
+        for row in rows
+    }
+
+
+def _decided_as(explanation: object, decided: tuple[object, ...]) -> None:
+    """``explanation``, an RPC answer, names the outcome, run key and `waits_on` of
+    ``decided``, a `stage_decisions` row, with its reason: after `Not yet expanded: ` where it
+    is a mapped stage's refusal."""
+    assert isinstance(explanation, dict), explanation
+    outcome, reason, run_key, waits_on = decided
+    shown = f"Not yet expanded: {reason}" if outcome == "cannot_run" and run_key is None else reason
+    assert (
+        explanation["reason"],
+        explanation.get("outcome"),
+        explanation.get("run_key"),
+        explanation.get("waits_on"),
+    ) == (shown, outcome, run_key, waits_on), (explanation, decided)
+
+
+@pytest.mark.parametrize("replan", [None, "a: 1\nc: 2\n"], ids=["still-refused", "fixed"])
+def test_explain_decides_a_mapped_stage_the_run_failed_as_stage_decisions_does(
+    set_project_root: Path, monkeypatch: pytest.MonkeyPatch, replan: str | None
 ) -> None:
     """The run failed `p/_helper_cut`: the key of file `a b.yaml` cannot name a stage. `explain`
-    of it, of an instance of it, and of `p/_helper_build` mapped over it, gives that failure, not
-    what an expansion waits for; `stage_info` of the instance refuses it with the same failure.
-    As `stage_decisions` names them, the failed mapped stage and its instance cannot run, and
-    `p/_helper_build` waits for it."""
+    of it, of an instance of it, and of `p/_helper_build` mapped over it, decides each as
+    `stage_decisions` names it now, not from the run's record: while the expansion is still
+    refused, the mapped stage and its instance cannot run and `p/_helper_build` waits for it;
+    once the plan names no such key, `p/_helper_plan` runs first, and they wait. `stage_info`
+    of the instance, which the session's registry does not hold, names the run's failure."""
     template, instance, info, chained = _helper_run_then_query(
         set_project_root,
         monkeypatch,
@@ -1157,33 +1190,46 @@ def test_explain_gives_the_failure_of_the_mapped_stage_the_run_failed(
         ],
         plan="a b: 1\nc: 2\n",
         chain=True,
+        replan=replan,
+    )
+    decided = _decisions(set_project_root, chain=True)
+
+    assert decided["p/_helper_cut"][0] == ("cannot_run" if replan is None else "waits"), decided
+    _decided_as(template, decided["p/_helper_cut"])
+    _decided_as(instance, decided["p/_helper_cut"])
+    _decided_as(chained, decided["p/_helper_build"])
+    if replan is None:
+        assert isinstance(template, dict), template
+        assert "'a b.yaml'" in template["reason"], template
+    assert isinstance(info, ValueError), info
+    assert str(info).startswith(
+        "'p/_helper_cut@c' is not yet expanded: 'p/_helper_cut' failed in the latest run: "
+        + "cannot expand over the files of "
+    ), info
+
+
+def test_explain_decides_the_instance_of_a_mapped_stage_expanded_since_the_run_that_failed_it(
+    set_project_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The serving session's latest run failed `p/_helper_cut` (``Engine.expansion_failure``),
+    and a run outside the session has since made `p/_helper_plan` current and run each instance:
+    `explain` of `p/_helper_cut@a` gives that instance's decision, as `stage_decisions` names
+    it, not the session's record."""
+    monkeypatch.chdir(set_project_root)
+    (set_project_root / ".git").mkdir(exist_ok=True)
+    (set_project_root / "data" / "raw").mkdir(parents=True)
+    (set_project_root / "data" / "raw" / "plan.yaml").write_text("a: 1\nb: 2\n")
+    executor.run(pipeline=_helper_mapped_pipeline(set_project_root))
+    handler = _helper_mapped_handler(
+        _helper_mapped_pipeline(set_project_root), failed="p/_helper_cut"
     )
 
-    failure = "'p/_helper_cut' failed in the latest run: cannot expand over the files of "
-    for explanation, name in ((template, "p/_helper_cut"), (instance, "p/_helper_cut@c")):
-        assert isinstance(explanation, dict), explanation
-        assert explanation["stage_name"] == name
-        assert explanation["will_run"] is True
-        assert explanation["reason"].startswith(f"Not yet expanded: {failure}"), explanation
-        assert "'a b.yaml'" in explanation["reason"], explanation
-        assert (
-            explanation.get("outcome"),
-            explanation.get("run_key"),
-            explanation.get("waits_on"),
-        ) == ("cannot_run", None, []), explanation
-    assert isinstance(info, ValueError), info
-    assert str(info).startswith(f"'p/_helper_cut@c' is not yet expanded: {failure}"), info
-    assert isinstance(chained, dict), chained
-    assert chained["reason"].startswith(
-        "Not yet expanded: 'p/_helper_build' is mapped over 'p/_helper_cut', which failed in the "
-        + "latest run: cannot expand over the files of "
-    ), chained
-    assert chained["will_run"] is True, chained
-    assert (chained.get("outcome"), chained.get("run_key"), chained.get("waits_on")) == (
-        "waits",
-        None,
-        ["p/_helper_cut"],
-    ), chained
+    params: dict[str, object] = {"stage": "p/_helper_cut@a"}
+    explanation = anyio.run(handler.handle_query, "explain", params)
+    decided = _decisions(set_project_root, chain=False)
+
+    assert decided["p/_helper_cut@a"][0] == "skip", decided
+    _decided_as(explanation, decided["p/_helper_cut@a"])
 
 
 def test_a_run_waits_for_an_rpc_explain_reading_the_stages(

@@ -4442,9 +4442,11 @@ def find_missing_tracked_files(
     *,
     skip: track.PvtSkip | None = None,
     checkout_missing: bool = False,
+    tolerate_failed_restore: bool = True,
 ) -> MissingTrackedFiles:
-    """The dry run's view of the pre-flight in leave-out mode (``verify_tracked_files`` with
-    ``tolerate_missing``), reading only.
+    """The dry run's view of the pre-flight (``verify_tracked_files``), reading only:
+    ``tolerate_failed_restore`` as the run passes it (leave-out mode tolerates a failed restore;
+    a run outside it stops on one and replaces a socket or FIFO in a tracked file's place).
 
     Finds the tracked files the pre-flight finds missing, by the one rule for whether a tracked
     path is present (``track.present_kind``), and with ``checkout_missing`` splits off those its
@@ -4458,16 +4460,20 @@ def find_missing_tracked_files(
     unavailable; and, with no COPY among the checkout modes, the refusal to link where the
     restore reaches a link from a cache that refuses links, and ``CacheModeCollisionError``
     where it would link a file to a cache object whose owner execute bit is not the one its
-    record holds (``tracked_restore.check_tracked``).
+    record holds (``tracked_restore.check_tracked``). Without ``tolerate_failed_restore`` it
+    raises, where the restore that stops on a failure raises, the error that restore meets
+    first, checking the paths in the pre-flight's order.
     ``skip`` is as for ``verify_tracked_files``.
     """
     tracked_files = track.discover_pvt_files(project_root, skip=skip)
     if checkout_missing and tracked_files:
         _refuse_control_restores(project_root, tracked_files)
-    found = sorted(path for path in tracked_files if track.present_kind(pathlib.Path(path)) is None)
+    found = [path for path in tracked_files if track.present_kind(pathlib.Path(path)) is None]
     if not checkout_missing or not found:
         return MissingTrackedFiles(
-            missing=ownership.MissingTracked(paths=found, checkout_attempted=checkout_missing),
+            missing=ownership.MissingTracked(
+                paths=sorted(found), checkout_attempted=checkout_missing
+            ),
             restorable={},
             restored={},
         )
@@ -4486,6 +4492,7 @@ def find_missing_tracked_files(
             cache_root,
             checkout_modes,
             links_refused=links_refused,
+            tolerate_failed=tolerate_failed_restore,
         )
         if check.outcome is tracked_restore.Outcome.RESTORED:
             restorable[path] = tracked_files[path]
@@ -4498,9 +4505,9 @@ def find_missing_tracked_files(
             failed.add(path)
     return MissingTrackedFiles(
         missing=ownership.MissingTracked(
-            paths=missing, failed=frozenset(failed), checkout_attempted=True
+            paths=sorted(missing), failed=frozenset(failed), checkout_attempted=True
         ),
-        restorable=restorable,
+        restorable={path: restorable[path] for path in sorted(restorable)},
         restored=restored,
         linked=frozenset(linked),
     )

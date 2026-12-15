@@ -194,6 +194,14 @@ def _directory_holding_a_file_the_cache_lacks(root: pathlib.Path, home: pathlib.
     _drop_object(root, root / "data/raw/dir/f.txt")
 
 
+def _fifo_in_a_tracked_file_s_place(root: pathlib.Path, home: pathlib.Path) -> None:
+    """A FIFO stands where tracked file input.txt was, its object in the cache: a run outside
+    leave-out mode replaces it with the object (``tracked_restore.restore_tracked``), and a run
+    in leave-out mode leaves it in place and leaves its reader out."""
+    _tracked_file(root, home)
+    helpers.occupy(root / "data/raw/input.txt", "fifo")
+
+
 class _Tree(NamedTuple):
     """A project whose stage of interest reads ``read`` (``_CODE``'s ``read`` or ``listed``),
     made by ``build`` after the pipeline is written: its first run, then its changes."""
@@ -254,6 +262,9 @@ _TREES = {
         'listed(pipeline.input("dir", t=pathlib.Path))',
         _directory_holding_a_file_the_cache_lacks,
         None,
+    ),
+    "a-fifo-in-a-tracked-file-s-place": _Tree(
+        'read(pipeline.input("input.txt", t=str))', _fifo_in_a_tracked_file_s_place, None
     ),
 }
 

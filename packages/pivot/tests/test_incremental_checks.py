@@ -584,6 +584,103 @@ def test_each_prediction_refuses_a_request_over_its_capacity_exactly_when_its_ru
             assert json.loads(proc.stdout)["stages"]["p/copy"]["outcome"] == ran, (name, output)
 
 
+_CHAIN_PIPELINE = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def make(raw: str) -> str:
+    return raw
+
+
+@stage
+def score(made: str) -> str:
+    return made
+
+
+with Pipeline("p") as pipeline:
+    score(make(pipeline.input("in.txt")))
+"""
+"""`p/score` reads `p/make`'s output."""
+
+
+def _refused_alike(
+    root: pathlib.Path,
+    home: pathlib.Path,
+    scratch: pathlib.Path,
+    *,
+    runs: dict[str, tuple[str, ...]],
+    predictions: dict[str, tuple[str, ...]],
+    message: str,
+) -> None:
+    """Each run of `runs` refuses before any stage starts with `message`, and so does each
+    prediction of `predictions`."""
+    refused = {name: helpers.run_pivot(root, home, *args) for name, args in predictions.items()}
+    refused |= {
+        name: _ran(root, home, scratch / f"run-{index}", *args)
+        for index, (name, args) in enumerate(runs.items())
+    }
+    for name, proc in refused.items():
+        output = proc.stdout + proc.stderr
+        assert proc.returncode == 1, (name, output)
+        assert message in " ".join(output.split()), (name, output)
+        if name in runs:
+            assert _started(proc) == [], (name, output)
+
+
+def test_each_prediction_of_a_run_given_targets_downstream_first_refuses_the_stage_it_does(
+    tmp_path: pathlib.Path,
+) -> None:
+    """`p/make` and `p/score`, which reads its output, each request 2 units of `gpu`, whose
+    capacity is 1. `pivot run p/score p/make` checks its stages in its execution order, `p/make`
+    first, and refuses naming it; so does each prediction of that run."""
+    root, home = _project(tmp_path, code=_CHAIN_PIPELINE)
+    (root / "pipeline.py").write_text(
+        _CHAIN_PIPELINE.replace("@stage\n", '@stage(resources={"gpu": 2})\n')
+    )
+    _refused_alike(
+        root,
+        home,
+        tmp_path,
+        runs={"run": ("run", "p/score", "p/make", "--json")},
+        predictions={
+            "run dry run": ("run", "p/score", "p/make", "--dry-run", "--json"),
+            "run explain": ("run", "p/score", "p/make", "--explain"),
+        },
+        message="Stage 'p/make' requests 2 units of resource 'gpu', but its capacity is 1",
+    )
+
+
+def test_each_prediction_refuses_a_request_over_its_capacity_before_reading_params_yaml(
+    tmp_path: pathlib.Path,
+) -> None:
+    """`p/plan`, whose files `p/cut` is mapped over, requests 2 units of `gpu`, whose capacity
+    is 1, and params.yaml names no stage of the pipeline. Each run refuses the request before
+    it loads params.yaml, and so does each prediction of it, though deciding whether `p/plan`
+    is current to expand `p/cut` reads params.yaml."""
+    root, home = _project(tmp_path, code=_MAPPED_PLAIN_PIPELINE)
+    (root / "pipeline.py").write_text(
+        _MAPPED_PLAIN_PIPELINE.replace("@stage\ndef plan", '@stage(resources={"gpu": 2})\ndef plan')
+    )
+    (root / "params.yaml").write_text("p/nosuchstage:\n  suffix: x\n")
+    _refused_alike(
+        root,
+        home,
+        tmp_path,
+        runs={
+            "repro": ("repro", "--json"),
+            "leave-out run": ("repro", "--all", "--keep-going", "--json"),
+            "run": ("run", "p/plan", "--json"),
+        },
+        predictions={
+            **_REPRO_PREDICTIONS,
+            "run dry run": ("run", "p/plan", "--dry-run", "--json"),
+            "run explain": ("run", "p/plan", "--explain"),
+        },
+        message="Stage 'p/plan' requests 2 units of resource 'gpu', but its capacity is 1",
+    )
+
+
 _MAPPED_PARAMS_PIPELINE = """\
 from typing import Annotated
 

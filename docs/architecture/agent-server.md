@@ -225,15 +225,15 @@ A template (`demo/cut`) and an instance (`demo/cut@a`) are names these methods t
   - the running or latest run failed the template, or a template it is mapped over (`Engine.expansion_failure`): `'demo/cut@a' is not yet expanded: 'demo/cut' failed in the latest run: cannot expand over the files of 'demo/plan': ...`, or `'demo/build' is mapped over 'demo/cut', which failed in the latest run: ...`;
   - the run's targets named other instances of it: `'demo/cut@b' is not yet expanded: 'demo/cut' added only the instances its run's targets name`;
   - otherwise: `'demo/cut@a' is not yet expanded: 'demo/cut' adds its instances when a run finds 'demo/plan' current`.
-- `explain` of a template explains each instance it expanded into: `will_run` is true when one would run, and `reason` reads `Expanded into 3 stages; would run: demo/cut@b (Input dependencies changed)` or `Expanded into 3 stages; none would run`. A template that has not expanded, or an instance not expanded, gets `will_run: true` and a reason starting `Not yet expanded:`, followed by what it waits for as `stage_info` gives it.
+- `explain` of a template explains each instance it expanded into: `will_run` is true when one would run, and `reason` reads `Expanded into 3 stages; would run: demo/cut@b (Input dependencies changed)` or `Expanded into 3 stages; none would run`. A template that has not expanded, or an instance not expanded, is decided afresh on an expanded copy of the pipeline, as `stage_decisions` decides it and as the session's next run expands it from the start, never from the record of a run that failed it: a template that expands is explained by its instances, and an instance it adds by its own decision; a template whose expansion is refused, or an instance of it, gets `will_run: true` and a reason starting `Not yet expanded:`, followed by the refusal; one that waits gets the same, followed by what it waits for.
 - Once a run has read the producer's files to expand a template (`Engine.expansion_keys`: until the next run starts), an instance whose key no file has names no stage: `stage_info` and `explain` refuse it as `pivot status` refuses its name, `Unknown stage(s): demo/cut@zzz`.
 - `explain` runs the shared prediction walk in a worker thread while holding `Engine.reading_registry()`: a run start's removal of the instances, and an expansion's adding them, wait until the walk has read the registry. The walk reads `params.yaml` in the thread, not from an event-loop snapshot of the overrides.
 - `commit` reads the registry in its worker thread, so it holds `Engine.reading_registry()` while the thread runs: a run start's removal of the instances, and an expansion's adding them, wait until the commit has read every stage.
 
 An expanded template's summary has no single stage outcome or run key.
-A template waiting on a non-current producer adds `outcome: "waits"`,
-`run_key: null` and `waits_on: ["<producer>"]`. Other unexpanded summaries,
-including failed expansion or targets left out of a run, carry no decision fields.
+An unexpanded template or instance carries `run_key: null` and the outcome
+`stage_decisions` names: `cannot_run` with `waits_on: []` while its expansion
+is refused, else `waits` with the mapped stages or producer it waits for.
 
 ### cancel
 

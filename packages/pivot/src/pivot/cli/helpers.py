@@ -442,6 +442,19 @@ def run_order(
     )
 
 
+def single_stage_order(stages: list[str]) -> list[str]:
+    """The execution order of a ``pivot run`` of ``stages`` (qualified names, no template):
+    each after the others whose outputs it reads, otherwise as given (``Engine``'s
+    ``single_stage`` order)."""
+    from pivot.engine import graph as engine_graph
+
+    return engine_graph.get_execution_order(
+        engine_graph.get_stage_dag(engine_graph.build_graph(get_graph_stages())),
+        stages,
+        single_stage=True,
+    )
+
+
 def run_templates(targets: list[str] | None) -> list[str]:
     """The templates (``Pipeline.map``) a ``pivot repro`` of ``targets`` expands, in the order
     the run reaches them (``run_order``). A run targeted at a producer holds only it and its
@@ -455,19 +468,25 @@ def run_start_tracked_files(*, tolerated: bool, checkout_missing: bool) -> Missi
     (``executor.core.verify_tracked_files``), read as that check finds them, without restoring:
     with the run's skip of the loaded stages' own members, a file that ``checkout_missing``
     restores counting as present (``executor.core.find_missing_tracked_files``, whose
-    ``restorable`` and ``restored`` name those files). A run that ``tolerated`` a missing file
-    (one given targets, or in leave-out mode) keeps the rest, which its expansions check
-    instance outputs against (``expansion.InstanceChecks``).
+    ``restorable`` and ``restored`` name those files), by the restore outside leave-out mode,
+    which replaces a socket or FIFO in a tracked file's place and stops on a failure. A run that
+    ``tolerated`` a missing file (one given targets) keeps the rest, which its expansions check
+    instance outputs against (``expansion.InstanceChecks``). First, as the run's registration in
+    the cache does, it refuses a cache whose object store is a mount of its own.
 
     Raises:
+        CacheError: The cache's object store is the root of a mount of its own
+            (``naming.require_shared_store``).
         TrackedFileMissingError: The run's refusal: in a run that ``tolerated`` a missing file,
             for one that is, lies inside or holds an output of a loaded stage
             (``ownership.tracked_output_refusal``); in any other run, for every one.
     """
     from pivot import config
     from pivot.executor import core as executor_core
-    from pivot.storage import member_skip, ownership
+    from pivot.storage import member_skip, naming, ownership
 
+    cache_dir = config.locate_cache_dir()
+    naming.require_shared_store(cache_dir)
     # The loaded stages, as the run's start holds them: no instance
     get_pipeline().reset_expansions()
     loaded = get_all_stages()
@@ -475,9 +494,10 @@ def run_start_tracked_files(*, tolerated: bool, checkout_missing: bool) -> Missi
     found = executor_core.find_missing_tracked_files(
         project_root,
         skip=member_skip.own_member_skip(
-            project_root, loaded, config.locate_state_dir(), config.locate_cache_dir() / "files"
+            project_root, loaded, config.locate_state_dir(), cache_dir / "files"
         ),
         checkout_missing=checkout_missing,
+        tolerate_failed_restore=False,
     )
     if found.missing.paths and not tolerated:
         raise exceptions.TrackedFileMissingError(
@@ -573,17 +593,17 @@ def run_resource_refusal(
 ) -> exceptions.ValidationError | None:
     """The refusal a run whose execution order is ``order`` raises before any stage starts when
     one of its stages or templates requests more of a resource than its capacity, or None
-    (``resources.refusal``, ``resource_capacity`` being ``--resources``). ``stages``: as
-    ``run_start_refusal`` takes it."""
+    (``resources.refusal``, ``resource_capacity`` being ``--resources``): its stages first,
+    then its templates, each in ``order``, as the run resolves them (``Engine``), so both name
+    the same one. ``stages``: as ``run_start_refusal`` takes it."""
     from pivot import resources
 
     pipeline = get_pipeline()
     templates = set(pipeline.list_templates())
     if stages is None:
         stages = get_graph_stages()
-    held = [
-        pipeline.get_template(name)["info"] if name in templates else stages[name] for name in order
-    ]
+    held = [stages[name] for name in order if name not in templates]
+    held += [pipeline.get_template(name)["info"] for name in order if name in templates]
     return resources.refusal(held, resource_capacity)
 
 

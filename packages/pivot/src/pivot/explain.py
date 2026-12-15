@@ -357,6 +357,10 @@ class RestoredTracked(NamedTuple):
     restored path whose real location lies inside its own. A path the restore makes a symlink
     to the cache's whole tree (``MissingTrackedFiles.linked``) is not here: that hash leaves a
     symlinked directory out."""
+    at: pygtrie.Trie[str]
+    """Each such path, keyed by the parts of both its forms (``path_forms.forms_trie``): a
+    dependency that is one or lies inside one takes its hash from the restore, whatever stands
+    in its place on disk, which a restore outside leave-out mode replaces."""
 
     @classmethod
     def of(
@@ -371,6 +375,7 @@ class RestoredTracked(NamedTuple):
                 for path in restorable
                 if path not in linked
             ),
+            path_forms.forms_trie(restorable),
         )
 
 
@@ -463,15 +468,32 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
     With ``restored``, the paths a ``--checkout-missing`` restore brings back, a directory on
     disk that holds one takes the hash it has once they are restored
     (``_restored_directory_hash``); ``tracked_files`` then holds them too, so a dependency that
-    is one of them or lies inside one takes its ``.pvt``'s hash.
+    is one of them or lies inside one takes its ``.pvt``'s hash, whatever stands in its place
+    on disk (``RestoredTracked.at``).
     ``file_hash_entries``, when given, receives the file-hash entry of every file read, and
     ``hashed_dirs`` each directory hashed from the disk, by hash, with its listing."""
     pending_deps = {name: ref for name, ref in deps.items() if ref.identity not in known}
+    restoring = (
+        set[str]()
+        if restored is None
+        else {
+            name
+            for name, ref in pending_deps.items()
+            if path_forms.enclosing(
+                restored.at, *path_forms.forms(project.normalize_path(store.checkout(ref)))
+            )
+            is not None
+        }
+    )
     if hashed_dirs is None and restored is not None:
         hashed_dirs = dict[str, listing.HashedDirectory]()
     str_hashes, missing_deps, unreadable_deps, dep_entries = worker.hash_dependencies(
-        pending_deps, store, state_db, hashed_dirs=hashed_dirs
+        {name: ref for name, ref in pending_deps.items() if name not in restoring},
+        store,
+        state_db,
+        hashed_dirs=hashed_dirs,
     )
+    missing_deps += [types.identity_key(pending_deps[name].identity) for name in restoring]
     if file_hash_entries is not None:
         file_hash_entries.extend(dep_entries)
     dep_hashes = _to_identity_keyed(str_hashes)

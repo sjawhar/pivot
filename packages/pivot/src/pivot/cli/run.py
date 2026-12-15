@@ -453,7 +453,7 @@ def run(
         if missing is not None:
             raise missing
         refusal = cli_helpers.run_start_refusal(
-            stages_list,
+            cli_helpers.single_stage_order(stages_list),
             allow_uncached_incremental=allow_uncached_incremental,
             force=force,
             resource_capacity=resource_capacity,

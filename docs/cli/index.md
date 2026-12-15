@@ -459,12 +459,16 @@ prints the reason in parentheses, not the run key.
 Each prediction (`repro --dry-run`, `repro --explain`, `run --dry-run`,
 `run --explain`, and the dry run and explain of `repro --all --keep-going`)
 refuses before it shows any stage exactly when its run refuses before any stage
-starts, with the same message: a missing tracked file the run refuses (any
+starts, with the same message, checking in the run's order: a cache whose
+`files/` is a mount of its own, a missing tracked file the run refuses (any
 one, or with targets or in leave-out mode one that lies inside or holds a
-stage's output), an incremental output on disk that the cache does not hold,
+stage's output; outside leave-out mode a `--checkout-missing` restore replaces
+a socket or FIFO in a tracked file's place and stops on a failure, as the run's
+does), an incremental output on disk that the cache does not hold,
 unless `--allow-uncached-incremental`, an incremental stage whose lock an older
 pivot rewrote beside this pivot's restart proof, unless `--force`, and a stage
-that requests more of a resource than its capacity (`--resources` included).
+that requests more of a resource than its capacity (`--resources` included),
+each before params.yaml is read.
 `pivot status` and `pivot.api.stage_decisions` take none of these refusals:
 they name each stage's outcome. A mapped stage whose instances the run refuses when it
 expands is shown as `would fail` (`WILL FAIL`) with the run's reason, and each

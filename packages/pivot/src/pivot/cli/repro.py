@@ -173,14 +173,17 @@ def _get_explanations(  # noqa: PLR0913 - the run's options, each shown as the r
     each stage, the mapped stages' producers included (``status.walk_run_cache``).
 
     The refusals of the run before any stage starts are raised, before anything is shown,
-    exactly when the run raises them: its check of the tracked files
-    (``cli_helpers.run_start_tracked_files``, none with ``allow_missing``, which only a
-    prediction takes), its check of the dependencies after its ``checkout_missing`` restore
-    (``cli_helpers.run_dependency_refusal``), its check of the incremental outputs and its check
-    of each stage's resource request against ``resource_capacity`` (``--resources``) and the
-    configured capacities (``cli_helpers.run_start_refusal``). Each stage, the mapped stages'
-    producers included, is decided as if each missing tracked file that the ``checkout_missing``
-    restore brings back were present, however the stage reads it (``status.walk_run_cache``).
+    exactly when and in the order the run raises them: its registration in the cache, which
+    refuses an object store that is a mount of its own (``naming.require_shared_store``), its
+    check of the tracked files (``cli_helpers.run_start_tracked_files``, none with
+    ``allow_missing``, which only a prediction takes), its check of the dependencies after its
+    ``checkout_missing`` restore (``cli_helpers.run_dependency_refusal``), its check of the
+    incremental outputs and its check of each stage's resource request against
+    ``resource_capacity`` (``--resources``) and the configured capacities
+    (``cli_helpers.run_start_refusal``), all before the expansion reads params.yaml. Each
+    stage, the mapped stages' producers included, is decided as if each missing tracked file
+    that the ``checkout_missing`` restore brings back were present, however the stage reads it
+    (``status.walk_run_cache``).
     Each mapped stage adds the instances ``expansion.plan_instances`` plans over the run's checks
     (the keys its targets name, the tracked files a run given targets leaves missing, and its two
     flags), or fails with the run's reason.
@@ -204,21 +207,34 @@ def _get_explanations(  # noqa: PLR0913 - the run's options, each shown as the r
     from pivot import status as status_mod
     from pivot.cli import status as status_cli
     from pivot.executor import core as executor_core
-    from pivot.storage import ownership
+    from pivot.storage import naming, ownership
 
-    # A run given targets tolerates a missing tracked file no loaded stage's output holds
-    scoped = bool(stages_list)
-    found = (
-        executor_core.MissingTrackedFiles(
+    if allow_missing:
+        # The check of the tracked files is left out, not the run's registration in the cache
+        naming.require_shared_store(config.locate_cache_dir())
+        found = executor_core.MissingTrackedFiles(
             missing=ownership.MissingTracked(paths=[], checkout_attempted=checkout_missing),
             restorable={},
             restored={},
         )
-        if allow_missing
-        else cli_helpers.run_start_tracked_files(
-            tolerated=scoped, checkout_missing=checkout_missing
+    else:
+        # A run given targets tolerates a missing tracked file no loaded stage's output holds
+        found = cli_helpers.run_start_tracked_files(
+            tolerated=bool(stages_list), checkout_missing=checkout_missing
         )
+        missing = cli_helpers.run_dependency_refusal(found, scoped=bool(stages_list))
+        if missing is not None:
+            raise missing
+    order = cli_helpers.run_order(stages_list)
+    # Before the expansion, which reads params.yaml: the run checks these before it loads it
+    refusal = cli_helpers.run_start_refusal(
+        order,
+        allow_uncached_incremental=allow_uncached_incremental,
+        force=force,
+        resource_capacity=resource_capacity,
     )
+    if refusal is not None:
+        raise refusal
     pipeline = cli_helpers.get_pipeline()
     templates = {name: pipeline.get_template(name) for name in pipeline.list_templates()}
     checks = expansion.InstanceChecks(
@@ -246,7 +262,6 @@ def _get_explanations(  # noqa: PLR0913 - the run's options, each shown as the r
             linked=found.linked,
             checks=checks,
         )
-    order = cli_helpers.run_order(stages_list)
     removing = (
         []
         if no_commit
@@ -263,18 +278,6 @@ def _get_explanations(  # noqa: PLR0913 - the run's options, each shown as the r
     all_stages = cli_helpers.get_all_stages()
 
     graph = engine_graph.build_graph(all_stages)
-    if not allow_missing:
-        missing = cli_helpers.run_dependency_refusal(found, scoped=scoped)
-        if missing is not None:
-            raise missing
-    refusal = cli_helpers.run_start_refusal(
-        order,
-        allow_uncached_incremental=allow_uncached_incremental,
-        force=force,
-        resource_capacity=resource_capacity,
-    )
-    if refusal is not None:
-        raise refusal
 
     explanations = status_mod.get_pipeline_explanations(
         stages_list,

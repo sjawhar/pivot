@@ -11,11 +11,11 @@ failed (``Engine.expansion_keys``, ``Engine.expansion_failure``).
 
 ``explain`` walks the same predictions as status in a worker thread, while run starts and
 expansions wait (``Engine.reading_registry``). It names each template or instance not expanded
-what ``pivot.api.stage_decisions`` names it: one the latest run failed cannot run, and one
-mapped over it waits for it; any other is expanded as ``pivot status`` expands it, on a copy of
-the registry that other readers never see (``compose.Pipeline.expansion_copy``), and explained
-by its instances, or waits for what that expansion says it waits for. An expanded template's
-summary of its instances carries no outcome of its own.
+what ``pivot.api.stage_decisions`` names it, never from the record of a run that failed it: it
+expands it as ``pivot status`` expands it, on a copy of the registry that other readers never
+see (``compose.Pipeline.expansion_copy``), and explains it by its instances, or names it
+cannot run while that expansion refuses it, or waits for what that expansion says it waits
+for. An expanded template's summary of its instances carries no outcome of its own.
 """
 
 from __future__ import annotations
@@ -103,17 +103,13 @@ async def _explain_not_expanded(
     engine: Engine, pipeline: PipelineLike, stage: str
 ) -> StageExplanation:
     """The explanation of ``stage``, a template the registry holds no instance of, or an
-    instance its template has not added, with the outcome ``stage_decisions`` names it."""
+    instance its template has not added, with the outcome ``stage_decisions`` names it: decided
+    afresh on an expanded copy, as the serving session's next run expands it from the start,
+    never from the record of an earlier run that failed it."""
     why = _not_expanded_reason(engine, pipeline, stage)
     templates = pipeline.list_templates()
     template = stage if stage in templates else registry_mod.template_of(stage, templates)
     assert template is not None, "the not-expanded reason resolved the template"
-    failed = _failed_template(engine, pipeline, template)
-    if failed is not None:
-        if failed == template:
-            return _decided(_not_expanded_explanation(stage, why), "cannot_run", [])
-        upstream = _unexpanded_upstream(pipeline, template)
-        return _decided(_not_expanded_explanation(stage, why), "waits", upstream)
     from pivot import compose
 
     if not isinstance(pipeline, compose.Pipeline):
@@ -163,18 +159,6 @@ def _expanded_explanation(
     if stage == template:
         return _template_explanation(template, explanations)
     return explanations[0]
-
-
-def _unexpanded_upstream(pipeline: PipelineLike, template: str) -> list[str]:
-    """The mapped stages ``template`` is mapped over that the registry holds no instance of,
-    which it waits for, as ``status.template_waits_on`` names them."""
-    info = pipeline.get_template(template)
-    upstream = [
-        dep
-        for dep in info["mapped_deps"].values()
-        if dep is not None and not pipeline.instances_of(dep)
-    ]
-    return list(dict.fromkeys(upstream or [info["source"].producer]))
 
 
 def _decided(
