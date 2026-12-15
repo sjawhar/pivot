@@ -266,6 +266,20 @@ stage locks.
 
 ---
 
+## Stage Names
+
+Every command and `pivot.api` resolve a stage name by one rule. A name is a qualified name
+(`demo/train`), or a bare name that is the part after a `/` of exactly one stage or mapped stage
+(`train`). An instance of a mapped stage is written as that mapped stage's name, qualified or
+bare, then `@<key>` (`cut@a`, `sub/cut@a` and `lib/sub/cut@a` all name `lib/sub/cut@a`), whether
+or not the mapped stage has expanded. A name that matches no stage, or a bare name that matches
+more than one stage or mapped stage, is refused (`Unknown stage(s)`), naming each such target.
+`pivot repro`, `dag`, `checkout`, `data`, `push`, `pull` and `fetch` also take output paths, and
+`pivot repro` refuses a target that is neither a name nor an output path as `Unknown target(s)`,
+with hints.
+
+---
+
 ## Pipeline Execution
 
 ### `pivot repro`

@@ -72,8 +72,8 @@ def resolve_cli_target(
         TargetValidationError: If the stage exists but has no output with the given key.
     """
     identity = parse_identity_target(target)
-    producer = names.resolve_stage_name(identity.producer, all_stages)
-    if producer not in all_stages:
+    producer = names.resolve_target(identity.producer, all_stages, ())
+    if producer is None:
         return None
     identity = types.ArtifactIdentity(producer=producer, key=identity.key)
     stage_outs = all_stages[producer]["outs"]

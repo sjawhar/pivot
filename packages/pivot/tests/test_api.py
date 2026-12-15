@@ -1350,6 +1350,52 @@ def test_a_pipeline_held_across_a_removed_or_unreadable_external_helper_is_refus
     _assert_reload_refusal(str(refused.value), changed)
 
 
+_BESIDE_A_BROKEN_MAPPED_STAGE = """\
+from typing import Annotated
+
+from beside_broken import value
+from pivot import Pipeline, directory, stage
+
+
+@stage
+def plan() -> Annotated[dict[str, str], directory]:
+    return {"a.txt": "a"}
+
+
+@stage
+def cut(entry: str) -> str:
+    return entry + str(len(globals()))
+
+
+with Pipeline("held") as pipeline:
+    cut(pipeline.map(plan()))
+    value()
+"""
+"""`held/cut`, mapped over `held/plan`'s files, calls ``globals()``, so fingerprinting it
+raises; `held/value` comes from the module `beside_broken` outside the project."""
+
+
+def test_a_stage_whose_fingerprint_raises_leaves_every_other_stage_held_to_its_source(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A decided stage whose fingerprinting raises holds no file to check, and every other
+    decided stage still does: `held/value`'s module, edited after the load, is refused, naming
+    its file, beside the mapped stage `held/cut` whose fingerprint raises."""
+    root, changed = _first_call_project(
+        tmp_path, "external", "beside_broken", _VALUE_STAGE, _IMPORTS_VALUE
+    )
+    (root / "pipeline.py").write_text(_BESIDE_A_BROKEN_MAPPED_STAGE)
+    _importable(monkeypatch, changed)
+    with api.project_scope(root):
+        pipeline = _load_decision_pipeline(root)
+        with pytest.raises(pivot_exceptions.PivotError, match="globals"):
+            api.stage_fingerprint("held/cut", pipeline.get_template("held/cut")["info"])
+        changed.write_text(_VALUE_STAGE.replace("'old'", "'new body'"))
+        with pytest.raises(pivot_exceptions.PipelineConfigError) as refused:
+            _decisions(pipeline)
+    _assert_reload_refusal(str(refused.value), changed)
+
+
 _PRE_IMPORTED_MODULES = [
     pytest.param(_VALUE_STAGE, _IMPORTS_VALUE, id="external_stage"),
     pytest.param(_VALUE_HELPER, _CALLS_HELPER, id="external_helper"),

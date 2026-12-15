@@ -1316,8 +1316,10 @@ def repro(
             result, _ = cli_helpers.expand_mapped_stages(pullable=True)
             graph_stages = cli_helpers.get_graph_stages(result["expanded"])
             bipartite_graph = engine_graph.build_graph(graph_stages)
+            # Every mapped stage stays among the names, so a name that also names an expanded
+            # mapped stage names no stage here either, as ``names.resolve_target`` has it
             found, unresolved = cli_targets.resolve_targets_to_stages(
-                others, bipartite_graph, stages=graph_stages
+                others, bipartite_graph, stages=cli_helpers.get_graph_stages()
             )
             # The run expands its templates afresh
             cli_helpers.get_pipeline().reset_expansions()

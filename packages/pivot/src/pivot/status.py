@@ -61,6 +61,7 @@ from pivot import (
     explain,
     import_artifact,
     metrics,
+    names,
     parameters,
     project,
     registry,
@@ -103,7 +104,7 @@ from pivot.types import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Mapping
+    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
     import networkx as nx
     from networkx import DiGraph
@@ -981,22 +982,57 @@ def _expand_current(  # noqa: PLR0913 - expand_current's options and the walk's 
         metrics.end("status.expand_current", _t)
 
 
+def single_stage_targets(pipeline: registry.PipelineLike, targets: Sequence[str]) -> list[str]:
+    """The stages ``pivot run`` takes for ``targets``, named as ``names.resolve_targets`` names
+    them.
+
+    Raises:
+        StageNotFoundError: A target names nothing, or more than one.
+        PipelineConfigError: The first target that names a mapped stage (``Pipeline.map``) or one
+            of its instances, which expands only in a run that also decides its producer
+            (``expansion.single_stage_refusal``).
+    """
+    templates = pipeline.list_templates()
+    resolved = names.resolve_targets(targets, dict.fromkeys(pipeline.list_stages()), templates)
+    for target, name in zip(targets, resolved, strict=True):
+        template = registry.run_target(name, templates)
+        if template in templates:
+            raise expansion.single_stage_refusal(target, pipeline.get_template(template))
+    return resolved
+
+
 def stage_decisions(
     pipeline: registry.PipelineLike,
     targets: list[str] | None,
     *,
     single_stage: bool,
     force: bool,
-    remote: run_cache.RemoteRef | None,
+    remote_run_cache: bool | None,
 ) -> list[StageDecision]:
-    """The public API's decisions, including unexpanded templates at their graph positions."""
+    """The public API's decisions, including unexpanded templates at their graph positions.
+    ``targets`` are resolved as every command resolves them (``names.resolve_targets``;
+    ``single_stage_targets`` with ``single_stage``) before any expansion, and then the remote
+    whose rows the walk reads (``run_cache.configured_remote``; none with ``single_stage``).
+
+    Raises:
+        StageNotFoundError: A target names nothing, or more than one; else, naming each target
+            as given, an instance of a mapped stage that expands now without it.
+    """
+    templates = pipeline.list_templates()
+    resolved = (
+        None
+        if targets is None
+        else single_stage_targets(pipeline, targets)
+        if single_stage
+        else names.resolve_targets(targets, dict.fromkeys(pipeline.list_stages()), templates)
+    )
+    remote = None if single_stage else run_cache.configured_remote(remote_run_cache)
     if targets == []:
         return []
-    if not single_stage or targets is None:
+    if resolved is None or not single_stage:
         expanded, walked = expand_current_walked(pipeline, remote, force=force)
     else:
         expanded, walked = expansion.empty_expansion(), no_walk()
-    templates = pipeline.list_templates()
     stages = {name: pipeline.get_stage(name) for name in pipeline.list_stages()}
     graph_stages = {
         **stages,
@@ -1006,9 +1042,11 @@ def stage_decisions(
             if name not in expanded["expanded"]
         },
     }
-    named = None if targets is None else list[str]()
-    if named is not None:
-        for name in targets or ():
+    named: list[str] | None = None
+    if targets is not None and resolved is not None:
+        named = list[str]()
+        unknown = list[str]()
+        for target, name in zip(targets, resolved, strict=True):
             template = registry.template_of(name, templates)
             if name in expanded["expanded"]:
                 named.extend(expanded["expanded"][name])
@@ -1017,7 +1055,9 @@ def stage_decisions(
             elif template in expanded["not_expanded"]:
                 named.append(template)
             else:
-                raise exceptions.StageNotFoundError([name], available_stages=[*stages, *templates])
+                unknown.append(target)
+        if unknown:
+            raise exceptions.StageNotFoundError(unknown, available_stages=[*stages, *templates])
     stage_dag = engine_graph.get_stage_dag(engine_graph.build_graph(graph_stages))
     order = engine_graph.get_execution_order(stage_dag, named, single_stage=single_stage)
     decided_order = [name for name in order if name in stages]
@@ -1031,7 +1071,7 @@ def stage_decisions(
         allow_missing=False,
         known=None if single_stage else walked,
         single_stage=single_stage,
-        targets=targets,
+        targets=resolved,
     )
     rows = list[StageDecision]()
     for name in order:
@@ -1252,6 +1292,7 @@ def get_tracked_files_status(
     *,
     skip: track.PvtSkip | None = None,
     warned: set[str] | None = None,
+    refuse_unreadable: bool = False,
 ) -> list[TrackedFileInfo]:
     """Get status for all tracked files.
 
@@ -1262,6 +1303,11 @@ def get_tracked_files_status(
             own member of its output (``member_skip.own_member_skip``).
         warned: The warnings about ``.pvt`` files this command already printed, shared with the
             remote count's discovery (``track.discover_pvt_files``).
+        refuse_unreadable: Raise the read's error for a tracked path that cannot be read
+            (``worker.UNREADABLE_ERRORS``), as `pivot status --tracked-only`, which reports on
+            the tracked paths alone, does. Otherwise it is listed unreadable, with the warning
+            the run's pre-flight gives (``worker.unreadable_tracked``), and only a stage that
+            reads it is ``cannot_run``.
     """
     tracked = track.discover_pvt_files(project_root, skip=skip, warned=warned)
     total = len(tracked)
@@ -1277,37 +1323,26 @@ def get_tracked_files_status(
     with state_mod.open_readonly(state_dir, create=False) as state_db:
         for i, (abs_path_str, track_data) in enumerate(sorted(tracked.items()), 1):
             path = pathlib.Path(abs_path_str)
-            rel_path = str(path.relative_to(project_root))
-
             # A file compares by its hash and executable bit, a `.pvt` without the bit reading as
-            # not executable (``track.pvt_to_hash_info``); a directory by its listing's hash. A
-            # path is missing unless a regular file or a directory stands there, by the run's
-            # pre-flight rule (``track.present_kind``), so a FIFO or socket is never opened.
+            # not executable (``track.pvt_to_hash_info``); a directory by its listing's hash.
             try:
-                if track.present_kind(path) is None:
-                    raise FileNotFoundError(abs_path_str)
-                current = hash_and_bit(
-                    worker.hash_output(path, state_db, cache_dir=cache_dir, pending=pending)[0]
-                )
+                current = worker.hash_tracked(path, state_db, cache_dir=cache_dir, pending=pending)
             except FileNotFoundError:
-                results.append(
-                    TrackedFileInfo(
-                        path=rel_path, status=TrackedFileStatus.MISSING, size=track_data["size"]
-                    )
+                found = TrackedFileStatus.MISSING
+            except worker.UNREADABLE_ERRORS as error:
+                if refuse_unreadable:
+                    raise
+                logger.warning(worker.unreadable_tracked(abs_path_str, error))
+                found = TrackedFileStatus.UNREADABLE
+            else:
+                found = (
+                    TrackedFileStatus.MODIFIED
+                    if current != hash_and_bit(track.pvt_to_hash_info(track_data))
+                    else TrackedFileStatus.CLEAN
                 )
-                if on_progress is not None:
-                    on_progress(i, total)
-                continue
-
             results.append(
                 TrackedFileInfo(
-                    path=rel_path,
-                    status=(
-                        TrackedFileStatus.MODIFIED
-                        if current != hash_and_bit(track.pvt_to_hash_info(track_data))
-                        else TrackedFileStatus.CLEAN
-                    ),
-                    size=track_data["size"],
+                    path=str(path.relative_to(project_root)), status=found, size=track_data["size"]
                 )
             )
             if on_progress is not None:

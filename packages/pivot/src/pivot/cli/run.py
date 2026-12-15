@@ -418,20 +418,14 @@ def run(
     quiet = cli_ctx["quiet"]
     show_human_output = not as_json and not quiet
 
-    # Require at least one stage, then resolve bare names to registered stages. A mapped stage
-    # (Pipeline.map) or one of its instances is refused: it expands only in `pivot repro`.
+    # Require at least one stage, each target resolved as every command resolves it; a mapped
+    # stage (Pipeline.map) or one of its instances is refused: it expands only in `pivot repro`.
     targets = cli_helpers.stages_to_list(stages)
     if targets:
-        pipeline = cli_helpers.get_pipeline()
-        registered = set(pipeline.list_stages())
-        templates = pipeline.list_templates()
-        for target in targets:
-            template = (
-                None if target in registered else cli_helpers.template_target(target, templates)
-            )
-            if template is not None:
-                raise expansion.single_stage_refusal(target, pipeline.get_template(template))
-    stages_list = _validate_stages_required(cli_helpers.resolve_stage_names(targets))
+        from pivot import status as status_mod
+
+        targets = status_mod.single_stage_targets(cli_helpers.get_pipeline(), targets)
+    stages_list = _validate_stages_required(targets)
 
     # Validate mutual exclusions
     _run_common.validate_display_mode(tui_flag, as_json)
@@ -441,6 +435,7 @@ def run(
 
     if explain or dry_run:
         from pivot import status as status_mod
+        from pivot.cli import console as tui_console_mod
         from pivot.cli import status as status_cli
 
         # The run's start, read-only: each refusal before any stage, as the run gives it, and
@@ -455,20 +450,43 @@ def run(
             checkout_missing=checkout_missing,
             resource_capacity=resource_capacity,
         )
+        pipeline = cli_helpers.get_pipeline()
         explanations = status_mod.get_pipeline_explanations(
             stages_list,
             single_stage=True,
             all_stages=cli_helpers.get_all_stages(),
-            pipeline=cli_helpers.get_pipeline(),
+            pipeline=pipeline,
             force=force,
             restorable=started.found.restorable,
             linked=started.found.linked,
             remote=None,
         )
+        # The run expands no mapped stage, so it removes no instance whose key left a listing:
+        # only those its stages keep from when they were mapped, before any stage starts
+        orphans = (
+            dict[str, str]()
+            if no_commit
+            else expansion.old_instances(
+                {name: started.stages[name] for name in started.stage_order},
+                {*pipeline.list_stages(), *pipeline.list_templates()},
+                default_state_dir=config.locate_state_dir(),
+                cache_dir=config.locate_cache_dir() / "files",
+            )
+        )
         if explain:
-            status_cli.output_explain_text(explanations)
+            status_cli.output_explain_text(
+                explanations,
+                rows=[
+                    tui_console_mod.ExplainRow(status_cli.ORPHANED_ROW, row["name"], row["reason"])
+                    for row in status_mod.orphaned_status(pipeline, orphans)
+                ],
+            )
         elif not quiet or as_json:
-            _run_common.output_dry_run(explanations, [], {}, as_json=as_json)
+            removals = {
+                instance: expansion.orphan_reason(pipeline, stage)
+                for instance, stage in orphans.items()
+            }
+            _run_common.output_dry_run(explanations, [], removals, as_json=as_json)
         return
 
     plan = _run_common.planned_run(stages_list, force=force, single_stage=True)

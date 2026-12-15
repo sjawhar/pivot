@@ -1366,7 +1366,9 @@ def get_output_path(
         pipeline: Pipeline holding the stage. Defaults to the test pipeline.
     """
     target = pipeline or get_test_pipeline()
-    qualified_name = stage_names.resolve_stage_name(stage_name, dict.fromkeys(target.list_stages()))
+    (qualified_name,) = stage_names.resolve_targets(
+        [stage_name], dict.fromkeys(target.list_stages()), ()
+    )
     outs = target.get_stage(qualified_name)["outs"]
     ref = next((out for out in outs if out.identity.key == key), None)
     if ref is None:

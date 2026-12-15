@@ -282,7 +282,7 @@ def test_dag_target_bare_stage_name(
     mock_discovery: compose.Pipeline,
     runner: click.testing.CliRunner,
 ) -> None:
-    """dag resolves a bare stage name to its qualified form (names.resolve_stage_name)."""
+    """dag resolves a bare stage name to its qualified form (names.resolve_target)."""
     _register_linear(mock_discovery)
 
     result = runner.invoke(cli.cli, ["dag", "--stages", "transform"])

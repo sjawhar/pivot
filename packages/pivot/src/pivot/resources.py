@@ -1,8 +1,8 @@
 """What each stage requests of the scheduler, against the capacity of each resource.
 
-A run resolves the requests of the stages and mapped stages it holds before it starts any stage,
-and refuses the run when one requests more of a resource than its capacity (``engine``); each
-prediction of the run checks the same (``refusal``).
+A run's start (``engine.start.plan``) resolves the requests of the stages and mapped stages it
+holds before any stage starts, and refuses the run when one requests more of a resource than its
+capacity; each prediction of the run takes the same start, so it refuses alike.
 """
 
 from __future__ import annotations
@@ -62,19 +62,3 @@ def resolve(
     for template in templates:
         _ = stage_request(template, capacities)
     return requests, capacities
-
-
-def refusal(
-    stages: Iterable[RegistryStageInfo], cli_capacity: Mapping[str, int]
-) -> exceptions.ValidationError | None:
-    """The refusal a ``pivot repro`` or ``pivot run`` holding ``stages`` (stages and mapped
-    stages) raises before any stage starts, or None: those commands run in parallel, so the
-    ``cpu`` capacity is the configured worker count (``executor.core.configured_worker_count``)."""
-    # The executor loads its process pool library, which no other use of this module needs
-    from pivot.executor import core as executor_core
-
-    try:
-        _ = resolve(stages, executor_core.configured_worker_count(), cli_capacity)
-    except exceptions.ValidationError as error:
-        return error
-    return None

@@ -574,7 +574,8 @@ key's chain only, and a new file runs the producer and the new chain only.
   (an `instances_removed` event in `--json`, schema version 4). Before that
   run, `pivot status` lists each as `orphaned`, with `Orphaned: 'p/count' is no
   longer mapped; the next run of 'p/count' removes its lock and outputs`, and
-  `pivot repro --dry-run` names it under `Would remove:`; a `--no-commit` run, or
+  `pivot repro --dry-run` and `pivot run --dry-run p/count` name it under
+  `Would remove:`; a `--no-commit` run, or
   one that does not run `p/count` (`pivot repro p/plan`), removes nothing, and
   `pivot status p/plan` counts their locks among the files of renamed or removed
   stages instead. As for a key that left the plan, a file is one of `p/count`'s

@@ -104,13 +104,14 @@ def _mapped_targets(
     targets: tuple[str, ...], pipeline: PipelineLike
 ) -> dict[str, tuple[str, str | None]]:
     """Each target that names a mapped stage (``Pipeline.map``), by the mapped stage's name, an
-    instance's (``cli_helpers.mapped_name``) or an output path an instance writes
+    instance's (``names.resolve_target``) or an output path an instance writes
     (``_instance_output``): the mapped stage, and the instance named (None for the mapped
     stage itself)."""
     templates = pipeline.list_templates()
+    stages = dict.fromkeys(pipeline.list_stages())
     mapped = dict[str, tuple[str, str | None]]()
     for target in targets:
-        name = cli_helpers.mapped_name(target, templates) or _instance_output(target, pipeline)
+        name = names.resolve_target(target, stages, templates) or _instance_output(target, pipeline)
         if name in templates:
             mapped[target] = (name, None)
         elif name is not None and (template := registry.template_of(name, templates)):
@@ -522,8 +523,8 @@ def _normalize_cli_targets(
     for target in targets:
         if known_stages is not None:
             identity = types.identity_from_key(target)
-            stage_name = names.resolve_stage_name(identity.producer, dict.fromkeys(known_stages))
-            if stage_name in known_stages:
+            stage_name = names.resolve_target(identity.producer, known_stages, ())
+            if stage_name is not None:
                 normalized.append(
                     types.identity_key(types.ArtifactIdentity(stage_name, identity.key))
                 )

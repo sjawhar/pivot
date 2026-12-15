@@ -243,7 +243,7 @@ def test_repro_bare_stage_name_runs_stage_with_dependencies(
     mock_discovery: compose.Pipeline,
     runner: click.testing.CliRunner,
 ) -> None:
-    """repro resolves a bare stage name to its qualified form (names.resolve_stage_name)."""
+    """repro resolves a bare stage name to its qualified form (names.resolve_target)."""
     _register_a_b_c(mock_discovery)
 
     result = runner.invoke(cli.cli, ["repro", "stage_b"])

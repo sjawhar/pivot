@@ -311,9 +311,7 @@ def get_target_hashes(
         target_identity = types.identity_from_key(target)
         stage_name: str | None = None
         if all_stages is not None:
-            resolved_name = names.resolve_stage_name(target_identity.producer, all_stages)
-            if resolved_name in all_stages:
-                stage_name = resolved_name
+            stage_name = names.resolve_target(target_identity.producer, all_stages, ())
 
         if stage_name is not None and all_stages is not None:
             stage_info = all_stages[stage_name]
@@ -607,15 +605,15 @@ def target_row_stages(
     output_identities: dict[str, types.ArtifactIdentity] | None = None
     stages = list[str | None]()
     for target in targets:
-        stage_name = names.resolve_stage_name(types.identity_from_key(target).producer, all_stages)
-        if stage_name not in all_stages:
+        stage_name = names.resolve_target(types.identity_from_key(target).producer, all_stages, ())
+        if stage_name is None:
             if output_identities is None:
                 output_identities = _output_identities(proj_root, all_stages)
             _, rel_path = _relative_target(target, proj_root)
             identity = output_identities.get(rel_path)
             if identity is not None:
-                stage_name = names.resolve_stage_name(identity.producer, all_stages)
-        stages.append(stage_name if stage_name in all_stages else None)
+                stage_name = names.resolve_target(identity.producer, all_stages, ())
+        stages.append(stage_name)
     return stages
 
 

@@ -14,7 +14,7 @@ logger = logging.getLogger(__name__)
 
 def _split_targets(stages: tuple[str, ...]) -> tuple[list[str] | None, list[str] | None]:
     """The stages to commit first, then the mapped stages (``Pipeline.map``) and instances to
-    commit once their producers are committed (``cli_helpers.mapped_name``); None for every one
+    commit once their producers are committed (``names.resolve_target``); None for every one
     of each when no target is given.
 
     Raises:
@@ -29,11 +29,11 @@ def _split_targets(stages: tuple[str, ...]) -> tuple[list[str] | None, list[str]
     mapped = list[str]()
     unknown = list[str]()
     for target in stages:
-        name = names.resolve_stage_name(target, registered)
+        name = names.resolve_target(target, registered, templates)
         if name in registered:
             first.append(name)
-        elif (mapped_name := cli_helpers.mapped_name(target, templates)) is not None:
-            mapped.append(mapped_name)
+        elif name is not None:
+            mapped.append(name)
         else:
             unknown.append(target)
     if unknown:

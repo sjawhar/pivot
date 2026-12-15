@@ -174,22 +174,6 @@ def expand_mapped_stages_walked(
     )
 
 
-def template_target(name: str, templates: list[str]) -> str | None:
-    """The template (``Pipeline.map``) a target names, itself or as an instance
-    (``<template>@<key>``), qualified or bare as ``names.resolve_stage_name`` takes a stage
-    name; None when it names none, or more than one by a bare name."""
-    from pivot import registry
-
-    resolved = names.resolve_stage_name(name, dict.fromkeys(templates))
-    if resolved in templates:
-        return resolved
-    template = registry.template_of(name, templates)
-    if template is not None:
-        return template
-    bare = [t for t in templates if registry.template_of(name, [t.rsplit("/", 1)[-1]])]
-    return bare[0] if len(bare) == 1 else None
-
-
 def templates_and_upstream(templates: Iterable[str], pipeline: PipelineLike) -> list[str]:
     """``templates`` (``Pipeline.map``) and every template each one is mapped over,
     transitively, each once, in the order a depth-first walk from them meets it."""
@@ -205,31 +189,15 @@ def templates_and_upstream(templates: Iterable[str], pipeline: PipelineLike) -> 
     return walked
 
 
-def mapped_name(name: str, templates: list[str]) -> str | None:
-    """The qualified name of the template (``Pipeline.map``) or instance a target names, bare or
-    qualified (``template_target``): the template's own name, or ``<template>@<key>``; None when
-    it names neither."""
-    from pivot import registry
-
-    template = template_target(name, templates)
-    if template is None:
-        return None
-    if names.resolve_stage_name(name, dict.fromkeys(templates)) == template:
-        return template
-    if registry.template_of(name, [template]) == template:
-        return name
-    return f"{template}{name[len(template.rsplit('/', 1)[-1]) :]}"
-
-
 def resolve_run_targets(targets: list[str]) -> list[str]:
     """``targets`` for a run that expands mapped stages (``Pipeline.map``) as it goes,
     ``pivot repro``.
 
-    A name of a template or of one of its instances, bare or qualified, becomes its qualified
-    name (``mapped_name``); the run reaches an instance through its template and adds that
-    instance alone of the template's, with its chain. An instance is checked as ``pivot status``
-    checks it (``resolve_mapped_targets``): when its template expands now, the expansion must
-    add it. Any other target is left for the caller to resolve as a stage or a path.
+    A name of a stage, a template or one of its instances becomes the name
+    ``names.resolve_target`` gives; the run reaches an instance through its template and adds
+    that instance alone of the template's, with its chain. An instance is checked as
+    ``pivot status`` checks it (``resolve_mapped_targets``): when its template expands now, the
+    expansion must add it. Any other target is left for the caller to resolve as an output path.
 
     Raises:
         StageNotFoundError: Naming every instance whose template expands now without it, as
@@ -244,9 +212,9 @@ def resolve_run_targets(targets: list[str]) -> list[str]:
     # Each instance named, by the target naming it
     instances = dict[str, str]()
     for target in targets:
-        name = None if target in registered else mapped_name(target, templates)
+        name = names.resolve_target(target, registered, templates)
         named.append(target if name is None else name)
-        if name is not None and name not in templates:
+        if name is not None and registry.template_of(name, templates) is not None:
             instances[target] = name
     if not instances:
         return named
@@ -302,20 +270,25 @@ def refuse_template_output_targets(targets: list[str]) -> None:
 
 def mapped_target_names(targets: list[str], result: Expansion) -> list[str]:
     """``targets`` with each name of a template (``Pipeline.map``) replaced after an expansion
-    (``expand_mapped_stages``): an expanded template by its instances, a template not expanded,
-    or an instance named for one, by the template. Any other target, an instance of an expanded
-    template among them, is left for the caller to resolve as a stage or a path."""
+    (``expand_mapped_stages``), names resolved by ``names.resolve_target``: an expanded template
+    by its instances, a template not expanded, or an instance named for one, by the template.
+    Any other target, an instance of an expanded template among them, is left for the caller to
+    resolve as a stage or a path."""
+    from pivot import registry
+
     pipeline = get_pipeline()
     registered = dict.fromkeys(pipeline.list_stages())
     templates = pipeline.list_templates()
     named = list[str]()
     for target in targets:
-        template = None if target in registered else template_target(target, templates)
-        if template is None:
+        name = names.resolve_target(target, registered, templates)
+        if name is None or name in registered:
             named.append(target)
-        elif template not in result["expanded"]:
+            continue
+        template = registry.run_target(name, templates)
+        if template not in result["expanded"]:
             named.append(template)
-        elif names.resolve_stage_name(target, dict.fromkeys(templates)) == template:
+        elif name == template:
             named.extend(result["expanded"][template])
         else:
             named.append(target)
@@ -363,16 +336,18 @@ def resolve_mapped_targets(
 ) -> tuple[list[str] | None, list[str] | None]:
     """Resolve stage targets after an expansion (``expand_mapped_stages``).
 
-    A bare or qualified name of a stage is resolved as ``resolve_stage_names`` does. An expanded
-    template stands for its instances. A template not expanded, or an instance named for one
-    (``<template>@<key>``), stands for its producer, whose run would expand it, and is returned
-    beside the stages with every template it is mapped over, to show as not yet expanded.
+    Each target is resolved by ``names.resolve_targets``. An expanded template stands for its
+    instances. A template not expanded, or an instance named for one (``<template>@<key>``),
+    stands for its producer, whose run would expand it, and is returned beside the stages with
+    every template it is mapped over, to show as not yet expanded.
     Returns (stage targets, templates to show; None for every unexpanded one when no target).
 
     Raises:
-        StageNotFoundError: Naming every target that matches no stage or template, an instance
-            of an expanded template that has no such key included.
+        StageNotFoundError: Naming every target that names nothing, or more than one; else every
+            instance of an expanded template that has no such key.
     """
+    from pivot import registry
+
     if not stages:
         return stages, None
     pipeline = get_pipeline()
@@ -382,16 +357,13 @@ def resolve_mapped_targets(
     resolved = list[str]()
     shown = list[str]()
     unknown = list[str]()
-    for stage in stages:
-        name = names.resolve_stage_name(stage, known)
+    for stage, name in zip(stages, names.resolve_targets(stages, known, templates), strict=True):
         if name in known:
             resolved.append(name)
             continue
-        template = template_target(stage, templates)
-        if template is None:
-            unknown.append(stage)
-        elif template in result["expanded"]:
-            if names.resolve_stage_name(stage, dict.fromkeys(templates)) == template:
+        template = registry.run_target(name, templates)
+        if template in result["expanded"]:
+            if name == template:
                 resolved.extend(result["expanded"][template])
             else:
                 unknown.append(stage)  # an instance of a key the expansion did not add
@@ -451,9 +423,14 @@ def run_removing_stages(result: Expansion, targets: list[str] | None) -> list[st
     """``removing_stages`` of a ``pivot repro`` of ``targets``, names as ``pivot status`` takes
     them, over the order of the plan that run starts with (``engine.start.plan``), made
     read-only and silently on a copy of the pipeline, whose instances ``result``'s expansion
-    added stay; none where that run refuses before any stage. ``pivot status`` asks only this,
-    so it promises no removal of an orphan the run never reaches, and it names each stage's
-    outcome whatever the run refuses."""
+    added stay; none where that run refuses before any stage. A file that cannot be read
+    (``OSError``) counts as such a refusal where the start raises it, and where the check of a
+    mapped stage's instances (``removing_stages``) raises it: the run raises it when it expands
+    that stage and ends there, though it may have removed the orphans of a mapped stage it
+    expanded first. An instance whose lock cannot be read raises nothing there: the run adds it,
+    fails it alone and still removes the orphans. ``pivot status`` asks only this, so it promises
+    no removal of an orphan the run never reaches, and it names each stage's outcome whatever the
+    run refuses."""
     from pivot import compose, config
     from pivot.engine import start
     from pivot.executor import core as executor_core
@@ -462,15 +439,12 @@ def run_removing_stages(result: Expansion, targets: list[str] | None) -> list[st
     pipeline = get_pipeline()
     if not isinstance(pipeline, compose.Pipeline):
         return []
-    templates = pipeline.list_templates()
-    known = dict.fromkeys(pipeline.list_stages())
     named = (
         None
         if targets is None
-        else [
-            mapped_name(target, templates) or names.resolve_stage_name(target, known)
-            for target in targets
-        ]
+        else names.resolve_targets(
+            targets, dict.fromkeys(pipeline.list_stages()), pipeline.list_templates()
+        )
     )
     try:
         started = start.plan(
@@ -488,9 +462,12 @@ def run_removing_stages(result: Expansion, targets: list[str] | None) -> list[st
             writes=False,
             warn=False,
         )
-    except exceptions.PivotError:
+    except (exceptions.PivotError, OSError):
         return []
-    return removing_stages(result, started.execution_order)
+    try:
+        return removing_stages(result, started.execution_order)
+    except OSError:
+        return []
 
 
 def removing_stages(
@@ -546,14 +523,19 @@ def require_workspace_store() -> WorkspaceStore:
 
 
 def own_member_skip(
-    cache_dir: pathlib.Path, *, attribute_listing_errors: bool = False
+    cache_dir: pathlib.Path,
+    *,
+    attribute_listing_errors: bool = False,
+    claim_unreadable: bool = False,
 ) -> track.PvtSkip:
     """The skip that leaves a stage's own ``*.pvt`` member out of what this command discovers
     (``member_skip.own_member_skip``): the loaded pipeline's stages (none without a pipeline)
     decide their outputs, and every other stage's recorded lock or ``--no-commit`` record
     decides its own. ``cache_dir`` is the cache object root. ``attribute_listing_errors``
     (checkout's) raises ``ownership.ListingLookupError`` for an output whose listing lookup
-    fails (``ownership.members_reader``)."""
+    fails (``ownership.members_reader``). ``claim_unreadable`` (``pivot status``'s) takes each
+    ``*.pvt`` in an output of a loaded stage whose lock raises ``OSError`` for that stage's, as
+    the run does; the commands that act on the data keep the default and refuse."""
     from pivot import config
     from pivot.storage import member_skip
 
@@ -564,6 +546,7 @@ def own_member_skip(
         config.locate_state_dir(),
         cache_dir,
         attribute_listing_errors=attribute_listing_errors,
+        claim_unreadable=claim_unreadable,
     )
 
 
@@ -593,7 +576,7 @@ def restorable_tracked_files(
     (``expand_mapped_stages``'s ``restorable`` and ``linked``) counts them as present at their
     recorded hash, and a linked one as the symlink it becomes.
 
-    This is not the run's rule (``executor.core.find_missing_tracked_files``): the run stops
+    This is not the run's rule (``executor.core.verify_tracked_files``): the run stops
     before any stage when one tracked path cannot be restored, while checkout restores and
     reports each path itself, so one corrupt or missing listing leaves that path out here and
     every other path is still restored. ``listing_errors``, which only checkout passes,
@@ -696,19 +679,14 @@ def stages_to_list(stages: tuple[str, ...]) -> list[str] | None:
 
 
 def resolve_stage_names(stages: list[str] | None) -> list[str] | None:
-    """Resolve bare or pipeline-qualified stage names to registered stage names.
+    """The registered stages ``stages`` name (``names.resolve_targets``, no mapped stage among
+    the names it takes).
 
-    Raises StageNotFoundError naming every target that matches no registered stage.
+    Raises StageNotFoundError naming every target that names no registered stage, or several.
     """
     if not stages:
         return stages
-    registered = list_stages()
-    known = dict.fromkeys(registered)
-    resolved = [names.resolve_stage_name(stage, known) for stage in stages]
-    unknown = [stage for stage, name in zip(stages, resolved, strict=True) if name not in known]
-    if unknown:
-        raise exceptions.StageNotFoundError(unknown, available_stages=registered)
-    return resolved
+    return names.resolve_targets(stages, dict.fromkeys(list_stages()), ())
 
 
 def remote_run_cache_ref(flag: bool | None, *, remote_name: str | None = None) -> RemoteRef | None:
@@ -789,10 +767,11 @@ def repro_remote_refs(  # noqa: PLR0913 - one flag per mode that decides
     A --watch, --serve or --tui session takes neither option, with --dry-run or --explain too:
     either one given is refused (exit 2), and a config key that would turn one on there is named
     once on stderr and gives no remote. Else --dry-run and --explain finish no stage: ``--push``
-    with either is refused (exit 2), and ``remote.push_on_repro`` there is named once on stderr
-    and pushes nothing; they read the remote's rows through the run-cache walk
-    (``status.walk_run_cache``) and push nothing. Only a one-shot run, and --dry-run and
-    --explain outside those sessions, get the remote they read rows from."""
+    with either is refused (exit 2). Each resolves both remotes as the run does, so it refuses a
+    remote the run cannot open, ``remote.push_on_repro``'s included; that key, when it gives a
+    remote, is then named once on stderr, and nothing is pushed. They read the remote's rows
+    through the run-cache walk (``status.walk_run_cache``). Only a one-shot run, and --dry-run
+    and --explain outside those sessions, get the remote they read rows from."""
     from pivot import config
 
     if watch or serve or tui:
@@ -808,11 +787,12 @@ def repro_remote_refs(  # noqa: PLR0913 - one flag per mode that decides
         if push:
             why = "it finishes no stage" if explain else "a dry run finishes no stage"
             raise click.UsageError(f"--push cannot be used with {option}: {why}")
-        if push is None and config.get_remote_push_on_repro():
+        run_cache_remote = remote_run_cache_ref(remote_run_cache)
+        if push_ref(push) is not None:
             click.echo(
                 f"remote.push_on_repro does not apply to {option}: it pushes nothing", err=True
             )
-        return remote_run_cache_ref(remote_run_cache), None
+        return run_cache_remote, None
     return remote_run_cache_ref(remote_run_cache), push_ref(push)
 
 
