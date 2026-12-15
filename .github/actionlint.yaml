@@ -1,0 +1,15 @@
+# actionlint's configuration. No workflow runs actionlint: the workflows are checked with it by
+# hand.
+paths:
+  # actionlint matches this pattern against each file's path as it prints it: relative to the
+  # directory it runs in, or as given on its command line. `.github/workflows/*` would hold only
+  # for a run with no arguments from the repository root.
+  "**/*.{yml,yaml}":
+    ignore:
+      # `concurrency.queue` is a GitHub key that actionlint does not know: 1.7.12, its newest
+      # release, and its main branch (parse.go's parseConcurrency) accept only `group` and
+      # `cancel-in-progress` (rhysd/actionlint#657 is open). GitHub documents
+      # `queue: single | max` under "Control the concurrency of workflows and jobs".
+      # release.yaml's job keeps `queue: max`, so that a waiting release run is not cancelled
+      # (GitHub keeps up to 100).
+      - 'unexpected key "queue" for "concurrency" section\.'
