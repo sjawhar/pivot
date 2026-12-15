@@ -1465,6 +1465,11 @@ def read():
 """
 _PRIVATE_PAIRING_BODY = """import pydantic
 
+def _helper_make_token():
+    class Token:
+        pass
+    return Token
+
 class Base(pydantic.BaseModel):
     _choices: object = pydantic.PrivateAttr(default=None)
 
@@ -1472,8 +1477,8 @@ MODEL = pydantic.create_model("Model", __base__=Base)
 PRIVATE = MODEL.__private_attributes__["_choices"]
 _BOUND = None
 
-def _helper_select(model, readers):
-    selected = next(token for token, tag in model()._choices if tag == 1)
+def _helper_select(readers):
+    selected = next(token for token, tag in MODEL()._choices if tag == "tag-x")
     values = dict(read() for read in readers)
     return str(values[selected])
 
@@ -1497,24 +1502,28 @@ def test_quiet_private_default_preserves_token_tag_pairing(
     expected_before: str,
     expected_after: str,
 ) -> None:
-    source = _helper_identity_source(_PRIVATE_PAIRING_BODY)
+    """No module name binds the two tokens, which one factory makes, so only their tags in the
+    model's private default tell them apart. The stage reads the model by name: passed as a
+    partial's argument, the model would also be labelled by its namespace identity, whose
+    `__private_attributes__` entry carries the same default (`_relation_descriptor_form`), and
+    that copy would keep the pairing even where the class hash's private form
+    (`_pydantic_model_parts`) loses it."""
+    source = (_FIXED_STAGE_PREFIX + _PRIVATE_PAIRING_BODY + _FIXED_STAGE_SUFFIX).encode()
     route, module, info = _helper_load_identity_stage(same_stat_project, monkeypatch, source)
     reader_route, readers = _helper_held_pair(
         same_stat_project, monkeypatch, _PRIVATE_PAIRING_READER_SOURCE
     )
-    anchors = (module.A, module.B)
-    assert anchors[0] is not anchors[1]
-    choices = frozenset(((anchors[0], 1), (anchors[1], 2)))
+    tokens = (module._helper_make_token(), module._helper_make_token())
+    assert tokens[0] is not tokens[1]
+    choices = frozenset(((tokens[0], "tag-x"), (tokens[1], "tag-y")))
     monkeypatch.setattr(module.PRIVATE, "default", choices)
-    for reader, token, value in zip(readers, anchors, before_values, strict=True):
+    for reader, token, value in zip(readers, tokens, before_values, strict=True):
         monkeypatch.setattr(reader, "TOKEN", token)
         monkeypatch.setattr(reader.marker, "__defaults__", (value,))
     monkeypatch.setattr(
         module,
         "_BOUND",
-        functools.partial(
-            module._helper_select, module.MODEL, frozenset(reader.read for reader in readers)
-        ),
+        functools.partial(module._helper_select, frozenset(reader.read for reader in readers)),
     )
     before = _helper_manifest(info, expected_before, "values:default:held.marker.value")
 

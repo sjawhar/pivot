@@ -72,6 +72,10 @@ with Pipeline("canonical") as pipeline:
 _MEMBER_VALUE_KEYS = ("values:const:block_label.LABEL", "values:const:block_value.VALUE")
 _MEMBER_PAIRS_BEFORE = (("a", 1), ("a", 1), ("a", 2), ("b", 1), ("b", 2), ("b", 2))
 _MEMBER_PAIRS_AFTER = (("a", 1), ("a", 2), ("a", 2), ("b", 1), ("b", 1), ("b", 2))
+_SHARED_LABEL_HOLDERS = (("a", "label-x"), ("a", "label-x"), ("b", "label-z"), ("b", "label-z"))
+_SHARED_LABEL_OWNERS = (0, 0, 1, 2, 2, 3)
+_SHARED_LABEL_VALUES_BEFORE = (1, 1, 2, 2, 2, 1)
+_SHARED_LABEL_VALUES_AFTER = (2, 2, 1, 1, 1, 2)
 type _RelationHolders = dict[str, dict[int, tuple[tuple[str, ...], set[str]]]]
 type _HolderRecords = dict[str, collections.Counter[tuple[tuple[str, ...], frozenset[str]]]]
 
@@ -772,4 +776,116 @@ def test_interchangeable_member_class_multiplicity_changes_values_digest(
     )
     assert before != after and all(before[key] != after[key] for key in _MEMBER_VALUE_KEYS), (
         "BLOCK_MEMBER_CLASS_MULTIPLICITY_COMPLETE_MANIFEST"
+    )
+
+
+@pytest.mark.parametrize(
+    ("container", "same_holder_records", "changed_ordinary"),
+    [
+        pytest.param("set", True, (), id="set"),
+        pytest.param("frozenset", True, (), id="frozenset"),
+        # A tuple's VALUE entry is its first member's, and the swap changes every member's VALUE.
+        pytest.param("tuple", False, ("const:block_value.VALUE",), id="tuple-control"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("before_values", "after_values", "before_pairs", "after_pairs"),
+    [
+        pytest.param(
+            _SHARED_LABEL_VALUES_BEFORE,
+            _SHARED_LABEL_VALUES_AFTER,
+            _MEMBER_PAIRS_BEFORE,
+            _MEMBER_PAIRS_AFTER,
+            id="forward",
+        ),
+        pytest.param(
+            _SHARED_LABEL_VALUES_AFTER,
+            _SHARED_LABEL_VALUES_BEFORE,
+            _MEMBER_PAIRS_AFTER,
+            _MEMBER_PAIRS_BEFORE,
+            id="reverse",
+        ),
+    ],
+)
+def test_shared_label_holder_class_multiplicity_changes_values_digest(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    container: str,
+    same_holder_records: bool,
+    changed_ordinary: tuple[str, ...],
+    before_values: tuple[int, ...],
+    after_values: tuple[int, ...],
+    before_pairs: tuple[tuple[str, int], ...],
+    after_pairs: tuple[tuple[str, int], ...],
+) -> None:
+    """Six members pair four label holders with six VALUE holders: the first and third label
+    holders each serve two members, the others one. Return metadata tells the `a` label holders
+    from the `b` ones, and the count of members each serves tells a label's two holders apart, so
+    the value-blind graph maps a VALUE holder only onto one of equal VALUE and the stage takes no
+    fallback. The swap changes which member class each label repeats in two interchangeable
+    members. It keeps the set of classes and every holder record, so only the relation digest's
+    count of those members sees it."""
+    label_route = source_races.Route(same_stat_project, "block_label", "project")
+    label_route.write(_MEMBER_LABEL_SOURCE)
+    labels = [label_route.load(monkeypatch) for _ in _SHARED_LABEL_HOLDERS]
+    value_route = source_races.Route(same_stat_project, "block_value", "project")
+    value_route.write(_MEMBER_VALUE_SOURCE)
+    values = [value_route.load(monkeypatch) for _ in _SHARED_LABEL_OWNERS]
+    assert len({id(vars(label)) for label in labels}) == 4
+    assert len({id(vars(value)) for value in values}) == 6
+    for label, (label_text, tag) in zip(labels, _SHARED_LABEL_HOLDERS, strict=True):
+        monkeypatch.setattr(label, "LABEL", label_text)
+        monkeypatch.setattr(
+            label.read, "__annotations__", {"return": typing.Annotated[object, tag]}
+        )
+    pipeline_route = source_races.Route(same_stat_project, "pipeline", "project")
+    pipeline_route.write(_MEMBER_PIPELINE_SOURCE)
+    module = pipeline_route.load(monkeypatch)
+    members = _helper_block_container(
+        container,
+        (
+            functools.partial(module._helper_pair, labels[owner].read, value.read)
+            for owner, value in zip(_SHARED_LABEL_OWNERS, values, strict=True)
+        ),
+    )
+    assert len(members) == 6
+    bound = functools.partial(module._helper_collect, members)
+    monkeypatch.setattr(module, "_BOUND", bound)
+    info = cast("api.RegistryStageInfo", module.pipeline.get_stage(_STAGE_NAME))
+    for value, scalar in zip(values, before_values, strict=True):
+        monkeypatch.setattr(value, "VALUE", scalar)
+    before_output = info["func"]()
+    assert before_output == list(before_pairs)
+    before, before_records = _helper_block_manifest(info, _MEMBER_VALUE_KEYS, caplog, 0)
+
+    for value, scalar in zip(values, after_values, strict=True):
+        monkeypatch.setattr(value, "VALUE", scalar)
+    after_output = info["func"]()
+    assert after_output == list(after_pairs)
+    assert set(before_output) == set(after_output), "The swap must keep the set of member classes"
+    assert before_output != after_output
+    after, after_records = _helper_block_manifest(info, _MEMBER_VALUE_KEYS, caplog, 0)
+
+    assert module._BOUND is bound, "Only existing scalar bindings may change"
+    assert label_route.path.read_bytes() == _MEMBER_LABEL_SOURCE
+    assert value_route.path.read_bytes() == _MEMBER_VALUE_SOURCE
+    assert pipeline_route.path.read_bytes() == _MEMBER_PIPELINE_SOURCE
+    assert {
+        key: value
+        for key, value in before.items()
+        if not key.startswith("values:") and key not in changed_ordinary
+    } == {
+        key: value
+        for key, value in after.items()
+        if not key.startswith("values:") and key not in changed_ordinary
+    }, "SHARED_LABEL_CLASS_MULTIPLICITY_ORDINARY_MASK_GUARD"
+    assert all(before[key] != after[key] for key in changed_ordinary)
+    assert (before_records == after_records) is same_holder_records, (
+        "SHARED_LABEL_CLASS_MULTIPLICITY_EXTERNAL_HOLDER_RECORDS_MASK_GUARD",
+        before_records,
+        after_records,
+    )
+    assert before != after and all(before[key] != after[key] for key in _MEMBER_VALUE_KEYS), (
+        "SHARED_LABEL_CLASS_MULTIPLICITY_COMPLETE_MANIFEST"
     )
