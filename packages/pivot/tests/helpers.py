@@ -907,10 +907,21 @@ def completed_stages(stdout: str) -> dict[str, dict[str, object]]:
     return {event["stage"]: event for event in events if event["type"] == "stage_complete"}
 
 
-def lock_run_key(root: pathlib.Path, stage: str) -> str:
-    """The 64-hex run key recorded by the lock of ``stage`` in ``root``."""
+def lock_run_key(root: pathlib.Path, stage: str, pipeline: PipelineLike | None = None) -> str:
+    """The 64-hex run key recorded by the lock of ``stage`` in ``root``. A lock does not record
+    whether an output is a metric, which is part of the key: give the ``pipeline`` that declares
+    the stage when one of its outputs is, else each output counts as data."""
     locked = lock.StageLock(stage, lock.get_stages_dir(root / ".pivot")).read()
     assert locked is not None, f"{stage} has no lock in {root}"
+    if pipeline is not None:
+        info = pipeline.get_stage(stage)
+        return run_history.stage_run_key(
+            locked["code_manifest"],
+            locked["params"],
+            info["deps"].values(),
+            locked["dep_hashes"],
+            info["outs"],
+        )
     deps, outs = [
         [
             types.ArtifactRef(

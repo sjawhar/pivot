@@ -17,7 +17,7 @@ import pytest
 import yaml
 
 from conftest import isolated_pivot_dir
-from pivot import api, cli, compose, discovery, executor, run_history, types
+from pivot import api, cli, compose, discovery, executor, types
 from pivot.engine import agent_rpc
 from pivot.engine import engine as engine_mod
 from pivot.storage import cache, lock, state
@@ -29,7 +29,6 @@ if TYPE_CHECKING:
 
     import click.testing
 
-    from pivot.registry import PipelineLike
     from pivot.storage import listing, ownership
 
 
@@ -1235,22 +1234,6 @@ def _helper_one_stage_per_decision(runner: click.testing.CliRunner, root: pathli
     metric_output.write_text('{"chars": 0}\n')
 
 
-def _helper_lock_run_key(root: pathlib.Path, pipeline: PipelineLike, stage: str) -> str:
-    """The run key of ``stage``'s lock in ``root``, with the dependencies and outputs ``pipeline``
-    declares for it: whether an output is a metric is part of the key, and the lock does not
-    record it (`helpers.lock_run_key` takes every output for data)."""
-    locked = lock.StageLock(stage, lock.get_stages_dir(root / ".pivot")).read()
-    assert locked is not None, f"{stage} has no lock in {root}"
-    info = pipeline.get_stage(stage)
-    return run_history.stage_run_key(
-        locked["code_manifest"],
-        locked["params"],
-        info["deps"].values(),
-        locked["dep_hashes"],
-        info["outs"],
-    )
-
-
 def test_commit_with_no_stage_named_commits_exactly_what_stage_decisions_does_not_skip_or_restore(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
@@ -1287,7 +1270,7 @@ def test_commit_with_no_stage_named_commits_exactly_what_stage_decisions_does_no
         } | {"demo/recorded"}
         assert result.exit_code == 0, result.output
         run_keys = {row["stage"]: row["run_key"] for row in decisions}
-        assert {stage: _helper_lock_run_key(root, pipeline, stage) for stage in committed} == {
+        assert {stage: helpers.lock_run_key(root, stage, pipeline) for stage in committed} == {
             stage: run_keys[stage] for stage in committed
         }
         after = api.stage_decisions(pipeline, single_stage=True)
