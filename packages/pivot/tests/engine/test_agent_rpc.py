@@ -896,11 +896,14 @@ async def test_stage_info_takes_a_template_name(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_an_instance_not_yet_expanded_is_named_as_waiting(tmp_path: Path) -> None:
+async def test_an_instance_not_yet_expanded_is_named_as_waiting(
+    set_project_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """`stage_info` of an instance its template has not expanded into says so, and `explain` of
     it, or of the template, explains that a run expands it, as `pivot status` reads it: its
     producer cannot run yet (no plan.yaml), so it waits for it, as `stage_decisions` names it."""
-    handler = _helper_mapped_handler(_helper_mapped_pipeline(tmp_path))
+    monkeypatch.chdir(set_project_root)
+    handler = _helper_mapped_handler(_helper_mapped_pipeline(set_project_root))
 
     with pytest.raises(ValueError, match=r"'p/_helper_cut@a' is not yet expanded: "):
         await handler.handle_query("stage_info", {"stage": "p/_helper_cut@a"})
@@ -912,17 +915,15 @@ async def test_an_instance_not_yet_expanded_is_named_as_waiting(tmp_path: Path) 
     )
     with pytest.raises(ValueError, match="Unknown stage: p/_helper_nope"):
         await handler.handle_query("explain", {"stage": "p/_helper_nope"})
+    decided = _decisions(set_project_root, chain=False)
 
+    assert (decided["p/_helper_cut"][0], decided["p/_helper_cut"][3]) == (
+        "waits",
+        ["p/_helper_plan"],
+    ), decided
     for explanation, name in ((instance, "p/_helper_cut@a"), (template, "p/_helper_cut")):
-        assert explanation["stage_name"] == name
-        assert explanation["will_run"] is True
-        assert explanation["reason"].startswith("Not yet expanded: "), explanation
-        assert "p/_helper_plan" in explanation["reason"]
-        assert (
-            explanation.get("outcome"),
-            explanation.get("run_key"),
-            explanation.get("waits_on"),
-        ) == ("waits", None, ["p/_helper_plan"]), explanation
+        assert (explanation["stage_name"], explanation["will_run"]) == (name, True), explanation
+        _decided_as(explanation, decided["p/_helper_cut"])
 
 
 def test_explain_of_an_expanded_template_names_the_instances_that_would_run(

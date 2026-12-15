@@ -566,7 +566,7 @@ def test_dry_run_keep_going_lists_the_stages_the_run_fails_over_a_pullable_produ
     _empty_cache(root)
     shutil.rmtree(root / "data" / "p" / "plan")
 
-    document, _ = helpers.dry_run_keep_going(root, home)
+    document, stderr = helpers.dry_run_keep_going(root, home)
     ran, _ = helpers.run_keep_going(root, home)
 
     assert ran.returncode == 1, ran.stdout + ran.stderr
@@ -581,7 +581,7 @@ def test_dry_run_keep_going_lists_the_stages_the_run_fails_over_a_pullable_produ
     assert isinstance(reason, str)
     assert reason.startswith(f"cannot expand over the files of 'p/plan': {refused}"), reason
     assert named in reason, reason
-    assert statuses.keys() == document["stages"].keys()
+    assert document == {"stages": {**_lost_plan_rows(root), **_CHAINED_ROWS}}, stderr
 
 
 def test_dry_run_keep_going_lists_the_instances_a_failing_mapped_target_is_mapped_over(
@@ -739,9 +739,7 @@ def test_dry_run_keep_going_lists_the_instance_a_blocked_instance_target_is_mapp
     assert reason.startswith(_BUILD_REFUSED), reason
     assert _BUILD_OUTPUT_NAMED in reason, reason
     if producer == "only_pullable":
-        assert {registry.template_of(stage, _CHAIN_TEMPLATES) or stage for stage in statuses} == (
-            document["stages"].keys()
-        )
+        assert document == {"stages": {**_lost_plan_rows(root), **_CHAINED_ROWS}}, stderr
         return
     assert document == {
         "stages": {

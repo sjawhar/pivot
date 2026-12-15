@@ -17,7 +17,7 @@ import pytest
 import yaml
 
 from conftest import isolated_pivot_dir
-from pivot import api, cli, compose, discovery, executor, types
+from pivot import api, cli, compose, discovery, executor, run_history, types
 from pivot.engine import agent_rpc
 from pivot.engine import engine as engine_mod
 from pivot.storage import cache, lock, state
@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
     import click.testing
 
+    from pivot.registry import PipelineLike
     from pivot.storage import listing, ownership
 
 
@@ -1234,14 +1235,32 @@ def _helper_one_stage_per_decision(runner: click.testing.CliRunner, root: pathli
     metric_output.write_text('{"chars": 0}\n')
 
 
+def _helper_lock_run_key(root: pathlib.Path, pipeline: PipelineLike, stage: str) -> str:
+    """The run key of ``stage``'s lock in ``root``, with the dependencies and outputs ``pipeline``
+    declares for it: whether an output is a metric is part of the key, and the lock does not
+    record it (`helpers.lock_run_key` takes every output for data)."""
+    locked = lock.StageLock(stage, lock.get_stages_dir(root / ".pivot")).read()
+    assert locked is not None, f"{stage} has no lock in {root}"
+    info = pipeline.get_stage(stage)
+    return run_history.stage_run_key(
+        locked["code_manifest"],
+        locked["params"],
+        info["deps"].values(),
+        locked["dep_hashes"],
+        info["outs"],
+    )
+
+
 def test_commit_with_no_stage_named_commits_exactly_what_stage_decisions_does_not_skip_or_restore(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
     """A bare `pivot commit` commits each stage that `pivot.api.stage_decisions` with
     `single_stage` (every stage decided alone, as `pivot run` decides it) neither skips nor
     restores, a stage whose metric output was edited by hand under its matching lock included,
-    and the stage whose lock matches while it holds a `--no-commit` record. The stages it skips
-    or restores, and their locks, it leaves as they are, an output edited by hand included."""
+    and the stage whose lock matches while it holds a `--no-commit` record. Each lock it writes
+    records the run key `stage_decisions` gave that stage, which `stage_decisions` then skips. The
+    stages it skips or restores, and their locks, it leaves as they are, an output edited by hand
+    included."""
     with isolated_pivot_dir(runner, tmp_path) as root:
         _helper_one_stage_per_decision(runner, root)
         pipeline = discovery.discover_pipeline(root)
@@ -1267,7 +1286,15 @@ def test_commit_with_no_stage_named_commits_exactly_what_stage_decisions_does_no
             stage for stage, outcome in outcomes.items() if outcome not in ("skip", "restore")
         } | {"demo/recorded"}
         assert result.exit_code == 0, result.output
-        assert f"Committed {len(committed)} stage(s):" in result.output
+        run_keys = {row["stage"]: row["run_key"] for row in decisions}
+        assert {stage: _helper_lock_run_key(root, pipeline, stage) for stage in committed} == {
+            stage: run_keys[stage] for stage in committed
+        }
+        after = api.stage_decisions(pipeline, single_stage=True)
+        assert {row["stage"]: row["outcome"] for row in after} == {
+            **outcomes,
+            **dict.fromkeys(committed, "skip"),
+        }, after
         assert {stage for stage in outcomes if f"  {stage}\n" in result.output} == committed
         assert {name: _helper_lock_bytes(root, name) for name in left} == locks_before
         assert (root / "data" / "demo" / "edited.txt").read_text() == "HAND EDITED"

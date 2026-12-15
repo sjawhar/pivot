@@ -1154,27 +1154,6 @@ def _assert_status_reports_code_changed(
     assert (row["name"], row["status"], row["reason"]) == ("held/value", "stale", "Code changed")
 
 
-def test_a_pipeline_held_across_an_edit_of_a_project_module_is_refused(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The stage's module lies in the project root, and `pipeline.py`'s own import statement
-    loads it as discovery loads the pipeline. An edit of that module after a decision is refused,
-    naming it, and a fresh `pivot status` reports the stage's code changed."""
-    root, home, changed, env = _held_project(
-        tmp_path, "project", "held_local", _VALUE_STAGE, _IMPORTS_VALUE
-    )
-    _importable(monkeypatch, changed)
-    with api.project_scope(root):
-        pipeline = _load_decision_pipeline(root)
-        first = _decisions(pipeline)
-        assert [(row["stage"], row["outcome"]) for row in first] == [("held/value", "skip")]
-        changed.write_text(_VALUE_STAGE.replace("'old'", "'new body'"))
-        with pytest.raises(pivot_exceptions.PipelineConfigError) as refused:
-            _decisions(pipeline)
-    _assert_reload_refusal(str(refused.value), changed)
-    _assert_status_reports_code_changed(root, home, env)
-
-
 def _damage(path: pathlib.Path, damage: str) -> None:
     """Remove the source file ``path``; ``unreadable`` puts a directory in its place, ``fifo`` a
     FIFO."""
@@ -1270,6 +1249,40 @@ def _held_project(
     env = {"PYTHONPATH": str(changed.parent)}
     helpers.ok(helpers.run_pivot(root, home, "repro", extra_env=env))
     return root, home, changed, env
+
+
+_HELD_MODULES = [
+    pytest.param("project", "held_local", _VALUE_STAGE, _IMPORTS_VALUE, id="local_stage"),
+    pytest.param("external", "held_external", _VALUE_STAGE, _IMPORTS_VALUE, id="external_stage"),
+    pytest.param("external", "held_helper", _VALUE_HELPER, _CALLS_HELPER, id="external_helper"),
+]
+
+
+@pytest.mark.parametrize(("place", "module", "text", "reach"), _HELD_MODULES)
+def test_a_pipeline_held_across_a_source_edit_is_refused(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    place: str,
+    module: str,
+    text: str,
+    reach: str,
+) -> None:
+    """The stage's module lies in the project root or in a directory outside it on the import
+    path, or the stage calls a helper of a module outside it, and `pipeline.py`'s own import
+    statement loads that module as discovery loads the pipeline. An edit of that module after a
+    decision is refused, naming it, and a fresh `pivot status` reports the stage's code changed."""
+    root, home, changed, env = _held_project(tmp_path, place, module, text, reach)
+    _importable(monkeypatch, changed)
+    with api.project_scope(root):
+        pipeline = _load_decision_pipeline(root)
+        assert loaded_source.digest(str(changed)) is not None
+        first = _decisions(pipeline)
+        assert [(row["stage"], row["outcome"]) for row in first] == [("held/value", "skip")]
+        changed.write_text(text.replace("'old'", "'new body'"))
+        with pytest.raises(pivot_exceptions.PipelineConfigError) as refused:
+            _decisions(pipeline)
+    _assert_reload_refusal(str(refused.value), changed)
+    _assert_status_reports_code_changed(root, home, env)
 
 
 @pytest.mark.parametrize(("place", "module", "text", "reach"), _FIRST_CALL_MODULES)
