@@ -50,8 +50,6 @@ from pivot.types import (
 if TYPE_CHECKING:
     from types import FrameType
 
-    import networkx as nx
-
     from pivot.cli import console as tui_console
     from pivot.cli.status import Explained
     from pivot.executor import ExecutionSummary
@@ -403,6 +401,26 @@ def _refused_dependencies(targets: list[str], refused: Collection[str]) -> list[
     return sorted(names)
 
 
+def _display_order(stages_list: list[str] | None) -> list[str]:
+    """The stages the TUI lists before the run starts, in its display order. The DAG holds a
+    mapped stage (Pipeline.map), not its instances: an instance is reached through its mapped
+    stage. It is built without the cycle check, which the run's start makes after its earlier
+    checks (``engine.start.plan``)."""
+    import networkx as nx
+
+    bipartite: nx.DiGraph[str] = nx.DiGraph()
+    engine_graph.add_stages(bipartite, cli_helpers.get_graph_stages())
+    graph = engine_graph.get_stage_dag(bipartite)
+    templates = cli_helpers.get_pipeline().list_templates()
+    graph_targets = (
+        None
+        if stages_list is None
+        else list(dict.fromkeys(registry.template_of(s, templates) or s for s in stages_list))
+    )
+    order = engine_graph.get_execution_order(graph, graph_targets, single_stage=False)
+    return _run_common.sort_for_display(order, graph)
+
+
 def _run_pipeline(
     stages_list: list[str] | None,
     *,
@@ -431,7 +449,6 @@ def _run_pipeline(
     Returns execution results for non-watch mode, None for watch mode.
     """
     from pivot.cli import console as tui_console_mod
-    from pivot.engine import graph as engine_graph
 
     # Emit schema version early for JSONL mode (even if no stages to run)
     if as_json:
@@ -442,23 +459,8 @@ def _run_pipeline(
         )
         _run_common.emit_refused(refused)
 
-    # Build DAG and get execution order for TUI display. The DAG holds a mapped stage
-    # (Pipeline.map), not its instances: an instance is reached through its mapped stage.
-    graph = cli_helpers.build_dag()
-    templates = cli_helpers.get_pipeline().list_templates()
-    graph_targets = (
-        None
-        if stages_list is None
-        else list(dict.fromkeys(registry.template_of(s, templates) or s for s in stages_list))
-    )
-    nothing_planned = hook_planned and stages_list == []
-    execution_order = (
-        []
-        if nothing_planned
-        else engine_graph.get_execution_order(graph, graph_targets, single_stage=False)
-    )
-
-    if nothing_planned or (not execution_order and not watch):
+    # The before_run hook planned no target: the engine would read none as every stage
+    if hook_planned and stages_list == []:
         # Emit execution result for JSONL mode
         if as_json:
             cli_helpers.emit_jsonl(
@@ -496,8 +498,6 @@ def _run_pipeline(
     if watch:
         return _run_watch_mode(
             stages_list=stages_list,
-            execution_order=execution_order,
-            graph=graph,
             quiet=quiet,
             tui=tui,
             as_json=as_json,
@@ -517,8 +517,6 @@ def _run_pipeline(
 
     return _run_oneshot_mode(
         stages_list=stages_list,
-        execution_order=execution_order,
-        graph=graph,
         quiet=quiet,
         tui=tui,
         as_json=as_json,
@@ -541,8 +539,6 @@ def _run_pipeline(
 
 def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
     stages_list: list[str] | None,
-    execution_order: list[str],
-    graph: nx.DiGraph[str],
     *,
     quiet: bool,
     tui: bool,
@@ -585,9 +581,6 @@ def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
     engine_graph.build_graph(all_stages)  # Cycle check only (graph result unused)
     watch_paths = _watch_paths_from_registry(all_stages)
 
-    # Sort for display: group matrix variants together while preserving DAG structure
-    display_order = _run_common.sort_for_display(execution_order, graph) if execution_order else []
-
     pipeline = cli_decorators.get_pipeline_from_context()
     use_all_pipelines = cli_decorators.get_all_pipelines_from_context()
 
@@ -610,7 +603,7 @@ def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
         # until its listener closes, also after this block ends while the engine thread serves.
         with agent_rpc.claim_socket(socket_path) as claim:
             app = tui_run.PivotApp(
-                stage_names=display_order,
+                stage_names=_display_order(stages_list),
                 tui_log=tui_log,
                 watch_mode=True,
                 no_commit=no_commit,
@@ -884,8 +877,6 @@ def _leave_stop_to_the_loop(_signum: int, _frame: FrameType | None) -> None:
 
 def _run_oneshot_mode(
     stages_list: list[str] | None,
-    execution_order: list[str],
-    graph: nx.DiGraph[str],
     *,
     quiet: bool,
     tui: bool,
@@ -917,9 +908,6 @@ def _run_oneshot_mode(
     """
     from pivot.executor import core as executor_core
 
-    # Sort for display
-    display_order = _run_common.sort_for_display(execution_order, graph) if execution_order else []
-
     pipeline = cli_decorators.get_pipeline_from_context()
     use_all_pipelines = cli_decorators.get_all_pipelines_from_context()
     # The targets the engine left out, copied from it once its run returns
@@ -945,7 +933,7 @@ def _run_oneshot_mode(
         # until its listener closes.
         with agent_rpc.claim_socket(socket_path) as claim:
             app = tui_run.PivotApp(
-                stage_names=display_order,
+                stage_names=_display_order(stages_list),
                 tui_log=tui_log,
                 socket_path=socket_path,
             )
@@ -1412,15 +1400,17 @@ def repro(
     if allow_missing and not dry_run and not explain:
         raise click.ClickException("--allow-missing can only be used with --dry-run or --explain")
 
-    # Check that a pipeline was discovered
+    # A pipeline with no stage runs nothing: refused in text mode, while in JSON mode the run and
+    # its dry run each report that empty run
     pipeline = cli_decorators.get_pipeline_from_context()
-    has_stages = pipeline is not None and bool(pipeline.list_stages())
-    if not has_stages and not dry_run and not as_json:
+    if not as_json and (pipeline is None or not pipeline.list_stages()):
         raise click.ClickException("No pipeline found (pipeline.py)")
+    # A missing pipeline is refused before the run and its predictions part, in JSON mode too
+    cli_helpers.get_pipeline()
 
-    # The remotes the run reads rows from and pushes to, resolved once, before any stage: a
-    # one-shot run takes both, --dry-run and --explain the one they walk, and a --watch, --serve
-    # or --tui session neither, with --dry-run or --explain too (`repro_remote_refs`)
+    # The remotes the run reads rows from and pushes to, resolved once, before any stage, as
+    # --dry-run and --explain resolve them too (they walk the first and push to neither); a
+    # --watch, --serve or --tui session takes neither (`repro_remote_refs`)
     run_cache_remote, push_remote = cli_helpers.repro_remote_refs(
         remote_run_cache,
         push,

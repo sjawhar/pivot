@@ -473,11 +473,11 @@ def validate_display_mode(tui_flag: bool, as_json: bool) -> None:
 def resolve_on_error(fail_fast: bool, keep_going: bool) -> OnError:
     """Resolve --fail-fast / --keep-going flags to OnError enum.
 
-    Validates mutual exclusion and returns the appropriate enum value.
+    Validates mutual exclusion, a usage error (exit 2), and returns the appropriate enum value.
     Default (neither flag) is fail-fast.
     """
     if fail_fast and keep_going:
-        raise click.ClickException("--fail-fast and --keep-going are mutually exclusive")
+        raise click.UsageError("--fail-fast and --keep-going are mutually exclusive")
     return OnError.KEEP_GOING if keep_going else OnError.FAIL
 
 

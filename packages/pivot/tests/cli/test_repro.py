@@ -1944,15 +1944,17 @@ def test_repro_does_not_have_single_stage_option(
 def test_repro_empty_pipeline_shows_message(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
-    """repro with no stages shows appropriate message."""
+    """repro with no stages refuses before anything runs, and its dry run refuses the same
+    way."""
     with isolated_pivot_dir(runner, tmp_path):
         pathlib.Path("pipeline.py").write_text(_EMPTY_PIPELINE)
 
-        result = runner.invoke(cli.cli, ["repro", "--dry-run"])
+        ran = runner.invoke(cli.cli, ["repro"])
+        predicted = runner.invoke(cli.cli, ["repro", "--dry-run"])
 
-        # Should show "no stages" message or succeed with empty output
-        assert result.exit_code == 0, result.output
-        assert "No stages to run" in result.output
+    assert ran.exit_code == 1, ran.output
+    assert "Error:" in ran.stderr, ran.output
+    assert (predicted.exit_code, predicted.stderr) == (ran.exit_code, ran.stderr)
 
 
 # =============================================================================

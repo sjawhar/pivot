@@ -10,12 +10,13 @@ producer a run must find current. The engine keeps what its running or latest ru
 failed (``Engine.expansion_keys``, ``Engine.expansion_failure``).
 
 ``explain`` walks the same predictions as status in a worker thread, while run starts and
-expansions wait (``Engine.reading_registry``). It names each template or instance not expanded
-what ``pivot.api.stage_decisions`` names it, never from the record of a run that failed it: it
-expands it as ``pivot status`` expands it, on a copy of the registry that other readers never
-see (``compose.Pipeline.expansion_copy``), and explains it by its instances, or names it
-cannot run while that expansion refuses it, or waits for what that expansion says it waits
-for. An expanded template's summary of its instances carries no outcome of its own.
+expansions wait (``Engine.reading_registry``). It names each template and instance, expanded or
+not, what ``pivot.api.stage_decisions`` names it, never from the latest run's expansion or its
+record: it expands it as ``pivot status`` expands it, on a copy of the registry that other
+readers never see (``compose.Pipeline.expansion_copy``), and explains it by its instances, or
+names it cannot run while that expansion refuses it, or waits for what that expansion says it
+waits for, or refuses an instance that expansion does not add as ``stage_decisions`` refuses
+it. An expanded template's summary of its instances carries no outcome of its own.
 """
 
 from __future__ import annotations
@@ -70,52 +71,39 @@ def stage_info(engine: Engine, pipeline: PipelineLike, stage: str) -> RegistrySt
 
 async def explain(engine: Engine, pipeline: PipelineLike, stage: str) -> StageExplanation:
     """Why ``stage`` would run in a run of the serving session, as ``pivot status --explain``
-    says it with that session's remote (``_session_remote``). An expanded template is explained
-    by the instances it expanded into; a template not expanded, or an instance its template has
-    not added, with the outcome ``stage_decisions`` names it (``_explain_not_expanded``).
+    says it with that session's remote (``_session_remote``). A template or an instance of one
+    is decided on a fresh expansion, as ``stage_decisions`` decides it (``_explain_mapped``).
 
     Raises:
-        ValueError: ``stage`` names no stage, template or instance (``_not_expanded_reason``),
-            or an instance whose key the expansion finds no file for; params.yaml cannot be
-            loaded; or a pipeline that is no ``compose.Pipeline`` cannot copy its registry to
-            expand a template not expanded.
+        ValueError: ``stage`` names no stage, template or instance; an instance whose key the
+            expansion finds no file for; params.yaml cannot be loaded; or a pipeline that is no
+            ``compose.Pipeline`` cannot copy its registry to expand a template.
     """
-    stages = list[str]()
-    with contextlib.suppress(KeyError):
-        _ = pipeline.get_stage(stage)
-        stages = [stage]
-    if not stages and stage in pipeline.list_templates():
-        stages = pipeline.instances_of(stage)
-    if not stages:
-        return await _explain_not_expanded(engine, pipeline, stage)
-    async with engine.reading_registry():
-        predictions = await anyio.to_thread.run_sync(
-            functools.partial(_walk_explanations, pipeline, stages, _session_remote(engine))
-        )
-    wanted = set(stages)
-    explanations = [exp for exp in predictions if exp["stage_name"] in wanted]
-    if stages == [stage]:
-        return explanations[0]
-    return _template_explanation(stage, explanations)
-
-
-async def _explain_not_expanded(
-    engine: Engine, pipeline: PipelineLike, stage: str
-) -> StageExplanation:
-    """The explanation of ``stage``, a template the registry holds no instance of, or an
-    instance its template has not added, with the outcome ``stage_decisions`` names it: decided
-    afresh on an expanded copy, as the serving session's next run expands it from the start,
-    never from the record of an earlier run that failed it."""
-    why = _not_expanded_reason(engine, pipeline, stage)
     templates = pipeline.list_templates()
     template = stage if stage in templates else registry_mod.template_of(stage, templates)
-    assert template is not None, "the not-expanded reason resolved the template"
+    if template is not None:
+        return await _explain_mapped(engine, pipeline, stage, template)
+    if stage not in pipeline.list_stages():
+        raise ValueError(f"Unknown stage: {stage}")
+    async with engine.reading_registry():
+        predictions = await anyio.to_thread.run_sync(
+            functools.partial(_walk_explanations, pipeline, [stage], _session_remote(engine))
+        )
+    return next(exp for exp in predictions if exp["stage_name"] == stage)
+
+
+async def _explain_mapped(
+    engine: Engine, pipeline: PipelineLike, stage: str, template: str
+) -> StageExplanation:
+    """The explanation of ``stage``, ``template`` or an instance of it, with the outcome
+    ``stage_decisions`` names it: decided afresh on an expanded copy, as the serving session's
+    next run expands it from the start, never from the latest run's expansion or record."""
     from pivot import compose
 
     if not isinstance(pipeline, compose.Pipeline):
         raise ValueError(
-            f"'{stage}' is not yet expanded: {why}; explaining it expands a copy of the "
-            + f"pipeline, which a {type(pipeline).__name__} cannot make"
+            f"Explaining '{stage}' expands a copy of the pipeline, which a "
+            + f"{type(pipeline).__name__} cannot make"
         )
     async with engine.reading_registry():
         return await anyio.to_thread.run_sync(

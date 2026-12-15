@@ -1235,10 +1235,10 @@ def test_explain_decides_the_instance_of_a_mapped_stage_expanded_since_the_run_t
 def test_a_run_waits_for_an_rpc_explain_reading_the_stages(
     set_project_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """RPC `explain` reads the registry in a worker thread. A run start removes every instance
-    (`reset_expansions`) and an expansion adds them (`expand_template`): the run makes neither
-    change until the explain has read the stages, so it explains the instance as the registry
-    held it."""
+    """RPC `explain` expands a copy of the registry and walks it in a worker thread. A run start
+    removes every instance (`reset_expansions`) and an expansion adds them (`expand_template`):
+    the run makes neither change to the session's registry until the explain has read the
+    stages, so it explains the instance as the current expansion decides it."""
     monkeypatch.chdir(set_project_root)
     (set_project_root / ".git").mkdir(exist_ok=True)
     (set_project_root / "data" / "raw").mkdir(parents=True)
@@ -1268,16 +1268,22 @@ def test_a_run_waits_for_an_rpc_explain_reading_the_stages(
         return explanations
 
     def _recorded(change: str, method: Callable[..., object]) -> Callable[..., object]:
-        def _record(*args: object) -> object:
-            changes.append((change, reading.is_set() and not read.is_set()))
-            arrived.set()
-            return method(*args)
+        # The copy the explain expands makes these changes too; only the session's count
+        def _record(self: compose.Pipeline, *args: object) -> object:
+            if self is pipeline:
+                changes.append((change, reading.is_set() and not read.is_set()))
+                arrived.set()
+            return method(self, *args)
 
         return _record
 
     monkeypatch.setattr(stage_queries, "_walk_explanations", _held_walk)
-    monkeypatch.setattr(pipeline, "reset_expansions", _recorded("reset", pipeline.reset_expansions))
-    monkeypatch.setattr(pipeline, "expand_template", _recorded("expand", pipeline.expand_template))
+    monkeypatch.setattr(
+        compose.Pipeline, "reset_expansions", _recorded("reset", compose.Pipeline.reset_expansions)
+    )
+    monkeypatch.setattr(
+        compose.Pipeline, "expand_template", _recorded("expand", compose.Pipeline.expand_template)
+    )
 
     async def _run() -> object:
         async with Engine(pipeline=pipeline) as eng:

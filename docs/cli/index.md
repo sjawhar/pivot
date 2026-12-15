@@ -295,7 +295,7 @@ pivot repro [STAGES...] [OPTIONS]
 | `--tui-log PATH` | Write TUI messages to JSONL file for monitoring |
 | `--no-commit` | Run stages without writing locks or cache. For each stage it runs or restores from the run cache, StateDB keeps a record of what the stage ran, on which inputs, and wrote (with the `*.pvt` files it wrote), which `pivot commit` reads. A stage skipped because its lock is current gets no record of that run, and removes none: a record an earlier `--no-commit` run left still decides its commit, and with no record at all `pivot commit` records what is on disk without checking its inputs. File hashes are still saved |
 | `--resources NAME=CAPACITY` | Override a scheduler resource capacity; may be repeated |
-| `--fail-fast` | Stop on first failure (default) |
+| `--fail-fast` | Stop on first failure (default). Refused (exit 2) with `--keep-going`, except with `--explain`, which takes both |
 | `--keep-going` / `-k` | Continue running stages after failures. Skip only the stages downstream of a failed stage. With `--all`, a missing input file does not stop the other stages. Pivot excludes each stage that reads the file, and every stage downstream of it. A `Skipping:` line names each stage that reads the file, and the file. With `--watch`, a missing tracked file (`.pvt`) still stops the run. Without `--watch`, an excluded named target makes the command exit 1 after the other targets run. Without `--watch`, `--dry-run` and `--explain` exclude the same stages and targets as the run (`--explain` with `--fail-fast` too is not this mode). A missing tracked file that is, lies inside or holds a stage output still stops the run before any stage runs. If that output belongs to an instance of a mapped stage, that mapped stage fails instead and adds no instance. `--dry-run` shows a mapped stage that the run fails this way, or for any other refusal of its expansion (such as an incremental output not in the cache), as one row that would not run (`would_run: false`), with the run's reason, and each mapped stage mapped over its instances, directly or through other mapped stages, which the run blocks (`WILL BE BLOCKED` in `--explain`), as one row that would not run, naming it. A mapped stage whose producer the run runs, also one that `pivot pull` would restore, is shown as not yet expanded instead, waiting on that producer, with none of its instances: the run never pulls, so it runs that producer first. |
 | `--serve` | Start RPC server for agent control (requires --watch) |
 | `--allow-uncached-incremental` | Allow running stages with incremental output files not in cache |
@@ -354,7 +354,7 @@ pivot run STAGES... [OPTIONS]
 | `--tui-log PATH` | Write TUI messages to JSONL file for monitoring |
 | `--no-commit` | Run stages without writing locks or cache. For each stage it runs or restores from the run cache, StateDB keeps a record of what the stage ran, on which inputs, and wrote (with the `*.pvt` files it wrote), which `pivot commit` reads. A stage skipped because its lock is current gets no record of that run, and removes none: a record an earlier `--no-commit` run left still decides its commit, and with no record at all `pivot commit` records what is on disk without checking its inputs. File hashes are still saved |
 | `--resources NAME=CAPACITY` | Override a scheduler resource capacity; may be repeated |
-| `--fail-fast` | Stop on first failure |
+| `--fail-fast` | Stop on first failure. Refused (exit 2) with `--keep-going` |
 | `--keep-going` / `-k` | Continue running stages after failures |
 | `--allow-uncached-incremental` | Allow running stages with incremental output files not in cache |
 | `--checkout-missing` | Restore tracked files from cache before running. `--dry-run` and `--explain` restore nothing and decide each stage as if each tracked file that the restore brings back were present, as for `pivot repro` |
@@ -1727,7 +1727,7 @@ pivot config unset default_remote
 | `remote.retries` | Transfer retry count | `10` |
 | `remote.connect_timeout` | Connection timeout (seconds) | `30` |
 | `remote.run_cache` | Read run-cache rows from the default remote (`pivot repro`, `status`, `pull`) and send them (`pivot push`) when a command is given neither `--remote-run-cache` nor `--no-remote-run-cache`; `pivot push` and `pivot pull` read and send them on the remote `-r NAME` names when given one. Does not apply with `--watch`, `--serve` or `--tui`, which say so on stderr | `false` |
-| `remote.push_on_repro` | `pivot repro` pushes each stage's objects and run-cache row to the default remote as it finishes, when given neither `--push` nor `--no-push`; with `--dry-run` or `--explain` it pushes nothing and says so, and it does not apply with `--watch`, `--serve` or `--tui` | `false` |
+| `remote.push_on_repro` | `pivot repro` pushes each stage's objects and run-cache row to the default remote as it finishes, when given neither `--push` nor `--no-push`; `--dry-run` and `--explain` open that remote as the run does, and refuse one they cannot open as the run refuses it, then push nothing and say so; it does not apply with `--watch`, `--serve` or `--tui` | `false` |
 | `watch.debounce` | Watch debounce (milliseconds) | `300` |
 | `display.precision` | Float display precision | `5` |
 | `diff.max_rows` | Max rows for diff | `10000` |
