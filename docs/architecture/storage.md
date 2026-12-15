@@ -112,13 +112,13 @@ Every command that hashes, commits or restores a workspace file saves its hash, 
 ## `.pvt` discovery
 
 `track.discover_pvt_files` walks the whole project as `os.walk` does and reads every `.pvt` it
-finds. The repro/run pre-flight (`executor/core.py` `verify_tracked_files`) records a memo: for
-each directory that changed at least 2 s before the walk, its subdirectory and `.pvt` names under
-its stamp (`st_dev`, `st_ino`, `st_mtime_ns`, `st_ctime_ns`). A later walk still stats each
-directory and lists only those whose stamp changed, or changed in the last 2 s. A stamp whose
-mtime and ctime are both whole seconds, or whose time does not fit signed 64-bit nanoseconds, is
-never trusted. The memo is used only where `storage/mounts.py` allows it: ext2/3/4, XFS, Btrfs,
-F2FS, ZFS, and tmpfs mounted with `inode64`.
+finds. The repro/run pre-flight (`executor/core.py` `verify_tracked_files` with `writes`) records
+a memo: for each directory that changed at least 2 s before the walk, its subdirectory and `.pvt`
+names under its stamp (`st_dev`, `st_ino`, `st_mtime_ns`, `st_ctime_ns`). A later walk still
+stats each directory and lists only those whose stamp changed, or changed in the last 2 s. A
+stamp whose mtime and ctime are both whole seconds, or whose time does not fit signed 64-bit
+nanoseconds, is never trusted. The memo is used only where `storage/mounts.py` allows it:
+ext2/3/4, XFS, Btrfs, F2FS, ZFS, and tmpfs mounted with `inode64`.
 
 - Only the pre-flight writes the memo, through its descriptor under an `flock`, emptying it
   first: a walk that reads it meanwhile sees a prefix, which never parses. Every other caller only
@@ -315,9 +315,18 @@ a worker never pays to import the collector.
   `checkout` and `pull`, `restore_outputs_to_hashes(register=…)` for a skipped stage, and
   `verify_tracked_files` for `--checkout-missing`. A restore inside a unit registers nothing more:
   a nested unit could wait on a collection that waits on the outer one.
-- Where a registration fails with `EROFS`, the process makes no link into that cache
-  (`cache.refuse_links_from`); a restore copies instead, or refuses when copy is not a checkout
-  mode (`cache.refuse_unregistered_link`).
+- The registration writes in three directories, which `naming.registration_targets` lists once:
+  the register root (the naming lock files), the register (`projects/`) and the mount records
+  (`mounts/`). Where a registration write there fails with `EROFS`, the process makes no link
+  into that cache (`cache.refuse_links_from`); a restore copies instead, or refuses when copy is
+  not a checkout mode (`cache.refuse_unregistered_link`). A prediction, which writes nothing,
+  foresees each write as the registration decides it (`naming._foreseen_registration`): a
+  target on a filesystem mounted read-only (`ST_RDONLY`) refuses the links
+  (`naming.register_refuses_links`), and a target directory this user cannot write in and
+  search, or something other than a directory where one is made, refuses with the run's error
+  (`naming.check_use`), and so does a lock or entry file that this user cannot open or that is
+  not a file. A full disk, an I/O error and a change between the read and the write only the
+  write tells.
 - A collection reads the register with `gc.read_register` and checks every other cache a project
   lists with `gc._other_caches_reason`. It removes nothing through a path: `gc.store_snapshot`
   holds each store directory open, and `gc.execute_plan` removes through descriptors that

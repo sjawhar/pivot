@@ -27,7 +27,7 @@ import subprocess
 import time
 from typing import TYPE_CHECKING, NamedTuple, TypedDict, cast
 
-from pivot import config, display, exceptions, gc_guard
+from pivot import config, display, exceptions, gc_guard, project
 from pivot import state_dir as state_dir_mod
 from pivot.storage import cache
 from pivot.storage import mounts as mounts_mod
@@ -264,6 +264,43 @@ def control_paths(cache_root: pathlib.Path, layout: StoreLayout) -> tuple[pathli
         register / GC_LOCK,
         *lock_paths_in(register),
     )
+
+
+class RegistrationTargets(NamedTuple):
+    """The directories a registration in a cache (``register_use``) writes in, the one list of
+    them: a write there that meets a filesystem mounted read-only (``EROFS``) makes the
+    registration refuse this process's links into the cache (``cache.refuse_links_from``) and
+    lets the command go on, and a command that only plans a run foresees which of those writes
+    the registration makes (``register_refuses_links``)."""
+
+    locks: pathlib.Path
+    """The register root, where a naming unit opens the naming turnstile and lock."""
+    register: pathlib.Path
+    """The register, where ``register_project`` writes the cache id, each entry and its
+    nonce."""
+    mounts: pathlib.Path
+    """Where ``register_project`` records the mounts each view sees below the cache."""
+
+
+def registration_targets(layout: StoreLayout) -> RegistrationTargets:
+    """Where a registration in the cache whose layout is ``layout`` writes."""
+    root = layout.register_root
+    return RegistrationTargets(
+        locks=root, register=root / REGISTER_DIR, mounts=root / CACHE_MOUNTS_DIR
+    )
+
+
+def _on_read_only(path: pathlib.Path) -> bool:
+    """Whether ``path``, or the nearest directory above it that exists, where a write would
+    make it, lies on a filesystem mounted read-only here (``os.statvfs``'s ``ST_RDONLY``).
+    Raises the ``OSError`` of ``statvfs`` but "no such file"."""
+    while True:
+        try:
+            return bool(os.statvfs(path).f_flag & os.ST_RDONLY)
+        except FileNotFoundError:
+            if path.parent == path:
+                raise
+            path = path.parent
 
 
 def _mount_root(path: pathlib.Path) -> bool:
@@ -832,12 +869,13 @@ def _cache_mounts_path(root: pathlib.Path, view_key: str) -> pathlib.Path:
     return root / CACHE_MOUNTS_DIR / f"{view_key}.json"
 
 
-def _record_cache_mounts(
+def _cache_mounts_record(
     cache_dir: pathlib.Path, layout: StoreLayout, points: frozenset[str] | None
-) -> None:
-    """Record, for this view, the mount points a read of the cache's register depends
-    on: those below the cache root, or, when the register follows a linked object store, those
-    below that register and that store (every root of the store records the same)."""
+) -> tuple[pathlib.Path, dict[str, object]]:
+    """This view's record of the mount points a read of the cache's register depends on, and
+    where it lives: those below the cache root, or, when the register follows a linked object
+    store, those below that register and that store (every root of the store records the
+    same)."""
     host, machine, mount_ns = this_view()
     path = _cache_mounts_path(layout.register_root, view_key_of(host, machine, mount_ns))
     if layout.linked_store is None or layout.unshared:
@@ -847,7 +885,14 @@ def _record_cache_mounts(
             mounts = [mount for mount in mounts if mount != real_cache]
     else:
         mounts = _mounts_under(points, [layout.register_root / REGISTER_DIR, layout.linked_store])
-    desired = {"host": host, "machine": machine, "mount_ns": mount_ns, "mounts": mounts}
+    return path, {"host": host, "machine": machine, "mount_ns": mount_ns, "mounts": mounts}
+
+
+def _record_cache_mounts(
+    cache_dir: pathlib.Path, layout: StoreLayout, points: frozenset[str] | None
+) -> None:
+    """Write this view's ``_cache_mounts_record`` where it is not current."""
+    path, desired = _cache_mounts_record(cache_dir, layout, points)
     if entry_from_file(path) != desired:
         path.parent.mkdir(exist_ok=True)
         _write_json(path, desired)
@@ -875,6 +920,32 @@ def _entry_is_current(path: pathlib.Path, fields: dict[str, object], *, now: flo
     if not isinstance(recorded, str) or recorded < _entry_timestamp(now - _ENTRY_REFRESH_SECONDS):
         return False
     return all(existing[key] == value for key, value in fields.items())
+
+
+def _entry_fields(
+    project_root: pathlib.Path,
+    state_dir: pathlib.Path,
+    project_id: str | None,
+    view: tuple[str, str, int | None],
+    points: frozenset[str] | None,
+) -> dict[str, object]:
+    """Everything a registration writes in the project's entry but its timestamp, for the view
+    ``view`` (``this_view``) and the mount points ``points``."""
+    host, machine, mount_ns = view
+    try:
+        mounts = _mounts_under(points, [project_root, state_dir])
+    except (OSError, ValueError) as e:
+        logger.debug("Cannot record mounts for %s: %s", project_root, e)
+        mounts = None
+    return {
+        "root": str(project_root),
+        "state_dir": str(state_dir),
+        "host": host,
+        "project_id": project_id,
+        "machine": machine,
+        "mount_ns": mount_ns,
+        "mounts": mounts,
+    }
 
 
 def register_project(
@@ -934,21 +1005,11 @@ def register_project(
     try:
         path = _entry_path(root, project_root, project_id or "", view_key)
         points = mount_points(table)
-        try:
-            mounts = _mounts_under(points, [project_root, state_dir])
-        except (OSError, ValueError) as e:
-            logger.debug("Cannot record mounts for %s: %s", project_root, e)
-            mounts = None
         now = time.time()
-        fields: dict[str, object] = {
-            "root": str(project_root),
-            "state_dir": str(state_dir),
-            "host": host,
-            "project_id": project_id,
-            "machine": machine,
-            "mount_ns": mount_ns,
-            "mounts": mounts,
-        }
+        fields = _entry_fields(
+            project_root, state_dir, project_id, (host, machine, mount_ns), points
+        )
+        mounts = cast("list[str] | None", fields["mounts"])
         path.parent.mkdir(exist_ok=True)
         if project_id is not None and state_fd is not None:
             # The nonce file first: an entry without one is refused, never read with a stale one.
@@ -1283,7 +1344,7 @@ def naming_unit(
             object store is the root of a mount of its own.
     """
     layout = require_shared_store(cache_dir)
-    ts_path, nm_path = lock_paths_in(layout.register_root)
+    ts_path, nm_path = lock_paths_in(registration_targets(layout).locks)
     try:
         config.make_dirs(cache_dir)
         ts_fd = cache.open_cache_lock(ts_path)
@@ -1357,35 +1418,251 @@ def check_use(cache_root: pathlib.Path) -> None:
     """The checks ``register_use`` makes before its first write, writing nothing: what each
     prediction of a run makes where the run registers (``engine.start``). A cache that does not
     exist is registered in by no one; any other refuses an object store that is the root of a
-    mount of its own (``require_shared_store``). Whether the registration refuses this process's
-    links, a register on a read-only filesystem, a restore reads for itself
-    (``register_refuses_links``). A register this user cannot write on a writable filesystem
-    only the write tells.
+    mount of its own (``require_shared_store``), and refuses where a write of the registration
+    fails as a read tells, with the run's refusal (``_foreseen_registration``). Whether the
+    registration refuses this process's links, a write of it that meets a read-only filesystem,
+    a restore reads for itself (``register_refuses_links``).
 
     Raises:
-        exceptions.CacheError: The object store is the root of a mount of its own.
+        exceptions.CacheError: The object store is the root of a mount of its own, or a write
+            of the registration fails as a read tells.
     """
-    if cache_root.is_dir():
-        require_shared_store(cache_root)
+    if not cache_root.is_dir():
+        return
+    layout = require_shared_store(cache_root)
+    error = _this_registration(cache_root, layout).error
+    if error is not None:
+        raise error
 
 
 def register_refuses_links(cache_root: pathlib.Path) -> bool:
-    """Whether a command's registration in the cache ``cache_root`` (``register_use``) refuses
-    this process's links into it, told without writing: the cache's register
-    (``register_root``) lies on a filesystem mounted read-only here (``os.statvfs``'s
-    ``ST_RDONLY``). There every write of a registration meets ``EROFS``, on which
-    ``naming_unit`` refuses the links (``cache.refuse_links_from``) and lets the command go on,
-    so a restore copies each object, or refuses to link without COPY among its checkout modes
-    (``cache.refused_link_modes``). A cache that does not exist is registered in by no one.
+    """Whether this project's registration in the cache ``cache_root`` (``register_use``)
+    refuses this process's links into it, told without writing: whether one of its writes in
+    the cache (``registration_targets``) meets a filesystem mounted read-only here
+    (``os.statvfs``'s ``ST_RDONLY``), where it refuses the links (``cache.refuse_links_from``)
+    and lets the command go on, so a restore copies each object, or refuses to link without COPY
+    among its checkout modes (``cache.refused_link_modes``). It decides each write as
+    ``naming_unit`` and ``register_project`` do (``_foreseen_registration``). A cache that does
+    not exist is registered in by no one.
 
-    A register this user cannot write on a writable filesystem is not one: the registration
-    then stops the command, in every mode, where it writes there (a new or old entry, or a
-    kernel that refuses even the removal of an absent file in such a directory), and passes
-    where it writes nothing. Only the write tells which, so the dry run of a restore
-    (``executor.core.find_missing_tracked_files``), which asks here, does not predict it."""
+    Raises:
+        OSError: ``statvfs`` of a target, but "no such file", as the run's plan meets it."""
     if not cache_root.is_dir():
         return False
-    return bool(os.statvfs(register_root(cache_root)).f_flag & os.ST_RDONLY)
+    return _this_registration(cache_root, store_layout(cache_root)).refuses_links
+
+
+class _Registration(NamedTuple):
+    """How a registration in a cache ends, foreseen from reads (``_foreseen_registration``):
+    whether it refuses this process's links, or the refusal it raises."""
+
+    refuses_links: bool
+    error: exceptions.CacheError | None
+
+
+def _this_registration(cache_dir: pathlib.Path, layout: StoreLayout) -> _Registration:
+    """``_foreseen_registration`` of this process's project."""
+    project_root = project.get_project_root()
+    return _foreseen_registration(
+        cache_dir, project_root, state_dir_mod.locate_state_dir(project_root), layout
+    )
+
+
+def _error(number: int, path: pathlib.Path) -> OSError:
+    return OSError(number, os.strerror(number), str(path))
+
+
+def _creation_problem(directory: pathlib.Path) -> OSError | None:
+    """The error a new entry in ``directory``, or below it, meets, as a read tells: a
+    filesystem mounted read-only, which the kernel answers first, or a nearest existing entry
+    at or above it that is not a directory this user can write in and search
+    (``state_dir.nearest_entry_problem``)."""
+    if _on_read_only(directory):
+        return _error(errno.EROFS, directory)
+    if state_dir_mod.nearest_entry_problem(directory) is not None:
+        return _error(errno.EACCES, directory)
+    return None
+
+
+def _made_problem(directory: pathlib.Path) -> OSError | None:
+    """The error ``directory.mkdir(exist_ok=True)`` meets, as a read tells: something other
+    than a directory there, symlinks followed, else the error of a new entry there."""
+    if os.path.isdir(directory):
+        return None
+    if os.path.lexists(directory):
+        return _error(errno.EEXIST, directory)
+    return _creation_problem(directory)
+
+
+def _opened_problem(path: pathlib.Path, *, follow: bool, needs: int) -> OSError | None:
+    """The error opening ``path`` to read and write, creating it, meets, as a read tells: with
+    ``follow``, through a symlink (``cache._open_cache_lock``), else refusing one
+    (``O_NOFOLLOW``, the nonce files); ``needs`` is the access an existing file must give this
+    user. A FIFO opened to read and write does not wait."""
+    if not os.path.lexists(path):
+        return _creation_problem(path.parent)
+    if not os.access(path.parent, os.X_OK):
+        return _error(errno.EACCES, path)
+    try:
+        mode = os.stat(path).st_mode if follow else os.lstat(path).st_mode
+    except OSError as error:
+        return error
+    if stat.S_ISLNK(mode):
+        return _error(errno.ELOOP, path)
+    if stat.S_ISDIR(mode):
+        return _error(errno.EISDIR, path)
+    if stat.S_ISSOCK(mode):
+        return _error(errno.ENXIO, path)
+    if stat.S_ISREG(mode) and _on_read_only(path):
+        return _error(errno.EROFS, path)
+    return None if os.access(path, needs) else _error(errno.EACCES, path)
+
+
+def _replaced_problem(path: pathlib.Path) -> OSError | None:
+    """The error an atomic replace of ``path`` meets, as a read tells: the new entry it stages
+    beside it, then its rename over a directory there."""
+    error = _creation_problem(path.parent)
+    if error is None and stat.S_ISDIR(_lstat_mode(path)):
+        return _error(errno.EISDIR, path)
+    return error
+
+
+def _lstat_mode(path: pathlib.Path) -> int:
+    try:
+        return os.lstat(path).st_mode
+    except FileNotFoundError:
+        return 0
+
+
+class _Ids(NamedTuple):
+    """``register_project``'s writes before its entry, as a read foresees them
+    (``_foreseen_ids``)."""
+
+    written: bool
+    """Whether its writes of the project id, the cache id, this view's nonce and its record of
+    the cache all succeed."""
+    project_id: str | None
+    """The project id, None where it is yet to be made or they fail."""
+    nonce: pathlib.Path | None
+    """This view's nonce file, where it exists to be opened."""
+
+
+def _foreseen_ids(
+    state_dir: pathlib.Path,
+    project_root: pathlib.Path,
+    root: pathlib.Path,
+    view_key: str,
+    cache_dir: pathlib.Path,
+) -> _Ids:
+    """``register_project``'s writes of the project id, the cache id, this view's nonce and its
+    record of the cache, as a read tells: the run passes over a failure of any of them, so an
+    error of a read here only means they fail. An id yet to be made is not known before its
+    write."""
+    failed = _Ids(written=False, project_id=None, nonce=None)
+    try:
+        database = state_dir / "state.lmdb"
+        try:
+            project_id: str | None = read_project_id(state_dir)
+        except FileNotFoundError:
+            if not state_dir.is_dir() or (_made_problem(database) or _creation_problem(database)):
+                return failed
+            legacy = project_root / ".pivot"
+            try:
+                project_id = read_project_id(legacy) if legacy != state_dir else None
+            except FileNotFoundError:
+                project_id = None
+        try:
+            cache_id: str | None = read_cache_id_at(root)
+        except FileNotFoundError:
+            register = root / REGISTER_DIR
+            if _made_problem(register) or _creation_problem(register):
+                return failed
+            cache_id = None
+        nonces = database / VIEW_NONCE_DIR
+        if os.path.lexists(nonces) and not os.path.isdir(nonces):
+            return failed
+        if cache_id is None:
+            if _creation_problem(nonces):
+                return failed
+            return _Ids(written=True, project_id=project_id, nonce=None)
+        nonce = _view_nonce_path(state_dir, view_key, cache_id)
+        if _opened_problem(nonce, follow=False, needs=os.R_OK | os.W_OK):
+            return failed
+        record = _cache_record_path(state_dir, view_key, cache_id)
+        if entry_from_file(record) != {"cache": os.path.abspath(cache_dir)} and (
+            _replaced_problem(record)
+        ):
+            return failed
+    except (OSError, ValueError):
+        return failed
+    return _Ids(written=True, project_id=project_id, nonce=nonce)
+
+
+def _rotation_problem(*nonces: pathlib.Path | None) -> OSError | None:
+    """The error ``_rotate_nonces`` meets writing at the start of each nonce file, in its order,
+    as a read tells: a FIFO cannot seek."""
+    for nonce in nonces:
+        if nonce is not None and stat.S_ISFIFO(_lstat_mode(nonce)):
+            return _error(errno.ESPIPE, nonce)
+    return None
+
+
+def _foreseen_registration(
+    cache_dir: pathlib.Path,
+    project_root: pathlib.Path,
+    state_dir: pathlib.Path,
+    layout: StoreLayout,
+) -> _Registration:
+    """How ``register_use``'s registration of the project in ``cache_dir`` ends, decided from
+    reads alone, in its order, as ``naming_unit`` and ``register_project`` decide each write:
+    the naming lock files, opened in the register root; then, in ``register_project``, the
+    writes in the state directory and of the cache id (``_foreseen_ids``), the register's
+    directory, the entry's nonce and the rotation of both nonces where those writes succeed, the
+    entry where it is not current (the one without an id where they fail), and this view's mount
+    record where it is not current. A write that meets a filesystem mounted read-only refuses the
+    links and lets the command go on; any other error a read foresees (a directory this user
+    cannot write in and search, something other than the file or directory a write makes or
+    opens there, a FIFO it seeks in) fails as
+    the run's write fails, with its refusal. What only the write tells (a full disk, an I/O
+    error, a change between this read and the write) is the run's alone; so is the entry's
+    path in a refusal where the project id is yet to be made."""
+    targets = registration_targets(layout)
+    root = layout.register_root
+    if _on_read_only(targets.locks):
+        return _Registration(refuses_links=True, error=None)
+    for lock in lock_paths_in(root):
+        error = _opened_problem(lock, follow=True, needs=os.R_OK)
+        if error is not None:
+            return _Registration(False, _unopenable_naming_lock(cache_dir, lock, error))
+    points = mount_points(mounts_mod.read_mount_table())
+    view = this_view()
+    view_key = view_key_of(*view)
+    ids = _foreseen_ids(state_dir, project_root, root, view_key, cache_dir)
+    ids_written, project_id = ids.written, ids.project_id
+    known_id = project_id if ids_written else None
+    entry = _entry_path(root, project_root, known_id or "", view_key)
+    error = _made_problem(targets.register)
+    if error is None and ids_written:
+        entry_nonce = entry_nonce_path(entry)
+        error = _opened_problem(entry_nonce, follow=False, needs=os.R_OK | os.W_OK)
+        error = error or _rotation_problem(ids.nonce, entry_nonce)
+    fields = _entry_fields(project_root, state_dir, known_id, view, points)
+    made_id = ids_written and project_id is None
+    if error is None and (made_id or not _entry_is_current(entry, fields, now=time.time())):
+        error = _replaced_problem(entry)
+    if error is None:
+        record, desired = _cache_mounts_record(cache_dir, layout, points)
+        if entry_from_file(record) != desired:
+            error = _made_problem(targets.mounts) or _replaced_problem(record)
+    if error is None and ids_written:
+        superseded = _entry_path(root, project_root, "", view_key)
+        if stat.S_ISDIR(_lstat_mode(superseded)):
+            error = _error(errno.EISDIR, superseded)
+    if error is None:
+        return _Registration(refuses_links=False, error=None)
+    if error.errno == errno.EROFS:
+        return _Registration(refuses_links=True, error=None)
+    return _Registration(False, _unrecorded_project(cache_dir, entry, error))
 
 
 def _unopenable_naming_lock(

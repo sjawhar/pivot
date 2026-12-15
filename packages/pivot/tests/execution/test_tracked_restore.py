@@ -19,7 +19,7 @@ from tests import helpers
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Callable, Generator
+    from collections.abc import Callable, Generator, Mapping
 
     import click.testing
     from pytest_mock import MockerFixture
@@ -47,6 +47,37 @@ def _failed(path: pathlib.Path) -> ownership.MissingTracked:
 
 # A --checkout-missing pre-flight that leaves nothing missing
 _NONE_MISSING = ownership.MissingTracked(paths=[], checkout_attempted=True)
+
+
+def _predicted(
+    root: pathlib.Path, *, tolerate_failed_restore: bool = True
+) -> executor_core.MissingTrackedFiles:
+    """The --checkout-missing pre-flight as each prediction of a run in leave-out mode makes it
+    (``writes`` off), with ``tolerate_failed_restore`` as that run passes it."""
+    return executor_core.verify_tracked_files(
+        root,
+        writes=False,
+        checkout_missing=True,
+        tolerate_missing=True,
+        outputs={},
+        tolerate_failed_restore=tolerate_failed_restore,
+    )
+
+
+def _restored(
+    root: pathlib.Path, outputs: Mapping[pathlib.Path, str] | None = None
+) -> ownership.MissingTracked:
+    """The tracked files still missing after the --checkout-missing pre-flight of a run in
+    leave-out mode, whose loaded stages write ``outputs`` (none by default)."""
+    return executor_core.verify_tracked_files(
+        root, writes=True, checkout_missing=True, tolerate_missing=True, outputs=outputs or {}
+    ).missing
+
+
+def _refused(root: pathlib.Path) -> executor_core.MissingTrackedFiles:
+    """The --checkout-missing pre-flight of a run outside leave-out mode, which stops on a
+    missing tracked file and on a restore that fails."""
+    return executor_core.verify_tracked_files(root, writes=True, checkout_missing=True)
 
 
 @contextlib.contextmanager
@@ -116,13 +147,11 @@ def test_a_lost_listing_leaves_its_directory_missing_in_leave_out_mode_and_stops
     )
 
     with _caught_warnings(caplog) as dry_run_warnings:
-        found = executor_core.find_missing_tracked_files(pipeline_dir, checkout_missing=True)
+        found = _predicted(pipeline_dir)
     with _caught_warnings(caplog) as run_warnings:
-        missing = executor_core.verify_tracked_files(
-            pipeline_dir, checkout_missing=True, tolerate_missing=True, outputs={}
-        )
+        missing = _restored(pipeline_dir)
     with pytest.raises(exceptions.ListingUnavailableError) as exc_info:
-        executor_core.verify_tracked_files(pipeline_dir, checkout_missing=True)
+        _refused(pipeline_dir)
 
     assert found == executor_core.MissingTrackedFiles(
         missing=_failed(images), restorable={}, restored={}
@@ -170,11 +199,9 @@ def test_any_other_corrupt_listing_stops_the_dry_run_as_it_stops_the_leave_out_r
 
     with _caught_warnings(caplog) as warnings:
         with pytest.raises(exceptions.CorruptListingError) as dry_run_error:
-            executor_core.find_missing_tracked_files(pipeline_dir, checkout_missing=True)
+            _predicted(pipeline_dir)
         with pytest.raises(exceptions.CorruptListingError) as run_error:
-            executor_core.verify_tracked_files(
-                pipeline_dir, checkout_missing=True, tolerate_missing=True, outputs={}
-            )
+            _restored(pipeline_dir)
 
     # Each is a CorruptListingError (``pytest.raises``), of any kind but the one a leave-out
     # restore tolerates
@@ -221,16 +248,14 @@ def test_an_unreadable_cached_listing_leaves_its_directory_missing_in_leave_out_
     locked.chmod(0)
     try:
         with _caught_warnings(caplog) as dry_run_warnings:
-            found = executor_core.find_missing_tracked_files(pipeline_dir, checkout_missing=True)
+            found = _predicted(pipeline_dir)
         with _caught_warnings(caplog) as run_warnings:
-            missing = executor_core.verify_tracked_files(
-                pipeline_dir, checkout_missing=True, tolerate_missing=True, outputs={}
-            )
+            missing = _restored(pipeline_dir)
         with pytest.raises((exceptions.ListingUnavailableError, PermissionError)) as exc_info:
-            executor_core.verify_tracked_files(pipeline_dir, checkout_missing=True)
+            _refused(pipeline_dir)
     finally:
         locked.chmod(mode)
-    readable = executor_core.find_missing_tracked_files(pipeline_dir, checkout_missing=True)
+    readable = _predicted(pipeline_dir)
 
     assert found == executor_core.MissingTrackedFiles(
         missing=_failed(images), restorable={}, restored={}
@@ -271,11 +296,9 @@ def test_a_failed_restore_over_an_output_is_named_as_failed_not_as_absent_from_t
 
     locked.chmod(0o555)
     try:
-        found = executor_core.find_missing_tracked_files(pipeline_dir, checkout_missing=True)
+        found = _predicted(pipeline_dir)
         with pytest.raises(exceptions.TrackedFileMissingError) as exc_info:
-            executor_core.verify_tracked_files(
-                pipeline_dir, checkout_missing=True, tolerate_missing=True, outputs=outputs
-            )
+            _restored(pipeline_dir, outputs)
     finally:
         locked.chmod(0o755)
     dry_run_refusal = ownership.tracked_output_refusal(found.missing, outputs, pipeline_dir)
@@ -335,20 +358,16 @@ def test_a_restore_that_cannot_write_leaves_its_path_missing_in_leave_out_mode_o
     locked.chmod(0o555)
     try:
         with _caught_warnings(caplog) as dry_run_warnings:
-            found = executor_core.find_missing_tracked_files(pipeline_dir, checkout_missing=True)
+            found = _predicted(pipeline_dir)
         with _caught_warnings(caplog) as run_warnings:
-            missing = executor_core.verify_tracked_files(
-                pipeline_dir, checkout_missing=True, tolerate_missing=True, outputs={}
-            )
+            missing = _restored(pipeline_dir)
         with pytest.raises(exceptions.CacheError) as predicted:
-            executor_core.find_missing_tracked_files(
-                pipeline_dir, checkout_missing=True, tolerate_failed_restore=False
-            )
+            _predicted(pipeline_dir, tolerate_failed_restore=False)
         with pytest.raises(exceptions.CacheError) as refused:
-            executor_core.verify_tracked_files(pipeline_dir, checkout_missing=True)
+            _refused(pipeline_dir)
     finally:
         locked.chmod(0o755)
-    writable = executor_core.find_missing_tracked_files(pipeline_dir, checkout_missing=True)
+    writable = _predicted(pipeline_dir)
 
     assert found == executor_core.MissingTrackedFiles(
         missing=_failed(data_file), restorable={}, restored={}
@@ -362,12 +381,7 @@ def test_a_restore_that_cannot_write_leaves_its_path_missing_in_leave_out_mode_o
     )
     assert not data_file.exists()
     assert list(writable.restorable) == [str(data_file)]
-    assert (
-        executor_core.verify_tracked_files(
-            pipeline_dir, checkout_missing=True, tolerate_missing=True, outputs={}
-        )
-        == _NONE_MISSING
-    )
+    assert _restored(pipeline_dir) == _NONE_MISSING
     assert data_file.read_text() == "cached data"
 
 
@@ -411,16 +425,14 @@ def test_a_restore_that_cannot_read_its_cache_object_leaves_its_path_missing_in_
     locked.chmod(0)
     try:
         with _caught_warnings(caplog) as dry_run_warnings:
-            found = executor_core.find_missing_tracked_files(pipeline_dir, checkout_missing=True)
+            found = _predicted(pipeline_dir)
         with _caught_warnings(caplog) as run_warnings:
-            missing = executor_core.verify_tracked_files(
-                pipeline_dir, checkout_missing=True, tolerate_missing=True, outputs={}
-            )
+            missing = _restored(pipeline_dir)
         with pytest.raises(PermissionError):
-            executor_core.verify_tracked_files(pipeline_dir, checkout_missing=True)
+            _refused(pipeline_dir)
     finally:
         locked.chmod(mode)
-    readable = executor_core.find_missing_tracked_files(pipeline_dir, checkout_missing=True)
+    readable = _predicted(pipeline_dir)
 
     assert found == executor_core.MissingTrackedFiles(
         missing=_failed(data_path), restorable={}, restored={}
@@ -435,12 +447,7 @@ def test_a_restore_that_cannot_read_its_cache_object_leaves_its_path_missing_in_
     ), run_warnings
     assert not data_path.exists()
     assert list(readable.restorable) == [str(data_path)]
-    assert (
-        executor_core.verify_tracked_files(
-            pipeline_dir, checkout_missing=True, tolerate_missing=True, outputs={}
-        )
-        == _NONE_MISSING
-    )
+    assert _restored(pipeline_dir) == _NONE_MISSING
     assert data_path.exists()
 
 
@@ -483,15 +490,13 @@ def test_a_link_only_restore_refuses_an_unreadable_object_before_opening_it(
             _caught_warnings(caplog) as dry_run_warnings,
             pytest.raises(exceptions.CacheModeCollisionError) as dry_run_error,
         ):
-            executor_core.find_missing_tracked_files(pipeline_dir, checkout_missing=True)
+            _predicted(pipeline_dir)
         assert not os.path.lexists(data_path)
         with (
             _caught_warnings(caplog) as run_warnings,
             pytest.raises(exceptions.CacheModeCollisionError) as run_error,
         ):
-            executor_core.verify_tracked_files(
-                pipeline_dir, checkout_missing=True, tolerate_missing=True, outputs={}
-            )
+            _restored(pipeline_dir)
     finally:
         cache_object.chmod(mode)
 
@@ -556,11 +561,9 @@ def test_a_link_only_restore_loses_its_file_object_between_the_predictions_passe
     )
 
     with _caught_warnings(caplog) as dry_run_warnings, _helper_put_back(cache_object):
-        found = executor_core.find_missing_tracked_files(pipeline_dir, checkout_missing=True)
+        found = _predicted(pipeline_dir)
     with _caught_warnings(caplog) as run_warnings:
-        missing = executor_core.verify_tracked_files(
-            pipeline_dir, checkout_missing=True, tolerate_missing=True, outputs={}
-        )
+        missing = _restored(pipeline_dir)
 
     expected = ownership.MissingTracked(paths=[str(data_path)], checkout_attempted=True)
     assert found == executor_core.MissingTrackedFiles(missing=expected, restorable={}, restored={})
@@ -610,15 +613,11 @@ def test_a_link_only_restore_loses_its_first_member_before_a_later_collision(
     try:
         with _caught_warnings(caplog) as dry_run_warnings, _helper_put_back(first_object):
             try:
-                found = executor_core.find_missing_tracked_files(
-                    pipeline_dir, checkout_missing=True
-                )
+                found = _predicted(pipeline_dir)
             except exceptions.CacheModeCollisionError as error:
                 found = error
         with _caught_warnings(caplog) as run_warnings:
-            missing = executor_core.verify_tracked_files(
-                pipeline_dir, checkout_missing=True, tolerate_missing=True, outputs={}
-            )
+            missing = _restored(pipeline_dir)
     finally:
         later_object.chmod(mode)
 
@@ -668,6 +667,7 @@ def test_a_cache_object_swapped_for_a_fifo_or_a_device_fails_the_predicted_resto
                 record,
                 cache_root,
                 config.get_checkout_mode_order(),
+                state_dir=pipeline_dir / ".pivot",
                 links_refused=False,
             ),
             lambda: helpers.free_fifo(cache_object),
@@ -713,20 +713,15 @@ def test_an_entry_the_restore_does_not_replace_leaves_its_path_missing_in_leave_
 
     with _caught_warnings(caplog) as dry_run_warnings:
         found = helpers.call_without_waiting(
-            lambda: executor_core.find_missing_tracked_files(pipeline_dir, checkout_missing=True),
-            lambda: helpers.free_fifo(data_path),
+            lambda: _predicted(pipeline_dir), lambda: helpers.free_fifo(data_path)
         )
     with _caught_warnings(caplog) as run_warnings:
         missing = helpers.call_without_waiting(
-            lambda: executor_core.verify_tracked_files(
-                pipeline_dir, checkout_missing=True, tolerate_missing=True, outputs={}
-            ),
-            lambda: helpers.free_fifo(data_path),
+            lambda: _restored(pipeline_dir), lambda: helpers.free_fifo(data_path)
         )
     left = stat.S_IFMT(os.lstat(data_path).st_mode)
     restored = helpers.call_without_waiting(
-        lambda: executor_core.verify_tracked_files(pipeline_dir, checkout_missing=True),
-        lambda: helpers.free_fifo(data_path),
+        lambda: _refused(pipeline_dir).missing, lambda: helpers.free_fifo(data_path)
     )
 
     assert found == executor_core.MissingTrackedFiles(

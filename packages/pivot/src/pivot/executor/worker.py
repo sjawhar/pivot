@@ -79,7 +79,7 @@ from pivot import (
     types,
 )
 from pivot import state_dir as state_dir_mod
-from pivot.storage import artifact_lock, cache, listing, lock, naming, ownership, state
+from pivot.storage import artifact_lock, cache, listing, lock, naming, ownership, state, track
 from pivot.storage import store as store_mod
 from pivot.types import (
     DeferredWrites,
@@ -1992,6 +1992,61 @@ def hash_output(
     return cache.hash_file_record(path, state_db, pending=pending), None
 
 
+UNREADABLE_ERRORS = (OSError, exceptions.UnreadableLinkError)
+"""What a read of a path that is there raises where it cannot be read, once ``FileNotFoundError``
+(nothing is there) is caught first: a dependency is then unreadable (``hash_dependencies``), and
+a tracked path is left to the stages that read it (``hash_tracked``)."""
+
+
+def unreadable_dependency(key: str, error: OSError | exceptions.UnreadableLinkError) -> str:
+    """How a stage's reason names its dependency ``key`` that cannot be read (``error``): with why
+    where that is known, a directory where a file is read (``key (a directory, not a file)``), a
+    FIFO, a socket or a device, which is never opened, by the rule
+    ``storage.regular_file.open_regular_file`` states (``exceptions.NotAFileError``: ``key (a
+    FIFO, not a file)``), a symlink in a directory input that cannot be classified
+    (``exceptions.UnreadableLinkError``), or any other ``OSError`` (a permission error: ``key``)."""
+    match error:
+        case IsADirectoryError():
+            # One file of a directory output names a directory the producer wrote there
+            return f"{key} (a directory, not a file)"
+        case exceptions.NotAFileError():
+            return f"{key} ({error.kind}, not a file)"
+        case exceptions.UnreadableLinkError():
+            return f"{key} ({error})"
+        case _:
+            return key
+
+
+def hash_tracked(
+    path: pathlib.Path,
+    state_db: state.StateDB | None,
+    *,
+    cache_dir: pathlib.Path,
+    pending: list[tuple[pathlib.Path, os.stat_result, str]],
+) -> types.HashAndBit:
+    """The hash and executable bit of the tracked path ``path``, which the run's pre-flight
+    (``executor.core.verify_tracked_files``) and `pivot status` compare with its ``.pvt``,
+    hashed as an output is (``hash_output``). A path is missing unless a regular file or a
+    directory stands there, symlinks followed (``track.present_kind``), so a FIFO or a socket
+    is never opened.
+
+    Raises:
+        FileNotFoundError: ``path`` is missing, or went while it was hashed.
+        OSError, exceptions.UnreadableLinkError: ``UNREADABLE_ERRORS``: ``path``, or a member of
+            it, cannot be read, which makes a stage that reads it ``cannot_run``
+            (``hash_dependencies``) and nothing else.
+    """
+    if track.present_kind(path) is None:
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
+    return types.hash_and_bit(hash_output(path, state_db, cache_dir=cache_dir, pending=pending)[0])
+
+
+def unreadable_tracked(data_path: str, error: OSError | exceptions.UnreadableLinkError) -> str:
+    """The warning that names the tracked path ``data_path``, which cannot be read (``error``,
+    one of ``UNREADABLE_ERRORS``)."""
+    return f"Tracked file '{data_path}' cannot be read: {exceptions.describe_error(error)}"
+
+
 def lock_output_paths(
     outs: list[types.ArtifactRef],
     store: store_mod.WorkspaceStore,
@@ -3375,11 +3430,7 @@ def hash_dependencies(
     files ``.pivotignore`` names wherever a stage's staleness is decided.
 
     A dependency that does not exist is missing. One that cannot be read is unreadable, named
-    with why where that is known: a directory where a file is read (``key (a directory, not a
-    file)``), a FIFO, a socket or a device, which is never opened, by the rule
-    ``storage.regular_file.open_regular_file`` states (``exceptions.NotAFileError``: ``key (a
-    FIFO, not a file)``), a symlink in a directory input that cannot be classified
-    (``exceptions.UnreadableLinkError``), or any other ``OSError`` (a permission error: ``key``).
+    as ``unreadable_dependency`` names it.
 
     With a read-only (or no) ``state_db``, the write-backs are the StateDB file-hash entries of
     every file read, a file of a directory dependency included, for the coordinator to save; a
@@ -3400,15 +3451,8 @@ def hash_dependencies(
             )
         except FileNotFoundError:
             missing.append(key)
-        except IsADirectoryError:
-            # One file of a directory output names a directory the producer wrote there
-            unreadable.append(f"{key} (a directory, not a file)")
-        except exceptions.NotAFileError as exc:
-            unreadable.append(f"{key} ({exc.kind}, not a file)")
-        except exceptions.UnreadableLinkError as exc:
-            unreadable.append(f"{key} ({exc})")
-        except OSError:
-            unreadable.append(key)
+        except UNREADABLE_ERRORS as exc:
+            unreadable.append(unreadable_dependency(key, exc))
     metrics.end("worker.hash_dependencies", _t)
     return hashes, missing, unreadable, cache.deferred_file_hash_entries(read)
 

@@ -518,6 +518,53 @@ def test_tracked_files_missing(set_project_root: pathlib.Path) -> None:
     assert results[0]["status"] == "missing"
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file whatever its mode")
+@pytest.mark.parametrize(
+    ("tracked", "unreadable", "other"),
+    [
+        pytest.param("data.txt", "data.txt", "data", id="file"),
+        pytest.param("data", "data/a.txt", "data.txt", id="directory_member"),
+    ],
+)
+def test_tracked_files_status_lists_an_unreadable_path_and_refuses_it_only_when_asked(
+    set_project_root: pathlib.Path,
+    caplog: pytest.LogCaptureFixture,
+    tracked: str,
+    unreadable: str,
+    other: str,
+) -> None:
+    """A tracked path that is present but that this user cannot read, changed since it was
+    tracked so that no saved hash serves it: the tracked section of `pivot status` lists it
+    unreadable and warns naming the path the read failed on, and goes on with the next one;
+    `pivot status --tracked-only` (``refuse_unreadable``) refuses with the read's own error."""
+    (set_project_root / ".git").mkdir(exist_ok=True)
+    (set_project_root / "data").mkdir()
+    (set_project_root / "data" / "a.txt").write_text("a")
+    (set_project_root / "data.txt").write_text("content")
+    _helper_write_tracked_directory(set_project_root, "data")
+    track.write_pvt_file(
+        set_project_root / "data.txt.pvt",
+        track.PvtData(
+            path="data.txt", hash=cache.hash_file(set_project_root / "data.txt")[0], size=7
+        ),
+    )
+    target = set_project_root / unreadable
+    target.write_text("changed")
+    target.chmod(0)
+
+    with caplog.at_level("WARNING"):
+        results = status.get_tracked_files_status(set_project_root)
+    with pytest.raises(PermissionError):
+        status.get_tracked_files_status(set_project_root, refuse_unreadable=True)
+
+    assert {entry["path"]: entry["status"] for entry in results} == {
+        tracked: TrackedFileStatus.UNREADABLE,
+        other: TrackedFileStatus.CLEAN,
+    }
+    warnings = [record.getMessage() for record in caplog.records if record.levelname == "WARNING"]
+    assert [message for message in warnings if str(target) in message] != [], warnings
+
+
 def test_tracked_files_empty(set_project_root: pathlib.Path) -> None:
     """Should return empty list when no tracked files."""
     (set_project_root / ".git").mkdir(exist_ok=True)
@@ -972,7 +1019,9 @@ def test_dry_run_keep_going_explains_each_read_of_a_restorable_path_as_after_the
     shutil.rmtree(raw / "outer" / "inner")
     (raw / "link").symlink_to("dir")
     (raw / "alias").symlink_to("inputs")
-    found = executor_core.find_missing_tracked_files(mock_discovery.root, checkout_missing=True)
+    found = executor_core.verify_tracked_files(
+        mock_discovery.root, writes=False, checkout_missing=True, tolerate_missing=True, outputs={}
+    )
     assert found.missing.paths == []
     assert list(found.restorable) == [
         str(raw / "dir" / "f.txt"),
@@ -1016,7 +1065,7 @@ def test_dry_run_keep_going_explains_each_read_of_a_restorable_path_as_after_the
 
     assert _helper_entries(mock_discovery.root) == before
     assert [path for path in found.restorable if os.path.lexists(path)] == []
-    executor_core.verify_tracked_files(mock_discovery.root, checkout_missing=True)
+    executor_core.verify_tracked_files(mock_discovery.root, writes=True, checkout_missing=True)
     assert [path for path in found.restorable if not os.path.lexists(path)] == []
     restored = _helper_decisions(mock_discovery)
     assert predicted == restored

@@ -298,10 +298,12 @@ def test_report_commands_give_an_unreadable_link_once(
 
 
 def test_tracked_directory_commands_refuse_an_unreadable_link(tmp_path: pathlib.Path) -> None:
-    """A tracked directory with the link: ``pivot track --force`` does not record the directory
-    without it, ``pivot status`` (with or without ``--tracked-only``) does not call it modified,
-    and ``pivot run`` and ``pivot repro`` stop before any stage runs. Each refuses naming the
-    link."""
+    """A tracked directory with the link, which no stage reads: ``pivot track --force`` does not
+    record the directory without it, and ``pivot status --tracked-only``, which reports on the
+    tracked paths alone, does not call it modified; each refuses naming the link. ``pivot
+    status``, ``pivot run`` and ``pivot repro`` refuse nothing, as a stage that read it would be
+    the only one that cannot run, and each warns once naming the link, as the predictions of the
+    run and of the repro do."""
     root = _helper_project(tmp_path)
     link = root / "raw" / "t0.txt"
     pvt = root / "raw.pvt"
@@ -310,9 +312,11 @@ def test_tracked_directory_commands_refuse_an_unreadable_link(tmp_path: pathlib.
 
     _helper_refused(_pivot(root, "track", "--force", "raw", env=env), link)
     _helper_refused(_pivot(root, "status", "--tracked-only", env=env), link)
-    _helper_refused(_pivot(root, "status", env=env), link)
-    _helper_refused(_pivot(root, "run", "p/big", env=env), link)
-    _helper_refused(_pivot(root, "repro", env=env), link)
+    status = _helper_reported(_pivot(root, "status", env=env), link, 0)
+    for command in (("run", "p/big"), ("repro",)):
+        _helper_reported(_pivot(root, *command, "--dry-run", env=env), link, 0)
+        _helper_reported(_pivot(root, *command, env=env), link, 0)
 
+    assert "raw" in status and "unreadable" in status, status
     assert pvt.read_bytes() == pvt_before
     assert link.is_symlink()

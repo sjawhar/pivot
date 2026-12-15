@@ -1481,17 +1481,15 @@ def test_tracked_keep_going_and_dry_run_keep_going_refuse_a_file_link_as_the_run
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root writes in a read-only directory")
-def test_tracked_keep_going_and_dry_run_keep_going_limit_a_cache_register_this_user_cannot_write(
+def test_tracked_keep_going_and_dry_run_keep_going_refuse_a_cache_register_this_user_cannot_write(
     runner: CliRunner, tmp_path: pathlib.Path
 ) -> None:
-    """R5's limit, pinned: data/raw/images is a missing tracked directory whose objects the cache
-    holds, but the cache's register (`projects/`) holds no entry for this project and is a
-    read-only directory on a writable filesystem. The run's registration must write an entry
-    there, cannot, and stops the run before any stage runs, restoring nothing. The dry run
-    writes nothing, so it cannot tell: whether a registration writes in the register, and
-    fails, only the write tells (a current entry, on a kernel that lets the removal of an absent
-    file pass in such a directory, needs no write). It lists dirs/scan as one the restore lets
-    run."""
+    """R5: data/raw/images is a missing tracked directory whose objects the cache holds, but the
+    cache's register (`projects/`) holds no entry for this project and is a read-only directory
+    on a writable filesystem. The run's registration must write the entry's nonce there, cannot,
+    and stops the run before any stage runs, restoring nothing. The dry run reads the same
+    directory where that write would go (`naming.check_use`) and refuses with the run's error,
+    listing no stage."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         _helper_tracked_images_project(runner, cwd)
         register = cwd / ".pivot" / "cache" / naming.REGISTER_DIR
@@ -1506,16 +1504,15 @@ def test_tracked_keep_going_and_dry_run_keep_going_limit_a_cache_register_this_u
         finally:
             register.chmod(0o755)
 
-        assert dry_run.exit_code == 0, dry_run.output
-        assert json.loads(dry_run.stdout)["stages"].keys() == {
-            "alpha/stage_a",
-            "dirs/scan",
-        }, dry_run.output
         assert ran.exit_code == 1, ran.output
-        assert "Error: Cannot record this project in the cache register at " in ran.stderr, (
-            ran.output
-        )
+        refusal = ran.stderr[ran.stderr.find("Error: ") :]
+        assert refusal.startswith(
+            f"Error: Cannot record this project in the cache register at {register}/"
+        ), ran.output
         assert helpers.completed_stages(ran.stdout) == {}, ran.output
+        assert dry_run.exit_code == 1, dry_run.output
+        assert dry_run.stderr[dry_run.stderr.find("Error: ") :] == refusal, dry_run.output
+        assert dry_run.stdout == "", dry_run.output
         assert not (cwd / "data" / "raw" / "images").exists()
 
 

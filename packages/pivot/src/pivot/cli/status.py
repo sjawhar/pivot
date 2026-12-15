@@ -241,7 +241,7 @@ def status(  # noqa: PLR0913 - one value per option
 
     # A stage's own .pvt member of its output, in any pipeline, is no tracked file or import
     skip = (
-        cli_helpers.own_member_skip(resolved_cache_dir / "files")
+        cli_helpers.own_member_skip(resolved_cache_dir / "files", claim_unreadable=True)
         if show_tracked or check_imports
         else None
     )
@@ -326,7 +326,11 @@ def status(  # noqa: PLR0913 - one value per option
 
         try:
             tracked_status = status_mod.get_tracked_files_status(
-                project_root, on_progress, skip=skip, warned=cli_helpers.warned_in_context()
+                project_root,
+                on_progress,
+                skip=skip,
+                warned=cli_helpers.warned_in_context(),
+                refuse_unreadable=tracked_only,
             )
         finally:
             if pbar is not None:
@@ -729,13 +733,15 @@ def _print_tracked_section(tracked_status: list[TrackedFileInfo], verbose: bool)
         return
 
     total = len(tracked_status)
-    clean = sum(1 for f in tracked_status if f["status"] == TrackedFileStatus.CLEAN)
-    modified = sum(1 for f in tracked_status if f["status"] == TrackedFileStatus.MODIFIED)
-    missing = total - clean - modified
+    counts = collections.Counter(f["status"] for f in tracked_status)
 
-    parts = [f"{clean} clean", f"{modified} modified"]
-    if missing > 0:
-        parts.append(f"{missing} missing")
+    parts = [
+        f"{counts[TrackedFileStatus.CLEAN]} clean",
+        f"{counts[TrackedFileStatus.MODIFIED]} modified",
+    ]
+    for kind in (TrackedFileStatus.MISSING, TrackedFileStatus.UNREADABLE):
+        if counts[kind] > 0:
+            parts.append(f"{counts[kind]} {kind}")
     click.echo(f"  {total} files: {', '.join(parts)}")
     click.echo()
 
@@ -751,7 +757,7 @@ def _print_tracked_section(tracked_status: list[TrackedFileInfo], verbose: bool)
                 icon = "\u2713"
             case TrackedFileStatus.MODIFIED:
                 icon = "\u26a0"
-            case _:
+            case TrackedFileStatus.MISSING | TrackedFileStatus.UNREADABLE:
                 icon = "\u2717"
         click.echo(f"  {icon} {display.escape_control(file['path']):<30} {file['status']}")
 

@@ -10,6 +10,7 @@ import os
 import pathlib
 import re
 import shutil
+import stat
 import tempfile
 import threading
 import urllib.parse
@@ -398,11 +399,21 @@ def _assert_unshown(proc: subprocess.CompletedProcess[str], refusal: str) -> Non
 
 
 def _copy_file(source: str, destination: str) -> None:
-    """Copy one file of a project, a named pipe as a new one: shutil refuses to read it."""
+    """Copy one file of a project, a named pipe as a new one (shutil refuses to read it), and a
+    file this user cannot read as one with its bytes and its mode."""
     if pathlib.Path(source).is_fifo():
         os.mkfifo(destination)
-    else:
+        return
+    mode = stat.S_IMODE(os.stat(source).st_mode)
+    if os.access(source, os.R_OK):
         shutil.copy2(source, destination)
+        return
+    os.chmod(source, mode | stat.S_IRUSR)
+    try:
+        shutil.copy2(source, destination)
+    finally:
+        os.chmod(source, mode)
+    os.chmod(destination, mode)
 
 
 def _exits_as_it_fails(ran: _Ran) -> None:
@@ -1426,16 +1437,50 @@ def test_dry_run_allow_missing_decides_a_missing_dependency_as_if_it_were_back(
     assert_agree(predicted, _run(root))
 
 
-def test_an_unreadable_dependency_is_cannot_run(tmp_path: pathlib.Path) -> None:
-    root = _project(tmp_path, "input")
+def _helper_fifo_in_place(root: pathlib.Path) -> None:
     raw = root / "data/raw/input.txt"
     raw.unlink()
     os.mkfifo(raw)
+
+
+def _helper_tracked_and_unreadable(root: pathlib.Path) -> None:
+    """data/raw/input.txt tracked, then rewritten, so no hash saved for it serves it, and made
+    unreadable to this user."""
+    helpers.ok(_cli(root, "track", "data/raw/input.txt"))
+    raw = root / "data/raw/input.txt"
+    raw.write_text("changed")
+    raw.chmod(0)
+
+
+@pytest.mark.parametrize(
+    ("make", "reason"),
+    [
+        pytest.param(
+            _helper_fifo_in_place,
+            "Unreadable deps: data/raw/input.txt (a FIFO, not a file)",
+            id="fifo",
+        ),
+        pytest.param(
+            _helper_tracked_and_unreadable,
+            "Unreadable deps: data/raw/input.txt",
+            id="tracked_file_this_user_cannot_read",
+            marks=pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-0 file"),
+        ),
+    ],
+)
+def test_an_unreadable_dependency_is_cannot_run(
+    tmp_path: pathlib.Path, make: Callable[[pathlib.Path], None], reason: str
+) -> None:
+    """A dependency this user cannot read, a tracked file among them, makes its stage
+    ``cannot_run`` on every surface: the run starts no stage and fails it, each prediction and
+    `pivot status` name it so, and no surface refuses the run for the tracked file's read."""
+    root = _project(tmp_path, "input")
+    make(root)
     predicted = _prediction(root)
     _outcome(predicted, {"test/read": "cannot_run"})
     for rows in predicted.values():
         assert rows["test/read"].run_key is None
-    _reason(predicted, "test/read", "Unreadable deps: data/raw/input.txt (a FIFO, not a file)")
+    _reason(predicted, "test/read", reason)
     ran = _run(root)
     assert_agree(predicted, ran)
     assert isinstance(ran, _Ran)

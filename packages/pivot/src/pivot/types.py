@@ -769,6 +769,9 @@ class TrackedFileStatus(enum.StrEnum):
     CLEAN = "clean"
     MODIFIED = "modified"
     MISSING = "missing"
+    # Present, but this user cannot read it or a member of it; a stage that reads it is
+    # ``cannot_run``
+    UNREADABLE = "unreadable"
 
 
 class ImportCheckStatus(enum.StrEnum):

@@ -384,9 +384,9 @@ def get_runnable_stages(
     such a file when a dependency is the file, lies inside it, or is an existing directory that
     holds it, and it gets one error per such file. ``restored_tracked`` maps each missing tracked
     path that a restore brings back to every path the restore creates inside it, as its parts
-    relative to that path (``executor.core.find_missing_tracked_files``, for a dry run with
-    ``--checkout-missing``): a missing dependency the restore creates, or that holds a path the
-    restore creates, counts as one that exists, as the run finds it after its restore
+    relative to that path (``executor.core.verify_tracked_files`` without ``writes``, for a dry
+    run with ``--checkout-missing``): a missing dependency the restore creates, or that holds a
+    path the restore creates, counts as one that exists, as the run finds it after its restore
     (``_restore_creates``), so a directory among them that holds a missing tracked file leaves
     its stage out too. ``RunnableStages.present`` holds the dependencies found on disk or
     created by the restore.

@@ -343,8 +343,8 @@ def present_kind(path: pathlib.Path) -> Literal["file", "directory"] | None:
     or looping symlink, a socket, a FIFO or a device.
 
     The one rule for whether a tracked path is present. The run's pre-flight
-    (``executor.core.verify_tracked_files``), each prediction's read of it
-    (``executor.core.find_missing_tracked_files``) and `pivot status`'s tracked files
+    (``executor.core.verify_tracked_files``), each prediction's read of it (the same function
+    without ``writes``) and `pivot status`'s tracked files
     (``status.get_tracked_files_status``) apply it, and the missing paths the first two find are
     the ones whose readers the run leaves out (``engine.graph.get_runnable_stages``), whatever
     else an existence test says of them. One ``stat`` decides, and an error of it other than "no

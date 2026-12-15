@@ -1,8 +1,8 @@
 """The restore of a missing tracked path from the local cache, and the dry run's prediction of it.
 
 The pre-flight's ``--checkout-missing`` restore (``executor.core.verify_tracked_files``) restores
-through ``restore_tracked``. The dry run in leave-out mode
-(``executor.core.find_missing_tracked_files``) asks ``check_tracked``, which writes nothing. Both
+through ``restore_tracked``. The dry run in leave-out mode (``executor.core.verify_tracked_files``
+without ``writes``) asks ``check_tracked``, which writes nothing. Both
 find an entry at the path that the restore in leave-out mode does not replace through one check,
 ``_occupied``, and what the restore links through one read, ``_source``. ``check_tracked``
 predicts the rest of the restore (how it checks each cache object out, which objects it reads,
@@ -177,13 +177,14 @@ def check_tracked(
     cache_root: pathlib.Path,
     checkout_modes: list[cache.CheckoutMode],
     *,
+    state_dir: pathlib.Path,
     links_refused: bool,
     tolerate_failed: bool = True,
 ) -> Check:
     """How ``restore_tracked`` ends for missing tracked path ``path``, restored from the cache
     ``cache_root``, told from reads alone: the restore's plan, which the run's restore follows
     before it writes (``executor.core.verify_tracked_files``) and each prediction of the run
-    reads (``executor.core.find_missing_tracked_files``). ``tolerate_failed`` is the run's
+    reads (the same function without ``writes``). ``tolerate_failed`` is the run's
     ``tolerate_failed_restore``: in leave-out mode a failure is ``Outcome.FAILED`` with the
     restore's warning; outside it, the restore raises where it fails, after it replaces any
     entry in the path's place.
@@ -225,9 +226,13 @@ def check_tracked(
     says: with COPY alone, opening each one, or, with no COPY among ``checkout_modes``, it
     refuses where it reaches a link (``_check_refusing``).
 
+    The restore holds a lock file of its own in ``state_dir/locks`` (``cache.restore_lock``),
+    which it makes there: where the nearest entry at or above that directory is not a directory
+    this user can write in and search, it fails as for the path itself (``_write_failure``).
+
     Without ``tolerate_failed``, each failure above raises instead, as the run's restore stops
     there: the ``OSError`` of the read that fails (``_failed``), the listing's own error, or,
-    where the restore cannot write the path, the refusal ``_write_failure`` gives.
+    where the restore cannot write the path or its lock, the refusal ``_write_failure`` gives.
 
     Raises:
         CacheError: With ``links_refused`` and no COPY among ``checkout_modes``, the refusal
@@ -245,6 +250,9 @@ def check_tracked(
     source = _source(path, track_data, cache_dir, tolerate_missing=tolerate_failed)
     if isinstance(source, Outcome):
         return Check(source, set())
+    failed = _write_failure(path, tolerate_failed=tolerate_failed, at=state_dir / "locks")
+    if failed is not None:
+        return failed
     modes = checkout_modes
     if links_refused:
         copied = cache.refused_link_modes(checkout_modes)
@@ -462,12 +470,14 @@ def _tree_start_failure(
     return _write_failure(path, tolerate_failed=tolerate_failed)
 
 
-def _write_failure(path: pathlib.Path, *, tolerate_failed: bool) -> Check | None:
-    """Where the restore of missing tracked path ``path`` cannot write in the directory that
-    holds it, as a read tells, else None. The nearest existing entry at or above that directory
-    must be a directory this process may write in and search
-    (``state_dir.nearest_entry_problem``), where the restore makes each missing directory on the
-    way and stages the path. The run tries no write there: in leave-out mode
+def _write_failure(
+    path: pathlib.Path, *, tolerate_failed: bool, at: pathlib.Path | None = None
+) -> Check | None:
+    """Where the restore of missing tracked path ``path`` cannot write in ``at``, the directory
+    that holds the path unless given (its lock's, ``check_tracked``), as a read tells, else
+    None. The nearest existing entry at or above ``at`` must be a directory this process may
+    write in and search (``state_dir.nearest_entry_problem``), where the restore makes each
+    missing directory on the way and writes. The run tries no write there: in leave-out mode
     (``tolerate_failed``) the restore fails, ``Outcome.FAILED`` with a warning naming that
     entry; outside it, the restore refuses. A write that fails after this read passed (a full
     disk, an I/O error, a change between the read and the write) only the write tells.
@@ -475,7 +485,7 @@ def _write_failure(path: pathlib.Path, *, tolerate_failed: bool) -> Check | None
     Raises:
         CacheError: Without ``tolerate_failed``, naming the path, the entry and why.
     """
-    problem = state_dir_mod.nearest_entry_problem(path.parent)
+    problem = state_dir_mod.nearest_entry_problem(path.parent if at is None else at)
     if problem is None:
         return None
     entry, why = problem

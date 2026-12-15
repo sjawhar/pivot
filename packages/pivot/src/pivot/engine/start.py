@@ -8,13 +8,11 @@ these refusals; status asks only whether a run of the same targets starts, so it
 removal of an orphan that run never reaches.
 
 The run passes ``writes``: it registers the project in the cache (``naming.register_use``) and
-restores the missing tracked files that ``--checkout-missing`` brings back
-(``executor.core.verify_tracked_files``, which plans each restore before it writes). A
-prediction passes the read-only versions of both (``naming.check_use``,
-``executor.core.find_missing_tracked_files``), which make every check the writing ones make
-before their first write. A failure only a write meets (a full disk, an I/O error, a change
-between a read and the write, a register this user cannot write on a writable filesystem) is
-the run's alone.
+restores the missing tracked files that ``--checkout-missing`` brings back. A prediction passes
+the read-only check of the registration (``naming.check_use``), which foresees each of its writes
+from reads, and the same tracked-file pass with its writes off
+(``executor.core.verify_tracked_files``). A failure only a write meets (a full disk, an I/O
+error, a change between a read and the write) is the run's alone.
 """
 
 from __future__ import annotations
@@ -23,7 +21,6 @@ import logging
 from typing import TYPE_CHECKING, NamedTuple
 
 from pivot import (
-    config,
     discovery,
     display,
     exceptions,
@@ -61,9 +58,9 @@ class Start(NamedTuple):
     """The plan a run starts with (``plan``). An empty ``execution_order`` runs nothing."""
 
     found: executor_core.MissingTrackedFiles
-    """The missing tracked files the run keeps going with, and, for a prediction, those the
-    ``--checkout-missing`` restore would bring back, which it decides as present. The run has
-    restored them already, so it lists none."""
+    """The missing tracked files the run keeps going with, and those the ``--checkout-missing``
+    restore brings back, with what it makes inside each: a prediction decides them as present,
+    and the run has restored them."""
     stages: dict[str, RegistryStageInfo]
     """The stages and mapped stages (templates) of the run's graph that it keeps."""
     left_out: dict[str, exceptions.DependencyNotFoundError]
@@ -133,10 +130,11 @@ def plan(  # noqa: C901, PLR0912, PLR0913, PLR0915 - the run's steps, in its ord
        ``naming.check_use``).
     3. The mapped targets: an instance target stands for its template, which adds that instance
        alone (``expansion.mapped_targets``).
-    4. The tracked files (``writes``: ``executor.core.verify_tracked_files``, restoring with
-       ``checkout_missing``; else ``executor.core.find_missing_tracked_files``, then
-       ``executor.core.tolerated_missing``), a missing one tolerated in leave-out mode and in a
-       run given targets, whose restore keeps stopping on a failure.
+    4. The tracked files (``executor.core.verify_tracked_files``, which restores with
+       ``checkout_missing`` and ``writes``), a missing one tolerated in leave-out mode and in a
+       run given targets, whose restore keeps stopping on a failure. A tracked path that cannot
+       be read is warned about and refuses nothing here: a stage that reads it is
+       ``cannot_run``.
     5. A warning for each tracked file saved inside a stage output before ``track`` refused that
        (``ownership.saved_input_warnings``).
     6. The missing inputs (``engine.graph.get_runnable_stages``): a run given targets stops on a
@@ -158,7 +156,7 @@ def plan(  # noqa: C901, PLR0912, PLR0913, PLR0915 - the run's steps, in its ord
     missing input or an edit where 6, 10 or 11 refuse (``StartInvalid``). ``awaiting_inputs``:
     the session replays a run that missing inputs stopped, so a target still missing one stays
     out, and ``on_inputs_met`` is called once 6 passes. Without ``warn`` (``pivot status``,
-    which asks only whether the run starts) neither 5 nor 6 warns.
+    which asks only whether the run starts) none of 4, 5 and 6 warns.
 
     Raises:
         StartInvalid: With ``watching``, where the session invalidates its pipeline.
@@ -176,11 +174,12 @@ def plan(  # noqa: C901, PLR0912, PLR0913, PLR0915 - the run's steps, in its ord
             raise
         raise StartInvalid(display.text_of(exc)) from exc
 
+    state_dir = state_dir_mod.locate_state_dir(project_root)
     if writes:
         # Register the project before any stage runs or restores. A stage that executes takes
         # its first naming unit at its commit, possibly hours later; a stage skipped with its
         # outputs in place takes none; and a peer's `pivot gc` reads only registered projects.
-        naming.register_use(cache_dir, project_root, state_dir_mod.locate_state_dir(project_root))
+        naming.register_use(cache_dir, project_root, state_dir)
     else:
         naming.check_use(cache_dir)
 
@@ -197,37 +196,28 @@ def plan(  # noqa: C901, PLR0912, PLR0913, PLR0915 - the run's steps, in its ord
     scoped = bool(stages) and not leave_out and not watching
     tolerate_missing = leave_out or scoped
     outputs = ownership.stage_output_paths(project_root, all_stages) if tolerate_missing else None
-    state_dir = config.get_state_dir()
-    skip = member_skip.own_member_skip(project_root, all_stages, state_dir, cache_dir / "files")
+    if writes:
+        state_dir_mod.ensure_state_dir(project_root)
+    skip = member_skip.own_member_skip(
+        project_root, all_stages, state_dir, cache_dir / "files", claim_unreadable=True
+    )
     found = executor_core.MissingTrackedFiles(
         missing=ownership.MissingTracked(paths=[], checkout_attempted=checkout_missing),
         restorable={},
         restored={},
     )
-    if writes and not allow_missing:
-        found = found._replace(
-            missing=executor_core.verify_tracked_files(
-                project_root,
-                checkout_missing=checkout_missing,
-                skip=skip,
-                tolerate_missing=tolerate_missing,
-                # A targeted run keeps the restore that stops on a failure and replaces a socket
-                # or FIFO in a tracked file's place, as outside leave-out mode
-                tolerate_failed_restore=leave_out,
-                outputs=outputs,
-            )
-        )
-    elif not allow_missing:
-        found = executor_core.find_missing_tracked_files(
+    if not allow_missing:
+        found = executor_core.verify_tracked_files(
             project_root,
-            skip=skip,
+            writes=writes,
             checkout_missing=checkout_missing,
+            skip=skip,
+            tolerate_missing=tolerate_missing,
+            # A targeted run keeps the restore that stops on a failure and replaces a socket
+            # or FIFO in a tracked file's place, as outside leave-out mode
             tolerate_failed_restore=leave_out,
-        )
-        found = found._replace(
-            missing=executor_core.tolerated_missing(
-                found.missing, project_root, tolerate_missing=tolerate_missing, outputs=outputs
-            )
+            outputs=outputs,
+            warn=warn,
         )
 
     # The bipartite graph: a template is a node of it, reading its source directory, until the

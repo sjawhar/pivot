@@ -625,7 +625,7 @@ def test_the_tracked_file_check_runs_with_its_state_database_on_a_read_only_file
     monkeypatch.setattr(project, "_project_root_cache", None)
     _helper_state_on_a_read_only_mount(monkeypatch, root)
 
-    executor_core.verify_tracked_files(root)
+    executor_core.verify_tracked_files(root, writes=True)
 
 
 @pytest.mark.parametrize("command", ["checkout", "get"])

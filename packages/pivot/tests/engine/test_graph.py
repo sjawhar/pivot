@@ -534,7 +534,9 @@ def _helper_missing_tracked(root: Path, *paths: str) -> list[str]:
     The directory holding each path exists, since it holds the .pvt."""
     for path in paths:
         helpers.track_without_data(root / path)
-    return executor_core.find_missing_tracked_files(root).missing.paths
+    return executor_core.verify_tracked_files(
+        root, writes=False, tolerate_missing=True, outputs={}
+    ).missing.paths
 
 
 def _helper_runnable(
@@ -889,7 +891,9 @@ def test_get_runnable_stages_reports_a_missing_tracked_file_a_fifo_stands_in_onc
     helpers.occupy(fifo, "fifo")
     (set_project_root / "data" / "alias").symlink_to("dir/x.csv")
     missing = helpers.call_without_waiting(
-        lambda: executor_core.find_missing_tracked_files(set_project_root).missing.paths,
+        lambda: executor_core.verify_tracked_files(
+            set_project_root, writes=False, tolerate_missing=True, outputs={}
+        ).missing.paths,
         lambda: helpers.free_fifo(fifo),
     )
     stages = {
