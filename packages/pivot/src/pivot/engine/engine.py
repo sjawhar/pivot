@@ -30,7 +30,6 @@ from pivot import (
     expansion,
     fingerprint,
     ignore,
-    incremental_checks,
     parameters,
     project,
     registry,
@@ -44,6 +43,7 @@ from pivot.config import io as config_io
 from pivot.engine import agent_rpc
 from pivot.engine import graph as engine_graph
 from pivot.engine import scheduler as engine_scheduler
+from pivot.engine import start as start_mod
 from pivot.engine import watch as engine_watch
 from pivot.engine import worker_pool as worker_pool_mod
 from pivot.engine.types import (
@@ -73,7 +73,7 @@ from pivot.engine.types import (
 from pivot.executor import core as executor_core
 from pivot.executor import settle, worker
 from pivot.remote import protocol, run_cache
-from pivot.storage import artifact_lock, lock, member_skip, naming, ownership
+from pivot.storage import artifact_lock, lock, ownership
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import (
@@ -105,11 +105,6 @@ _logger = logging.getLogger(__name__)
 # (``extra={"pivot_condition": (PIPELINE_ERROR_CONDITION, error)}``), so a TUI session can leave
 # out the records of an error a later reload fixed.
 PIPELINE_ERROR_CONDITION = "pipeline_error"
-
-# What a watch or serve session says when its pipeline's state directory moved under it.
-_RELOAD_THE_SESSION = (
-    "Save .pivot/config.yaml or pipeline.py to reload the pipeline, or start the session again"
-)
 
 # Process-lifetime sequence counter for OutputEvent.seq monotonicity across Engine instances
 _seq_counter = itertools.count(1)
@@ -510,20 +505,6 @@ def _split_project_writes(
         return writes, None
     stage_writes = writes.copy()
     return stage_writes, types.DeferredWrites(remote_hashes=stage_writes.pop("remote_hashes"))
-
-
-def _refuse_single_stage_templates(
-    stages: list[str], templates: dict[str, registry.MapTemplate]
-) -> None:
-    """Refuse a run of named stages only (``pivot run``) that names a template
-    (``expansion.single_stage_refusal``).
-
-    Raises:
-        PipelineConfigError: Naming the first template and the command that expands it.
-    """
-    for name in stages:
-        if name in templates:
-            raise expansion.single_stage_refusal(name, templates[name])
 
 
 def _read_map_keys(source: types.ArtifactIdentity, map_run: _MapRun) -> list[tuple[str, str]]:
@@ -2211,236 +2192,102 @@ class Engine:
         writes are applied, and the run waits for its pushes before it writes its history."""
         import datetime
 
-        from pivot import discovery
-        from pivot import exceptions as pivot_exceptions
-
         self._left_out_targets = dict[str, exceptions.DependencyNotFoundError]()
         self._push_outcomes = dict[str, run_cache.RowPush]()
-
-        # Its stages record their locks in the state directory the pipeline loaded with, and
-        # `pivot gc` reads the one `core.state_dir` names now: a run after the value, or a link
-        # it names, changed would write locks naming objects no collection keeps. A watch or
-        # serve session reloads when `.pivot/config.yaml` changes (`_reload_and_rerun`); a move
-        # no edit announced (a re-pointed link) makes it refuse every run until a reload (L3w).
-        # Any other run raises. Every run also refuses a pipeline whose workspace paths a cache in
-        # the project would hide (`discovery.refuse_cache_overlaps`): a pipeline a library caller
-        # built reaches the engine without discovery, which checks the pipelines it loads.
-        if self._watches_filesystem():
-            try:
-                discovery.require_current_state_dirs(
-                    self._require_pipeline(), remedy=_RELOAD_THE_SESSION
-                )
-                discovery.require_current_source_files(
-                    self._require_pipeline(), remedy=_RELOAD_THE_SESSION
-                )
-                discovery.refuse_cache_overlaps(
-                    self._require_pipeline(), project.get_project_root()
-                )
-            except pivot_exceptions.PipelineConfigError as exc:
-                await self._invalidate_pipeline([display.text_of(exc)])
-                return {}
-        else:
-            discovery.require_current_state_dirs(self._require_pipeline())
-            discovery.require_current_source_files(self._require_pipeline())
-            discovery.refuse_cache_overlaps(self._require_pipeline(), project.get_project_root())
 
         # Record start time for run history
         started_at = datetime.datetime.now(datetime.UTC).isoformat()
 
         if cache_dir is None:
             cache_dir = config.get_cache_dir()
-
         project_root = project.get_project_root()
         default_state_dir = config.get_state_dir()
-        # Register the project before any stage runs or restores. A stage that executes takes
-        # its first naming unit at its commit, possibly hours later; a stage skipped with its
-        # outputs in place takes none; and a peer's `pivot gc` reads only registered projects.
-        # One registration per run (about 1.4 ms of CPU); every worker registers the same
-        # identity, the project root and its configured state directory. A run started while a
-        # collection deletes waits for it here, once, before its first stage. A cache that does
-        # not exist yet holds nothing to collect, and the first commit's unit creates the cache
-        # and registers.
-        naming.register_use(cache_dir, project_root, state_dir_mod.locate_state_dir(project_root))
-
-        # Verify tracked files before building DAG: a stage's own .pvt member of its output is
-        # none, the loaded pipeline's by the registry and any other's by its lock or its
-        # --no-commit record. A tracked file it restores comes from the configured cache, and it
-        # registers there first: a library caller can run the engine with another `cache_dir`.
         pipeline = self._pipeline
         if pipeline is None:
-            raise pivot_exceptions.PipelineNotFoundError("No active pipeline registered.")
+            raise exceptions.PipelineNotFoundError("No active pipeline registered.")
         # Each run expands its templates afresh (Pipeline.map): no expansion, no key a run read
         # and no failed expansion is kept from a run to the next, so the stages are the
-        # pipeline's own until a producer is current.
-        # A run start removes every instance, so it waits for a thread reading the registry
+        # pipeline's own until a producer is current. The start removes every instance
+        # (``start.plan``), so it waits for a thread reading the registry
         await self._wait_for_registry_readers()
-        pipeline.reset_expansions()
         # Locks an earlier run in this record wrote are ordered by the run records again
         lock.clear_locks_written()
         self._expansion_keys.clear()
         self._expansion_failures.clear()
-        all_stages = self._get_all_stages()
-        templates = {name: pipeline.get_template(name) for name in pipeline.list_templates()}
-        # The run history records the targets as given, an instance's name among them
-        targets = list(stages) if stages else list[str]()
-        # A target naming an instance (a watch run's affected stage, or a name the user gave) is
-        # reached through its template, which then adds that instance alone, with its chain
-        wanted = dict[str, dict[str, set[str]]]()
-        if stages:
-            stages, wanted = expansion.mapped_targets(stages, templates)
-        # A run across all pipelines that keeps going past failures, outside a watch or serve
-        # session, leaves out only the stages that read a tracked file still missing after the
-        # restore, as it leaves out those with any other missing input (leave-out mode). A run
-        # given target stages, outside a watch or serve session, checks the tracked files by the
-        # same rule and stops on those a loaded stage reads (``scoped``): a missing tracked file
-        # that no loaded stage reads, such as another pipeline's input, does not stop it. Both
-        # still stop on one that is, lies inside or contains an output of a loaded stage, whose
-        # write would delete its sidecar. Any other run stops on every missing tracked file.
-        leave_out = engine_graph.is_leave_out_mode(
-            all_pipelines=self._all_pipelines,
-            on_error=on_error,
-            watching=self._watches_filesystem(),
-        )
-        scoped = bool(stages) and not leave_out and not self._watches_filesystem()
-        tolerate_missing = leave_out or scoped
-        missing_tracked = executor_core.verify_tracked_files(
-            project_root,
-            checkout_missing=checkout_missing,
-            skip=member_skip.own_member_skip(
-                project_root, all_stages, config.get_state_dir(), cache_dir / "files"
-            ),
-            tolerate_missing=tolerate_missing,
-            # A targeted run keeps the restore that stops on a failure and replaces a socket or
-            # FIFO in a tracked file's place, as outside leave-out mode
-            tolerate_failed_restore=leave_out,
-            outputs=(
-                ownership.stage_output_paths(project_root, all_stages) if tolerate_missing else None
-            ),
-        )
 
-        # Build bipartite graph (single source of truth). A template is a node of it, reading
-        # its source directory, until the run expands it.
-        graph_stages = {**all_stages, **{name: t["info"] for name, t in templates.items()}}
-        graph = engine_graph.build_graph(graph_stages)
-        store = store_mod.WorkspaceStore(
-            project_root=project_root,
-            pipeline_name=pipeline.name,
-            input_bindings=pipeline.input_bindings,
-        )
-        # Warn once per run about a tracked file saved inside one of these outputs before track
-        # refused that; the store fails the stage before it would remove the file
-        for warning in ownership.saved_input_warnings(
-            project_root, all_stages, store, config.get_state_dir(), cache_dir / "files"
-        ):
-            _logger.warning(warning)
-        runnable, dep_errors, left_out, _ = engine_graph.get_runnable_stages(
-            graph_stages,
-            store,
-            all_pipelines=self._all_pipelines,
-            on_error=on_error,
-            missing_tracked=missing_tracked.paths,
-        )
-        if scoped and missing_tracked.paths:
-            read = engine_graph.read_tracked_files(dep_errors, missing_tracked.paths)
-            if read:
-                raise pivot_exceptions.TrackedFileMissingError(
-                    read,
-                    checkout_attempted=missing_tracked.checkout_attempted,
-                    restore_failed=missing_tracked.failed,
+        inputs_met = False
+
+        def _inputs_met() -> None:
+            nonlocal inputs_met
+            inputs_met = True
+
+        async def _end_the_wait_for_inputs() -> None:
+            # Missing inputs no longer prevent this run; keep-going may still skip broken stages
+            if inputs_met and self._missing_dependency_run is not None:
+                self._missing_dependency_run = None
+                self._pipeline_error = None
+                await self._emit_pipeline_error(None)
+
+        # The checks before any stage, which each prediction of this run makes read-only. A
+        # watch or serve session invalidates its pipeline where the state it loaded no longer
+        # matches (it reloads, `_reload_and_rerun`), where an input is missing (it replays the
+        # run when one appears, `_handle_waiting_request`) and where a resource request or
+        # params.yaml refuses (an edit the watcher has not reported yet).
+        try:
+            started = start_mod.plan(
+                pipeline,
+                stages,
+                single_stage=single_stage,
+                force=force,
+                on_error=on_error,
+                all_pipelines=self._all_pipelines,
+                allow_uncached_incremental=allow_uncached_incremental,
+                checkout_missing=checkout_missing,
+                resource_capacity=resource_capacity,
+                cpu_capacity=executor_core.configured_worker_count(max_workers) if parallel else 1,
+                cache_dir=cache_dir,
+                writes=True,
+                watching=self._watches_filesystem(),
+                awaiting_inputs=self._missing_dependency_run is not None,
+                on_inputs_met=_inputs_met,
+            )
+        except start_mod.StartInvalid as invalid:
+            await _end_the_wait_for_inputs()
+            if invalid.dep_errors is not None:
+                if self._running_request is None:
+                    raise RuntimeError(
+                        "A watch run stopped by a missing input has no run request"
+                    ) from invalid
+                input_paths = frozenset(
+                    err.input_path for err in invalid.dep_errors if err.input_path is not None
                 )
-            _logger.debug(
-                "Tracked files missing that no loaded stage reads: %s",
-                ", ".join(missing_tracked.paths),
-            )
-        if runnable is not None:
-            # Skip broken stages but continue with healthy pipelines
-            for err in dep_errors:
-                _logger.warning("Skipping: %s", err.format_user_message())
-        if runnable is None or (dep_errors and not runnable):
-            missing = (
-                dep_errors[0]
-                if runnable is None and len(dep_errors) == 1
-                else pivot_exceptions.MultipleDependencyError(dep_errors)
-            )
-            if not self._watches_filesystem():
-                raise missing
-            # Watch mode waits for the input: a data change, such as the input's creation,
-            # checks again and replays this run (see _handle_waiting_request)
-            if self._running_request is None:
-                raise RuntimeError("A watch run stopped by a missing input has no run request")
-            input_paths = frozenset(
-                err.input_path for err in dep_errors if err.input_path is not None
-            )
-            self._missing_dependency_run = _MissingDependencyRun(
-                request=self._running_request,
-                input_paths=input_paths,
-                resolved_input_paths=frozenset(
-                    pathlib.Path(os.path.realpath(path)) for path in input_paths
-                ),
-            )
-            await self._invalidate_pipeline([missing.format_user_message()])
+                self._missing_dependency_run = _MissingDependencyRun(
+                    request=self._running_request,
+                    input_paths=input_paths,
+                    resolved_input_paths=frozenset(
+                        pathlib.Path(os.path.realpath(path)) for path in input_paths
+                    ),
+                )
+            await self._invalidate_pipeline([invalid.message])
             return {}
-        if self._missing_dependency_run is not None:
-            # Missing inputs no longer prevent this run; keep-going may still skip broken stages.
-            self._missing_dependency_run = None
-            self._pipeline_error = None
-            await self._emit_pipeline_error(None)
-            if stages and dep_errors:
-                # Across all pipelines with keep-going, a stage still missing an input stays out
-                stages = [stage for stage in stages if stage in runnable]
-                targets = [t for t in targets if registry.run_target(t, templates) in runnable]
-                if not stages:
-                    return {}
-        if leave_out and targets:
-            # A target left out for a missing input, its stage's or one upstream of it, is no
-            # unknown stage: the run runs the other targets, and the command then fails naming
-            # it (``left_out_targets``)
-            kept = expansion.keep_targets(targets, templates, left_out)
-            self._left_out_targets = kept.left_out_targets
-            if not kept.targets:
-                # No target is left; get_execution_order would take no target as every stage
-                return {}
-            targets, stages, wanted = kept.targets, kept.stages, kept.wanted
-        if dep_errors:
-            graph = engine_graph.build_graph(runnable)
-        all_stages = {name: info for name, info in runnable.items() if name not in templates}
-        self._graph = graph
+        except BaseException:
+            await _end_the_wait_for_inputs()
+            raise
+        await _end_the_wait_for_inputs()
 
-        # Extract stage-only DAG for execution order
-        stage_dag = engine_graph.get_stage_dag(graph)
-
-        if stages:
-            registered = set(stage_dag.nodes())
-            unknown = [s for s in stages if s not in registered]
-            if unknown:
-                raise pivot_exceptions.StageNotFoundError(
-                    unknown,
-                    available_stages=list(registered),
-                )
-            if single_stage:
-                _refuse_single_stage_templates(stages, templates)
-
-        execution_order = engine_graph.get_execution_order(
-            stage_dag, stages, single_stage=single_stage
-        )
-
+        self._left_out_targets = started.left_out_targets
+        self._graph = started.graph
+        targets = started.targets
+        execution_order = started.execution_order
         if not execution_order:
             return {}
-        # The templates this run expands: those its order holds. A run targeted at a producer
-        # holds only it and its upstream, so it expands nothing.
-        run_templates = [name for name in execution_order if name in templates]
-        stage_order = [name for name in execution_order if name not in templates]
-
-        # Check for uncached incremental output files that would be lost, and for incremental
-        # stages an older pivot may have restarted from empty.
-        refusal = incremental_checks.incremental_refusal(
-            stage_order,
-            self._get_all_stages(),
-            allow_uncached_incremental=allow_uncached_incremental,
-            force=force,
-        )
-        if refusal is not None:
-            raise refusal
+        templates = pipeline.list_templates()
+        run_templates = started.run_templates
+        stage_order = started.stage_order
+        all_stages = {name: info for name, info in started.stages.items() if name not in templates}
+        store = started.store
+        capacities = started.capacities
+        stage_resources = started.stage_resources
 
         # The pool never needs more workers than stages that can run at once, but the cpu
         # resource capacity is the configured worker count, whatever this run schedules. A run
@@ -2453,36 +2300,9 @@ class Engine:
             if not parallel
             else cpu_capacity
             if run_templates
-            else engine_graph.get_width(stage_dag, stage_order, limit=cpu_capacity)
+            else engine_graph.get_width(started.stage_dag, stage_order, limit=cpu_capacity)
         )
-
-        try:
-            stage_resources, capacities = resources.resolve(
-                [self._get_stage(name) for name in stage_order],
-                cpu_capacity,
-                resource_capacity,
-                templates=[templates[name]["info"] for name in run_templates],
-            )
-        except exceptions.ValidationError as exc:
-            if not self._watches_filesystem():
-                raise
-            await self._invalidate_pipeline([display.text_of(exc)])
-            return {}
-        # A template holds no resource: it runs nothing, its instances do
-        stage_resources.update({name: {} for name in run_templates})
-
-        # Load config. Startup and every reload check params.yaml, so in watch mode an error here
-        # is an edit the watcher has not reported yet: the pipeline becomes invalid. A value a
-        # stage's params class rejects is no error here, a mapped stage's or one instance's
-        # included: the settle of each stage that reads it decides cannot_run and sends it to no
-        # worker.
-        try:
-            overrides = parameters.load_params_yaml(pipeline, validate_values=False)
-        except (pivot_exceptions.ParamsError, pivot_exceptions.PipelineConfigError) as exc:
-            if not self._watches_filesystem():
-                raise
-            await self._invalidate_pipeline([display.text_of(exc)])
-            return {}
+        overrides = started.overrides
         checkout_modes = config.get_checkout_mode_order()
         self._current_overrides = overrides
 
@@ -2524,12 +2344,7 @@ class Engine:
             _MapRun(
                 templates=set(run_templates),
                 keys=self._expansion_keys,
-                checks=expansion.InstanceChecks(
-                    wanted=wanted,
-                    missing_tracked=missing_tracked,
-                    allow_uncached_incremental=allow_uncached_incremental,
-                    force=force,
-                ),
+                checks=started.checks,
                 stage_order=stage_order,
                 all_stages=all_stages,
                 committed_before=committed_before,

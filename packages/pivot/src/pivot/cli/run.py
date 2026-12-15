@@ -443,31 +443,26 @@ def run(
         from pivot import status as status_mod
         from pivot.cli import status as status_cli
 
-        # A run of named stages tolerates a missing tracked file no loaded stage's output holds,
-        # and decides each stage as if each file its restore brings back were present
-        found = cli_helpers.run_start_tracked_files(
-            tolerated=True, checkout_missing=checkout_missing
-        )
-        all_stages = cli_helpers.get_all_stages()
-        missing = cli_helpers.run_dependency_refusal(found, scoped=True)
-        if missing is not None:
-            raise missing
-        refusal = cli_helpers.run_start_refusal(
-            cli_helpers.single_stage_order(stages_list),
-            allow_uncached_incremental=allow_uncached_incremental,
+        # The run's start, read-only: each refusal before any stage, as the run gives it, and
+        # each tracked file its restore brings back, decided as present
+        started = cli_helpers.predicted_start(
+            stages_list,
+            single_stage=True,
             force=force,
+            on_error=on_error,
+            all_pipelines=False,
+            allow_uncached_incremental=allow_uncached_incremental,
+            checkout_missing=checkout_missing,
             resource_capacity=resource_capacity,
         )
-        if refusal is not None:
-            raise refusal
         explanations = status_mod.get_pipeline_explanations(
             stages_list,
             single_stage=True,
-            all_stages=all_stages,
+            all_stages=cli_helpers.get_all_stages(),
             pipeline=cli_helpers.get_pipeline(),
             force=force,
-            restorable=found.restorable,
-            linked=found.linked,
+            restorable=started.found.restorable,
+            linked=started.found.linked,
             remote=None,
         )
         if explain:

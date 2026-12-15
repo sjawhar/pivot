@@ -17,14 +17,14 @@ if TYPE_CHECKING:
 
     from pivot.cli import CliContext
     from pivot.config import CheckoutMode
-    from pivot.executor.core import MissingTrackedFiles
+    from pivot.engine.start import Start
     from pivot.expansion import Expansion, InstanceChecks
     from pivot.registry import PipelineLike, RegistryStageInfo
     from pivot.remote.run_cache import RemoteRef, RowPush
     from pivot.status import WalkResult
     from pivot.storage import listing, track
     from pivot.storage.store import WorkspaceStore
-    from pivot.types import ArtifactIdentity, StageExplanation
+    from pivot.types import ArtifactIdentity, OnError, StageExplanation
 
 from pivot import display, exceptions, incremental_checks, names, project
 from pivot.cli import decorators as cli_decorators
@@ -405,206 +405,92 @@ def resolve_mapped_targets(
     return list(dict.fromkeys(resolved)), shown
 
 
-def run_order(
-    targets: list[str] | None, stages: dict[str, RegistryStageInfo] | None = None
-) -> list[str]:
-    """The execution order a ``pivot repro`` of ``targets`` uses before a template expands:
-    stages and templates, an instance target standing for its template
-    (``registry.run_target``). A target is a name as a command takes it, bare or qualified.
-    ``stages`` is the run's graph, its own stages and templates; None for every one (a run in
-    leave-out mode leaves some out, ``engine.graph.get_runnable_stages``)."""
-    from pivot import registry
-    from pivot.engine import graph as engine_graph
-
-    pipeline = get_pipeline()
-    templates = pipeline.list_templates()
-    if stages is None:
-        # The run's graph: the pipeline's own stages, each template standing for its instances
-        stages = {
-            name: info
-            for name, info in get_graph_stages().items()
-            if name in templates or registry.template_of(name, templates) is None
-        }
-    named = None
-    if targets is not None:
-        named = [
-            registry.run_target(
-                mapped_name(target, templates) or names.resolve_stage_name(target, stages),
-                templates,
-            )
-            for target in targets
-        ]
-        named = list(dict.fromkeys(name for name in named if name in stages))
-        if not named:
-            return []
-    return engine_graph.get_execution_order(
-        engine_graph.get_stage_dag(engine_graph.build_graph(stages)), named, single_stage=False
-    )
-
-
-def single_stage_order(stages: list[str]) -> list[str]:
-    """The execution order of a ``pivot run`` of ``stages`` (qualified names, no template):
-    each after the others whose outputs it reads, otherwise as given (``Engine``'s
-    ``single_stage`` order)."""
-    from pivot.engine import graph as engine_graph
-
-    return engine_graph.get_execution_order(
-        engine_graph.get_stage_dag(engine_graph.build_graph(get_graph_stages())),
-        stages,
-        single_stage=True,
-    )
-
-
-def run_templates(targets: list[str] | None) -> list[str]:
-    """The templates (``Pipeline.map``) a ``pivot repro`` of ``targets`` expands, in the order
-    the run reaches them (``run_order``). A run targeted at a producer holds only it and its
-    upstream stages, so it expands none."""
-    templates = set(get_pipeline().list_templates())
-    return [name for name in run_order(targets) if name in templates]
-
-
-def run_start_tracked_files(*, tolerated: bool, checkout_missing: bool) -> MissingTrackedFiles:
-    """The tracked files the run's check before any stage leaves missing
-    (``executor.core.verify_tracked_files``), read as that check finds them, without restoring:
-    with the run's skip of the loaded stages' own members, a file that ``checkout_missing``
-    restores counting as present (``executor.core.find_missing_tracked_files``, whose
-    ``restorable`` and ``restored`` name those files), by the restore outside leave-out mode,
-    which replaces a socket or FIFO in a tracked file's place and stops on a failure. A run that
-    ``tolerated`` a missing file (one given targets) keeps the rest, which its expansions check
-    instance outputs against (``expansion.InstanceChecks``). First, as the run's registration in
-    the cache does, it refuses a cache whose object store is a mount of its own.
+def predicted_start(  # noqa: PLR0913 - the run's options, each as the run takes it
+    stages: list[str] | None,
+    *,
+    single_stage: bool,
+    force: bool,
+    on_error: OnError,
+    all_pipelines: bool,
+    allow_uncached_incremental: bool,
+    checkout_missing: bool,
+    resource_capacity: Mapping[str, int],
+    allow_missing: bool = False,
+) -> Start:
+    """The start of the run a prediction shows (``engine.start.plan``), read-only: each of its
+    refusals before any stage, raised as the run raises it, and the plan it starts with, for
+    the command's pipeline. ``pivot repro`` and ``pivot run`` run in parallel, so the ``cpu``
+    capacity is the configured worker count; the cache is the one the configuration names, read
+    without creating anything. ``allow_missing`` is the prediction's own ``--allow-missing``.
 
     Raises:
-        CacheError: The cache's object store is the root of a mount of its own
-            (``naming.require_shared_store``).
-        TrackedFileMissingError: The run's refusal: in a run that ``tolerated`` a missing file,
-            for one that is, lies inside or holds an output of a loaded stage
-            (``ownership.tracked_output_refusal``); in any other run, for every one.
+        PivotError: The run's refusal before any stage.
     """
     from pivot import config
+    from pivot.engine import start
     from pivot.executor import core as executor_core
-    from pivot.storage import member_skip, naming, ownership
 
-    cache_dir = config.locate_cache_dir()
-    naming.require_shared_store(cache_dir)
-    # The loaded stages, as the run's start holds them: no instance
-    get_pipeline().reset_expansions()
-    loaded = get_all_stages()
-    project_root = project.get_project_root()
-    found = executor_core.find_missing_tracked_files(
-        project_root,
-        skip=member_skip.own_member_skip(
-            project_root, loaded, config.locate_state_dir(), cache_dir / "files"
-        ),
-        checkout_missing=checkout_missing,
-        tolerate_failed_restore=False,
-    )
-    if found.missing.paths and not tolerated:
-        raise exceptions.TrackedFileMissingError(
-            found.missing.paths, checkout_attempted=checkout_missing
-        )
-    if found.missing.paths:
-        refusal = ownership.tracked_output_refusal(
-            found.missing, ownership.stage_output_paths(project_root, loaded), project_root
-        )
-        if refusal is not None:
-            raise refusal
-    return found
-
-
-def run_dependency_refusal(
-    found: MissingTrackedFiles, *, scoped: bool
-) -> exceptions.PivotError | None:
-    """The refusal a run outside leave-out mode raises before any stage starts over a dependency
-    of a stage or template of its graph that no stage produces and that is missing, or None, as
-    the run checks it after its restore (``Engine._orchestrate_execution``,
-    ``engine.graph.get_runnable_stages``, each path ``found``'s restore creates counting as
-    present): a run given target stages (``scoped``) stops on the tracked files that stay
-    missing (``run_start_tracked_files``) that a stage reads, naming them; then a run stops on
-    the one missing dependency, or on every one."""
-    from pivot import registry, types
-    from pivot.engine import graph as engine_graph
-
-    templates = get_pipeline().list_templates()
-    # The run's graph before it expands: its stages and templates, no instance
-    stages = {
-        name: info
-        for name, info in get_graph_stages().items()
-        if name in templates or registry.template_of(name, templates) is None
-    }
-    store = get_workspace_store()
-    assert store is not None, "a run's prediction has a pipeline"
-    errors = engine_graph.get_runnable_stages(
+    return start.plan(
+        get_pipeline(),
         stages,
-        store,
-        all_pipelines=False,
-        on_error=types.OnError.FAIL,
-        missing_tracked=found.missing.paths,
-        restored_tracked=found.restored,
-    ).errors
-    if scoped and found.missing.paths:
-        read = engine_graph.read_tracked_files(errors, found.missing.paths)
-        if read:
-            return exceptions.TrackedFileMissingError(
-                read,
-                checkout_attempted=found.missing.checkout_attempted,
-                restore_failed=found.missing.failed,
-            )
-    if not errors:
-        return None
-    if len(errors) == 1:
-        return errors[0]
-    return exceptions.MultipleDependencyError(errors)
-
-
-def run_start_refusal(
-    order: list[str],
-    *,
-    allow_uncached_incremental: bool,
-    force: bool,
-    resource_capacity: Mapping[str, int],
-    stages: dict[str, RegistryStageInfo] | None = None,
-) -> exceptions.PivotError | None:
-    """The refusal a run whose execution order is ``order`` raises before any stage starts, or
-    None, in the order the run checks them (``Engine``): ``incremental_checks.incremental_refusal``
-    over its stages (a template's instances are checked when it expands,
-    ``expansion.plan_instances``), then ``run_resource_refusal``. ``stages``: the run's graph,
-    which ``order`` is over, as ``run_order`` takes it."""
-    templates = set(get_pipeline().list_templates())
-    if stages is None:
-        stages = get_graph_stages()
-    static = [name for name in order if name not in templates]
-    refusal = incremental_checks.incremental_refusal(
-        static,
-        {name: stages[name] for name in static},
-        allow_uncached_incremental=allow_uncached_incremental,
+        single_stage=single_stage,
         force=force,
+        on_error=on_error,
+        all_pipelines=all_pipelines,
+        allow_uncached_incremental=allow_uncached_incremental,
+        checkout_missing=checkout_missing,
+        resource_capacity=resource_capacity,
+        cpu_capacity=executor_core.configured_worker_count(),
+        cache_dir=config.locate_cache_dir(),
+        writes=False,
+        allow_missing=allow_missing,
     )
-    if refusal is not None:
-        return refusal
-    return run_resource_refusal(order, resource_capacity=resource_capacity, stages=stages)
 
 
-def run_resource_refusal(
-    order: list[str],
-    *,
-    resource_capacity: Mapping[str, int],
-    stages: dict[str, RegistryStageInfo] | None = None,
-) -> exceptions.ValidationError | None:
-    """The refusal a run whose execution order is ``order`` raises before any stage starts when
-    one of its stages or templates requests more of a resource than its capacity, or None
-    (``resources.refusal``, ``resource_capacity`` being ``--resources``): its stages first,
-    then its templates, each in ``order``, as the run resolves them (``Engine``), so both name
-    the same one. ``stages``: as ``run_start_refusal`` takes it."""
-    from pivot import resources
+def run_removing_stages(result: Expansion, targets: list[str] | None) -> list[str]:
+    """``removing_stages`` of a ``pivot repro`` of ``targets``, names as ``pivot status`` takes
+    them, over the order of the plan that run starts with (``engine.start.plan``), made
+    read-only and silently on a copy of the pipeline, whose instances ``result``'s expansion
+    added stay; none where that run refuses before any stage. ``pivot status`` asks only this,
+    so it promises no removal of an orphan the run never reaches, and it names each stage's
+    outcome whatever the run refuses."""
+    from pivot import compose, config
+    from pivot.engine import start
+    from pivot.executor import core as executor_core
+    from pivot.types import OnError
 
     pipeline = get_pipeline()
-    templates = set(pipeline.list_templates())
-    if stages is None:
-        stages = get_graph_stages()
-    held = [stages[name] for name in order if name not in templates]
-    held += [pipeline.get_template(name)["info"] for name in order if name in templates]
-    return resources.refusal(held, resource_capacity)
+    if not isinstance(pipeline, compose.Pipeline):
+        return []
+    templates = pipeline.list_templates()
+    known = dict.fromkeys(pipeline.list_stages())
+    named = (
+        None
+        if targets is None
+        else [
+            mapped_name(target, templates) or names.resolve_stage_name(target, known)
+            for target in targets
+        ]
+    )
+    try:
+        started = start.plan(
+            pipeline.expansion_copy(),
+            named,
+            single_stage=False,
+            force=False,
+            on_error=OnError.FAIL,
+            all_pipelines=cli_decorators.get_all_pipelines_from_context(),
+            allow_uncached_incremental=False,
+            checkout_missing=False,
+            resource_capacity={},
+            cpu_capacity=executor_core.configured_worker_count(),
+            cache_dir=config.locate_cache_dir(),
+            writes=False,
+            warn=False,
+        )
+    except exceptions.PivotError:
+        return []
+    return removing_stages(result, started.execution_order)
 
 
 def removing_stages(
@@ -613,28 +499,16 @@ def removing_stages(
     *,
     force: bool = False,
     allow_uncached_incremental: bool = False,
-    resource_capacity: Mapping[str, int] | None = None,
-    stages: dict[str, RegistryStageInfo] | None = None,
 ) -> list[str]:
-    """The stages and templates of a run whose execution order is ``order`` (``run_order`` of
-    its targets) that can lose an orphan in it, in that order: when the run starts
-    (``run_start_refusal``, ``resource_capacity`` being ``--resources``, None for none), each
+    """The stages and templates of a run that starts, whose execution order is ``order``
+    (``engine.start.Start.execution_order``), that can lose an orphan in it, in that order: each
     stage, which loses the instances it keeps from when it was mapped
     (``status.orphaned_instances``), and each template that no template incremental-output
     refusal stops, itself or one it is mapped over, which loses each instance whose key left its
     producer's listing when it expands. Status and ``repro --dry-run`` use this rule so neither
-    promises a removal a run never reaches. ``stages``: the run's graph, which ``order`` is
-    over, as ``run_order`` takes it."""
+    promises a removal a run never reaches; a run that refuses before any stage reaches none."""
     pipeline = get_pipeline()
     templates = set(pipeline.list_templates())
-    if run_start_refusal(
-        order,
-        allow_uncached_incremental=allow_uncached_incremental,
-        force=force,
-        resource_capacity=resource_capacity or {},
-        stages=stages,
-    ):
-        return []
     refused = set[str]()
     for name in (name for name in order if name in templates):
         upstream = {dep for dep in pipeline.get_template(name)["mapped_deps"].values() if dep}

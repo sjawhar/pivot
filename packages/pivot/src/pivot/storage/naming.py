@@ -1353,6 +1353,22 @@ def register_use(
             pass
 
 
+def check_use(cache_root: pathlib.Path) -> None:
+    """The checks ``register_use`` makes before its first write, writing nothing: what each
+    prediction of a run makes where the run registers (``engine.start``). A cache that does not
+    exist is registered in by no one; any other refuses an object store that is the root of a
+    mount of its own (``require_shared_store``). Whether the registration refuses this process's
+    links, a register on a read-only filesystem, a restore reads for itself
+    (``register_refuses_links``). A register this user cannot write on a writable filesystem
+    only the write tells.
+
+    Raises:
+        exceptions.CacheError: The object store is the root of a mount of its own.
+    """
+    if cache_root.is_dir():
+        require_shared_store(cache_root)
+
+
 def register_refuses_links(cache_root: pathlib.Path) -> bool:
     """Whether a command's registration in the cache ``cache_root`` (``register_use``) refuses
     this process's links into it, told without writing: the cache's register

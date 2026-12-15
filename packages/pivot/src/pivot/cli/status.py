@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import click
 import tqdm
 
-from pivot import config, display, exceptions, expansion, gc_guard, project, types
+from pivot import config, display, exceptions, expansion, gc_guard, project, registry, types
 from pivot import status as status_mod
 from pivot.cli import completion, console
 from pivot.cli import decorators as cli_decorators
@@ -257,17 +257,26 @@ def status(  # noqa: PLR0913 - one value per option
     orphaned_locks = list[str]()
 
     if show_stages and pipeline is not None:
-        order = cli_helpers.run_order(given_targets)
         all_stages = cli_helpers.get_all_stages()
         graph = engine_graph.build_graph(all_stages)
         not_expanded = status_mod.not_expanded_status(expansion_result, shown_templates)
         # An instance whose key left its producer's listing, or that a stage keeps from when it
         # was mapped: of each stage and mapped stage a run of the same targets reaches, by the
-        # run's own rule. The lock-file report counts every other old instance, so neither
-        # report hides one.
+        # run's own rule, and none where that run refuses before any stage
+        # (``cli_helpers.run_removing_stages``, asked only when there is one to promise). The
+        # lock-file report counts every other old instance, so neither report hides one.
+        templates = pipeline.list_templates()
         orphans = status_mod.orphaned_instances(
-            pipeline, expansion_result, cli_helpers.removing_stages(expansion_result, order)
+            pipeline,
+            expansion_result,
+            [
+                *templates,
+                *(name for name in all_stages if registry.template_of(name, templates) is None),
+            ],
         )
+        if orphans:
+            removing = set(cli_helpers.run_removing_stages(expansion_result, given_targets))
+            orphans = {instance: owner for instance, owner in orphans.items() if owner in removing}
         orphaned = status_mod.orphaned_status(pipeline, orphans)
         orphaned_locks = status_mod.find_orphaned_lock_files(
             all_stages, pipeline, orphans, expansion_result["expanded"]
