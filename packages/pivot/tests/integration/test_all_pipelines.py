@@ -620,11 +620,11 @@ def test_repro_and_status_without_all_stop_on_a_fifo_at_a_tracked_path_at_once(
     runner: CliRunner, tmp_path: pathlib.Path
 ) -> None:
     """R6 apart from the fix: on seed 559's tree, outside leave-out mode, `pivot repro p/cut@a`
-    and `pivot status` from p/ hash p/plan's input, the FIFO, to expand p/cut, as 0.10.4 does,
-    and no longer wait on it. The repro stops at its pre-flight on the missing tracked file
-    (``TrackedFileMissingError``), as 0.10.4 stops on one, and status fails naming the FIFO, as
-    on a tracked file it cannot read; both within the hard timeout of
-    ``helpers.call_without_waiting``."""
+    and `pivot status` from p/ meet p/plan's input, the FIFO, and no longer wait on it. The
+    repro stops at its pre-flight on the missing tracked file (``TrackedFileMissingError``), as
+    0.10.4 stops on one, and status, which takes none of a run's refusals, counts the FIFO's path
+    as a missing tracked file by the pre-flight's rule (``track.present_kind``) and names each
+    stage's outcome; both within the hard timeout of ``helpers.call_without_waiting``."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         tracked = _helper_fifo_producer_project(runner, cwd)
         with contextlib.chdir(cwd / "p"):
@@ -641,8 +641,9 @@ def test_repro_and_status_without_all_stop_on_a_fifo_at_a_tracked_path_at_once(
             ran.output
         )
         assert "Skipping:" not in ran.output, ran.output
-        assert status.exit_code == 1, status.output
-        assert f"Error: Is a FIFO, not a regular file: {tracked}\n" in status.stderr, status.output
+        assert status.exit_code == 0, status.output
+        assert "1 files: 0 clean, 0 modified, 1 missing" in status.stdout, status.output
+        assert "Is a FIFO" not in status.output, status.output
         assert stat.S_ISFIFO(os.lstat(tracked).st_mode), "the FIFO stays"
 
 
@@ -688,8 +689,9 @@ def _helper_assert_restore_warnings(
     dry_run: Result, ran: Result, dry_run_warning: str, run_prefix: str
 ) -> None:
     """The dry run gives exactly the `Cannot restore` warning ``dry_run_warning``, and the run on
-    the same tree exactly one, starting with ``run_prefix``: the dry run names what it found,
-    where the run's warning goes on with the error its restore met."""
+    the same tree exactly one, starting with ``run_prefix``: the whole warning where a read tells
+    the problem, as the run's restore plans before it writes, else the start of the run's
+    warning, which goes on with the error its restore met."""
     assert helpers.restore_warnings(dry_run.stderr) == [dry_run_warning], dry_run.output
     warnings = helpers.restore_warnings(ran.stderr)
     assert len(warnings) == 1, ran.output
@@ -912,11 +914,11 @@ def test_tracked_keep_going_and_dry_run_keep_going_leave_out_the_reader_of_a_rea
     runner: CliRunner, tmp_path: pathlib.Path
 ) -> None:
     """R1, R5: kept/read_0 reads data/raw/locked/cached.txt, whose object the cache holds, in the
-    read-only directory data/raw/locked. The run's --checkout-missing restore fails with
-    PermissionError: the run warns once, naming the path and the error, leaves kept/read_0 out
-    with a `Skipping:` line, runs alpha and exits 0. The dry run with --checkout-missing does
-    not count the file as present: it lists alpha alone and leaves kept/read_0 out with the same
-    line, warning that it cannot write in data/raw/locked."""
+    read-only directory data/raw/locked. The run's --checkout-missing restore plans before it
+    writes, so it finds that it cannot write in data/raw/locked: the run warns once, naming that
+    directory, leaves kept/read_0 out with a `Skipping:` line, runs alpha and exits 0. The dry
+    run with --checkout-missing does not count the file as present: it lists alpha alone and
+    leaves kept/read_0 out with the same line and the same warning."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         locked, cached = _helper_locked_file_project(runner, cwd, "locked/cached.txt")
 
@@ -931,12 +933,8 @@ def test_tracked_keep_going_and_dry_run_keep_going_leave_out_the_reader_of_a_rea
                 + "(path data/raw/locked/cached.txt), which does not exist"
             ],
         )
-        _helper_assert_restore_warnings(
-            dry_run,
-            ran,
-            f"Cannot restore {cached}: this user cannot write in {locked}",
-            f"Cannot restore {cached}: [Errno 13] Permission denied: '{locked}/",
-        )
+        warning = f"Cannot restore {cached}: this user cannot write in {locked}"
+        _helper_assert_restore_warnings(dry_run, ran, warning, warning)
         assert not cached.exists()
 
 
@@ -1197,10 +1195,11 @@ _UNREADABLE_MEMBER = (
     "Cannot restore {images}: [Errno 13] Permission denied: '{locked}'",
     "Cannot restore {images}: [Errno 13] Permission denied: '{locked}'",
 )
-# The same for a restore that cannot write in the locked directory
+# The same for a restore that cannot write in the locked directory, which a read tells, so the
+# run's restore finds it as the dry run does, before it writes
 _READ_ONLY_PARENT = (
     "Cannot restore {images}: this user cannot write in {locked}",
-    "Cannot restore {images}: [Errno 13] Permission denied: '{locked}/",
+    "Cannot restore {images}: this user cannot write in {locked}",
 )
 
 
@@ -1384,13 +1383,13 @@ def test_tracked_keep_going_and_dry_run_keep_going_fail_a_tree_restore_that_cann
     missing tracked directory data/raw/sub/images, whose directory sub/ does not exist, and
     data/raw is read-only (0o555): no restore can make sub/. The cache holds the directory's
     whole tree, complete and marked, whose directory this user cannot search (0o000), and
-    a.png's object is gone. A restore that starts from the whole tree makes the directory that
-    holds its path before it reads the tree, so the run's restore fails there, with a warning,
-    before it would find the tree's files unstattable, restore file by file and find the object
-    absent. The run leaves dirs/scan out and runs alpha, and so does the dry run, warning that
-    it cannot write in data/raw. So it is with the cache's links allowed (`links`), and with its
-    register on a read-only mount and no COPY among the checkout modes, where the restore would
-    refuse its link (`read_only_register`)."""
+    a.png's object is gone. A restore that starts from the whole tree checks the directory that
+    holds its path before it reads the tree, so the run's restore fails there, with a warning
+    that it cannot write in data/raw, before it would find the tree's files unstattable, restore
+    file by file and find the object absent. The run leaves dirs/scan out and runs alpha, and so
+    does the dry run, with the same warning. So it is with the cache's links allowed (`links`),
+    and with its register on a read-only mount and no COPY among the checkout modes, where the
+    restore would refuse its link (`read_only_register`)."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         _, tree, member_object = _helper_images_tree_project(runner, cwd, modes)
         member_object.unlink()
@@ -1423,12 +1422,8 @@ def test_tracked_keep_going_and_dry_run_keep_going_fail_a_tree_restore_that_cann
                 + "(path data/raw/sub/images), which does not exist"
             ],
         )
-        _helper_assert_restore_warnings(
-            dry_run,
-            ran,
-            f"Cannot restore {images}: this user cannot write in {raw}",
-            f"Cannot restore {images}: [Errno 13] Permission denied: '{raw}/",
-        )
+        warning = f"Cannot restore {images}: this user cannot write in {raw}"
+        _helper_assert_restore_warnings(dry_run, ran, warning, warning)
         assert not images.exists()
 
 
@@ -1444,8 +1439,8 @@ def test_tracked_keep_going_and_dry_run_keep_going_refuse_a_file_link_as_the_run
     data/raw/locked/cached.txt: the run stops before any stage runs with the refusal, and so
     does the dry run, with no document. In `below_a_missing_directory` its .pvt names
     sub/cached.txt, whose directory sub/ does not exist: the restore cannot make it in
-    data/raw/locked, so the run warns, leaves kept/read_0 out and runs alpha, and so does the
-    dry run, warning that it cannot write in data/raw/locked."""
+    data/raw/locked, so the run warns that it cannot write in data/raw/locked, leaves kept/read_0
+    out and runs alpha, and so does the dry run, with the same warning."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         input_name = "locked/sub/cached.txt" if nested else "locked/cached.txt"
         (cwd / ".pivot" / "config.yaml").write_text(
@@ -1478,12 +1473,8 @@ def test_tracked_keep_going_and_dry_run_keep_going_refuse_a_file_link_as_the_run
                     + f"(path data/raw/{input_name}), which does not exist"
                 ],
             )
-            _helper_assert_restore_warnings(
-                dry_run,
-                ran,
-                f"Cannot restore {cached}: this user cannot write in {locked}",
-                f"Cannot restore {cached}: [Errno 13] Permission denied: '{locked}/",
-            )
+            warning = f"Cannot restore {cached}: this user cannot write in {locked}"
+            _helper_assert_restore_warnings(dry_run, ran, warning, warning)
         else:
             _helper_assert_both_refuse(dry_run, ran, f"{cached} to ")
         assert not cached.exists()
@@ -2237,28 +2228,35 @@ def test_a_targeted_run_s_checkout_missing_restore_still_replaces_a_fifo_at_a_tr
 def test_a_targeted_run_s_checkout_missing_restore_still_stops_on_a_failure(
     runner: CliRunner, tmp_path: pathlib.Path
 ) -> None:
-    """A restore that fails with ``OSError`` stops a run given target stages, as outside
+    """A restore that cannot write its path stops a run given target stages, as outside
     leave-out mode, even for a tracked file no loaded stage reads: here its directory cannot be
-    written. Nothing runs (the review of #567)."""
+    written, which the restore finds before it writes. Nothing runs, and the dry run of the same
+    run stops with the same error (the review of #567)."""
     if os.geteuid() == 0:
         pytest.skip("root writes into a directory of mode 0o555")
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         _helper_reader_project(cwd, tracked=False)
         locked = cwd / "data" / "raw" / "locked"
         locked.mkdir(parents=True)
-        (locked / "cached.txt").write_text("cached bytes")
+        cached = locked / "cached.txt"
+        cached.write_text("cached bytes")
         assert runner.invoke(cli.cli, ["track", "data/raw/locked/cached.txt"]).exit_code == 0
-        (locked / "cached.txt").unlink()
+        cached.unlink()
         locked.chmod(0o555)
         try:
             with contextlib.chdir(cwd / "alpha"):
-                result = runner.invoke(cli.cli, ["repro", "alpha/stage_a", "--checkout-missing"])
+                args = ["repro", "alpha/stage_a", "--checkout-missing"]
+                dry_run = runner.invoke(cli.cli, [*args, "--dry-run"])
+                result = runner.invoke(cli.cli, args)
         finally:
             locked.chmod(0o755)
 
-        assert result.exit_code == 1, result.output
-        assert "Permission denied" in result.output, result.output
-        assert "Cannot restore" not in result.output, result.output
+        refusal = (
+            f"Error: Cannot restore {cached}: {locked} is not a writable, searchable directory"
+        )
+        for ran in (dry_run, result):
+            assert ran.exit_code == 1, ran.output
+            assert refusal in ran.output, ran.output
         assert not (cwd / "data" / "alpha" / "stage_a.txt").exists(), "no stage runs"
 
 

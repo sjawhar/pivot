@@ -70,6 +70,7 @@ This guide maps Pivot's architectural concepts to actual file paths, helping you
 **Key files:**
 
 - `packages/pivot/src/pivot/engine/engine.py` - Central coordinator (Engine class)
+- `packages/pivot/src/pivot/engine/start.py` - The checks a run makes before its first stage, which each prediction (dry run, `--explain`) makes read-only
 - `packages/pivot/src/pivot/engine/graph.py` - Bipartite artifact-stage graph
 - `packages/pivot/src/pivot/engine/types.py` - Event types and stage states
 - `packages/pivot/src/pivot/engine/sources.py` - Event sources (FilesystemSource, OneShotSource)

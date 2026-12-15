@@ -1,8 +1,8 @@
 """The checks a run makes of its incremental outputs before it starts stages.
 
-A run checks its stages before it starts (``engine``) and each mapped stage's instances before
-it adds them (``expansion.plan_instances``), and each prediction of the run checks the same
-(``cli.helpers.run_start_refusal``). Its importers, ``engine/engine.py``, ``expansion.py`` and
+A run checks its stages before it starts (``engine.start.plan``, which each prediction of the
+run calls too) and each mapped stage's instances before it adds them
+(``expansion.plan_instances``). Its importers, ``engine/start.py``, ``expansion.py`` and
 ``cli/helpers.py``, import it at their top; it imports none of them.
 """
 

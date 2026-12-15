@@ -1280,8 +1280,12 @@ def get_tracked_files_status(
             rel_path = str(path.relative_to(project_root))
 
             # A file compares by its hash and executable bit, a `.pvt` without the bit reading as
-            # not executable (``track.pvt_to_hash_info``); a directory by its listing's hash
+            # not executable (``track.pvt_to_hash_info``); a directory by its listing's hash. A
+            # path is missing unless a regular file or a directory stands there, by the run's
+            # pre-flight rule (``track.present_kind``), so a FIFO or socket is never opened.
             try:
+                if track.present_kind(path) is None:
+                    raise FileNotFoundError(abs_path_str)
                 current = hash_and_bit(
                     worker.hash_output(path, state_db, cache_dir=cache_dir, pending=pending)[0]
                 )
