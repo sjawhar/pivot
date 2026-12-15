@@ -450,6 +450,73 @@ def test_a_refused_incremental_run_promises_no_removal(tmp_path: pathlib.Path) -
     assert "Would remove" not in dry_run.stdout + dry_run.stderr, dry_run.stdout
 
 
+# map_removal_project.PIPELINE with p/cut's output incremental: p/cut@<key> keeps
+# data/p/cut@<key>.yaml from its last run
+_INCREMENTAL_CUT_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, incremental, loaders, stage
+
+
+@stage
+def plan(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    if any(value < 0 for value in entries.values()):
+        raise ValueError("a negative entry")
+    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
+
+
+@stage
+def cut(
+    entry: dict[str, int], previous: dict[str, int]
+) -> Annotated[dict[str, int], incremental]:
+    return {"cut": entry["value"] * 2}
+
+
+@stage
+def pack(
+    cut: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {"cut.yaml": cut, "doubled.yaml": {"value": cut["cut"] * 2}}
+
+
+with Pipeline("p") as pipeline:
+    planned = plan(pipeline.input("plan.yaml", t=dict[str, int]))
+    pack(cut(pipeline.map(planned), pipeline.previous()))
+"""
+
+
+def test_a_mapped_stage_refused_at_expansion_promises_no_removal(tmp_path: pathlib.Path) -> None:
+    """Key b left `p/plan`'s listing while `p/cut@a`'s incremental output is on disk with no lock
+    recording it, so the run fails `p/cut` before it adds an instance and blocks `p/pack`: it
+    expands neither, and removes no instance of either. The dry run shows `p/cut` would fail and
+    exits 0, and promises no removal; status lists no orphan."""
+    root, home = map_removal_project.project(tmp_path, _INCREMENTAL_CUT_PIPELINE)
+    map_removal_project.write_plan(root, {"a": 1, "c": 3})
+    map_removal_project.ok(helpers.run_pivot(root, home, "repro", "p/plan"))
+    (root / ".pivot" / "stages" / "p" / "cut@a.lock").unlink()
+
+    rows = map_removal_project.status_rows(root, home)
+    dry_run = map_removal_project.ok(helpers.run_pivot(root, home, "repro", "--dry-run"))
+    as_json = json.loads(
+        map_removal_project.stdout(helpers.run_pivot(root, home, "repro", "--dry-run", "--json"))
+    )
+    ran = helpers.run_pivot(root, home, "repro")
+
+    assert "orphaned" not in rows.values(), rows
+    assert "  p/cut: would fail (" in dry_run, dry_run
+    assert "Would remove" not in dry_run, dry_run
+    refused = as_json["stages"]["p/cut"]
+    assert refused["outcome"] == "cannot_run", as_json
+    assert "incremental output files exist but are not in cache" in refused["reason"], as_json
+    assert "would_remove" not in as_json, as_json
+    assert ran.returncode == 1, ran.stdout + ran.stderr
+    assert map_removal_project.removals(ran.stdout + ran.stderr) == [], ran.stdout
+    for instance in map_removal_project.DROPPED:
+        map_removal_project.assert_kept_whole(root, instance)
+
+
 def test_a_no_commit_record_in_the_old_state_directory_is_removed_from_it(
     tmp_path: pathlib.Path,
 ) -> None:

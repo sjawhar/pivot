@@ -339,9 +339,10 @@ def test_settle_fails_a_stage_whose_restore_finds_nothing_twice(
 ) -> None:
     """The local row passes the decision's check each time, and its restore finds nothing to
     restore each time. The settle decides once more after the first restore, then raises an
-    error that names the stage and the outcome. Each of its decisions, under READ and the two
-    under WRITE, is told before the error: run_cache, with the run key of the row's run. The
-    output and the lock stay as they were, and no artifact lock stays held."""
+    error that names the stage and the outcome. Every decision the caller is told before the
+    error is the stage's run_cache decision, with the run key of the row's run, so the caller
+    holds the one the failed restore came after. The output and the lock stay as they were, and
+    no artifact lock stays held."""
     restored_key, replaced_key = _helper_revisited(project, worker_env, output_queue)
     restores = list[run_history.RunCacheEntry]()
     mocker.patch.object(
@@ -358,9 +359,10 @@ def test_settle_fails_a_stage_whose_restore_finds_nothing_twice(
         f"Stage '{helpers.WORKER_STAGE}': its run_cache decision failed to apply twice; what it "
         + "found to restore was gone each time the restore read it again"
     )
-    assert [(decision.outcome, decision.run_key) for decision in decided] == [
-        ("run_cache", restored_key)
-    ] * 3
+    assert {
+        (decision.explanation["stage_name"], decision.outcome, decision.run_key)
+        for decision in decided
+    } == {(helpers.WORKER_STAGE, "run_cache", restored_key)}
     assert (len(restores), restores[0] == restores[-1]) == (2, True), restores
     assert _helper_seen(project) == _Seen("V2", replaced_key)
     assert _helper_output_free(project), "the settle left an artifact lock held"

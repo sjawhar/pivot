@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import inspect
 import shutil
 from typing import TYPE_CHECKING
 
 import pytest
+import yaml
 
 from pivot import executor, explain, loaders, stage_def
 from pivot.storage import cache, lock, state
@@ -15,6 +15,7 @@ from pivot.types import ArtifactIdentity, ArtifactRef, ArtifactTag
 from tests import helpers
 
 if TYPE_CHECKING:
+    import inspect
     import multiprocessing as mp
     import pathlib
     from collections.abc import Callable
@@ -499,28 +500,9 @@ def _helper_register_chain(pipeline: PipelineLike) -> None:
     helpers.register_test_stage(_helper_quote, name="consumer", deps={"shouted": produced})
 
 
-# The kinds of record a committed run writes to the state database, by what each records; none
-# counts generations.
-_RUN_RECORDS = {
-    "file hash": state._HASH_PREFIX,
-    "file identity": state._INODE_PREFIX,
-    "run-cache row": state._RUNCACHE_PREFIX,
-    "run history": state._RUN_PREFIX,
-    "function fingerprint cache": state._FP_PREFIX,
-    "stage manifest cache": state._SM_PREFIX,
-}
-# The fields of a committed stage's `DeferredWrites`: its run-cache row (filed, or dropped at its
-# input hash), the hashes of the files it read and wrote, and the drop of the record a
-# `--no-commit` run of it left, which its lock replaces.
-_RUN_WRITE_FIELDS = frozenset(
-    {
-        "run_cache_input_hash",
-        "run_cache_entry",
-        "run_cache_delete_input_hashes",
-        "file_hash_entries",
-        "clear_no_commit_record",
-    }
-)
+# The state prefixes an older pivot filed generation counters under: each output's count (`gen:`)
+# and the counts a stage last ran against (`dep:`)
+_GENERATION_PREFIXES = (b"gen:", b"dep:")
 
 
 def _helper_state_records(root: pathlib.Path) -> dict[bytes, bytes]:
@@ -529,59 +511,45 @@ def _helper_state_records(root: pathlib.Path) -> dict[bytes, bytes]:
         return dict(db.iter_prefix(b""))
 
 
-def _helper_written_kinds(
-    before: dict[bytes, bytes], after: dict[bytes, bytes]
-) -> dict[bytes, str | None]:
-    """Each key a run added or gave another value, with the kind of record it holds
-    (`_RUN_RECORDS`), or None for a kind no committed run writes."""
-    return {
-        key: next((kind for kind, prefix in _RUN_RECORDS.items() if key.startswith(prefix)), None)
-        for key, value in after.items()
-        if before.get(key) != value
-    }
-
-
 @pytest.mark.parametrize(
     "generations",
     [
         pytest.param("dep_generations: {}\n", id="empty"),
-        pytest.param("dep_generations:\n  data/raw/input.txt: 3\n", id="one-dependency"),
+        pytest.param("dep_generations:\n  test/producer: 3\n", id="its-dependency"),
     ],
 )
 def test_a_repro_writes_no_generation_and_reads_an_older_lock_that_holds_one(
-    mock_discovery: PipelineLike, mocker: MockerFixture, generations: str
+    mock_discovery: PipelineLike, generations: str
 ) -> None:
     """A run of a producer and its consumer, and a second run after only the producer's input
-    changed, where a generation counter would move, each write only the kinds of record a
-    committed run writes (`_RUN_RECORDS`) and hand the coordinator only their fields
-    (`_RUN_WRITE_FIELDS`). A lock an older pivot wrote with `dep_generations`, empty or counting
-    a dependency's generations, still reads, and its stage is skipped."""
+    changed, where a generation counter would move, file no generation record and write no
+    `dep_generations` into a lock, and the second run reruns the consumer because its input
+    changed. A lock an older pivot wrote with `dep_generations`, empty or counting the
+    generations of the consumer's own dependency, still reads, and its stage is skipped."""
     _helper_register_chain(mock_discovery)
-    signature = inspect.signature(state.StateDB.apply_deferred_writes)
-    applied = mocker.spy(state.StateDB, "apply_deferred_writes")
+    stages_dir = lock.get_stages_dir(mock_discovery.root / ".pivot")
 
-    for text in ("abc", "abd"):
+    for text, reason in (("abc", "No previous run"), ("abd", "Input dependencies changed")):
         (mock_discovery.root / "input.txt").write_text(text)
         before = _helper_state_records(mock_discovery.root)
-        applied.reset_mock()
         ran = executor.run(pipeline=mock_discovery)
 
-        assert {name: result["status"] for name, result in ran.items()} == {
-            "test/producer": "ran",
-            "test/consumer": "ran",
+        assert {name: (result["status"], result["reason"]) for name, result in ran.items()} == {
+            "test/producer": ("ran", reason),
+            "test/consumer": ("ran", reason),
         }
-        written = _helper_written_kinds(before, _helper_state_records(mock_discovery.root))
-        assert [key for key, kind in written.items() if kind is None] == []
-        assert "file hash" in written.values(), written
-        fields = {
-            field
-            for call in applied.call_args_list
-            for field in signature.bind(*call.args, **call.kwargs).arguments["deferred"]
-        }
-        assert fields, "the coordinator applied the run's deferred writes"
-        assert sorted(fields - _RUN_WRITE_FIELDS) == []
+        after = _helper_state_records(mock_discovery.root)
+        written = [key for key, value in after.items() if before.get(key) != value]
+        assert written, "the run filed records"
+        assert [key for key in written if key.startswith(_GENERATION_PREFIXES)] == []
+        for name in ran:
+            document = yaml.safe_load(lock.StageLock(name, stages_dir).path.read_text())
+            assert "dep_generations" not in document, name
 
-    older = lock.StageLock("test/consumer", lock.get_stages_dir(mock_discovery.root / ".pivot"))
+    older = lock.StageLock("test/consumer", stages_dir)
+    current = older.read()
+    assert current is not None
+    assert list(current["dep_hashes"]) == [ArtifactIdentity("test/producer", None)]
     older.path.write_text(older.path.read_text() + generations)
     assert older.read() is not None, "a lock that holds dep_generations reads"
     again = executor.run(pipeline=mock_discovery)

@@ -24,6 +24,8 @@ import yaml
 from pivot import api, discovery, exceptions, incremental_checks
 from pivot.storage import lock
 from tests import helpers
+from tests.cli import keep_going_agreement
+from tests.cli import test_skip_decision_agreement as agreement
 
 if TYPE_CHECKING:
     import subprocess
@@ -82,6 +84,15 @@ _REPRO_PREDICTIONS = {
     "leave-out dry run": ("repro", "--all", "--keep-going", "--dry-run", "--json"),
 }
 _JSON_PREDICTIONS = ("repro dry run", "leave-out dry run", "run dry run")
+_OWN_RUN = {
+    "repro dry run": "repro",
+    "repro dry run text": "repro",
+    "repro explain": "repro",
+    "leave-out dry run": "leave-out run",
+    "run dry run": "run",
+    "run explain": "run",
+}
+"""The run each prediction predicts."""
 
 
 def _as_an_older_pivot_wrote_it(lock_path: pathlib.Path) -> None:
@@ -528,20 +539,24 @@ _GPU_PIPELINE = _PIPELINE.replace("@stage\ndef copy", '@stage(resources={"gpu": 
 def test_each_prediction_refuses_a_request_over_its_capacity_exactly_when_its_run_does(
     tmp_path: pathlib.Path,
 ) -> None:
-    """`p/copy` requests 2 units of `gpu`, whose capacity is 1. `pivot repro` and `pivot run
-    p/copy` refuse before any stage starts, naming the stage, the resource and its capacity, and
-    so does each prediction of them. `pivot status` and `stage_decisions`, which take none of a
-    run's refusals before any stage, name `p/copy`'s outcome: the one the run gives it with
-    `--resources gpu=2`, which `repro` and `run` take, and with which no prediction refuses."""
+    """`p/copy` requests 2 units of `gpu`, whose capacity is 1. `pivot repro`, the leave-out run
+    and `pivot run p/copy` refuse before any stage starts with an error naming the stage and the
+    resource, and each prediction of each refuses with its run's error. `pivot status` and
+    `stage_decisions`, which take none of a run's refusals before any stage, name `p/copy`'s
+    outcome: the one the run gives it with `--resources gpu=2`, which `repro` and `run` take,
+    and with which no prediction refuses."""
     root, home = _project(tmp_path)
     (root / "pipeline.py").write_text(_GPU_PIPELINE)
-    message = "Stage 'p/copy' requests 2 units of resource 'gpu', but its capacity is 1"
     predictions = {
         **_REPRO_PREDICTIONS,
         "run dry run": ("run", "p/copy", "--dry-run", "--json"),
         "run explain": ("run", "p/copy", "--explain"),
     }
-    runs = {"repro": ("repro", "--json"), "run": ("run", "p/copy", "--json")}
+    runs = {
+        "repro": ("repro", "--json"),
+        "leave-out run": ("repro", "--all", "--keep-going", "--json"),
+        "run": ("run", "p/copy", "--json"),
+    }
     statuses = {"status": ("status", "--json"), "status explain": ("status", "--explain", "--json")}
 
     refused = {name: helpers.run_pivot(root, home, *args) for name, args in predictions.items()}
@@ -563,13 +578,16 @@ def test_each_prediction_refuses_a_request_over_its_capacity_exactly_when_its_ru
         for index, (name, args) in enumerate(runs.items())
     }
 
+    errors = {name: keep_going_agreement._error(proc.stderr, ()) for name, proc in refused.items()}
     for name, proc in refused.items():
         output = proc.stdout + proc.stderr
         assert proc.returncode == 1, (name, output)
-        assert message in " ".join(output.split()), (name, output)
         assert "would run" not in output and "would skip" not in output, (name, output)
         if name in runs:
             assert _started(proc) == [], (name, output)
+            assert "'p/copy'" in errors[name] and "'gpu'" in errors[name], (name, output)
+        else:
+            assert errors[name] == errors[_OWN_RUN[name]], (name, output)
     ran = _completed(allowed["repro"])["p/copy"]["outcome"]
     assert _completed(allowed["run"])["p/copy"]["outcome"] == ran
     assert decided["p/copy"] == ran, decided
@@ -728,6 +746,16 @@ def _decisions(root: pathlib.Path, home: pathlib.Path) -> dict[str, tuple[Any, .
     return decided
 
 
+def _decided_once_run(
+    root: pathlib.Path, home: pathlib.Path, scratch: pathlib.Path, producers: list[str]
+) -> dict[str, tuple[Any, ...]]:
+    """`_decisions` of a copy of the project at `root`, made at `scratch`, once `pivot repro` of
+    `producers` has run there."""
+    shutil.copytree(root, scratch, symlinks=True)
+    helpers.ok(helpers.run_pivot(scratch, home, "repro", *producers))
+    return _decisions(scratch, home)
+
+
 @pytest.mark.parametrize("key", ["p/cut@a", "p/cut"], ids=["instance", "template"])
 @pytest.mark.parametrize("producer", ["current", "not-current"])
 def test_a_mapped_stage_value_its_class_rejects_is_each_instances_decision(
@@ -737,8 +765,9 @@ def test_a_mapped_stage_value_its_class_rejects_is_each_instances_decision(
     reads) a value the params class rejects. No surface refuses the pipeline: with `p/plan`
     current, every prediction and the run name each instance that reads the value `cannot_run`
     with no run key, and the other `skip`; with `p/plan` not current, every prediction gives
-    `p/cut` `waits` on it and lists no instance, and the run runs `p/plan`, then decides each
-    instance so."""
+    `p/cut` `waits`, naming `p/plan` in its reason, and lists no instance, and the run
+    (`--keep-going`) runs `p/plan`, then decides each instance as `stage_decisions` does once
+    `p/plan` has run."""
     root, home = _project(tmp_path, code=_MAPPED_PARAMS_PIPELINE)
     (root / "params.yaml").write_text(f"{key}:\n  suffix: {{}}\n")
     if producer == "not-current":
@@ -749,7 +778,8 @@ def test_a_mapped_stage_value_its_class_rejects_is_each_instances_decision(
     predicted = {
         name: helpers.run_pivot(root, home, *args) for name, args in _REPRO_PREDICTIONS.items()
     }
-    ran = _ran(root, home, tmp_path / "run", "repro", "--json")
+    # A fail-fast run cancels an instance it has not yet decided once another fails
+    ran = _ran(root, home, tmp_path / "run", "repro", "--keep-going", "--json")
 
     if producer == "current":
         expected = {
@@ -769,11 +799,17 @@ def test_a_mapped_stage_value_its_class_rejects_is_each_instances_decision(
         output = proc.stdout + proc.stderr
         helpers.ok(proc)
         if name in _JSON_PREDICTIONS:
-            stages = json.loads(proc.stdout)["stages"]
-            assert {
-                stage: (row["outcome"], row["run_key"], row.get("waits_on", decided[stage][2]))
-                for stage, row in stages.items()
+            rows = {
+                stage: row
+                for stage, row in json.loads(proc.stdout)["stages"].items()
                 if stage.startswith("p/cut")
+            }
+            # The dry run's JSON carries `waits_on` only on a mapped stage blocked behind one the
+            # run fails, and none is here: a row names what it waits on in its reason
+            assert [stage for stage, row in rows.items() if "waits_on" in row] == [], (name, output)
+            assert {
+                stage: (row["outcome"], row["run_key"], agreement._waits(row["reason"]))
+                for stage, row in rows.items()
             } == {stage: decided[stage] for stage in decided if stage.startswith("p/cut")}, (
                 name,
                 output,
@@ -781,34 +817,46 @@ def test_a_mapped_stage_value_its_class_rejects_is_each_instances_decision(
         elif producer == "current":
             assert "Invalid params.yaml:" in output, (name, output)
     assert ran.returncode == 1, ran.stdout + ran.stderr
-    completed = _completed(ran)
-    assert {
-        stage: (event["outcome"], event["run_key"])
-        for stage, event in completed.items()
-        if stage in refused
-    } == dict.fromkeys(refused, ("cannot_run", None))
-    if producer == "current":
-        assert {stage: completed[stage]["run_key"] for stage in decided} == {
-            stage: run_key for stage, (_, run_key, _) in decided.items()
-        }
-    else:
-        assert completed["p/plan"]["outcome"] == "run"
+    completed = {
+        stage: (event["outcome"], event["run_key"]) for stage, event in _completed(ran).items()
+    }
+    assert {stage: completed[stage] for stage in refused} == dict.fromkeys(
+        refused, ("cannot_run", None)
+    )
+    settled = {stage: seen[:2] for stage, seen in decided.items() if seen[0] != "waits"}
+    assert {stage: completed[stage] for stage in settled} == settled
+    waiting = {stage: seen[2] for stage, seen in decided.items() if seen[0] == "waits"}
+    for index, (stage, producers) in enumerate(waiting.items()):
+        after = _decided_once_run(root, home, tmp_path / f"producers-ran-{index}", producers)
+        instances = {name: seen[:2] for name, seen in after.items() if name.startswith(f"{stage}@")}
+        assert instances, after
+        assert {
+            name: seen for name, seen in completed.items() if name.startswith(f"{stage}@")
+        } == instances, (completed, after)
 
 
 def test_a_structural_error_on_an_instance_key_still_refuses_every_surface(
     tmp_path: pathlib.Path,
 ) -> None:
-    """params.yaml gives one instance key a field its params class does not have: every
-    prediction, `pivot status`, `stage_decisions` and the run refuse the whole pipeline with the
-    same words, and the run starts no stage."""
+    """params.yaml gives one instance key a field its params class does not have: the run and
+    the leave-out run refuse the whole pipeline with an error naming the key and the field, and
+    start no stage; every prediction refuses it with the error of the run it predicts, and
+    `pivot status` and `stage_decisions` with the run's."""
     root, home = _project(tmp_path, code=_MAPPED_PARAMS_PIPELINE)
     (root / "params.yaml").write_text("p/cut@a:\n  sufix: x\n")
-    message = "params.yaml key 'p/cut@a': field 'sufix' is not a field of CutParams"
+    runs = {
+        "repro": ("repro", "--json"),
+        "leave-out run": ("repro", "--all", "--keep-going", "--json"),
+    }
+    own_run = {**_OWN_RUN, "status": "repro"}
 
     commands = {
         **{name: helpers.run_pivot(root, home, *args) for name, args in _REPRO_PREDICTIONS.items()},
         "status": helpers.run_pivot(root, home, "status", "--json"),
-        "repro": _ran(root, home, tmp_path / "run", "repro", "--json"),
+        **{
+            name: _ran(root, home, tmp_path / f"run-{index}", *args)
+            for index, (name, args) in enumerate(runs.items())
+        },
     }
     with contextlib.chdir(root), api.project_scope(root):
         pipeline = discovery.discover_pipeline(project_root=root)
@@ -816,12 +864,19 @@ def test_a_structural_error_on_an_instance_key_still_refuses_every_surface(
         with pytest.raises(exceptions.PipelineConfigError) as decided:
             api.stage_decisions(pipeline)
 
-    assert message in str(decided.value)
+    errors = {name: keep_going_agreement._error(proc.stderr, ()) for name, proc in commands.items()}
     for name, proc in commands.items():
         output = proc.stdout + proc.stderr
         assert proc.returncode == 1, (name, output)
-        assert message in " ".join(output.split()), (name, output)
-    assert _started(commands["repro"]) == []
+        if name in runs:
+            assert _started(proc) == [], (name, output)
+            assert "'p/cut@a'" in errors[name] and "'sufix'" in errors[name], (name, output)
+        else:
+            assert errors[name] == errors[own_run[name]], (name, output)
+    assert " ".join(str(decided.value).split()) in " ".join(errors["repro"].split()), (
+        str(decided.value),
+        errors["repro"],
+    )
 
 
 _TWO_INPUTS_PIPELINE = """\

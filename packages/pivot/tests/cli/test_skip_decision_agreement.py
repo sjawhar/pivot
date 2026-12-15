@@ -1272,8 +1272,9 @@ def test_an_incremental_metric_or_unsafe_stage_with_no_matching_lock_reads_no_ro
     kind: str,
 ) -> None:
     """A row an ordinary run filed, locally and on the remote, at the key of a stage whose
-    decision reads no row: every surface and the run run the stage, and no request reaches
-    the remote."""
+    decision reads no row, and the stage's output on disk with the bytes the row records, so the
+    row would bring the stage up to date if the decision read it: every surface and the run run
+    the stage, and no request reaches the remote."""
     ordinary_dir = tmp_path / "ordinary"
     ordinary_dir.mkdir()
     ordinary = _project(ordinary_dir)
@@ -1294,9 +1295,11 @@ def test_an_incremental_metric_or_unsafe_stage_with_no_matching_lock_reads_no_ro
     shutil.copyfile(
         cache.get_cache_path(ordinary / ".pivot/cache/files", record["hash"]), destination
     )
-    output = root / f"data/{stage}.txt"
+    with _loaded(root) as pipeline:
+        output = helpers.get_output_path(stage, pipeline=pipeline)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text("a")
+    assert cache.hash_file(output)[0] == record["hash"], "the row records the output on disk"
     # This external row came from an ordinary run, not from the ineligible stage's writer.
     with state.StateDB(root / ".pivot") as db:
         db.apply_deferred_writes(
@@ -1582,8 +1585,15 @@ def test_read_objects_known_on_the_current_remote_are_skip(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     root = _missing_read(tmp_path, request, monkeypatch, index="indexed")
+    # A read of the object through the resetting endpoint fails at its first reset, not after
+    # retries that outlast the command's timeout
+    helpers.ok(_cli(root, "config", "set", "remote.retries", "0"))
     with restores._resetting_server() as (endpoint, requests):
         monkeypatch.setenv("AWS_ENDPOINT_URL", endpoint)
+        # Before `_prediction`, whose leave-out run runs the stage when the decision says run
+        assert [(row["stage"], row["outcome"]) for row in _api_rows(root)] == [
+            ("test/read", "skip")
+        ]
         predicted = _prediction(root)
         _outcome(predicted, {"test/read": "skip"})
         _reason(predicted, "test/read", "unchanged")

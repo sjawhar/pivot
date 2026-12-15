@@ -2633,15 +2633,11 @@ def _helper_decision(
 
 
 def _helper_settled_run(
-    stage_name: str,
-    held: artifact_lock.LockHandle | None = None,
-    *,
-    run_key: str = _HELPER_RUN_KEY,
+    stage_name: str, held: artifact_lock.LockHandle | None = None
 ) -> settle.Settled:
-    """A settle that sends ``stage_name`` to run, holding ``held`` (by default nothing) for it,
-    with ``run_key`` as its decision's run key."""
+    """A settle that sends ``stage_name`` to run, holding ``held`` (by default nothing) for it."""
     return settle.Settled(
-        decision=_helper_decision(stage_name, "run", "No previous run", run_key),
+        decision=_helper_decision(stage_name, "run", "No previous run", _HELPER_RUN_KEY),
         result=None,
         held=artifact_lock.LockHandle([]) if held is None else held,
         remote_miss=None,
@@ -3471,24 +3467,14 @@ async def test_a_settle_error_fails_its_stage_and_no_other(
 
 @pytest.mark.anyio
 async def test_a_stage_whose_submission_fails_keeps_its_decisions_outcome_and_run_key(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
 ) -> None:
-    """One worker, and a pool whose every submission raises. first, then other, says run, each
-    with a run key of its own. Under keep-going each meets the broken pool and fails alone, with
-    the error as its reason, and its result and its completion name the outcome and run key of
-    its own decision."""
+    """One worker, and a pool whose every submission raises. Real settles send first, then
+    other, to run (no lock), each with a run key of its own. Under keep-going each meets the
+    broken pool and fails alone, with the error as its reason, and its result and its completion
+    name the outcome and run key of the decision its settle made."""
     pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
-    run_keys = {_HELPER_FIRST: _HELPER_RUN_KEY, _HELPER_OTHER: "fedcba9876543210" * 4}
-    monkeypatch.setattr(
-        settle,
-        "settle_stage",
-        _HelperSettles(
-            {
-                name: functools.partial(_helper_settled_run, name, run_key=run_key)
-                for name, run_key in run_keys.items()
-            }
-        ),
-    )
+    settles = mocker.spy(settle, "settle_stage")
     pool = _HelperRunPool(broken="the pool broke")
     monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
 
@@ -3501,10 +3487,21 @@ async def test_a_stage_whose_submission_fails_keeps_its_decisions_outcome_and_ru
                 results = await _helper_orchestrate(engine, tmp_path, max_workers=1)
                 await events.close()
 
-    decided = {name: ("run", run_key) for name, run_key in run_keys.items()}
+    decided = {
+        settled.decision.explanation["stage_name"]: (
+            settled.decision.outcome,
+            settled.decision.run_key,
+        )
+        for settled in settles.spy_return_list
+    }
+    assert {name: outcome for name, (outcome, _) in decided.items()} == dict.fromkeys(
+        (_HELPER_FIRST, _HELPER_OTHER), "run"
+    )
+    run_keys = {run_key for _, run_key in decided.values()}
+    assert None not in run_keys and len(run_keys) == 2, decided
     assert pool.submitted == [_HELPER_FIRST, _HELPER_OTHER]
     assert _helper_statuses(results) == dict.fromkeys(
-        run_keys, (StageStatus.FAILED, "Unexpected RuntimeError: the pool broke")
+        decided, (StageStatus.FAILED, "Unexpected RuntimeError: the pool broke")
     )
     assert {
         name: (result.get("outcome"), result.get("run_key")) for name, result in results.items()

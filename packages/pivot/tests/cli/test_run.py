@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
+import shutil
 import sys
 from typing import TYPE_CHECKING
 
@@ -604,14 +606,19 @@ def test_run_explain_names_each_stage_outcome(
     )
 
 
+def _register_chain(pipeline: compose.Pipeline) -> None:
+    """Register test/changed and test/downstream, which reads its output."""
+    with pipeline:
+        downstream(changed(pipeline.input("changed.txt", t=str)))
+
+
 def _register_chain_then(pipeline: compose.Pipeline, change: str) -> None:
-    """Register and run test/changed and test/downstream, which reads its output, then edit
+    """Register (``_register_chain``) and run test/changed and test/downstream, then edit
     test/changed's ``input``, or its ``output`` by hand."""
     raw_dir = pipeline.root / "data" / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
     (raw_dir / "changed.txt").write_text("changed")
-    with pipeline:
-        downstream(changed(pipeline.input("changed.txt", t=str)))
+    _register_chain(pipeline)
     assert {r["status"] for r in executor.run(pipeline=pipeline).values()} == {"ran"}
     if change == "input":
         (raw_dir / "changed.txt").write_text("changed again")
@@ -619,6 +626,20 @@ def _register_chain_then(pipeline: compose.Pipeline, change: str) -> None:
         edited = _output(pipeline, "changed")
         edited.unlink()  # the output links to a read-only cache object
         edited.write_text("EDITED")
+
+
+def _decided_once_run(
+    root: pathlib.Path, producers: list[str], targets: list[str]
+) -> dict[str, tuple[str, str | None]]:
+    """Each stage's outcome and run key in `stage_decisions(targets, single_stage=True)` of the
+    chain's project copied at ``root``, once ``producers`` have run there."""
+    with contextlib.chdir(root), api.project_scope(root):
+        pipeline = compose.Pipeline("test", root=root)
+        _register_chain(pipeline)
+        ran = executor.run(stages=producers, single_stage=True, pipeline=pipeline)
+        assert {result["status"] for result in ran.values()} == {"ran"}, ran
+        rows = api.stage_decisions(pipeline, targets, single_stage=True)
+    return {row["stage"]: (row["outcome"], row["run_key"]) for row in rows}
 
 
 @pytest.mark.parametrize(
@@ -639,14 +660,15 @@ def _register_chain_then(pipeline: compose.Pipeline, change: str) -> None:
 def test_run_predictions_decide_targets_given_downstream_first_in_the_runs_order(
     mock_discovery: compose.Pipeline,
     runner: click.testing.CliRunner,
+    tmp_path_factory: pytest.TempPathFactory,
     change: str,
     expected: dict[str, tuple[str, list[str]]],
 ) -> None:
     """Given test/downstream before test/changed, whose output it reads, `pivot run` starts
     test/changed first, and `run --dry-run --json`, `run --explain` and
     `stage_decisions(single_stage=True)` decide them in that order: test/downstream waits on a
-    test/changed that runs, and skips with the key the run gives it when test/changed
-    restores."""
+    test/changed that runs, and the run decides it as `stage_decisions` does once test/changed
+    has run; it skips with the key the run gives it when test/changed restores."""
     targets = ["test/downstream", "test/changed"]
     _register_chain_then(mock_discovery, change)
 
@@ -670,19 +692,26 @@ def test_run_predictions_decide_targets_given_downstream_first_in_the_runs_order
         name: (_EXPLAINED_OUTCOMES[word], key)
         for name, (word, key) in _explained(explain.stderr).items()
     } == predicted
+    before = tmp_path_factory.mktemp("before-the-run") / "project"
+    shutil.copytree(mock_discovery.root, before, symlinks=True)
 
     ran = runner.invoke(cli.cli, ["run", "--json", *targets])
 
     assert ran.exit_code == 0, ran.output
-    completed = helpers.completed_stages(ran.stdout)
-    assert {name: event["outcome"] for name, event in completed.items()} == {
+    completed = {
+        name: (event["outcome"], event["run_key"])
+        for name, event in helpers.completed_stages(ran.stdout).items()
+    }
+    assert {name: outcome for name, (outcome, _) in completed.items()} == {
         "test/changed": expected["test/changed"][0],
         "test/downstream": "run" if change == "input" else "skip",
     }
-    decided = {name: seen for name, seen in predicted.items() if seen[0] != "waits"}
-    assert {
-        name: (completed[name]["outcome"], completed[name]["run_key"]) for name in decided
-    } == decided
+    settled = {name: seen for name, seen in predicted.items() if seen[0] != "waits"}
+    assert {name: completed[name] for name in settled} == settled
+    for row in decided:
+        if row["outcome"] == "waits":
+            after = _decided_once_run(before, row["waits_on"], targets)
+            assert completed[row["stage"]] == after[row["stage"]], (completed, after)
 
 
 @pytest.mark.parametrize(

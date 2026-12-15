@@ -30,20 +30,22 @@ class _Row(NamedTuple):
     kind: _RowKind
     """"decided" (skip, restore, run_cache or run: the run decides the same, with the same run
     key); "after upstream" (waits: would run only because a stage upstream would); "would
-    fail"; "blocked"; "not expanded" (a mapped stage's row standing for the instances the run
-    adds)."""
+    fail" (cannot_run); "blocked"; "not expanded" (a mapped stage's row standing for the
+    instances the run adds)."""
     reason: str
-    outcome: str | None
+    outcome: str
     run_key: str | None
 
 
 _BLOCKED = re.compile(r"upstream '[^']+' would fail")
 
+_DECISION_FIELDS = ("outcome", "run_key")
+
 
 def _row(entry: dict[str, Any]) -> _Row:
     reason: str = entry["reason"]
-    outcome: str | None = entry["outcome"] if "outcome" in entry else None
-    run_key: str | None = entry["run_key"] if "run_key" in entry else None
+    outcome: str = entry["outcome"]
+    run_key: str | None = entry["run_key"]
     if reason.startswith(status.NOT_EXPANDED_REASON_PREFIX):
         kind: _RowKind = "not expanded"
     elif _BLOCKED.fullmatch(reason):
@@ -52,7 +54,7 @@ def _row(entry: dict[str, Any]) -> _Row:
         kind = "after upstream"
     elif outcome in ("skip", "restore", "run_cache", "run"):
         kind = "decided"
-    elif outcome in (None, "cannot_run"):
+    elif outcome == "cannot_run":
         kind = "would fail"
     else:
         raise AssertionError(entry)
@@ -64,6 +66,36 @@ def _not_expanded(rows: Mapping[str, _Row]) -> set[str]:
     return {name for name, row in rows.items() if row.kind == "not expanded"}
 
 
+def _decided(event: Mapping[str, Any]) -> bool:
+    """Whether the run decided the stage of ``event``, a `stage_complete` event: each stage it
+    skips, restores, runs or fails, but one it blocks or cancels, and a mapped stage whose
+    expansion it fails, whose event has index 0, as the run numbers no mapped stage."""
+    return not (
+        event["status"] in ("blocked", "cancelled")
+        or (event["status"] == "failed" and event["index"] == 0)
+    )
+
+
+def _field_disagreements(
+    rows: Mapping[str, Mapping[str, Any]], completed: Sequence[Mapping[str, Any]]
+) -> list[str]:
+    """Each row of the dry run's document names its outcome and run key, a mapped stage's row
+    included (`cannot_run` or `waits`, with a null run key), and the `stage_complete` event of
+    each stage the run decides names both; the event of a stage it did not decide
+    (``_decided``) names neither."""
+    found = [
+        f"names its outcome and run key: the dry run's {name}: {entry}"
+        for name, entry in rows.items()
+        if not all(field in entry for field in _DECISION_FIELDS)
+    ]
+    found += [
+        f"names its outcome and run key exactly when the run decided its stage: {event}"
+        for event in completed
+        if [field in event for field in _DECISION_FIELDS] != [_decided(event)] * 2
+    ]
+    return found
+
+
 class _Outcome(NamedTuple):
     """What the run did with a stage, by its `stage_complete` event (``_outcome``)."""
 
@@ -72,27 +104,17 @@ class _Outcome(NamedTuple):
     """"ran", "skipped" (including restores), "failed", "blocked", or its other status."""
     reason: str
     outcome: str | None
-    """The outcome of the run's decision; for a failed mapped stage, whose expansion no decision
-    reached, "cannot_run", as the dry run names it; None for a stage no decision reached
-    otherwise (blocked, cancelled)."""
+    """The outcome of the run's decision; None for a stage the run did not decide
+    (``_decided``)."""
     run_key: str | None
 
 
 def _outcome(event: Mapping[str, Any]) -> _Outcome:
-    if "outcome" in event and event["outcome"] in ("skip", "restore", "run_cache"):
-        did = "skipped"
-    elif event["status"] == "ran":
-        did = "ran"
-    elif event["status"] == "cached":
-        did = "skipped"
-    else:
-        did = event["status"]
-    if "outcome" in event:
-        outcome: str | None = event["outcome"]
-    else:
-        outcome = "cannot_run" if did == "failed" else None
-    run_key: str | None = event["run_key"] if "run_key" in event else None
-    return _Outcome(event["stage"], did, event["reason"], outcome, run_key)
+    if not _decided(event):
+        return _Outcome(event["stage"], event["status"], event["reason"], None, None)
+    outcome: str = event["outcome"]
+    did = "skipped" if outcome in ("skip", "restore", "run_cache") else event["status"]
+    return _Outcome(event["stage"], did, event["reason"], outcome, event["run_key"])
 
 
 # What the run may do with the stage of a row that waits, or with each instance a row not
@@ -154,7 +176,7 @@ def _stderr_disagreements(
 def _stop_disagreements(
     dry: subprocess.CompletedProcess[str],
     ran: subprocess.CompletedProcess[str],
-    completed: Sequence[_Outcome],
+    completed: Sequence[Mapping[str, Any]],
 ) -> list[str]:
     """A dry run that stops before its document stops as the run does: both exit non-zero, and
     the run before any stage completes."""
@@ -175,10 +197,11 @@ def _row_disagreements(
     run) is a stage the run decides with the same outcome and run key. A row that would run only
     because a stage upstream of it would (it waits) is a stage the run runs or skips: what that
     stage writes is known only once it has run. A row that would fail is a stage the run fails
-    with the same outcome, run key (none) and reason; one that is blocked, a stage the run
-    blocks. The instances a not-yet-expanded row stands for are each run or skipped; or, the
-    limit, the run fails that mapped stage's expansion, or blocks it, once the producer has run
-    (``_UNEXPANDED``)."""
+    with the same reason and the same outcome and run key (none), or, a mapped stage whose
+    expansion the run fails, which no decision reaches, with `cannot_run` and no run key, as
+    `stage_decisions` names it; one that is blocked, a stage the run blocks. The instances a
+    not-yet-expanded row stands for are each run or skipped; or, the limit, the run fails that
+    mapped stage's expansion, or blocks it, once the producer has run (``_UNEXPANDED``)."""
     not_expanded = _not_expanded(rows)
     by_row = dict[str, list[_Outcome]]()
     for outcome in completed:
@@ -209,10 +232,14 @@ def _row_disagreements(
                 case "blocked":
                     agrees = outcome.status == "blocked"
                 case "would fail":
+                    failed = (
+                        ("cannot_run", None)
+                        if outcome.outcome is None
+                        else (outcome.outcome, outcome.run_key)
+                    )
                     agrees = (
                         outcome.status == "failed"
-                        and (row.outcome or "cannot_run", row.run_key)
-                        == (outcome.outcome, outcome.run_key)
+                        and (row.outcome, row.run_key) == failed
                         and _normal(row.reason, roots) == _normal(outcome.reason, roots)
                     )
                 case _:
@@ -308,23 +335,29 @@ def disagreements(
 ) -> list[str]:
     """Each way the leave-out dry run ``dry`` and the `--jsonl` run ``ran`` of one tree (copies
     at ``roots``) disagree, each named, rule by rule: their stderr (``_stderr_disagreements``);
-    a dry run that stops before its document (``_stop_disagreements``); else the rows, each
-    stage's outcome and run key among them (``_row_disagreements``), a row not yet expanded
-    whose producer the dry run found current (``_producer_disagreements``), `would_remove`
+    a dry run that stops before its document (``_stop_disagreements``); else a row or a
+    `stage_complete` event that leaves out the outcome or run key it must name
+    (``_field_disagreements``), and once each names them, the rows, each stage's outcome and
+    run key among them (``_row_disagreements``), a row not yet expanded whose producer the dry
+    run found current (``_producer_disagreements``), `would_remove`
     (``_removal_disagreements``) and the exit codes (``_exit_disagreements``), the run's stages
     and removals read from its JSONL events.
     """
     events = helpers.jsonl_events(ran.stdout)
-    completed = [_outcome(event) for event in events if event["type"] == "stage_complete"]
+    completed = [event for event in events if event["type"] == "stage_complete"]
     found = _stderr_disagreements(dry, ran, roots)
     if not dry.stdout.strip():
         return [*found, *_stop_disagreements(dry, ran, completed)]
     document = json.loads(dry.stdout)
+    unnamed = _field_disagreements(document["stages"], completed)
+    if unnamed:
+        return [*found, *unnamed]
     rows = {name: _row(entry) for name, entry in document["stages"].items()}
+    outcomes = [_outcome(event) for event in completed]
     return [
         *found,
-        *_row_disagreements(rows, completed, roots=roots),
+        *_row_disagreements(rows, outcomes, roots=roots),
         *_producer_disagreements(rows),
         *_removal_disagreements(document, events, rows),
-        *_exit_disagreements(dry, ran, rows, completed),
+        *_exit_disagreements(dry, ran, rows, outcomes),
     ]

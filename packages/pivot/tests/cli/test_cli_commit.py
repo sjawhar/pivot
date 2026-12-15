@@ -1527,6 +1527,22 @@ with Pipeline("demo") as pipeline:
 """
 
 
+def _helper_reported(output: str) -> dict[str, list[str]]:
+    """The stages `pivot commit`'s report lists, by the first word of the line heading their list
+    ("Committed", "Failed")."""
+    reported = dict[str, list[str]]()
+    listed: list[str] | None = None
+    for line in output.splitlines():
+        heading = line.split(" ", 1)[0]
+        if heading in ("Committed", "Failed"):
+            listed = reported.setdefault(heading, [])
+        elif listed is not None and line.startswith("  "):
+            listed.append(line.strip())
+        else:
+            listed = None
+    return reported
+
+
 @pytest.mark.parametrize("modes", ["hardlink", "symlink"])
 def test_commit_fails_only_the_stage_whose_file_its_cache_object_cannot_link(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path, modes: str
@@ -1556,8 +1572,10 @@ def test_commit_fails_only_the_stage_whose_file_its_cache_object_cannot_link(
         result = runner.invoke(cli.cli, ["commit"])
 
         assert result.exit_code == 1, result.output
-        assert "Committed 1 stage(s):\n  demo/note\n" in result.output, result.output
-        assert "Failed 1 stage(s):\n  demo/script\n" in result.output, result.output
+        assert _helper_reported(result.output) == {
+            "Committed": ["demo/note"],
+            "Failed": ["demo/script"],
+        }, result.output
         refusal = (
             f"Stage 'demo/script': cannot commit output demo/script: Cache object {cache_object} "
             + f"is recorded non-executable, but {script} needs isexec=True. — skipping"
@@ -1613,8 +1631,9 @@ def test_commit_fails_only_the_stage_whose_params_do_not_validate(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
     """params.yaml gives demo/script a value its params class rejects, which a run fails that
-    stage alone for. `pivot commit` fails demo/script, naming the value's error, still commits
-    demo/note after it, reports both and exits 1; no lock is written for demo/script."""
+    stage alone for. `pivot commit` fails demo/script, naming the field, its value and the params
+    class, still commits demo/note after it, reports both and exits 1; no lock is written for
+    demo/script."""
     with isolated_pivot_dir(runner, tmp_path) as root:
         _helper_suffixed_outputs(root)
         (root / "params.yaml").write_text("demo/script:\n  suffix: 3\n")
@@ -1622,11 +1641,15 @@ def test_commit_fails_only_the_stage_whose_params_do_not_validate(
         result = runner.invoke(cli.cli, ["commit"])
 
         assert result.exit_code == 1, result.output
-        assert "Committed 1 stage(s):\n  demo/note\n" in result.output, result.output
-        assert "Failed 1 stage(s):\n  demo/script\n" in result.output, result.output
+        assert _helper_reported(result.output) == {
+            "Committed": ["demo/note"],
+            "Failed": ["demo/script"],
+        }, result.output
         flat = " ".join(result.output.split())
-        assert "Stage 'demo/script': Invalid params.yaml:" in flat, result.output
-        assert "Input should be a valid string" in flat, result.output
+        assert (
+            "Stage 'demo/script': Invalid params.yaml: field 'suffix' value 3 is invalid for "
+            + "SuffixParams:"
+        ) in flat, result.output
         assert _helper_lock_bytes(root, "script") is None
         assert _helper_lock_bytes(root, "note") is not None
 
@@ -1645,8 +1668,10 @@ def test_commit_fails_only_the_stage_whose_lock_cannot_be_read(
         result = runner.invoke(cli.cli, ["commit"])
 
         assert result.exit_code == 1, result.output
-        assert "Committed 1 stage(s):\n  demo/note\n" in result.output, result.output
-        assert "Failed 1 stage(s):\n  demo/script\n" in result.output, result.output
+        assert _helper_reported(result.output) == {
+            "Committed": ["demo/note"],
+            "Failed": ["demo/script"],
+        }, result.output
         flat = " ".join(result.output.split())
         assert "Stage 'demo/script': cannot read its lock: Is a directory" in flat, result.output
         assert script_lock.is_dir()

@@ -1026,11 +1026,11 @@ def test_a_key_the_run_found_no_file_for_is_refused_as_pivot_status_refuses_it(
 def test_an_instance_the_runs_targets_left_out_is_decided_as_stage_decisions_decides_it(
     set_project_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A run targeted at `p/_helper_cut@a` adds that instance alone. `p/_helper_cut@b` is a file
-    it read, and its producer is current, so `explain` decides it as `stage_decisions` does
-    once the mapped stage expands: it never ran. The answer adds no instance to the engine's
-    registry, so `stage_info` still names it not yet expanded; a key no file has is still
-    refused."""
+    """A run targeted at `p/_helper_cut@a` runs `p/_helper_plan` and adds that instance alone.
+    `p/_helper_cut@b` is a file it read, and `explain` of it expands the mapped stage whole, as
+    `stage_decisions` with no targets does, so both decide that instance on the same files: it
+    never ran, with the same run key. The answer adds no instance to the engine's registry, so
+    `stage_info` still names it not yet expanded; a key no file has is still refused."""
     explain, info, unknown = _helper_run_then_query(
         set_project_root,
         monkeypatch,
@@ -1041,16 +1041,16 @@ def test_an_instance_the_runs_targets_left_out_is_decided_as_stage_decisions_dec
             ("explain", "p/_helper_cut@zzz"),
         ],
     )
+    decided = _decisions(set_project_root, chain=False)
 
-    why = "'p/_helper_cut' added only the instances its run's targets name"
+    assert (decided["p/_helper_cut@a"][0], decided["p/_helper_cut@b"][0]) == ("skip", "run"), (
+        decided
+    )
+    assert isinstance(decided["p/_helper_cut@b"][2], str), decided
+    _decided_as(explain, decided["p/_helper_cut@b"])
     assert isinstance(explain, dict), explain
-    assert (explain["stage_name"], explain["will_run"], explain["reason"]) == (
-        "p/_helper_cut@b",
-        True,
-        "No previous run",
-    ), explain
-    assert (explain.get("outcome"), explain.get("waits_on")) == ("run", []), explain
-    assert isinstance(explain.get("run_key"), str), explain
+    assert (explain["stage_name"], explain["will_run"]) == ("p/_helper_cut@b", True), explain
+    why = "'p/_helper_cut' added only the instances its run's targets name"
     assert isinstance(info, ValueError), info
     assert str(info) == f"'p/_helper_cut@b' is not yet expanded: {why}"
     assert isinstance(unknown, ValueError), unknown
@@ -1061,23 +1061,31 @@ def test_explain_of_a_mapped_stage_whose_producer_is_current_names_its_instances
     set_project_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A run targeted at `p/_helper_plan` expands nothing, and leaves it current. `explain` of
-    `p/_helper_cut` expands it as `pivot status --explain` does and explains its instances,
-    which never ran: it would run, with no outcome of its own, as `stage_decisions` gives no
-    row for an expanded mapped stage. The engine's registry keeps no instance of it."""
-    template, info = _helper_run_then_query(
+    `p/_helper_cut` expands it as `pivot status --explain` does: it would run, and its summary
+    names each instance, with no outcome of its own, as `stage_decisions` gives no row for an
+    expanded mapped stage. `explain` of each instance decides it as `stage_decisions` does: it
+    never ran. The engine's registry keeps no instance of it."""
+    instances = ["p/_helper_cut@a", "p/_helper_cut@b"]
+    template, *explained, info = _helper_run_then_query(
         set_project_root,
         monkeypatch,
         ["p/_helper_plan"],
-        [("explain", "p/_helper_cut"), ("stage_info", "p/_helper_cut@a")],
+        [
+            ("explain", "p/_helper_cut"),
+            *(("explain", name) for name in instances),
+            ("stage_info", "p/_helper_cut@a"),
+        ],
     )
+    decided = _decisions(set_project_root, chain=False)
 
+    assert "p/_helper_cut" not in decided, decided
+    assert [decided[name][0] for name in instances] == ["run", "run"], decided
+    for explanation, name in zip(explained, instances, strict=True):
+        _decided_as(explanation, decided[name])
     assert isinstance(template, dict), template
     assert template["will_run"] is True, template
-    assert template["reason"] == (
-        "Expanded into 2 stages; would run: p/_helper_cut@a (No previous run), "
-        + "p/_helper_cut@b (No previous run)"
-    ), template
-    assert "outcome" not in template, template
+    assert [name for name in instances if name in template["reason"]] == instances, template
+    assert [key for key in ("outcome", "run_key", "waits_on") if key in template] == [], template
     assert isinstance(info, ValueError), info
     assert str(info).startswith("'p/_helper_cut@a' is not yet expanded: "), info
 
@@ -1088,36 +1096,27 @@ def test_explain_of_a_mapped_stage_over_one_that_waits_waits_on_it(
     """`p/_helper_build` is mapped over the instances of `p/_helper_cut`. A run targeted at
     `p/_helper_plan` expands neither, and its input changes after the run: `p/_helper_cut` waits
     for its producer, and `p/_helper_build`, whose producer is no stage, waits for
-    `p/_helper_cut`, as `stage_decisions` names both."""
-    monkeypatch.chdir(set_project_root)
-    (set_project_root / ".git").mkdir(exist_ok=True)
-    (set_project_root / "data" / "raw").mkdir(parents=True)
-    plan = set_project_root / "data" / "raw" / "plan.yaml"
-    plan.write_text("a: 1\n")
+    `p/_helper_cut`. `explain` decides both as `stage_decisions` does."""
+    cut, build = _helper_run_then_query(
+        set_project_root,
+        monkeypatch,
+        ["p/_helper_plan"],
+        [("explain", "p/_helper_cut"), ("explain", "p/_helper_build")],
+        plan="a: 1\n",
+        chain=True,
+        replan="a: 2\n",
+    )
+    decided = _decisions(set_project_root, chain=True)
 
-    async def _explain() -> list[StageExplanation]:
-        async with Engine(pipeline=_helper_mapped_pipeline(set_project_root, chain=True)) as eng:
-            eng.add_source(
-                sources.OneShotSource(stages=["p/_helper_plan"], force=False, reason="test")
-            )
-            await eng.run(exit_on_completion=True)
-            plan.write_text("a: 2\n")
-            handler = AgentRpcHandler(engine=eng)
-            return [
-                cast("StageExplanation", await handler.handle_query("explain", {"stage": name}))
-                for name in ("p/_helper_cut", "p/_helper_build")
-            ]
-
-    cut, build = anyio.run(_explain)
-
-    for explanation, waits_on in ((cut, ["p/_helper_plan"]), (build, ["p/_helper_cut"])):
+    names = ("p/_helper_cut", "p/_helper_build")
+    assert {name: (decided[name][0], decided[name][3]) for name in names} == {
+        "p/_helper_cut": ("waits", ["p/_helper_plan"]),
+        "p/_helper_build": ("waits", ["p/_helper_cut"]),
+    }, decided
+    for explanation, name in zip((cut, build), names, strict=True):
+        _decided_as(explanation, decided[name])
+        assert isinstance(explanation, dict), explanation
         assert explanation["will_run"] is True, explanation
-        assert explanation["reason"].startswith("Not yet expanded: "), explanation
-        assert (
-            explanation.get("outcome"),
-            explanation.get("run_key"),
-            explanation.get("waits_on"),
-        ) == ("waits", None, waits_on), explanation
 
 
 def test_the_engine_keeps_the_keys_its_run_read_for_each_template(

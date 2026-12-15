@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 import shutil
+import stat
 from typing import TYPE_CHECKING
 
 import lmdb
@@ -902,6 +904,17 @@ def _helper_read_pair(first: str, second: str) -> str:
     return first + second
 
 
+def _helper_entries(root: pathlib.Path) -> dict[str, str]:
+    """Each entry of the workspace at project root ``root`` (``.git`` and ``.pivot``, git's and
+    pivot's own state, left out), by its path relative to ``root``, with its type and
+    permissions (``stat.filemode``), symlinks not followed."""
+    return {
+        str(path.relative_to(root)): stat.filemode(path.lstat().st_mode)
+        for path in root.rglob("*")
+        if path.relative_to(root).parts[0] not in (".git", ".pivot")
+    }
+
+
 def _helper_decisions(
     pipeline: Pipeline, restorable: dict[str, track.PvtData] | None = None
 ) -> dict[str, tuple[str | None, str | None]]:
@@ -923,18 +936,20 @@ def _helper_decisions(
 def test_dry_run_keep_going_explains_each_read_of_a_restorable_path_as_after_the_restore(
     mock_discovery: Pipeline, runner: click.testing.CliRunner
 ) -> None:
-    """A prediction with --checkout-missing restores nothing and decides each stage as the run
-    decides it after its restore, for each way a stage reads a restorable path: dir reads an
-    existing directory that holds the restorable file dir/f.txt, link a symlink to that
-    directory, outer a directory that holds the restorable directory outer/inner, raw the
-    directory that holds them all (and the symlinks link and alias, which its hash leaves out),
-    and pair dir besides the subdirectory sub of the restorable directory images. file, images,
-    sub and png read a restorable path or a member of its listing, alias reaches the restorable
-    file inputs/x.txt through a symlink, and input reads the directory input, which holds none:
-    path parts decide, so inputs/x.txt is not inside input, though its path starts with
-    input's. The dependency check counts each read present. No stage has run, so each would
-    run, with the run key its dependency hashes give: the key the prediction gives is the key
-    after the restore, and it changes with the restore for each stage but input."""
+    """A prediction with --checkout-missing restores nothing: it leaves each entry of the
+    workspace as it was, each restorable path still missing, where the run's restore brings
+    each back. It decides each stage as the run decides it after that restore, for each way a
+    stage reads a restorable path: dir reads an existing directory that holds the restorable
+    file dir/f.txt, link a symlink to that directory, outer a directory that holds the
+    restorable directory outer/inner, raw the directory that holds them all (and the symlinks
+    link and alias, which its hash leaves out), and pair dir besides the subdirectory sub of the
+    restorable directory images. file, images, sub and png read a restorable path or a member
+    of its listing, alias reaches the restorable file inputs/x.txt through a symlink, and input
+    reads the directory input, which holds none: path parts decide, so inputs/x.txt is not
+    inside input, though its path starts with input's. The dependency check counts each read
+    present. No stage has run, so each would run, with the run key its dependency hashes give:
+    the key the prediction gives is the key after the restore, and it changes with the restore
+    for each stage but input."""
     raw = mock_discovery.root / "data" / "raw"
     (raw / "dir").mkdir(parents=True)
     (raw / "dir" / "present.txt").write_text("present")
@@ -995,10 +1010,14 @@ def test_dry_run_keep_going_explains_each_read_of_a_restorable_path_as_after_the
     )
     assert runnable.errors == []
     on_disk = _helper_decisions(mock_discovery)
+    before = _helper_entries(mock_discovery.root)
 
     predicted = _helper_decisions(mock_discovery, found.restorable)
 
+    assert _helper_entries(mock_discovery.root) == before
+    assert [path for path in found.restorable if os.path.lexists(path)] == []
     executor_core.verify_tracked_files(mock_discovery.root, checkout_missing=True)
+    assert [path for path in found.restorable if not os.path.lexists(path)] == []
     restored = _helper_decisions(mock_discovery)
     assert predicted == restored
     assert {outcome for outcome, _ in restored.values()} == {"run"}

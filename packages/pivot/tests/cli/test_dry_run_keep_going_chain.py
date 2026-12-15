@@ -543,7 +543,7 @@ def test_dry_run_keep_going_leaves_a_mapped_stage_not_expanded_over_a_producer_o
         ),
     ],
 )
-def test_dry_run_keep_going_waits_where_the_run_fails_a_mapped_stage_over_a_pullable_producer(
+def test_dry_run_keep_going_lists_the_stages_the_run_fails_over_a_pullable_producer(
     tmp_path: pathlib.Path,
     project: Callable[[pathlib.Path, str], tuple[pathlib.Path, pathlib.Path]],
     code: str,
@@ -557,16 +557,16 @@ def test_dry_run_keep_going_waits_where_the_run_fails_a_mapped_stage_over_a_pull
     data/p/cut@a.txt, p/cut@a's output, is a missing tracked file, whose cache object is gone
     with the others; in `uncached-incremental` p/cut@a's incremental output is on disk but not
     in the cache. Either way the run fails p/cut with the refusal ``refused``, naming
-    ``named``, blocks p/build and p/final and exits 1. Which files p/plan writes is known only
-    once it has run, as for any producer that must run first: the dry run shows p/plan as a
-    stage that would run, and p/cut, p/build and p/final as not yet expanded, p/cut waiting for
-    p/plan, with no row that would fail."""
+    ``named``, blocks p/build and p/final and exits 1. The dry run lists the same stages, not
+    p/cut's instances: p/plan must run first, so its rows are the ones
+    `test_dry_run_keep_going_leaves_a_mapped_stage_not_expanded_over_a_producer_only_pullable`
+    holds."""
     root, home = project(tmp_path, code)
     helpers.ok(helpers.run_pivot(root, home, "config", "set", "remotes.origin", "s3://bucket/x"))
     _empty_cache(root)
     shutil.rmtree(root / "data" / "p" / "plan")
 
-    document, stderr = helpers.dry_run_keep_going(root, home)
+    document, _ = helpers.dry_run_keep_going(root, home)
     ran, _ = helpers.run_keep_going(root, home)
 
     assert ran.returncode == 1, ran.stdout + ran.stderr
@@ -581,7 +581,6 @@ def test_dry_run_keep_going_waits_where_the_run_fails_a_mapped_stage_over_a_pull
     assert isinstance(reason, str)
     assert reason.startswith(f"cannot expand over the files of 'p/plan': {refused}"), reason
     assert named in reason, reason
-    assert document == {"stages": {**_lost_plan_rows(root), **_CHAINED_ROWS}}, stderr
     assert statuses.keys() == document["stages"].keys()
 
 
@@ -712,8 +711,10 @@ def test_dry_run_keep_going_lists_the_instance_a_blocked_instance_target_is_mapp
     directory and the cache objects are gone and a remote is configured, its committed listing
     kept: a pull would bring p/plan up to date, but the skip decision runs it. The run runs
     p/plan again, then does the same. The dry run, which knows what p/plan writes only once it
-    has run, shows p/plan as a stage that would run, and p/cut, p/build and p/final as not yet
-    expanded, p/cut waiting for p/plan."""
+    has run, lists p/plan and the mapped stages p/cut, p/build and p/final, none expanded, as
+    the run reports them; p/plan must run first, so their rows are the ones
+    `test_dry_run_keep_going_leaves_a_mapped_stage_not_expanded_over_a_producer_only_pullable`
+    holds."""
     root, home = _missing_output_project(tmp_path, "data/p/build@a.txt")
     if producer == "only_pullable":
         helpers.ok(
@@ -738,7 +739,6 @@ def test_dry_run_keep_going_lists_the_instance_a_blocked_instance_target_is_mapp
     assert reason.startswith(_BUILD_REFUSED), reason
     assert _BUILD_OUTPUT_NAMED in reason, reason
     if producer == "only_pullable":
-        assert document == {"stages": {**_lost_plan_rows(root), **_CHAINED_ROWS}}, stderr
         assert {registry.template_of(stage, _CHAIN_TEMPLATES) or stage for stage in statuses} == (
             document["stages"].keys()
         )

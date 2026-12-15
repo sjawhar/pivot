@@ -14,8 +14,8 @@ run. Each test name holds ``checkout_missing``.
 from __future__ import annotations
 
 import json
-import pathlib
 import shutil
+import stat
 import subprocess
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -24,9 +24,11 @@ import pytest
 from pivot.storage import cache, track
 from tests import helpers
 from tests.cli import keep_going_agreement
+from tests.cli import test_dry_run_keep_going_generated as generated
 from tests.cli import test_skip_decision_agreement as agreement
 
 if TYPE_CHECKING:
+    import pathlib
     from collections.abc import Callable
 
 
@@ -83,6 +85,34 @@ def _surfaces(stage: str) -> dict[str, _Surface]:
         "dry_run": _Surface(("repro", "--dry-run", "--json"), ("repro", "--json")),
         "explain": _Surface(("repro", "--explain"), ("repro", "--json"), text=True),
         "run_dry_run": _Surface(("run", stage, "--dry-run", "--json"), ("run", stage, "--json")),
+    }
+
+
+@pytest.fixture(scope="module")
+def initialized(tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
+    """A directory holding an empty pivot project in a git repository, ``project``, and the
+    home its commands run with, ``home`` (``helpers.git_project``), made once; each test's
+    projects are copies of it (``_project``)."""
+    made = tmp_path_factory.mktemp("initialized")
+    helpers.git_project(made)
+    return made
+
+
+def _project(source: pathlib.Path, directory: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    """A copy at ``directory`` of ``source``, a directory holding a project and its home, as
+    the same tree (``generated._copy_tree``); its root and home."""
+    generated._copy_tree(source, directory)
+    return directory / "project", directory / "home"
+
+
+def _entries(root: pathlib.Path) -> dict[str, str]:
+    """Each entry of the workspace at project root ``root`` (``.git`` and ``.pivot``, git's and
+    pivot's own state, left out), by its path relative to ``root``, with its type and
+    permissions (``stat.filemode``), symlinks not followed."""
+    return {
+        str(path.relative_to(root)): stat.filemode(path.lstat().st_mode)
+        for path in root.rglob("*")
+        if path.relative_to(root).parts[0] not in (".git", ".pivot")
     }
 
 
@@ -194,11 +224,10 @@ def _directory_holding_a_file_the_cache_lacks(root: pathlib.Path, home: pathlib.
     _drop_object(root, root / "data/raw/dir/f.txt")
 
 
-def _fifo_in_a_tracked_file_s_place(root: pathlib.Path, home: pathlib.Path) -> None:
+def _fifo_in_a_tracked_file_s_place(root: pathlib.Path) -> None:
     """A FIFO stands where tracked file input.txt was, its object in the cache: a run outside
     leave-out mode replaces it with the object (``tracked_restore.restore_tracked``), and a run
     in leave-out mode leaves it in place and leaves its reader out."""
-    _tracked_file(root, home)
     helpers.occupy(root / "data/raw/input.txt", "fifo")
 
 
@@ -210,72 +239,106 @@ class _Tree(NamedTuple):
     build: Callable[[pathlib.Path, pathlib.Path], None]
     outcome: str | None
     """The outcome the run gives the stage of interest; None where it leaves it out."""
+    restored: tuple[str, ...]
+    """Each tracked path that the restore of a run outside leave-out mode brings back."""
+    after_copy: Callable[[pathlib.Path], None] | None = None
+    """The last change, made in each project once the copies are made (``_projects``): a FIFO,
+    which ``generated._copy_tree`` refuses to copy."""
 
 
 _TREES = {
-    "a-tracked-file": _Tree('read(pipeline.input("input.txt", t=str))', _tracked_file, "skip"),
+    "a-tracked-file": _Tree(
+        'read(pipeline.input("input.txt", t=str))', _tracked_file, "skip", ("data/raw/input.txt",)
+    ),
     "a-file-of-a-restored-directory": _Tree(
-        'read(pipeline.input("corpus/a.txt", t=str))', _file_of_a_restored_directory, "skip"
+        'read(pipeline.input("corpus/a.txt", t=str))',
+        _file_of_a_restored_directory,
+        "skip",
+        ("data/raw/corpus",),
     ),
     "a-subdirectory-of-a-restored-directory": _Tree(
         'listed(pipeline.input("images/sub", t=pathlib.Path))',
         _subdirectory_of_a_restored_directory,
         "skip",
+        ("data/raw/images",),
     ),
     "a-directory-holding-a-restored-file": _Tree(
         'listed(pipeline.input("dir", t=pathlib.Path))',
         _directory_holding_a_restored_file,
         "skip",
+        ("data/raw/dir/f.txt",),
     ),
     "a-directory-holding-a-restored-directory": _Tree(
         'listed(pipeline.input("outer", t=pathlib.Path))',
         _directory_holding_a_restored_directory,
         "skip",
+        ("data/raw/outer/inner",),
     ),
     "a-symlink-to-a-directory-holding-a-restored-file": _Tree(
         'listed(pipeline.input("link", t=pathlib.Path))',
         _symlink_to_a_directory_holding_a_restored_file,
         "skip",
+        ("data/raw/dir/f.txt",),
     ),
     "a-path-through-a-symlink-to-a-restored-file": _Tree(
-        'read(pipeline.input("alias/x.txt", t=str))', _path_through_a_symlink, "skip"
+        'read(pipeline.input("alias/x.txt", t=str))',
+        _path_through_a_symlink,
+        "skip",
+        ("data/raw/inputs/x.txt",),
     ),
     "a-directory-holding-a-tree-the-restore-links": _Tree(
         'listed(pipeline.input("outer", t=pathlib.Path))',
         _directory_holding_a_linked_tree,
         "run",
+        ("data/raw/outer/inner",),
     ),
     "a-file-deleted-from-a-present-tracked-directory-read-through-it": _Tree(
         'listed(pipeline.input("d", t=pathlib.Path))',
         _file_deleted_from_a_present_tracked_directory,
         "run",
+        (),
     ),
     "a-file-deleted-from-a-present-tracked-directory-read-itself": _Tree(
         'read(pipeline.input("d/a.txt", t=str))',
         _file_deleted_from_a_present_tracked_directory,
         None,
+        (),
     ),
     "a-tracked-file-the-cache-lacks": _Tree(
-        'read(pipeline.input("input.txt", t=str))', _tracked_file_the_cache_lacks, None
+        'read(pipeline.input("input.txt", t=str))', _tracked_file_the_cache_lacks, None, ()
     ),
     "a-directory-holding-a-file-the-cache-lacks": _Tree(
         'listed(pipeline.input("dir", t=pathlib.Path))',
         _directory_holding_a_file_the_cache_lacks,
         None,
+        (),
     ),
     "a-fifo-in-a-tracked-file-s-place": _Tree(
-        'read(pipeline.input("input.txt", t=str))', _fifo_in_a_tracked_file_s_place, None
+        'read(pipeline.input("input.txt", t=str))',
+        _tracked_file,
+        None,
+        ("data/raw/input.txt",),
+        _fifo_in_a_tracked_file_s_place,
     ),
 }
 
 
-def _make(tmp_path: pathlib.Path, name: str, tree: _Tree) -> tuple[pathlib.Path, pathlib.Path]:
-    """A new project at ``tmp_path / name`` built as ``tree`` says; its root and home."""
-    (tmp_path / name).mkdir()
-    root, home = helpers.git_project(tmp_path / name)
+def _projects(
+    initialized: pathlib.Path, tmp_path: pathlib.Path, tree: _Tree, copies: int
+) -> list[tuple[pathlib.Path, pathlib.Path]]:
+    """The root and home of each project of ``tree``: the first, under ``tmp_path /
+    "predicting"``, built as ``tree`` says, then ``copies`` copies of it, under ``tmp_path /
+    "run-<n>"``, made before any prediction or run, so that each starts from the same files;
+    then ``tree.after_copy`` changes each."""
+    root, home = _project(initialized, tmp_path / "predicting")
     (root / "pipeline.py").write_text(f"{_CODE}    {tree.call}\n")
     tree.build(root, home)
-    return root, home
+    made = [(root, home)]
+    made += [_project(root.parent, tmp_path / f"run-{index}") for index in range(copies)]
+    if tree.after_copy is not None:
+        for made_root, _ in made:
+            tree.after_copy(made_root)
+    return made
 
 
 def _decisions(surface: _Surface, proc: subprocess.CompletedProcess[str]) -> dict[str, object]:
@@ -319,29 +382,40 @@ def _assert_agree(
 
 
 @pytest.mark.parametrize("name", list(_TREES))
-def test_checkout_missing_predictions_agree_with_the_run(tmp_path: pathlib.Path, name: str) -> None:
+def test_checkout_missing_predictions_agree_with_the_run(
+    tmp_path: pathlib.Path, initialized: pathlib.Path, name: str
+) -> None:
     """On each tree, each prediction with --checkout-missing (``_surfaces``), on one copy of
     the tree, agrees with the run it predicts on another (``_assert_agree``), and the run gives
-    the stage of interest the tree's outcome."""
+    the stage of interest the tree's outcome. Each prediction restores nothing: it leaves each
+    entry of the workspace as it was (``_entries``), though the run outside leave-out mode
+    brings back each of the tree's restored paths."""
     tree = _TREES[name]
     stage = "test/" + tree.call.partition("(")[0]
-    predicting, home = _make(tmp_path, "predicting", tree)
-    predicted = {
-        surface_name: helpers.run_pivot(predicting, home, *surface.prediction, "--checkout-missing")
-        for surface_name, surface in _surfaces(stage).items()
+    surfaces = _surfaces(stage)
+    runs = list(dict.fromkeys(surface.run for surface in surfaces.values()))
+    (predicting, home), *copies = _projects(initialized, tmp_path, tree, len(runs))
+    before = _entries(predicting)
+    predicted = dict[str, subprocess.CompletedProcess[str]]()
+    for surface_name, surface in surfaces.items():
+        proc = helpers.run_pivot(predicting, home, *surface.prediction, "--checkout-missing")
+        shown = f"{name}: {surface_name}\n{proc.stdout}{proc.stderr}"
+        assert _entries(predicting) == before, shown
+        predicted[surface_name] = proc
+    ran = {
+        run: (root, helpers.run_pivot(root, run_home, *run, "--checkout-missing"))
+        for run, (root, run_home) in zip(runs, copies, strict=True)
     }
-    ran = dict[tuple[str, ...], tuple[pathlib.Path, subprocess.CompletedProcess[str]]]()
-    for surface_name, surface in _surfaces(stage).items():
-        if surface.run not in ran:
-            root, run_home = _make(tmp_path, f"run-{len(ran)}", tree)
-            ran[surface.run] = (
-                root,
-                helpers.run_pivot(root, run_home, *surface.run, "--checkout-missing"),
-            )
+    for surface_name, surface in surfaces.items():
         root, run = ran[surface.run]
         _assert_agree(
             f"{name}: {surface_name}", predicted[surface_name], surface, run, (predicting, root)
         )
+
+    restoring_root, _ = ran[surfaces["dry_run"].run]
+    after_restore = _entries(restoring_root)
+    for relpath in tree.restored:
+        assert after_restore.get(relpath) not in (None, before.get(relpath)), f"{name}: {relpath}"
 
     leave_out_root, leave_out_run = ran[(*_LEAVE_OUT, "--jsonl")]
     completed = helpers.completed_stages(leave_out_run.stdout)
@@ -809,6 +883,9 @@ class _MappedTree(NamedTuple):
     """Whether the run expands p/cut."""
     args: tuple[str, ...] = ()
     """Given to the dry run and to the run."""
+    restored: tuple[str, ...] = ("data/raw/dir/f.txt",)
+    """Each tracked path that the run's restore brings back: by default the f.txt of
+    ``_read_directory_project``."""
 
 
 _MAPPED_TREES = {
@@ -828,24 +905,33 @@ _MAPPED_TREES = {
     "never-run": _MappedTree(_never_run, "ran", True),
     "forced": _MappedTree(_only_the_restored_input, "ran", True, ("--force",)),
     "reads-the-tracked-file-itself": _MappedTree(
-        _tracked_file_read_itself_code_changed, "ran", True
+        _tracked_file_read_itself_code_changed, "ran", True, restored=("data/raw/plan.txt",)
     ),
-    "reads-a-directory-beside-it": _MappedTree(_directory_beside, "ran", True),
+    "reads-a-directory-beside-it": _MappedTree(
+        _directory_beside, "ran", True, restored=("data/raw/dir-backup/f.txt",)
+    ),
     "mapped-stage-left-out-for-an-unrestorable-input": _MappedTree(_cut_left_out, "cached", False),
-    "member-read-from-the-cached-listing-changed": _MappedTree(_member_retracked, "ran", True),
-    "stale-committed-listing": _MappedTree(_stale_committed_listing, "ran", True),
+    "member-read-from-the-cached-listing-changed": _MappedTree(
+        _member_retracked, "ran", True, restored=("data/raw/corpus",)
+    ),
+    "stale-committed-listing": _MappedTree(
+        _stale_committed_listing, "ran", True, restored=("data/raw/corpus",)
+    ),
     "restored-subdirectory-missing-from-the-disk": _MappedTree(
-        _subdirectory_removed, "cached", True
+        _subdirectory_removed, "cached", True, restored=("data/raw/images",)
     ),
     "current-upstream-stage-reads-a-restored-path": _MappedTree(
-        _current_upstream_reads_a_restored_path, "ran", True
+        _current_upstream_reads_a_restored_path,
+        "ran",
+        True,
+        restored=("data/raw/a/f.txt", "data/raw/b/g.txt"),
     ),
     "another-file-of-the-read-directory-changed": _MappedTree(_other_file_changed, "ran", True),
     "a-file-was-added-to-the-read-directory": _MappedTree(_file_added, "ran", True),
     "the-file-was-tracked-again-with-new-contents": _MappedTree(_file_tracked_again, "ran", True),
     "the-restored-file-is-not-executable": _MappedTree(_executable_file_read, "ran", True),
     "the-producer-never-read-the-file": _MappedTree(_file_tracked_after_the_run, "ran", True),
-    "a-refused-mapped-stage": _MappedTree(_refused_mapped_stage, "cached", False),
+    "a-refused-mapped-stage": _MappedTree(_refused_mapped_stage, "cached", False, restored=()),
     "a-mapped-stage-refused-after-the-restore-changes-its-producer": _MappedTree(
         _refused_after_the_restore, "ran", False
     ),
@@ -854,21 +940,25 @@ _MAPPED_TREES = {
 
 @pytest.mark.parametrize("name", list(_MAPPED_TREES))
 def test_checkout_missing_leave_out_dry_run_agrees_with_the_run_on_a_mapped_stage(
-    tmp_path: pathlib.Path, name: str
+    tmp_path: pathlib.Path, initialized: pathlib.Path, name: str
 ) -> None:
     """On each tree --checkout-missing restores a missing tracked file whose object the cache
     holds, which p/plan, the producer of mapped stage p/cut, or a stage upstream of it reads, or
     a path beside it. `pivot repro --all --keep-going --dry-run --jsonl --checkout-missing`
     agrees with the run on the same tree after it (``keep_going_agreement.disagreements``: each
     stage's outcome and run key, each instance of p/cut the run adds, the exit codes), and the
-    run gives p/plan the tree's status and expands p/cut where the tree says."""
+    run gives p/plan the tree's status and expands p/cut where the tree says. The dry run
+    restores nothing: it leaves each entry of the workspace as it was (``_entries``), though
+    the run brings back each of the tree's restored paths."""
     tree = _MAPPED_TREES[name]
-    root, home = helpers.git_project(tmp_path)
+    root, home = _project(initialized, tmp_path / "project")
     tree.setup(_Project(root, home))
+    before = _entries(root)
 
     dry = helpers.run_pivot(
         root, home, *helpers.DRY_RUN_KEEP_GOING, "--checkout-missing", *tree.args
     )
+    assert _entries(root) == before, dry.stdout + dry.stderr
     ran, events = helpers.run_keep_going(root, home, "--checkout-missing", *tree.args)
 
     found = keep_going_agreement.disagreements(dry, ran, roots=(root,))
@@ -879,17 +969,20 @@ def test_checkout_missing_leave_out_dry_run_agrees_with_the_run_on_a_mapped_stag
     )
     plan = helpers.completed_stages(ran.stdout)["p/plan"]["status"]
     assert (plan, expanded) == (tree.plan, tree.expanded), shown
+    after_restore = _entries(root)
+    for relpath in tree.restored:
+        assert after_restore.get(relpath) not in (None, before.get(relpath)), relpath
 
 
 def test_checkout_missing_checkout_expands_a_mapped_stage_whose_producer_reads_a_restored_path(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, initialized: pathlib.Path
 ) -> None:
     """`pivot checkout --all` with no target restores the tracked files the workspace lacks
     before any stage reads them, so its expansion explains p/plan, which reads data/raw/dir/, as
     if dir held the tracked f.txt that it restores (``cli_helpers.restorable_tracked_files``):
     p/plan is current, p/cut expands, and checkout restores the output of each instance. The dry
     run after it finds each stage and instance current, with the key its lock records."""
-    root, home = helpers.git_project(tmp_path)
+    root, home = _project(initialized, tmp_path / "project")
     tracked = _read_directory_project(_Project(root, home), _MAPPED_OVER_A_READ_DIRECTORY_CODE)
     outputs = [root / "data" / "p" / f"cut@{key}.txt" for key in ("f", "present")]
     for output in outputs:
@@ -908,7 +1001,7 @@ def test_checkout_missing_checkout_expands_a_mapped_stage_whose_producer_reads_a
 
 
 def test_checkout_missing_checkout_leaves_out_a_directory_it_links_as_the_whole_tree(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, initialized: pathlib.Path
 ) -> None:
     """With symlink first among the checkout modes and the cache holding the whole tree of the
     tracked directory data/raw/dir/sub (``helpers.cache_whole_tree``), `pivot checkout --all`
@@ -917,7 +1010,7 @@ def test_checkout_missing_checkout_leaves_out_a_directory_it_links_as_the_whole_
     (``cli_helpers.restorable_tracked_files``' ``linked``), so it finds p/plan not current,
     leaves p/cut not expanded and restores no instance output. The dry run after it agrees:
     p/plan would run, and p/cut waits for it."""
-    root, home = helpers.git_project(tmp_path)
+    root, home = _project(initialized, tmp_path / "project")
     (root / ".pivot" / "config.yaml").write_text(
         "cache:\n  checkout_mode: [symlink, hardlink, copy]\n"
     )
