@@ -224,7 +224,7 @@ def unreadable_deps_reason(unreadable: Sequence[str]) -> str:
 
 
 def _decision(  # noqa: PLR0913 - keep the outcome and its explanation consistent
-    stage: DecisionStage,
+    stage_name: str,
     outcome: types.DecisionOutcome,
     reason: str,
     *,
@@ -242,7 +242,7 @@ def _decision(  # noqa: PLR0913 - keep the outcome and its explanation consisten
 ) -> Decision:
     waiting = list(waits_on)
     explanation = types.StageExplanation(
-        stage_name=stage.name,
+        stage_name=stage_name,
         will_run=will_run(outcome),
         is_forced=force,
         reason=reason,
@@ -294,7 +294,7 @@ def effective_params(stage: DecisionStage, *, force: bool) -> dict[str, Any] | D
     except pydantic.ValidationError as error:
         assert stage.params_instance is not None, "only params validation raises here"
         return _decision(
-            stage,
+            stage.name,
             "cannot_run",
             display.compose(
                 "Invalid params.yaml:\n{error}",
@@ -359,7 +359,7 @@ def decide(
         if hashed.unreadable:
             reasons.append(unreadable_deps_reason(hashed.unreadable))
         return _decision(
-            stage,
+            stage.name,
             "cannot_run",
             "; ".join(reasons),
             force=force,
@@ -384,7 +384,7 @@ def decide(
     refused = restart_refusal(stage.name, stage.outs, lock_data, observer, force=force)
     if refused is not None:
         return _decision(
-            stage,
+            stage.name,
             "cannot_run",
             f"Refused: {refused}",
             force=force,
@@ -407,9 +407,9 @@ def decide(
     )
     if waits_on:
         return _decision(
-            stage,
+            stage.name,
             "waits",
-            f"{UPSTREAM_STALE_REASON_PREFIX} ({', '.join(waits_on)})",
+            _waits_reason(waits_on),
             force=force,
             run_key=None,
             waits_on=waits_on,
@@ -421,7 +421,7 @@ def decide(
     assert run_key is not None, "known inputs have a run key"
     if force:
         return _decision(
-            stage,
+            stage.name,
             "run",
             rerun_mark_reason(stage.fingerprint, current=True) or "forced",
             force=force,
@@ -449,7 +449,7 @@ def decide(
             # Whether the outputs match the lock is unknown, and a run or a restore would replace
             # the link: the stage cannot run until the link is readable or removed
             return _decision(
-                stage,
+                stage.name,
                 "cannot_run",
                 str(error),
                 force=force,
@@ -462,7 +462,7 @@ def decide(
         if matching_lock:
             if not outputs.unavailable and not outputs.empty_dirs_unrecorded:
                 return _decision(
-                    stage,
+                    stage.name,
                     "restore" if outputs.to_restore else "skip",
                     RESTORE_REASON if outputs.to_restore else UNCHANGED_REASON,
                     force=force,
@@ -504,7 +504,7 @@ def decide(
                 )
     if row is not None:
         return _decision(
-            stage,
+            stage.name,
             "run_cache",
             LOCAL_RUN_CACHE_REASON if row.source == "local" else REMOTE_RUN_CACHE_REASON,
             force=force,
@@ -516,7 +516,7 @@ def decide(
             row=row,
         )
     return _decision(
-        stage,
+        stage.name,
         "run",
         reason,
         force=force,
@@ -527,6 +527,27 @@ def decide(
         miss=miss,
         recovery=recovery,
     )
+
+
+def unprepared_waits(stage_name: str, waits_on: Sequence[str], *, force: bool) -> Decision:
+    """The decision of a stage that waits on ``waits_on`` and whose definition cannot be prepared
+    (its fingerprint cannot be computed, for one): ``waits``, with ``decide``'s reason and no run
+    key, change or recovery. A run prepares a stage only when it settles it, once the producers it
+    waits on are current, so a prediction meets none of that preparation's errors yet."""
+    return _decision(
+        stage_name,
+        "waits",
+        _waits_reason(waits_on),
+        force=force,
+        run_key=None,
+        params=None,
+        dep_hashes={},
+        waits_on=waits_on,
+    )
+
+
+def _waits_reason(waits_on: Sequence[str]) -> str:
+    return f"{UPSTREAM_STALE_REASON_PREFIX} ({', '.join(waits_on)})"
 
 
 def _waiting_recovery(

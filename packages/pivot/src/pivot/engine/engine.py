@@ -335,14 +335,6 @@ def _prepare_one_at_a_time(  # noqa: PLR0913 - the lock and the stop flag beside
         fingerprinting.release()
 
 
-def _fingerprint_one_at_a_time(
-    fingerprinting: threading.Lock, pipeline: registry.PipelineLike, stage_name: str
-) -> None:
-    """``pipeline.ensure_fingerprint``, holding ``fingerprinting`` (``Engine.fingerprinting``)."""
-    with fingerprinting:
-        pipeline.ensure_fingerprint(stage_name)
-
-
 # The states of a stage that ``Engine.active_stages`` lists as running, and as pending
 _RUNNING_STATES = frozenset(
     {
@@ -2348,6 +2340,7 @@ class Engine:
                 cache_dir=cache_dir,
                 writes=True,
                 watching=self._watches_filesystem(),
+                fingerprinting=self._fingerprinting,
                 awaiting_inputs=self._missing_dependency_run is not None,
                 on_inputs_met=_inputs_met,
             )
@@ -3990,15 +3983,17 @@ class Engine:
 
         A code reload diffs the edited pipeline against these cached fingerprints; computing
         the old ones after the edit would read the edited source and report nothing modified.
-        Each stage is fingerprinted in a worker thread so the RPC server keeps answering, and
-        nothing else fingerprints until this returns (see ``wait_for_fingerprints``),
-        so the startup run's skip check reuses the cached values.
+        Each stage is fingerprinted in a worker thread so the RPC server keeps answering and a
+        stop ends the snapshot between two stages, and nothing else fingerprints until this
+        returns (see ``wait_for_fingerprints``), so the startup run's skip check reuses the
+        cached values.
 
-        A stage that fails to fingerprint, or a ``params.yaml`` that fails a check a run makes
-        before any stage starts, makes the pipeline invalid, as a ``pipeline.py`` syntax error does
-        on reload: the errors are logged and no run starts until an edit reloads a valid pipeline.
-        A value a stage's params class rejects, a mapped stage's or one instance's included, is no
-        such error: as in a run, each stage that reads it alone decides ``cannot_run``.
+        The snapshot is ``start.snapshot_errors``, stage by stage: a stage that fails to
+        fingerprint, or a ``params.yaml`` that fails a check a run makes before any stage starts,
+        makes the pipeline invalid, as a ``pipeline.py`` syntax error does on reload: the errors
+        are logged and no run starts until an edit reloads a valid pipeline. A value a stage's
+        params class rejects, a mapped stage's or one instance's included, is no such error: as
+        in a run, each stage that reads it alone decides ``cannot_run``.
         """
         pipeline = self._pipeline
         if pipeline is None:
@@ -4007,16 +4002,14 @@ class Engine:
         # Each worker thread copies this context, so the stages share one fingerprint pass.
         with fingerprint.fingerprint_pass():
             for stage_name in pipeline.list_stages():
-                try:
-                    await anyio.to_thread.run_sync(
-                        _fingerprint_one_at_a_time, self._fingerprinting, pipeline, stage_name
-                    )
-                except exceptions.PivotError as exc:
-                    errors.append(display.text_of(exc))
-        try:
-            _ = parameters.load_params_yaml(pipeline, validate_values=False)
-        except (exceptions.ParamsError, exceptions.PipelineConfigError) as exc:
-            errors.append(display.text_of(exc))
+                error = await anyio.to_thread.run_sync(
+                    start_mod.snapshot_error, pipeline, stage_name, self._fingerprinting
+                )
+                if error is not None:
+                    errors.append(display.text_of(error))
+        params = start_mod.params_error(pipeline)
+        if params is not None:
+            errors.append(display.text_of(params))
         if errors:
             await self._invalidate_pipeline(errors)
 
@@ -4563,18 +4556,10 @@ class Engine:
             engine_graph.build_graph(graph_stages)
         except exceptions.CyclicGraphError as exc:
             errors.append(display.text_of(exc))
-        with fingerprint.fingerprint_pass():
-            for stage_name in new_pipeline.list_stages():
-                try:
-                    _ = new_pipeline.ensure_fingerprint(stage_name)
-                except exceptions.PivotError as exc:
-                    errors.append(display.text_of(exc))
-        # As at startup (``_fingerprint_watched_stages``): a value one stage's params class rejects
-        # is that stage's cannot_run, not a rejected reload
-        try:
-            _ = parameters.load_params_yaml(new_pipeline, validate_values=False)
-        except (exceptions.ParamsError, exceptions.PipelineConfigError) as exc:
-            errors.append(display.text_of(exc))
+        # The new pipeline is no other thread's yet, so no lock is held around its fingerprints
+        errors.extend(
+            display.text_of(error) for error in start_mod.snapshot_errors(new_pipeline, None)
+        )
         return new_pipeline, errors, file_stages
 
     def _reject_reload(self, old_pipeline: registry.PipelineLike | None, errors: list[str]) -> str:

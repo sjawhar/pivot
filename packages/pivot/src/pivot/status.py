@@ -437,14 +437,19 @@ class _Walk:
         stage_name = info["name"]
         if self.refusal is not None:
             raise self.refusal
-        # A run makes the stage's state directory when it settles the stage, once the producers
-        # it waits on are current
+        # A run makes the stage's state directory and prepares the stage when it settles it, once
+        # the producers it waits on are current
         if not waits_on:
             step.make_state_dir()
-        with self.fingerprinting or contextlib.nullcontext():
-            prepared = decision_inputs.prepare(
-                self.pipeline, info, overrides=self.overrides, project_root=self.project_root
-            )
+        try:
+            with self.fingerprinting or contextlib.nullcontext():
+                prepared = decision_inputs.prepare(
+                    self.pipeline, info, overrides=self.overrides, project_root=self.project_root
+                )
+        except Exception:  # noqa: BLE001 - any error preparing the stage, which the run meets later
+            if not waits_on:
+                raise
+            return skip.unprepared_waits(stage_name, waits_on, force=self.force).explanation
         deps = [ref for ref in info["deps"].values() if ref.identity.producer in selected]
         unreadable = dict[ArtifactIdentity, str]()
         known = self.producers.hashes(deps, unreadable, resolved=self.result.resolved_listing)
@@ -687,12 +692,12 @@ def walk_plan(  # noqa: PLR0913 - the plan beside the run's options
     and its instances are decided where it stands.
 
     One readonly database serves each state directory, opened by the first stage that reads it.
-    A stage whose lock cannot be read, or whose state directory cannot be made, is cannot_run
-    with that error, and the stages below it wait on it, as a run fails that stage alone; a
-    stage waiting on a producer reads neither, as the run reaches both once that producer is
-    current. A stage whose fingerprint cannot be computed is cannot_run with that error, as the
-    run fails that stage alone, and every stage is cannot_run with the state-directory check's
-    refusal where the run refuses before any stage. Each missing
+    A stage whose lock cannot be read, whose state directory cannot be made, or whose fingerprint
+    cannot be computed is cannot_run with that error, and the stages below it wait on it, as a
+    run fails that stage alone; a stage waiting on a producer meets none of these and waits, as
+    the run reaches each once that producer is current (``skip.unprepared_waits`` where its
+    fingerprint fails). Every stage is cannot_run with the state-directory check's refusal where
+    the run refuses before any stage. Each missing
     tracked file the plan's ``--checkout-missing`` restore brings back (``Start.found``), and
     under ``allow_missing`` every tracked file (``Start.tracked``), counts as present with its
     ``.pvt``'s hash, however the stage reads it (``explain.dependency_hashes``).

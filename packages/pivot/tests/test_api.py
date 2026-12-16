@@ -1477,40 +1477,37 @@ with Pipeline("p") as pipeline:
 `p/below` reads its output and `p/apart` reads nothing."""
 
 
-def test_a_stage_whose_fingerprint_raises_fails_alone_as_stage_decisions_and_status_name_it(
+def test_a_stage_whose_fingerprint_raises_waits_below_a_stage_that_runs_then_fails_alone(
     tmp_path: pathlib.Path,
 ) -> None:
-    """`stage_decisions` and `pivot status --json` name `p/broken` cannot_run, with no run key and
-    its fingerprint error as its reason, and every other stage as the decision names it:
-    `p/below` waits on `p/broken`, `p/first` and `p/apart` run. `pivot repro --keep-going` then
-    runs `p/first` and `p/apart`, fails `p/broken` alone with that reason, blocks `p/below` behind
-    it, and exits 1."""
+    """Below `p/first`, which runs, `stage_decisions` decides `p/broken`, whose fingerprint
+    raises, waits on it, and `p/below` waits on `p/broken`; `p/apart` runs. `pivot repro
+    --keep-going` runs `p/first` and `p/apart`, fails `p/broken` alone with its fingerprint error,
+    cannot_run with no run key, blocks `p/below` behind it, and exits 1. Then `stage_decisions` and
+    `pivot status --json` name `p/broken` cannot_run with the run's reason, and `p/below` waits on
+    it."""
     root, home = helpers.git_project(tmp_path)
     (root / "pipeline.py").write_text(_BROKEN_BETWEEN)
 
+    with api.project_scope(root):
+        before = _decisions(_load_decision_pipeline(root))
+    ran = helpers.run_pivot(root, home, "repro", "--keep-going", "--json")
     shown = helpers.run_pivot(root, home, "status", "--json")
     with api.project_scope(root):
-        rows = _decisions(_load_decision_pipeline(root))
-    ran = helpers.run_pivot(root, home, "repro", "--keep-going", "--json")
+        after = _decisions(_load_decision_pipeline(root))
 
-    decided = {row["stage"]: row for row in rows}
-    assert [row["stage"] for row in rows] == ["p/first", "p/broken", "p/below", "p/apart"]
-    assert {
-        name: (row["outcome"], row["run_key"] is None, row["waits_on"])
-        for name, row in decided.items()
-    } == {
+    def outcomes(rows: list[dict[str, Any]]) -> dict[str, tuple[str, bool, list[str]]]:
+        return {
+            row["stage"]: (row["outcome"], row["run_key"] is None, row["waits_on"]) for row in rows
+        }
+
+    assert [row["stage"] for row in before] == ["p/first", "p/broken", "p/below", "p/apart"]
+    assert outcomes(before) == {
         "p/first": ("run", False, []),
-        "p/broken": ("cannot_run", True, []),
+        "p/broken": ("waits", True, ["p/first"]),
         "p/below": ("waits", True, ["p/broken"]),
         "p/apart": ("run", False, []),
-    }, rows
-    assert "Stage 'p/broken': fingerprinting failed" in decided["p/broken"]["reason"], rows
-    helpers.ok(shown)
-    statuses = {row["name"]: row for row in json.loads(shown.stdout)["stages"]}
-    assert statuses["p/broken"]["reason"] == decided["p/broken"]["reason"], statuses
-    assert {name: row["status"] for name, row in statuses.items()} == dict.fromkeys(
-        decided, "stale"
-    ), statuses
+    }, before
     assert ran.returncode == 1, ran.stdout + ran.stderr
     completed = helpers.completed_stages(ran.stdout)
     assert {name: event["status"] for name, event in completed.items()} == {
@@ -1519,11 +1516,21 @@ def test_a_stage_whose_fingerprint_raises_fails_alone_as_stage_decisions_and_sta
         "p/below": "blocked",
         "p/apart": "ran",
     }, completed
-    assert (completed["p/broken"]["outcome"], completed["p/broken"]["run_key"]) == (
-        "cannot_run",
-        None,
-    ), completed
-    assert completed["p/broken"]["reason"] == decided["p/broken"]["reason"], completed
+    broken = completed["p/broken"]
+    assert (broken["outcome"], broken["run_key"]) == ("cannot_run", None), completed
+    reason = broken["reason"]
+    assert isinstance(reason, str), broken
+    assert "Stage 'p/broken': fingerprinting failed" in reason, broken
+    assert outcomes(after) == {
+        "p/first": ("skip", False, []),
+        "p/broken": ("cannot_run", True, []),
+        "p/below": ("waits", True, ["p/broken"]),
+        "p/apart": ("skip", False, []),
+    }, after
+    assert {row["stage"]: row for row in after}["p/broken"]["reason"] == reason, after
+    helpers.ok(shown)
+    statuses = {row["name"]: row for row in json.loads(shown.stdout)["stages"]}
+    assert statuses["p/broken"]["reason"] == reason, statuses
 
 
 _PRE_IMPORTED_MODULES = [

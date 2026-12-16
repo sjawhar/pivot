@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import errno
 import logging
@@ -12,6 +13,7 @@ from pivot import (
     display,
     exceptions,
     expansion,
+    fingerprint,
     incremental_checks,
     parameters,
     project,
@@ -28,6 +30,7 @@ from pivot.types import OnError
 
 if TYPE_CHECKING:
     import pathlib
+    import threading
     from collections.abc import Callable, Mapping
 
     from networkx import DiGraph
@@ -124,6 +127,7 @@ def plan(  # noqa: PLR0913 - the run's options
     allow_missing: bool = False,
     no_commit: bool = False,
     warn: bool = True,
+    fingerprinting: threading.Lock | None = None,
 ) -> Start:
     """The checks a run of ``stages`` (resolved names, an instance's included; None for every
     stage) makes before its first stage, in its order, and the plan it starts with: the one
@@ -144,6 +148,10 @@ def plan(  # noqa: PLR0913 - the run's options
     error, a change between a read and the write) is the run's alone.
 
     In order, each step one function of ``STEPS``:
+    0. With ``watching`` alone, the snapshot a watch or serve session makes of its stages before
+       its first run (``snapshot_errors``): every error it finds refuses, all together as the
+       session shows them, with its pipeline invalid. ``fingerprinting``, where given, is held
+       around each stage's fingerprint (``engine.Engine.fingerprinting``).
     1. The pipeline's state directories are the ones it loaded with (``discovery``). Then the
        state directory: the run refuses where it has no state database and cannot make one, as
        reads tell (``state_dir.start_refusal``), the one check every command that predicts or
@@ -181,16 +189,16 @@ def plan(  # noqa: PLR0913 - the run's options
     11. ``params.yaml`` (``parameters.load_params_yaml``; a value a params class rejects is
         that stage's ``cannot_run``, not an error here).
 
-    No step fingerprints a stage: a stage whose fingerprint cannot be computed is that stage's
-    own fault, its ``cannot_run`` in the per-stage step (``decision_inputs.Step``), which the
-    run fails alone.
+    Outside a watch or serve session no step fingerprints a stage: a stage whose fingerprint
+    cannot be computed is that stage's own fault, its ``cannot_run`` in the per-stage step
+    (``decision_inputs.Step``), which the run fails alone.
 
     A run that passes every check gets the instances its stages keep from when they were
     mapped (``Start.old_instances``), the one list it removes and its dry run names.
     ``no_commit`` is the run's ``--no-commit``, which its expansion reads keys by.
 
     ``watching``: a watch or serve session, which reloads where 1 refuses and waits for a
-    missing input or an edit where 6, 10 or 11 refuse (``StartInvalid``).
+    missing input or an edit where 0, 6, 10 or 11 refuse (``StartInvalid``).
     ``awaiting_inputs``: the session replays a run that missing inputs stopped, so a target
     still missing one stays out, and ``on_inputs_met`` is called once 6 passes. Without
     ``warn`` (``pivot status``, which asks only whether the run starts) none of 4, 5 and 6
@@ -223,6 +231,7 @@ def plan(  # noqa: PLR0913 - the run's options
         allow_missing=allow_missing,
         no_commit=no_commit,
         warn=warn,
+        fingerprinting=fingerprinting,
     )
     _take_steps(planning)
     started = planning.planned()
@@ -319,6 +328,8 @@ class _Planning:
     allow_missing: bool
     no_commit: bool
     warn: bool
+    fingerprinting: threading.Lock | None = None
+    """Held around each stage's fingerprint in step 0, where given (``Engine.fingerprinting``)."""
     all_stages: dict[str, RegistryStageInfo] = dataclasses.field(init=False)
     templates: dict[str, registry.MapTemplate] = dataclasses.field(init=False)
     targets: list[str] = dataclasses.field(init=False)
@@ -657,6 +668,23 @@ def _resources(planning: _Planning) -> None:
     planning.stage_resources, planning.capacities = stage_resources, capacities
 
 
+def _snapshot(planning: _Planning) -> None:
+    """Step 0 of ``plan``: with ``watching`` alone, the session's snapshot of its stages
+    (``snapshot_errors``), whose errors leave it waiting with its pipeline invalid, refusing with
+    every one, as the session shows them."""
+    if not planning.watching:
+        return
+    errors = snapshot_errors(planning.pipeline, planning.fingerprinting)
+    if not errors:
+        return
+    shown = (
+        errors[0]
+        if len(errors) == 1
+        else exceptions.PivotError(display.join("\n", [display.text_of(e) for e in errors]))
+    )
+    raise StartInvalid(display.text_of(shown)) from shown
+
+
 def _params(planning: _Planning) -> None:
     """Step 11 of ``plan``, whose refusal a decision plan takes too, but where the
     state-directory check refused (step 1)."""
@@ -664,13 +692,61 @@ def _params(planning: _Planning) -> None:
         return
     try:
         planning.overrides = parameters.load_params_yaml(planning.pipeline, validate_values=False)
-    except (exceptions.ParamsError, exceptions.PipelineConfigError) as exc:
+    except _PARAMS_ERRORS as exc:
         if not planning.watching:
             raise
         raise StartInvalid(display.text_of(exc)) from exc
 
 
+_PARAMS_ERRORS = (exceptions.ParamsError, exceptions.PipelineConfigError)
+"""What ``params.yaml`` refuses with before any stage (``parameters.load_params_yaml``); a value
+a stage's params class rejects is no such error, but that stage's ``cannot_run``."""
+
+
+def snapshot_error(
+    pipeline: PipelineLike, stage_name: str, fingerprinting: threading.Lock | None
+) -> exceptions.PivotError | None:
+    """The error of ``stage_name``'s fingerprint, holding ``fingerprinting`` where given, or None
+    where it computes: the check a watch or serve session's snapshot makes of each stage
+    (``snapshot_errors``)."""
+    try:
+        with fingerprinting or contextlib.nullcontext():
+            pipeline.ensure_fingerprint(stage_name)
+    except exceptions.PivotError as error:
+        return error
+    return None
+
+
+def params_error(pipeline: PipelineLike) -> exceptions.PivotError | None:
+    """The error ``params.yaml`` refuses with before any stage, or None (``_PARAMS_ERRORS``)."""
+    try:
+        parameters.load_params_yaml(pipeline, validate_values=False)
+    except _PARAMS_ERRORS as error:
+        return error
+    return None
+
+
+def snapshot_errors(
+    pipeline: PipelineLike, fingerprinting: threading.Lock | None
+) -> list[exceptions.PivotError]:
+    """What a watch or serve session's snapshot of ``pipeline`` finds, which leaves it waiting
+    with the pipeline invalid until an edit: the error of each stage whose fingerprint cannot be
+    computed (``snapshot_error``), in the pipeline's order, then ``params.yaml``'s
+    (``params_error``). The session takes it at its start and after each reload, and step 0 of
+    ``plan`` under ``watching``, so a session's prediction refuses with what the session shows.
+    A value one stage's params class rejects is that stage's ``cannot_run``, not an error here."""
+    with fingerprint.fingerprint_pass():
+        errors = [
+            error
+            for name in pipeline.list_stages()
+            if (error := snapshot_error(pipeline, name, fingerprinting)) is not None
+        ]
+    params = params_error(pipeline)
+    return errors if params is None else [*errors, params]
+
+
 STEPS: tuple[Callable[[_Planning], None], ...] = (
+    _snapshot,
     _loaded_state,
     _registration,
     _mapped_targets,
