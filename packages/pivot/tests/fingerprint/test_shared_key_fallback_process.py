@@ -2044,6 +2044,36 @@ def test_a_value_swapped_in_text_the_mask_hides_reruns_the_stage(
     assert agree == equal, f"Fingerprints, by place, whose manifests agree: {agree}"
 
 
+@pytest.mark.parametrize("container", ["frozenset", "tuple"])
+def test_a_class_the_values_reach_keeps_the_value_blind_graph(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    value_blind_relations: relation_checks.RelationRecorder,
+    container: str,
+) -> None:
+    """Two function holders whose defaults are the members of two enum classes `E` of one name,
+    each holding its value, with no key of their own: each `E` is reached from a value, so its
+    key and identity, which hold that value, are the value's. A source edit swaps the values; the
+    value-blind graph of every fingerprint, before and after, has one canonical certificate."""
+    _helper_class_runs(
+        same_stat_project,
+        monkeypatch,
+        caplog,
+        _HIDDEN_TEXT_CASES["enum-class-the-values-reach"],
+        container,
+        "",
+        (),
+        _SYMMETRIC_FALLBACK,
+    )
+    certificates = {
+        fingerprint._canonical_relation_digest(graph.local, graph.edges)
+        for graph in value_blind_relations.graphs
+        if graph.blind
+    }
+    assert len(certificates) == 1, f"The swap changed the value-blind graph: {len(certificates)}"
+
+
 @pytest.mark.parametrize("hashed", _CLASS_HOLDER_HASHES)
 @pytest.mark.parametrize(
     ("case", "container", "told"),
