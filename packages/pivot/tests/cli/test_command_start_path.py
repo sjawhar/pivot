@@ -1,28 +1,34 @@
 from __future__ import annotations
 
+import _io
 import ast
 import builtins
 import collections.abc
+import dataclasses
 import enum
 import functools
 import inspect
+import io
 import os
 import pathlib
+import shutil
 import sys
 import textwrap
 import types
-from typing import TYPE_CHECKING, NamedTuple, cast
+from typing import IO, TYPE_CHECKING, NamedTuple, cast, override
 
 import click
 import pytest
 import yaml
 
 import pivot
-from conftest import isolated_pivot_dir
+from conftest import isolated_pivot_dir, restore_owner_access
 from pivot import cli, compose, exceptions, project
 from pivot.cli import _run_common, repro, run
 from pivot.cli import helpers as cli_helpers
 from pivot.engine import agent_rpc, start
+from tests.cli import test_shared_run_cache
+from tests.engine import test_start_writes_agree as read_faults
 
 if TYPE_CHECKING:
     from click.testing import CliRunner, Result
@@ -76,11 +82,48 @@ with Pipeline("test") as pipeline:
     pass
 """
 
+# The chain beside test/cut, mapped over test/plan's files: test/plan has not run, so test/cut
+# has not expanded
+_MAPPED_PIPELINE = """\
+from typing import Annotated
 
-def _write_project(root: pathlib.Path, pipeline: str) -> None:
+from pivot import Pipeline, directory, loaders, stage
+
+
+@stage
+def upstream(input_file: str) -> str:
+    return input_file
+
+
+@stage
+def downstream(upstream_output: str) -> str:
+    return upstream_output
+
+
+@stage
+def plan(
+    input_file: str,
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {"a.yaml": {"value": len(input_file)}}
+
+
+@stage
+def cut(entry: dict[str, int]) -> dict[str, int]:
+    return entry
+
+
+with Pipeline("test") as pipeline:
+    raw = pipeline.input("input.txt")
+    downstream(upstream(raw))
+    cut(pipeline.map(plan(raw)))
+"""
+
+
+def _write_project(root: pathlib.Path, pipeline: str, config: dict[str, object]) -> None:
     (root / "data" / "raw").mkdir(parents=True)
     (root / "data" / "raw" / "input.txt").write_text("data")
     (root / "pipeline.py").write_text(pipeline)
+    (root / ".pivot" / "config.yaml").write_text(yaml.safe_dump(config))
 
 
 # =============================================================================
@@ -287,14 +330,68 @@ def _within(frame: types.FrameType, stop: types.FrameType) -> bool:
     return False
 
 
+def _on_the_way(frame: types.FrameType | None, entry: types.FrameType) -> bool:
+    """Whether ``frame`` runs below ``entry`` (the command's entry) on its thread, outside an
+    exempt call and the standard ``logging`` machinery."""
+    while frame is not None and frame is not entry:
+        if frame.f_code in _EXEMPT or frame.f_globals.get("__name__") == "logging":
+            return False
+        frame = frame.f_back
+    return frame is entry
+
+
+_REAL_OPEN_CODE = io.open_code
+
+
+def _never() -> bool:
+    return False
+
+
+@dataclasses.dataclass
+class _WayRecorder(read_faults._Recorder):
+    """The I/O entry points' stand-in that makes the read faults (``read_faults._Recorder``),
+    recording only the reads and writes made while ``on_the_way`` holds (``_outcome`` sets it):
+    those the command makes on its way to the start. A fault it simulates (a read-only mount, a
+    FIFO's wait) holds everywhere."""
+
+    on_the_way: collections.abc.Callable[[], bool] = _never
+
+    @override
+    def read(
+        self, op: str, path: read_faults._PathArgument, dir_fd: int | None = None
+    ) -> str | None:
+        if self.on_the_way():
+            return super().read(op, path, dir_fd)
+        return self.where(path, dir_fd)
+
+    @override
+    def write(
+        self, op: str, path: read_faults._PathArgument, dir_fd: int | None = None
+    ) -> str | None:
+        if self.on_the_way():
+            return super().write(op, path, dir_fd)
+        before = set(self.touched)
+        try:
+            return super().write(op, path, dir_fd)
+        finally:
+            self.touched.intersection_update(before)
+
+    def open_code(self, path: str) -> IO[bytes]:
+        """``io.open_code``, which the import system reads a module's source and bytecode
+        with, past ``open``."""
+        self.blocks(self.read("open", path), os.O_RDONLY)
+        return _REAL_OPEN_CODE(path)
+
+
 _PIVOT_SOURCE = str(pathlib.Path(pivot.__file__).parent) + os.sep
 
 
 def _trace(runner: CliRunner, argv: list[str]) -> _Trace:
     """Run ``pivot`` with ``argv`` in this process, tracing each call into the pivot package
-    (``sys.monitoring``'s start of a Python function) to ``start.plan``'s, or to the command's
-    end: its steps from the command's entry, its discovery included, and its calls from the
-    start of the command's own function, where a prediction can first leave the run's path."""
+    (``sys.monitoring``'s start of a Python function, on any thread) to ``start.plan``'s, or to
+    the command's end: its steps from the command's entry, its discovery included, and its calls
+    from the start of the command's own function, where a prediction can first leave the run's
+    path."""
     monitoring = sys.monitoring
     calls = list[str]()
     steps = list[tuple[int, _Step, types.FrameType]]()
@@ -303,8 +400,12 @@ def _trace(runner: CliRunner, argv: list[str]) -> _Trace:
     path = set[int]()
 
     def started(code: types.CodeType, _offset: int) -> object:
-        if path or not code.co_filename.startswith(_PIVOT_SOURCE):
+        if not code.co_filename.startswith(_PIVOT_SOURCE):
             return monitoring.DISABLE
+        # A disabled location stays disabled in every later trace: a pivot function first
+        # called after the start would vanish from each later command's calls
+        if path:
+            return None
         frame = sys._getframe(1)
         if not entry:
             if code in _ENTRIES:
@@ -360,6 +461,57 @@ def _trace(runner: CliRunner, argv: list[str]) -> _Trace:
     return _Trace(calls, first, reached=False, refusal=_refusal(result))
 
 
+def _outcome(
+    runner: CliRunner, argv: list[str], recorder: _WayRecorder
+) -> tuple[bool, tuple[int, str]]:
+    """Run ``pivot`` with ``argv`` in this process, the I/O entry points reporting to
+    ``recorder`` (``read_faults._recording``), to the entry of ``start.plan`` or to the
+    command's end: whether it reached ``start.plan``, and how it ended where it did not
+    (``_refusal``). ``recorder`` records what the command reads and writes on its thread from
+    its entry to the start, outside the exemptions (``_on_the_way``)."""
+    monitoring = sys.monitoring
+    entry = list[types.FrameType]()
+    reached = list[bool]()
+
+    def started(code: types.CodeType, _offset: int) -> object:
+        if code is _PLAN:
+            reached.append(True)
+            raise _ReachedStart
+        if not entry:
+            entry.append(sys._getframe(1))
+        return None
+
+    def on_the_way() -> bool:
+        return bool(entry) and not reached and _on_the_way(sys._getframe(1), entry[0])
+
+    recorder.on_the_way = on_the_way
+    project._project_root_cache = None
+    tool = next(tool for tool in range(6) if monitoring.get_tool(tool) is None)
+    monitoring.use_tool_id(tool, "command start path")
+    monitoring.register_callback(tool, monitoring.events.PY_START, started)
+    # Only the entries and the start: the outcome needs no other call
+    for code in (*_ENTRIES, _PLAN):
+        monitoring.set_local_events(tool, code, monitoring.events.PY_START)
+    result: Result | None = None
+    try:
+        with read_faults._recording(recorder), pytest.MonkeyPatch.context() as patch:
+            # The import system opens a module's source and bytecode with `_io.open_code`,
+            # past `open`: a FIFO in their place would hold the command for good
+            patch.setattr(_io, "open_code", recorder.open_code)
+            result = runner.invoke(cli.cli, argv)
+    except _ReachedStart:
+        pass
+    finally:
+        for code in (*_ENTRIES, _PLAN):
+            monitoring.set_local_events(tool, code, monitoring.events.NO_EVENTS)
+        monitoring.register_callback(tool, monitoring.events.PY_START, None)
+        monitoring.free_tool_id(tool)
+    if reached:
+        return True, (0, "")
+    assert result is not None
+    return False, _refusal(result)
+
+
 def _refusal(result: Result) -> tuple[int, str]:
     """The command's exit code, and its stderr from its first ``Error:`` (empty without one)."""
     stderr = result.stderr
@@ -384,10 +536,23 @@ def _agree(ran: _Trace, predicted: _Trace) -> None:
     """``predicted`` takes ``ran``'s steps, with the same arguments, in the same order, and ends
     as it does; ``ran`` takes no step after it leaves ``predicted``'s path but the start."""
     assert 2 not in (ran.refusal[0], predicted.refusal[0]), "a usage error is out of scope"
-    assert _steps(predicted) == _steps(ran), (
-        "the prediction's steps differ from its run's",
-        [step.name for step in _steps(predicted)],
-        [step.name for step in _steps(ran)],
+    run_steps, predicted_steps = _steps(ran), _steps(predicted)
+    at = next(
+        (
+            index
+            for index, (run_step, predicted_step) in enumerate(
+                zip(run_steps, predicted_steps, strict=False)
+            )
+            if run_step != predicted_step
+        ),
+        min(len(run_steps), len(predicted_steps)),
+    )
+    assert predicted_steps == run_steps, (
+        f"the prediction's steps differ from its run's at step {at}",
+        run_steps[at : at + 1],
+        predicted_steps[at : at + 1],
+        [step.name for step in predicted_steps],
+        [step.name for step in run_steps],
     )
     assert (predicted.reached, predicted.refusal) == (ran.reached, ran.refusal)
     branch = _branch(ran, predicted)
@@ -405,61 +570,111 @@ def _agree(ran: _Trace, predicted: _Trace) -> None:
 
 _PREDICTIONS = ("--dry-run", "--explain")
 _MODES = [pytest.param((), id="text"), pytest.param(("--json",), id="json")]
+_LEAVE_OUT = ("repro", "--all", "--keep-going")
+# Each form a target takes, by the name of the form: a mapped stage, an instance of one, an
+# output path (test/upstream's) and a name nothing resolves
+_TARGET_FORMS = {
+    "mapped": "test/cut",
+    "instance": "test/cut@a",
+    "path": "data/test/upstream.txt",
+    "unknown": "test/nosuch",
+}
+# Each case: the command, the pipeline, and the project's `remote` settings
+_CASES = [
+    pytest.param(("repro",), _CHAIN_PIPELINE, {}, id="repro"),
+    pytest.param(("repro", "test/downstream"), _CHAIN_PIPELINE, {}, id="repro-targets"),
+    pytest.param(("run", "test/downstream"), _CHAIN_PIPELINE, {}, id="run-targets"),
+    pytest.param(_LEAVE_OUT, _CHAIN_PIPELINE, {}, id="leave-out"),
+    pytest.param((*_LEAVE_OUT, "test/downstream"), _CHAIN_PIPELINE, {}, id="leave-out-targets"),
+    pytest.param(("repro",), _EMPTY_PIPELINE, {}, id="repro-no-stage"),
+    pytest.param(_LEAVE_OUT, _EMPTY_PIPELINE, {}, id="leave-out-no-stage"),
+    *(
+        pytest.param(("repro", target), _MAPPED_PIPELINE, {}, id=f"repro-{form}")
+        for form, target in _TARGET_FORMS.items()
+    ),
+    *(
+        pytest.param((*_LEAVE_OUT, target), _MAPPED_PIPELINE, {}, id=f"leave-out-{form}")
+        for form, target in _TARGET_FORMS.items()
+    ),
+    pytest.param(("run", "test/cut"), _MAPPED_PIPELINE, {}, id="run-mapped"),
+    pytest.param(("run", "test/cut@a"), _MAPPED_PIPELINE, {}, id="run-instance"),
+    pytest.param(("repro",), _CHAIN_PIPELINE, {"run_cache": True}, id="repro-remote-run-cache"),
+    pytest.param(_LEAVE_OUT, _CHAIN_PIPELINE, {"run_cache": True}, id="leave-out-remote-run-cache"),
+    pytest.param(("repro",), _CHAIN_PIPELINE, {"push_on_repro": True}, id="repro-push-on-repro"),
+    pytest.param(
+        _LEAVE_OUT, _CHAIN_PIPELINE, {"push_on_repro": True}, id="leave-out-push-on-repro"
+    ),
+    pytest.param(("repro", "--checkout-missing"), _CHAIN_PIPELINE, {}, id="repro-checkout-missing"),
+    pytest.param(
+        ("run", "--checkout-missing", "test/downstream"),
+        _CHAIN_PIPELINE,
+        {},
+        id="run-checkout-missing",
+    ),
+    pytest.param(
+        (*_LEAVE_OUT, "--checkout-missing"), _CHAIN_PIPELINE, {}, id="leave-out-checkout-missing"
+    ),
+]
+
+
+@pytest.fixture
+def remote(moto_services: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> str:
+    """A fresh bucket on the in-process moto server, as the URL of a remote that this process's
+    environment reaches."""
+    made = test_shared_run_cache._s3_bucket(moto_services["s3"])
+    for name, value in made.remote.env.items():
+        monkeypatch.setenv(name, value)
+    return made.remote.url
 
 
 @pytest.mark.parametrize("mode", _MODES)
-@pytest.mark.parametrize(
-    ("command", "pipeline"),
-    [
-        pytest.param(("repro",), _CHAIN_PIPELINE, id="repro"),
-        pytest.param(("repro", "test/downstream"), _CHAIN_PIPELINE, id="repro-targets"),
-        pytest.param(("run", "test/downstream"), _CHAIN_PIPELINE, id="run-targets"),
-        pytest.param(("repro", "--all", "--keep-going"), _CHAIN_PIPELINE, id="leave-out"),
-        pytest.param(
-            ("repro", "--all", "--keep-going", "test/downstream"),
-            _CHAIN_PIPELINE,
-            id="leave-out-targets",
-        ),
-        pytest.param(("repro",), _EMPTY_PIPELINE, id="repro-no-stage"),
-        pytest.param(("repro", "--all", "--keep-going"), _EMPTY_PIPELINE, id="leave-out-no-stage"),
-    ],
-)
+@pytest.mark.parametrize(("command", "pipeline", "settings"), _CASES)
 def test_each_prediction_takes_its_runs_steps_to_the_start(
     runner: CliRunner,
     tmp_path: pathlib.Path,
+    remote: str,
     command: tuple[str, ...],
     pipeline: str,
+    settings: dict[str, object],
     mode: tuple[str, ...],
 ) -> None:
-    """`pivot repro` and `pivot run`, in text and JSON mode, untargeted and targeted, and in
-    leave-out mode (`--all --keep-going`), take each step that can refuse, with the arguments
-    it decides by, in the order and with the outcome that each prediction of them
-    (`--dry-run`, `--explain`) takes it, up to the run's start (`engine.start.plan`); and after
-    the run leaves its prediction's path, it takes no such step before that start.
+    """`pivot repro` and `pivot run`, in text and JSON mode, untargeted and targeted (a stage, a
+    mapped stage, an instance of one, an output path, a name nothing resolves), in leave-out
+    mode (`--all --keep-going`), with `remote.run_cache` or `remote.push_on_repro` on and the
+    project's one remote usable, and with `--checkout-missing`, take each step that can refuse,
+    with the arguments it decides by, in the order and with the outcome that each prediction of
+    them (`--dry-run`, `--explain`) takes it, up to the run's start (`engine.start.plan`); and
+    after the run leaves its prediction's path, it takes no such step before that start.
 
-    The trace (`_trace`) records each call into the pivot package on the command's thread
-    (`sys.setprofile`), from the entry of the command's function to the entry of `start.plan`,
-    which ends it before the start reads anything, or to the command's end. A step that can
-    refuse is a call of a function that `start.plan` calls by name (read from `start.py`'s
-    syntax tree: its checks, wherever they are called), or of a function whose own body raises
-    an exception whose class, named in its module, is a `PivotError`, a `click.ClickException`
-    other than a `click.UsageError`, an `OSError` or an exit, or whose class the source does
-    not name (a refusal made or caught elsewhere). Its arguments are the values it was called
-    with: data by value, a function or class by its name, any other object by its class; those
-    of `start.plan` all but `writes` (only the run writes) and `on_inputs_met` (a callback).
-    A step called again with the same arguments counts at its first call. A call still open
-    when `start.plan` is entered (the command, the engine's run) is the way to the start, not
-    a step taken before it. Exempt, with every call they make: the `before_run` hook
-    (`_run_common.planned_run`), the run's interactive display (`validate_tui_log`,
-    `agent_rpc.claim_socket`; the `pivot-tui` import is outside the package) and the run's
-    JSONL output (`cli_helpers.emit_jsonl`), whose failure is a failed write. Usage errors
-    (exit 2) are excluded by their class.
+    The trace (`_trace`) records each call into the pivot package, on any thread
+    (`sys.monitoring`'s start of a Python function), from the entry of the command's function
+    to the entry of `start.plan`, which ends it before the start reads anything, or to the
+    command's end. A step that can refuse is a call of a function that `start.plan` calls by
+    name (read from `start.py`'s syntax tree: its checks, wherever they are called), or of a
+    function whose own body raises an exception whose class, named in its module, is a
+    `PivotError`, a `click.ClickException` other than a `click.UsageError`, an `OSError` or an
+    exit, or whose class the source does not name (a refusal made or caught elsewhere). Its
+    arguments are the values it was called with: data by value, a function or class by its
+    name, any other object by its class; those of `start.plan` all but `writes` (only the run
+    writes) and `on_inputs_met` (a callback). A step called again with the same arguments
+    counts at its first call. A call still open when `start.plan` is entered (the command, the
+    engine's run) is the way to the start, not a step taken before it. Exempt, with every call
+    they make: the `before_run` hook (`_run_common.planned_run`), the run's interactive display
+    (`validate_tui_log`, `agent_rpc.claim_socket`; the `pivot-tui` import is outside the
+    package) and the run's JSONL output (`cli_helpers.emit_jsonl`), whose failure is a failed
+    write. Usage errors (exit 2) are excluded by their class, `--fail-fast` beside
+    `--keep-going` among them: `pivot repro --explain` takes that pair (exit 0), as the way it
+    leaves leave-out mode, where the run and `--dry-run` refuse it.
 
     The trace does not see a refusal raised in the body of the command or of a call open at
-    the start, nor a step on another thread: the outcomes compared here catch the first where
-    a case meets it, as the cases with no stage do."""
+    the start, nor one that a call meets without a `raise` of its own (an `OSError` of an open
+    or a stat, an error of the state database's open). The outcomes compared here catch such a
+    refusal only in the states these cases set up (a chain, a mapped stage not yet expanded, no
+    stage, the settings above); the read faults of
+    `test_each_prediction_ends_as_its_run_under_each_read_fault_on_the_way_to_the_start` catch
+    one at each path a command reads on its way to the start."""
     with isolated_pivot_dir(runner, tmp_path) as root:
-        _write_project(root, pipeline)
+        _write_project(root, pipeline, {"remotes": {"origin": remote}, "remote": settings})
         # This process keeps what its first discovery loaded: a command run first meets the
         # state each later one meets
         runner.invoke(cli.cli, [*command, *mode, "--dry-run"])
@@ -467,6 +682,100 @@ def test_each_prediction_takes_its_runs_steps_to_the_start(
 
         for flag in _PREDICTIONS:
             _agree(ran, _trace(runner, [*command, *mode, flag]))
+
+
+# =============================================================================
+# Guard: the run and each prediction end alike under each read fault on the way to the start
+# =============================================================================
+
+
+def _restore(root: pathlib.Path, pristine: pathlib.Path) -> None:
+    """Put the project at ``root``, the working directory, back as ``pristine`` holds it."""
+    os.chdir(root.parent)
+    restore_owner_access(root)
+    shutil.rmtree(root)
+    shutil.copytree(pristine, root, symlinks=True)
+    os.chdir(root)
+
+
+def _outcome_under(
+    runner: CliRunner,
+    argv: list[str],
+    root: pathlib.Path,
+    pristine: pathlib.Path,
+    fault: tuple[str, str] | None = None,
+) -> tuple[tuple[bool, tuple[int, str]], _WayRecorder]:
+    """``_outcome`` of ``argv``, and its recorder, in the project at ``root`` put back as
+    ``pristine`` holds it, with ``fault`` (a ``read_faults._FAULTS`` name and a path relative
+    to ``root``) made there first."""
+    _restore(root, pristine)
+    read_only = () if fault is None else read_faults._FAULTS[fault[0]].make(root / fault[1])
+    recorder = _WayRecorder(str(root), read_only=read_only)
+    return _outcome(runner, argv, recorder), recorder
+
+
+def _fault_cases(
+    pristine: pathlib.Path, recorders: collections.abc.Iterable[_WayRecorder]
+) -> list[tuple[str, str]]:
+    """Each (``read_faults._FAULTS`` name, path relative to the root) to make: a read-only
+    mount at each directory a recorder saw touched, and each other fault whose kind of path
+    (``read_faults._Fault.on``) is that of a path one saw read, as ``pristine`` holds it."""
+    recorded = list(recorders)
+    read = set[str]().union(*(recorder.read_paths for recorder in recorded))
+    touched = set[str]().union(*(recorder.touched for recorder in recorded))
+    return sorted(
+        (name, relative)
+        for relative in touched - {"."}
+        for name, fault in read_faults._FAULTS.items()
+        if read_faults._helper_kind(pristine / relative) in fault.on
+        and (relative in read or name == "read_only_mount")
+    )
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(("repro",), id="repro"),
+        pytest.param(("run", "test/downstream"), id="run-targets"),
+        pytest.param((*_LEAVE_OUT, "test/downstream"), id="leave-out-targets"),
+    ],
+)
+def test_each_prediction_ends_as_its_run_under_each_read_fault_on_the_way_to_the_start(
+    runner: CliRunner, tmp_path: pathlib.Path, command: tuple[str, ...]
+) -> None:
+    """Under each fault a read shows (`read_faults._FAULTS`, as `test_start_writes_agree` makes
+    them at the start's reads), at each path that `pivot repro` or `pivot run`, or a prediction
+    of it (`--dry-run`, `--explain`), reads on its thread from its entry to the run's start
+    outside the exemptions, and a read-only mount at each directory one reads or writes there
+    (`_outcome`, whose `_WayRecorder` records them), each prediction reaches the start where
+    the run does, and refuses as the run does where it does not. So a read that refuses with no
+    `raise` of its own (an `OSError` of an open or a stat, an error of the state database's
+    open), which the trace counts no step for, refuses alike in each. Each command runs in text
+    mode on the chain project as it was before the first of them, with the fault made anew."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        _write_project(root, _CHAIN_PIPELINE, {})
+        runner.invoke(cli.cli, [*command, "--dry-run"])
+        pristine = tmp_path / "pristine"
+        shutil.copytree(root, pristine, symlinks=True)
+        argvs = [list(command), *([*command, flag] for flag in _PREDICTIONS)]
+        cases = _fault_cases(
+            pristine, [_outcome_under(runner, argv, root, pristine)[1] for argv in argvs]
+        )
+
+        departures = list[str]()
+        for case in cases:
+            ran, *predicted = (
+                _outcome_under(runner, argv, root, pristine, case)[0] for argv in argvs
+            )
+            departures.extend(
+                f"{case[0]} at {case[1]}: the run ends {ran}, {flag} {outcome}"
+                for flag, outcome in zip(_PREDICTIONS, predicted, strict=True)
+                if outcome != ran
+            )
+
+    assert cases, "the commands read nothing on their way to the start"
+    assert departures == [], "\n".join(departures)
 
 
 # =============================================================================
@@ -534,6 +843,34 @@ def test_a_cycle_beside_an_earlier_refusal_refuses_as_the_start_orders_them(
     assert ran[0] == 1, ran
     for flag in _PREDICTIONS:
         assert _refusal(runner.invoke(cli.cli, [*command, flag])) == ran, flag
+
+
+_SESSIONS: dict[str, tuple[str, ...]] = {
+    "watch": ("repro", "--watch"),
+    "serve": ("repro", "--watch", "--serve"),
+}
+
+
+@pytest.mark.parametrize("session", _SESSIONS.values(), ids=_SESSIONS.keys())
+def test_a_watch_session_refuses_a_cycle_where_its_first_run_starts(
+    mock_discovery: compose.Pipeline, runner: CliRunner, session: tuple[str, ...]
+) -> None:
+    """A watch or serve session refuses a cycle at its first run's start (`engine.start.plan`),
+    with the run's error, after the start's earlier checks: with a tracked file missing beside
+    the cycle it refuses that file, as the run does, and the cycle once the file is back."""
+    _register_chain(mock_discovery)
+    _close_a_cycle_beside_a_missing_tracked_file(mock_discovery, runner)
+
+    missing = _refusal(runner.invoke(cli.cli, ["repro"]))
+    missing_in_session = _refusal(runner.invoke(cli.cli, list(session)))
+    (mock_discovery.root / "notes.txt").write_text("notes")
+    cycle = _refusal(runner.invoke(cli.cli, ["repro"]))
+    cycle_in_session = _refusal(runner.invoke(cli.cli, list(session)))
+
+    assert missing[0] == 1 and "notes.txt" in missing[1], missing
+    assert cycle[0] == 1 and "test/upstream" in cycle[1] and "test/downstream" in cycle[1], cycle
+    assert missing_in_session == missing, "the session refused before the start's tracked files"
+    assert cycle_in_session == cycle, "the session refused the cycle with another error"
 
 
 @pytest.mark.parametrize("mode", _MODES)
