@@ -660,15 +660,16 @@ def _shapes(draw: st.DrawFn) -> _Shape:
         if producer not in _UNHASHABLE_PRODUCERS or item not in _CAPTURING_ITEMS
     ]
     item = draw(st.sampled_from(items))
-    # main (90a763ee) refuses a loader class whose `X` holds a tuple of tuples or of complex
-    # numbers, as a partial's arguments copied there do, once a wide container's key holds it:
-    # `captures non-scalar variable`, the same at the head.
+    # main (90a763ee) refuses a loader class whose `X` holds a tuple of tuples, of frozensets or
+    # of complex numbers, as a partial's arguments copied there do, once a wide container's key
+    # holds it: `captures non-scalar variable`, the same at the head (`_check_non_scalar_capture`
+    # is main's).
     hypothesis.assume(
         not (
             producer == "partial"
             and item == "_make_pick(_copy(h))"
             and wide
-            and kind in ("tuple", "nested-tuple", "complex")
+            and kind in ("tuple", "nested-tuple", "complex", "frozenset")
         )
     )
     # Equal copies beside equal items would be one dict key, and equal names one attribute, so
