@@ -205,6 +205,13 @@ def will_run(outcome: types.DecisionOutcome) -> bool:
     return outcome in ("run", "cannot_run", "waits")
 
 
+def runs_in_a_worker(outcome: types.DecisionOutcome) -> bool:
+    """Whether a run sends a stage decided ``outcome`` to a worker: the first such stage starts
+    the run's worker pool, which first checks what its workers would import
+    (``engine.worker_pool.refuse_hidden_dependencies``)."""
+    return outcome == "run"
+
+
 def missing_deps_reason(missing: Sequence[str]) -> str:
     """The reason that names each dependency of ``missing`` that does not exist."""
     return f"Missing deps: {', '.join(missing)}"

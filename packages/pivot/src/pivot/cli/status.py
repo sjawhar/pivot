@@ -138,12 +138,13 @@ def explain_rows(result: expansion.Expansion, pipeline: PipelineLike) -> list[co
     return sorted(rows, key=lambda row: kinds.index(row.kind))
 
 
-def explained(
+def explained(  # noqa: PLR0913 - the run's options beside its start
     started: Start,
     targets: list[str] | None,
     *,
     force: bool,
     allow_missing: bool,
+    watching: bool,
     remote: RemoteRef | None = None,
 ) -> Explained:
     """What a ``pivot repro`` of ``targets`` that starts as ``started`` would do: the walk of its
@@ -154,11 +155,15 @@ def explained(
     the run fails; each orphaned instance the run would remove, mapped to its stage or mapped
     stage (``status.orphaned_instances``), of each stage and mapped stage of the order that can
     lose one by the walk's expansion (``cli_helpers.removing_stages``), none when it commits
-    nothing; and each target the run leaves out."""
+    nothing; and each target the run leaves out. Outside a watch session (``watching``), it
+    refuses where the run refuses to start its workers (``cli_helpers.refuse_as_the_pool_start``).
+    """
     pipeline = cli_helpers.get_pipeline()
     walked = status_mod.walk_plan(
         pipeline, started, remote, force=force, allow_missing=allow_missing, writes=False
     )
+    if not watching:
+        cli_helpers.refuse_as_the_pool_start(pipeline, walked)
     result = walked.mapped
     removing = (
         [] if started.no_commit else cli_helpers.removing_stages(result, started.execution_order)

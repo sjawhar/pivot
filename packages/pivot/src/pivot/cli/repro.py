@@ -178,7 +178,12 @@ def _get_explanations(  # noqa: PLR0913 - the run's options, each shown as the r
         no_commit=no_commit,
     )
     return status_cli.explained(
-        started, stages_list, force=force, allow_missing=allow_missing, remote=remote
+        started,
+        stages_list,
+        force=force,
+        allow_missing=allow_missing,
+        watching=watching,
+        remote=remote,
     )
 
 

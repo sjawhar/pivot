@@ -466,6 +466,12 @@ differences:
 - A prediction confirms a remote object without reading its bytes, so only
   `pivot repro` finds a remote object whose bytes fail their hash.
 
+The first stage a run sends to a worker starts its worker pool, which first
+refuses a project file that would hide a module its workers import. A prediction
+of a one-shot run makes the same check when a stage it decides would go to a
+worker, and refuses with the run's error. A watch session's run fails each such
+stage instead, so its prediction does not refuse.
+
 | Outcome | Meaning |
 |---------|---------|
 | `skip` | The lock matches and workspace outputs need no restore. |

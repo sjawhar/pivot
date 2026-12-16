@@ -28,9 +28,12 @@ from pivot.cli import _run_common, repro, run
 from pivot.cli import helpers as cli_helpers
 from pivot.engine import agent_rpc, start
 from tests.cli import test_shared_run_cache
+from tests.cli import test_skip_decision_agreement as agreement
 from tests.engine import test_start_writes_agree as read_faults
 
 if TYPE_CHECKING:
+    import subprocess
+
     from click.testing import CliRunner, Result
 
 
@@ -964,3 +967,60 @@ def test_each_prediction_refuses_the_push_remote_its_run_cannot_open(
     assert ran[0] == 1, ran
     for flag in _PREDICTIONS:
         assert _refusal(runner.invoke(cli.cli, [*command, *mode, flag])) == ran, flag
+
+
+def _error(proc: subprocess.CompletedProcess[str]) -> tuple[int, str]:
+    """The installed command's exit code, and its stderr from its first ``Error:``."""
+    stderr = proc.stderr
+    return proc.returncode, stderr[stderr.find("Error:") :] if "Error:" in stderr else ""
+
+
+# Each prediction, beside the run it predicts
+_PREDICTED_RUNS: dict[tuple[str, ...], tuple[str, ...]] = {
+    ("repro", "--dry-run", "--json"): ("repro", "--json"),
+    ("repro", "--dry-run"): ("repro", "--json"),
+    ("repro", "--explain"): ("repro", "--json"),
+    ("repro", "--all", "--keep-going", "--dry-run", "--json"): (
+        "repro",
+        "--all",
+        "--keep-going",
+        "--json",
+    ),
+    ("run", "test/value", "--dry-run", "--json"): ("run", "test/value", "--json"),
+    ("run", "test/value", "--explain"): ("run", "test/value", "--json"),
+}
+
+
+@pytest.mark.parametrize(
+    ("hiding", "cached"),
+    [
+        pytest.param(True, False, id="hiding-file-and-a-stage-to-run"),
+        pytest.param(True, True, id="hiding-file-and-every-stage-cached"),
+        pytest.param(False, False, id="no-hiding-file"),
+    ],
+)
+def test_each_prediction_refuses_a_hidden_dependency_where_its_run_starts_workers(
+    tmp_path: pathlib.Path, hiding: bool, cached: bool
+) -> None:
+    """A project file that would hide a module Pivot's workers import (`json.py`) refuses the
+    run once a stage goes to a worker, whose pool checks what its workers would import before it
+    starts them; each prediction of that run refuses alike, before any stage. A run whose every
+    stage is cached starts no worker, so neither it nor a prediction refuses, and without such a
+    file nothing refuses."""
+    root = agreement._project(tmp_path)
+    if cached:
+        agreement._seed(root)
+    if hiding:
+        (root / "json.py").write_text("")
+
+    ran = {args: _error(agreement._cli(root, *args)) for args in set(_PREDICTED_RUNS.values())}
+
+    refuses = hiding and not cached
+    for args, refused in ran.items():
+        assert refused[0] == int(refuses), (args, refused)
+        assert ("json.py" in refused[1]) == refuses, (args, refused)
+    for args, run_args in _PREDICTED_RUNS.items():
+        predicted = agreement._cli(root, *args)
+        assert _error(predicted) == ran[run_args], (args, predicted.stdout + predicted.stderr)
+        if refuses:
+            assert "test/value" not in predicted.stdout, (args, predicted.stdout)

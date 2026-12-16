@@ -56,6 +56,18 @@ if typing.TYPE_CHECKING:
     from pivot.types import OutputMessage
 
 
+def refuse_hidden_dependencies(loader_modules: Collection[str]) -> None:
+    """Refuse to start workers that would import a project file in place of a module it hides
+    (``admission.refuse_hidden_dependencies``): the check a pool makes before it starts
+    workers (``WorkerPool.start``, ``WorkerPool.restart``), and each prediction of a run that
+    would start them. The children's environment is prepared first, so the check measures them
+    in the environment they start in."""
+    executor_core._ensure_deterministic_environment()  # pyright: ignore[reportPrivateUsage] - the executor's own rule for its children's environment, applied before the check
+    admission.refuse_hidden_dependencies(
+        discovery.import_session_root(), loader_modules, executor_core.POOL_CHILDREN
+    )
+
+
 @dataclass(slots=True)
 class WorkerPool:
     """Manage engine-lifetime workers and per-run communication with them.
@@ -93,20 +105,13 @@ class WorkerPool:
     ) -> None:
         """Start a run without shrinking workers warmed by earlier runs.
 
-        The children's environment is prepared first, so the check of what they import
-        measures them in the environment they start in. That check, which can wait for probe
-        interpreters, runs on a worker thread, so the caller's event loop goes on. The executor
-        is acquired after it on the caller's thread: loky 3.7 keeps one per thread.
+        The check of what the workers import (``refuse_hidden_dependencies``), which can wait for
+        probe interpreters, runs on a worker thread, so the caller's event loop goes on. The
+        executor is acquired after it on the caller's thread: loky 3.7 keeps one per thread.
         """
         if self._in_run:
             return
-        executor_core._ensure_deterministic_environment()  # pyright: ignore[reportPrivateUsage] - the executor's own rule for its children's environment, applied before the check
-        await anyio.to_thread.run_sync(
-            admission.refuse_hidden_dependencies,
-            discovery.import_session_root(),
-            loader_modules,
-            executor_core.POOL_CHILDREN,
-        )
+        await anyio.to_thread.run_sync(refuse_hidden_dependencies, loader_modules)
         self._max_workers = max(self._max_workers, max_workers)
         executor = self._executor
         fresh_workers = True
@@ -143,13 +148,10 @@ class WorkerPool:
 
         ``max_workers`` is the reloaded run's width; that many fresh workers start together.
         If starting them fails, the pool holds no executor and the next ``start()`` creates
-        one, as on first use. The children's environment is prepared before the check of what
-        they import, as in ``start()``.
+        one, as on first use. It checks what the workers import first, as ``start()`` does
+        (``refuse_hidden_dependencies``).
         """
-        executor_core._ensure_deterministic_environment()  # pyright: ignore[reportPrivateUsage] - the executor's own rule for its children's environment, applied before the check
-        admission.refuse_hidden_dependencies(
-            discovery.import_session_root(), loader_modules, executor_core.POOL_CHILDREN
-        )
+        refuse_hidden_dependencies(loader_modules)
         self._max_workers = max(self._max_workers, max_workers)
         self._executor = self._replace_executor(self._idle_timeout_s, warm_workers=max_workers)
         self._sources_token = loaded_source.token()

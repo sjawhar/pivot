@@ -462,6 +462,7 @@ def run(
             targets=started.targets,
             writes=False,
         )
+        cli_helpers.refuse_as_the_pool_start(pipeline, walked)
         explanations = status_mod.explanations_shown(
             pipeline, walked, started.targets, None, single_stage=True
         )

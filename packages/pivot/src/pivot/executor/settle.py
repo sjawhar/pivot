@@ -318,13 +318,14 @@ class _Settle:
                 decided = self._decide(
                     functools.partial(self._reader, known), produced, unreadable, read_remote=True
                 )
-                result = None if decided.decision.outcome == "run" else self._apply(decided)
+                to_worker = skip.runs_in_a_worker(decided.decision.outcome)
+                result = None if to_worker else self._apply(decided)
                 if result is not None:
                     return self._settled(
                         decided.decision, result, file_hash_entries=known, decided=decided
                     )
                 known = self._kept(known, decided.file_hash_entries)
-                if decided.decision.outcome == "run":
+                if to_worker:
                     settled = self._settled(decided.decision, None, held, known)
                     held = None
                     return settled

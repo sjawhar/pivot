@@ -343,6 +343,25 @@ def predicted_start(  # noqa: PLR0913 - the run's options, each as the run takes
         raise shown from None
 
 
+def refuse_as_the_pool_start(pipeline: PipelineLike, walked: WalkResult) -> None:
+    """Refuse a prediction of a one-shot run as that run refuses where it would start its
+    workers: once a stage its walk decided goes to a worker (``skip.runs_in_a_worker``), the
+    run's pool checks what its workers would import before it starts them, and the run raises
+    that check's refusal (``engine.worker_pool.refuse_hidden_dependencies``). A run whose every
+    stage is cached starts no worker and makes no such check. A watch session's run fails each
+    such stage with that refusal instead, which a prediction does not show."""
+    from pivot import registry, skip
+
+    if not any(
+        "outcome" in explanation and skip.runs_in_a_worker(explanation["outcome"])
+        for explanation in walked.explanations.values()
+    ):
+        return
+    from pivot.engine import worker_pool
+
+    worker_pool.refuse_hidden_dependencies(registry.loader_modules(pipeline))
+
+
 def run_removing_stages(targets: list[str] | None) -> list[str]:
     """``removing_stages`` of a ``pivot repro`` of ``targets``, names as ``pivot status`` takes
     them, by the plan that run starts with (``predicted_start``) and that plan's walk
