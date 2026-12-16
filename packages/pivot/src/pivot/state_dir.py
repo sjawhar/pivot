@@ -211,6 +211,9 @@ def on_record_end(hook: Callable[["StateDirInvocation"], None]) -> None:
     _record_end_hooks.append(hook)
 
 
+# Pivot 0.5.2's released ignore file, byte for byte, its comments included: `pivot init --force`
+# warns before it overwrites a file with other bytes, so changing a line here warns every
+# project made since. tests/cli/test_cli_init.py's byte test pins it.
 STATE_GITIGNORE_CONTENT = """\
 # Cache directory (stage outputs, file hashes)
 /cache/
