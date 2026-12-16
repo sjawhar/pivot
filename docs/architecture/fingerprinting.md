@@ -224,17 +224,17 @@ as the rendering writes it, then the walk's steps, each resolved to its place in
 one container at a time and written as the rendering writes it there; a key that ends in a digest
 of a class's form takes that digest from the rendering of the form; and on the nodes of an
 eligible value and what they reach, a key is `<name>@*` and no identity form is written, as
-whether a module holds a value class by its name moves with the value. A step that is no place in
-a formed tree is `*` where it is a member step, and labelled as a copy where its label equals an
-observation, so a name set from a holder's value at load (`setattr(Registry, h.NAME, h)`) is
-masked (an index is never masked, as a tuple whose holders' values equal their positions would
-otherwise rerun every time). The value-blind graph also leaves out every recorded value in holder
-records, the code digest of a class with no source, which hashes the class's namespace, and every
-edge below an eligible binding's path, as everything there is that binding's value. A holder's own
-code digest is written without the source expression that writes each of its eligible observations
-(a parameter default, a class statement's assignment, an `lru_cache` decorator's arguments), as a
-source edit moves a value with its expression, while body constants, other source and every other
-node's code stay whole. The copy mask follows label texts
+whether a module holds a value class by its name moves with the value. A step whose label equals
+an observation is labelled as a copy, so a name set from a holder's value at load
+(`setattr(Registry, h.NAME, h)`) is masked (an index is never masked, as a tuple whose holders'
+values equal their positions would otherwise rerun every time). The value-blind graph also leaves
+out every recorded value in holder records, of every key, as another key's value can hash a form
+that holds an eligible one; the code digest of a class with no source, which hashes the class's
+namespace; and every edge below an eligible binding's path, as everything there is that binding's
+value. A holder's own code digest is written without the source expression that writes each of
+its eligible observations (a parameter default, a class statement's assignment, an `lru_cache`
+decorator's arguments), as a source edit moves a value with its expression, while body constants,
+other source and every other node's code stay whole. The copy mask follows label texts
 and the set of eligible observations alone, whichever holder a label reaches: a swap leaves that
 set as it was, so a copy that moves with its value, also one that copies another holder's value,
 is masked before and after it. Pivot cannot tell a literal from a copy, so a literal label equal

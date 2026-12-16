@@ -547,12 +547,23 @@ class _Shape:
 # The routes that need a string value: an attribute name, a pydantic alias or description.
 _STRING_ROUTES = ("setattr-name", "pydantic-alias", "pydantic-description")
 _STRING_KINDS = ("str", "escaped", "punctuation")
+# The literals that a dict key or an attribute name takes as equal to another: `True == 1`.
+_EQUAL_KEYS = {"True": "1", "False": "0"}
+
+
+def _helper_key_class(literal: str) -> str:
+    """The literal a dict holds `literal` under as a key, which another equal literal shares."""
+    return _EQUAL_KEYS.get(literal, literal)
+
+
 # What else each entry holds beside a copy: a name, which tells the holders apart; an empty tuple;
 # `_BOX` or `Ns`, which refer back to the container; a new `Box()`, distinct from every other
 # entry's and written alike; or a closure or a class one factory makes from the copy.
 _ITEMS = ("name", "()", "_BOX", "Ns", "Box()", "_make(_copy(h))", "_make_pick(_copy(h))")
 # The items distinct in every entry, whatever the copies beside them.
 _DISTINCT_ITEMS = ("name", "Box()", "_make(_copy(h))", "_make_pick(_copy(h))")
+# The items that capture the copy: a closure's cell and a loader's class attribute.
+_CAPTURING_ITEMS = ("_make(_copy(h))", "_make_pick(_copy(h))")
 
 
 @st.composite
@@ -594,7 +605,14 @@ def _shapes(draw: st.DrawFn) -> _Shape:
     hypothesis.assume(route != "literal" or wrapper in ("plain", "frozenset-subclass"))
     hypothesis.assume(route != "literal" or placement not in _MAPPINGS)
     depth = draw(st.sampled_from((0, 2, 999, 1500, 4000)))
-    item = draw(st.sampled_from((*_ITEMS, "_DEEP" if depth else "()")))
+    # A closure's cell or a loader's class attribute that holds a dict copy is a capture main
+    # (90a763ee) refuses, as the head does: `captures non-scalar variable`.
+    items = [
+        item
+        for item in (*_ITEMS, "_DEEP" if depth else "()")
+        if producer not in _UNHASHABLE_PRODUCERS or item not in _CAPTURING_ITEMS
+    ]
+    item = draw(st.sampled_from(items))
     # main (90a763ee) refuses a loader class whose `X` holds a tuple of tuples or of complex
     # numbers, as a partial's arguments copied there do, once a wide container's key holds it:
     # `captures non-scalar variable`, the same at the head.
@@ -633,7 +651,7 @@ def _shapes(draw: st.DrawFn) -> _Shape:
             moved, moved_second = values(), values() if two_keys else None
         moves.append((moved, moved_second))
     for moved, _ in [(first, second), *moves]:
-        distinct = len(set(moved)) == len(moved) and kind != "absence"
+        distinct = len(set(map(_helper_key_class, moved))) == len(moved) and kind != "absence"
         hypothesis.assume(distinct or not collapsing)
     return _Shape(
         producer,
@@ -682,7 +700,7 @@ class _GraphRecorder:
         reduced = fingerprint._relation_reduced(graph)
         self.graphs.append(
             (
-                arguments["texts"].leaf.blind,
+                type(arguments["texts"].leaf) is fingerprint._ValueBlindLeaf,
                 list(reduced.local),
                 [list(row) for row in reduced.edges],
                 dict(reduced.holders),

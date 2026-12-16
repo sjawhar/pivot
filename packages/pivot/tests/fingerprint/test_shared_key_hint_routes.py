@@ -1833,8 +1833,9 @@ def test_a_member_step_through_an_enum_value_with_differing_values_reruns_on_a_s
     """`_helper_with_mode` reads `Holder.MODE`, an enum member whose value is a frozenset of the
     two holders, so the walk also reaches them through the member's value (`enum-value`), where
     each rank step is the one the value-blind rendering of that frozenset's tree writes. The
-    holders differ in their defaults, and the tuple that `_BOUND` holds tells them apart: an unchanged fingerprint and an unchanged reload keep the manifest
-    with no fallback, and a swap of the defaults in the source changes it."""
+    holders differ in their defaults, and the tuple that `_BOUND` holds tells them apart: an
+    unchanged fingerprint and an unchanged reload keep the manifest with no fallback, and a swap
+    of the defaults in the source changes it."""
     manifests = _helper_moved_manifests(
         same_stat_project,
         monkeypatch,
@@ -1884,9 +1885,9 @@ def test_readers_keyed_by_their_names_with_differing_values_rerun_on_a_swap(
 ) -> None:
     """`read_a` and `read_b`, from two loads of `held`, each read their own load's `VALUE` (1 and
     2, or 2 and 1), and a frozenset holds them. Each reader's key is its qualified name, which
-    the value-blind graph writes as it is, and the readers' names rank them: an unchanged fingerprint
-    and an unchanged reload keep the manifest with no fallback, and a swap of the values between
-    the loads changes it."""
+    the value-blind graph writes as it is, and the readers' names rank them: an unchanged
+    fingerprint and an unchanged reload keep the manifest with no fallback, and a swap of the
+    values between the loads changes it."""
     caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
     manifests = list[dict[str, str]]()
     for values in (before_values, before_values, after_values):
@@ -2182,7 +2183,8 @@ def test_a_projection_with_no_eligible_key_builds_no_tree(
     """Two same-code holders keyed `10` and `20`, in a dict or as frozenset pairs: closures,
     whose cells each sit under a key of their own, and `_helper` defaults that share a key but
     observe one value, give the projection no eligible key, so it forms no value as a tree and
-    draws no relation graph (`_relation_replay`, `_relation_graph`). Defaults that observe two values under their shared key make it do both.
+    draws no relation graph (`_relation_replay`, `_relation_graph`). Defaults that observe two
+    values under their shared key make it do both.
     It reads private `fingerprint` names, against `docs/contributing/testing.md`, because no
     public surface shows whether a projection forms the trees."""
     trees = mocker.spy(fingerprint, "_relation_replay")

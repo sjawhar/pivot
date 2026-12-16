@@ -199,7 +199,7 @@ class _RelationRecorder:
         # By name, so a renamed or reordered parameter fails here instead of hiding the check.
         arguments = inspect.signature(self.build).bind(*args, **kwargs).arguments
         nodes, texts = arguments["nodes"], arguments["texts"]
-        if not texts.leaf.blind:
+        if type(texts.leaf) is fingerprint._ExactLeaf:
             relations = arguments["relations"]
             self.misses.extend(_helper_walk_text_misses(nodes, relations, texts))
             forms = [form for node in nodes for _, form in relations[node].roots]
