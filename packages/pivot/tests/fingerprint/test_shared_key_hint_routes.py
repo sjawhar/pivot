@@ -278,19 +278,27 @@ def test_pydantic_field_user_class_routes_preserve_scalar_default_pairing(
     )
 
 
+def _helper_partial_read(held: types.ModuleType) -> Callable[..., int]:
+    return functools.partial(held.read, scale=1)
+
+
+def _helper_plain_read(held: types.ModuleType) -> Callable[..., int]:
+    return held.read
+
+
 @pytest.mark.parametrize(
-    ("wrap_partial", "before_values", "after_values", "expected_before", "expected_after"),
+    ("implement", "before_values", "after_values", "expected_before", "expected_after"),
     [
-        pytest.param(True, (1, 2), (2, 1), "5", "4", id="partial-forward"),
-        pytest.param(True, (2, 1), (1, 2), "4", "5", id="partial-reverse"),
-        pytest.param(False, (1, 2), (2, 1), "5", "4", id="function-control-forward"),
-        pytest.param(False, (2, 1), (1, 2), "4", "5", id="function-control-reverse"),
+        pytest.param(_helper_partial_read, (1, 2), (2, 1), "5", "4", id="partial-forward"),
+        pytest.param(_helper_partial_read, (2, 1), (1, 2), "4", "5", id="partial-reverse"),
+        pytest.param(_helper_plain_read, (1, 2), (2, 1), "5", "4", id="function-control-forward"),
+        pytest.param(_helper_plain_read, (2, 1), (1, 2), "4", "5", id="function-control-reverse"),
     ],
 )
 def test_singledispatchmethod_partial_registrations_preserve_type_pairing(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
-    wrap_partial: bool,
+    implement: Callable[[types.ModuleType], Callable[..., int]],
     before_values: tuple[int, int],
     after_values: tuple[int, int],
     expected_before: str,
@@ -304,14 +312,8 @@ def test_singledispatchmethod_partial_registrations_preserve_type_pairing(
     module = pipeline_route.load(monkeypatch)
     monkeypatch.setattr(module, "LEFT_TOKEN", left.Token)
     monkeypatch.setattr(module, "RIGHT_TOKEN", right.Token)
-    if wrap_partial:
-        left_impl: Callable[..., int] = functools.partial(left.read, scale=1)
-        right_impl: Callable[..., int] = functools.partial(right.read, scale=1)
-    else:
-        left_impl = left.read
-        right_impl = right.read
-    module.Router.handle.register(left.Token, left_impl)
-    module.Router.handle.register(right.Token, right_impl)
+    module.Router.handle.register(left.Token, implement(left))
+    module.Router.handle.register(right.Token, implement(right))
     monkeypatch.setattr(left.marker, "__defaults__", (before_values[0],))
     monkeypatch.setattr(right.marker, "__defaults__", (before_values[1],))
     info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
@@ -329,7 +331,8 @@ def test_singledispatchmethod_partial_registrations_preserve_type_pairing(
         "Both scalar default holders must remain eligible after the swap"
     )
     assert before != after, (
-        "Colliding singledispatchmethod partial registrations must preserve type-to-implementation pairing"
+        "Colliding singledispatchmethod partial registrations must preserve type-to-implementation"
+        + " pairing"
     )
 
 
@@ -2063,9 +2066,11 @@ def test_readers_told_apart_by_a_metadata_class_namespace_take_no_fallback(
 ) -> None:
     """Two classes of one name, from source or with none, that differ in their namespace tell
     the readers apart through their hint metadata, which the walk reads: the value-blind graph
-    labels each class by its value-blind identity, so a swap of the holders' defaults changes the
-    manifest with no fallback, and an unchanged reload keeps it. Classes with equal namespaces
-    tell the readers apart only by identity, so the control takes the fallback."""
+    labels each class by its identity form as the value-blind leaf map renders it
+    (`_RelationTexts`, `_ValueBlindLeaf`), which writes the weights as they are, as neither equals
+    an observation, so a swap of the holders' defaults changes the manifest with no fallback, and
+    an unchanged reload keeps it. Classes with equal namespaces tell the readers apart only by
+    identity, so the control takes the fallback."""
     classes = _METADATA_CLASSES[kind].format(left=weights[0], right=weights[1])
     manifests = _helper_moved_manifests(
         same_stat_project,
@@ -2162,11 +2167,13 @@ def test_dict_keys_equal_to_no_holder_value_take_no_fallback(
     ],
 )
 @pytest.mark.parametrize(
-    ("kind", "values", "output", "eligible"),
+    ("kind", "values", "output", "value_key", "eligible"),
     [
-        pytest.param("closure", (1, 2), "90", False, id="closures-sharing-no-key"),
-        pytest.param("default-literal", (1, 1), "50", False, id="equal-defaults"),
-        pytest.param("default-literal", (1, 2), "90", True, id="eligible-control"),
+        pytest.param("closure", (1, 2), "90", None, False, id="closures-sharing-no-key"),
+        pytest.param("default-literal", (1, 1), "50", None, False, id="equal-defaults"),
+        pytest.param(
+            "default-literal", (1, 2), "90", shared.DEFAULT_VALUE_KEY, True, id="eligible-control"
+        ),
     ],
 )
 def test_a_projection_with_no_eligible_key_builds_no_tree(
@@ -2178,6 +2185,7 @@ def test_a_projection_with_no_eligible_key_builds_no_tree(
     kind: str,
     values: tuple[int, int],
     output: str,
+    value_key: str | None,
     eligible: bool,
 ) -> None:
     """Two same-code holders keyed `10` and `20`, in a dict or as frozenset pairs: closures,
@@ -2194,9 +2202,7 @@ def test_a_projection_with_no_eligible_key_builds_no_tree(
     module = route.load(monkeypatch)
     info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
     assert info["func"]() == output
-    manifest = shared.metadata_manifest(
-        info, caplog, 0, shared.DEFAULT_VALUE_KEY if eligible else None
-    )
+    manifest = shared.metadata_manifest(info, caplog, 0, value_key)
     assert any(key.startswith("values:") for key in manifest) is eligible
     built = (trees.call_count > 0, graphs.call_count > 0)
     assert built == (eligible, eligible), f"Trees and graphs built: {built}"
@@ -2772,7 +2778,8 @@ def test_metadata_naming_a_function_without_readable_source_adds_no_ordinary_ent
     metadata read of it writes no `unreadable-source:` entry."""
     gone = types.ModuleType("gone_module")
     gone.__file__ = str(same_stat_project / "gone_module.py")
-    exec(compile("def ghost():\n    return 1\n", gone.__file__, "exec"), gone.__dict__)  # noqa: S102
+    code = compile("def ghost():\n    return 1\n", gone.__file__, "exec")
+    exec(code, gone.__dict__)  # noqa: S102
     monkeypatch.setitem(sys.modules, "gone_module", gone)
     source = _METADATA_HELD_TEMPLATE.format(
         future="",

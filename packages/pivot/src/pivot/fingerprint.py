@@ -10108,7 +10108,7 @@ class _FormBuilder:
             spans.append((start, len(self.reports)))
         order, ranks = _ranked(self.texts(forms))
         for span, rank in zip(spans, ranks, strict=True):
-            self.settle(span, _rank_step(rank))
+            self.settle(span, f"s:{rank}")
         return [name, [forms[index] for index in order]]
 
     def settle(self, span: tuple[int, int], step: str) -> None:
@@ -10140,9 +10140,9 @@ class _FormBuilder:
             key_form = yield (_PENDING_STEP, key)
             # The key's own reports take its step; a key too deep to write is the mapping's.
             end = len(self.reports)
-            key_step, value_step = _entry_steps(self.text(key_form))
-            self.settle((start, end), key_step)
-            entries.append([key_form, (yield (value_step, item))])
+            key_text = self.text(key_form)
+            self.settle((start, end), f"kk:{key_text}")
+            entries.append([key_form, (yield (f"k:{key_text}", item))])
         if not ordered and len(entries) > 1:
             self.sort_entries(entries)
         return [tag, entries]

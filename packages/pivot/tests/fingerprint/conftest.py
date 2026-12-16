@@ -2,17 +2,17 @@
 and it checks only the shared-key modules (`test_shared_key_*.py`); a module opts in to any
 other fixture."""
 
-import dataclasses
-import inspect
 import json
 import pathlib
+import re
 import sys
 import types
 import typing
-from collections.abc import Callable, Generator
+from collections.abc import Generator
 from typing import Any
 
 import pytest
+from tests.fingerprint import relation_checks
 
 from pivot import fingerprint, loaded_source, source_types
 from pivot.storage import state as state_mod
@@ -100,7 +100,7 @@ def _helper_equal_leaf(part: object, _obj: object) -> object:
     return None if equal is None else equal(part)
 
 
-def _helper_tree_misses(form: Any) -> list[tuple[object, object, object]]:
+def _helper_form_misses(form: Any) -> list[object]:
     """Each text, step, tie and label of `form`'s tree that a rendering under
     `_helper_equal_leaf` writes otherwise than the builder wrote it."""
     rendering = fingerprint._RelationRendering(_helper_equal_leaf)
@@ -121,18 +121,47 @@ def _helper_tree_misses(form: Any) -> list[tuple[object, object, object]]:
         )
         for occurrence in form.occurrences
     )
-    return [(kind, built, rendered) for kind, built, rendered in found if built != rendered]
+    return [
+        ("tree text", kind, built, rendered) for kind, built, rendered in found if built != rendered
+    ]
 
 
-def _helper_walk_text_misses(nodes: list[Any], relations: Any, texts: Any) -> list[object]:
-    """Each walk text the exact rendering (`texts`) writes otherwise than the walk wrote it: a
-    node's key, an own entry's key, a holder site's path or a reach's path, rendered from the
-    trees the walk's values formed."""
+def _helper_tree_misses(build: relation_checks.Build) -> list[object]:
+    """Each text of the trees an exact graph is rendered from that `_helper_form_misses` finds."""
+    if build.blind:
+        return []
+    return [
+        miss
+        for node in build.nodes
+        for _, form in build.relations[node].roots
+        for miss in _helper_form_misses(form)
+    ]
+
+
+# A member step as `fingerprint._binding_text` writes it into a reference: a set member's rank
+# (`{0}`), a dict key's text (`["key"]`) or a key's own step (`.kk:`). An entry written from such
+# a reference needs a record of how it was written (`_EntryEvent`), or the value-blind graph
+# writes it as the walk did, value and all.
+_MEMBER_TEXT = re.compile(r'\{\d+\}|\["|\.kk:')
+
+
+def _helper_walk_text_misses(build: relation_checks.Build) -> list[object]:
+    """Each walk text an exact graph's rendering (`texts`) writes otherwise than the walk wrote
+    it: a node's key, each entry key it wrote from a reference (`_NodeRelations.entry_texts`), a
+    holder site's path or a reach's path, rendered from the trees the walk's values formed; and
+    each entry key a node wrote that holds a member step (`_MEMBER_TEXT`) with no record of how
+    it was written."""
+    if build.blind:
+        return []
+    texts = build.texts
     misses = list[object]()
-    for node in nodes:
-        relation = relations[node]
+    for node in build.nodes:
+        relation = build.relations[node]
         found: list[tuple[object, object, object]] = [("key", node.key, texts.names[node])]
-        found.extend(("entry", key, texts.entry(key)) for key in relation.own_entries)
+        found.extend(
+            ("entry", entry, f"{prefix}{texts.ref(text)}{suffix}")
+            for entry, prefix, text, suffix in relation.entry_texts
+        )
         found.extend(
             ("site", member.path, texts.steps(node, member.path, member.owner))
             for member in node.members
@@ -144,84 +173,16 @@ def _helper_walk_text_misses(nodes: list[Any], relations: Any, texts: Any) -> li
         # As JSON, so a step the rendering keeps as its tree's place (`_TreeStep`) compares by
         # the text it writes.
         misses.extend(
-            (node.key, kind, walk, rendered)
+            ("walk text", node.key, kind, walk, rendered)
             for kind, walk, rendered in found
             if json.dumps(walk) != json.dumps(rendered)
         )
-    return misses
-
-
-def _helper_unobserved(nodes: list[Any], forms: Any, leaf: Any) -> list[object]:
-    """Each write of an eligible key whose observation found no tree among the value-blind leaf
-    map's observations (`leaf.observed`): a write with no value to form, or one whose value's
-    tree, formed as the relation digest forms it (`forms`), is not among them. A write with no
-    tree would leave each copy of its value unmasked."""
-    digests = fingerprint._RelationDigests()
-    unobserved = list[object]()
-    for node in nodes:
-        for member in node.members:
-            for key, roots in member.observed:
-                if key not in leaf.keys:
-                    continue
-                if not roots:
-                    unobserved.append((key, member.binding_ref, "no value"))
-                unobserved.extend(
-                    (key, member.binding_ref, root[0])
-                    for root in roots
-                    if digests.of(forms.root(root).built) not in leaf.observed
-                )
-    return unobserved
-
-
-@dataclasses.dataclass
-class _RelationRecorder:
-    """Each relation graph `fingerprint._relation_graph` builds (`build`), as the relation digest
-    hashes it (`fingerprint._relation_reduced`): each value-blind one's certificate input, with
-    each holder pinned to where it is defined (`_helper_holder_pin`), by its stage, root, set of
-    eligible keys and count of their owners, and each eligible write whose observation found no
-    tree (`_helper_unobserved`); and each exact one's walk texts that its rendering writes
-    otherwise (`_helper_walk_text_misses`), and each text of the trees it is rendered from that
-    `_helper_tree_misses` renders otherwise. In a test that spies (`deferred`), the trees are
-    rendered again after the test, so it counts only its own renderings; any other test keeps no
-    tree past the graph, so a value the test drops is collected."""
-
-    build: Callable[..., Any]
-    deferred: bool
-    graphs: list[tuple[tuple[object, ...], list[str], list[list[tuple[str, int]]]]] = (
-        dataclasses.field(default_factory=list)
-    )
-    misses: list[object] = dataclasses.field(default_factory=list)
-    unobserved: list[object] = dataclasses.field(default_factory=list)
-    forms: list[Any] = dataclasses.field(default_factory=list)
-
-    def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        graph = self.build(*args, **kwargs)
-        # By name, so a renamed or reordered parameter fails here instead of hiding the check.
-        arguments = inspect.signature(self.build).bind(*args, **kwargs).arguments
-        nodes, texts = arguments["nodes"], arguments["texts"]
-        if type(texts.leaf) is fingerprint._ExactLeaf:
-            relations = arguments["relations"]
-            self.misses.extend(_helper_walk_text_misses(nodes, relations, texts))
-            forms = [form for node in nodes for _, form in relations[node].roots]
-            if self.deferred:
-                self.forms.extend(forms)
-            else:
-                self.misses.extend(miss for form in forms for miss in _helper_tree_misses(form))
-            return graph
-        scope = (
-            fingerprint._current_stage_name.get(),
-            nodes[0].key,
-            texts.leaf.keys,
-            len(texts.leaf.owners),
+        misses.extend(
+            ("unrecorded entry", node.key, key)
+            for key in node.entries
+            if key not in texts.entries and _MEMBER_TEXT.search(key)
         )
-        self.unobserved.extend(_helper_unobserved(nodes, arguments["forms"], texts.leaf))
-        reduced = fingerprint._relation_reduced(graph)
-        owners = {id(member.owner): member.owner for node in nodes for member in node.members}
-        pinned = list(reduced.local)
-        for identity, index in reduced.holders.items():
-            pinned[index] = json.dumps([pinned[index], _helper_holder_pin(owners[identity])])
-        self.graphs.append((scope, pinned, [list(row) for row in reduced.edges]))
-        return graph
+    return misses
 
 
 @pytest.fixture(autouse=True)
@@ -236,36 +197,38 @@ def value_blind_relations(
     that reads it misses a symmetry the swap breaks (`fingerprint._relation_graph`). Pinned, a
     graph whose shape follows the values cannot stay isomorphic across a swap while it tells the
     holders apart differently, as when a swap changes which two of three holders share a value.
-    Each eligible observation must find its tree among the value-blind graph's observations
-    (`_helper_unobserved`), or a copy of its value would stay unmasked.
+    Each eligible write's value must be one a producer computes from the objects its
+    observation names (`relation_checks.unproduced_writes`), as the value-blind graph masks the
+    copies of a value by the trees of those objects.
     Each exact graph's walk texts must also be the walk's own, byte for byte
-    (`_helper_walk_text_misses`): the value-blind graph's are the value-blind rendering of the
-    trees the exact ones are rendered from, so an exact one that misses would leave the
-    value-blind one rendered from a place the walk never wrote.
-    Both are checked after the test, so a test that counts the relation search's calls counts
-    only its own, and a test that spies has the trees rendered again after it too. It reads private `fingerprint` functions, against
-    `docs/contributing/testing.md`, because no public surface shows the relation graphs this
-    check is about."""
+    (`_helper_walk_text_misses`), as must the texts of the trees it is rendered from
+    (`_helper_tree_misses`): the value-blind graph's are the value-blind rendering of those
+    trees, so an exact one that misses would leave the value-blind one rendered from a place the
+    walk never wrote.
+    In a test that requests `mocker`, every check runs after the test, so a test that spies on
+    the relation search or on `json.dumps` counts only its own calls. It reads private
+    `fingerprint` functions, against `docs/contributing/testing.md`, because no public surface
+    shows the relation graphs this check is about."""
     if (
         not request.path.name.startswith("test_shared_key_")
         or "rewired_relations" in request.fixturenames
     ):
         yield
         return
-    recorder = _RelationRecorder(fingerprint._relation_graph, "mocker" in request.fixturenames)
+    recorder = relation_checks.RelationRecorder(
+        fingerprint._relation_graph,
+        _helper_holder_pin,
+        (_helper_walk_text_misses, _helper_tree_misses, relation_checks.unproduced_writes),
+        deferred="mocker" in request.fixturenames,
+    )
     monkeypatch.setattr(fingerprint, "_relation_graph", recorder)
     yield
-    for form in recorder.forms:
-        recorder.misses.extend(_helper_tree_misses(form))
-    assert not recorder.misses, (
-        f"The exact rendering wrote walk texts the walk did not: {recorder.misses[:5]}"
-    )
-    assert not recorder.unobserved, (
-        f"Eligible observations found no tree: {recorder.unobserved[:5]}"
-    )
+    recorder.finish()
+    assert not recorder.misses, f"Relation graph checks found: {recorder.misses[:5]}"
     certificates = dict[tuple[object, ...], set[str]]()
-    for scope, local, edges in recorder.graphs:
-        certificate = fingerprint._canonical_relation_digest(local, edges)
-        certificates.setdefault(scope, set[str]()).add(certificate)
+    for graph in recorder.graphs:
+        if graph.blind:
+            certificate = fingerprint._canonical_relation_digest(graph.local, graph.edges)
+            certificates.setdefault(graph.scope, set[str]()).add(certificate)
     changed = [scope for scope, found in certificates.items() if len(found) > 1]
     assert not changed, f"Eligible values changed the value-blind relation graph of {changed}"

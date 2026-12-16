@@ -6,8 +6,9 @@ the holder. A move gives the holders other values: a permutation of them, or val
 The module is loaded again and the stage fingerprinted again. For every shape and every move:
 
 - P1: the value-blind graph's certificate, with each holder pinned to its place, is the same
-  before and after a move that leaves the same keys eligible, as nothing it labels may follow
-  the values.
+  before and after a move that leaves each eligible key with the same set of observations, as
+  nothing it labels may follow the values; a move that changes a key's set changes the key's
+  `values:` entry instead.
 - P2: where the move is a permutation and the fallback fires, the exact graph's certificate is
   the same before and after it, so the fallback fires only where the exact graph cannot see the
   swap. A literal equal to an observation is masked as a copy would be, and no shape here writes
@@ -18,6 +19,9 @@ The module is loaded again and the stage fingerprinted again. For every shape an
 - P4: a second fingerprint of the same source in this process, with the code hashes cached, gives
   the same certificates as the first.
 
+Each eligible value every fingerprint writes must also be one a producer computes from the objects
+its observation names (`relation_checks.unproduced_writes`).
+
 The tests read private `fingerprint` functions, against `docs/contributing/testing.md`, because no
 public surface shows the relation graphs, the orbit check or the form builders they bound.
 """
@@ -25,8 +29,7 @@ public surface shows the relation graphs, the orbit check or the form builders t
 from __future__ import annotations
 
 import dataclasses
-import inspect
-import itertools
+import functools
 import json
 import sys
 import types
@@ -35,7 +38,7 @@ import typing
 import hypothesis
 import pytest
 from hypothesis import strategies as st
-from tests.fingerprint import source_races
+from tests.fingerprint import relation_checks, source_races
 
 from pivot import api, fingerprint
 
@@ -129,8 +132,8 @@ _HELD_PRODUCERS: dict[str, tuple[str, str]] = {
         'holder.__globals__["Holder"].value',
     ),
     "partial": (
-        "\n\ndef _leaf(value):\n    return value\n\n\nHOLDER = functools.partial(_leaf, VALUE)\n\n\n"
-        + "def read():\n    return HOLDER()\n",
+        "\n\ndef _leaf(value):\n    return value\n\n\n"
+        + "HOLDER = functools.partial(_leaf, VALUE)\n\n\ndef read():\n    return HOLDER()\n",
         'holder.__globals__["HOLDER"].args',
     ),
     "model-config": (
@@ -302,7 +305,8 @@ _ROUTES: dict[str, tuple[str, str, str]] = {
     "callable": ("", "_HS", f"typing.Callable[[{_ANNOTATED}], int]"),
     "pydantic-extra": (
         "\n\nclass Model(pydantic.BaseModel):\n"
-        + '    field: int = pydantic.Field(0, json_schema_extra={"items": [_copy(h) for h in _HS]})\n',
+        + "    field: int = pydantic.Field(0, json_schema_extra="
+        + '{"items": [_copy(h) for h in _HS]})\n',
         "_HS",
         "Model",
     ),
@@ -678,35 +682,9 @@ class _Fingerprint:
     fallback: bool
     visits: int
     written: int
-    eligible: frozenset[str]
+    entries: dict[str, str]
+    observations: dict[str, frozenset[str]]
     text: int
-
-
-@dataclasses.dataclass
-class _GraphRecorder:
-    """Each relation graph `fingerprint._relation_graph` builds, as the relation digest hashes it
-    (`fingerprint._relation_reduced`), copied before the fallback's token relabels the exact
-    graph's holders: whether it is the value-blind one, its labels, its edges and each holder's
-    vertex by its owner's id."""
-
-    build: typing.Callable[..., typing.Any]
-    graphs: list[tuple[bool, list[str], list[list[tuple[str, int]]], dict[int, int]]] = (
-        dataclasses.field(default_factory=list)
-    )
-
-    def __call__(self, *args: typing.Any, **kwargs: typing.Any) -> typing.Any:
-        graph = self.build(*args, **kwargs)
-        arguments = inspect.signature(self.build).bind(*args, **kwargs).arguments
-        reduced = fingerprint._relation_reduced(graph)
-        self.graphs.append(
-            (
-                type(arguments["texts"].leaf) is fingerprint._ValueBlindLeaf,
-                list(reduced.local),
-                [list(row) for row in reduced.edges],
-                dict(reduced.holders),
-            )
-        )
-        return graph
 
 
 def _helper_fingerprint(
@@ -722,8 +700,9 @@ def _helper_fingerprint(
     its place in `_HS`, by identity, which no move changes where two loads of one source would
     share a name and a line; the exact graph's; whether the orbit check found a symmetry; how many
     values its form builders visited; how many characters `json.dumps` wrote, which every text of
-    a form takes, whoever writes it; the manifest's `values:` keys; and the length of the text the
-    walk writes for the partial that binds the container."""
+    a form takes, whoever writes it; the manifest's `values:` entries; each eligible key's
+    observations; and the length of the text the walk writes for the partial that binds the
+    container."""
     project = route.path.parent
     (project / "order.py").write_text(shape.order(values))
     monkeypatch.delitem(sys.modules, "order", raising=False)
@@ -757,7 +736,12 @@ def _helper_fingerprint(
             holder.__defaults__ = tuple(_helper_value(module, literal) for literal in written)
     info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
     text = len(fingerprint._partial_forms(module._BOUND)[0].text)
-    recorder = _GraphRecorder(fingerprint._relation_graph)
+    recorder = relation_checks.RelationRecorder(
+        fingerprint._relation_graph,
+        functools.partial(_helper_place, pins),
+        (relation_checks.unproduced_writes,),
+        deferred=True,
+    )
     patched = mocker.patch.object(fingerprint, "_relation_graph", recorder)
     orbits = mocker.spy(fingerprint, "_relation_orbit_fallback")
     visits = mocker.spy(fingerprint._FormBuilder, "enter")
@@ -768,43 +752,36 @@ def _helper_fingerprint(
     finally:
         for mock in (patched, orbits, visits, written, rendered):
             mocker.stop(mock)
-    counts = (
-        visits.call_count,
-        sum(len(text) for text in written.spy_return_list) + _helper_rendered(rendered),
-    )
+    recorder.finish()
+    assert not recorder.misses, f"Relation graph checks found: {recorder.misses[:5]}"
     certificates = dict[bool, list[str]]({True: [], False: []})
-    for blind, local, edges, holders in recorder.graphs:
-        if blind:
-            for identity, index in holders.items():
-                local[index] = json.dumps([local[index], pins.get(identity)])
-        certificates[blind].append(fingerprint._canonical_relation_digest(local, edges))
+    observations = dict[str, frozenset[str]]()
+    for graph in recorder.graphs:
+        certificates[graph.blind].append(
+            fingerprint._canonical_relation_digest(graph.local, graph.edges)
+        )
+        for key, found in graph.observations.items():
+            observations[key] = observations.get(key, frozenset[str]()) | found
     return _Fingerprint(
         sorted(certificates[True]),
         sorted(certificates[False]),
         any(found is not None for found in orbits.spy_return_list),
-        *counts,
-        frozenset(key for key in manifest if key.startswith("values:")),
+        visits.call_count,
+        relation_checks.characters(written, rendered),
+        {key: value for key, value in manifest.items() if key.startswith("values:")},
+        observations,
         text,
     )
+
+
+def _helper_place(pins: dict[int, int], owner: object) -> int | None:
+    """The place in `_HS` of the holder that `owner` is or that names it (`pins`, by identity)."""
+    return pins.get(id(owner))
 
 
 def _helper_value(module: types.ModuleType, literal: str) -> object:
     """The value a literal of `_KINDS` writes, evaluated in `module`, whose names it may read."""
     return eval(literal, vars(module))  # noqa: S307 - a literal of `_KINDS`
-
-
-def _helper_rendered(rendered: typing.Any) -> int:
-    """The characters each rendering (`fingerprint._RelationRendering.render`, spied) wrote: each
-    part's text, which it joins from the texts of the parts under it, counted once per rendering
-    and part, as a part's text met again is the one it kept."""
-    seen = set[tuple[int, int]]()
-    total = 0
-    for call, text in zip(rendered.call_args_list, rendered.spy_return_list, strict=True):
-        rendering, part = call.args
-        if (id(rendering), id(part)) not in seen:
-            seen.add((id(rendering), id(part)))
-            total += len(text)
-    return total
 
 
 def _helper_moves_keep_the_value_blind_graph(
@@ -831,10 +808,22 @@ def _helper_moves_keep_the_value_blind_graph(
         assert result.written <= characters, f"P3: {result.written} characters, bound {characters}"
     for moved, moved_second in shape.moves:
         after = _helper_fingerprint(route, monkeypatch, mocker, shape, moved, moved_second)
-        # A move that leaves a key one value takes it out of the graph and out of the manifest,
-        # so the manifest changes whatever the graph does.
-        if after.eligible == before.eligible:
+        # The manifest's `values:` entry records each eligible key's observations, so a move that
+        # changes them, as True and False moved to True and 1 does, changes the manifest whatever
+        # the value-blind graph does (ruling C,
+        # dispatch://BET-2642/comment/4027dc53-d5d3-458b-b1c9-1716b26c4f09).
+        changed = [
+            key
+            for key in before.observations.keys() | after.observations.keys()
+            if before.observations.get(key) != after.observations.get(key)
+        ]
+        if not changed:
             assert after.blind == before.blind, f"P1: the value-blind graph followed {moved}"
+        for key in changed:
+            entry = f"values:{key}"
+            assert before.entries.get(entry) != after.entries.get(entry), (
+                f"P1: {moved} changed the observations of {key}, but not its values: entry"
+            )
         permuted = sorted(zip(moved, moved_second or moved, strict=True)) == sorted(
             zip(shape.values, shape.second or shape.values, strict=True)
         )
@@ -908,11 +897,35 @@ def test_a_move_of_eligible_values_keeps_the_value_blind_graph_and_fires_no_need
     _helper_moves_keep_the_value_blind_graph(same_stat_project, monkeypatch, mocker, shape)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="A name computed from a value is a named limit of decision 3",
-)
+# A dataclass field's defaults True and False, moved to True and 1, which `values:` records as
+# other observations, or permuted, which keeps them.
+_BOOL_INT_MOVES = [
+    pytest.param(("True", "1"), id="changed-observations"),
+    pytest.param(("False", "True"), id="permutation"),
+]
+
+
+@pytest.mark.parametrize("moved", _BOOL_INT_MOVES)
+def test_a_move_keeps_the_value_blind_graph_or_changes_the_values_entry(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+    moved: _Values,
+) -> None:
+    """P1 to P4 of the module docstring for a move that changes the holders' observations, as
+    `True` and `1` are other texts, so its `values:` entry must change, and for one that keeps
+    them, so its value-blind graph must not."""
+    shape = _helper_shape(
+        "bool-int",
+        ("True", "False"),
+        moved,
+        producer="dataclass-field",
+        placement="dict-value",
+        item="name",
+    )
+    _helper_moves_keep_the_value_blind_graph(same_stat_project, monkeypatch, mocker, shape)
+
+
 def test_keys_computed_from_values_are_a_named_limit(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -920,10 +933,12 @@ def test_keys_computed_from_values_are_a_named_limit(
 ) -> None:
     """A dict key computed from a holder's value, `str(v) + "!"`, equals no observation, so the
     value-blind graph does not mask it, and it moves with the value: P1 fails by design
-    (dispatch://BET-36/comment/737ee864-d974-4fea-8953-08947e969d21)."""
+    (dispatch://BET-36/comment/737ee864-d974-4fea-8953-08947e969d21), and any other failure
+    fails the test."""
     shape = _helper_shape("int", ("1", "2"), ("2", "1"))
     computed = dataclasses.replace(shape, item="str(_copy(h)) + '!'")
-    _helper_moves_keep_the_value_blind_graph(same_stat_project, monkeypatch, mocker, computed)
+    with pytest.raises(AssertionError, match=r"^P1: "):
+        _helper_moves_keep_the_value_blind_graph(same_stat_project, monkeypatch, mocker, computed)
 
 
 @hypothesis.settings(_SETTINGS, max_examples=30)
@@ -946,14 +961,15 @@ def test_equal_observations_write_no_values_entry_and_take_no_fallback(
     monkeypatch.syspath_prepend(str(same_stat_project))
     route = source_races.Route(same_stat_project, "pipeline", "project")
     found = _helper_fingerprint(route, monkeypatch, mocker, equal, equal.values, equal.second)
-    assert not found.eligible, f"Equal observations wrote {sorted(found.eligible)}"
+    assert not found.entries, f"Equal observations wrote {sorted(found.entries)}"
     assert not (found.blind or found.fallback), "Equal observations drew a value-blind graph"
 
 
 # A copy of a part of an observation of each kind: a field of `cache_parameters()`, a field of a
-# `model_config` and the element of a default that is a tuple.
+# `model_config` and the element of a default that is a tuple; each move permutes the values, so
+# it keeps the observations P1 binds.
 _PARTS = (
-    _helper_shape("int", ("1", "3"), ("1", "2"), producer="cache-parameters", item="name"),
+    _helper_shape("int", ("1", "3"), ("3", "1"), producer="cache-parameters", item="name"),
     _helper_shape(
         "escaped",
         ('"a\\nb"', '"\\u00e9"'),
@@ -965,11 +981,6 @@ _PARTS = (
 )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="A copy of a part of an observation is a named limit of decision 3",
-)
 @pytest.mark.parametrize("shape", _PARTS, ids=[shape.producer for shape in _PARTS])
 def test_copies_of_a_part_of_an_observation_are_a_named_limit(
     same_stat_project: pathlib.Path,
@@ -979,27 +990,47 @@ def test_copies_of_a_part_of_an_observation_are_a_named_limit(
 ) -> None:
     """A key that copies a part of an observation, not all of it, equals no observation, so the
     value-blind graph does not mask it, and it moves with the value: P1 fails by design
-    (dispatch://BET-2642/comment/db80b58a-a527-415a-8121-ea2d2edf8f12, BET-1969)."""
-    _helper_moves_keep_the_value_blind_graph(same_stat_project, monkeypatch, mocker, shape)
+    (dispatch://BET-2642/comment/db80b58a-a527-415a-8121-ea2d2edf8f12, BET-1969), and any other
+    failure fails the test."""
+    with pytest.raises(AssertionError, match=r"^P1: "):
+        _helper_moves_keep_the_value_blind_graph(same_stat_project, monkeypatch, mocker, shape)
 
 
+# Each producer through `metadata`, and the `default` producer through each other route but
+# `setattr-name`, each with the first kind the producer takes, or a string where the route needs
+# one.
+_BUILDS = [
+    *(
+        (producer, "metadata", _PRODUCER_KINDS.get(producer, ("int",))[0])
+        for producer in _PRODUCERS
+    ),
+    *(
+        ("default", way, "str" if way in _STRING_ROUTES else _PRODUCER_KINDS["default"][0])
+        for way in _ROUTES
+        if way not in ("metadata", "setattr-name")
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("producer", "way", "kind"),
+    [pytest.param(*build, id=f"{build[0]}-{build[1]}") for build in _BUILDS],
+)
 def test_each_producer_and_route_builds_a_value_blind_graph(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     mocker: pytest_mock.MockerFixture,
+    producer: str,
+    way: str,
+    kind: str,
 ) -> None:
     """Each producer gives its holders a shared eligible key, and each route keeps it, so no
     axis of the generator tests only stages with no value-blind graph."""
     monkeypatch.syspath_prepend(str(same_stat_project))
     route = source_races.Route(same_stat_project, "pipeline", "project")
-    for producer, way in itertools.chain(
-        ((producer, "metadata") for producer in _PRODUCERS),
-        (("default", way) for way in _ROUTES if way != "setattr-name"),
-    ):
-        kind = "str" if way in _STRING_ROUTES else _PRODUCER_KINDS.get(producer, ("int",))[0]
-        values = _KINDS[kind][:2]
-        shape = _helper_shape(
-            kind, values, values[::-1], producer=producer, route=way, placement="dict-value"
-        )
-        found = _helper_fingerprint(route, monkeypatch, mocker, shape, values, None)
-        assert found.blind, f"{producer} through {way} builds no value-blind graph"
+    values = _KINDS[kind][:2]
+    shape = _helper_shape(
+        kind, values, values[::-1], producer=producer, route=way, placement="dict-value"
+    )
+    found = _helper_fingerprint(route, monkeypatch, mocker, shape, values, None)
+    assert found.blind, f"{producer} through {way} builds no value-blind graph"

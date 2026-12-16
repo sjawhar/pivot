@@ -14,8 +14,8 @@ import weakref
 
 import pytest
 from tests import helpers
+from tests.fingerprint import relation_checks, source_races
 from tests.fingerprint import shared_key_routes as shared
-from tests.fingerprint import source_races
 
 from pivot import api, fingerprint, loaded_source
 
@@ -668,9 +668,9 @@ def test_each_fingerprint_off_the_memo_draws_a_label_of_its_own(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Two calls of `pivot.api.stage_fingerprint` on the fallback stage give two manifests that
-    differ only in their `values:` entries, with a warning each (`shared_key_routes.metadata_manifest`),
-    while two calls of `Pipeline.ensure_fingerprint` on one loaded pipeline give one manifest
-    and one warning."""
+    differ only in their `values:` entries, with a warning each
+    (`shared_key_routes.metadata_manifest`), while two calls of `Pipeline.ensure_fingerprint` on
+    one loaded pipeline give one manifest and one warning."""
     caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
     route = source_races.Route(same_stat_project, "pipeline", "project")
     route.write(_helper_definitions(1, 2))
@@ -829,6 +829,145 @@ def test_a_large_value_beside_holders_is_formed_a_bounded_number_of_times(
     assert trees == [1, 1], f"Tree builders the table entered per fingerprint: {trees}"
 
 
+# Three holders of one key, told apart by an unread tag; the first two observe one frozenset
+# object, so the relation digest is asked for that value's tree once for each of them.
+_SHARED_DEFAULT_SOURCE = b"""import functools
+
+from pivot import Pipeline, stage
+
+_SHARED = frozenset({1})
+
+
+def _helper(x=_SHARED):
+    return x
+
+
+_helper.tag = 1
+_H0 = _helper
+
+
+def _helper(x=_SHARED):
+    return x
+
+
+_helper.tag = 2
+_H1 = _helper
+
+
+def _helper(x=frozenset({2})):
+    return x
+
+
+_helper.tag = 3
+_H2 = _helper
+
+
+def _helper_collect(helpers):
+    return sum(min(helper()) * helper.tag for helper in helpers)
+
+
+_BOUND = functools.partial(_helper_collect, (_H0, _H1, _H2))
+
+
+@stage
+def result() -> str:
+    return str(_BOUND())
+
+
+with Pipeline("probe") as pipeline:
+    result()
+"""
+
+
+def test_a_value_two_holders_observe_is_formed_once_per_fingerprint(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
+) -> None:
+    """Two holders that observe one object ask the relation digest for its tree twice, which
+    forms it once (`_RelationForms.root`) and gives both the same tree. The test spies on the
+    private `_relation_root_form`, which forms each value root, as how often a value is formed is
+    the cost it bounds."""
+    roots = mocker.spy(fingerprint, "_relation_root_form")
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    route.write(_SHARED_DEFAULT_SOURCE)
+    module = route.load(monkeypatch)
+    info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
+    assert info["func"]() == "9"
+    roots.reset_mock()
+    manifest = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    assert shared.DEFAULT_VALUE_KEY in manifest, manifest
+    formed = [
+        (kind, id(value), subject)
+        for kind, value, subject in (call.args[0] for call in roots.call_args_list)
+    ]
+    shared_roots = [root for root in formed if root[1] == id(module._SHARED)]
+    assert len(shared_roots) == 1, f"Roots formed for the shared default: {shared_roots}"
+
+
+# Two holders of one key, which `read` calls by their names, at the bottom of a frozenset nest
+# `{depth}` deep in the `Annotated` metadata of `read`'s return hint.
+_NEST_METADATA_TEMPLATE = """import typing
+
+from pivot import Pipeline, stage
+
+
+def _helper(x=1):
+    return x
+
+
+_helper.tag = "left"
+_LEFT = _helper
+
+
+def _helper(x=2):
+    return x
+
+
+_helper.tag = "right"
+_RIGHT = _helper
+
+_NEST = frozenset((_LEFT, _RIGHT))
+for _index in range({depth}):
+    _NEST = frozenset((_NEST, _index))
+
+
+def read() -> typing.Annotated[int, _NEST]:
+    return _LEFT() + _RIGHT() * 10
+
+
+@stage
+def result() -> str:
+    return str(read())
+
+
+with Pipeline("probe{depth}") as pipeline:
+    result()
+"""
+
+
+@pytest.mark.parametrize("depth", [1500, 3000])
+def test_a_frozenset_nest_past_the_recursion_limit_in_metadata_is_rendered(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    depth: int,
+) -> None:
+    """The value-blind graph rewrites each set of the nest that holds a holder, so each one's
+    text is written on its own, from the texts of the sets inside it: written children first
+    (`_RelationRendering.nested`), a nest past the recursion limit is rendered as any other, with
+    no error, and the holders, which the names `read` calls tell apart, take no fallback."""
+    assert sys.getrecursionlimit() < depth, "The nest must go past the limit"
+    caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    route.write(_NEST_METADATA_TEMPLATE.format(depth=depth).encode())
+    module = route.load(monkeypatch)
+    stage = f"probe{depth}/result"
+    info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage(stage))
+    assert info["func"]() == "21"
+    manifest = api.stage_fingerprint(stage, info, use_manifest_cache=False).manifest
+    assert shared.DEFAULT_VALUE_KEY in manifest, manifest
+    assert shared.fallback_count(caplog) == 0
+
+
 # Two holders of one key, told apart by an unread tag, with frozenset defaults, each in a triple
 # with its default and `_DEEP`, a tuple nested `{depth}` deep, in the `Annotated` metadata of
 # `read`'s return hint.
@@ -880,17 +1019,6 @@ with Pipeline("probe{depth}") as pipeline:
 """
 
 
-def _helper_written(written: typing.Any, rendered: typing.Any) -> int:
-    """The characters `json.dumps` (`written`, spied) and the renderings
-    (`fingerprint._RelationRendering.render`, spied) wrote: a rendering's text for each part once,
-    as a part's text met again is the one it kept."""
-    texts = {
-        (id(call.args[0]), id(call.args[1])): text
-        for call, text in zip(rendered.call_args_list, rendered.spy_return_list, strict=True)
-    }
-    return sum(map(len, written.spy_return_list)) + sum(map(len, texts.values()))
-
-
 def test_copies_inside_a_deep_value_beside_holders_write_characters_linear_in_its_depth(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -921,7 +1049,7 @@ def test_copies_inside_a_deep_value_beside_holders_write_characters_linear_in_it
             mocker.stop(written)
             mocker.stop(rendered)
         assert shared.DEFAULT_VALUE_KEY in manifest, manifest
-        characters.append(_helper_written(written, rendered))
+        characters.append(relation_checks.characters(written, rendered))
     assert characters[1] <= 6 * characters[0], f"Characters by depth 150 and 600: {characters}"
 
 
