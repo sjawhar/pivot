@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import collections
 import gc
 import json
 import logging
@@ -770,21 +771,28 @@ def test_a_large_value_beside_holders_is_formed_a_bounded_number_of_times(
     """The value-blind graph forms a dict's keys and values again with the owners and the copies
     of the holders' values masked. Where every observation is a scalar, no part of `_TABLE` can
     be such a copy, so no part is formed on its own: the number of `_form` calls in a fingerprint
-    does not grow with the table's size. And each value is formed so once per fingerprint, though
-    the graph reads a key's twin as a key, an entry and a member of its dict. Each size has a
-    pipeline of its own, as its value-blind graph is another stage's, not a swap of this one's."""
+    does not grow with the table's size. And the table is built once per fingerprint, with the
+    owners masked, though the graph reads a key's twin as a key, an entry and a member of its
+    dict and a key's exact text too: the mask reaches nothing in the table, so its masked form is
+    its exact form. Each size has a pipeline of its own, as its value-blind graph is another
+    stage's, not a swap of this one's."""
     calls = list[int]()
-    masked = list[int]()
+    builds = list[collections.Counter[str]]()
     table = list[object]()
     form = fingerprint._form
+    build = fingerprint._FormBuilder.build
 
-    def counted(value: object, *args: typing.Any, **kwargs: typing.Any) -> typing.Any:
+    def counted(*args: typing.Any, **kwargs: typing.Any) -> typing.Any:
         calls[-1] += 1
-        if value is table[-1] and kwargs.get("mask") is not None:
-            masked[-1] += 1
-        return form(value, *args, **kwargs)
+        return form(*args, **kwargs)
+
+    def counted_build(builder: fingerprint._FormBuilder, value: object) -> typing.Any:
+        if value is table[-1]:
+            builds[-1]["masked" if builder.mask is not None else "exact"] += 1
+        return build(builder, value)
 
     monkeypatch.setattr(fingerprint, "_form", counted)
+    monkeypatch.setattr(fingerprint._FormBuilder, "build", counted_build)
     route = source_races.Route(same_stat_project, "pipeline", "project")
     for size in (20, 2000):
         route.write(_TABLE_ENTRIES_TEMPLATE.format(size=size, entries=entries).encode())
@@ -794,11 +802,11 @@ def test_a_large_value_beside_holders_is_formed_a_bounded_number_of_times(
         assert info["func"]() == "5"
         table.append(module._TABLE)
         calls.append(0)
-        masked.append(0)
+        builds.append(collections.Counter[str]())
         manifest = api.stage_fingerprint(stage, info, use_manifest_cache=False).manifest
         assert routes._DEFAULT_VALUE_KEY in manifest, manifest
     assert calls[1] == calls[0], f"_form calls by size 20 and 2,000: {calls}"
-    assert masked == [1, 1], f"Masked forms of the table per fingerprint: {masked}"
+    assert builds == [{"masked": 1}] * 2, f"Builds of the table per fingerprint: {builds}"
 
 
 def test_verify_in_a_fresh_process_fails_a_fallback_stage_and_its_downstream_stage(

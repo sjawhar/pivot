@@ -2670,17 +2670,41 @@ class _RelationTwins:
         default_factory=dict[tuple[int, bool], tuple[list[str], list[int]]]
     )
     twins: dict[int, list[str]] = dataclasses.field(default_factory=dict[int, list[str]])
-    # Each value's twin by its id, with the value, which keeps the id from being reused: a value
-    # is often twinned again as a member, a key and an occurrence's text.
+    # Each value's twin, and its form with the owners masked, by its id, with the value, which
+    # keeps the id from being reused: a value is often twinned again as a member, a key and an
+    # occurrence's text, and its exact text is read too (`exact_text`).
     memo: dict[int, tuple[object, str]] = dataclasses.field(
         default_factory=dict[int, tuple[object, str]]
     )
+    forms: dict[int, tuple[object, str | None, bool]] = dataclasses.field(
+        default_factory=dict[int, tuple[object, str | None, bool]]
+    )
+
+    def masked_text(self, value: object) -> tuple[str | None, bool]:
+        """`value`'s form text with the owners masked, or None where it refused, and whether the
+        mask changed it (`_masked_form`)."""
+        found = self.forms.get(id(value))
+        if found is None or found[0] is not value:
+            try:
+                form, hit = _masked_form(value, self.mask)
+                found = (value, form.text, hit)
+            except (_DeepInputRefusal, RecursionError):
+                found = (value, None, True)
+            self.forms[id(value)] = found
+        return found[1], found[2]
 
     def text(self, value: object) -> str:
-        try:
-            return _form(value, mask=self.mask).text
-        except (_DeepInputRefusal, RecursionError):
-            return json.dumps(_TOO_DEEP)
+        text, _ = self.masked_text(value)
+        return json.dumps(_TOO_DEEP) if text is None else text
+
+    def exact_text(self, value: object, *, masked: bool) -> str:
+        """A member's or key's form text as a path's step was written from it: with the owners
+        masked where the path is `masked`, else unmasked, which is the masked text where the mask
+        changed nothing."""
+        text, hit = self.masked_text(value)
+        if text is not None and (masked or not hit):
+            return text
+        return _form(value, mask=self.mask if masked else None).text
 
     def twin(self, value: object) -> str:
         """`value`'s form with the owners masked and each copy of an observation masked."""
@@ -2810,12 +2834,11 @@ class _RelationTwins:
         found = self.exact.get((id(container), masked))
         if found is None:
             parts = self.parts_of(container, kind)
-            mask = self.mask if masked else None
             if kind == "s":
-                exact = [_form(member, mask=mask).text for member in parts]
+                exact = [self.exact_text(member, masked=masked) for member in parts]
                 ranks = _ranked(exact)[1]
             else:
-                exact = [_form(key, mask=mask).text for key, _ in parts]
+                exact = [self.exact_text(key, masked=masked) for key, _ in parts]
                 ranks = list[int]()
             found = self.exact[id(container), masked] = (exact, ranks)
         return found
@@ -8530,6 +8553,15 @@ def _form(
     return builder.finish(builder.build(value))
 
 
+def _masked_form(value: Any, mask: frozenset[int]) -> tuple[_Form, bool]:
+    """`_form(value, mask=mask)`, and whether the mask changed it: False where the form met no
+    object `mask` holds and no class identity it writes value-blind, so it is `_form(value)`."""
+    if id(_type_of(value)) in _SCALAR_TYPE_IDS:
+        return _Form(json.dumps(value), ()), False
+    builder = _FormBuilder(mask=mask)
+    return builder.finish(builder.build(value)), builder.mask_hit
+
+
 def _partial_forms(partial_obj: Any) -> tuple[_Form, _Form]:
     """The forms of a partial's arguments and of its keywords, apart (the `partial:<ref>.args`
     and `.kwargs` entries), each reporting at its step from the partial (`pa:INDEX`, `pk:KEY`).
@@ -8658,6 +8690,7 @@ class _FormBuilder:
         "layouts",
         "low",
         "mask",
+        "mask_hit",
         "memo",
         "occurrences",
         "path",
@@ -8687,6 +8720,7 @@ class _FormBuilder:
         self.deep = False
         self.low = _NO_CYCLE
         self.mask = mask
+        self.mask_hit = False
         self.memo = dict[tuple[bool, int], tuple[Any, Any, int, int, int, int, int]]()
         self.labels = dict[int, tuple[str, tuple[_Form, ...]]]()
         self.layouts = dict[int, _Layout]()
@@ -8916,6 +8950,7 @@ class _FormBuilder:
         (`_relation_holder_code`), an `lru_cache` wrapper by its function's, a class by its
         definition name, anything else by its class, so the label holds none of the state a swap
         of eligible values changes. Its parts are not formed."""
+        self.mask_hit = True
         value_type: type[Any] = type(value)  # pyright: ignore[reportUnknownVariableType] - any class
         if issubclass(value_type, type):
             if not is_user_code(value):
@@ -8988,6 +9023,7 @@ class _FormBuilder:
         if self.mask is not None and "@" in found[0]:
             # A class identity digests its namespace, which can hold an eligible value; the
             # identity form reported above is labelled value-blind instead (`_relation_graph`).
+            self.mask_hit = True
             return found[0].partition("@")[0] + "@*"
         return found[0]
 
