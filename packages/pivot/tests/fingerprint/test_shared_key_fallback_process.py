@@ -8,6 +8,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import traceback
 import types
 import typing
 import weakref
@@ -1624,7 +1625,9 @@ def _helper_shallow(
 ) -> object:
     """`call(obj, *args)` under a recursion limit `_MASK_FRAMES` past the current depth, keeping
     the tag of each holder whose source it refuses; at full depth where the function `skip`
-    names calls it."""
+    names calls it. A refusal is kept by its tag only where `_normalize_ast` ran out of stack: an
+    import the first call makes, `pivot.compose` in the decorator strip, could refuse under the
+    lowered limit with nothing deep, and is kept as what refused instead."""
     if skip is not None and sys._getframe(1).f_code.co_name == skip:
         return call(obj, *args)
     depth, frame = 0, sys._getframe()
@@ -1634,8 +1637,12 @@ def _helper_shallow(
     sys.setrecursionlimit(depth + _MASK_FRAMES)
     try:
         return call(obj, *args)
-    except fingerprint._DeepInputRefusal:
-        refusals.append(getattr(obj, "tag", ""))
+    except fingerprint._DeepInputRefusal as refusal:
+        context = refusal.__context__
+        names = set[str]()
+        if context is not None:
+            names.update(frame.name for frame in traceback.extract_tb(context.__traceback__))
+        refusals.append(getattr(obj, "tag", "") if "_normalize_ast" in names else repr(names))
         raise
     finally:
         sys.setrecursionlimit(limit)
