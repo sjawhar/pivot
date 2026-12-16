@@ -250,11 +250,12 @@ def _helper_acquire_then_remove_stage_lock(
     service: artifact_lock.LocalFlockLockService,
     requests: list[artifact_lock.LockRequest],
     on_status: artifact_lock.StatusCallback | None = None,
+    stop: threading.Event | None = None,
     *,
     original: Callable[..., artifact_lock.LockHandle],
     stage_lock: pathlib.Path,
 ) -> artifact_lock.LockHandle:
-    handle = original(service, requests, on_status)
+    handle = original(service, requests, on_status, stop)
     # The settle takes its locks again (WRITE on outputs) before the run: the lock is gone then
     stage_lock.unlink(missing_ok=True)
     return handle
@@ -276,8 +277,9 @@ def _helper_raise_on_acquire(
     _service: artifact_lock.LocalFlockLockService,
     _requests: list[artifact_lock.LockRequest],
     on_status: artifact_lock.StatusCallback | None = None,
+    stop: threading.Event | None = None,
 ) -> artifact_lock.LockHandle:
-    del on_status
+    del on_status, stop
     raise OSError("deliberate lock failure")
 
 

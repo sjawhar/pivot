@@ -196,7 +196,7 @@ def _mock_aiohttp_session(
     mock_session.__aenter__ = mocker.AsyncMock(return_value=mock_session)
     mock_session.__aexit__ = mocker.AsyncMock(return_value=False)
 
-    mocker.patch("pivot.remote.github.aiohttp.ClientSession", return_value=mock_session)
+    mocker.patch("aiohttp.ClientSession", return_value=mock_session)
 
 
 # read_file

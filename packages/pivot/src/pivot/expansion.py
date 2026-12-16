@@ -34,13 +34,22 @@ from typing import TYPE_CHECKING, NamedTuple, TypedDict
 
 import lmdb
 
-from pivot import display, exceptions, incremental_checks, path_policy, project, registry, types
+from pivot import (
+    display,
+    exceptions,
+    incremental_checks,
+    names,
+    path_policy,
+    project,
+    registry,
+    types,
+)
 from pivot import state_dir as state_dir_mod
 from pivot.storage import cache, listing, lock, ownership
 from pivot.storage import state as state_mod
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Mapping
+    from collections.abc import Collection, Iterable, Mapping, Sequence
 
     from pivot.explain import ResolvedListingLookup
     from pivot.storage import store as store_mod
@@ -137,6 +146,25 @@ def single_stage_refusal(
         + f"in a run that also runs or skips '{source.producer}'. Run "
         + f"`pivot repro {template['info']['name']}`."
     )
+
+
+def single_stage_targets(pipeline: registry.PipelineLike, targets: Sequence[str]) -> list[str]:
+    """The stages ``pivot run`` takes for ``targets``, named as ``names.resolve_targets`` names
+    them.
+
+    Raises:
+        StageNotFoundError: A target names nothing, or more than one.
+        PipelineConfigError: The first target that names a mapped stage (``Pipeline.map``) or one
+            of its instances, which expands only in a run that also decides its producer
+            (``single_stage_refusal``).
+    """
+    templates = pipeline.list_templates()
+    resolved = names.resolve_targets(targets, dict.fromkeys(pipeline.list_stages()), templates)
+    for target, name in zip(targets, resolved, strict=True):
+        template = registry.run_target(name, templates)
+        if template in templates:
+            raise single_stage_refusal(target, pipeline.get_template(template))
+    return resolved
 
 
 def refusal_reason(source: types.ArtifactIdentity, error: exceptions.PivotError) -> str:

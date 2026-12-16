@@ -9,13 +9,16 @@ import re
 import typing
 import urllib.parse
 
-import aiohttp
-
 from pivot import display, exceptions
+
+# aiohttp loads only for a request: pivot.status imports this module, and a project module that
+# shadows one of aiohttp's own imports (calendar, email) must fail only a command that asks GitHub
+if typing.TYPE_CHECKING:
+    import aiohttp
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_TIMEOUT = aiohttp.ClientTimeout(total=30)
+_TIMEOUT_SECONDS = 30
 _GITHUB_HTTPS_RE = re.compile(r"https?://github\.com/([^/]+)/([^/.]+?)(?:\.git)?/?")
 _GITHUB_SSH_RE = re.compile(r"git@github\.com:([^/]+)/([^/.]+?)(?:\.git)?")
 _API_BASE = "https://api.github.com"
@@ -98,7 +101,10 @@ async def _get(
     url: str,
     token: str | None,
 ) -> tuple[int, object]:
-    async with session.get(url, headers=_auth_headers(token), timeout=_DEFAULT_TIMEOUT) as resp:
+    import aiohttp
+
+    timeout = aiohttp.ClientTimeout(total=_TIMEOUT_SECONDS)
+    async with session.get(url, headers=_auth_headers(token), timeout=timeout) as resp:
         if resp.status == 404:
             if token is None:
                 logger.debug("GitHub 404 (no token set — repo may be private)")
@@ -131,6 +137,8 @@ async def read_file(
     if session is not None:
         status, data = await _get(session, url, token)
     else:
+        import aiohttp
+
         async with aiohttp.ClientSession() as s:
             status, data = await _get(s, url, token)
     if status == 404:
@@ -157,6 +165,8 @@ async def list_directory(
     if session is not None:
         status, data = await _get(session, url, token)
     else:
+        import aiohttp
+
         async with aiohttp.ClientSession() as s:
             status, data = await _get(s, url, token)
     if status == 404:
@@ -188,6 +198,8 @@ async def resolve_ref(
     if session is not None:
         status, data = await _get(session, url, token)
     else:
+        import aiohttp
+
         async with aiohttp.ClientSession() as s:
             status, data = await _get(s, url, token)
     if status == 404:

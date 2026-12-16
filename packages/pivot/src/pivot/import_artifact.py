@@ -11,7 +11,6 @@ import stat
 import tempfile
 from typing import TYPE_CHECKING, TypedDict, cast
 
-import aiohttp
 import yaml
 
 from pivot import config, discovery, display, exceptions, gc_guard, project, types
@@ -21,8 +20,12 @@ from pivot.remote import git_archive, github, protocol
 from pivot.storage import cache, listing, ownership, regular_file, state, track
 from pivot.storage import lock as storage_lock
 
+# aiohttp loads only for a request: pivot.status imports this module, and a project module that
+# shadows one of aiohttp's own imports (calendar, email) must fail only a command that fetches
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+
+    import aiohttp
 
     from pivot.types import OutEntry
 
@@ -464,6 +467,8 @@ async def resolve_remote_path(
     rev: str,
     token: str | None,
 ) -> ResolvedImport:
+    import aiohttp
+
     async with aiohttp.ClientSession() as session:
         return await _resolve_remote_path_with_session(repo_url, path, rev, token, session)
 

@@ -231,6 +231,30 @@ def test_a_project_that_hides_no_child_import_runs(
 
 
 @pytest.mark.parametrize(
+    "command", [pytest.param(("repro",), id="repro"), pytest.param(("run", _STAGE), id="run")]
+)
+def test_a_dry_run_beside_an_unused_calendar_predicts_its_run(
+    tmp_path: pathlib.Path, command: tuple[str, ...]
+) -> None:
+    """Row 5's dry runs: the root calendar.py that row 5's run never imports leaves each dry run
+    to predict that run, the stage run with the key its lock then records."""
+    root, home = _project(tmp_path, {"calendar.py": ""})
+
+    predicted = helpers.run_pivot(root, home, *command, "--dry-run", "--json")
+    ran = helpers.run_pivot(root, home, *command)
+
+    assert predicted.returncode == 0, predicted.stdout + predicted.stderr
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+    assert (root / "data" / "test" / "use.txt").read_text() == "ran"
+    rows = json.loads(predicted.stdout)["stages"]
+    assert list(rows) == [_STAGE], predicted.stdout
+    assert (rows[_STAGE]["outcome"], rows[_STAGE]["run_key"]) == (
+        "run",
+        helpers.lock_run_key(root, _STAGE),
+    ), predicted.stdout
+
+
+@pytest.mark.parametrize(
     "files",
     [
         pytest.param({"calendar.py": ""}, id="with-calendar"),

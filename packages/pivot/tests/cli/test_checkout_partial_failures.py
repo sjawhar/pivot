@@ -15,6 +15,7 @@ from pivot import cli, types
 from pivot.cli import _checkout_restore
 from pivot.cli import update as update_mod
 from pivot.storage import cache, ownership, track
+from tests import helpers
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -262,14 +263,15 @@ def test_other_readers_keep_listing_failure_contract(
     argv: tuple[str, ...],
     scenario: str,
 ) -> None:
-    """C20: the checkout-only continuation must not change the shared readers' failures."""
+    """C20: the checkout-only continuation must not change the shared readers' failures. Where
+    the reader predicts `pivot repro`, the run under the same fault is its oracle."""
     with isolated_pivot_dir(runner, tmp_path):
         record = _helper_reader_project(runner, scenario)
         _helper_listing_fault(monkeypatch, record)
 
         result = runner.invoke(cli.cli, list(argv))
 
-        expected_code, expected_output = _helper_reader_baseline(scenario, argv[0])
+        expected_code, expected_output = _helper_reader_baseline(runner, scenario, argv[0])
         assert result.exit_code == expected_code, result.output
         assert result.output == expected_output
 
@@ -291,11 +293,47 @@ def _helper_reader_project(runner: click.testing.CliRunner, scenario: str) -> ty
             raise AssertionError(scenario)
 
 
-def _helper_reader_baseline(scenario: str, command: str) -> tuple[int, str]:
+def _helper_run_failure(runner: click.testing.CliRunner) -> str:
+    """The reason `pivot repro`, run under the fault, fails p/cut with: it cannot look up the
+    listing p/cut is mapped over."""
+    ran = runner.invoke(cli.cli, ["repro", "--jsonl"])
+    assert ran.exit_code == 1, ran.output
+    failed = helpers.completed_stages(ran.stdout)["p/cut"]
+    assert failed["status"] == "failed", failed
+    reason = failed["reason"]
+    assert isinstance(reason, str), failed
+    return reason
+
+
+def _helper_reader_baseline(
+    runner: click.testing.CliRunner, scenario: str, command: str
+) -> tuple[int, str]:
+    """The exit code and output of reader ``command`` in ``scenario``, after it ran. Status and
+    the dry run predict `pivot repro`: each shows a mapped stage the run fails with that run's
+    reason, and the dry run refuses a project with no pipeline as the run refuses it."""
+    discovered = f"Discovered {pathlib.Path.cwd() / 'pipeline.py'}\n"
+    if scenario == "stage-member" or (scenario != "damaged-member" and command == "verify"):
+        return 1, discovered + "Error: Permission denied: listing-source\n"
     if scenario != "damaged-member":
-        return 1, (
-            f"Discovered {pathlib.Path.cwd() / 'pipeline.py'}\n"
-            + "Error: Permission denied: listing-source\n"
+        reason = _helper_run_failure(runner)
+        skipped = (
+            ["p/bad", "p/plain"]
+            if scenario == "mapped"
+            else ["p/bad", "p/healthy", "p/plain", "p/later@b"]
+        )
+        if command == "status":
+            return 0, (
+                discovered
+                + f"Pipeline Status\n  {len(skipped)} stages: {len(skipped)} cached, 0 stale\n"
+                + "  1 mapped stage not yet expanded\n\n"
+                + f"  \u2026 {'p/cut':<20} Not yet expanded: {reason}\n\n"
+                + "Tracked Files\n  No tracked files\n"
+            )
+        return 0, (
+            discovered
+            + "Would run:\n"
+            + "".join(f"  {stage}: would skip (unchanged)\n" for stage in skipped)
+            + f"  p/cut: would fail ({reason})\n"
         )
     if command == "status":
         return 0, (
@@ -303,6 +341,9 @@ def _helper_reader_baseline(scenario: str, command: str) -> tuple[int, str]:
             + "Pipeline Status\n  No stages registered\n\nTracked Files\n"
             + "  1 files: 1 clean, 0 modified\n\n"
         )
+    if command == "repro":
+        ran = runner.invoke(cli.cli, ["repro"])
+        return ran.exit_code, ran.output
     return 1, (
         "Error: No pipeline definition found.\n\n"
         + "This command requires a pipeline to be defined in one of:\n  - pipeline.py\n"
