@@ -301,7 +301,7 @@ pivot repro [STAGES...] [OPTIONS]
 | `--dry-run` / `-n` | Show what would run without executing |
 | `--explain` / `-e` | Show detailed breakdown of why stages run |
 | `--force` / `-f` | Force re-run of stages, ignoring cache (in --watch mode, first run only) |
-| `--watch` / `-w` | Watch for file changes and re-run affected stages |
+| `--watch` / `-w` | Watch for file changes and re-run affected stages. With `--dry-run` or `--explain`, the prediction shows the session's first run; where that run would wait for an edit (a start check the session answers by waiting, such as a missing tracked file), the prediction cannot wait and refuses with the error the session shows |
 | `--debounce MS` | Debounce delay in milliseconds (default: 300, requires --watch) |
 | `--tui` | Use interactive TUI display (default: plain text) |
 | `--jsonl` / `--json` | Stream results as JSONL (one JSON object per line) |
