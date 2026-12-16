@@ -20,7 +20,7 @@ import boto3
 import pytest
 import yaml
 
-from pivot import status as status_mod
+from pivot import skip
 from tests import helpers
 
 _PIVOT = str(pathlib.Path(sys.executable).parent / "pivot")
@@ -382,7 +382,7 @@ def test_verify_of_a_consumer_after_0_5_10_reran_only_its_producer(tmp_path: pat
         for stage in json.loads(verified.stdout)["stages"]
     } == {
         "p/copy": ("failed", "Code changed"),
-        "p/tally": ("failed", f"{status_mod.UPSTREAM_STALE_REASON_PREFIX} (p/copy)"),
+        "p/tally": ("failed", f"{skip.UPSTREAM_STALE_REASON_PREFIX} (p/copy)"),
         "p/acc": ("passed", ""),
         "p/log": ("passed", ""),
     }, out

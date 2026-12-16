@@ -950,7 +950,7 @@ between the stat and the read.
 
 ### Lock and run-cache observations
 
-`explain.WorkspaceObserver` supplies dependency hashes, restart refusals,
+`decision_inputs.Observer` supplies dependency hashes, restart refusals,
 read-object availability, output checks and row reads to `skip.decide`; it
 chooses no outcome itself. `skip.check_stage` is the lock comparison, called
 only by `decide`.
@@ -1076,7 +1076,7 @@ The checks a run makes before its first stage are one function, `engine.start.pl
 
 Before any stage runs, the engine looks for missing inputs in two steps:
 
-1. After the [`.pvt` discovery](storage.md#pvt-discovery) walk, the pre-flight (`executor.core.verify_tracked_files`) finds each tracked file (`.pvt`) that does not exist, as a file or a directory (symlinks followed). One rule decides it, by `stat` alone (`storage.track.present_kind`): anything else at the path, such as a socket or a FIFO, is missing, and the path is never opened. Each present one it hashes, through the state database (`executor.worker.hash_tracked`); one that this user cannot read, or that holds a member or a link that cannot be read, refuses nothing here: the pass warns naming it, as it warns for a tracked file that changed since it was tracked, and a stage that reads it is `cannot_run` (`executor.worker.UNREADABLE_ERRORS`, the rule `hash_dependencies` follows). With `--checkout-missing`, it first restores each missing one that the cache holds.
+1. After the [`.pvt` discovery](storage.md#pvt-discovery) walk, the pre-flight (`executor.core.verify_tracked_files`) finds each tracked file (`.pvt`) that does not exist, as a file or a directory (symlinks followed). One rule decides it, by `stat` alone (`storage.track.present_kind`): anything else at the path, such as a socket or a FIFO, is missing, and the path is never opened. Each present one it hashes, through the state database (`storage.track.hash_tracked`); one that this user cannot read, or that holds a member or a link that cannot be read, refuses nothing here: the pass warns naming it, as it warns for a tracked file that changed since it was tracked, and a stage that reads it is `cannot_run` (`storage.track.UNREADABLE_ERRORS`, the rule `hash_dependencies` follows). With `--checkout-missing`, it first restores each missing one that the cache holds.
 2. `engine.graph.get_runnable_stages` finds each dependency that no stage produces and that does not exist on disk.
 
 When step 2 finds a missing dependency, a run across all pipelines (`Engine(all_pipelines=True)`, as `pivot repro --all` builds it) with `OnError.KEEP_GOING` (`engine.graph.skips_missing_dependencies`) excludes the stage that has it, and every stage downstream of it. It logs one `Skipping:` warning for each missing dependency and runs the other stages. When no stage is left, or in any other run, the run stops with the missing-dependency errors. A watch run waits for the input instead (see [Watch Mode](watch.md)).

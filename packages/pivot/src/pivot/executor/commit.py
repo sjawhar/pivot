@@ -7,15 +7,17 @@ stages with --no-commit or making manual edits.
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import pathlib
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from pivot import (
     config,
+    decision_inputs,
     display,
     exceptions,
-    explain,
     parameters,
     project,
     reads,
@@ -30,6 +32,9 @@ from pivot.storage import cache, listing, lock, naming
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import ArtifactTag, DeferredWrites, HashInfo, LockData
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -123,68 +128,51 @@ def _commit_stages(
         for stage_name in targets:
             stage_info = pipeline.get_stage(stage_name)
             stage_state_dir = registry.get_stage_state_dir(stage_info, default_state_dir)
-            stage_db = _get_state_db(stage_state_dir)
-            stages_dir = lock.get_stages_dir(stage_state_dir)
-
-            # 1. Get fingerprint
-            fingerprint = pipeline.ensure_fingerprint(stage_name)
-
-            # 2. Get effective params; ones that do not validate fail this stage, which
-            # ``decide`` names cannot_run
-            decision_stage = skip.DecisionStage.of(
-                stage_info, fingerprint=fingerprint, overrides=overrides
+            step = decision_inputs.Step(
+                stage_name,
+                store=store,
+                state_dir=stage_state_dir,
+                project_root=project_root,
+                force=force,
             )
-            current_params = skip.effective_params(decision_stage, force=force)
-            if isinstance(current_params, skip.Decision):
-                logger.error("Stage '%s': %s — skipping", stage_name, current_params.reason)
-                failed.append(stage_name)
-                continue
-
-            # 3. Hash deps (pass state_db for hash caching)
-            hashed_dirs = dict[str, listing.HashedDirectory]()
-            dep_hashes, missing, unreadable, _ = worker.hash_dependencies(
-                stage_info["deps"], store, stage_db, hashed_dirs=hashed_dirs
+            checked = step.run(
+                functools.partial(
+                    _check,
+                    step,
+                    pipeline,
+                    stage_info,
+                    overrides=overrides,
+                    open_db=_get_state_db,
+                    stale_only=stale_only,
+                ),
+                _refused,
             )
-            if missing:
-                logger.error(
-                    "Stage '%s': missing deps: %s — skipping", stage_name, ", ".join(missing)
-                )
+            if checked is None:
+                continue
+            if isinstance(checked, str):
+                logger.error("Stage '%s': %s — skipping", stage_name, checked)
                 failed.append(stage_name)
                 continue
-            if unreadable:
-                logger.error(
-                    "Stage '%s': unreadable deps: %s — skipping",
-                    stage_name,
-                    ", ".join(unreadable),
-                )
-                failed.append(stage_name)
-                continue
-
+            fingerprint = checked.prepared.code.manifest
+            stage_db = checked.stage_db
+            current_params = checked.params
+            dep_hashes = checked.dep_hashes
+            hashed_dirs = checked.hashed_dirs
             dep_hashes_by_identity = {
                 types.identity_from_key(key): info for key, info in dep_hashes.items()
             }
             stage_outs = stage_info["outs"]
-
-            production_lock = lock.StageLock(stage_name, stages_dir)
-            try:
-                previous_lock = production_lock.read(cache_dir=worker.store_cache_dir(store))
-            except Exception as error:  # noqa: BLE001 - the run fails the stage for any error
-                logger.error(
-                    "Stage '%s': cannot read its lock: %s — skipping",
-                    stage_name,
-                    exceptions.describe_error(error),
-                )
-                failed.append(stage_name)
-                continue
+            production_lock = checked.stage_lock
+            previous_lock = checked.previous_lock
             # A --no-commit run left a record of the code it ran on which inputs; it decides once
-            # the outputs are hashed, so a stage with one is never skipped here. The run writes
-            # its keys together and the reader drops a malformed key on its own, so a record
-            # without the manifest and the output hashes (one holding only another feature's key)
-            # decides nothing. The run's outputs and inputs are each taken by hash and executable
-            # bit (``_recorded_hashes_and_bits``). A record an older Pivot wrote holds no inputs or
-            # no bits (``run_lacks``): its outputs are matched by their bytes alone, and they
-            # cannot be checked against the inputs of now.
-            run_record = stage_db.get_no_commit_record(stage_name)
+            # the outputs are hashed, so a stage with one is never skipped by its lock
+            # (``_check``). The run writes its keys together and the reader drops a malformed key
+            # on its own, so a record without the manifest and the output hashes (one holding
+            # only another feature's key) decides nothing. The run's outputs and inputs are each
+            # taken by hash and executable bit (``_recorded_hashes_and_bits``). A record an older
+            # Pivot wrote holds no inputs or no bits (``run_lacks``): its outputs are matched by
+            # their bytes alone, and they cannot be checked against the inputs of now.
+            run_record = checked.run_record
             run_manifest: dict[str, str] | None = None
             run_outputs: dict[str, types.HashAndBit] | None = None
             run_inputs: tuple[dict[str, types.HashAndBit], dict[str, object]] | None = None
@@ -218,23 +206,6 @@ def _commit_stages(
                 project_root,
                 stage_lock=production_lock,
             )
-
-            # A record-bearing stage is committed even when its previous lock still matches.
-            if not force and stale_only and previous_lock is not None and run_manifest is None:
-                decision = skip.decide(
-                    decision_stage,
-                    previous_lock,
-                    explain.WorkspaceObserver(
-                        store,
-                        stage_db,
-                        state_dir=stage_state_dir,
-                        project_root=project_root,
-                        known=dep_hashes_by_identity,
-                    ),
-                    force=False,
-                )
-                if decision.outcome in ("skip", "restore"):
-                    continue
 
             # 5. Hash and publish every output before the naming unit, so a large output's
             # reading and copying holds no lock a waiting collection would turn into a stall for
@@ -585,6 +556,88 @@ def _commit_stages(
             db.close()
 
     return committed, failed
+
+
+class _Checked(NamedTuple):
+    """A stage the commit records, as its step read it (``_check``)."""
+
+    prepared: decision_inputs.Prepared
+    params: dict[str, Any]
+    stage_db: state_mod.StateDB
+    stage_lock: lock.StageLock
+    previous_lock: LockData | None
+    run_record: types.NoCommitRecord | None
+    dep_hashes: dict[str, HashInfo]
+    hashed_dirs: dict[str, listing.HashedDirectory]
+
+
+def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
+    step: decision_inputs.Step,
+    pipeline: registry.PipelineLike,
+    stage_info: registry.RegistryStageInfo,
+    *,
+    overrides: parameters.ParamsOverrides,
+    open_db: Callable[[pathlib.Path], state_mod.StateDB],
+    stale_only: bool,
+) -> _Checked | str | None:
+    """The stage the commit records, through its step (``decision_inputs.Step``): the reason it
+    refuses it, for a failed stage; or None for a stage it leaves as it is.
+
+    A commit of the stale stages (``stale_only``) takes each refusal from the decision
+    (``skip.decide``'s cannot_run, a restart proof and an output link it cannot read included),
+    and leaves a stage the decision skips or restores, unless a ``--no-commit`` run's record is
+    left for it, which only the outputs' hashes can settle. A commit of named stages asks no
+    decision: it refuses only what it cannot record (params that do not validate, a missing or
+    unreadable dependency)."""
+    prepared = decision_inputs.prepare(
+        pipeline, stage_info, overrides=overrides, project_root=step.project_root
+    )
+    stage_db = open_db(step.state_dir)
+    stage_lock, previous_lock = step.read_lock()
+    hashed_dirs = dict[str, listing.HashedDirectory]()
+    dep_hashes, missing, unreadable, _ = worker.hash_dependencies(
+        stage_info["deps"], step.store, stage_db, hashed_dirs=hashed_dirs
+    )
+    run_record = stage_db.get_no_commit_record(step.name)
+    if stale_only:
+        decision = step.decide(
+            prepared.stage,
+            stage_db,
+            lock_read=lambda: (stage_lock, previous_lock),
+            known={types.identity_from_key(key): info for key, info in dep_hashes.items()},
+        ).decision
+        if decision.outcome == "cannot_run":
+            return decision.reason
+        records_a_run = (
+            run_record is not None
+            and "code_manifest" in run_record
+            and "output_hashes" in run_record
+        )
+        if decision.outcome in ("skip", "restore") and not records_a_run:
+            return None
+    params = skip.effective_params(prepared.stage, force=step.force)
+    if isinstance(params, skip.Decision):
+        return params.reason
+    if missing:
+        return f"missing deps: {', '.join(missing)}"
+    if unreadable:
+        return f"unreadable deps: {', '.join(unreadable)}"
+    return _Checked(
+        prepared,
+        params,
+        stage_db,
+        stage_lock,
+        previous_lock,
+        run_record,
+        dep_hashes,
+        hashed_dirs,
+    )
+
+
+def _refused(decision: skip.Decision, error: Exception) -> str:
+    """The reason a stage whose step failed is refused (``decision_inputs.Step.run``)."""
+    del error
+    return decision.reason
 
 
 def _recorded_hashes_and_bits(

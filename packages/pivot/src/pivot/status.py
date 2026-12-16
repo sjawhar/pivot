@@ -43,7 +43,6 @@ Example::
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import dataclasses
 import functools
 import logging
@@ -55,6 +54,7 @@ import pygtrie
 
 from pivot import (
     config,
+    decision_inputs,
     display,
     exceptions,
     expansion,
@@ -65,13 +65,12 @@ from pivot import (
     parameters,
     project,
     registry,
-    run_history,
     skip,
 )
-from pivot import fingerprint as fingerprint_mod
 from pivot import state_dir as state_dir_mod
 from pivot.engine import graph as engine_graph
-from pivot.executor import worker
+from pivot.engine import start
+from pivot.executor import settle
 from pivot.remote import batch, protocol, run_cache
 from pivot.remote import config as remote_config
 from pivot.remote import sync as transfer
@@ -80,16 +79,11 @@ from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import (
     ArtifactIdentity,
-    ArtifactRef,
     ArtifactTag,
-    CodeChange,
-    DepChange,
     FileHashEntry,
-    HashInfo,
     ImportCheckStatus,
     ImportStatusInfo,
     LockData,
-    ParamChange,
     PipelineStatus,
     PipelineStatusInfo,
     Recovery,
@@ -99,12 +93,11 @@ from pivot.types import (
     TrackedFileInfo,
     TrackedFileStatus,
     hash_and_bit,
-    identity_key,
     is_dir_hash,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterable, Mapping
 
     import networkx as nx
     from networkx import DiGraph
@@ -114,8 +107,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-UPSTREAM_STALE_REASON_PREFIX = "Upstream stale"
-"""Reason prefix for a stage that is current on its own but has a stale upstream."""
 
 NOT_EXPANDED_REASON_PREFIX = "Not yet expanded"
 """Reason prefix for a mapped stage (``Pipeline.map``) whose producer is not current."""
@@ -150,32 +141,6 @@ def _tracked_trie(tracked_files: Iterable[str]) -> pygtrie.Trie[str]:
     """A trie of the tracked paths ``tracked_files`` (absolute normalized), each keyed by its
     ``Path.parts`` to the path itself."""
     return pygtrie.Trie((pathlib.Path(path).parts, path) for path in tracked_files)
-
-
-def _failed_explanation(stage_name: str, error: Exception) -> StageExplanation:
-    """The explanation of a stage whose explanation failed with ``error``: it runs, its reason
-    names the error, and a warning says so."""
-    message = exceptions.describe_error(error)
-    logger.warning(
-        display.compose(
-            "Failed to get explanation for {stage}: {message}",
-            stage=stage_name,
-            message=message,
-        )
-    )
-    return StageExplanation(
-        stage_name=stage_name,
-        will_run=True,
-        is_forced=False,
-        reason=display.compose("Error: {message}", message=message),
-        code_changes=list[CodeChange](),
-        param_changes=list[ParamChange](),
-        dep_changes=list[DepChange](),
-        upstream_stale=[],
-        outcome="cannot_run",
-        run_key=None,
-        waits_on=[],
-    )
 
 
 def _save_file_hashes(
@@ -278,7 +243,7 @@ class WalkResult(NamedTuple):
     cached carries ``source``."""
     restored_locks: dict[str, LockData]
     """Each stage resolved from a row (local or remote): the lock a restore of it writes
-    (``worker.restored_lock_data``)."""
+    (``decision_inputs.restored_lock_data``)."""
     listings: dict[str, listing.DirListing]
     """Each listing read from the remote during the walk, by directory hash, checked against its
     record."""
@@ -340,56 +305,45 @@ def no_walk() -> WalkResult:
     return WalkResult({}, {}, {}, {}, {})
 
 
-@dataclasses.dataclass(slots=True)
-class _Producers:
-    """Producers' locks by stage (None: a stage that has not run), and their output hashes,
-    merged (``explain.merged_output_hashes``): what a stage's dependency lookups read
-    (``_Walk._producer_hashes``)."""
-
-    locks: dict[str, LockData | None]
-    outputs: dict[ArtifactIdentity, HashInfo]
-
-    @classmethod
-    def of(cls, locks: dict[str, LockData | None]) -> _Producers:
-        """``locks``, with their output hashes merged."""
-        return cls(locks, explain.merged_output_hashes(locks.values()))
-
-    def replace(self, stage_name: str, lock_data: LockData) -> None:
-        """Make ``lock_data`` the lock of ``stage_name``, its output hashes in place of those of
-        the lock it replaces."""
-        replaced = self.locks.get(stage_name)
-        if replaced is not None:
-            for identity in replaced["output_hashes"]:
-                self.outputs.pop(identity, None)
-        self.locks[stage_name] = lock_data
-        self.outputs.update(lock_data["output_hashes"])
-
-
-class _PredictionObserver(explain.WorkspaceObserver):
-    def found_dep_hashes(self) -> dict[str, HashInfo]:
-        return {
-            identity_key(identity): hash_info for identity, hash_info in self._dep_hashes.items()
-        }
+def _failed_explanation(
+    stage_name: str, decision: skip.Decision, error: Exception
+) -> StageExplanation:
+    """The explanation of a stage whose step failed with ``error`` (``decision_inputs.Step.run``,
+    whose ``decision`` names it), and a warning that says so."""
+    del error
+    logger.warning(
+        display.compose(
+            "Failed to get explanation for {stage}: {message}",
+            stage=stage_name,
+            message=decision.reason,
+        )
+    )
+    return decision.explanation
 
 
 @dataclasses.dataclass(slots=True)
 class _Walk:
     """One walk's state (``walk_run_cache``)."""
 
+    pipeline: registry.PipelineLike
     all_stages: dict[str, RegistryStageInfo]
     stage_dag: nx.DiGraph[str]
     store: store_mod.WorkspaceStore
+    project_root: pathlib.Path
     overrides: parameters.ParamsOverrides | None
     default_state_dir: pathlib.Path
-    # Each stage's committed lock (None: no lock, or one that could not be read), with their
-    # output hashes
-    lock_producers: _Producers
-    # Those locks, each stage a row resolved holding the lock a restore of it writes
-    # (``WalkResult.restored_locks``), with their output hashes; kept as stages resolve
-    producers: _Producers
+    # Each stage's committed lock (None: no lock, or one that could not be read)
+    locks: dict[str, LockData | None]
     # The error reading each lock that could not be read (``explain.read_locks``)
     lock_errors: dict[str, Exception]
-    stages_dirs: dict[str, pathlib.Path]
+    # The error fingerprinting each stage whose definition cannot be fingerprinted
+    # (``start.fingerprint_errors``)
+    refused: dict[str, exceptions.PivotError]
+    # Those committed locks, as a waiting consumer reads its producers' output hashes
+    lock_producers: decision_inputs.Producers
+    # Each producer's decided result: its committed lock, or the lock a restore of the row that
+    # resolves it writes (``WalkResult.restored_locks``), kept as stages resolve
+    producers: decision_inputs.Producers
     force: bool
     allow_missing: bool
     tracked_files: dict[str, PvtData] | None
@@ -399,11 +353,9 @@ class _Walk:
     result: WalkResult
     not_current: set[str]
     entries: list[tuple[pathlib.Path, list[FileHashEntry]]]
-    # Each directory listing the walk read, once (``explain.listed_file_hashes``)
-    read_listings: explain.ReadListings
     # The requests at once of each batch a row check sends (``run_cache.lookup_row``)
     jobs: int
-    state_dbs: Mapping[pathlib.Path, state_mod.StateDB | None]
+    state_dbs: settle.ReadStateDBs
     single_stage: bool
     targets: Collection[str] | None
     pull_current: bool
@@ -429,20 +381,18 @@ class _Walk:
         if explanation is None:
             info = self.all_stages[stage_name]
             state_dir = registry.get_stage_state_dir(info, self.default_state_dir)
-            entries = list[FileHashEntry]()
-            self.entries.append((state_dir, entries))
-            lock_error = self.lock_errors.get(stage_name)
-            try:
-                # A run reads a stage's lock when it settles it, after the producers it waits on
-                # are current, and fails that stage alone when the read fails
-                if lock_error is not None and not waits_on:
-                    explanation = _failed_explanation(stage_name, lock_error)
-                else:
-                    explanation = self._decide(
-                        stage_name, info, state_dir, selected, waits_on, entries
-                    )
-            except Exception as error:
-                explanation = _failed_explanation(stage_name, error)
+            step = decision_inputs.Step(
+                stage_name,
+                store=self.store,
+                state_dir=state_dir,
+                project_root=self.project_root,
+                force=self.force,
+            )
+            explanation = step.run(
+                functools.partial(self._decide, step, info, state_dir, selected, waits_on),
+                functools.partial(_failed_explanation, stage_name),
+            )
+            self.entries.append((state_dir, step.file_hash_entries))
             self.result.explanations[stage_name] = explanation
         assert "outcome" in explanation, "the walk reuses only stage decisions"
         # A waiting stage's own recovery (``skip._waiting_recovery``) brings it up to date only
@@ -459,95 +409,74 @@ class _Walk:
         ):
             self.not_current.add(stage_name)
 
-    def _decide(
+    def _decide(  # noqa: PLR0913 - the stage's step and where its producers stand
         self,
-        stage_name: str,
+        step: decision_inputs.Step,
         info: RegistryStageInfo,
         state_dir: pathlib.Path,
         selected: set[str],
         waits_on: list[str],
-        entries: list[FileHashEntry],
     ) -> StageExplanation:
+        stage_name = info["name"]
+        lock_error = self.lock_errors.get(stage_name)
+        # A run reads a stage's lock when it settles it, after the producers it waits on are
+        # current, and fails that stage alone when the read fails
+        if lock_error is not None and not waits_on:
+            raise lock_error
+        refused = self.refused.get(stage_name)
+        if refused is not None:
+            raise refused
+        prepared = decision_inputs.prepare(
+            self.pipeline, info, overrides=self.overrides, project_root=self.project_root
+        )
         deps = [ref for ref in info["deps"].values() if ref.identity.producer in selected]
         unreadable = dict[ArtifactIdentity, str]()
-        known = self._producer_hashes(
-            deps, self.producers, unreadable, resolved=self.result.resolved_listing
-        )
+        known = self.producers.hashes(deps, unreadable, resolved=self.result.resolved_listing)
         waiting_deps = [ref for ref in deps if ref.identity.producer in waits_on]
-        lock_hashes = self._producer_hashes(waiting_deps, self.lock_producers, unreadable)
-        observer = _PredictionObserver(
-            self.store,
-            self.state_dbs[state_dir],
-            state_dir=state_dir,
-            project_root=project.get_project_root(),
+        lock_hashes = self.lock_producers.hashes(waiting_deps, unreadable)
+        decided = step.decide(
+            prepared.stage,
+            self.state_dbs.get(state_dir),
+            waits_on=waits_on,
+            lock_read=functools.partial(self._lock_read, stage_name, state_dir),
             known=known,
             lock_known={ref.identity: lock_hashes.get(ref.identity) for ref in waiting_deps},
+            unreadable_listings=unreadable,
             allow_missing=self.allow_missing,
             tracked_files=self.tracked_files,
             tracked_trie=self.tracked_trie,
-            file_hash_entries=entries,
-            unreadable_listings=unreadable,
             restored=self.restored,
+            remote=self._lookup if self.remote is not None else None,
         )
-        if self.remote is not None:
-            observer.read_remote = functools.partial(self._lookup, observer)
-        stage = skip.DecisionStage.of(
-            info, fingerprint=cast("dict[str, str]", info["fingerprint"]), overrides=self.overrides
-        )
-        decision = skip.decide(
-            stage,
-            self.lock_producers.locks[stage_name],
-            observer,
-            force=self.force,
-            waits_on=waits_on,
-        )
+        decision = decided.decision
         if decision.miss is not None:
             self.result.misses[stage_name] = decision.miss
         if decision.row is not None:
             row = decision.row
             self.result.restored_locks[stage_name] = row.lock_data
-            self.producers.replace(stage_name, row.lock_data)
+            self.producers.record(
+                stage_name,
+                decision_inputs.Produced(row.lock_data["output_hashes"], row.lock_data),
+                lock.get_stages_dir(state_dir),
+            )
             if row.hit is not None:
                 self.result.hits[stage_name] = row.hit
         return decision.explanation
 
-    def _producer_hashes(
-        self,
-        deps: Iterable[ArtifactRef],
-        producers: _Producers,
-        unreadable: dict[ArtifactIdentity, str],
-        *,
-        resolved: explain.ResolvedListingLookup | None = None,
-    ) -> dict[ArtifactIdentity, HashInfo]:
-        """What ``explain.producer_output_hashes`` gives a stage whose dependencies are
-        ``deps``, for ``producers``: the hash of each dependency their output hashes hold, then
-        of each file of a directory output, from its listing (``explain.listed_file_hashes``),
-        each listing read once in the walk. Only the stage's own dependencies are looked up, so
-        no stage copies every output."""
-        refs = list(deps)
-        outputs = producers.outputs
-        hashes = {ref.identity: outputs[ref.identity] for ref in refs if ref.identity in outputs}
-        hashes.update(
-            explain.listed_file_hashes(
-                outputs,
-                producers.locks,
-                refs,
-                self.stages_dirs,
-                self.store.cache_dir,
-                unreadable,
-                resolved=resolved,
-                read=self.read_listings,
-            )
-        )
-        return hashes
+    def _lock_read(
+        self, stage_name: str, state_dir: pathlib.Path
+    ) -> tuple[lock.StageLock, LockData | None]:
+        """The stage's lock as the walk read it before its first decision: no lock for one that
+        could not be read, whose stage waits on a producer."""
+        return lock.StageLock(stage_name, lock.get_stages_dir(state_dir)), self.locks[stage_name]
 
     def _lookup(
-        self, observer: _PredictionObserver, stage: skip.DecisionStage, run_key: str
-    ) -> skip.RowFound | run_cache.RowMiss | None:
+        self, stage: skip.DecisionStage, run_key: str
+    ) -> tuple[run_cache.RowHit | run_cache.RowMiss | None, list[str]]:
         """Read a remote row without downloading its objects, and name each miss once."""
         remote = self.remote
         if remote is None:
-            return None
+            return None, []
         if self.storage is None:
             self.storage = protocol.open_remote(remote.url)
         cache_dir = self.store.cache_dir
@@ -563,36 +492,11 @@ class _Walk:
                 listings=self.result.listings,
             )
         )
-        if isinstance(found, run_cache.RowMiss):
-            if found.kind != "no_row":
-                logger.warning("%s", run_cache.describe_miss(stage.name, remote, run_key, found))
-                if found.kind == "unreachable":
-                    self.remote = None
-            return found
-        entry = run_history.as_remote_row(found.entry)
-        output_hashes = worker.row_output_hashes(entry, stage.outs)
-        assert output_hashes is not None, "the remote read checked the row's outputs"
-        row_reads = entry["reads"] if "reads" in entry else []
-        return skip.RowFound(
-            source="remote",
-            entry=entry,
-            output_hashes=output_hashes,
-            reads=row_reads,
-            lock_data=worker.restored_lock_data(
-                stage.fingerprint,
-                parameters.get_effective_params(stage.params_instance, stage.name, stage.overrides),
-                observer.found_dep_hashes(),
-                output_hashes,
-                row_reads,
-                stage.outs,
-                self.store,
-                observer.project_root,
-                instance_of=stage.instance_of,
-            ),
-            file_hash_entries=[],
-            hit=found,
-            fetched=[],
-        )
+        if isinstance(found, run_cache.RowMiss) and found.kind != "no_row":
+            logger.warning("%s", run_cache.describe_miss(stage.name, remote, run_key, found))
+            if found.kind == "unreachable":
+                self.remote = None
+        return found, []
 
 
 def walk_run_cache(  # noqa: PLR0913 - the explanations' options beside the walk's
@@ -612,27 +516,26 @@ def walk_run_cache(  # noqa: PLR0913 - the explanations' options beside the walk
     targets: Collection[str] | None = None,
     pull_current: bool = False,
 ) -> WalkResult:
-    """Predict the order through ``skip.decide``, reading local rows and optionally remote rows.
+    """Predict the order through each stage's step (``decision_inputs.Step``), which the run's
+    settle shares, reading local rows and optionally remote rows.
 
     ``single_stage`` hashes dependencies outside ``targets`` from workspace bytes; with no
     targets each stage is decided alone. ``pull_current`` keeps stages a pull recovers current
-    for verify's own batched remote-object check. One readonly database serves each state dir.
-    A stage whose lock cannot be read is cannot_run with that error, and the stages below it
-    wait on it, as a run fails that stage alone. ``restorable`` holds the missing tracked files
-    that a ``--checkout-missing`` restore brings back (``executor.core.MissingTrackedFiles``'s,
-    with its ``linked``): each stage is decided as if each were present with its ``.pvt``'s
-    hash, however the stage reads it (``explain.dependency_hashes``).
+    for verify's own batched remote-object check. One readonly database serves each state dir,
+    opened by the first stage that reads it. A stage whose lock cannot be read is cannot_run
+    with that error, and the stages below it wait on it, as a run fails that stage alone. A stage
+    whose definition cannot be fingerprinted (``start.fingerprint_errors``, the run's start step)
+    is cannot_run with that error, where the run refuses before any stage; every other stage is
+    decided. ``restorable`` holds the missing tracked files that a ``--checkout-missing`` restore
+    brings back (``executor.core.MissingTrackedFiles``'s, with its ``linked``): each stage is
+    decided as if each were present with its ``.pvt``'s hash, however the stage reads it
+    (``explain.dependency_hashes``).
     """
     _t = metrics.start()
     try:
-        with (
-            state_dir_mod.entry_invocation(pipeline.resolved_state_dirs),
-            contextlib.ExitStack() as stack,
-        ):
+        with state_dir_mod.entry_invocation(pipeline.resolved_state_dirs):
             tracked_files, tracked_trie = _tracked_inputs(allow_missing, all_stages, restorable)
-            with fingerprint_mod.fingerprint_pass():
-                for stage_name in order:
-                    pipeline.ensure_fingerprint(stage_name)
+            refused = start.fingerprint_errors(pipeline, order)
             store = _make_workspace_store(pipeline)
             default_state_dir = config.locate_state_dir()
             lock_errors = dict[str, Exception]()
@@ -650,28 +553,34 @@ def walk_run_cache(  # noqa: PLR0913 - the explanations' options beside the walk
                     dict(known.hits),
                 )
             )
-            state_dirs = {
-                registry.get_stage_state_dir(all_stages[name], default_state_dir) for name in order
-            }
-            state_dbs = {
-                directory: stack.enter_context(state_mod.open_readonly(directory, create=False))
-                for directory in state_dirs
-            }
+            read_listings: explain.ReadListings = {}
+            lock_producers = decision_inputs.Producers(store.cache_dir, read=read_listings)
+            producers = decision_inputs.Producers(store.cache_dir, read=read_listings)
+            for name, lock_data in [*locks.items(), *result.restored_locks.items()]:
+                if lock_data is None or name not in all_stages:
+                    continue
+                produced = decision_inputs.Produced(lock_data["output_hashes"], lock_data)
+                stages_dir = explain.stages_dir(all_stages[name], default_state_dir)
+                producers.record(name, produced, stages_dir)
+                if locks.get(name) is lock_data:
+                    lock_producers.record(name, produced, stages_dir)
+            state_dbs = settle.ReadStateDBs()
             walk = _Walk(
+                pipeline=pipeline,
                 all_stages=all_stages,
                 stage_dag=stage_dag,
                 store=store,
+                project_root=project.get_project_root(),
                 # A value a stage's params class rejects, a mapped stage's or one instance's
                 # included, makes each stage that reads it cannot_run (``skip.decide``), not the
                 # whole walk an error
                 overrides=parameters.load_params_yaml(pipeline, validate_values=False),
                 default_state_dir=default_state_dir,
-                lock_producers=_Producers.of(locks),
-                producers=_Producers.of({**locks, **result.restored_locks}),
+                locks=locks,
                 lock_errors=lock_errors,
-                stages_dirs={
-                    name: explain.stages_dir(all_stages[name], default_state_dir) for name in locks
-                },
+                refused=refused,
+                lock_producers=lock_producers,
+                producers=producers,
                 force=force,
                 allow_missing=allow_missing,
                 tracked_files=tracked_files,
@@ -684,16 +593,17 @@ def walk_run_cache(  # noqa: PLR0913 - the explanations' options beside the walk
                 result=result,
                 not_current=set[str](),
                 entries=[],
-                read_listings={},
                 jobs=jobs,
                 state_dbs=state_dbs,
                 single_stage=single_stage,
                 targets=targets,
                 pull_current=pull_current,
             )
-            for stage_name in order:
-                walk.decide(stage_name)
-            stack.close()
+            try:
+                for stage_name in order:
+                    walk.decide(stage_name)
+            finally:
+                state_dbs.close()
             _save_file_hashes(walk.entries)
             return result
     finally:
@@ -982,25 +892,6 @@ def _expand_current(  # noqa: PLR0913 - expand_current's options and the walk's 
         metrics.end("status.expand_current", _t)
 
 
-def single_stage_targets(pipeline: registry.PipelineLike, targets: Sequence[str]) -> list[str]:
-    """The stages ``pivot run`` takes for ``targets``, named as ``names.resolve_targets`` names
-    them.
-
-    Raises:
-        StageNotFoundError: A target names nothing, or more than one.
-        PipelineConfigError: The first target that names a mapped stage (``Pipeline.map``) or one
-            of its instances, which expands only in a run that also decides its producer
-            (``expansion.single_stage_refusal``).
-    """
-    templates = pipeline.list_templates()
-    resolved = names.resolve_targets(targets, dict.fromkeys(pipeline.list_stages()), templates)
-    for target, name in zip(targets, resolved, strict=True):
-        template = registry.run_target(name, templates)
-        if template in templates:
-            raise expansion.single_stage_refusal(target, pipeline.get_template(template))
-    return resolved
-
-
 def stage_decisions(
     pipeline: registry.PipelineLike,
     targets: list[str] | None,
@@ -1011,8 +902,9 @@ def stage_decisions(
 ) -> list[StageDecision]:
     """The public API's decisions, including unexpanded templates at their graph positions.
     ``targets`` are resolved as every command resolves them (``names.resolve_targets``;
-    ``single_stage_targets`` with ``single_stage``) before any expansion, and then the remote
-    whose rows the walk reads (``run_cache.configured_remote``; none with ``single_stage``).
+    ``expansion.single_stage_targets`` with ``single_stage``) before any expansion, and then the
+    remote whose rows the walk reads (``run_cache.configured_remote``; none with
+    ``single_stage``).
 
     Raises:
         StageNotFoundError: A target names nothing, or more than one; else, naming each target
@@ -1022,7 +914,7 @@ def stage_decisions(
     resolved = (
         None
         if targets is None
-        else single_stage_targets(pipeline, targets)
+        else expansion.single_stage_targets(pipeline, targets)
         if single_stage
         else names.resolve_targets(targets, dict.fromkeys(pipeline.list_stages()), templates)
     )
@@ -1304,9 +1196,9 @@ def get_tracked_files_status(
         warned: The warnings about ``.pvt`` files this command already printed, shared with the
             remote count's discovery (``track.discover_pvt_files``).
         refuse_unreadable: Raise the read's error for a tracked path that cannot be read
-            (``worker.UNREADABLE_ERRORS``), as `pivot status --tracked-only`, which reports on
+            (``track.UNREADABLE_ERRORS``), as `pivot status --tracked-only`, which reports on
             the tracked paths alone, does. Otherwise it is listed unreadable, with the warning
-            the run's pre-flight gives (``worker.unreadable_tracked``), and only a stage that
+            the run's pre-flight gives (``track.unreadable_tracked``), and only a stage that
             reads it is ``cannot_run``.
     """
     tracked = track.discover_pvt_files(project_root, skip=skip, warned=warned)
@@ -1326,13 +1218,13 @@ def get_tracked_files_status(
             # A file compares by its hash and executable bit, a `.pvt` without the bit reading as
             # not executable (``track.pvt_to_hash_info``); a directory by its listing's hash.
             try:
-                current = worker.hash_tracked(path, state_db, cache_dir=cache_dir, pending=pending)
+                current = track.hash_tracked(path, state_db, cache_dir=cache_dir, pending=pending)
             except FileNotFoundError:
                 found = TrackedFileStatus.MISSING
-            except worker.UNREADABLE_ERRORS as error:
+            except track.UNREADABLE_ERRORS as error:
                 if refuse_unreadable:
                     raise
-                logger.warning(worker.unreadable_tracked(abs_path_str, error))
+                logger.warning(track.unreadable_tracked(abs_path_str, error))
                 found = TrackedFileStatus.UNREADABLE
             else:
                 found = (

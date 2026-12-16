@@ -333,13 +333,13 @@ def _not_fetched(stage: str, explanation: StageExplanation) -> str:
     """The line that says why a pull fetches no row for ``stage``: the stage above it that runs
     first, so its key is not known yet, or its own reason. Its layout is kept until the pull
     renders it with ``display.terminal_message``, which also hides its URLs' credentials."""
-    from pivot import status as status_mod
+    from pivot import skip
 
     upstream = explanation["upstream_stale"]
     reason = (
         display.compose(
             "{prefix} ({stages})",
-            prefix=status_mod.UPSTREAM_STALE_REASON_PREFIX,
+            prefix=skip.UPSTREAM_STALE_REASON_PREFIX,
             stages=display.join(", ", upstream),
         )
         if upstream

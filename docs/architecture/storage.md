@@ -99,8 +99,8 @@ Every command that hashes, commits or restores a workspace file saves its hash, 
 - An input hash taken from a record (a tracked directory's `.pvt`, in explain's `--allow-missing`
   fallback) goes through `WorkspaceStore.recorded_input_hash`, which filters the whole listing
   with `cache.filter_listing`. When that listing is missing, the `.pvt`'s whole hash stands.
-- A dependency on a stage's directory output is the producer's whole output hash
-  (`explain.producer_output_hashes`).
+- A dependency on a stage's directory output is the producer's whole output hash, from its
+  decided result in the run or the prediction (`decision_inputs.Producers`).
 - `push`, `fetch` and `pull` of a target transfer one set, `sync.get_target_hashes`: what
   `pivot checkout` of the target restores, the objects its lock lists under `reads`, and a mapped
   stage instance's producer listing.
@@ -201,7 +201,7 @@ A lock lists the objects its run read with `pivot.read_by_hash` (`pivot/reads.py
 top-level `reads` key, as do the run-cache entry (`RunCacheEntry.reads`) and the `nocommit:`
 record.
 
-- `skip.decide` obtains read availability through `WorkspaceObserver.unavailable_reads`
+- `skip.decide` obtains read availability through `decision_inputs.Observer.unavailable_reads`
   (`reads.lock_unavailable`) before comparing a non-forced, non-waiting stage's lock.
   `--allow-missing` does not bypass it. The check sends no remote request: a locally absent
   object counts as on the default remote only when `remote:` records it for that remote's
@@ -315,18 +315,20 @@ a worker never pays to import the collector.
   `checkout` and `pull`, `restore_outputs_to_hashes(register=…)` for a skipped stage, and
   `verify_tracked_files` for `--checkout-missing`. A restore inside a unit registers nothing more:
   a nested unit could wait on a collection that waits on the outer one.
-- The registration writes in three directories, which `naming.registration_targets` lists once:
-  the register root (the naming lock files), the register (`projects/`) and the mount records
-  (`mounts/`). Where a registration write there fails with `EROFS`, the process makes no link
-  into that cache (`cache.refuse_links_from`); a restore copies instead, or refuses when copy is
-  not a checkout mode (`cache.refuse_unregistered_link`). A prediction, which writes nothing,
-  foresees each write as the registration decides it (`naming._foreseen_registration`): a
-  target on a filesystem mounted read-only (`ST_RDONLY`) refuses the links
-  (`naming.register_refuses_links`), and a target directory this user cannot write in and
-  search, or something other than a directory where one is made, refuses with the run's error
-  (`naming.check_use`), and so does a lock or entry file that this user cannot open or that is
-  not a file. A full disk, an I/O error and a change between the read and the write only the
-  write tells.
+- Where a registration write fails with `EROFS`, the process makes no link into that cache
+  (`cache.refuse_links_from`); a restore copies instead, or refuses when copy is not a checkout
+  mode (`cache.refuse_unregistered_link`).
+- A naming unit and its registration run one code path (`naming._enter_unit`, `naming._register`),
+  and each write on it goes through `naming._RegistrationWrites`. A command makes the writes. A
+  prediction, which writes nothing and takes no lock, runs the same path with each write checked
+  from reads instead: a check raises the error that a read shows the write would meet, and the
+  path handles it as it handles that write's own error. So `naming.check_use` refuses where the
+  run's registration refuses, with its error, and `naming.register_refuses_links` tells whether it
+  refuses the links. A full disk, an I/O error and a change between the read and the write only
+  the write tells.
+- A run's settle passes the run's stop flag to its naming unit (`naming.register_use`,
+  `naming.naming_unit`): a wait for the naming lock while a collection holds it then ends with
+  `exceptions.RunStopped` once the run stops, every lock taken let go.
 - A collection reads the register with `gc.read_register` and checks every other cache a project
   lists with `gc._other_caches_reason`. It removes nothing through a path: `gc.store_snapshot`
   holds each store directory open, and `gc.execute_plan` removes through descriptors that

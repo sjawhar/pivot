@@ -10,9 +10,8 @@ import pydantic
 import pytest
 import yaml
 
-from pivot import exceptions, loaders, parameters, run_history, skip, stage_def
+from pivot import decision_inputs, exceptions, loaders, parameters, run_history, skip, stage_def
 from pivot import explain as explain_mod
-from pivot.executor import worker
 from pivot.remote import run_cache
 from pivot.storage import lock, state
 from pivot.types import (
@@ -1004,11 +1003,11 @@ _METRIC_REF = _ref(_OUTPUT, ArtifactTag.METRIC)
 # `p/a` hashed as the lock records it
 _HASHES = explain_mod.DependencyHashes({_FILE_DEP: FileHash(hash=_DEP_HASH, isexec=False)}, [], [])
 # Every output matches its locked hash
-_OUTPUTS_MATCH = worker.OutputRestoreResult(
+_OUTPUTS_MATCH = skip.OutputRestoreResult(
     available=True, outputs_restored=False, unavailable=[], empty_dirs_unrecorded=[], to_restore=[]
 )
 # The output neither matches its locked hash nor can be restored from the cache
-_OUTPUTS_LOST = worker.OutputRestoreResult(
+_OUTPUTS_LOST = skip.OutputRestoreResult(
     available=False,
     outputs_restored=False,
     unavailable=[_OUT_REF],
@@ -1120,10 +1119,13 @@ def _helper_remote_row(run_key: str) -> skip.RowFound:
     return _helper_row("remote", run_cache.RowHit(run_key, _helper_row_entry(), [_OTHER_HASH]))
 
 
-def _helper_read_remote(asked: list[str], stage: skip.DecisionStage, run_key: str) -> skip.RowFound:
-    """A remote that holds ``_helper_remote_row`` at every run key; notes each key it is asked."""
+def _helper_read_remote(
+    asked: list[str], stage: skip.DecisionStage, run_key: str
+) -> tuple[run_cache.RowHit, list[str]]:
+    """A remote that holds ``_helper_remote_row``'s row at every run key, every object it names
+    on the remote; notes each key it is asked."""
     asked.append(run_key)
-    return _helper_remote_row(run_key)
+    return run_cache.RowHit(run_key, _helper_row_entry(), [_OTHER_HASH]), []
 
 
 def _helper_file_no_row(db: state.StateDB, input_hash: str, on_disk: HashInfo) -> None:
@@ -1160,7 +1162,7 @@ class _Observer:
     hashes: explain_mod.DependencyHashes
     refusal: str | None = None
     reads: UnavailableReads | None = None
-    restoration: worker.OutputRestoreResult = _OUTPUTS_MATCH
+    restoration: skip.OutputRestoreResult = _OUTPUTS_MATCH
     link_error: exceptions.UnreadableLinkError | None = None
     local: skip.RowFound | skip.LocalRow | None = None
     remote: skip.RowFound | run_cache.RowMiss | None = None
@@ -1182,7 +1184,7 @@ class _Observer:
         self.calls.append(("unavailable_reads", None))
         return self.reads
 
-    def outputs(self, stage: skip.DecisionStage, lock_data: LockData) -> worker.OutputRestoreResult:
+    def outputs(self, stage: skip.DecisionStage, lock_data: LockData) -> skip.OutputRestoreResult:
         self.calls.append(("outputs", None))
         if self.link_error is not None:
             raise self.link_error
@@ -1193,13 +1195,23 @@ class _Observer:
         return explain_mod.OUTPUTS_MISSING_REASON
 
     def local_row(
-        self, stage: skip.DecisionStage, input_hash: str
+        self,
+        stage: skip.DecisionStage,
+        input_hash: str,
+        *,
+        params: dict[str, Any],
+        hashes: dict[ArtifactIdentity, HashInfo],
     ) -> skip.RowFound | skip.LocalRow | None:
         self.calls.append(("local_row", input_hash))
         return self.local
 
     def remote_row(
-        self, stage: skip.DecisionStage, run_key: str
+        self,
+        stage: skip.DecisionStage,
+        run_key: str,
+        *,
+        params: dict[str, Any],
+        hashes: dict[ArtifactIdentity, HashInfo],
     ) -> skip.RowFound | run_cache.RowMiss | None:
         self.calls.append(("remote_row", run_key))
         return self.remote
@@ -1572,12 +1584,12 @@ def test_decide_reads_the_remote_row_only_when_no_local_row_is_filed(
     asked = list[str]()
     with state.StateDB(tmp_path / ".pivot") as db:
         file_row(db, run_history.local_run_cache_key(key), workspace.hash_artifact(_OUT_REF, db))
-        observer = explain_mod.WorkspaceObserver(
+        observer = decision_inputs.Observer(
             workspace,
             db,
             state_dir=tmp_path / ".pivot",
             project_root=tmp_path,
-            read_remote=functools.partial(_helper_read_remote, asked),
+            remote=functools.partial(_helper_read_remote, asked),
         )
 
         decision = skip.decide(stage, None, observer, force=False)
@@ -1707,7 +1719,7 @@ def test_decide_declines_an_owner_bit_change_of_a_dependency(
         decision = skip.decide(
             _helper_stage(deps={"a": dep}, outs=()),
             locked,
-            explain_mod.WorkspaceObserver(
+            decision_inputs.Observer(
                 workspace, db, state_dir=tmp_path / ".pivot", project_root=tmp_path
             ),
             force=False,

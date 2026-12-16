@@ -739,6 +739,29 @@ def test_uncommitted_run_cache_restore_hands_back_its_record_and_file_hashes(
     )
 
 
+@pytest.mark.parametrize("no_commit", [False, True], ids=["commit", "no-commit"])
+def test_a_ran_result_names_the_hash_of_each_output_it_wrote(
+    project: pathlib.Path,
+    worker_env: pathlib.Path,
+    output_queue: mp.Queue[OutputMessage],
+    no_commit: bool,
+) -> None:
+    """A stage that runs returns the hash of each output it wrote, by key, committed or not:
+    what its consumers in the run decide on. Only a committing run writes a lock."""
+    info = helpers.worker_stage_info(helpers.upper, project, worker_env, no_commit=no_commit)
+
+    result = helpers.run_and_apply(info, worker_env, output_queue)
+
+    assert result["status"] == StageStatus.RAN, result["reason"]
+    output = helpers.worker_output_path(project)
+    assert "output_hashes" in result, result
+    assert result["output_hashes"] == {
+        helpers.WORKER_STAGE: FileHash(hash=cache.hash_file(output)[0], isexec=False)
+    }
+    written = lock.StageLock(helpers.WORKER_STAGE, lock.get_stages_dir(info["state_dir"])).read()
+    assert (written is None) == no_commit
+
+
 def test_unsafe_stage_never_restores_an_existing_run_cache_entry(
     project: pathlib.Path, worker_env: pathlib.Path, output_queue: mp.Queue[OutputMessage]
 ) -> None:

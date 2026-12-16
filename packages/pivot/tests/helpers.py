@@ -49,12 +49,11 @@ import anyio
 import pytest
 
 from pivot import (
-    api,
     cli,
     compose,
+    decision_inputs,
     discovery,
     exceptions,
-    explain,
     loaders,
     parameters,
     project,
@@ -276,13 +275,13 @@ def unchanged_row(run_key: str) -> dict[str, object]:
     }
 
 
-def run_row(root: pathlib.Path, stage: str, reason: str = "No previous run") -> dict[str, object]:
-    """The dry-run row of a stage whose following run wrote its expected key into its lock."""
+def run_row(run_key: str, reason: str = "No previous run") -> dict[str, object]:
+    """The dry-run row of a stage that would run with ``run_key``."""
     return {
         "would_run": True,
         "reason": reason,
         "outcome": "run",
-        "run_key": lock_run_key(root, stage),
+        "run_key": run_key,
     }
 
 
@@ -907,6 +906,16 @@ def completed_stages(stdout: str) -> dict[str, dict[str, object]]:
     return {event["stage"]: event for event in events if event["type"] == "stage_complete"}
 
 
+def run_keys(stdout: str) -> dict[str, str]:
+    """The run key each stage a `--jsonl` run reports one for (``completed_stages``), by stage."""
+    keys = dict[str, str]()
+    for stage, event in completed_stages(stdout).items():
+        key = event["run_key"] if "run_key" in event else None
+        if isinstance(key, str):
+            keys[stage] = key
+    return keys
+
+
 def lock_run_key(root: pathlib.Path, stage: str, pipeline: PipelineLike | None = None) -> str:
     """The 64-hex run key recorded by the lock of ``stage`` in ``root``. A lock does not record
     whether an output is a metric, which is part of the key: give the ``pipeline`` that declares
@@ -971,7 +980,7 @@ def explain_stage(  # noqa: PLR0913 - mirror the former explanation API for its 
         instance_of=None,
     )
     with state.open_readonly(state_dir, create=False) as state_db:
-        observer = explain.WorkspaceObserver(
+        observer = decision_inputs.Observer(
             store,
             state_db,
             state_dir=state_dir,
@@ -1726,6 +1735,47 @@ def upper(data: str) -> str:
     return data.upper()
 
 
+def _helper_prepared(info: worker.WorkerStageInfo, stage_name: str) -> decision_inputs.Prepared:
+    """The stage ``info`` sends a worker, as the run's settle builds it from the registry entry
+    (``decision_inputs.prepare``): ``info``'s code, with the marks of modules edited or unreadable
+    since they loaded."""
+    code = decision_inputs.StageCode(
+        manifest=info["fingerprint"],
+        effective=worker.effective_source_fingerprint(info, info["fingerprint"]),
+        sources_token=info["loaded_sources_token"],
+        sources=info["loaded_sources"] if "loaded_sources" in info else None,
+        declared_code_files=info["declared_code_files"],
+    )
+    stage = skip.DecisionStage(
+        name=stage_name,
+        fingerprint=code.effective,
+        params_instance=info["params"],
+        overrides=info["overrides"],
+        deps=info["deps"],
+        outs=info["outs"],
+        incremental=bool(info["incremental_inputs"]),
+        unsafe_fingerprint=info["unsafe_fingerprint"],
+        instance_of=info["instance_of"] if "instance_of" in info else None,
+    )
+    return decision_inputs.Prepared(stage, code)
+
+
+def settle_request(
+    info: worker.WorkerStageInfo, stage_name: str = WORKER_STAGE
+) -> settle.SettleRequest:
+    """The settle request of the stage ``info`` sends a worker, ``stage_name``: what the run's
+    settle takes for it (``settle.settle_stage``)."""
+    return settle.SettleRequest(
+        prepare=functools.partial(_helper_prepared, info, stage_name),
+        run_id=info["run_id"],
+        force=info["force"],
+        no_commit=info["no_commit"],
+        project_root=info["project_root"],
+        state_dir=info["state_dir"],
+        store_spec=info["store_spec"],
+    )
+
+
 def settle_and_execute(
     stage_name: str,
     info: worker.WorkerStageInfo,
@@ -1742,7 +1792,11 @@ def settle_and_execute(
     The stage's result, the settle's or the worker's, with the settle's file hashes it does not
     carry ahead of its own, as the coordinator's completion saves them; and the settle."""
     settled = settle.settle_stage(
-        stage_name, info, cache_dir, remote=remote, remote_unreachable=threading.Event()
+        stage_name,
+        settle_request(info, stage_name),
+        cache_dir,
+        remote=remote,
+        remote_unreachable=threading.Event(),
     )
     if settled.result is not None:
         return settle.with_file_hashes(settled.result, settled.file_hash_entries), settled
@@ -1784,31 +1838,3 @@ def workspace_store(root: pathlib.Path, bindings: dict[str, str]) -> store.Works
         input_bindings=bindings,
         cache_dir=root / ".pivot" / "cache" / "files",
     )
-
-
-def workspace_run_key(
-    root: pathlib.Path,
-    stage: str,
-    *,
-    dep_hashes: dict[types.ArtifactIdentity, types.HashInfo] | None = None,
-) -> str:
-    """Compute a stage's current key directly from its registered inputs, without deciding it."""
-    with api.project_scope(root):
-        pipeline = discovery.discover_pipeline(root, all_pipelines=True)
-        assert pipeline is not None, root
-        info = pipeline.get_stage(stage)
-        workspace = store.WorkspaceStore(root, pipeline.name, pipeline.input_bindings)
-        hashes = (
-            dep_hashes
-            if dep_hashes is not None
-            else {ref.identity: workspace.hash_artifact(ref, None) for ref in info["deps"].values()}
-        )
-        return run_history.stage_run_key(
-            skip.strip_rerun_marks(pipeline.ensure_fingerprint(stage)),
-            parameters.get_effective_params(
-                info["params"], stage, parameters.load_params_yaml(pipeline)
-            ),
-            info["deps"].values(),
-            hashes,
-            info["outs"],
-        )

@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast, final, override
 
 import xxhash
 
-from pivot import discovery, explain, fingerprint, loaded_source, skip
+from pivot import decision_inputs, discovery, fingerprint, loaded_source, skip
 from pivot.executor import core
 from pivot.storage import store as store_mod
 from pivot.types import LockData
@@ -819,9 +819,9 @@ def run_cache_reached(manifest: dict[str, str], lock: LockData | None) -> bool:
     )
     remote_calls = list[str]()
 
-    def read_remote(_stage: skip.DecisionStage, run_key: str) -> None:
+    def read_remote(_stage: skip.DecisionStage, run_key: str) -> tuple[None, list[str]]:
         remote_calls.append(run_key)
-        return None
+        return None, []
 
     decision = skip.decide(
         skip.DecisionStage(
@@ -836,12 +836,12 @@ def run_cache_reached(manifest: dict[str, str], lock: LockData | None) -> bool:
             instance_of=None,
         ),
         lock,
-        explain.WorkspaceObserver(
+        decision_inputs.Observer(
             store,
             None,
             state_dir=root / ".pivot",
             project_root=root,
-            read_remote=read_remote,
+            remote=read_remote,
         ),
         force=False,
     )

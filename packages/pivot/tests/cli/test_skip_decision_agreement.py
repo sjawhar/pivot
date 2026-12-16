@@ -174,8 +174,11 @@ def _cli(root: pathlib.Path, *args: str) -> subprocess.CompletedProcess[str]:
     return helpers.run_pivot(root, _home(root), *args)
 
 
-def _seed(root: pathlib.Path, *args: str) -> None:
-    helpers.ok(_cli(root, "repro", *args))
+def _seed(root: pathlib.Path, *args: str) -> dict[str, str]:
+    """`pivot repro` with ``args``, which must exit 0: the run key each stage it reports."""
+    ran = _cli(root, "repro", "--jsonl", *args)
+    helpers.ok(ran)
+    return helpers.run_keys(ran.stdout)
 
 
 def _project(
@@ -691,9 +694,8 @@ def _lost_output(root: pathlib.Path, stage: str = "test/value") -> None:
 
 def _local_row_project(tmp_path: pathlib.Path, pipeline: str = "value") -> tuple[pathlib.Path, str]:
     root = _project(tmp_path, pipeline)
-    _seed(root)
     stage = "test/plan" if pipeline == "mapped" else "test/value"
-    key = helpers.lock_run_key(root, stage)
+    key = _seed(root)[stage]
     _params(root, {stage: {"value": "c d" if pipeline == "mapped" else "b"}})
     _seed(root)
     _params(root, {stage: {"value": "a b" if pipeline == "mapped" else "a"}})
@@ -834,8 +836,7 @@ def test_params_a_b_a_with_an_output_the_cache_lacks_is_run(
             monkeypatch.setenv(name, value)
         helpers.ok(_cli(root, "config", "set", "remotes.origin", remote.url))
         helpers.ok(_cli(root, "config", "set", "remote.run_cache", "true"))
-    _seed(root)
-    key = helpers.lock_run_key(root, "test/value")
+    key = _seed(root)["test/value"]
     if remote_enabled:
         helpers.ok(_cli(root, "push", "--remote-run-cache"))
     _params(root, {"test/value": {"value": "b"}})
@@ -871,8 +872,7 @@ def test_a_locked_param_too_deep_to_compare_is_changed(
     no row the stage runs. Each ``--explain`` surface refuses to show the change, naming the
     stage and the key."""
     root = _project(tmp_path)
-    _seed(root)
-    key = helpers.lock_run_key(root, "test/value")
+    key = _seed(root)["test/value"]
     if not local_row:
         _drop_local_rows(root)
     _deep_lock_param(root, "test/value", "value", _TOO_DEEP_TO_COMPARE)
@@ -892,8 +892,7 @@ def test_a_deepest_param_changed_only_at_its_innermost_level_runs_and_back_is_ru
     run key: every surface runs the stage, with no restore. Changed back (a, b, a), every
     surface restores it from the first run's local row, at the first run's key."""
     root = _project(tmp_path, "deepest")
-    _seed(root)
-    key = helpers.lock_run_key(root, "test/value")
+    key = _seed(root)["test/value"]
     _deepest_leaf(root, "b")
     changed = _prediction(root)
     _outcome(changed, {"test/value": "run"})
@@ -915,7 +914,7 @@ def _remote_project(
     *,
     asked: bool = True,
     length: int = 3,
-) -> tuple[shared._Clones, shared._Bucket]:
+) -> tuple[shared._Clones, shared._Bucket, dict[str, str]]:
     remote = shared._remote_for(request, "s3")
     for name, value in remote.env.items():
         monkeypatch.setenv(name, value)
@@ -945,10 +944,10 @@ def _remote_project(
     )
     code = path.read_text().replace('Pipeline("test")', 'Pipeline("p")')
     made = shared._clones(tmp_path, remote, code, {"data/raw/in.txt": "hello\n"})
-    shared._run_and_push(made, remote)
+    run_keys = shared._run_and_push(made, remote)
     if asked:
         helpers.ok(_cli(made.b, "config", "set", "remote.run_cache", "true"))
-    return made, bucket
+    return made, bucket, run_keys
 
 
 async def _session_results(pipeline: api.PipelineLike) -> dict[str, dict[str, Any]]:
@@ -967,18 +966,17 @@ async def _session_results(pipeline: api.PipelineLike) -> dict[str, dict[str, An
 
 
 def _assert_rpc_runs_as_the_session(
-    predicted: dict[str, dict[str, Seen]], made: shared._Clones
+    predicted: dict[str, dict[str, Seen]], made: shared._Clones, run_keys: Mapping[str, str]
 ) -> None:
     """Take the RPC surface out of ``predicted``, the prediction of clone B, whose remote holds
     each stage's row, and hold it to the rule of the session that serves the RPC: that
     session's runs read no remote run-cache row (`Engine.session_request`), so `explain` names
     what such a run does, not what one-shot `pivot repro` does. p/first runs at its inputs'
     key and each stage below waits for its producer; a session's run of a copy of clone B, in
-    this process, runs each stage at the key clone A ran it at."""
+    this process, runs each stage at the key clone A's run reported (``run_keys``)."""
     assert isinstance(predicted, _Predicted)
     del predicted.rows["rpc"]
     rpc = predicted.pop("rpc")
-    run_keys = {stage: helpers.lock_run_key(made.a, stage) for stage in shared._CHAIN}
     assert rpc == {
         "p/first": Seen("run", run_keys["p/first"], []),
         "p/second": Seen("waits", None, ["p/first"]),
@@ -989,7 +987,7 @@ def _assert_rpc_runs_as_the_session(
     with _loaded(copied) as pipeline:
         results = anyio.run(_session_results, pipeline)
     ran = {stage: _seen(row, []) for stage, row in results.items()}
-    assert ran == {stage: Seen("run", key, []) for stage, key in run_keys.items()}, ran
+    assert ran == {stage: Seen("run", run_keys[stage], []) for stage in shared._CHAIN}, ran
     assert rpc["p/first"] == ran["p/first"]
 
 
@@ -999,9 +997,9 @@ def test_a_remote_row_is_run_cache_from_the_remote(
     """One-shot `pivot repro` restores each stage from the remote's row, as every surface but
     the RPC predicts; the RPC predicts the run of the session that serves it, which reads no
     remote row (``_assert_rpc_runs_as_the_session``)."""
-    made, _ = _remote_project(tmp_path, request, monkeypatch)
+    made, _, run_keys = _remote_project(tmp_path, request, monkeypatch)
     predicted = _prediction(made.b)
-    _assert_rpc_runs_as_the_session(predicted, made)
+    _assert_rpc_runs_as_the_session(predicted, made, run_keys)
     _outcome(predicted, dict.fromkeys(shared._CHAIN, "run_cache"))
     assert isinstance(predicted, _Predicted)
     assert [row["source"] for row in predicted.api_rows] == ["remote"] * 3
@@ -1015,7 +1013,7 @@ def test_a_remote_row_is_run_cache_from_the_remote(
 def test_a_remote_row_without_the_remote_tier_is_run(
     tmp_path: pathlib.Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    made, _ = _remote_project(tmp_path, request, monkeypatch, asked=False)
+    made, _, _ = _remote_project(tmp_path, request, monkeypatch, asked=False)
     predicted = _prediction(made.b)
     _outcome(predicted, {"p/first": "run", "p/second": "waits", "p/third": "waits"})
     assert_agree(predicted, _run(made.b))
@@ -1026,15 +1024,15 @@ def test_a_remote_object_whose_bytes_fail_their_hash_is_the_one_difference(
     request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    made, bucket = _remote_project(tmp_path, request, monkeypatch)
+    made, bucket, run_keys = _remote_project(tmp_path, request, monkeypatch)
     (content_hash,) = shared._output_hashes(made.a, "p/first")
     bucket.client.put_object(
         Bucket=bucket.name, Key=keys.hash_to_key(shared._PREFIX, content_hash), Body=b"corrupt"
     )
-    key = helpers.lock_run_key(made.a, "p/first")
+    key = run_keys["p/first"]
     # The leave-out run, as the run, reads the bytes, finds they fail their hash and runs p/first
     predicted = _prediction(made.b, unforeseen={"p/first": Seen("run", key, [])})
-    _assert_rpc_runs_as_the_session(predicted, made)
+    _assert_rpc_runs_as_the_session(predicted, made, run_keys)
     _outcome(predicted, dict.fromkeys(shared._CHAIN, "run_cache"))
     ran = _run(made.b)
     assert isinstance(ran, _Ran)
@@ -1160,8 +1158,8 @@ def test_a_remote_row_miss_is_run_and_named_once(
     monkeypatch: pytest.MonkeyPatch,
     kind: str,
 ) -> None:
-    made, bucket = _remote_project(tmp_path, request, monkeypatch)
-    key = helpers.lock_run_key(made.a, "p/first")
+    made, bucket, run_keys = _remote_project(tmp_path, request, monkeypatch)
+    key = run_keys["p/first"]
     row_key = keys.run_cache_key(shared._PREFIX, "p/first", key)
     entry = json.loads(shared._local_row(made.a, "p/first"))
     if kind == "unreadable":
@@ -1214,7 +1212,7 @@ def test_a_remote_row_miss_is_run_and_named_once(
 def test_an_unreachable_remote_is_run_and_named_once(
     tmp_path: pathlib.Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    made, bucket = _remote_project(tmp_path, request, monkeypatch)
+    made, bucket, run_keys = _remote_project(tmp_path, request, monkeypatch)
     helpers.ok(_cli(made.b, "config", "set", "remote.retries", "0"))
     with restores._resetting_server() as (endpoint, requests):
         monkeypatch.setenv("AWS_ENDPOINT_URL", endpoint)
@@ -1234,7 +1232,7 @@ def test_an_unreachable_remote_is_run_and_named_once(
             )
         before = len(requests)
         ran = _run(made.b)
-        first = f"GET /{bucket.name}/cache/ac/p/first/{helpers.lock_run_key(made.a, 'p/first')}.json HTTP/1.1"
+        first = f"GET /{bucket.name}/cache/ac/p/first/{run_keys['p/first']}.json HTTP/1.1"
         # p/first's row read finds the remote unreachable, and no later stage reads it again
         assert requests[before:] != [], requests
         assert set(requests[before:]) == {first}, requests[before:]
@@ -1251,8 +1249,7 @@ def test_an_unreachable_remote_is_run_and_named_once(
 
 def test_force_is_run(tmp_path: pathlib.Path) -> None:
     root = _project(tmp_path)
-    _seed(root)
-    key = helpers.lock_run_key(root, "test/value")
+    key = _seed(root)["test/value"]
     predicted = _prediction(root, extra=("--force",))
     _outcome(predicted, {"test/value": "run"})
     _reason(predicted, "test/value", "forced")
@@ -1522,8 +1519,6 @@ def test_params_too_deep_to_serialize_are_refused_before_any_write(
     _outcome(predicted, {"test/value": "cannot_run"})
     for rows in predicted.values():
         assert rows["test/value"].run_key is None
-    # A prediction's decision that raises is the walk's failed explanation (`status`)
-    _reason(predicted, "test/value", f"Error: {refusal}")
     before = params_tests._helper_project_files(root)
     ran = _run(root)
     assert params_tests._helper_project_files(root) == before
@@ -1532,6 +1527,7 @@ def test_params_too_deep_to_serialize_are_refused_before_any_write(
     assert [event for event in ran.events if event["type"] == "stage_start"] == []
     (completed,) = [event for event in ran.events if event["type"] == "stage_complete"]
     assert completed["reason"] == refusal
+    _reason(predicted, "test/value", completed["reason"])
     assert f"Stage test/value failed: {refusal}" in ran.stderr.splitlines(), ran.stderr
     assert isinstance(predicted, _Predicted)
     for proc in predicted.commands.values():
@@ -1681,8 +1677,7 @@ def test_a_lock_that_cannot_be_read_fails_that_stage_alone(tmp_path: pathlib.Pat
     run key, test/a skip, and test/c waiting on test/b. The run skips test/a, fails test/b
     alone with the read's error, and blocks test/c behind it."""
     root = _project(tmp_path, "chain")
-    _seed(root)
-    key = helpers.lock_run_key(root, "test/a")
+    key = _seed(root)["test/a"]
     path = lock.StageLock("test/b", root / ".pivot" / "stages").path
     path.unlink()
     path.mkdir()
@@ -1694,13 +1689,13 @@ def test_a_lock_that_cannot_be_read_fails_that_stage_alone(tmp_path: pathlib.Pat
             "test/c": Seen("waits", None, ["test/b"]),
         }, surface
     error = f"{os.strerror(errno.EISDIR)}: {path}"
-    _reason(predicted, "test/b", f"Error: {error}")
     ran = _run(root)
     assert isinstance(ran, _Ran)
     # Not `assert_agree`: its replay for test/c seeds test/b, which cannot run
     assert ran == {"test/a": Seen("skip", key, []), "test/b": Seen("cannot_run", None, [])}
     completed = {event["stage"]: event for event in ran.events if event["type"] == "stage_complete"}
     assert completed["test/b"]["reason"] == error
+    _reason(predicted, "test/b", completed["test/b"]["reason"])
     assert (completed["test/c"]["status"], completed["test/c"]["reason"]) == (
         "blocked",
         "upstream 'test/b' failed",
@@ -1732,9 +1727,9 @@ def test_a_mapped_stage_whose_producer_is_not_current_waits(
 
     Each instance depends on its own file alone: test/read@a, whose file test/plan writes again
     with the bytes test/read@a's lock records, skips, as does test/read@b where test/plan's params
-    stay, and test/read@c, whose file only the changed params make, runs. The run and the
-    leave-out run give each stage that outcome at the run key of the lock the run leaves, and the
-    decision after the run skips each stage at that key."""
+    stay, and test/read@c, whose file only the changed params make, runs. The run gives each
+    stage that outcome, the leave-out run gives each the same outcome at the run key the run
+    reports, and the decision after the run skips each stage at that key."""
     root = _project(tmp_path, "mapped")
     if producer == "output_lost_on_remote":
         remote = shared._remote_for(request, "s3")
@@ -1764,7 +1759,7 @@ def test_a_mapped_stage_whose_producer_is_not_current_waits(
     else:
         instances = {"test/read@a": "skip", "test/read@b": "skip"}
     expected = {
-        stage: Seen(outcome, helpers.lock_run_key(root, stage), [])
+        stage: Seen(outcome, ran[stage].run_key, [])
         for stage, outcome in {"test/plan": "run", **instances}.items()
     }
     assert ran == expected
@@ -1863,16 +1858,19 @@ def _lock_files(root: pathlib.Path) -> dict[pathlib.Path, bytes]:
 def _assert_commit_locks(
     root: pathlib.Path, run_keys: Mapping[str, str | None], outputs: Mapping[str, str]
 ) -> None:
-    """The lock of each stage of ``run_keys`` records the run key named there and, as its one
-    output, the hash ``outputs`` names."""
-    with _loaded(root) as pipeline:
-        for stage, run_key in run_keys.items():
-            assert helpers.lock_run_key(root, stage, pipeline) == run_key, stage
-            locked = lock.StageLock(stage, root / ".pivot" / "stages").read()
-            assert locked is not None, stage
-            assert [record["hash"] for record in locked["output_hashes"].values()] == [
-                outputs[stage]
-            ], stage
+    """The lock of each stage of ``run_keys`` records the inputs of the run key named there, so
+    the decision after commit skips the stage at that key, and, as its one output, the hash
+    ``outputs`` names."""
+    decided = {row["stage"]: row for row in _api_rows(root, run_mode=True)}
+    assert {
+        stage: (decided[stage]["outcome"], decided[stage]["run_key"]) for stage in run_keys
+    } == {stage: ("skip", run_key) for stage, run_key in run_keys.items()}
+    for stage in run_keys:
+        locked = lock.StageLock(stage, root / ".pivot" / "stages").read()
+        assert locked is not None, stage
+        assert [record["hash"] for record in locked["output_hashes"].values()] == [
+            outputs[stage]
+        ], stage
 
 
 def test_commit_with_no_stage_named_commits_what_the_decision_does_not_skip_or_restore(
@@ -1960,7 +1958,7 @@ def test_verify_passes_only_skip_and_restore(tmp_path: pathlib.Path) -> None:
 def test_verify_allow_missing_passes_outputs_only_on_the_remote(
     tmp_path: pathlib.Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    made, bucket = _remote_project(tmp_path, request, monkeypatch, asked=False, length=2)
+    made, bucket, _ = _remote_project(tmp_path, request, monkeypatch, asked=False, length=2)
     # Commit locks and listings, but not ignored data or the local object store.
     helpers.ok(helpers.run_cli(made.a, made.home, "git", "add", ".pivot/stages"))
     helpers.ok(

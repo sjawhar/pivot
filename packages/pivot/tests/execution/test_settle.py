@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import pytest
 
-from pivot import config, exceptions, run_history, skip
+from pivot import config, decision_inputs, exceptions, run_history, skip
 from pivot.executor import settle, worker
 from pivot.remote import run_cache
 from pivot.storage import artifact_lock, cache, lock, naming, state
@@ -70,7 +70,7 @@ def _helper_settle(
 ) -> settle.Settled:
     return settle.settle_stage(
         helpers.WORKER_STAGE,
-        info,
+        helpers.settle_request(info),
         cache_dir,
         remote=remote,
         remote_unreachable=threading.Event() if unreachable is None else unreachable,
@@ -250,10 +250,11 @@ def _helper_watched_unit(
     cache_dir: pathlib.Path,
     *,
     project: tuple[pathlib.Path, pathlib.Path] | None,
+    stop: threading.Event | None = None,
 ) -> Iterator[None]:
     """``naming.naming_unit`` (``real``), noting what WORKER_STAGE's output and lock hold as the
     unit opens and as it closes."""
-    with real(cache_dir, project=project):
+    with real(cache_dir, project=project, stop=stop):
         opened = _helper_seen(root)
         yield
         units.append((opened, _helper_seen(root)))
@@ -316,13 +317,14 @@ def _helper_pruning_unit(
     cache_dir: pathlib.Path,
     *,
     project: tuple[pathlib.Path, pathlib.Path] | None,
+    stop: threading.Event | None = None,
 ) -> Iterator[None]:
     """``naming.naming_unit`` (``real``), opened after a prune of run history that keeps no run
     dropped the run-cache rows, as another process's `pivot gc` can between a stage's decision
     and its restore."""
     with state.StateDB(state_dir) as db:
         pruned.append(db.prune_run_cache(frozenset[str]()))
-    with real(cache_dir, project=project):
+    with real(cache_dir, project=project, stop=stop):
         yield
 
 
@@ -355,15 +357,15 @@ def test_settle_sends_a_row_a_prune_removed_to_run(
 
 def _helper_restore_nothing(
     restores: list[run_history.RunCacheEntry],
-    real: Callable[..., worker.RunCacheSkipResult | None],
+    real: Callable[..., decision_inputs.RunCacheSkipResult | None],
     entry: run_history.RunCacheEntry,
     *args: object,
     restore: bool = True,
     **kwargs: object,
-) -> worker.RunCacheSkipResult | None:
-    """``worker.try_skip_via_run_cache`` (``real``), whose check (``restore`` False) passes as
-    the real one does and whose restore finds nothing to restore, each time, noting the row of
-    each restore."""
+) -> decision_inputs.RunCacheSkipResult | None:
+    """``decision_inputs.try_skip_via_run_cache`` (``real``), whose check (``restore`` False)
+    passes as the real one does and whose restore finds nothing to restore, each time, noting the
+    row of each restore."""
     if not restore:
         return real(entry, *args, restore=False, **kwargs)
     restores.append(entry)
@@ -377,12 +379,12 @@ def test_settle_fails_a_stage_whose_restore_finds_nothing_twice(
     mocker: MockerFixture,
 ) -> None:
     """The local row passes the decision's check each time, and its restore finds nothing to
-    restore each time. The settle decides once more after the first restore, then raises an
-    error that names the stage and the outcome. Every decision the caller is told is the stage's
-    run_cache decision, with the run key of the row's run, and the last thing it is told before
-    the error is that decision, so the caller holds the one the failed restore came after. The
-    settle saves the hash its decisions read of the dependency, which no result carries. The
-    output and the lock stay as they were, and no artifact lock stays held."""
+    restore each time. The settle decides once more after the first restore, then fails the stage
+    with an error that names the stage and the outcome, keeping the outcome and run key of the
+    run_cache decision the failed restore came after. Every decision the caller is told is that
+    decision, with the run key of the row's run. The settle saves the hash its decisions read of
+    the dependency, which no result carries. The output and the lock stay as they were, and no
+    artifact lock stays held."""
     restored_key, replaced_key = _helper_revisited(project, worker_env, output_queue)
     info = _helper_info(project, worker_env)
     raw = project / "raw.txt"
@@ -390,19 +392,24 @@ def test_settle_fails_a_stage_whose_restore_finds_nothing_twice(
         assert state_db.get(raw, raw.stat()) is None, "no run saved raw.txt's hash at its stat"
     restores = list[run_history.RunCacheEntry]()
     mocker.patch.object(
-        worker,
+        decision_inputs,
         "try_skip_via_run_cache",
-        functools.partial(_helper_restore_nothing, restores, worker.try_skip_via_run_cache),
+        functools.partial(
+            _helper_restore_nothing, restores, decision_inputs.try_skip_via_run_cache
+        ),
     )
     decided = list[skip.Decision | None]()
 
-    with pytest.raises(exceptions.CacheRestoreError) as raised:
-        _helper_settle(info, worker_env, on_decided=decided.append)
+    settled = _helper_settle(info, worker_env, on_decided=decided.append)
 
-    assert str(raised.value) == (
+    assert settled.result is not None, settled
+    assert (settled.result["status"], settled.result["reason"], settled.held) == (
+        StageStatus.FAILED,
         f"Stage '{helpers.WORKER_STAGE}': its run_cache decision failed to apply twice; what it "
-        + "found to restore was gone each time the restore read it again"
+        + "found to restore was gone each time the restore read it again",
+        None,
     )
+    assert _helper_decided(settled.result) == ("run_cache", restored_key)
     assert {
         (decision.explanation["stage_name"], decision.outcome, decision.run_key)
         for decision in decided
@@ -481,19 +488,23 @@ def test_settle_forgets_its_decision_before_it_decides_again(
     """No previous run: the decision under READ sends the stage to run. Before the decision
     under WRITE, a directory takes the lock's place, and that decision's read of the lock fails.
     The caller is told to forget the decision it holds (None) before each decision, so the
-    error comes after no decision: a run names the stage cannot_run with no run key, as each
-    prediction of the same lock does. No artifact lock stays held."""
+    error comes after no decision: the settle fails the stage cannot_run with no run key and the
+    error naming the lock, as each prediction of the same lock does. No artifact lock stays
+    held."""
     info = _helper_info(project, worker_env)
     lock_path = lock.StageLock(helpers.WORKER_STAGE, lock.get_stages_dir(info["state_dir"])).path
     decided = list[skip.Decision | None]()
 
-    with pytest.raises(IsADirectoryError):
-        _helper_settle(
-            info,
-            worker_env,
-            on_decided=functools.partial(_helper_lock_unreadable_once_decided, decided, lock_path),
-        )
+    settled = _helper_settle(
+        info,
+        worker_env,
+        on_decided=functools.partial(_helper_lock_unreadable_once_decided, decided, lock_path),
+    )
 
+    assert settled.result is not None, settled
+    assert (settled.result["status"], settled.held) == (StageStatus.FAILED, None), settled
+    assert _helper_decided(settled.result) == ("cannot_run", None)
+    assert str(lock_path) in settled.result["reason"], settled.result
     assert [None if told is None else (told.outcome, told.reason) for told in decided] == [
         None,
         ("run", "No previous run"),
@@ -509,9 +520,9 @@ def test_settle_saves_the_hashes_its_skip_read_when_applying_the_skip_fails(
     mocker: MockerFixture,
 ) -> None:
     """raw.txt's stat changed and its bytes did not, so the decision under READ reads it again
-    and skips the stage. Recording the stage's membership then fails: the settle raises that
-    error, after the skip it reported, and saves the hash it read of raw.txt, which no result
-    carries. No artifact lock stays held."""
+    and skips the stage. Recording the stage's membership then fails: the settle fails the stage
+    with that error, keeping the outcome and run key of the skip it reported, and saves the hash
+    it read of raw.txt, which no result carries. No artifact lock stays held."""
     info = _helper_info(project, worker_env)
     _helper_ran(info, worker_env, output_queue)
     raw = project / "raw.txt"
@@ -523,11 +534,16 @@ def test_settle_saves_the_hashes_its_skip_read_when_applying_the_skip_fails(
     mocker.patch.object(worker, "record_membership", autospec=True, side_effect=refused)
     decided = list[skip.Decision | None]()
 
-    with pytest.raises(OSError) as raised:
-        _helper_settle(info, worker_env, on_decided=decided.append)
+    settled = _helper_settle(info, worker_env, on_decided=decided.append)
 
-    assert raised.value is refused
-    assert [told.outcome for told in decided if told is not None] == ["skip"]
+    skipped = [told for told in decided if told is not None]
+    assert [told.outcome for told in skipped] == ["skip"]
+    assert settled.result is not None, settled
+    assert (settled.result["status"], settled.result["reason"]) == (
+        StageStatus.FAILED,
+        exceptions.describe_error(refused),
+    )
+    assert _helper_decided(settled.result) == ("skip", skipped[0].run_key)
     with state.StateDB(info["state_dir"], readonly=True) as state_db:
         assert state_db.get(raw, raw.stat()) == cache.hash_file(raw)[0]
     assert _helper_output_free(project), "the settle left an artifact lock held"

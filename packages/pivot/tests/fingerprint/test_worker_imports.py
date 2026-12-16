@@ -44,7 +44,16 @@ import pytest
 import yaml
 from tests import helpers
 
-from pivot import discovery, exceptions, executor, fingerprint, loaded_source, project
+from pivot import (
+    decision_inputs,
+    discovery,
+    exceptions,
+    executor,
+    fingerprint,
+    loaded_source,
+    project,
+)
+from pivot import types as pivot_types
 from pivot.executor import core as executor_core
 from pivot.storage import store as store_mod
 
@@ -1124,9 +1133,10 @@ def _helper_sent_submodules(
     """What the coordinator sends with stage `p/use` of the project at `root`
     (`WorkerStageInfo.sent_submodules`, None for nothing) in the engine run whose trial pickles
     `pickle_trials` records, as it sends the stage to a worker (`add_sent_submodules`)."""
+    stage_info = pipeline.get_stage("p/use")
     info = executor_core.prepare_worker_info(
-        pipeline.get_stage("p/use"),
-        pipeline,
+        stage_info,
+        decision_inputs.stage_code(pipeline, stage_info, root),
         overrides={},
         run_id="run",
         force=False,
@@ -1663,35 +1673,55 @@ def test_an_expanded_instances_output_loader_module_is_compared(
     assert f"module 'wi_mq' is {held.resolve()} in this process" in str(instance.value)
 
 
-@pytest.mark.parametrize(
-    ("mapped", "stage", "output"),
-    [
-        pytest.param(False, "p/use", "use.txt", id="static-stage"),
-        pytest.param(True, "p/cut@a", "cut@a.txt", id="mapped-instance"),
-    ],
-)
-def test_a_stage_after_its_producer_whose_module_is_another_file_fails_the_run(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mapped: bool, stage: str, output: str
+def test_a_static_stage_whose_module_is_another_file_refuses_the_run_before_any_stage(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The producer runs; the run then reaches the stage that reads the program's `wi_mr`, the
-    static `p/use` or the instance `p/cut@a` the run adds, and fails at its fingerprint the same
-    way: no worker runs the root's `wi_mr` under a fingerprint of the program's."""
+    """The static `p/use` reads the program's `wi_mr`: the run's start fingerprints every stage
+    and refuses before any runs, so neither the producer nor `p/use` writes anything and no
+    worker runs the root's `wi_mr` under a fingerprint of the program's."""
     _held("wi_mr", tmp_path / "program" / "wi_mr.py", monkeypatch)
     helpers.discover_project(
         tmp_path,
         monkeypatch,
         {"wi_mr.py": _PLAIN, **_PLAN},
-        _mapped_pipeline("wi_mr", mapped=mapped, static=not mapped),
+        _mapped_pipeline("wi_mr", mapped=False, static=True),
     )
     data = tmp_path / "project" / "data" / "p"
 
-    # The engine's task group wraps the refusal of a stage that starts after another finishes
-    refusal = pytest.RaisesExc(exceptions.PivotError, match=f"Stage '{stage}'.*{_ANOTHER_FILE}")
-    with pytest.RaisesGroup(refusal, allow_unwrapped=True):
+    with pytest.raises(exceptions.PivotError, match=f"Stage 'p/use'.*{_ANOTHER_FILE}"):
         executor.run()
 
+    assert not (data / "plan" / "a.yaml").exists()
+    assert not (data / "use.txt").exists()
+
+
+def test_an_instance_whose_module_is_another_file_fails_alone_after_its_producer(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The instance `p/cut@a`, which the run adds once its producer has run, reads the program's
+    `wi_mr`: its fingerprint fails inside its own step, so it fails alone with that error, as
+    ``Pipeline.ensure_fingerprint`` gives it, and no worker runs the root's `wi_mr` under a
+    fingerprint of the program's."""
+    _held("wi_mr", tmp_path / "program" / "wi_mr.py", monkeypatch)
+    pipeline = helpers.discover_project(
+        tmp_path,
+        monkeypatch,
+        {"wi_mr.py": _PLAIN, **_PLAN},
+        _mapped_pipeline("wi_mr", mapped=True, static=False),
+    )
+    data = tmp_path / "project" / "data" / "p"
+
+    results = executor.run()
+
+    assert pipeline.expand_template("p/cut", [("a", "a.yaml")]) == ["p/cut@a"]
+    with pytest.raises(exceptions.PivotError, match=_ANOTHER_FILE) as refused:
+        pipeline.ensure_fingerprint("p/cut@a")
+    assert (results["p/cut@a"]["status"], results["p/cut@a"]["reason"]) == (
+        pivot_types.StageStatus.FAILED,
+        exceptions.describe_error(refused.value),
+    ), results
     assert (data / "plan" / "a.yaml").exists()
-    assert not (data / output).exists()
+    assert not (data / "cut@a.txt").exists()
 
 
 # Library code a stage reaches, recorded by name ------------------------------------------------

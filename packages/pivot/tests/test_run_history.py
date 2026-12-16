@@ -12,10 +12,9 @@ import hypothesis
 import pytest
 from hypothesis import strategies as st
 
-from pivot import loaders, run_history
+from pivot import decision_inputs, loaders, run_history
 from pivot.cli import gc as cli_gc
 from pivot.engine import engine as engine_mod
-from pivot.executor import worker
 from pivot.storage import cache, gc, listing, lock, naming, state
 from pivot.types import (
     ArtifactIdentity,
@@ -1106,10 +1105,10 @@ def _only_the_remote_row(entry: run_history.RunCacheEntry) -> dict[str, run_hist
     return {f"{_REMOTE_STAGE}:{_REMOTE_KEY}": entry}
 
 
-def _worker_lookup(project: _RemoteRowProject, entry: run_history.RunCacheEntry) -> None:
-    """`worker.run_cache_row`, the read of the run-cache tier, finds the row."""
+def _decision_lookup(project: _RemoteRowProject, entry: run_history.RunCacheEntry) -> None:
+    """`decision_inputs.run_cache_row`, the read of the run-cache tier, finds the row."""
     with state.StateDB(project.state_dir, readonly=True) as db:
-        found = worker.run_cache_row(db, _REMOTE_STAGE, _REMOTE_KEY)
+        found = decision_inputs.run_cache_row(db, _REMOTE_STAGE, _REMOTE_KEY)
     assert found == entry
 
 
@@ -1208,7 +1207,7 @@ def _lock_ordering_prefetch(project: _RemoteRowProject, entry: run_history.RunCa
 @pytest.mark.parametrize(
     "reader",
     [
-        pytest.param(_worker_lookup, id="worker.run_cache_row"),
+        pytest.param(_decision_lookup, id="decision_inputs.run_cache_row"),
         pytest.param(_prune_run_cache, id="StateDB.prune_run_cache"),
         pytest.param(_prune_runs, id="StateDB.prune_runs"),
         pytest.param(_engine_run_history, id="Engine._write_run_history"),

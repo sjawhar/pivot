@@ -27,7 +27,6 @@ if TYPE_CHECKING:
     import pydantic
 
     from pivot import explain, parameters, run_history
-    from pivot.executor import worker
     from pivot.registry import RegistryStageInfo
     from pivot.remote import run_cache
 
@@ -64,6 +63,37 @@ UNCHANGED_REASON = "unchanged"
 RESTORE_REASON = "restore outputs from cache"
 LOCAL_RUN_CACHE_REASON = "local run cache"
 REMOTE_RUN_CACHE_REASON = "remote run cache"
+
+UPSTREAM_STALE_REASON_PREFIX = "Upstream stale"
+"""Reason prefix for a stage that is current on its own but has a stale upstream."""
+
+
+def empty_dirs_unrecorded_reason(refs: list[types.ArtifactRef]) -> str:
+    """Say why a stage whose lock is current must run: ``refs`` are its outputs whose lock does
+    not record the empty directories they hold."""
+    keys = ", ".join(types.identity_key(ref.identity) for ref in refs)
+    return f"Output holds empty directories its lock does not record: {keys}"
+
+
+class OutputRestoreResult(NamedTuple):
+    """Whether output restoration succeeded and wrote workspace bytes.
+
+    ``unavailable`` lists outputs that neither match their locked hash nor can be restored
+    from the cache. ``empty_dirs_unrecorded`` lists outputs that hold every file their locked
+    listing records plus empty directories it records none of
+    (``worker.unrecorded_empty_dirs_only``): restoring such an output would delete the
+    directories, so the stage runs instead. ``to_restore`` lists outputs that differ from their
+    locked hash and that the cache holds: a restore writes them from the cache, a check only
+    names them, so a check whose result is available with nothing to restore writes nothing when
+    restored. A check (``restore=False``) lists every such output; a restore stops at the first
+    unusable one, since the stage must run anyway.
+    """
+
+    available: bool
+    outputs_restored: bool
+    unavailable: list[types.ArtifactRef]
+    empty_dirs_unrecorded: list[types.ArtifactRef]
+    to_restore: list[types.ArtifactRef]
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -158,18 +188,34 @@ class Observer(RestartProofs, Protocol):
 
     def unavailable_reads(self, lock_data: LockData) -> UnavailableReads | None: ...
 
-    def outputs(self, stage: DecisionStage, lock_data: LockData) -> worker.OutputRestoreResult: ...
+    def outputs(self, stage: DecisionStage, lock_data: LockData) -> OutputRestoreResult: ...
 
     def unavailable_outputs_reason(self, unavailable: list[types.ArtifactRef]) -> str: ...
 
-    def local_row(self, stage: DecisionStage, input_hash: str) -> RowFound | LocalRow | None:
-        """The local row filed at ``input_hash`` that can restore the stage;
-        ``LocalRow.UNUSABLE`` for a filed row that cannot; None when none is filed."""
+    def local_row(
+        self,
+        stage: DecisionStage,
+        input_hash: str,
+        *,
+        params: dict[str, Any],
+        hashes: dict[types.ArtifactIdentity, HashInfo],
+    ) -> RowFound | LocalRow | None:
+        """The local row filed at ``input_hash`` that can restore the stage, its restore's lock
+        taking ``params`` and ``hashes``, the decision's; ``LocalRow.UNUSABLE`` for a filed row
+        that cannot; None when none is filed."""
         ...
 
     def remote_row(
-        self, stage: DecisionStage, run_key: str
-    ) -> RowFound | run_cache.RowMiss | None: ...
+        self,
+        stage: DecisionStage,
+        run_key: str,
+        *,
+        params: dict[str, Any],
+        hashes: dict[types.ArtifactIdentity, HashInfo],
+    ) -> RowFound | run_cache.RowMiss | None:
+        """The remote's row at ``run_key`` that can restore the stage, its restore's lock taking
+        ``params`` and ``hashes``, the decision's; the miss; or None."""
+        ...
 
 
 def _decision(  # noqa: PLR0913 - keep the outcome and its explanation consistent
@@ -365,12 +411,10 @@ def decide(
         else observer.unavailable_reads(lock_data),
     )
     if waits_on:
-        from pivot import status
-
         return _decision(
             stage,
             "waits",
-            f"{status.UPSTREAM_STALE_REASON_PREFIX} ({', '.join(waits_on)})",
+            f"{UPSTREAM_STALE_REASON_PREFIX} ({', '.join(waits_on)})",
             force=force,
             run_key=None,
             waits_on=waits_on,
@@ -403,8 +447,6 @@ def decide(
     recovery = None
     matching_lock = not changes["changed"]
     if matching_lock or "recovery" in changes:
-        from pivot.executor import worker as worker_mod
-
         assert lock_data is not None, "a matching or recoverable stage has a lock"
         try:
             outputs = observer.outputs(stage, lock_data)
@@ -439,7 +481,7 @@ def decide(
             reason = (
                 observer.unavailable_outputs_reason(outputs.unavailable)
                 if outputs.unavailable
-                else worker_mod.empty_dirs_unrecorded_reason(outputs.empty_dirs_unrecorded)
+                else empty_dirs_unrecorded_reason(outputs.empty_dirs_unrecorded)
             )
             if outputs.unavailable and pullable:
                 recovery = Recovery.PULL_OUTPUTS
@@ -449,13 +491,15 @@ def decide(
     row = None
     miss = None
     if eligible:
-        local = observer.local_row(stage, run_history.local_run_cache_key(run_key))
+        local = observer.local_row(
+            stage, run_history.local_run_cache_key(run_key), params=params, hashes=hashes
+        )
         if isinstance(local, RowFound):
             row = local
         elif local is None and not matching_lock:
             # Only a key with no local row filed reads the remote: a filed row that cannot
             # restore the stage leaves it to run, for the reason the lock gave.
-            remote = observer.remote_row(stage, run_key)
+            remote = observer.remote_row(stage, run_key, params=params, hashes=hashes)
             if isinstance(remote, RowFound):
                 row = remote
             elif remote is not None and remote.kind != "no_row":

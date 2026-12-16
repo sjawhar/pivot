@@ -5,27 +5,17 @@ import functools
 import pathlib
 from typing import TYPE_CHECKING, NamedTuple
 
-from pivot import exceptions, parameters, project, reads, registry, skip, types
+from pivot import exceptions, project, registry, types
 from pivot.executor import worker
 from pivot.storage import cache, listing, lock, path_forms, state, track
 from pivot.storage import store as store_mod
-from pivot.types import (
-    ArtifactIdentity,
-    FileHashEntry,
-    HashInfo,
-    LockData,
-    UnavailableReads,
-    identity_from_key,
-)
+from pivot.types import ArtifactIdentity, FileHashEntry, HashInfo, LockData, identity_from_key
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterable, Mapping
     from pathlib import Path
 
     import pygtrie
-
-    from pivot.remote import run_cache
-    from pivot.storage import ownership
 
 OUTPUTS_MISSING_REASON = "Outputs missing from cache"
 """Reason for a stage whose lock is current but whose cacheable outputs are absent locally.
@@ -34,25 +24,6 @@ It is never used when the only unavailable outputs are metrics, which are not ca
 explanation's ``recovery`` is ``Recovery.PULL_OUTPUTS`` only when ``pivot pull`` restores every
 output the stage lacks (``skip.decide``): beside an edited metric, the stage still runs.
 """
-
-
-def _unavailable_outputs_reason(
-    store: store_mod.WorkspaceStore, unavailable: list[types.ArtifactRef]
-) -> str:
-    """Say why a stage whose lock is current must still run to regenerate ``unavailable``."""
-    if any(ref.tag is not types.ArtifactTag.METRIC for ref in unavailable):
-        return OUTPUTS_MISSING_REASON
-    changed = list[str]()
-    missing = list[str]()
-    for ref in unavailable:
-        key = types.identity_key(ref.identity)
-        (changed if store.resolve_display_path(ref).exists() else missing).append(key)
-    reasons = list[str]()
-    if changed:
-        reasons.append(f"Metric output changed: {', '.join(changed)}")
-    if missing:
-        reasons.append(f"Metric output missing: {', '.join(missing)}")
-    return "; ".join(reasons)
 
 
 def read_locks(
@@ -118,42 +89,6 @@ producer it resolved from a row (``WalkListing``); None for a producer no row re
 listing is read as without the walk."""
 
 
-def _current_stage_lock(stage_name: str, state_dir: pathlib.Path) -> lock.StageLock:
-    """A ``StageLock`` on the stages directory of the stage's current lock in ``state_dir`` or
-    the project's other state directory (``lock.current_stages_dir``), for a caller that read
-    the lock already: its ``path``, listings and restart proof are those of that lock."""
-    return lock.StageLock(
-        stage_name, lock.current_stages_dir(lock.get_stages_dir(state_dir), stage_name)
-    )
-
-
-def producer_output_hashes(
-    locks: Mapping[str, LockData | None],
-    deps: Iterable[types.ArtifactRef],
-    stages_dirs: Mapping[str, pathlib.Path],
-    cache_dir: pathlib.Path | None,
-    unreadable: dict[ArtifactIdentity, str] | None = None,
-) -> dict[ArtifactIdentity, HashInfo]:
-    """Merge the locked output hashes of already-read producer locks (by stage name)
-    (``merged_output_hashes``), with the hash of each dependency in ``deps`` on one file of a
-    directory output (``listed_file_hashes``)."""
-    hashes = merged_output_hashes(locks.values())
-    hashes.update(listed_file_hashes(hashes, locks, deps, stages_dirs, cache_dir, unreadable))
-    return hashes
-
-
-def merged_output_hashes(
-    locks: Iterable[LockData | None],
-) -> dict[ArtifactIdentity, HashInfo]:
-    """The output hashes of each of ``locks`` (None: a stage that has not run), merged: each
-    identity names its own stage, so no two locks hold one."""
-    hashes = dict[ArtifactIdentity, HashInfo]()
-    for lock_data in locks:
-        if lock_data is not None:
-            hashes.update(lock_data["output_hashes"])
-    return hashes
-
-
 def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can come from
     outputs: Mapping[ArtifactIdentity, HashInfo],
     locks: Mapping[str, LockData | None],
@@ -166,8 +101,8 @@ def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can com
     read: ReadListings | None = None,
 ) -> dict[ArtifactIdentity, HashInfo]:
     """The hash of each dependency in ``deps`` on one file of a directory output, by the
-    directory's record in ``outputs`` (its producer's lock in ``locks``, merged by
-    ``merged_output_hashes``).
+    directory's record in ``outputs``, its producer's decided result
+    (``decision_inputs.Producers``), whose lock, if one gave it, ``locks`` holds by stage.
 
     The file's hash is in the directory's listing: for a producer whose lock the walk
     synthesized from a row, from ``resolved`` (``WalkListing``): the walk's listing, else the
@@ -459,9 +394,9 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
     file_hash_entries: list[FileHashEntry] | None,
     hashed_dirs: dict[str, listing.HashedDirectory] | None,
 ) -> DependencyHashes:
-    """The hash of each of a stage's dependencies, as its explanation takes them
-    (``WorkspaceObserver``) and the run-cache walk keys its row by them
-    (``status.walk_run_cache``): ``known``'s for a dependency it holds, the disk's for every
+    """The hash of each of a stage's dependencies, as a stage's decision takes them
+    (``decision_inputs.Observer``), in the run and in the prediction walk: ``known``'s for a
+    dependency it holds, the disk's for every
     other (``worker.hash_dependencies``, with ``state_db``), and, for one
     missing on disk, the ``.pvt`` hash of the tracked file of ``tracked_files`` that tracks it,
     else, with ``allow_missing``, the hash ``recorded`` (the stage's lock, None for none) holds.
@@ -555,180 +490,3 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
                 dep_hashes[ref.identity] = tracked_hash
         missing_deps = unresolved
     return DependencyHashes(dep_hashes, missing_deps, unreadable_deps)
-
-
-class WorkspaceObserver:
-    """Observe one stage's workspace, lock and run-cache rows without restoring anything."""
-
-    def __init__(  # noqa: PLR0913 - the sources of workspace and producer observations
-        self,
-        store: store_mod.WorkspaceStore,
-        state_db: state.StateDB | None,
-        *,
-        state_dir: pathlib.Path,
-        project_root: pathlib.Path,
-        known: Mapping[ArtifactIdentity, HashInfo] | None = None,
-        lock_known: Mapping[ArtifactIdentity, HashInfo | None] | None = None,
-        allow_missing: bool = False,
-        tracked_files: dict[str, track.PvtData] | None = None,
-        tracked_trie: pygtrie.Trie[str] | None = None,
-        file_hash_entries: list[FileHashEntry] | None = None,
-        unreadable_listings: Mapping[ArtifactIdentity, str] | None = None,
-        restored: RestoredTracked | None = None,
-        read_remote: Callable[[skip.DecisionStage, str], skip.RowFound | run_cache.RowMiss | None]
-        | None = None,
-        claims: ownership.StageClaims | None = None,
-        hashed_dirs: dict[str, listing.HashedDirectory] | None = None,
-    ) -> None:
-        self.store: store_mod.WorkspaceStore = store
-        self.state_db: state.StateDB | None = state_db
-        self.state_dir: pathlib.Path = state_dir
-        self.project_root: pathlib.Path = project_root
-        self.known: Mapping[ArtifactIdentity, HashInfo] = known if known is not None else {}
-        self.lock_known: Mapping[ArtifactIdentity, HashInfo | None] = (
-            lock_known if lock_known is not None else {}
-        )
-        self.allow_missing: bool = allow_missing
-        self.tracked_files: dict[str, track.PvtData] | None = tracked_files
-        self.tracked_trie: pygtrie.Trie[str] | None = tracked_trie
-        self.file_hash_entries: list[FileHashEntry] | None = file_hash_entries
-        self.unreadable_listings: Mapping[ArtifactIdentity, str] | None = unreadable_listings
-        self.restored: RestoredTracked | None = restored
-        self.read_remote: (
-            Callable[[skip.DecisionStage, str], skip.RowFound | run_cache.RowMiss | None] | None
-        ) = read_remote
-        self.claims: ownership.StageClaims | None = claims
-        # Receives each directory dependency hashed from the disk, by hash, with its listing
-        self.hashed_dirs: dict[str, listing.HashedDirectory] | None = hashed_dirs
-        self._dep_hashes: dict[ArtifactIdentity, HashInfo] = {}
-
-    def dependency_hashes(
-        self, stage: skip.DecisionStage, lock_data: LockData | None, *, waiting: bool
-    ) -> DependencyHashes:
-        recorded = lock_data["dep_hashes"] if lock_data is not None else None
-        known = dict(self.known)
-        deps = stage.deps
-        if waiting:
-            # A producer with no lock still owns its dependency: its consumer waits rather
-            # than diagnosing a missing workspace file or guessing a run key.
-            deps = {
-                name: ref for name, ref in stage.deps.items() if ref.identity not in self.lock_known
-            }
-            for identity, hash_info in self.lock_known.items():
-                known.pop(identity, None)
-                if hash_info is not None:
-                    known[identity] = hash_info
-        hashed = dependency_hashes(
-            deps,
-            self.store,
-            self.state_db,
-            known=known,
-            recorded=recorded,
-            allow_missing=self.allow_missing,
-            tracked_files=self.tracked_files,
-            tracked_trie=self.tracked_trie,
-            restored=self.restored,
-            file_hash_entries=self.file_hash_entries,
-            hashed_dirs=self.hashed_dirs,
-        )
-        hashes = hashed.hashes
-        if waiting:
-            hashes.update(
-                (ref.identity, known[ref.identity])
-                for ref in stage.deps.values()
-                if ref.identity in self.lock_known and ref.identity in known
-            )
-        self._dep_hashes = hashes
-        missing = hashed.missing
-        if missing and self.unreadable_listings:
-            unreadable_by_key = {
-                types.identity_key(identity): problem
-                for identity, problem in self.unreadable_listings.items()
-            }
-            missing = [
-                f"{key} ({unreadable_by_key[key]})" if key in unreadable_by_key else key
-                for key in missing
-            ]
-        return DependencyHashes(hashes, missing, hashed.unreadable)
-
-    def restart_refusal(
-        self, name: str, outs: Sequence[types.ArtifactRef], lock_data: LockData
-    ) -> str | None:
-        return lock.current_lock_restart_reason(
-            lock.get_stages_dir(self.state_dir), name, outs, lock_data
-        )
-
-    def unavailable_reads(self, lock_data: LockData) -> UnavailableReads | None:
-        return reads.lock_unavailable(lock_data, self.store.cache_dir)
-
-    def outputs(self, stage: skip.DecisionStage, lock_data: LockData) -> worker.OutputRestoreResult:
-        listing_lock = (
-            _current_stage_lock(stage.name, self.state_dir)
-            if "older_format" not in lock_data
-            and any(types.is_dir_hash(record) for record in lock_data["output_hashes"].values())
-            else None
-        )
-        return worker.restore_outputs_to_hashes(
-            self.store,
-            stage.outs,
-            lock_data["output_hashes"],
-            self.state_db,
-            state_dir=self.state_dir,
-            listing_lock=listing_lock,
-            restore=False,
-            report_changes=True,
-            file_hash_entries=self.file_hash_entries,
-            recorded_by=listing.LOCK_OR_PVT_RECORDS,
-        )
-
-    def unavailable_outputs_reason(self, unavailable: list[types.ArtifactRef]) -> str:
-        return _unavailable_outputs_reason(self.store, unavailable)
-
-    def local_row(
-        self, stage: skip.DecisionStage, input_hash: str
-    ) -> skip.RowFound | skip.LocalRow | None:
-        entry = worker.run_cache_row(self.state_db, stage.name, input_hash)
-        if entry is None:
-            return None
-        checked = worker.try_skip_via_run_cache(
-            entry,
-            stage.outs,
-            self.store,
-            self.state_db,
-            state_dir=self.state_dir,
-            claims=self.claims,
-            restore=False,
-        )
-        if checked is None:
-            return skip.LocalRow.UNUSABLE
-        entries = checked["file_hash_entries"]
-        if self.file_hash_entries is not None:
-            self.file_hash_entries.extend(entries)
-        return skip.RowFound(
-            source="local",
-            entry=entry,
-            output_hashes=checked["output_hashes"],
-            reads=checked["reads"],
-            lock_data=worker.restored_lock_data(
-                stage.fingerprint,
-                parameters.get_effective_params(stage.params_instance, stage.name, stage.overrides),
-                {
-                    types.identity_key(identity): hash_info
-                    for identity, hash_info in self._dep_hashes.items()
-                },
-                checked["output_hashes"],
-                checked["reads"],
-                stage.outs,
-                self.store,
-                self.project_root,
-                instance_of=stage.instance_of,
-            ),
-            file_hash_entries=entries,
-            hit=None,
-            fetched=[],
-        )
-
-    def remote_row(
-        self, stage: skip.DecisionStage, run_key: str
-    ) -> skip.RowFound | run_cache.RowMiss | None:
-        return self.read_remote(stage, run_key) if self.read_remote is not None else None

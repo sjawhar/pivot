@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import fcntl
 import functools
 import logging
@@ -13,7 +14,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, TypedDict, T
 
 import yaml
 
-from pivot import config, exceptions, gc_guard, project
+from pivot import config, exceptions, gc_guard, project, types
 from pivot.storage import cache, listing, mounts, regular_file
 
 logger = logging.getLogger(__name__)
@@ -21,7 +22,7 @@ logger = logging.getLogger(__name__)
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
-    from pivot.types import HashInfo
+    from pivot.storage import state
 
 # Use union types to avoid type: ignore on fallback assignment
 _Loader: type[yaml.SafeLoader] | type[yaml.CSafeLoader]
@@ -358,6 +359,49 @@ def present_kind(path: pathlib.Path) -> Literal["file", "directory"] | None:
     if stat.S_ISDIR(mode):
         return "directory"
     return None
+
+
+UNREADABLE_ERRORS = (OSError, exceptions.UnreadableLinkError)
+"""What a read of a path that is there raises where it cannot be read, once ``FileNotFoundError``
+(nothing is there) is caught first: a dependency is then unreadable
+(``worker.hash_dependencies``), and a tracked path is left to the stages that read it
+(``hash_tracked``)."""
+
+
+def hash_tracked(
+    path: pathlib.Path,
+    state_db: state.StateDB | None,
+    *,
+    cache_dir: pathlib.Path,
+    pending: list[tuple[pathlib.Path, os.stat_result, str]],
+) -> types.HashAndBit:
+    """The hash and executable bit of the tracked path ``path``, which the run's pre-flight
+    (``executor.core.verify_tracked_files``) and `pivot status` compare with its ``.pvt``,
+    hashed as an output is. A path is missing unless a regular file or a directory stands
+    there, symlinks followed (``present_kind``), so a FIFO or a socket is never opened.
+
+    Raises:
+        FileNotFoundError: ``path`` is missing, or went while it was hashed.
+        OSError, exceptions.UnreadableLinkError: ``UNREADABLE_ERRORS``: ``path``, or a member of
+            it, cannot be read, which makes a stage that reads it ``cannot_run``
+            (``worker.hash_dependencies``) and nothing else.
+    """
+    kind = present_kind(path)
+    if kind is None:
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
+    if kind == "directory":
+        record = cache.hash_directory(path, state_db, cache_dir=cache_dir, pending=pending)[
+            "record"
+        ]
+    else:
+        record = cache.hash_file_record(path, state_db, pending=pending)
+    return types.hash_and_bit(record)
+
+
+def unreadable_tracked(data_path: str, error: OSError | exceptions.UnreadableLinkError) -> str:
+    """The warning that names the tracked path ``data_path``, which cannot be read (``error``,
+    one of ``UNREADABLE_ERRORS``)."""
+    return f"Tracked file '{data_path}' cannot be read: {exceptions.describe_error(error)}"
 
 
 def occupant(path: pathlib.Path) -> str | None:
@@ -997,7 +1041,7 @@ def discover_import_pvt_files(
     return discover_pvt_files(root, skip=other_or_skipped)
 
 
-def pvt_to_hash_info(pvt_data: PvtData) -> HashInfo:
+def pvt_to_hash_info(pvt_data: PvtData) -> types.HashInfo:
     """Convert PvtData to HashInfo format for cache operations. A file .pvt written before Pivot
     recorded the executable bit reads as not executable."""
     from pivot.types import DirHash, FileHash

@@ -85,6 +85,7 @@ if TYPE_CHECKING:
 
     from _typeshed import SupportsWrite
 
+    from pivot import decision_inputs
     from pivot.engine import types as engine_types
     from pivot.registry import RegistryStageInfo
 
@@ -4080,7 +4081,7 @@ type PickleTrials = dict[_stdlib_types.ModuleType, bool]
 
 def prepare_worker_info(
     stage_info: RegistryStageInfo,
-    pipeline: registry.PipelineLike,
+    code: decision_inputs.StageCode,
     overrides: parameters.ParamsOverrides,
     run_id: str,
     force: bool,
@@ -4089,7 +4090,9 @@ def prepare_worker_info(
     default_state_dir: pathlib.Path,
     store_spec: store_mod.StoreSpec,
 ) -> worker.WorkerStageInfo:
-    """Prepare stage info for pickling to worker process.
+    """Prepare stage info for pickling to worker process, from the stage's registry entry and the
+    code its decision compared (``decision_inputs.stage_code``), so the worker runs the stage the
+    coordinator decided.
 
     Uses stage's state_dir if set, otherwise falls back to default_state_dir. The worker receives
     this process's state resolution, so it reads every state file where the coordinator does.
@@ -4098,16 +4101,9 @@ def prepare_worker_info(
     """
     state_dir = registry.get_stage_state_dir(stage_info, default_state_dir)
     state_dir_mod.make_state_dir(state_dir)
-
-    # The fingerprint is computed first: it sets `unsafe_fingerprint` and `read_submodules`.
-    stage_fingerprint = pipeline.ensure_fingerprint(stage_info["name"])
-    sources_token, sources = loaded_source.stage_records(
-        stage_fingerprint,
-        stage_info["source_evidence"].records if "source_evidence" in stage_info else None,
-    )
     info = worker.WorkerStageInfo(
         func=stage_info["func"],
-        fingerprint=stage_fingerprint,
+        fingerprint=code.manifest,
         deps=stage_info["deps"],
         outs=stage_info["outs"],
         store_spec=store_spec,
@@ -4126,25 +4122,13 @@ def prepare_worker_info(
         collection_params=stage_info["collection_params"],
         unsafe_fingerprint=stage_info["unsafe_fingerprint"],
         no_fingerprint=stage_info["no_fingerprint"],
-        declared_code_files=(
-            tuple(
-                str(code_file.spelled.absolute())
-                for code_file in registry.code_files(
-                    stage_info["func"],
-                    stage_info["code_deps"],
-                    project_root,
-                    stage_info["name"],
-                )
-            )
-            if stage_info["no_fingerprint"]
-            else ()
-        ),
-        loaded_sources_token=sources_token,
+        declared_code_files=code.declared_code_files,
+        loaded_sources_token=code.sources_token,
     )
     # Carry the stage's projected records when their token differs from the initializer's token
     # (`loaded_source.stage_records`).
-    if sources is not None:
-        info["loaded_sources"] = sources
+    if code.sources is not None:
+        info["loaded_sources"] = code.sources
     if "instance_of" in stage_info:
         info["instance_of"] = stage_info["instance_of"]
     return info
@@ -4279,11 +4263,11 @@ def verify_tracked_files(  # noqa: PLR0913 - the run's options for its pre-fligh
 
     Shared: it finds the tracked files (``track.discover_pvt_files``), refuses with
     ``checkout_missing`` a restore over a control path, opens the state database to read, and
-    hashes each present tracked path as `pivot status` does (``worker.hash_tracked``). A path
+    hashes each present tracked path as `pivot status` does (``track.hash_tracked``). A path
     is missing unless a regular file or a directory stands there, symlinks followed
     (``track.present_kind``). With ``warn``, it warns where a present path's content or
     executable bit changed since it was tracked, and where it, or a member of it, cannot be
-    read (``worker.unreadable_tracked``); neither stops it: a stage that reads an unreadable
+    read (``track.unreadable_tracked``); neither stops it: a stage that reads an unreadable
     path is ``cannot_run``. With ``checkout_missing`` it plans the restore of the missing ones,
     reading only (``_planned_restores``). Only with ``writes``: the discovery records its walk
     (``track.discover_pvt_files_and_update_memo``), and after the plan the project registers in
@@ -4368,15 +4352,15 @@ def verify_tracked_files(  # noqa: PLR0913 - the run's options for its pre-fligh
     with state_mod.open_readonly(state_dir, create=False) as state_db:
         for data_path, track_data in tracked_files.items():
             try:
-                current = worker.hash_tracked(
+                current = track.hash_tracked(
                     pathlib.Path(data_path), state_db, cache_dir=cache_dir, pending=pending
                 )
             except FileNotFoundError:
                 missing.append(data_path)
                 continue
-            except worker.UNREADABLE_ERRORS as error:
+            except track.UNREADABLE_ERRORS as error:
                 if warn:
-                    logger.warning(worker.unreadable_tracked(data_path, error))
+                    logger.warning(track.unreadable_tracked(data_path, error))
                 continue
             # A .pvt without the bit reads as not executable (``track.pvt_to_hash_info``)
             if warn and current != types.hash_and_bit(track.pvt_to_hash_info(track_data)):
@@ -4395,7 +4379,11 @@ def verify_tracked_files(  # noqa: PLR0913 - the run's options for its pre-fligh
     if checkout_missing and missing:
         tolerate = tolerate_missing if tolerate_failed_restore is None else tolerate_failed_restore
         found = _planned_restores(
-            tracked_files, missing, state_dir=state_dir, tolerate_failed_restore=tolerate
+            tracked_files,
+            missing,
+            project_root=project_root,
+            state_dir=state_dir,
+            tolerate_failed_restore=tolerate,
         )
         if writes:
             found = _restored(found, project_root, cache_root, state_dir, pending, tolerate)
@@ -4522,6 +4510,7 @@ def _planned_restores(
     tracked_files: Mapping[str, track.PvtData],
     found: list[str],
     *,
+    project_root: pathlib.Path,
     state_dir: pathlib.Path,
     tolerate_failed_restore: bool,
 ) -> MissingTrackedFiles:
@@ -4543,7 +4532,7 @@ def _planned_restores(
     """
     cache_root = config.locate_cache_dir()
     checkout_modes = config.get_checkout_mode_order()
-    links_refused = naming.register_refuses_links(cache_root)
+    links_refused = naming.register_refuses_links(cache_root, project_root, state_dir)
     missing = list[str]()
     failed = set[str]()
     restorable = dict[str, track.PvtData]()

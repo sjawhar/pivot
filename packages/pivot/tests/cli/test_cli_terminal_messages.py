@@ -21,6 +21,7 @@ import rich.console
 from pivot import (
     cli,
     compose,
+    decision_inputs,
     discovery,
     display,
     exceptions,
@@ -876,7 +877,9 @@ def test_terminal_failed_explanation_keeps_warning_and_reason_layout(
     fixture = _helper_fixture()
     error = exceptions.TrackedFileMissingError([cases.FRAGMENT])
     with caplog.at_level(logging.WARNING, logger="pivot.status"):
-        explanation = status._failed_explanation(cases.FRAGMENT, error)
+        explanation = status._failed_explanation(
+            cases.FRAGMENT, decision_inputs.failed_decision(cases.FRAGMENT, error, None), error
+        )
     record = caplog.records[-1]
     assert logging.Formatter("%(message)s").format(record) == (
         "Failed to get explanation for " + cases.FRAGMENT + ": " + fixture["raw"]
@@ -890,7 +893,7 @@ def test_terminal_failed_explanation_keeps_warning_and_reason_layout(
         stage_name=cases.FRAGMENT,
         will_run=True,
         is_forced=False,
-        reason="Error: " + fixture["raw"],
+        reason=fixture["raw"],
         code_changes=[],
         param_changes=[],
         dep_changes=[],
@@ -906,7 +909,7 @@ def test_terminal_failed_explanation_keeps_warning_and_reason_layout(
     assert output.getvalue() == (
         "\nStage: "
         + cases.VISIBLE_FRAGMENT
-        + "\n  Status: WILL FAIL\n  Reason: Error: "
+        + "\n  Status: WILL FAIL\n  Reason: "
         + fixture["terminal"]
         + "\n"
     )
@@ -946,7 +949,7 @@ def test_terminal_pull_failed_explanation_keeps_nested_layout(
     fixture = _helper_fixture()
     assert result.status == 0, result
     assert result.stdout.endswith(
-        ("  demo/read: Error: Unexpected ValueError: " + fixture["terminal"] + "\n").encode()
+        ("  demo/read: Unexpected ValueError: " + fixture["terminal"] + "\n").encode()
     ), result
     assert (
         "Failed to get explanation for demo/read: Unexpected ValueError: " + fixture["terminal"]

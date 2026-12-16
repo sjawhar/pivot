@@ -312,7 +312,7 @@ def test_stage_fingerprint_is_the_manifest_a_run_records(
 
     found = api.stage_fingerprint("api/use", info)
 
-    assert found == registry._compute_fingerprint("api/use", info)
+    assert found == registry.compute_fingerprint("api/use", info)
     assert found.unsafe is False
     loader_keys = {
         key: value
@@ -1204,6 +1204,13 @@ _CALLS_HELPER = (
     "import {module}\nfrom pivot import stage\n\n"
     + "@stage\ndef value() -> str:\n    return {module}.helper()\n"
 )
+_VALUE_CONSTANT = "VALUE = 'old'\n"
+_READS_CONSTANT = (
+    "import {module}\nfrom pivot import stage\n\n"
+    + "@stage\ndef value() -> str:\n    return {module}.VALUE\n"
+)
+"""A stage that reads a module's constant, which its manifest names: the stage calls no code of
+that module."""
 _FIRST_CALL_MODULES = [
     pytest.param("project", "first_call_local", _VALUE_STAGE, _IMPORTS_VALUE, id="local_stage"),
     pytest.param(
@@ -1374,31 +1381,144 @@ with Pipeline("held") as pipeline:
 """`held/cut`, mapped over `held/plan`'s files, calls ``globals()``, so fingerprinting it
 raises; `held/value` comes from the module `beside_broken` outside the project."""
 
+_BESIDE_A_BROKEN_PLAIN_STAGE = """\
+from beside_broken import value
+from pivot import Pipeline, stage
 
+
+@stage
+def plan() -> str:
+    return "a"
+
+
+@stage
+def cut(entry: str) -> str:
+    return entry + str(len(globals()))
+
+
+with Pipeline("held") as pipeline:
+    cut(plan())
+    value()
+"""
+"""`held/cut`, a plain stage reading `held/plan`'s output, calls ``globals()``, so
+fingerprinting it raises; `held/value` comes from the module `beside_broken` outside the
+project."""
+
+
+def _helper_template_info(pipeline: api.PipelineLike, name: str) -> registry.RegistryStageInfo:
+    return pipeline.get_template(name)["info"]
+
+
+def _helper_stage_info(pipeline: api.PipelineLike, name: str) -> registry.RegistryStageInfo:
+    return pipeline.get_stage(name)
+
+
+@pytest.mark.parametrize(
+    ("pipeline_text", "info_of"),
+    [
+        pytest.param(_BESIDE_A_BROKEN_MAPPED_STAGE, _helper_template_info, id="mapped"),
+        pytest.param(_BESIDE_A_BROKEN_PLAIN_STAGE, _helper_stage_info, id="plain"),
+    ],
+)
 def test_a_stage_whose_fingerprint_raises_leaves_every_other_stage_held_to_its_source(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline_text: str,
+    info_of: collections.abc.Callable[[api.PipelineLike, str], registry.RegistryStageInfo],
 ) -> None:
     """A decided stage whose fingerprinting raises holds no file to check, and every other
     decided stage still does: `held/value`'s module, edited after the load, is refused, naming
-    its file, beside the mapped stage `held/cut` whose fingerprint raises."""
+    its file, beside the stage `held/cut` whose fingerprint raises, a mapped stage or a plain
+    one."""
     root, changed = _first_call_project(
         tmp_path, "external", "beside_broken", _VALUE_STAGE, _IMPORTS_VALUE
     )
-    (root / "pipeline.py").write_text(_BESIDE_A_BROKEN_MAPPED_STAGE)
+    (root / "pipeline.py").write_text(pipeline_text)
     _importable(monkeypatch, changed)
     with api.project_scope(root):
         pipeline = _load_decision_pipeline(root)
         with pytest.raises(pivot_exceptions.PivotError, match="globals"):
-            api.stage_fingerprint("held/cut", pipeline.get_template("held/cut")["info"])
+            api.stage_fingerprint("held/cut", info_of(pipeline, "held/cut"))
         changed.write_text(_VALUE_STAGE.replace("'old'", "'new body'"))
         with pytest.raises(pivot_exceptions.PipelineConfigError) as refused:
             _decisions(pipeline)
     _assert_reload_refusal(str(refused.value), changed)
 
 
+_BROKEN_BETWEEN = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def first() -> str:
+    return "first"
+
+
+@stage
+def broken(first: str) -> str:
+    return first + str(len(globals()))
+
+
+@stage
+def below(broken: str) -> str:
+    return broken
+
+
+@stage
+def apart() -> str:
+    return "apart"
+
+
+with Pipeline("p") as pipeline:
+    below(broken=broken(first=first()))
+    apart()
+"""
+"""`p/broken` reads ``globals()``, which fingerprinting refuses; `p/first` is above it,
+`p/below` reads its output and `p/apart` reads nothing."""
+
+
+def test_stage_decisions_and_status_name_a_stage_whose_fingerprint_raises_where_the_run_refuses(
+    tmp_path: pathlib.Path,
+) -> None:
+    """`pivot repro` refuses before any stage with `p/broken`'s fingerprint error. Neither
+    `stage_decisions` nor `pivot status --json` refuses: each names `p/broken` cannot_run, with
+    no run key and that error as its reason, and every other stage as the decision names it:
+    `p/below` waits on `p/broken`, `p/first` and `p/apart` run."""
+    root, home = helpers.git_project(tmp_path)
+    (root / "pipeline.py").write_text(_BROKEN_BETWEEN)
+
+    ran = helpers.run_pivot(root, home, "repro")
+    shown = helpers.run_pivot(root, home, "status", "--json")
+    with api.project_scope(root):
+        rows = _decisions(_load_decision_pipeline(root))
+
+    assert ran.returncode == 1, ran.stdout + ran.stderr
+    (refusal,) = [line for line in ran.stderr.splitlines() if line.startswith("Error: ")]
+    assert not (root / ".pivot" / "stages" / "p" / "first.lock").exists(), ran.stderr
+    decided = {row["stage"]: row for row in rows}
+    assert [row["stage"] for row in rows] == ["p/first", "p/broken", "p/below", "p/apart"]
+    assert {
+        name: (row["outcome"], row["run_key"] is None, row["waits_on"])
+        for name, row in decided.items()
+    } == {
+        "p/first": ("run", False, []),
+        "p/broken": ("cannot_run", True, []),
+        "p/below": ("waits", True, ["p/broken"]),
+        "p/apart": ("run", False, []),
+    }, rows
+    assert decided["p/broken"]["reason"].splitlines()[0] == refusal.removeprefix("Error: ")
+    helpers.ok(shown)
+    statuses = {row["name"]: row for row in json.loads(shown.stdout)["stages"]}
+    assert statuses["p/broken"]["reason"] == decided["p/broken"]["reason"], statuses
+    assert {name: row["status"] for name, row in statuses.items()} == dict.fromkeys(
+        decided, "stale"
+    ), statuses
+
+
 _PRE_IMPORTED_MODULES = [
     pytest.param(_VALUE_STAGE, _IMPORTS_VALUE, id="external_stage"),
     pytest.param(_VALUE_HELPER, _CALLS_HELPER, id="external_helper"),
+    pytest.param(_VALUE_CONSTANT, _READS_CONSTANT, id="external_constant"),
 ]
 
 
@@ -1455,7 +1575,8 @@ def test_a_module_imported_before_discovery_and_edited_after_a_decision_is_refus
 
 def test_stage_decisions_names_a_current_stage_skip(tmp_path: pathlib.Path) -> None:
     root, home = _decision_project(tmp_path)
-    helpers.ok(helpers.run_pivot(root, home, "repro"))
+    seeded = helpers.run_pivot(root, home, "repro", "--jsonl")
+    helpers.ok(seeded)
     with api.project_scope(root):
         (row,) = _decisions(_load_decision_pipeline(root), ["test/value"])
     assert row == {
@@ -1463,14 +1584,15 @@ def test_stage_decisions_names_a_current_stage_skip(tmp_path: pathlib.Path) -> N
         "outcome": "skip",
         "source": "local",
         "reason": "unchanged",
-        "run_key": helpers.lock_run_key(root, "test/value"),
+        "run_key": helpers.run_keys(seeded.stdout)["test/value"],
         "waits_on": [],
     }
 
 
 def test_stage_decisions_names_a_hand_edited_output_restore(tmp_path: pathlib.Path) -> None:
     root, home = _decision_project(tmp_path)
-    helpers.ok(helpers.run_pivot(root, home, "repro"))
+    seeded = helpers.run_pivot(root, home, "repro", "--jsonl")
+    helpers.ok(seeded)
     output = root / "data/test/value.txt"
     output.unlink()
     output.write_text("hand edited")
@@ -1481,7 +1603,7 @@ def test_stage_decisions_names_a_hand_edited_output_restore(tmp_path: pathlib.Pa
         "outcome": "restore",
         "source": "local",
         "reason": "restore outputs from cache",
-        "run_key": helpers.lock_run_key(root, "test/value"),
+        "run_key": helpers.run_keys(seeded.stdout)["test/value"],
         "waits_on": [],
     }
     assert output.read_text() == "hand edited", "a prediction must not restore the output"
@@ -1498,8 +1620,9 @@ def test_stage_decisions_names_a_row_hit_run_cache(tmp_path: pathlib.Path) -> No
         names={"_helper_decision_read": "read"},
         args={"read": {"raw": "pipeline.input('input.txt')"}},
     )
-    helpers.ok(helpers.run_pivot(root, home, "repro"))
-    key = helpers.lock_run_key(root, "test/read")
+    first = helpers.run_pivot(root, home, "repro", "--jsonl")
+    helpers.ok(first)
+    key = helpers.run_keys(first.stdout)["test/read"]
     raw.write_text("b")
     helpers.ok(helpers.run_pivot(root, home, "repro"))
     raw.write_text("a")
@@ -1529,8 +1652,9 @@ def test_stage_decisions_names_a_changed_stage_run(tmp_path: pathlib.Path) -> No
         "Code changed",
         [],
     )
-    helpers.ok(helpers.run_pivot(root, home, "repro"))
-    assert row["run_key"] == helpers.lock_run_key(root, "test/value")
+    ran = helpers.run_pivot(root, home, "repro", "--jsonl")
+    helpers.ok(ran)
+    assert row["run_key"] == helpers.run_keys(ran.stdout)["test/value"]
 
 
 def test_stage_decisions_names_a_missing_dependency_cannot_run(tmp_path: pathlib.Path) -> None:

@@ -16,7 +16,7 @@ import pytest
 import xxhash
 from tests.fingerprint import source_races
 
-from pivot import api, compose, exceptions, explain, loaded_source, project, skip
+from pivot import api, compose, decision_inputs, exceptions, loaded_source, project, skip
 from pivot import registry as pivot_registry
 from pivot.executor import core, worker
 from pivot.storage import cache, state
@@ -600,9 +600,10 @@ def test_file_hash_run_history_survives_retirement(
 def _helper_lifetime_worker_info(
     root: pathlib.Path, pipeline: compose.Pipeline
 ) -> worker.WorkerStageInfo:
+    stage_info = pipeline.get_stage("row23/stage")
     info = core.prepare_worker_info(
-        pipeline.get_stage("row23/stage"),
-        pipeline,
+        stage_info,
+        decision_inputs.stage_code(pipeline, stage_info, root),
         overrides={},
         run_id="retirement",
         force=False,
@@ -633,8 +634,9 @@ class _RunCacheReads:
         if event == "call" and frame.f_code is state.StateDB.lookup_run_cache.__code__:
             self.local += 1
 
-    def read_remote(self, _stage: skip.DecisionStage, key: str) -> None:
+    def read_remote(self, _stage: skip.DecisionStage, key: str) -> tuple[None, list[str]]:
         self.remote.append(key)
+        return None, []
 
 
 def _helper_lifetime_worker_tiers(
@@ -666,12 +668,12 @@ def _helper_lifetime_worker_tiers(
                 skip.decide,
                 request,
                 None,
-                explain.WorkspaceObserver(
+                decision_inputs.Observer(
                     store,
                     db,
                     state_dir=root / ".pivot",
                     project_root=root,
-                    read_remote=reads.read_remote,
+                    remote=reads.read_remote,
                 ),
                 force=False,
             ),

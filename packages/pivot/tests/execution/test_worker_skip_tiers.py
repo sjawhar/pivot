@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from pivot import explain, run_history, skip, types
+from pivot import decision_inputs, run_history, skip, types
 from pivot.executor import worker
 from pivot.storage import cache, listing, lock, ownership, state
 from pivot.storage import store as store_mod
@@ -61,7 +61,7 @@ def _restore(
     outs: list[types.ArtifactRef],
     hashes: dict[types.ArtifactIdentity, HashInfo],
     state_db: state.StateDB,
-) -> worker.OutputRestoreResult:
+) -> skip.OutputRestoreResult:
     return worker.restore_outputs_to_hashes(store, outs, hashes, state_db, report_changes=True)
 
 
@@ -85,7 +85,7 @@ def test_restore_reports_matching_outputs_available_without_writing(
 
     result = _restore(store, [ref], {ref.identity: file_hash}, state_db)
 
-    assert result == worker.OutputRestoreResult(
+    assert result == skip.OutputRestoreResult(
         available=True,
         outputs_restored=False,
         unavailable=[],
@@ -103,7 +103,7 @@ def test_restore_verifies_directory_output(project: pathlib.Path, state_db: stat
 
     result = _restore(store, [ref], {ref.identity: output_hash}, state_db)
 
-    assert result == worker.OutputRestoreResult(
+    assert result == skip.OutputRestoreResult(
         available=True,
         outputs_restored=False,
         unavailable=[],
@@ -148,7 +148,7 @@ def test_restore_uses_committed_listing_when_its_cache_object_is_missing(
         report_changes=True,
     )
 
-    assert result == worker.OutputRestoreResult(
+    assert result == skip.OutputRestoreResult(
         available=True,
         outputs_restored=True,
         unavailable=[],
@@ -168,7 +168,7 @@ def test_restore_brings_back_deleted_output_from_cache(
 
     result = _restore(store, [ref], {ref.identity: file_hash}, state_db)
 
-    assert result == worker.OutputRestoreResult(
+    assert result == skip.OutputRestoreResult(
         available=True,
         outputs_restored=True,
         unavailable=[],
@@ -188,7 +188,7 @@ def test_restore_reports_output_without_recorded_hash_unavailable(
 
     result = _restore(store, [unrecorded, recorded], {recorded.identity: file_hash}, state_db)
 
-    assert result == worker.OutputRestoreResult(
+    assert result == skip.OutputRestoreResult(
         available=False,
         outputs_restored=False,
         unavailable=[unrecorded],
@@ -211,7 +211,7 @@ def test_restore_reports_output_missing_from_cache_unavailable(
         store, [ref], {ref.identity: FileHash(hash=file_hash, isexec=False)}, state_db
     )
 
-    assert result == worker.OutputRestoreResult(
+    assert result == skip.OutputRestoreResult(
         available=False,
         outputs_restored=False,
         unavailable=[ref],
@@ -236,7 +236,7 @@ def test_restore_reports_failed_restore_unavailable(
 
     result = _restore(store, [ref], {ref.identity: file_hash}, state_db)
 
-    assert result == worker.OutputRestoreResult(
+    assert result == skip.OutputRestoreResult(
         available=False,
         outputs_restored=False,
         unavailable=[ref],
@@ -248,7 +248,8 @@ def test_restore_reports_failed_restore_unavailable(
 def test_check_lists_every_unavailable_output_and_writes_nothing(
     project: pathlib.Path, state_db: state.StateDB
 ) -> None:
-    """``pivot status`` (explain.py) checks with restore=False and names every unavailable output.
+    """``pivot status`` (the decision's observer) checks with restore=False and names every
+    unavailable output.
 
     A cached output counts as available without being restored, and the check names it as one
     a restore would write; a restore stops at the first unavailable output instead.
@@ -274,14 +275,14 @@ def test_check_lists_every_unavailable_output_and_writes_nothing(
     )
     restored = _restore(store, outs, hashes, state_db)
 
-    assert checked == worker.OutputRestoreResult(
+    assert checked == skip.OutputRestoreResult(
         available=False,
         outputs_restored=False,
         unavailable=[unrecorded, uncached],
         empty_dirs_unrecorded=[],
         to_restore=[restorable],
     )
-    assert restored == worker.OutputRestoreResult(
+    assert restored == skip.OutputRestoreResult(
         available=False,
         outputs_restored=False,
         unavailable=[unrecorded],
@@ -312,7 +313,7 @@ def test_restore_keeps_checking_outputs_after_restoring_one(
         state_db,
     )
 
-    assert result == worker.OutputRestoreResult(
+    assert result == skip.OutputRestoreResult(
         available=False,
         outputs_restored=True,
         unavailable=[uncached],
@@ -362,7 +363,7 @@ def test_old_lock_without_empty_dirs_makes_the_stage_run_instead_of_stripping_th
         store, [ref], {ref.identity: old_record}, state_db, restore=restore, report_changes=True
     )
 
-    assert result == worker.OutputRestoreResult(
+    assert result == skip.OutputRestoreResult(
         available=False,
         outputs_restored=False,
         unavailable=[],
@@ -384,7 +385,7 @@ def test_old_lock_still_restores_a_directory_whose_files_changed(
 
     result = _restore(store, [ref], {ref.identity: old_record}, state_db)
 
-    assert result == worker.OutputRestoreResult(
+    assert result == skip.OutputRestoreResult(
         available=True,
         outputs_restored=True,
         unavailable=[],
@@ -517,7 +518,7 @@ def test_run_cache_key_marks_metric_outputs_uncacheable(
             instance_of=None,
         ),
         None,
-        explain.WorkspaceObserver(
+        decision_inputs.Observer(
             helpers.workspace_store(project, {"raw": "raw.txt"}),
             None,
             state_dir=project / ".pivot",
@@ -592,7 +593,7 @@ def test_a_marked_lock_never_restores_from_the_run_cache(
             instance_of=None,
         ),
         lock_data,
-        explain.WorkspaceObserver(
+        decision_inputs.Observer(
             store, state_db, state_dir=project / ".pivot", project_root=project
         ),
         force=False,

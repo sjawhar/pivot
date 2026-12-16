@@ -25,6 +25,7 @@ import anyio.to_thread
 
 from pivot import (
     config,
+    decision_inputs,
     display,
     exceptions,
     expansion,
@@ -276,6 +277,13 @@ class _RunScope:
     )
     # The read-only StateDB of each state directory the settles read, opened once for the run
     read_dbs: settle.ReadStateDBs = field(default_factory=settle.ReadStateDBs)
+    # Each finished stage's decided result, which the settles of the stages that read its outputs
+    # take their dependency hashes from (``decided_results``)
+    producers: decision_inputs.Producers | None = None
+    # A settle's step fingerprints its stage on the settle's thread when the start did not (an
+    # instance a mapped stage added): one at a time, as the registry entry and the fingerprint's
+    # caches are filled by one thread at a time everywhere else
+    fingerprinting: threading.Lock = field(default_factory=threading.Lock)
     # The output queue and shutdown event of the drain the run's pool start started, if one did
     drain: tuple[mp.Queue[OutputMessage], threading.Event] | None = None
 
@@ -285,11 +293,34 @@ class _RunScope:
             self.state_dbs[stage_state_dir] = state_mod.StateDB(stage_state_dir)
         return self.state_dbs[stage_state_dir]
 
+    def decided_results(self) -> decision_inputs.Producers:
+        """The run's record of each finished stage's decided result (``producers``)."""
+        if self.producers is None:
+            self.producers = decision_inputs.Producers(
+                store_mod.store_from_spec(self.store_spec).cache_dir
+            )
+        return self.producers
+
     def close(self) -> None:
         """Close every StateDB the run opened."""
         for db in self.state_dbs.values():
             db.close()
         self.state_dbs.clear()
+
+
+def _prepare_one_at_a_time(
+    fingerprinting: threading.Lock,
+    pipeline: registry.PipelineLike,
+    stage_info: RegistryStageInfo,
+    *,
+    overrides: parameters.ParamsOverrides,
+    project_root: pathlib.Path,
+) -> decision_inputs.Prepared:
+    """``decision_inputs.prepare``, holding ``fingerprinting`` (``_RunScope.fingerprinting``)."""
+    with fingerprinting:
+        return decision_inputs.prepare(
+            pipeline, stage_info, overrides=overrides, project_root=project_root
+        )
 
 
 # The states of a stage that ``Engine.active_stages`` lists as running, and as pending
@@ -722,21 +753,18 @@ def _remove_orphans(
 
 
 def _remove_old_instances(
+    old: Mapping[str, str],
     stages: Mapping[str, RegistryStageInfo],
-    registered: Collection[str],
     *,
     store: store_mod.WorkspaceStore,
     project_root: pathlib.Path,
     files_dir: pathlib.Path,
     default_state_dir: pathlib.Path,
 ) -> dict[str, list[str]]:
-    """Remove each instance a stage of ``stages``, a run's own, keeps from when it was mapped
-    (``expansion.old_instances`` over ``registered``, the pipeline's stages and templates;
-    ``_remove_orphan``); return those removed by stage, each sorted."""
+    """Remove each instance of ``old`` (``start.Start.old_instances``: each instance a stage of
+    the run keeps from when it was mapped, with that stage of ``stages``; ``_remove_orphan``);
+    return those removed by stage, each sorted."""
     removed = dict[str, list[str]]()
-    old = expansion.old_instances(
-        stages, registered, default_state_dir=default_state_dir, cache_dir=files_dir
-    )
     for instance, stage in old.items():
         if _remove_orphan(
             stages[stage],
@@ -2225,7 +2253,7 @@ class Engine:
         started_at = datetime.datetime.now(datetime.UTC).isoformat()
 
         if cache_dir is None:
-            cache_dir = config.get_cache_dir()
+            cache_dir = config.locate_cache_dir()
         project_root = project.get_project_root()
         pipeline = self._pipeline
         if pipeline is None:
@@ -2299,8 +2327,8 @@ class Engine:
             await _end_the_wait_for_inputs()
             raise
         await _end_the_wait_for_inputs()
-        # After the start, whose checks come before it creates the state directory
-        default_state_dir = config.get_state_dir()
+        # The start made the state directory and its database (``start.open_state_database``)
+        default_state_dir = config.locate_state_dir()
 
         self._left_out_targets = started.left_out_targets
         self._graph = started.graph
@@ -2337,9 +2365,6 @@ class Engine:
         project_root = project.get_project_root()
         run_id = self._current_run_id or run_history.generate_run_id()
         self._current_run_id = run_id  # May already be set by _route_run_request
-
-        # Use the common state creator so a configured directory receives its ignore file.
-        state_dir_mod.make_state_dir(default_state_dir)
 
         # Initialize orchestration state after every stage request has been validated.
         await self._initialize_orchestration(
@@ -2410,17 +2435,14 @@ class Engine:
         )
 
         try:
-            # Ensure default StateDB exists before the settles read it
-            state_dbs[default_state_dir] = state_mod.StateDB(default_state_dir)
-
             # The instances a stage of the run keeps from when it was mapped go before any stage
             # starts, unless the run commits nothing: a --no-commit run commits no lock, so it
             # removes none, as it removes no orphan of a mapped stage
             if not no_commit:
                 removed = await anyio.to_thread.run_sync(
                     lambda: _remove_old_instances(
-                        {name: all_stages[name] for name in stage_order},
-                        {*pipeline.list_stages(), *templates},
+                        started.old_instances,
+                        all_stages,
                         store=store,
                         project_root=project_root,
                         files_dir=cache_dir / "files",
@@ -2848,22 +2870,30 @@ class Engine:
             started += 1
             try:
                 await self._set_stage_state(stage_name, StageExecutionState.PREPARING)
-                worker_info = executor_core.prepare_worker_info(
-                    self._get_stage(stage_name),
-                    pipeline,
-                    scope.overrides,
-                    scope.run_id,
-                    scope.force,
-                    scope.no_commit,
-                    scope.project_root,
-                    default_state_dir=scope.state_dir,
+                stage_info = self._get_stage(stage_name)
+                state_dir = registry.get_stage_state_dir(stage_info, scope.state_dir)
+                state_dir_mod.make_state_dir(state_dir)
+                request = settle.SettleRequest(
+                    prepare=functools.partial(
+                        _prepare_one_at_a_time,
+                        scope.fingerprinting,
+                        pipeline,
+                        stage_info,
+                        overrides=scope.overrides,
+                        project_root=scope.project_root,
+                    ),
+                    run_id=scope.run_id,
+                    force=scope.force,
+                    no_commit=scope.no_commit,
+                    project_root=scope.project_root,
+                    state_dir=state_dir,
                     store_spec=scope.store_spec,
                 )
             except BaseException:
                 self._settling.discard(stage_name)
                 raise
             scope.start_times[stage_name] = time.perf_counter()
-            scope.tasks.start_soon(self._settle_and_dispatch, stage_name, worker_info, scope)
+            scope.tasks.start_soon(self._settle_and_dispatch, stage_name, request, scope)
         return started
 
     def _lock_waiter(self, stage_name: str) -> artifact_lock.StatusCallback:
@@ -2882,7 +2912,7 @@ class Engine:
         return _waiting
 
     async def _settle_and_dispatch(
-        self, stage_name: str, worker_info: worker.WorkerStageInfo, scope: _RunScope
+        self, stage_name: str, request: settle.SettleRequest, scope: _RunScope
     ) -> None:
         """Settle one ready stage in the coordinator (``settle.settle_stage``, on a worker
         thread) and do what it settled: a cached or failed result takes the path a worker's
@@ -2898,7 +2928,9 @@ class Engine:
         Whatever happens, a handle no worker took is let go, the stage stops counting as
         settling, and the main loop's wait is woken (``_notify_progress``); unless the task ends
         the run, the next ready stages are started. The settle runs on one of the run's own
-        threads (``_RunScope.settle_limiter``)."""
+        threads (``_RunScope.settle_limiter``). A stage the settle caches records its decided
+        result for the stages that read its outputs (``_RunScope.decided_results``), which each
+        settle takes its dependency hashes from."""
         settled: settle.Settled | None = None
         try:
             try:
@@ -2906,10 +2938,11 @@ class Engine:
                     functools.partial(
                         settle.settle_stage,
                         stage_name,
-                        worker_info,
+                        request,
                         scope.cache_dir,
                         remote=self._run_remote_run_cache,
                         remote_unreachable=self._remote_unreachable,
+                        producers=scope.decided_results(),
                         on_lock_status=self._lock_waiter(stage_name),
                         on_decided=functools.partial(self._note_decision, stage_name),
                         read_dbs=scope.read_dbs,
@@ -2919,7 +2952,7 @@ class Engine:
                 )
                 if settled.file_hash_entries:
                     self._unsaved_file_hashes[stage_name] = (
-                        worker_info["state_dir"],
+                        request.state_dir,
                         settled.file_hash_entries,
                     )
                 if self._get_stage_state(stage_name) == StageExecutionState.WAITING_ON_LOCK:
@@ -2928,8 +2961,12 @@ class Engine:
                 if stage_name in scope.results:
                     return
                 if settled.result is None:
-                    await self._dispatch(stage_name, worker_info, settled, scope)
+                    await self._dispatch(stage_name, request, settled, scope)
                     return
+                if settled.produced is not None:
+                    scope.decided_results().record(
+                        stage_name, settled.produced, lock.get_stages_dir(request.state_dir)
+                    )
                 await self._complete_stage(
                     stage_name,
                     settled.result,
@@ -3012,12 +3049,13 @@ class Engine:
     async def _dispatch(
         self,
         stage_name: str,
-        worker_info: worker.WorkerStageInfo,
+        request: settle.SettleRequest,
         settled: settle.Settled,
         scope: _RunScope,
     ) -> None:
         """Send a stage its settle sent to run to a worker, with the decision that sent it and
-        its artifact locks held (``worker.WorkerStageInfo``), and announce it with the decision's
+        its artifact locks held (``worker.WorkerStageInfo``, made from the stage's registry entry
+        and the code its decision compared, ``Settled.code``), and announce it with the decision's
         explanation. A stored refusal of the pool's start, or one this start meets, takes the
         pool-refusal path (``_meet_pool_refusal``); a run that starts no more stages cancels it.
         Once the pool takes the call, the run records it and the locks it holds (``_futures``,
@@ -3037,9 +3075,20 @@ class Engine:
         # A cancel can arrive while the pool started; no stage goes to the pool after it
         if stage_name in scope.results or await self._cancel_unsubmitted(stage_name, scope):
             return
-        executor_core.add_sent_submodules(
-            worker_info, self._get_stage(stage_name), scope.pickle_trials
+        stage_info = self._get_stage(stage_name)
+        assert settled.code is not None, "a stage its settle sends to run was prepared"
+        worker_info = executor_core.prepare_worker_info(
+            stage_info,
+            settled.code,
+            scope.overrides,
+            request.run_id,
+            request.force,
+            request.no_commit,
+            request.project_root,
+            default_state_dir=scope.state_dir,
+            store_spec=request.store_spec,
         )
+        executor_core.add_sent_submodules(worker_info, stage_info, scope.pickle_trials)
         worker_info["artifact_locks_held"] = True
         worker_info["decided"] = worker.DecidedRun(reason=decision.reason, run_key=decision.run_key)
         if settled.file_hash_entries:
@@ -3201,6 +3250,20 @@ class Engine:
         else:
             if "user_code_files" in result and self._worker_pool is not None:
                 self._worker_pool.record_user_code_files(result["user_code_files"])
+            if result["status"] == StageStatus.RAN and "output_hashes" in result:
+                scope.decided_results().record(
+                    stage_name,
+                    decision_inputs.Produced(
+                        {
+                            types.identity_from_key(key): hash_info
+                            for key, hash_info in result["output_hashes"].items()
+                        },
+                        None,
+                    ),
+                    lock.get_stages_dir(
+                        registry.get_stage_state_dir(self._get_stage(stage_name), scope.state_dir)
+                    ),
+                )
         try:
             await self._complete_stage(stage_name, result, start_time, scope, on_lock=False)
         except Exception as exc:
@@ -3809,7 +3872,7 @@ class Engine:
 
         if not git.in_repository(project_root):
             return {}
-        default_state_dir = config.get_state_dir()
+        default_state_dir = config.locate_state_dir()
         pipeline = self._require_pipeline()
         store = store_mod.WorkspaceStore(
             project_root=project_root,

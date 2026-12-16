@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import pathlib
 import shutil
-from typing import TYPE_CHECKING, Annotated, ClassVar, TypedDict
+from typing import TYPE_CHECKING, ClassVar, TypedDict
 
 import pydantic
 import pygtrie
@@ -17,6 +17,7 @@ from pivot import (
     cli,
     compose,
     config,
+    decision_inputs,
     exceptions,
     executor,
     explain,
@@ -64,16 +65,6 @@ def _upstream_stage_a(input_file: str, params: _UpstreamParams) -> str:
 @compose.stage
 def _upstream_stage_b(a_output: str) -> str:
     return a_output
-
-
-@compose.stage
-def _directory_producer() -> Annotated[dict[str, str], compose.directory]:
-    return {"a.txt": "alpha", "sub/b.txt": "beta"}
-
-
-@compose.stage
-def _one_file_consumer(part: str) -> str:
-    return part.upper()
 
 
 def _build_upstream_pipeline(root: pathlib.Path, value: int) -> compose.Pipeline:
@@ -1006,163 +997,6 @@ def test_get_pipeline_explanations_upstream_propagation(
 
 
 # =============================================================================
-# A producer's directory output: a consumer's one file, hashed from the producer's listing
-# =============================================================================
-
-
-class _ProducedDirectory(TypedDict):
-    """What status hands explain for a run producer whose directory output is gone."""
-
-    locks: dict[str, LockData | None]
-    deps: list[ArtifactRef]
-    stages_dirs: dict[str, pathlib.Path]
-    file_identity: ArtifactIdentity
-    committed_listing: pathlib.Path
-    cache_dir: pathlib.Path
-
-
-def _run_directory_pipeline(root: pathlib.Path) -> _ProducedDirectory:
-    """Run a directory producer and a consumer of its file ``sub/b.txt``, then delete the
-    directory, as a fresh clone has it before ``pivot pull``: no file is left to hash."""
-    with compose.Pipeline("test", root=root) as pipeline:
-        _one_file_consumer(_directory_producer()["sub/b.txt"])
-    executor.run(pipeline=pipeline)
-    shutil.rmtree(root / "data" / "test" / "_directory_producer")
-    all_stages = pipeline.snapshot()
-    state_dir = config.get_state_dir()
-    (dep,) = all_stages["test/_one_file_consumer"]["deps"].values()
-    assert dep.directory is not None, "the consumer reads one file of the directory output"
-    stages_dirs = {name: explain.stages_dir(info, state_dir) for name, info in all_stages.items()}
-    return _ProducedDirectory(
-        locks=explain.read_locks(all_stages, all_stages, state_dir, None),
-        deps=[dep],
-        stages_dirs=stages_dirs,
-        file_identity=dep.identity,
-        committed_listing=listing.output_listing_path(
-            stages_dirs["test/_directory_producer"], dep.directory
-        ),
-        cache_dir=config.get_cache_dir() / "files",
-    )
-
-
-def test_producer_output_hashes_reads_a_file_hash_from_the_committed_listing(
-    mock_discovery: compose.Pipeline,
-) -> None:
-    """With the directory gone and no cache, the producer's committed listing gives the hash of
-    the file a consumer reads, and adds no file nothing reads."""
-    produced = _run_directory_pipeline(mock_discovery.root)
-
-    hashes = explain.producer_output_hashes(
-        produced["locks"], produced["deps"], produced["stages_dirs"], None
-    )
-
-    assert hashes[produced["file_identity"]] == {"hash": _BETA_HASH, "isexec": False}
-    assert ArtifactIdentity("test/_directory_producer", "a.txt") not in hashes, (
-        "a file no dependency reads is not added"
-    )
-
-
-def test_producer_output_hashes_reads_the_cache_object_without_a_committed_listing(
-    mock_discovery: compose.Pipeline,
-) -> None:
-    """A listing missing from the commit is read from the cache object at the directory hash."""
-    produced = _run_directory_pipeline(mock_discovery.root)
-    produced["committed_listing"].unlink()
-
-    hashes = explain.producer_output_hashes(
-        produced["locks"], produced["deps"], produced["stages_dirs"], produced["cache_dir"]
-    )
-
-    assert hashes[produced["file_identity"]] == {"hash": _BETA_HASH, "isexec": False}
-
-
-def test_producer_output_hashes_leaves_the_file_to_hash_when_no_listing_exists(
-    mock_discovery: compose.Pipeline,
-) -> None:
-    """With neither the committed listing nor a cache, the file is left for explain to hash."""
-    produced = _run_directory_pipeline(mock_discovery.root)
-    produced["committed_listing"].unlink()
-    shutil.rmtree(produced["cache_dir"])
-
-    hashes = explain.producer_output_hashes(
-        produced["locks"], produced["deps"], produced["stages_dirs"], produced["cache_dir"]
-    )
-
-    assert produced["file_identity"] not in hashes
-
-
-def test_producer_output_hashes_reports_an_edited_committed_listing_the_cache_cannot_replace(
-    mock_discovery: compose.Pipeline,
-) -> None:
-    """A committed listing whose bytes no longer hash to the lock's record, with no cache object
-    at that record's hash to read instead, is the consumer's problem, not every stage's: its
-    file is left to be hashed on disk and ``unreadable`` says why, naming the listing."""
-    produced = _run_directory_pipeline(mock_discovery.root)
-    committed = produced["committed_listing"]
-    original = committed.read_bytes()
-    committed.write_bytes(original.replace(_BETA_HASH.encode(), b"0" * 16))
-    cache.get_cache_path(produced["cache_dir"], listing.digest(original)).unlink()
-    unreadable = dict[ArtifactIdentity, str]()
-
-    hashes = explain.producer_output_hashes(
-        produced["locks"],
-        produced["deps"],
-        produced["stages_dirs"],
-        produced["cache_dir"],
-        unreadable,
-    )
-
-    assert produced["file_identity"] not in hashes
-    assert str(committed) in unreadable[produced["file_identity"]]
-    assert "its bytes hash to" in unreadable[produced["file_identity"]]
-
-
-@pytest.mark.parametrize(
-    ("mode", "isexec"),
-    [pytest.param(0o755, True, id="executable"), pytest.param(0o644, False, id="not-executable")],
-)
-def test_producer_output_hashes_carries_a_members_bit(
-    mock_discovery: compose.Pipeline, mode: int, isexec: bool
-) -> None:
-    """The record of one file of a directory output that a consumer reads (an explicit member
-    handle, as each instance of a mapped stage reads its item) carries the executable bit the
-    producer's listing records for that file, beside its hash: a change of that bit alone is a
-    change of the consumer's input. The producer's lock and listing are written as a run writes
-    them, from the directory hashed on disk."""
-    root = mock_discovery.root
-    with compose.Pipeline("test", root=root) as pipeline:
-        _one_file_consumer(_directory_producer()["sub/b.txt"])
-    all_stages = pipeline.snapshot()
-    (dep,) = all_stages["test/_one_file_consumer"]["deps"].values()
-    assert dep.directory is not None, "the consumer reads one file of the directory output"
-    produced = root / "produced"
-    (produced / "sub").mkdir(parents=True)
-    (produced / "a.txt").write_text("alpha")
-    (produced / "sub" / "b.txt").write_text("beta")
-    (produced / "sub" / "b.txt").chmod(mode)
-    hashed = cache.hash_directory(produced)
-    state_dir = config.get_state_dir()
-    stages_dirs = {name: explain.stages_dir(info, state_dir) for name, info in all_stages.items()}
-    lock.StageLock("test/_directory_producer", stages_dirs["test/_directory_producer"]).write(
-        LockData(
-            code_manifest={},
-            params={},
-            dep_hashes={},
-            output_hashes={dep.directory: hashed["record"]},
-        ),
-        hashed_dirs={hashed["record"]["hash"]: hashed},
-    )
-    locks = explain.read_locks(all_stages, all_stages, state_dir, None)
-
-    hashes = explain.producer_output_hashes(locks, [dep], stages_dirs, None)
-
-    assert hashes[dep.identity] == {"hash": _BETA_HASH, "isexec": isexec}
-
-
-# Removed: annotation-style pipeline re-registration is not part of the compositional API.
-
-
-# =============================================================================
 # A tracked directory: a member's hash from the directory's listing
 # =============================================================================
 
@@ -1550,7 +1384,7 @@ def test_workspace_observer_waits_for_a_producer_without_reading_its_missing_out
         instance_of=None,
     )
     known = None if producer_hash is None else FileHash(hash=producer_hash, isexec=False)
-    observer = explain.WorkspaceObserver(
+    observer = decision_inputs.Observer(
         _store(tmp_path),
         None,
         state_dir=tmp_path / ".pivot",
@@ -1588,7 +1422,7 @@ def test_workspace_observer_still_refuses_a_missing_external_input_while_waiting
         unsafe_fingerprint=False,
         instance_of=None,
     )
-    observer = explain.WorkspaceObserver(
+    observer = decision_inputs.Observer(
         _store(tmp_path),
         None,
         state_dir=tmp_path / ".pivot",
@@ -1642,7 +1476,7 @@ def test_workspace_observer_local_row_keeps_the_restored_lock_and_file_hash_entr
                 run_cache_input_hash=run_history.local_run_cache_key(run_key), run_cache_entry=entry
             ),
         )
-        observer = explain.WorkspaceObserver(
+        observer = decision_inputs.Observer(
             workspace,
             state_db,
             state_dir=state_dir,

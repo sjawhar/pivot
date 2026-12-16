@@ -1683,9 +1683,97 @@ def test_commit_fails_only_the_stage_whose_lock_cannot_be_read(
             "Failed": ["demo/script"],
         }, result.output
         flat = " ".join(result.output.split())
-        assert "Stage 'demo/script': cannot read its lock: Is a directory" in flat, result.output
+        assert "Stage 'demo/script': Is a directory" in flat, result.output
         assert script_lock.is_dir()
         assert _helper_lock_bytes(root, "note") is not None
+
+
+_GROW_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, incremental, stage
+
+
+@stage
+def grow(raw: str, previous: str) -> Annotated[str, incremental]:
+    return previous + raw
+
+
+with Pipeline("p") as pipeline:
+    grow(pipeline.input("in.txt"), pipeline.previous())
+"""
+"""`p/grow` appends its input to the output it wrote last: an incremental file output."""
+
+
+def _helper_grow_lock(root: pathlib.Path) -> pathlib.Path:
+    return root / ".pivot" / "stages" / "p" / "grow.lock"
+
+
+def _helper_restart_refused(
+    runner: click.testing.CliRunner, root: pathlib.Path, *, no_commit_record: bool
+) -> None:
+    """Run `p/grow`, with ``no_commit_record`` run it again with `--no-commit` on a new input,
+    then rewrite its lock as an older pivot writes it (the same entries at the top level, under
+    schema 2), with this pivot's restart proof still beside it: each decision of `p/grow`
+    refuses it."""
+    (root / "pipeline.py").write_text(_GROW_PIPELINE)
+    raw = root / "data" / "raw" / "in.txt"
+    raw.parent.mkdir(parents=True)
+    raw.write_text("a")
+    first = runner.invoke(cli.cli, ["repro"])
+    assert first.exit_code == 0, first.output
+    if no_commit_record:
+        raw.write_text("b")
+        pending = runner.invoke(cli.cli, ["repro", "--no-commit"])
+        assert pending.exit_code == 0, pending.output
+    document = yaml.safe_load(_helper_grow_lock(root).read_text())
+    document.update(document.pop("records", {}))
+    document["schema_version"] = 2
+    _helper_grow_lock(root).write_text(yaml.safe_dump(document, sort_keys=False))
+
+
+@pytest.mark.parametrize("no_commit_record", [False, True], ids=["lock", "no-commit-record"])
+def test_bare_commit_fails_a_stage_stage_decisions_names_cannot_run(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, no_commit_record: bool
+) -> None:
+    """An older pivot rewrote `p/grow`'s lock with this pivot's restart proof beside it, with or
+    without a `--no-commit` run's record left for it: `stage_decisions` names it cannot_run. A
+    bare `pivot commit` fails it with that decision's reason, exits 1 and leaves its lock and
+    record as they were."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_restart_refused(runner, root, no_commit_record=no_commit_record)
+        pipeline = discovery.discover_pipeline(root)
+        assert pipeline is not None, "the project defines a pipeline"
+        (decided,) = api.stage_decisions(pipeline)
+        lock_before = _helper_grow_lock(root).read_bytes()
+
+        result = runner.invoke(cli.cli, ["commit"])
+
+        assert decided["outcome"] == "cannot_run", decided
+        assert result.exit_code == 1, result.output
+        assert _helper_reported(result.output) == {"Failed": ["p/grow"]}, result.output
+        flat = " ".join(result.output.split())
+        assert f"Stage 'p/grow': {' '.join(decided['reason'].split())}" in flat, result.output
+        assert _helper_grow_lock(root).read_bytes() == lock_before
+        with state.StateDB(root / ".pivot", readonly=True) as db:
+            assert (db.get_no_commit_record("p/grow") is not None) == no_commit_record
+
+
+def test_named_commit_still_commits_a_stage_whose_lock_an_older_pivot_rewrote(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """`pivot commit p/grow` names the stage, so it records the outputs on disk without asking
+    the decision: the restart proof refuses nothing, and the lock it writes is this pivot's."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_restart_refused(runner, root, no_commit_record=False)
+
+        result = runner.invoke(cli.cli, ["commit", "p/grow"])
+
+        assert result.exit_code == 0, result.output
+        assert _helper_reported(result.output) == {"Committed": ["p/grow"]}, result.output
+        written = lock.StageLock("p/grow", _helper_grow_lock(root).parent.parent).read()
+        assert written is not None
+        assert "older_format" not in written, written
 
 
 # =============================================================================

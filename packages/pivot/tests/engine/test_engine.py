@@ -33,6 +33,7 @@ import pytest
 from pivot import (
     api,
     config,
+    decision_inputs,
     exceptions,
     loaders,
     parameters,
@@ -1224,11 +1225,12 @@ async def test_engine_cancel_during_coordinator_settle_releases_resources_withou
 
         def _cancel_during_settle(
             stage_name: str,
-            stage_info: worker.WorkerStageInfo,
+            request: settle.SettleRequest,
             cache_dir: pathlib.Path,
             *,
             remote: run_cache.RemoteRef | None,
             remote_unreachable: threading.Event,
+            producers: decision_inputs.Producers | None = None,
             on_lock_status: artifact_lock.StatusCallback | None = None,
             on_decided: Callable[[skip.Decision | None], None] | None = None,
             read_dbs: settle.ReadStateDBs | None = None,
@@ -2635,6 +2637,12 @@ def _helper_decision(
     )
 
 
+# The code a stand-in settle says its stage's decision compared
+_HELPER_CODE = decision_inputs.StageCode(
+    manifest={}, effective={}, sources_token="", sources=None, declared_code_files=()
+)
+
+
 def _helper_settled_run(
     stage_name: str, held: artifact_lock.LockHandle | None = None
 ) -> settle.Settled:
@@ -2646,6 +2654,8 @@ def _helper_settled_run(
         remote_miss=None,
         remote_unreachable=False,
         file_hash_entries=[],
+        code=_HELPER_CODE,
+        produced=None,
     )
 
 
@@ -2670,6 +2680,8 @@ def _helper_settled_cached(
         remote_miss=None,
         remote_unreachable=False,
         file_hash_entries=[],
+        code=_HELPER_CODE,
+        produced=None,
     )
 
 
@@ -2689,6 +2701,8 @@ def _helper_settled_failed(stage_name: str, reason: str) -> settle.Settled:
         remote_miss=None,
         remote_unreachable=False,
         file_hash_entries=[],
+        code=_HELPER_CODE,
+        produced=None,
     )
 
 
@@ -2754,11 +2768,12 @@ class _HelperSettles:
     def __call__(
         self,
         stage_name: str,
-        stage_info: worker.WorkerStageInfo,
+        request: settle.SettleRequest,
         cache_dir: pathlib.Path,
         *,
         remote: run_cache.RemoteRef | None,
         remote_unreachable: threading.Event,
+        producers: decision_inputs.Producers | None = None,
         on_lock_status: artifact_lock.StatusCallback | None = None,
         on_decided: Callable[[skip.Decision | None], None] | None = None,
         read_dbs: settle.ReadStateDBs | None = None,
@@ -2792,11 +2807,12 @@ class _HelperHeldSettle:
     def __call__(
         self,
         stage_name: str,
-        stage_info: worker.WorkerStageInfo,
+        request: settle.SettleRequest,
         cache_dir: pathlib.Path,
         *,
         remote: run_cache.RemoteRef | None,
         remote_unreachable: threading.Event,
+        producers: decision_inputs.Producers | None = None,
         on_lock_status: artifact_lock.StatusCallback | None = None,
         on_decided: Callable[[skip.Decision | None], None] | None = None,
         read_dbs: settle.ReadStateDBs | None = None,
@@ -2807,10 +2823,11 @@ class _HelperHeldSettle:
             assert self.release.wait(10), "the test let the settle go on"
         return self.real(
             stage_name,
-            stage_info,
+            request,
             cache_dir,
             remote=remote,
             remote_unreachable=remote_unreachable,
+            producers=producers,
             on_lock_status=on_lock_status,
             on_decided=on_decided,
             read_dbs=read_dbs,
@@ -3299,9 +3316,9 @@ async def test_a_lock_taken_between_a_settles_decisions_fails_its_stage_as_stage
 ) -> None:
     """first has no lock, so its settle's decision under READ sends it to run. Before the
     decision under WRITE, a directory takes the lock's place, and that decision's read of the
-    lock fails. The run fails first with the outcome and run key ``stage_decisions`` gives it on
-    that lock, cannot_run with no run key, not with those of the decision the settle made before
-    the lock was taken."""
+    lock fails. The run fails first with the outcome, run key and reason ``stage_decisions``
+    gives it on that lock, cannot_run with no run key, not with those of the decision the settle
+    made before the lock was taken."""
     pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
     pool = _HelperRunPool()
     monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
@@ -3322,10 +3339,130 @@ async def test_a_lock_taken_between_a_settles_decisions_fails_its_stage_as_stage
         first["status"],
         first["outcome"] if "outcome" in first else None,
         first["run_key"] if "run_key" in first else None,
+        first["reason"],
     )
-    assert ran == (StageStatus.FAILED, decided["outcome"], decided["run_key"]), first
+    assert ran == (
+        StageStatus.FAILED,
+        decided["outcome"],
+        decided["run_key"],
+        decided["reason"],
+    ), first
     assert (decided["outcome"], decided["run_key"]) == ("cannot_run", None), decided
     assert results[_HELPER_OTHER]["status"] == StageStatus.RAN, results
+
+
+@final
+class _HelperEditedBeforeSettle:
+    """Stands for ``settle.settle_stage``, which it calls (``real``): before ``stage_name``'s
+    settle, ``path`` is given ``content``, as a person can edit a file between the end of a
+    stage's producer and the stage's settle."""
+
+    def __init__(
+        self,
+        real: Callable[..., settle.Settled],
+        stage_name: str,
+        path: pathlib.Path,
+        content: str,
+    ) -> None:
+        self.real = real
+        self.stage_name = stage_name
+        self.path = path
+        self.content = content
+
+    def __call__(self, stage_name: str, *args: object, **kwargs: object) -> settle.Settled:
+        if stage_name == self.stage_name:
+            self.path.unlink()
+            self.path.write_text(self.content)
+        return self.real(stage_name, *args, **kwargs)
+
+
+@pytest.mark.anyio
+async def test_a_consumer_takes_its_producers_decided_lock_as_stage_decisions_does(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every stage is current: second reads first's output, third reads other's. Between
+    first's settle, which skips it on its lock, and second's, first's output is edited. second's
+    decision takes the output hash of first's decided result, its lock, as ``stage_decisions``
+    took it before the run, not the edited bytes: the run skips second with the outcome and run
+    key ``stage_decisions`` named, and no stage goes to a worker."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch, consumers=True)
+    for name in (_HELPER_FIRST, _HELPER_OTHER, _HELPER_SECOND, _HELPER_THIRD):
+        _helper_current_lock(tmp_path, pipeline, name)
+    predicted = {
+        row["stage"]: (row["outcome"], row["run_key"]) for row in api.stage_decisions(pipeline)
+    }
+    pool = _HelperRunPool()
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+    monkeypatch.setattr(
+        settle,
+        "settle_stage",
+        _HelperEditedBeforeSettle(
+            settle.settle_stage,
+            _HELPER_SECOND,
+            _helper_output_path(tmp_path, pipeline, _HELPER_FIRST),
+            "edited by hand",
+        ),
+    )
+
+    async with Engine(pipeline=pipeline) as engine:
+        with anyio.fail_after(30):
+            results = await _helper_orchestrate(engine, tmp_path)
+
+    second = results[_HELPER_SECOND]
+    ran = (
+        second["status"],
+        second["outcome"] if "outcome" in second else None,
+        second["run_key"] if "run_key" in second else None,
+    )
+    assert ran == (StageStatus.CACHED, *predicted[_HELPER_SECOND]), second
+    assert predicted[_HELPER_SECOND][0] == "skip", predicted
+    assert pool.submitted == [], pool.submitted
+
+
+@pytest.mark.anyio
+async def test_a_consumer_takes_the_output_hashes_its_producers_run_returned(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """first has no lock, so it runs, and its worker returns the hash of the output it wrote:
+    the output second's lock records second read. The workspace holds other bytes at first's
+    output (the stand-in worker writes nothing). second's decision takes the hash first's result
+    names, as a run's consumer takes its producer's result, committed or not, so it skips."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch, chain=True)
+    for name in (_HELPER_FIRST, _HELPER_OTHER, _HELPER_SECOND, _HELPER_THIRD):
+        _helper_current_lock(tmp_path, pipeline, name)
+    first_lock = lock.StageLock(_HELPER_FIRST, lock.get_stages_dir(tmp_path / ".pivot"))
+    written = first_lock.read()
+    assert written is not None
+    first_lock.path.unlink()
+    output = _helper_output_path(tmp_path, pipeline, _HELPER_FIRST)
+    output.write_text("not what first wrote")
+    ran_first = concurrent.futures.Future[types.StageResult]()
+    ran_first.set_result(
+        types.StageResult(
+            status=StageStatus.RAN,
+            reason="No previous run",
+            input_hash=None,
+            output_lines=[],
+            output_hashes={
+                types.identity_key(identity): hash_info
+                for identity, hash_info in written["output_hashes"].items()
+            },
+        )
+    )
+    pool = _HelperRunPool(futures={_HELPER_FIRST: ran_first})
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+
+    async with Engine(pipeline=pipeline) as engine:
+        with anyio.fail_after(30):
+            results = await _helper_orchestrate(engine, tmp_path)
+
+    assert results[_HELPER_FIRST]["status"] == StageStatus.RAN, results
+    second = results[_HELPER_SECOND]
+    assert (second["status"], second["outcome"] if "outcome" in second else None) == (
+        StageStatus.CACHED,
+        "skip",
+    ), second
+    assert pool.submitted == [_HELPER_FIRST], pool.submitted
 
 
 @pytest.mark.anyio

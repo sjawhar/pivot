@@ -1997,9 +1997,13 @@ def test_no_stage_started_after_the_remote_is_found_unreachable_reads_it(
             )
         )
         result = runner.invoke(cli.cli, ["repro", "--remote-run-cache"])
-        slow_row = keys.run_cache_key("cache/", "p/slow", helpers.lock_run_key(root, "p/slow"))
+        assert result.exit_code == 0, result.output
+        reported = runner.invoke(cli.cli, ["repro", "--jsonl"])
+        assert reported.exit_code == 0, reported.output
+        slow_row = keys.run_cache_key(
+            "cache/", "p/slow", helpers.run_keys(reported.stdout)["p/slow"]
+        )
 
-    assert result.exit_code == 0, result.output
     assert sorted(mark.name for mark in marks.iterdir()) == ["after", "scored", "slow"]
     assert set(requests) == {f"GET /unreachable-bucket/{slow_row} HTTP/1.1"}, requests
     stderr = result.stderr.splitlines()
@@ -2126,7 +2130,11 @@ def test_a_dispatched_stage_waiting_for_a_lock_reads_no_row_after_the_finding(
             result = runner.invoke(cli.cli, ["repro", "--remote-run-cache"])
             assert result.exit_code == 0, result.output
             assert released.result(), (result.output, requests)
-        first_row = keys.run_cache_key("cache/", "p/first", helpers.lock_run_key(root, "p/first"))
+        reported = runner.invoke(cli.cli, ["repro", "--jsonl"])
+        assert reported.exit_code == 0, reported.output
+        first_row = keys.run_cache_key(
+            "cache/", "p/first", helpers.run_keys(reported.stdout)["p/first"]
+        )
 
     assert second_dispatched.is_set(), "the second settle did not take its first output lock"
     assert sorted(mark.name for mark in marks.iterdir()) == ["first", "second"], "both stages ran"
@@ -2137,15 +2145,18 @@ def test_a_dispatched_stage_waiting_for_a_lock_reads_no_row_after_the_finding(
 
 
 class _ConsecutiveRemoteRuns:
-    """Send one request at a time and wait for each run to go idle."""
+    """Send one request at a time, wait for each run to go idle, and keep the run key each
+    stage's completion reports."""
 
     remote: run_cache.RemoteRef
     idle: tuple[anyio.Event, anyio.Event]
+    run_keys: dict[str, str]
     _finished: int
 
     def __init__(self, remote: run_cache.RemoteRef) -> None:
         self.remote = remote
         self.idle = (anyio.Event(), anyio.Event())
+        self.run_keys = {}
         self._finished = 0
 
     async def run(self, send: MemoryObjectSendStream[InputEvent]) -> None:
@@ -2160,6 +2171,10 @@ class _ConsecutiveRemoteRuns:
             await idle.wait()
 
     async def handle(self, event: OutputEvent) -> None:
+        if event["type"] == "stage_completed" and "run_key" in event:
+            run_key = event["run_key"]
+            if run_key is not None:
+                self.run_keys[event["stage"]] = run_key
         if event["type"] == "engine_state_changed" and event["state"] == EngineState.IDLE:
             self.idle[self._finished].set()
             self._finished += 1
@@ -2195,7 +2210,7 @@ async def test_a_second_run_of_one_engine_reads_the_remote_again(
                 tg.cancel_scope.cancel()
         assert runs.idle[-1].is_set(), "the second run did not finish"
         rows = (
-            keys.run_cache_key("cache/", stage, helpers.lock_run_key(root, stage))
+            keys.run_cache_key("cache/", stage, runs.run_keys[stage])
             for stage in ("p/first", "p/second")
         )
         expected = {f"GET /unreachable-bucket/{row} HTTP/1.1" for row in rows}
@@ -2345,7 +2360,7 @@ def test_a_stopped_run_ends_a_settles_row_read_the_remote_never_answers(
             with pytest.raises(exceptions.RunStopped):
                 settle.settle_stage(
                     _STAGE,
-                    info,
+                    helpers.settle_request(info, _STAGE),
                     clone.cache,
                     remote=remote,
                     remote_unreachable=threading.Event(),
@@ -2452,16 +2467,14 @@ def test_a_stage_the_run_cache_never_restores_reads_no_remote_row(
     assert _runs(clone_b) == runs
 
 
-def _push_chain_stage(remote: _Remote, clone: _Clone, stage_name: str) -> str:
+def _push_chain_stage(remote: _Remote, clone: _Clone, stage_name: str, run_key: str) -> None:
     """Put on ``remote`` what a push of ``stage_name`` of the chain project at ``clone`` sends,
-    once a `pivot repro` ran there: each object its local row names, then that row's bytes at
-    the stage's 64-hex run key, which is returned."""
-    key = helpers.lock_run_key(clone.root, stage_name)
+    once a `pivot repro` ran there and reported ``run_key`` for it: each object its local row
+    names, then that row's bytes at that 64-hex run key."""
     with state.StateDB(clone.root / ".pivot", readonly=True) as db:
-        body = dict(db.list_run_cache_rows())[f"{stage_name}:{key[:16]}"]
+        body = dict(db.list_run_cache_rows())[f"{stage_name}:{run_key[:16]}"]
     _upload(remote, clone, _objects(run_history.deserialize_run_cache_entry(body), clone))
-    _put_row(remote, key, body, stage_name)
-    return key
+    _put_row(remote, run_key, body, stage_name)
 
 
 def test_without_the_option_repro_reads_no_remote_row(
@@ -2478,18 +2491,20 @@ def test_without_the_option_repro_reads_no_remote_row(
     log = tmp_path / "stage-runs.log"
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
         _chain_project(root, log, remote.url)
-        ran = runner.invoke(cli.cli, ["repro"])
+        ran = runner.invoke(cli.cli, ["repro", "--jsonl"])
         assert ran.exit_code == 0, ran.output
         clone = _Clone(root, root / ".pivot" / "cache")
-        pushed = {stage: _push_chain_stage(remote, clone, stage) for stage in shared._CHAIN}
+        pushed = {stage: helpers.run_keys(ran.stdout)[stage] for stage in shared._CHAIN}
+        for stage, run_key in pushed.items():
+            _push_chain_stage(remote, clone, stage, run_key)
     submit = mocker.spy(settle, "settle_stage")
     calls = _record(mocker, remote)
 
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
         _chain_project(root, log, remote.url)
-        result = runner.invoke(cli.cli, ["repro"])
+        result = runner.invoke(cli.cli, ["repro", "--jsonl"])
         assert result.exit_code == 0, result.output
-        keys_run = {stage: helpers.lock_run_key(root, stage) for stage in shared._CHAIN}
+        keys_run = helpers.run_keys(result.stdout)
 
     assert keys_run == pushed, "the remote holds a row at each stage's key"
     assert shared._ran(log) == [*shared._CHAIN, *shared._CHAIN], "every stage ran again"

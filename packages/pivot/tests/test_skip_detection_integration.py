@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import pytest
 import yaml
 
-from pivot import executor, explain, loaders, stage_def
+from pivot import decision_inputs, executor, loaders, stage_def
 from pivot.storage import cache, lock, state
 from pivot.storage import store as store_mod
 from pivot.types import ArtifactIdentity, ArtifactRef, ArtifactTag
@@ -160,7 +160,7 @@ def test_external_dep_falls_through_to_hash_check(
     assert result1["status"] == "ran"
     _apply_deferred_writes("test_stage", stage_info, result1)
 
-    hash_spy = mocker.spy(explain.WorkspaceObserver, "dependency_hashes")
+    hash_spy = mocker.spy(decision_inputs.Observer, "dependency_hashes")
     result2, _ = helpers.settle_and_execute("test_stage", stage_info, worker_env, output_queue)
 
     assert result2["status"] == "cached"

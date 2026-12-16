@@ -262,6 +262,9 @@ class StageResult(TypedDict):
     # has a restore's reason, so neither the status nor the reason tells it.
     lock_written: NotRequired[bool]
     user_code_files: NotRequired[list[str]]  # Absolute source paths workers imported
+    # A `ran` result's hash of each output the worker wrote, by key, committed or not: the
+    # dependency hashes the run's consumers of the stage decide on
+    output_hashes: NotRequired[dict[str, HashInfo]]
 
 
 # =============================================================================

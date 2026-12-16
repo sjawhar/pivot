@@ -17,6 +17,7 @@ from tests.fingerprint import source_races
 from pivot import (
     api,
     compose,
+    decision_inputs,
     decorators,
     discovery,
     loaded_source,
@@ -481,9 +482,10 @@ def _helper_wrapped_untrusted_loader(
 
 
 def _helper_worker_info(root: pathlib.Path, pipeline: compose.Pipeline) -> worker.WorkerStageInfo:
+    stage_info = pipeline.get_stage("row23/stage")
     info = core.prepare_worker_info(
-        pipeline.get_stage("row23/stage"),
-        pipeline,
+        stage_info,
+        decision_inputs.stage_code(pipeline, stage_info, root),
         overrides={},
         run_id="untrusted-owner",
         force=False,
@@ -574,7 +576,13 @@ def test_file_hash_keeps_unreadable_for_live_wrapped_untrusted_loader_after_prun
         if "loaded_sources" in worker_info:
             del worker_info["loaded_sources"]
 
-        checked_manifest, _used = worker._used_modules(worker_info, clean_manifest, root)
+        checked_manifest, _used = worker._used_modules(
+            worker_info["func"],
+            worker_info["no_fingerprint"],
+            worker_info["declared_code_files"],
+            clean_manifest,
+            root,
+        )
         assert source_races.native_unreadable(checked_manifest) == {helper.name}, checked_manifest
         effective = worker.effective_source_fingerprint(worker_info, clean_manifest)
         assert source_races.native_unreadable(effective) == {helper.name}, effective

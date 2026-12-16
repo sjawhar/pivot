@@ -20,8 +20,8 @@ from tests import deep_input_support, helpers
 from tests import recursion_gc_support as recursion_support
 
 from pivot import (
+    decision_inputs,
     exceptions,
-    explain,
     fingerprint,
     parameters,
     project,
@@ -667,7 +667,7 @@ def test_load_params_yaml_leaves_a_variants_rejected_value_to_its_decision(
             pipeline.get_stage("p/_load_stage@v"), fingerprint={}, overrides=overrides
         ),
         None,
-        explain.WorkspaceObserver(
+        decision_inputs.Observer(
             helpers.workspace_store(tmp_path, {}),
             None,
             state_dir=tmp_path / ".pivot",

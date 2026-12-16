@@ -111,7 +111,7 @@ def test_a_walked_row_names_the_run_cache_row(
     assert cached is not None
     cached.chmod(0o644)
     cached.write_bytes(_FORGED)
-    outputs = explain.merged_output_hashes([lock_data])
+    outputs = lock_data["output_hashes"]
     stages_dirs = {"p/_stage_plan": explain.stages_dir(producer, default_state_dir)}
     # What ``StageLock.read`` gives for a lock an older pivot wrote: its listing is the cache's
     older = lock_data.copy()
