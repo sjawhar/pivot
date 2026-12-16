@@ -80,6 +80,7 @@ import immutables
 # `fingerprint` imports this module; the cycle resolves through `sys.modules`. A local import
 # would run inside the worker's import hook, which calls `record_modules`, and recurse.
 from pivot import (
+    depth_bound,
     fingerprint,
     gc_guard,
     import_origin,
@@ -1846,7 +1847,10 @@ def _default_matches(value: object, expression: ast.expr) -> bool:
             literal = ast.literal_eval(expression)
     except (ValueError, TypeError, SyntaxError):
         return True
-    except (MemoryError, RecursionError):
+    except MemoryError:
+        return False
+    except RecursionError:
+        depth_bound.reached()
         return False
     with gc_guard.pause_gc():
         return _matches_literal(value, literal)

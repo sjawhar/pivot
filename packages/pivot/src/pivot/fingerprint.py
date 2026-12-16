@@ -8885,9 +8885,8 @@ def _mark_chain(obj: Any) -> Iterator[Any]:
     while True:
         try:
             current = next(chain)
-        except (
-            Exception
-        ) as error:  # StopIteration at the end, or the error of user code in a lookup
+        # StopIteration at the end, or the error of user code in a lookup
+        except Exception as error:
             depth_bound.reached_if(error)
             return
         yield current
