@@ -139,11 +139,11 @@ def plan(  # noqa: C901, PLR0912, PLR0913, PLR0915 - the run's steps, in its ord
     2. The registration in ``cache_dir`` (``writes``: ``naming.register_use``; else
        ``naming.check_use``).
     3. The mapped targets: an instance target stands for its template, which adds that instance
-       alone (``expansion.mapped_targets``). Then the state directory (``writes``: created) and
-       its database, which the run's settles read and its results write
-       (``open_state_database``): a database this user cannot open to write refuses here.
-       With ``writes``, the configured cache's state directory is created too, and a cache in
-       the project that has no ignore file is named (``config.get_cache_dir``).
+       alone (``expansion.mapped_targets``). Then the state database, which the run's settles
+       read and its results write (``open_state_database``): its read checks first, in both
+       modes, so a state directory or database this user cannot make or open to write refuses
+       here alike; with ``writes``, then the open, which makes both, and a cache in the project
+       that has no ignore file is named (``config.get_cache_dir``).
     4. The tracked files (``executor.core.verify_tracked_files``, which restores with
        ``checkout_missing`` and ``writes``), a missing one tolerated in leave-out mode and in a
        run given targets, whose restore keeps stopping on a failure. A tracked path that cannot
@@ -216,10 +216,9 @@ def plan(  # noqa: C901, PLR0912, PLR0913, PLR0915 - the run's steps, in its ord
     scoped = bool(stages) and not leave_out and not watching
     tolerate_missing = leave_out or scoped
     outputs = ownership.stage_output_paths(project_root, all_stages) if tolerate_missing else None
-    if writes:
-        state_dir_mod.ensure_state_dir(project_root)
-        config.get_cache_dir()
     open_state_database(state_dir, writes=writes)
+    if writes:
+        config.get_cache_dir()
     skip = member_skip.own_member_skip(project_root, all_stages, state_dir, cache_dir / "files")
     found = executor_core.MissingTrackedFiles(
         missing=ownership.MissingTracked(paths=[], checkout_attempted=checkout_missing),
@@ -439,10 +438,10 @@ def fingerprint_errors(
 def open_state_database(state_dir: pathlib.Path, *, writes: bool) -> None:
     """The start's open of the state database in ``state_dir``: in both modes, the reads that
     tell whether this user can open it to write; with ``writes``, that open, which makes the
-    database where there is none. A database whose data or lock file this user cannot write
-    refuses, and so does a missing one that cannot be made (``state_dir.nearest_entry_problem``),
-    a read-only filesystem included, as ``os.access`` reads it. Any other failure of the open
-    is the run's alone.
+    state directory (``state_dir.make_state_dir``) and the database where there are none. A
+    database whose data or lock file this user cannot write refuses, and so does a missing one
+    that cannot be made (``state_dir.nearest_entry_problem``), a read-only filesystem included,
+    as ``os.access`` reads it. Any other failure of the open is the run's alone.
 
     Raises:
         PermissionError: This user cannot open the database to write.

@@ -910,6 +910,27 @@ def test_a_state_database_this_user_cannot_open_to_write_stops_both_starts_alike
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
+def test_a_state_directory_below_an_unwritable_parent_stops_both_starts_alike(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The configured state directory does not exist, below a directory this user cannot write
+    in: the run's start, which would make it, and the prediction's, which reads that it cannot
+    be made, refuse with the same error, and neither makes anything there."""
+    project = _helper_project(tmp_path / "project")
+    (project / "outer").mkdir()
+    (project / ".pivot" / "config.yaml").write_text("core:\n  state_dir: outer/state\n")
+    locked = functools.partial(
+        _helper_at, _Fault(_DIRECTORY, functools.partial(_helper_mode, 0o555)), "outer"
+    )
+
+    compared = _helper_compare(project, tmp_path, _MODES["plain"], _FLAGS["base"], locked)
+
+    assert compared.departures == []
+    assert compared.run.outcome.kind == "raised", compared.run.outcome
+    assert compared.run.outcome.detail[0] == "PermissionError", compared.run.outcome
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
 def test_a_read_only_register_below_a_writable_cache_root_refuses_links_in_both_starts(
     tmp_path: pathlib.Path,
 ) -> None:
