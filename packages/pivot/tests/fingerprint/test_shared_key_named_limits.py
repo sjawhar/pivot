@@ -202,49 +202,6 @@ def collect(fs):
 
 _BOUND = functools.partial(collect, frozenset((_LEFT, _RIGHT)))
 """
-# Two classes `C` in a set, each read through a closure told apart only by a `tag` no walk reads.
-# In a class body `f_locals` is the namespace itself, so `_set` binds `SCALE` in its caller's.
-_FRAME_PIPELINE = """import functools
-import sys
-
-from pivot import Pipeline, stage
-
-
-def _set(name, value):
-    sys._getframe(1).f_locals[name] = value
-
-
-def make(cls):
-    def _helper():
-        return cls.SCALE
-
-    _helper.__qualname__ = "_helper"
-    return _helper
-
-
-class C:
-    _set("SCALE", {left})
-
-
-_LEFT = make(C)
-_LEFT.tag = "left"
-
-
-class C:
-    _set("SCALE", {right})
-
-
-_RIGHT = make(C)
-_RIGHT.tag = "right"
-del C
-
-
-def collect(fs):
-    return sorted((f.tag, f()) for f in fs)
-
-
-_BOUND = functools.partial(collect, frozenset((_LEFT, _RIGHT)))
-"""
 _SWAP = ((1, 2), (2, 1))
 _LIMIT = "Named limit placed on BET-1969: the swap leaves the stage cached with the old output"
 
@@ -489,29 +446,5 @@ def test_a_swap_of_the_bases_of_two_pydantic_models_reruns_the_stage(
         (2, 1): "[('left', False), ('right', True)]",
     }
     project = functools.partial(_helper_classes_project, _BASED_PIPELINE)
-    cached, forced = _helper_cached_and_forced(tmp_path, project, _SWAP, outputs)
-    assert cached == forced, "The swap must rerun the stage: the cached output is the old one"
-
-
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="Named limit for spec v18: the swap leaves the stage cached with the old output",
-)
-def test_a_swap_of_values_written_through_the_callers_frame_reruns_the_stage(
-    tmp_path: pathlib.Path,
-) -> None:
-    """Two classes `C` in a set, each read through a closure told apart only by a tag no walk
-    reads, bind `SCALE` by calling `_set("SCALE", v)` in their bodies with their own literals,
-    where `_set` is a module-level function that writes its caller's frame; a source edit swaps
-    the literals. The mask cannot see that write, and the callee is neither a name the class body
-    binds nor `vars`, `locals`, `exec` or `eval`, so no class-body fallback runs: each literal
-    stays in its class's code and tells the holders apart, and the swap changes only which unread
-    tag goes with each value. A named limit for spec v18
-    (dispatch://BET-2642/comment/08b54dba-0123-49e6-816e-ea5e83645e76), where `pivot repro` keeps
-    the old output while `pivot repro --force` writes the new one, so the last assertion fails
-    while Pivot does not see the write."""
-    outputs = {(1, 2): "[('left', 1), ('right', 2)]", (2, 1): "[('left', 2), ('right', 1)]"}
-    project = functools.partial(_helper_classes_project, _FRAME_PIPELINE)
     cached, forced = _helper_cached_and_forced(tmp_path, project, _SWAP, outputs)
     assert cached == forced, "The swap must rerun the stage: the cached output is the old one"

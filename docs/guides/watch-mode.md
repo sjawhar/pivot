@@ -86,14 +86,10 @@ Changes that trigger re-runs:
   and every stage downstream of it, and `pivot pull` recovers nothing at or below it. A downstream
   stage whose inputs are unchanged stays cached. To end the reruns, give the holders distinct
   names, or make them differ in something Pivot reads other than their values under a shared
-  key, such as their code. Pivot also takes this fallback, with the same reruns, where a holder's
-  value or source is too deep to compare the holders without their values (the warning names the
-  refusal; make that source or value shallower), and where a class holder chooses or computes the
-  shared attribute where Pivot cannot leave its value out of its code: inside an `if`, `for`,
-  `while`, `match`, `try` or `with`, through `vars()`, `locals()`, `exec`, `eval` or a function
-  the class body defines and calls, or from a name the class body binds (the warning names the
-  class and the attribute; write that attribute as an assignment of its own value at the top
-  level of the class body)
+  key, such as a function holder's body (text that runs when a holder is created does not
+  count: Pivot hides it). Pivot also takes this fallback, with the same reruns, where a
+  holder's value or source is too deep to compare the holders without their values (the
+  warning names the refusal; make that source or value shallower)
   ([Shared value keys](../architecture/fingerprinting.md#shared-value-keys))
 
 Changes that do **not** trigger re-runs:

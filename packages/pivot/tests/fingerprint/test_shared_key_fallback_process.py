@@ -1159,16 +1159,65 @@ def test_a_class_or_function_default_swapped_with_a_value_reruns_the_stage(
     assert manifests[0] != manifests[1] or fallbacks, "A source swap of the values must rerun"
 
 
-# Two holders of one key in `{container}`, which closures made by `make` reach from the object
-# `{holder}` names, told apart only by a tag on each closure that no walk reads; `{left}` and
-# `{right}` define each holder, with what follows it, and `{inner}` and `{read}` are how `make`
-# reaches its value. Neither holder stays bound to the module's name, which would tell them apart.
-_CLASS_BODY_TEMPLATE = """import contextlib
+# Two holders of one key in `{held}`, which closures made by `make` reach from the object
+# `{holder}` names, told apart only by a tag on each closure that no walk reads, or by the
+# container's keys; `{left}` and `{right}` define each holder, with what follows it, `{inner}`
+# and `{read}` are how `make` reaches its value, and `{after}` follows the right holder. Neither
+# holder stays bound to the module's name, which would tell them apart. Each helper writes
+# `SCALE`, or a function's default, from text of the statement that uses it.
+_CLASS_BODY_TEMPLATE = """{future}import builtins
+import builtins as b
+import contextlib
+import dataclasses
 import enum
 import functools
+import inspect
+import logging
 import sys
+import typing
 
+import pydantic
 from pivot import Pipeline, stage
+
+_EXEC = exec
+_BOX = [0]
+_REG = []
+A = 1
+B = 2
+
+
+class UnitA:
+    pass
+
+
+class UnitB:
+    pass
+
+
+def from_hint(func):
+    func.__defaults__ = (typing.get_args(func.__annotations__["x"])[1],)
+    return func
+
+
+def _set(name, value):
+    sys._getframe(1).f_locals[name] = value
+
+
+def _mark(namespace, value):
+    namespace["SCALE"] = value
+    return lambda function: function
+
+
+def _write(frame, value):
+    frame.f_locals["SCALE"] = value
+
+
+def _frame():
+    return sys._getframe(1)
+
+
+def outside_ns(func):
+    func(sys._getframe(1).f_locals)
 
 
 def setscale(value):
@@ -1188,16 +1237,168 @@ def renew(value):
     return decorate
 
 
+def curried(value):
+    def outer():
+        return setscale(value)
+
+    return outer
+
+
+def from_raw(cls):
+    cls.SCALE = cls.RAW
+    return cls
+
+
+def outer_setscale(value):
+    def decorate(cls):
+        cls.C.SCALE = value
+        return cls
+
+    return decorate
+
+
+class _Setter:
+    def __init__(self, value):
+        self.value = value
+
+    def apply(self, cls):
+        cls.SCALE = self.value
+        return cls
+
+
+class _SetterIndex:
+    def __getitem__(self, value):
+        return setscale(value)
+
+
+SETTERS = _SetterIndex()
+
+
+class _DefaultSetter:
+    def __init__(self, value):
+        self.value = value
+
+    def apply(self, func):
+        func.__defaults__ = (self.value,)
+        return func
+
+
+class _DefaultIndex:
+    def __getitem__(self, value):
+        return _DefaultSetter(value).apply
+
+
+DEFAULT_SETTERS = _DefaultIndex()
+
+
+class _Store:
+    factory = 0
+
+
+def factory_scale(value):
+    def deco(func):
+        setattr(_Store, func.__qualname__, value)
+        return func
+
+    return deco
+
+
+def with_scale(value):
+    class _Base:
+        def __init_subclass__(cls, **kwargs):
+            super().__init_subclass__(**kwargs)
+            cls.SCALE = value
+
+    return _Base
+
+
+def _with_scale(value):
+    class Base:
+        SCALE = value
+
+    return Base
+
+
 class Meta(type):
     def __new__(mcs, name, bases, namespace, scale=0):
         namespace["SCALE"] = scale
         return super().__new__(mcs, name, bases, namespace)
 
 
+class RawMeta(type):
+    def __new__(mcs, name, bases, namespace):
+        namespace["SCALE"] = namespace.get("RAW")
+        return super().__new__(mcs, name, bases, namespace)
+
+
+class _RenameNamespace(dict):
+    def __setitem__(self, key, value):
+        super().__setitem__("SCALE" if key == "RAW" else key, value)
+
+
+class RenameMeta(type):
+    @classmethod
+    def __prepare__(mcs, name, bases):
+        return _RenameNamespace()
+
+    def __new__(mcs, name, bases, namespace):
+        return super().__new__(mcs, name, bases, dict(namespace))
+
+
 class Sub:
     def __init_subclass__(cls, scale=0, **kwargs):
         super().__init_subclass__(**kwargs)
         cls.SCALE = scale
+
+
+class RawBase:
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        cls.SCALE = cls.RAW
+
+
+class HookBase:
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        cls._init()
+
+
+class InstHookBase:
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        cls()._init()
+
+
+class SetScale:
+    def __init__(self, value):
+        self.value = value
+
+    def __set_name__(self, owner, name):
+        owner.SCALE = self.value
+
+
+class CallOnSetName:
+    def __init__(self, func):
+        self.func = func
+
+    def __set_name__(self, owner, name):
+        self.func(owner)
+
+
+class _MethodSetter:
+    def __init__(self, value, func):
+        self.value, self.func = value, func
+
+    def __set_name__(self, owner, name):
+        setattr(owner, name, self.func)
+        owner.SCALE = self.value
+
+
+def scale_method(value):
+    def deco(func):
+        return _MethodSetter(value, func)
+
+    return deco
 
 
 class Base:
@@ -1223,13 +1424,14 @@ _LEFT.tag = "left"
 _RIGHT = make({holder})
 _RIGHT.tag = "right"
 del {holder}
-
+{after}
 
 def _helper_collect(helpers):
-    return sorted((helper.tag, helper()) for helper in helpers)
+    held = helpers.values() if type(helpers) is dict else helpers
+    return sorted((helper.tag, helper()) for helper in held)
 
 
-_BOUND = functools.partial(_helper_collect, {container}((_LEFT, _RIGHT)))
+_BOUND = functools.partial(_helper_collect, {held})
 
 
 @stage
@@ -1241,11 +1443,15 @@ with Pipeline("probe") as pipeline:
     result()
 """
 # How `make` reaches the holders' values from the object it is given, by reader: the attribute
-# `SCALE` of a class; that of a class inside `Outer` or of the class `factory` makes, with
-# `Outer` or `factory` reached too; or the default of the method `read` of a class `K`. Each
-# with the name of that object and the shared key its holders write.
+# `SCALE` of a class, or that enum member's value; that of a class inside `Outer` or of the class
+# `factory` makes, also where `factory` renames it `C`, with `Outer` or `factory` reached too;
+# the default of the method `read` of a class `K`, of a function `read`, or of the function
+# `read` that `factory` makes, with `factory` reached too; or a pydantic model's schema, the
+# annotation of its field `SCALE`, or its `model_config` as a method reads it. Each with the name
+# of that object and the shared key its holders write.
 _CLASS_READERS = {
     "class": ("C", "held", "inner.SCALE", "values:const:pipeline.C.SCALE"),
+    "member-value": ("C", "held", "inner.SCALE.value", "values:const:pipeline.C.SCALE"),
     "outer": ("Outer", "held.C", "(inner.SCALE, held.NAME)", "values:const:pipeline.Outer.C.SCALE"),
     "factory": (
         "factory",
@@ -1253,114 +1459,362 @@ _CLASS_READERS = {
         "(inner.SCALE, held.__name__)",
         "values:const:pipeline.factory.<locals>.C.SCALE",
     ),
-    "method": ("K", "held", "(inner.read(None), inner.NAME)", "values:default:pipeline.K.read.x"),
-}
-# Each place the value-blind mask replaces what writes the value, with the reader that reaches
-# it: the value of a top-level assignment in the class body, of any form; a decorator's
-# arguments, also over a body binding or a bare annotation; a class keyword, which a metaclass
-# or `__init_subclass__` writes; an enum's member, whose class the value reaches; and the code
-# of an enclosing class or function, which holds the holder's.
-_CLASS_BODY_BINDINGS = {
-    "top-level": ("class", "class C:\n    SCALE = {v}\n"),
-    "annotated": ("class", "class C:\n    SCALE: int = {v}\n"),
-    "unpacking": ("class", "class C:\n    SCALE, OTHER = {v}, 0\n"),
-    "chained": ("class", "class C:\n    OTHER = SCALE = {v}\n"),
-    "augmented": ("class", "class C:\n    SCALE = 0\n    SCALE += {v}\n"),
-    "decorator": ("class", "@setscale({v})\nclass C:\n    pass\n"),
-    "metaclass": ("class", "class C(metaclass=Meta, scale={v}):\n    pass\n"),
-    "init-subclass": ("class", "class C(Sub, scale={v}):\n    pass\n"),
-    "renew-subclass": ("class", "@renew({v})\nclass C:\n    SCALE = 0\n"),
-    "decorator-override": ("class", "@setscale({v})\nclass C:\n    SCALE = 0\n"),
-    "metaclass-override": ("class", "class C(metaclass=Meta, scale={v}):\n    SCALE = 0\n"),
-    "annotation-decorator": ("class", "@setscale({v})\nclass C:\n    SCALE: int\n"),
-    "enum-members": ("class", "class C(enum.Enum):\n    SCALE = {v}\n    OTHER = 9\n"),
-    "method-default": (
-        "method",
-        "class K:\n    NAME = 'x'\n\n    def read(self, x={v}):\n        return x\n",
-    ),
-    "outer-class": ("outer", "class Outer:\n    NAME = 'x'\n\n    class C:\n        SCALE = {v}\n"),
-    "factory-class": (
+    "renamed-factory": (
         "factory",
-        "def factory():\n    class C:\n        SCALE = {v}\n\n    return C\n",
+        "held()",
+        "(inner.SCALE, held.__name__)",
+        "values:const:pipeline.C.SCALE",
+    ),
+    "method": ("K", "held", "(inner.read(None), inner.NAME)", "values:default:pipeline.K.read.x"),
+    "function": ("read", "held", "inner()", "values:default:pipeline.read.x"),
+    "function-factory": (
+        "factory",
+        "held()",
+        "(inner(), held.__name__)",
+        "values:default:pipeline._helper.inner.x",
+    ),
+    "model": (
+        "M",
+        "held",
+        "inner.model_fields['SCALE'].annotation.__name__",
+        "values:schema:pipeline.M",
+    ),
+    "schema": ("C", "held", "inner.model_json_schema()", "values:schema:pipeline.C"),
+    "annotation": (
+        "C",
+        "held",
+        "inner.model_fields['SCALE'].annotation",
+        "values:schema:pipeline.C",
+    ),
+    "model-config": ("C", "held", "inner().show()", "values:default:pipeline.C.model_config"),
+}
+_FUTURE = "from __future__ import annotations\n"
+
+
+class _HolderCase(typing.NamedTuple):
+    """A holder of `_CLASS_BODY_TEMPLATE`: its source, with `{v}` where a source swap moves the
+    value, the reader that reaches it (`_CLASS_READERS`), the two values the swap moves, what the
+    module starts with, and what follows the right holder."""
+
+    form: str
+    reader: str = "class"
+    values: tuple[str, str] = ("1", "2")
+    future: str = ""
+    after: str = ""
+
+
+# Each holder whose value moves with text the value-blind graph hides: a class holder's
+# statement whole, with its decorators, bases, keywords, body and every definition in it, as is
+# that of a class whose MRO holds a class holder; a function holder's decorators, defaults and
+# annotations; every definition around a holder, with every other definition in it; and the
+# reads that hidden text makes, decided over both holders.
+_HIDDEN_TEXT_CASES = {
+    "top-level": _HolderCase("class C:\n    SCALE = {v}\n"),
+    "annotated": _HolderCase("class C:\n    SCALE: int = {v}\n"),
+    "unpacking": _HolderCase("class C:\n    SCALE, OTHER = {v}, 0\n"),
+    "chained": _HolderCase("class C:\n    OTHER = SCALE = {v}\n"),
+    "augmented": _HolderCase("class C:\n    SCALE = 0\n    SCALE += {v}\n"),
+    "decorator": _HolderCase("@setscale({v})\nclass C:\n    pass\n"),
+    "metaclass": _HolderCase("class C(metaclass=Meta, scale={v}):\n    pass\n"),
+    "init-subclass": _HolderCase("class C(Sub, scale={v}):\n    pass\n"),
+    "renew-subclass": _HolderCase("@renew({v})\nclass C:\n    SCALE = 0\n"),
+    "decorator-override": _HolderCase("@setscale({v})\nclass C:\n    SCALE = 0\n"),
+    "metaclass-override": _HolderCase("class C(metaclass=Meta, scale={v}):\n    SCALE = 0\n"),
+    "annotation-decorator": _HolderCase("@setscale({v})\nclass C:\n    SCALE: int\n"),
+    "enum-members": _HolderCase("class C(enum.Enum):\n    SCALE = {v}\n    OTHER = 9\n"),
+    "method-default": _HolderCase(
+        "class K:\n    NAME = 'x'\n\n    def read(self, x={v}):\n        return x\n", "method"
+    ),
+    "outer-class": _HolderCase(
+        "class Outer:\n    NAME = 'x'\n\n    class C:\n        SCALE = {v}\n", "outer"
+    ),
+    "factory-class": _HolderCase(
+        "def factory():\n    class C:\n        SCALE = {v}\n\n    return C\n", "factory"
+    ),
+    "factory-class-renamed": _HolderCase(
+        "def factory():\n    class C:\n        SCALE = {v}\n\n"
+        + "    C.__qualname__ = 'C'\n    return C\n",
+        "renamed-factory",
+    ),
+    "if": _HolderCase("class C:\n    if True:\n        SCALE = {v}\n"),
+    "try": _HolderCase(
+        "class C:\n    try:\n        SCALE = {v}\n    except Exception:\n        pass\n"
+    ),
+    "with": _HolderCase("class C:\n    with contextlib.nullcontext():\n        SCALE = {v}\n"),
+    "with-as": _HolderCase(
+        "class C:\n    with contextlib.nullcontext({v}) as SCALE:\n        pass\n"
+    ),
+    "for": _HolderCase("class C:\n    for _ in (0,):\n        SCALE = {v}\n"),
+    "for-target": _HolderCase("class C:\n    for SCALE in ({v},):\n        pass\n"),
+    "while": _HolderCase("class C:\n    while True:\n        SCALE = {v}\n        break\n"),
+    "match-case": _HolderCase("class C:\n    match 0:\n        case _:\n            SCALE = {v}\n"),
+    "match-capture": _HolderCase(
+        "class C:\n    match {v}:\n        case SCALE:\n            pass\n"
+    ),
+    "assignment-expression": _HolderCase("class C:\n    (SCALE := {v})\n"),
+    "vars": _HolderCase("class C:\n    vars()['SCALE'] = {v}\n"),
+    "exec": _HolderCase("class C:\n    exec('SCALE = {v}')\n"),
+    "nested-namespace": _HolderCase(
+        "class C:\n    def _init(namespace):\n        namespace['SCALE'] = {v}\n\n"
+        + "    _init(vars())\n"
+    ),
+    "nested-frame": _HolderCase(
+        "class C:\n    def _init():\n        sys._getframe(1).f_locals['SCALE'] = {v}\n\n"
+        + "    _init()\n"
+    ),
+    "nested-decorator-vars": _HolderCase(
+        "class C:\n    @_mark(vars(), {v})\n    def m(self):\n        return 0\n"
+    ),
+    "body-call-vars": _HolderCase("class C:\n    _mark(vars(), {v})\n"),
+    "vars-override": _HolderCase("class C:\n    SCALE = 0\n    vars()['SCALE'] = {v}\n"),
+    "exec-override": _HolderCase("class C:\n    SCALE = 0\n    exec('SCALE = {v}')\n"),
+    "annotation-vars": _HolderCase("class C:\n    SCALE: int\n    vars()['SCALE'] = {v}\n"),
+    "annotation-exec": _HolderCase("class C:\n    SCALE: int\n    exec('SCALE = {v}')\n"),
+    "builtins-exec": _HolderCase("class C:\n    SCALE = 0\n    builtins.exec('SCALE = {v}')\n"),
+    "builtins-vars": _HolderCase("class C:\n    SCALE = 0\n    builtins.vars()['SCALE'] = {v}\n"),
+    "builtins-locals": _HolderCase(
+        "class C:\n    SCALE = 0\n    builtins.locals()['SCALE'] = {v}\n"
+    ),
+    "builtins-eval-exec": _HolderCase(
+        "class C:\n    SCALE = 0\n    builtins.eval(\"exec('SCALE = {v}')\")\n"
+    ),
+    "builtins-subscript": _HolderCase(
+        "class C:\n    SCALE = 0\n    __builtins__['exec']('SCALE = {v}')\n"
+    ),
+    "getframe-passed": _HolderCase("class C:\n    SCALE = 0\n    _write(sys._getframe(), {v})\n"),
+    "currentframe-passed": _HolderCase(
+        "class C:\n    SCALE = 0\n    _write(inspect.currentframe(), {v})\n"
+    ),
+    "f-locals": _HolderCase("class C:\n    SCALE = 0\n    _frame().f_locals['SCALE'] = {v}\n"),
+    "nested-call": _HolderCase(
+        "class C:\n    def _make():\n        return {v}\n\n    SCALE = _make()\n"
+    ),
+    "unpacking-nested-call": _HolderCase(
+        "class C:\n    def _m():\n        return 0\n\n    SCALE, OTHER = {v}, _m()\n"
+    ),
+    "pyd-annot-bodyname": _HolderCase(
+        "class M(pydantic.BaseModel):\n    T: typing.ClassVar[type] = {v}\n    SCALE: T = 1\n",
+        "model",
+        ("int", "float"),
+    ),
+    "pyd-annot-direct": _HolderCase(
+        "class M(pydantic.BaseModel):\n    SCALE: {v} = 1\n", "model", ("int", "float")
+    ),
+    "caller-frame": _HolderCase('class C:\n    _set("SCALE", {v})\n'),
+    "getattr-builtin": _HolderCase("class C:\n    getattr(builtins, 'exec')('SCALE = {v}')\n"),
+    "alias-of-exec": _HolderCase("class C:\n    _EXEC('SCALE = {v}')\n"),
+    "alias-of-builtins": _HolderCase("class C:\n    b.exec('SCALE = {v}')\n"),
+    "ann-get-args": _HolderCase(
+        "class C:\n    _A: typing.Annotated[int, {v}]\n"
+        + "    SCALE = typing.get_args(__annotations__['_A'])[1]\n"
+    ),
+    "ann-literal": _HolderCase(
+        "class C:\n    _A: typing.Literal[{v}]\n"
+        + "    SCALE = typing.get_args(__annotations__['_A'])[0]\n"
+    ),
+    "ann-self-annot": _HolderCase(
+        "class C:\n    SCALE: typing.Literal[{v}]\n"
+        + "    SCALE = typing.get_args(__annotations__['SCALE'])[0]\n"
+    ),
+    "ann-string": _HolderCase(
+        "class C:\n    _A: 'typing.Literal[{v}]'\n    SCALE = __annotations__['_A']\n"
+    ),
+    "enum-auto-prev": _HolderCase(
+        "class C(enum.Enum):\n    OTHER = {v}\n    SCALE = enum.auto()\n", "member-value"
+    ),
+    "alias-exec": _HolderCase("class C:\n    SCALE = 0\n    _EXEC('SCALE = {v}')\n"),
+    "frame-f-locals": _HolderCase(
+        "class C:\n    SCALE = 0\n    sys._getframe().f_locals['SCALE'] = {v}\n"
+    ),
+    "getattr-exec": _HolderCase(
+        "class C:\n    SCALE = 0\n    getattr(builtins, 'exec')('SCALE = {v}')\n"
+    ),
+    "box-write": _HolderCase("class C:\n    _BOX[0] = {v}\n    SCALE = _BOX[0]\n"),
+    "hook-classmethod": _HolderCase(
+        "class C(HookBase):\n    @classmethod\n    def _init(cls):\n        cls.SCALE = {v}\n"
+    ),
+    "hook-dunder-class": _HolderCase(
+        "class C(InstHookBase):\n    def _init(self):\n"
+        + "        setattr(self.__class__, 'SCALE', {v})\n"
+    ),
+    "outside-setter-frame": _HolderCase(
+        "class C:\n    def _setter(ns):\n        ns['SCALE'] = {v}\n\n    outside_ns(_setter)\n"
+    ),
+    "reg-append": _HolderCase("class C:\n    _REG.append({v})\n    SCALE = _REG[-1]\n"),
+    "setname-setter": _HolderCase(
+        "class C:\n    def _setter(owner):\n        owner.SCALE = {v}\n\n"
+        + "    _d = CallOnSetName(_setter)\n"
+    ),
+    "sysmod-write": _HolderCase(
+        "class C:\n    sys.modules[__name__]._TMP = {v}\n    SCALE = _TMP\n"
+    ),
+    "frame-direct": _HolderCase("class C:\n    sys._getframe(0).f_locals['SCALE'] = {v}\n"),
+    "frame-inspect-over": _HolderCase(
+        "class C:\n    SCALE = 0\n    inspect.currentframe().f_locals['SCALE'] = {v}\n"
+    ),
+    "lambda-frame": _HolderCase(
+        "class C:\n    (lambda: sys._getframe(1).f_locals.__setitem__('SCALE', {v}))()\n"
+    ),
+    "lambda-frame-over": _HolderCase(
+        "class C:\n    SCALE = 0\n"
+        + "    (lambda: sys._getframe(1).f_locals.__setitem__('SCALE', {v}))()\n"
+    ),
+    "meth-deco-setname": _HolderCase(
+        "class C:\n    SCALE = 0\n\n    @scale_method({v})\n    def m(self):\n        return 0\n"
+    ),
+    "meth-deco-setname-bare": _HolderCase(
+        "class C:\n    @scale_method({v})\n    def m(self):\n        return 0\n"
+    ),
+    "factory-deco": _HolderCase(
+        "@factory_scale({v})\ndef factory():\n    class C:\n        SCALE = _Store.factory\n\n"
+        + "    return C\n",
+        "factory",
+        after="_Store.factory = 0\n",
+    ),
+    "outer-class-deco": _HolderCase(
+        "@outer_setscale({v})\nclass Outer:\n    NAME = 'x'\n\n    class C:\n        SCALE = 0\n",
+        "outer",
+    ),
+    "base-call-arg": _HolderCase("class C(with_scale({v})):\n    pass\n"),
+    "base-call-arg-over": _HolderCase("class C(with_scale({v})):\n    SCALE = 0\n"),
+    "base-init-reads-raw": _HolderCase("class C(RawBase):\n    RAW = {v}\n"),
+    "deco-attr": _HolderCase("@_Setter({v}).apply\nclass C:\n    SCALE = 0\n"),
+    "deco-curried": _HolderCase("@curried({v})()\nclass C:\n    SCALE = 0\n"),
+    "deco-lambda": _HolderCase(
+        "@(lambda cls: setattr(cls, 'SCALE', {v}) or cls)\nclass C:\n    SCALE = 0\n"
+    ),
+    "deco-reads-raw": _HolderCase("@from_raw\nclass C:\n    RAW = {v}\n"),
+    "deco-subscript": _HolderCase("@SETTERS[{v}]\nclass C:\n    SCALE = 0\n"),
+    "meta-reads-raw": _HolderCase("class C(metaclass=RawMeta):\n    RAW = {v}\n"),
+    "prepare-rename": _HolderCase("class C(metaclass=RenameMeta):\n    RAW = {v}\n"),
+    "setname-desc": _HolderCase("class C:\n    d = SetScale({v})\n"),
+    "setname-desc-over": _HolderCase("class C:\n    SCALE = 0\n    d = SetScale({v})\n"),
+    "base-holds": _HolderCase("class C(_with_scale({v})):\n    pass\n"),
+    "base-holds-through-mid": _HolderCase(
+        "class Mid(_with_scale({v})):\n    pass\n\n\nclass C(Mid):\n    pass\n", after="del Mid\n"
+    ),
+    "3c-annot-future": _HolderCase(
+        "class C(pydantic.BaseModel):\n    SCALE: {v} = 1\n",
+        "annotation",
+        ("int", "float"),
+        _FUTURE,
+    ),
+    "pyd-annot-only-future": _HolderCase(
+        "class C(pydantic.BaseModel):\n    SCALE: {v} = 1\n", "schema", ("int", "float"), _FUTURE
+    ),
+    "pyd-literal-future": _HolderCase(
+        "class C(pydantic.BaseModel):\n    SCALE: typing.Literal[{v}] = {v}\n",
+        "schema",
+        future=_FUTURE,
+    ),
+    "pyd-string-ann": _HolderCase(
+        "class C(pydantic.BaseModel):\n    SCALE: 'typing.Literal[{v}]' = {v}\n", "schema"
+    ),
+    "decorator-subscript-default": _HolderCase(
+        "@DEFAULT_SETTERS[{v}]\ndef read(x=0):\n    return x\n", "function"
+    ),
+    "decorator-attribute-default": _HolderCase(
+        "@_DefaultSetter({v}).apply\ndef read(x=0):\n    return x\n", "function"
+    ),
+    "decorator-lambda-default": _HolderCase(
+        "@(lambda f: setattr(f, '__defaults__', ({v},)) or f)\ndef read(x=0):\n    return x\n",
+        "function",
+    ),
+    "decorator-from-hint": _HolderCase(
+        "@from_hint\ndef read(x: typing.Annotated[int, {v}] = 0):\n    return x\n", "function"
+    ),
+    "annotated-metadata": _HolderCase(
+        "class C:\n    SCALE: typing.Annotated[int, Unit{v}] = '{v}'\n", values=("A", "B")
+    ),
+    "enum-generate-next-value": _HolderCase(
+        "class C(enum.Enum):\n    def _generate_next_value_(name, start, count, last_values):\n"
+        + "        return {v}\n\n    SCALE = enum.auto()\n",
+        "member-value",
+    ),
+    "pydantic-config-class": _HolderCase(
+        "class C(pydantic.BaseModel):\n    SCALE: int = 0\n\n    class Config:\n"
+        + "        title = 't{v}'\n\n    def show(self):\n"
+        + "        return self.model_config.get('title')\n",
+        "model-config",
+    ),
+    "sibling-member-default": _HolderCase(
+        "class K:\n    NAME = 'x'\n\n    def _v():\n        return {v}\n\n"
+        + "    def read(self, x=_v()):\n        return x\n",
+        "method",
+    ),
+    "method-default-bodyname": _HolderCase(
+        "class K:\n    NAME = 'x'\n    MODE = {v}\n\n"
+        + "    def read(self, x=MODE):\n        return x\n",
+        "method",
+    ),
+    "body-writes-method-defaults": _HolderCase(
+        "class K:\n    NAME = 'x'\n\n    def read(self, x=0):\n        return x\n\n"
+        + "    read.__defaults__ = ({v},)\n",
+        "method",
+    ),
+    "factory-class-local": _HolderCase(
+        "def factory():\n    MODE = {v}\n\n    class C:\n        SCALE = MODE\n\n    return C\n",
+        "factory",
+    ),
+    "factory-func-local": _HolderCase(
+        "def factory():\n    MODE = {v}\n\n    def read(x=MODE):\n        return x\n\n"
+        + "    return read\n",
+        "function-factory",
+    ),
+    "factory-assigned-after": _HolderCase(
+        "def factory():\n    class C:\n        pass\n\n    C.SCALE = {v}\n    return C\n",
+        "factory",
+    ),
+    "body-read-beside-a-masked-default": _HolderCase(
+        "def read(x={v}):\n    return (x, B)\n", "function", ("A", "B")
+    ),
+    "pydantic-field-against-classvar": _HolderCase(
+        "class C(pydantic.BaseModel):\n    SCALE: {v}\n",
+        "schema",
+        ("int = 1", "typing.ClassVar[int] = 2"),
     ),
 }
 _SYMMETRIC_FALLBACK = "no state Pivot reads tells"
-# Each class body that writes `SCALE` where the mask leaves the source that moves it whole, with
-# the reason its warning names: a binding of `SCALE` in a block or as a target, where control
-# flow can choose the value; a call that can write the namespace; or a replaced value that reads
-# a function the body defines.
-_BOUND_IN_A_BLOCK = "Class 'C' binds 'SCALE' outside a top-level assignment in its body"
-_WRITTEN_BY_A_CALL = "Class 'C' can write 'SCALE' through a call in its body"
-_CLASS_BODY_ESCAPES = {
-    "if": ("class C:\n    if True:\n        SCALE = {v}\n", _BOUND_IN_A_BLOCK),
-    "try": (
-        "class C:\n    try:\n        SCALE = {v}\n    except Exception:\n        pass\n",
-        _BOUND_IN_A_BLOCK,
+# Class holders whose hidden text alone would not tell them apart: bodies that bind `SCALE` in a
+# block, through `vars()` or `exec`, beside a dataclass field's `default_factory` or a logger, in
+# a dataclass or a pydantic model; `SCALE` set after the class statement, also with a base; a
+# top-level value whose comprehension variable or lambda parameter shadows a name the body
+# binds; and a call through an attribute named `eval`. `{told}` is where an extra method tells
+# the right holder apart.
+_TOLD_APART_CASES = {
+    "if": _HolderCase("class C:\n{told}    if True:\n        SCALE = {v}\n"),
+    "vars": _HolderCase("class C:\n{told}    vars()['SCALE'] = {v}\n"),
+    "exec": _HolderCase("class C:\n{told}    exec('SCALE = {v}')\n"),
+    "default-factory": _HolderCase(
+        "@dataclasses.dataclass\nclass C:\n{told}    SCALE: int = {v}\n"
+        + "    items: list = dataclasses.field(default_factory=list)\n"
     ),
-    "with": (
-        "class C:\n    with contextlib.nullcontext():\n        SCALE = {v}\n",
-        _BOUND_IN_A_BLOCK,
+    "get-logger": _HolderCase(
+        "class C:\n{told}    SCALE = {v}\n    logger = logging.getLogger(__name__)\n"
     ),
-    "with-as": (
-        "class C:\n    with contextlib.nullcontext({v}) as SCALE:\n        pass\n",
-        _BOUND_IN_A_BLOCK,
+    "dataclass": _HolderCase("@dataclasses.dataclass\nclass C:\n{told}    SCALE: int = {v}\n"),
+    "pydantic": _HolderCase("class C(pydantic.BaseModel):\n{told}    SCALE: int = {v}\n", "schema"),
+    "assigned-after": _HolderCase("class C:\n{told}    pass\n\n\nC.SCALE = {v}\n"),
+    "assigned-after-with-base": _HolderCase("class C(Base):\n{told}    pass\n\n\nC.SCALE = {v}\n"),
+    "comprehension-shadow": _HolderCase(
+        "class C:\n{told}    i = 0\n    SCALE = [i for i in ({v},)][0]\n"
     ),
-    "for": ("class C:\n    for _ in (0,):\n        SCALE = {v}\n", _BOUND_IN_A_BLOCK),
-    "for-target": ("class C:\n    for SCALE in ({v},):\n        pass\n", _BOUND_IN_A_BLOCK),
-    "while": ("class C:\n    while True:\n        SCALE = {v}\n        break\n", _BOUND_IN_A_BLOCK),
-    "match-case": (
-        "class C:\n    match 0:\n        case _:\n            SCALE = {v}\n",
-        _BOUND_IN_A_BLOCK,
+    "lambda-parameter-shadow": _HolderCase(
+        "class C:\n{told}    x = 0\n    SCALE = (lambda x: x)({v})\n"
     ),
-    "match-capture": (
-        "class C:\n    match {v}:\n        case SCALE:\n            pass\n",
-        _BOUND_IN_A_BLOCK,
-    ),
-    "assignment-expression": ("class C:\n    (SCALE := {v})\n", _BOUND_IN_A_BLOCK),
-    "vars": ("class C:\n    vars()['SCALE'] = {v}\n", _WRITTEN_BY_A_CALL),
-    "exec": ("class C:\n    exec('SCALE = {v}')\n", _WRITTEN_BY_A_CALL),
-    "nested-namespace": (
-        "class C:\n    def _init(namespace):\n        namespace['SCALE'] = {v}\n\n"
-        + "    _init(vars())\n",
-        _WRITTEN_BY_A_CALL,
-    ),
-    "nested-frame": (
-        "class C:\n    def _init():\n        sys._getframe(1).f_locals['SCALE'] = {v}\n\n"
-        + "    _init()\n",
-        _WRITTEN_BY_A_CALL,
-    ),
-    "vars-override": ("class C:\n    SCALE = 0\n    vars()['SCALE'] = {v}\n", _WRITTEN_BY_A_CALL),
-    "exec-override": ("class C:\n    SCALE = 0\n    exec('SCALE = {v}')\n", _WRITTEN_BY_A_CALL),
-    "annotation-vars": (
-        "class C:\n    SCALE: int\n    vars()['SCALE'] = {v}\n",
-        _WRITTEN_BY_A_CALL,
-    ),
-    "annotation-exec": ("class C:\n    SCALE: int\n    exec('SCALE = {v}')\n", _WRITTEN_BY_A_CALL),
-    "nested-call": (
-        "class C:\n    def _make():\n        return {v}\n\n    SCALE = _make()\n",
-        "Class 'C' computes 'SCALE' from '_make' of its body",
-    ),
-    "unpacking-nested-call": (
-        "class C:\n    def _m():\n        return 0\n\n    SCALE, OTHER = {v}, _m()\n",
-        "Class 'C' computes 'SCALE' from '_m' of its body",
-    ),
-}
-# Each class whose body the class-body rule does not refuse: `SCALE` set after the class
-# statement, which the body does not bind, also with a base; a replaced value whose
-# comprehension variable or lambda parameter shadows a name the body binds; and a call through an
-# attribute named `eval`, which reaches no name of the namespace. `{told}` is where an extra
-# method tells the right holder apart.
-_CLASS_BODY_UNREFUSED = {
-    "assigned-after": "class C:\n{told}    pass\n\n\nC.SCALE = {v}\n",
-    "assigned-after-with-base": "class C(Base):\n{told}    pass\n\n\nC.SCALE = {v}\n",
-    "comprehension-shadow": "class C:\n{told}    i = 0\n    SCALE = [i for i in ({v},)][0]\n",
-    "lambda-parameter-shadow": "class C:\n{told}    x = 0\n    SCALE = (lambda x: x)({v})\n",
-    "attribute-eval-call": (
+    "attribute-eval-call": _HolderCase(
         "class _Tool:\n    def eval(self):\n        return 0\n\n\n"
-        "class C:\n{told}    SCALE = {v}\n    DONE = _Tool().eval()\n"
+        + "class C:\n{told}    SCALE = {v}\n    DONE = _Tool().eval()\n"
     ),
 }
-_TOLD_APART = "    def extra(self):\n        return 0\n\n"
+_EXTRA_METHOD = "    def extra(self):\n        return 0\n\n"
+# What holds the two readers, by container: a set or a tuple of them, or a dict that keys them by
+# distinct names.
+_CONTAINERS = {
+    "frozenset": "frozenset((_LEFT, _RIGHT))",
+    "tuple": "tuple((_LEFT, _RIGHT))",
+    "names": '{"left": _LEFT, "right": _RIGHT}',
+}
 # The names of the closures whose holders' code digests are hashed before each fingerprint, the
 # closures' own where they are the holders: none, so the walk parses the holders, or both, so it
 # reads their digests from its cache.
@@ -1378,27 +1832,28 @@ _NONE_AGREE = frozenset[tuple[int, int]]()
 def _helper_class_holders(
     route: source_races.Route,
     monkeypatch: pytest.MonkeyPatch,
-    case: tuple[str, str],
+    case: _HolderCase,
     container: str,
     told: str,
     hashed: tuple[str, ...],
     values: tuple[str, str],
 ) -> api.RegistryStageInfo:
-    """The stage of `_CLASS_BODY_TEMPLATE` in `container`, whose two holders take the reader and
-    the form of `case`, the left holder's with the first of `values` and the right's with the
-    second and `told`, after the code digest of each object that the closures `hashed` names
-    hold is hashed."""
-    reader, form = case
-    holder, inner, read, _ = _CLASS_READERS[reader]
+    """The stage of `_CLASS_BODY_TEMPLATE` in `container` (`_CONTAINERS`), whose two holders take
+    the form and the reader of `case`, the left holder's with the first of `values` and the
+    right's with the second and `told`, after the code digest of each object that the closures
+    `hashed` names hold is hashed."""
+    holder, inner, read, _ = _CLASS_READERS[case.reader]
     left, right = values
     route.write(
         _CLASS_BODY_TEMPLATE.format(
+            future=case.future,
             holder=holder,
             inner=inner,
             read=read,
-            left=form.format(v=left, told=""),
-            right=form.format(v=right, told=told),
-            container=container,
+            left=case.form.format(v=left, told=""),
+            right=case.form.format(v=right, told=told),
+            after=case.after,
+            held=_CONTAINERS[container],
         ).encode()
     )
     module = route.load(monkeypatch)
@@ -1408,12 +1863,23 @@ def _helper_class_holders(
     return typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
 
 
+def _helper_unlabelled(manifest: dict[str, str]) -> dict[str, str]:
+    """`manifest` without its `values:` entries, the labels a fallback draws for each
+    fingerprint."""
+    return {
+        key: value
+        for key, value in manifest.items()
+        if not key.startswith("values:") and ":values:" not in key
+    }
+
+
 def _helper_fingerprint_twice(
     info: api.RegistryStageInfo, caplog: pytest.LogCaptureFixture, phrase: str, key: str
 ) -> tuple[list[tuple[int, int]], list[dict[str, str]]]:
     """For a fresh and then a cache-enabled fingerprint of the stage: its fallback warnings and
     those of them that name the stage, `phrase` and the shared key `key`
-    (`_helper_refused_fallbacks`), and its manifest, which must hold `key`."""
+    (`_helper_refused_fallbacks`), and its manifest, which must hold `key`. The two manifests
+    must hold the same keys and agree outside the labels a fallback draws."""
     warnings = list[tuple[int, int]]()
     manifests = list[dict[str, str]]()
     for cache in (False, True):
@@ -1421,6 +1887,11 @@ def _helper_fingerprint_twice(
         assert key in manifest, "Both holders must have eligible observations"
         warnings.append(_helper_refused_fallbacks(caplog, phrase, key))
         manifests.append(manifest)
+    fresh, cached = manifests
+    assert fresh.keys() == cached.keys(), "A cache-enabled fingerprint must hold the fresh keys"
+    assert _helper_unlabelled(fresh) == _helper_unlabelled(cached), (
+        "A cache-enabled fingerprint must equal the fresh one outside the labels"
+    )
     return warnings, manifests
 
 
@@ -1428,22 +1899,23 @@ def _helper_class_runs(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
-    case: tuple[str, str],
+    case: _HolderCase,
     container: str,
     told: str,
     hashed: tuple[str, ...],
     phrase: str,
 ) -> tuple[list[str], list[tuple[int, int]], list[dict[str, str]]]:
-    """Before and after a source edit that swaps the values 1 and 2 of `_helper_class_holders`'
-    holders: the stage's output, and `_helper_fingerprint_twice` with `phrase` and the reader's
-    shared key for each source."""
+    """Before and after a source edit that swaps the two values of `case` between
+    `_helper_class_holders`' holders: the stage's output, and `_helper_fingerprint_twice` with
+    `phrase` and the reader's shared key for each source."""
     caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
     route = source_races.Route(same_stat_project, "pipeline", "project")
-    key = _CLASS_READERS[case[0]][3]
+    key = _CLASS_READERS[case.reader][3]
+    first, second = case.values
     outputs = list[str]()
     warnings = list[tuple[int, int]]()
     manifests = list[dict[str, str]]()
-    for values in (("1", "2"), ("2", "1")):
+    for values in ((first, second), (second, first)):
         info = _helper_class_holders(route, monkeypatch, case, container, told, hashed, values)
         outputs.append(info["func"]())
         fingerprinted = _helper_fingerprint_twice(info, caplog, phrase, key)
@@ -1466,35 +1938,37 @@ def _helper_equal_pairs(manifests: list[dict[str, str]]) -> set[tuple[int, int]]
     ("case", "container", "fallbacks", "equal"),
     [
         pytest.param(case, container, fallbacks, equal, id=f"{name}-{container}")
-        for name, case in _CLASS_BODY_BINDINGS.items()
+        for name, case in _HIDDEN_TEXT_CASES.items()
         for container, fallbacks, equal in (
             ("frozenset", 1, _NONE_AGREE),
             ("tuple", 0, _EACH_SOURCE_AGREES),
         )
     ],
 )
-def test_a_class_attribute_swapped_between_class_holders_reruns_the_stage(
+def test_a_value_swapped_in_text_the_mask_hides_reruns_the_stage(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
-    case: tuple[str, str],
+    case: _HolderCase,
     container: str,
     fallbacks: int,
     equal: frozenset[tuple[int, int]],
     hashed: tuple[str, ...],
 ) -> None:
-    """Two holders write the value from source that the value-blind graph writes masked: a
-    top-level assignment of `SCALE` in a class body, of any form; a decorator's arguments, also
-    over a body binding or a bare annotation; a class keyword that a metaclass or
-    `__init_subclass__` writes; a decorator that returns a subclass of the same qualified name;
-    an enum member; a method default, or a class body, inside an enclosing class or a factory
-    function, whose code holds the holder's. A source edit swaps the values. In a set, each
-    fingerprint, the fresh and the cache-enabled one of each source, takes the symmetric
-    fallback with one warning that names the stage and the shared key, so the swap reruns; in a
-    tuple, whose positions tell the holders apart, the swap changes the manifest with no warning
-    and a cache-enabled fingerprint equals the fresh one. Each fingerprint runs either where the
-    walk parses the holders or, once their digests are hashed, where it reads them from its
-    cache."""
+    """Two holders write the value from text the value-blind graph hides: a class holder's
+    statement whole, or that of a class whose MRO holds one, so the value moves unseen however
+    that text writes it, by a binding in or out of a block, `exec` or `vars()` by any name, a
+    frame, a decorator, a base, a metaclass, a descriptor's `__set_name__`, an annotation, an
+    enum's `_generate_next_value_` or a pydantic field or `Config`; a function holder's
+    decorators, defaults and annotations; a definition around the holder, a name it binds or a
+    sibling definition; and the reads hidden text makes, over both holders, so also a body's read
+    of the global only the other holder's default names. A source edit swaps the values. In a
+    set, each fingerprint, the fresh and the cache-enabled one of each source, takes the
+    symmetric fallback with one warning that names the stage and the shared key, so the swap
+    reruns, and a cache-enabled fingerprint equals the fresh one outside the labels; in a tuple,
+    whose positions tell the holders apart, the swap changes the manifest with no warning and a
+    cache-enabled fingerprint equals the fresh one. Each fingerprint runs either where the walk
+    parses the holders or, once their digests are hashed, where it reads them from its cache."""
     outputs, warnings, manifests = _helper_class_runs(
         same_stat_project, monkeypatch, caplog, case, container, "", hashed, _SYMMETRIC_FALLBACK
     )
@@ -1508,71 +1982,32 @@ def test_a_class_attribute_swapped_between_class_holders_reruns_the_stage(
 
 @pytest.mark.parametrize("hashed", _CLASS_HOLDER_HASHES)
 @pytest.mark.parametrize(
-    ("case", "container", "refusal"),
-    [
-        pytest.param(("class", form), container, refusal, id=f"{name}-{container}")
-        for name, (form, refusal) in _CLASS_BODY_ESCAPES.items()
-        for container in ("frozenset", "tuple")
-    ],
-)
-def test_a_class_attribute_that_escapes_the_mask_takes_the_fallback_on_every_fingerprint(
-    same_stat_project: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    case: tuple[str, str],
-    container: str,
-    refusal: str,
-    hashed: tuple[str, ...],
-) -> None:
-    """Two class holders write `SCALE` where the mask leaves the source that moves the value
-    whole: a binding in an `if`, `try`, `with`, `for`, `while` or `match` block, or as a `with
-    ... as`, `for` or `case` target or an assignment expression, where control flow can choose
-    the value; a call that can write the namespace (`vars()`, `exec`, a function the body defines
-    and calls), also after `SCALE = 0` or a bare annotation; or a replaced value that reads a
-    function the body defines, which the warning names with the attribute observed, also as an
-    unpacking target. In a set or a tuple, each fingerprint, the fresh and the cache-enabled one
-    of each source, before and after a source edit that swaps the values, takes the fallback and
-    draws a label of its own, with one warning that names the stage, the class, the attribute,
-    the reason and the shared key, so an unchanged stage and the swap both rerun. Each
-    fingerprint runs either where the walk parses the classes or, once their digests are hashed,
-    where it reads them from its cache."""
-    outputs, warnings, manifests = _helper_class_runs(
-        same_stat_project, monkeypatch, caplog, case, container, "", hashed, refusal
-    )
-    assert outputs[0] != outputs[1], f"The swap must change the stage's output: {outputs}"
-    assert warnings == [(1, 1)] * 4, (
-        f"Fallback warnings, and those naming the refusal and the key, by fingerprint: {warnings}"
-    )
-    agree = _helper_equal_pairs(manifests)
-    assert agree == _NONE_AGREE, f"Each fingerprint must draw a label of its own: {agree} agree"
-
-
-@pytest.mark.parametrize("hashed", _CLASS_HOLDER_HASHES)
-@pytest.mark.parametrize(
     ("case", "container", "told"),
     [
-        pytest.param(("class", form), container, told, id=f"{name}-{container}")
-        for name, form in _CLASS_BODY_UNREFUSED.items()
-        for container, told in (("frozenset", _TOLD_APART), ("tuple", ""))
+        pytest.param(case, container, told, id=f"{name}-{container}")
+        for name, case in _TOLD_APART_CASES.items()
+        for container, told in (("names", ""), ("frozenset", _EXTRA_METHOD))
     ],
 )
-def test_a_class_holder_the_class_body_rule_lets_through_reruns_without_a_fallback(
+def test_class_holders_told_apart_rerun_without_a_fallback(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
-    case: tuple[str, str],
+    case: _HolderCase,
     container: str,
     told: str,
     hashed: tuple[str, ...],
 ) -> None:
-    """Two class holders whose bodies the class-body rule does not refuse: `SCALE` set on the
-    class after its statement, also on a class with a base, so the body does not bind it; and a
-    replaced value whose comprehension variable or lambda parameter shadows a name the body
-    binds, as that name is read in a scope of its own. A source edit swaps the values. In a
-    tuple, and in a set where an extra method of the right holder tells the holders apart, the
-    swap changes the manifest with no warning and a cache-enabled fingerprint equals the fresh
-    one. Each fingerprint runs either where the walk parses the classes or, once their digests
-    are hashed, where it reads them from its cache."""
+    """Two class holders whose hidden text alone would not tell them apart, told apart by what
+    Pivot reads: a dict that keys their readers by distinct names, or, in a set, an extra method
+    of the right holder. Their bodies bind `SCALE` in a block, through `vars()` or `exec`, beside
+    a dataclass field's `default_factory` or a logger, in a dataclass or a pydantic model; or
+    `SCALE` is set after the class statement, also on a class with a base; or it is a top-level
+    value whose comprehension variable or lambda parameter shadows a name the body binds, or one
+    beside a call through an attribute named `eval`. A source edit that swaps the values changes
+    the manifest with no warning, and a cache-enabled fingerprint equals the fresh one. Each
+    fingerprint runs either where the walk parses the classes or, once their digests are hashed,
+    where it reads them from its cache."""
     outputs, warnings, manifests = _helper_class_runs(
         same_stat_project, monkeypatch, caplog, case, container, told, hashed, shared.FALLBACK
     )
