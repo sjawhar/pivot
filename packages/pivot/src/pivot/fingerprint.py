@@ -5710,6 +5710,30 @@ def _schema_parts(model: type[_PydanticModelProtocol]) -> _SchemaParts:
     )
 
 
+def _at_fixed_depth[T](compute: Callable[[], T]) -> T:
+    """``compute()``, run in the caller's context on a thread started for it, so the stack below
+    it holds the same frames whatever thread and call chain asked: where ``RecursionError`` bounds
+    a part's depth (a pydantic schema), the part overflows at the same place for the run, each
+    prediction and `pivot status` alike, and each names the same refusal. Its result or error is
+    the caller's."""
+    context = contextvars.copy_context()
+    result = list[T]()
+    error = list[BaseException]()
+
+    def run() -> None:
+        try:
+            result.append(context.run(compute))
+        except BaseException as raised:  # noqa: BLE001 - raised again on the caller's thread
+            error.append(raised)
+
+    thread = threading.Thread(target=run, name="pivot fixed-depth compute", daemon=True)
+    thread.start()
+    thread.join()
+    if error:
+        raise error[0]
+    return result[0]
+
+
 def _compute_schema_parts(model: type[_PydanticModelProtocol]) -> _SchemaParts:
     """`_schema_parts`: a schema, default factory or default nested too deep refuses the stage,
     and the model's other defaults are still formed, so their refusals show beside it."""
@@ -5718,8 +5742,11 @@ def _compute_schema_parts(model: type[_PydanticModelProtocol]) -> _SchemaParts:
     schema: dict[str, Any] | None = None
     try:
         with gc_guard.pause_gc():
-            schema_raw = model.model_json_schema(schema_generator=parameters.SortedSetJsonSchema)
-            schema = _strip_schema_metadata(schema_raw)
+            schema = _at_fixed_depth(
+                lambda: _strip_schema_metadata(
+                    model.model_json_schema(schema_generator=parameters.SortedSetJsonSchema)
+                )
+            )
     except RecursionError:
         pass
     except ValueError as error:

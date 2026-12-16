@@ -226,8 +226,9 @@ def _helper_refusal(kind: str, depth: int) -> str:
 def _helper_chain_refusal(message: str, depth: int) -> str:
     """The exact refusal of `_CHAIN` at `depth`: each model whose own schema is too deep, from the
     outermost in, each reached through the fields of the models above it. Pydantic overflows the
-    stack at a model whose place depends on the caller's frames, so the innermost model reported
-    is read from `message`; more than one must be."""
+    stack at a model whose place depends on its release and the recursion limit, though not on the
+    caller's frames (``fingerprint._at_fixed_depth``), so the innermost model reported is read
+    from `message`; more than one must be."""
     assert "Schema of 'Level" in message, f"Expected a model of the chain reported: {message!r}"
     innermost = int(message.rsplit("Schema of 'Level", 1)[-1].split("'", 1)[0])
     assert innermost < depth - 1, f"Expected each model too deep to be reported: {message!r}"
@@ -426,11 +427,18 @@ def test_pydantic_schema_nested_too_deep_refuses_stage_by_name(
     )
 
 
+def _helper_at_depth(frames: int, call: Callable[[], object]) -> object:
+    """``call()``, made ``frames`` frames deeper than this function's own caller makes it."""
+    return call() if frames == 0 else _helper_at_depth(frames - 1, call)
+
+
 def test_nested_model_chain_too_deep_for_schema_refuses_stage_by_name(
     same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A create_model chain deeper than model_json_schema can walk is refused by name: each model
-    whose own schema is too deep reports its depth."""
+    whose own schema is too deep reports its depth. The models it names are the same whatever
+    stack the fingerprint is asked from, as the run's settle, a prediction's walk and `pivot
+    status` each ask from another."""
     # Under uv.lock's pydantic 2.14.1, create_model chains fail around 65 models (40 in 2.14.4).
     depth = 100
     module = helpers.project_module(
@@ -438,10 +446,16 @@ def test_nested_model_chain_too_deep_for_schema_refuses_stage_by_name(
     )
     # create_model classes have no source file of their own, so is_user_code reads sys.modules.
     monkeypatch.setitem(sys.modules, module.__name__, module)
-    with pytest.raises(exceptions.StageDefinitionError) as caught:
-        fingerprint.get_stage_fingerprint(_helper_func(module))
-    message = str(caught.value)
+    messages = list[str]()
+    for frames in (0, 300):
+        with pytest.raises(exceptions.StageDefinitionError) as caught:
+            _helper_at_depth(
+                frames, functools.partial(fingerprint.get_stage_fingerprint, _helper_func(module))
+            )
+        messages.append(str(caught.value))
+    message = messages[0]
     assert message == _helper_chain_refusal(message, depth), message
+    assert messages[1] == message, "the chain's refusal named other models from a deeper stack"
     deep_input_support.assert_no_generic_report(message)
 
 
@@ -2302,8 +2316,9 @@ def test_status_json_deep_fingerprint_refusal_preserves_project(
     pipeline_dir: pathlib.Path, kind: str, depth: int
 ) -> None:
     """`pivot status --json` names the stage ``cannot_run`` with the registry-prefixed refusal as
-    its reason and leaves the project untouched; `pivot repro` fails the stage alone,
-    ``cannot_run``, with that refusal as its reason."""
+    its reason and leaves the project untouched; `pivot repro --dry-run --json` names it so with
+    the same reason, word for word, and `pivot repro` fails the stage alone, ``cannot_run``, with
+    that reason."""
     lock = _helper_init_project(pipeline_dir)
     source = _helper_source(kind, depth)
     # Register before rebinding target annotations so discovery does not run the deep hint walk.
@@ -2329,17 +2344,18 @@ def test_status_json_deep_fingerprint_refusal_preserves_project(
     assert _helper_snapshot(pipeline_dir) == before, "Read-only status mutated project files"
     assert _helper_git_status(pipeline_dir) == git_before, "Read-only status changed git status"
     assert lock.read_bytes() == lock_before, "Read-only status mutated untouched lock file"
+    predicted = runner.invoke(cli.cli, ["--quiet", "repro", "--dry-run", "--json"])
+    assert predicted.exit_code == 0, predicted.output
+    shown = json.loads(predicted.stdout)["stages"]["measure/target"]
+    assert (shown["outcome"], shown["reason"]) == ("cannot_run", expected), shown
     ran = runner.invoke(cli.cli, ["--quiet", "repro", "--json"])
     assert ran.exit_code == 1, ran.output
     failed = helpers.completed_stages(ran.stdout)["measure/target"]
-    reason = failed["reason"]
-    assert isinstance(reason, str), failed
-    # The innermost model a chain's refusal names varies with where it is computed, so it is read
-    # from the run's own reason, as status's is from its row (``_helper_chain_refusal``)
-    refusal = _helper_registry_refusal(kind, depth, reason)
-    assert (failed["status"], failed["outcome"], reason) == ("failed", "cannot_run", refusal), (
-        failed
-    )
+    assert (failed["status"], failed["outcome"], failed["reason"]) == (
+        "failed",
+        "cannot_run",
+        expected,
+    ), failed
     deep_input_support.assert_no_generic_report(ran.stderr)
 
 
