@@ -70,7 +70,9 @@ def commit_stages(
 
     A library caller's commit holds one state-directory record, started with the directories
     the pipeline resolved when it loaded (``state_dir.entry_invocation``), so its locks, its
-    database writes and its fingerprints use the directory its stages' locks are in.
+    database writes and its fingerprints use the directory its stages' locks are in. Where a run
+    refuses before any stage on that state directory, the commit refuses with the same error
+    before it records any stage (``state_dir.start_refusal``).
     """
     with state_dir_mod.entry_invocation(pipeline.resolved_state_dirs):
         return _commit_stages(
@@ -90,6 +92,7 @@ def _commit_stages(
     stale_only: bool,
     warn_left_out_symlinks: bool,
 ) -> tuple[list[str], list[str]]:
+    state_dir_mod.require_usable_state_dir(project.get_project_root())
     all_stage_names = pipeline.list_stages()
 
     # Resolve target stages

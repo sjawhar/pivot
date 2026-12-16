@@ -138,46 +138,30 @@ def explain_rows(result: expansion.Expansion, pipeline: PipelineLike) -> list[co
     return sorted(rows, key=lambda row: kinds.index(row.kind))
 
 
-def explained(  # noqa: PLR0913 - the run's start beside the run's options
+def explained(
     started: Start,
     targets: list[str] | None,
     *,
     force: bool,
     allow_missing: bool,
-    allow_uncached_incremental: bool,
     remote: RemoteRef | None = None,
 ) -> Explained:
     """What a ``pivot repro`` of ``targets`` that starts as ``started`` would do: the walk of its
     plan (``status.walk_plan``), which writes nothing, each mapped stage expanding where the walk
     reaches it, with ``remote``'s rows too when given; each stage's explanation in the order
     ``status.explanations_shown`` gives; a row for each mapped stage the walk left unexpanded
-    (``explain_rows``); each orphaned instance the run would remove, mapped to its stage or
-    mapped stage (``status.orphaned_instances``), of each stage and mapped stage of the order
-    that can lose one (``cli_helpers.removing_stages``), none when it commits nothing; and each
-    target the run leaves out.
-
-    Raises:
-        StageNotFoundError: An instance the targets name that its mapped stage's expansion does
-            not add, as ``pivot status`` refuses it; the run fails that mapped stage with it.
-    """
+    (``explain_rows``), one whose expansion lacks an instance the targets name among them, which
+    the run fails; each orphaned instance the run would remove, mapped to its stage or mapped
+    stage (``status.orphaned_instances``), of each stage and mapped stage of the order that can
+    lose one by the walk's expansion (``cli_helpers.removing_stages``), none when it commits
+    nothing; and each target the run leaves out."""
     pipeline = cli_helpers.get_pipeline()
     walked = status_mod.walk_plan(
         pipeline, started, remote, force=force, allow_missing=allow_missing, writes=False
     )
-    if walked.unknown:
-        raise exceptions.StageNotFoundError(
-            walked.unknown, available_stages=[*pipeline.list_stages(), *pipeline.list_templates()]
-        )
     result = walked.mapped
     removing = (
-        []
-        if started.no_commit
-        else cli_helpers.removing_stages(
-            result,
-            started.execution_order,
-            force=force,
-            allow_uncached_incremental=allow_uncached_incremental,
-        )
+        [] if started.no_commit else cli_helpers.removing_stages(result, started.execution_order)
     )
     return Explained(
         explanations=status_mod.explanations_shown(pipeline, walked, targets, remote),
@@ -235,6 +219,7 @@ def status(  # noqa: PLR0913 - one value per option
     """Show pipeline, tracked files, and remote status."""
     cli_ctx = cli_helpers.get_cli_context(ctx)
     quiet = cli_ctx["quiet"]
+    project_root = project.get_project_root()
     # The remote whose run-cache rows the walk reads, resolved once (None: no walk)
     run_cache_remote = cli_helpers.remote_run_cache_ref(remote_run_cache)
 
@@ -246,6 +231,9 @@ def status(  # noqa: PLR0913 - one value per option
     show_tracked = show_all or tracked_only
     show_remote = remote_only or remote
 
+    # The run makes its state directory before a stage reads a lock, so a notice the walk gives
+    # about locks in the other state directory reads the disk as the run's does
+    state_dir = config.get_state_dir() if pipeline is not None and not quiet else None
     # The stages are decided through the walk of the plan that refuses nothing, each mapped stage
     # expanding where the walk reaches it, as a run would expand it, so the stages shown hold its
     # instances and a target may name a mapped stage or one of its instances.
@@ -265,15 +253,14 @@ def status(  # noqa: PLR0913 - one value per option
             )
     expansion_result = walked.mapped
 
-    project_root = project.get_project_root()
     resolved_cache_dir = config.locate_cache_dir()
-    if pipeline is not None and not quiet:
+    if state_dir is not None:
         # Warn, refusing nothing, about a tracked file saved in an output before track refused it
         for warning in ownership.saved_input_warnings(
             project_root,
             cli_helpers.get_all_stages(),
             cli_helpers.require_workspace_store(),
-            config.get_state_dir(),
+            state_dir,
             resolved_cache_dir / "files",
         ):
             click.echo(display.terminal_message(warning), err=True)
@@ -307,10 +294,11 @@ def status(  # noqa: PLR0913 - one value per option
         all_stages = cli_helpers.get_all_stages()
         not_expanded = status_mod.not_expanded_status(pipeline, expansion_result)
         # An instance whose key left its producer's listing, or that a stage keeps from when it
-        # was mapped: of each stage and mapped stage a run of the same targets reaches, by the
-        # run's own rule, and none where that run refuses before any stage
-        # (``cli_helpers.run_removing_stages``, asked only when there is one to promise). The
-        # lock-file report counts every other old instance, so neither report hides one.
+        # was mapped: of each stage and mapped stage a run of the same targets reaches and does
+        # not refuse to expand, by that run's own plan and its walk, and none where that run
+        # refuses before any stage (``cli_helpers.run_removing_stages``, asked only when there is
+        # one to promise). The lock-file report counts every other old instance, so neither
+        # report hides one.
         templates = pipeline.list_templates()
         orphans = status_mod.orphaned_instances(
             pipeline,
@@ -321,7 +309,7 @@ def status(  # noqa: PLR0913 - one value per option
             ],
         )
         if orphans:
-            removing = set(cli_helpers.run_removing_stages(reported, given_targets))
+            removing = set(cli_helpers.run_removing_stages(given_targets))
             orphans = {instance: owner for instance, owner in orphans.items() if owner in removing}
         orphaned = status_mod.orphaned_status(pipeline, orphans)
         orphaned_locks = status_mod.find_orphaned_lock_files(

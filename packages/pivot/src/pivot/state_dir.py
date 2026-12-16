@@ -48,7 +48,8 @@ class StateDirWarnings(typing.TypedDict):
 # that names a path which cannot become a directory this process writes is kept as
 # ``StateDirTargetError``, with the outcome decided with the value: the stages keep their state
 # in ``.pivot``, and a command that needs the configured directory falls back to ``.pivot`` too
-# or fails on the path (``StateDirTargetError.fallback``).
+# or keeps the path (``StateDirTargetError.fallback``), where a run refuses before any stage
+# when it cannot make its state database there (``start_refusal``).
 type StateDirResolution = pathlib.Path | exceptions.ConfigError | UnicodeDecodeError
 
 
@@ -145,6 +146,9 @@ class StateDirInvocation(typing.TypedDict):
     # cache then costs no second resolution. Forgotten with the resolutions
     # (``clear_state_dir_cache``).
     cache_roots: dict[pathlib.Path, tuple[pathlib.Path | None, bool]]
+    # Per project root, the refusal of a run before any stage on its state directory, or None
+    # (``start_refusal``), decided once per record and forgotten with the resolutions.
+    refusals: dict[pathlib.Path, exceptions.StateDirTargetError | OSError | None]
 
 
 # Set by the CLI callback for one CLI invocation, by a worker for one stage, and by a library
@@ -366,18 +370,6 @@ def resolved_state_dir(root: pathlib.Path, resolution: StateDirResolution) -> pa
     return resolution if isinstance(resolution, pathlib.Path) else root / ".pivot"
 
 
-def kept_by_pipeline(resolution: StateDirResolution) -> StateDirResolution:
-    """The resolution a loaded pipeline keeps for its fingerprints and its runs.
-
-    Its stages record ``.pivot`` for a path that cannot become a directory, so the pipeline keeps
-    that path's fallback outcome: every reader in its fingerprints and runs uses ``.pivot`` too,
-    whether or not the path can be used by then. Any other resolution is kept as it is.
-    """
-    if isinstance(resolution, exceptions.StateDirTargetError) and not resolution.fallback:
-        return exceptions.StateDirTargetError(str(resolution), resolution.path, True)
-    return resolution
-
-
 def state_dir_or_default(root: pathlib.Path, *, warn: bool = True) -> pathlib.Path:
     """The state directory of a command that 0.5.2 ran without one; nothing is created here.
 
@@ -421,10 +413,12 @@ def _unusable_message(
 def report_unusable_path_to_library(root: pathlib.Path, resolution: StateDirResolution) -> None:
     """Warn a library caller, at each pipeline load, that the configured path cannot be used.
 
-    The pipeline then keeps ``.pivot`` for its fingerprints (``kept_by_pipeline``), and a run of
+    The pipeline keeps the outcome its load decided: its runs and the commands that decide them
+    fall back to ``.pivot`` or refuse as ``pivot repro`` does (``start_refusal``), and a run of
     it refuses once the path can be used (``discovery.require_current_state_dirs``), so the
-    caller gets the warning a command prints, once per load. Silent under a CLI invocation,
-    which reports it once per command, and in a worker.
+    caller gets the warning a command prints, once per load: where the run refuses, the one line
+    it refuses with, as no ``.pivot`` is used. Silent under a CLI invocation, which reports it
+    once per command, and in a worker.
     """
     invocation = _invocation.get()
     if (
@@ -432,7 +426,12 @@ def report_unusable_path_to_library(root: pathlib.Path, resolution: StateDirReso
         and invocation["library"]
         and isinstance(resolution, exceptions.StateDirTargetError)
     ):
-        logger.warning(_unusable_message(root, resolution))
+        refusal = start_refusal(root)
+        logger.warning(
+            _unusable_message(root, resolution)
+            if refusal is None
+            else exceptions.describe_error(refusal)
+        )
 
 
 def _unusable_target(
@@ -443,11 +442,70 @@ def _unusable_target(
     The record decided it with the value, and nothing checks the path again. ``.pivot``, where
     the stages keep their state, when the path falls back (it holds a database this process can
     write, so 0.5.2 ran the command); otherwise the path, which ``ensure_state_dir`` leaves
-    uncreated, so the command fails where it opens it, as 0.5.2 did. Either way the command
-    reports the path once, as every command that uses the state directory does.
+    uncreated: a run, and each command that predicts or decides one, refuses on it before any
+    stage where no state database can be made there (``start_refusal``), and any other
+    command fails where it opens it, as 0.5.2 did. Either way the command reports the path
+    once, as every command that uses the state directory does.
     """
     default = _state_dir_or_default(root, resolution, warn=True)
     return default if resolution.fallback else resolution.path
+
+
+def start_refusal(root: pathlib.Path) -> exceptions.StateDirTargetError | OSError | None:
+    """Why a run of ``root``'s pipelines refuses before any stage on its state directory, or
+    None: the one check that the run, each prediction of it, ``pivot status``, ``pivot verify``,
+    ``pivot commit`` and ``stage_decisions`` make first. It writes nothing and opens nothing.
+
+    The run opens its state database to write in the directory the record answers
+    (``locate_state_dir``): the one configured, or ``.pivot`` where the record falls back (an
+    empty value, a path ``StateDirTargetError.fallback`` sends there). Where there is no
+    database there and none can be made, as reads tell (``database_creation_problem``), the run
+    refuses: for a path the record keeps although it cannot be used, with the record's
+    ``StateDirTargetError``, which names ``core.state_dir`` and why; else with that problem.
+    None where a database is there, or can be made, as in a directory that lost its write
+    permission but keeps a database, and where the config cannot be read, which fails each
+    command where it reads it: whether this user can write a database that is there is the
+    start's state-database step's (``engine.start.open_state_database``). Decided once per
+    record.
+    """
+    resolution = resolution_for(root)
+    if isinstance(resolution, UnicodeDecodeError) or (
+        isinstance(resolution, exceptions.ConfigError)
+        and not isinstance(
+            resolution, exceptions.EmptyStateDirError | exceptions.StateDirTargetError
+        )
+    ):
+        return None
+    invocation = _invocation.get()
+    if invocation is not None and root in invocation["refusals"]:
+        refusal = invocation["refusals"][root]
+    else:
+        kept = (
+            resolution
+            if isinstance(resolution, exceptions.StateDirTargetError) and not resolution.fallback
+            else None
+        )
+        # The directory ``locate_state_dir`` answers, read without its warning: a command that
+        # refuses here says so in one line, before any load warns
+        if isinstance(resolution, pathlib.Path):
+            state_dir = resolution
+        elif kept is not None:
+            state_dir = kept.path
+        else:
+            state_dir = root / ".pivot"
+        problem = database_creation_problem(state_dir)
+        refusal = kept if problem is not None and kept is not None else problem
+        if invocation is not None:
+            invocation["refusals"][root] = refusal
+    # A fresh copy each time, so refusals never share one exception's traceback
+    return None if refusal is None else copy.copy(refusal)
+
+
+def require_usable_state_dir(root: pathlib.Path) -> None:
+    """Raise ``start_refusal``'s refusal: a command that refuses where the run refuses."""
+    refusal = start_refusal(root)
+    if refusal is not None:
+        raise refusal
 
 
 def ensure_state_dir_or_default(root: pathlib.Path) -> pathlib.Path:
@@ -739,6 +797,7 @@ def begin_invocation(
             ](),
             unreachable_caches=set[str](),
             cache_roots=dict[pathlib.Path, tuple[pathlib.Path | None, bool]](),
+            refusals=dict[pathlib.Path, exceptions.StateDirTargetError | OSError | None](),
         )
     )
 
@@ -770,9 +829,9 @@ def entry_invocation(
     ``core.state_dir`` is read and resolved once per call, as the kernel opens it then, the
     check that the path can be a directory included, and an edit of the value during the call
     moves nothing. The record starts with ``state_dirs``; a pipeline passes the resolutions it
-    made when it was loaded, a value it could not use included and a path it could not use as
-    its ``.pivot`` fallback (``kept_by_pipeline``), so its fingerprints and its runs use the
-    directory its stages' locks are in and read no config. A CLI invocation, or an entry point
+    made when it was loaded, a value or a path it could not use included with the outcome the
+    load decided, so its fingerprints and its runs use the directory its stages' locks are in,
+    or refuse as ``pivot repro`` does, and read no config. A CLI invocation, or an entry point
     already in progress, holds the record for the whole call, and this leaves it alone. The
     record reports one thing: each pipeline loaded under it warns once when the path
     ``core.state_dir`` names cannot be used (``report_unusable_path_to_library``), as a command
@@ -798,6 +857,7 @@ def clear_state_dir_cache() -> None:
         invocation["resolved"].clear()
         invocation["fallback"].clear()
         invocation["cache_roots"].clear()
+        invocation["refusals"].clear()
 
 
 def install_resolution(root: pathlib.Path, resolution: StateDirResolution) -> None:
@@ -879,16 +939,22 @@ def create_gitignore_if_absent(path: pathlib.Path, content: str = STATE_GITIGNOR
     return True
 
 
+def nul_problem(state_dir: pathlib.Path) -> OSError | None:
+    """The error every open of ``state_dir`` meets when its path holds a NUL byte, which no path
+    can, or None: an ``OSError``, not the ``ValueError`` the kernel interface raises, so a
+    best-effort writer skips it as it skips every other unusable state directory."""
+    if "\0" in os.fspath(state_dir):
+        return OSError(errno.EINVAL, "core.state_dir holds a NUL byte", os.fspath(state_dir))
+    return None
+
+
 def make_state_dir(state_dir: pathlib.Path) -> pathlib.Path:
     """Create ``state_dir`` and its default ignore file when this call makes the directory.
 
-    A path holding a NUL byte cannot become a directory, so creating it fails with an
-    ``OSError``, as for any path that cannot (``state_dir_target_problem``), not with the
-    ``ValueError`` the kernel interface raises: a best-effort writer then skips it as it skips
-    every other unusable state directory.
+    A path holding a NUL byte fails with ``nul_problem``'s error.
     """
-    if "\0" in os.fspath(state_dir):
-        raise OSError(errno.EINVAL, "core.state_dir holds a NUL byte", os.fspath(state_dir))
+    if (problem := nul_problem(state_dir)) is not None:
+        raise problem
     try:
         state_dir.mkdir(parents=True)
     except FileExistsError:
@@ -924,11 +990,11 @@ def creation_errno(directory: pathlib.Path) -> int | None:
 
 def make_problem(state_dir: pathlib.Path) -> OSError | None:
     """The error ``make_state_dir`` meets making ``state_dir``, as reads tell, or None: a NUL
-    byte in the path; a file where a directory on the way stands (``ENOTDIR``, naming
-    ``state_dir``); else the error of the first directory missing on the way, which it names
-    (``creation_errno`` of the nearest existing one). A path that exists makes nothing."""
-    if "\0" in os.fspath(state_dir):
-        return OSError(errno.EINVAL, "core.state_dir holds a NUL byte", os.fspath(state_dir))
+    byte in the path (``nul_problem``); a file where a directory on the way stands (``ENOTDIR``,
+    naming ``state_dir``); else the error of the first directory missing on the way, which it
+    names (``creation_errno`` of the nearest existing one). A path that exists makes nothing."""
+    if (problem := nul_problem(state_dir)) is not None:
+        return problem
     if os.path.lexists(state_dir):
         return None
     first = state_dir
@@ -940,6 +1006,24 @@ def make_problem(state_dir: pathlib.Path) -> OSError | None:
         return OSError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), os.fspath(state_dir))
     number = creation_errno(nearest)
     return None if number is None else OSError(number, os.strerror(number), os.fspath(first))
+
+
+def database_creation_problem(state_dir: pathlib.Path) -> OSError | None:
+    """The error a run meets making the state database in ``state_dir`` where there is none, as
+    reads tell, or None: a NUL byte in the path (``nul_problem``); a missing database that cannot
+    be made (``nearest_entry_problem``), a read-only filesystem included, as ``os.access`` reads
+    it. None where a database is there."""
+    if (problem := nul_problem(state_dir)) is not None:
+        return problem
+    data = state_dir / "state.lmdb" / "data.mdb"
+    if os.path.lexists(data):
+        return None
+    if (found := nearest_entry_problem(data)) is not None:
+        entry, why = found
+        return PermissionError(
+            errno.EACCES, f"the state database cannot be made: {entry} {why}", str(data)
+        )
+    return None
 
 
 def locate_state_dir(root: pathlib.Path) -> pathlib.Path:

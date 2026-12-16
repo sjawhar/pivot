@@ -352,21 +352,6 @@ def test_a_kept_path_outcome_survives_pickling(fallback: bool) -> None:
     )
 
 
-def test_a_pipeline_keeps_the_fallback_for_a_path_that_cannot_be_a_directory() -> None:
-    """A pipeline's stages record `.pivot` for such a path, so its runs use `.pivot` too."""
-    path = pathlib.Path("/project/s1")
-    failing = exceptions.StateDirTargetError("why", path, False)
-
-    kept = state_dir_mod.kept_by_pipeline(failing)
-
-    assert isinstance(kept, exceptions.StateDirTargetError)
-    assert (str(kept), kept.path, kept.fallback) == ("why", path, True)
-    usable = pathlib.Path("/project/state")
-    empty = exceptions.EmptyStateDirError("empty")
-    assert state_dir_mod.kept_by_pipeline(usable) is usable
-    assert state_dir_mod.kept_by_pipeline(empty) is empty
-
-
 # --- Error handling tests ---
 
 

@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING, Any, cast
 
 import click
 
-from pivot import discovery, display, exceptions, hooks, metrics
+from pivot import discovery, display, exceptions, hooks, metrics, project
+from pivot import state_dir as state_dir_mod
 from pivot.cli import errors
 
 logger = logging.getLogger(__name__)
@@ -22,6 +23,21 @@ if TYPE_CHECKING:
 # Context key for storing the discovered Pipeline
 PIPELINE_CONTEXT_KEY = "_pivot_pipeline"
 ALL_PIPELINES_CONTEXT_KEY = "_pivot_all_pipelines"
+
+RUN_DECISION_COMMANDS = frozenset({"repro", "run", "status", "verify", "commit"})
+"""The commands that run the pipeline or predict or decide its run, their dry runs and
+``--explain`` included: each refuses before discovery where the run refuses on its state
+directory (``state_dir.start_refusal``), in that one error line, before the load's warning that
+the path cannot be used."""
+
+
+def _refuse_where_the_run_refuses() -> None:
+    try:
+        root = project.get_project_root()
+    except exceptions.ProjectNotInitializedError:
+        # Discovery names the missing project, as for every other command
+        return
+    state_dir_mod.require_usable_state_dir(root)
 
 
 def with_error_handling[**P, R](func: Callable[P, R]) -> Callable[P, R]:
@@ -98,6 +114,8 @@ def pivot_command(
 
             _t_total = metrics.start()
             try:
+                if cmd.name in RUN_DECISION_COMMANDS:
+                    _refuse_where_the_run_refuses()
                 # Check if Pipeline is already in context (e.g., when invoking subcommand)
                 if (auto_discover or use_all) and not _has_pipeline_in_context():
                     try:

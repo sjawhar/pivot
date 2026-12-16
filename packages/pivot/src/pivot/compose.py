@@ -701,11 +701,9 @@ class Pipeline:
         its fingerprints in one directory. A run (``executor.run(pipeline=...)``) refuses once
         the directory the configuration names differs from these
         (``discovery.require_current_state_dirs``): its locks would go where ``pivot gc`` no
-        longer reads. A caller who wants the new directory loads the pipeline again. A value that
-        could not be used is kept as its error, so the entry points fall back to ``.pivot`` (or
-        fail) as at the load. A path that could not become a directory is kept as its fallback
-        (``state_dir.kept_by_pipeline``): the stages' locks are in ``.pivot``, so every reader in
-        its fingerprints uses ``.pivot`` too, and a run refuses once the path can be used.
+        longer reads. A caller who wants the new directory loads the pipeline again. A value, or
+        a path it names, that could not be used is kept as its error, with the outcome the load
+        decided: the entry points fall back to ``.pivot``, or refuse, as ``pivot repro`` does.
         Read-only: ``include()`` alone adds to it.
         """
         return _stdlib_types.MappingProxyType(self._resolved_state_dirs)
@@ -972,9 +970,7 @@ class Pipeline:
                     stage_state_dirs[foreign_pipeline._root] = foreign_pipeline._stage_state_dir()
             for root in stage_state_dirs:
                 state_dir_mod.report_unusable_path_to_library(root, resolved[root])
-            resolved_state_dirs = {
-                root: state_dir_mod.kept_by_pipeline(resolved[root]) for root in stage_state_dirs
-            }
+            resolved_state_dirs = {root: resolved[root] for root in stage_state_dirs}
         for root, (included, resolution) in self._included_state_dirs.items():
             if root in resolved_state_dirs:
                 _require_one_state_dir(

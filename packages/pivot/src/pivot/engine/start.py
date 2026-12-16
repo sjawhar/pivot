@@ -87,9 +87,11 @@ class Start(NamedTuple):
     """Under a prediction's ``--allow-missing``, every ``.pvt``'s data, each a stage's own member
     of its output aside (``member_skip.own_member_skip``): a missing dependency takes its
     tracked file's hash. None otherwise."""
-    refused: dict[str, exceptions.PivotError]
+    refused: dict[str, exceptions.PivotError | OSError]
     """Each stage whose fingerprint cannot be computed, with that error: none in a run's plan,
-    which refuses on the first; a decision plan's (``decision_plan``) names each cannot_run."""
+    which refuses on the first; a decision plan's (``decision_plan``) names each cannot_run.
+    Where the state-directory check refuses (step 1), every stage of the order, with that
+    refusal, as the run refuses with it before any stage."""
 
 
 class StartInvalid(Exception):  # noqa: N818 - a watch session's signal, not an error it shows
@@ -145,16 +147,19 @@ def plan(  # noqa: PLR0913 - the run's options
     error, a change between a read and the write) is the run's alone.
 
     In order, each step one function of ``STEPS``:
-    1. The pipeline's state directories and source files are the ones it loaded with, and no
-       cache in the project hides one of its workspace paths (``discovery``).
+    1. The pipeline's state directories are the ones it loaded with (``discovery``). Then the
+       state directory: the run refuses where it has no state database and cannot make one, as
+       reads tell (``state_dir.start_refusal``), the one check every command that predicts or
+       decides it makes too. Then the pipeline's source files are the ones it loaded with, and
+       no cache in the project hides one of its workspace paths (``discovery``).
     2. The registration in ``cache_dir`` (``writes``: ``naming.register_use``; else
        ``naming.check_use``).
     3. The mapped targets: an instance target stands for its template, which adds that instance
        alone (``expansion.mapped_targets``). Then the state database, which the run's settles
-       read and its results write (``open_state_database``): its read checks first, in both
-       modes, so a state directory or database this user cannot make or open to write refuses
-       here alike; with ``writes``, then the open, which makes both, and a cache in the project
-       that has no ignore file is named (``config.get_cache_dir``).
+       read and its results write (``open_state_database``): in both modes, a database there
+       that this user cannot write refuses; with ``writes``, the open, which makes the state
+       directory and the database, and a cache in the project that has no ignore file is named
+       (``config.get_cache_dir``); without, the same open read-only.
     4. The tracked files (``executor.core.verify_tracked_files``, which restores with
        ``checkout_missing`` and ``writes``), a missing one tolerated in leave-out mode and in a
        run given targets, whose restore keeps stopping on a failure. A tracked path that cannot
@@ -246,14 +251,16 @@ def decision_plan(
     """The plan ``pivot status``, ``pivot.api.stage_decisions``, the RPC ``explain`` and
     ``pivot verify`` decide with: the steps of ``plan`` (``STEPS``) with their refusals off
     (``_Planning.refuses``), as for a run with neither ``--checkout-missing`` nor
-    ``--no-commit``. Of those steps it takes the mapped targets (step 3,
-    ``expansion.mapped_targets``); under ``allow_missing``, every ``.pvt``'s data (step 4,
-    ``Start.tracked``); the graph of the stages and templates (step 4); the execution order
-    (step 8, which raises ``StageNotFoundError`` for a target the graph lacks), going on where
-    it is empty; ``params.yaml`` (step 11); and the fingerprint of each stage of the order
-    (step 12), whose errors it keeps (``Start.refused``) for the walk to name each such stage
-    cannot_run, where the run refuses before any stage. A template adds the instances the
-    targets name and fails on a key no file has, and refuses nothing else
+    ``--no-commit``. Of those steps it takes the state-directory check (step 1); the mapped
+    targets (step 3, ``expansion.mapped_targets``); under ``allow_missing``, every ``.pvt``'s
+    data (step 4, ``Start.tracked``); the graph of the stages and templates (step 4); the
+    execution order (step 8, which raises ``StageNotFoundError`` for a target the graph lacks),
+    going on where it is empty; ``params.yaml`` (step 11); and the fingerprint of each stage of
+    the order (step 12), whose errors it keeps (``Start.refused``) for the walk to name each
+    such stage cannot_run, where the run refuses before any stage. Where the state-directory
+    check refuses, it keeps that refusal for every stage of the order instead, and reads no
+    ``.pvt``, ``params.yaml`` or fingerprint. A template adds the instances the targets name
+    and fails on a key no file has, and refuses nothing else
     (``expansion.InstanceChecks.refuses``). No tracked file, missing input, incremental output
     or resource is checked, and nothing is written or warned about."""
     planning = _Planning(
@@ -342,7 +349,13 @@ class _Planning:
     stage_resources: dict[str, dict[str, int]] = dataclasses.field(init=False, default_factory=dict)
     capacities: dict[str, int] = dataclasses.field(init=False, default_factory=dict)
     overrides: parameters.ParamsOverrides = dataclasses.field(init=False, default_factory=dict)
-    refused: dict[str, exceptions.PivotError] = dataclasses.field(init=False, default_factory=dict)
+    refused: dict[str, exceptions.PivotError | OSError] = dataclasses.field(
+        init=False, default_factory=dict
+    )
+    refusal: exceptions.StateDirTargetError | OSError | None = dataclasses.field(
+        init=False, default=None
+    )
+    """A decision plan's state-directory refusal (step 1), which the run raises."""
     ended: bool = dataclasses.field(init=False, default=False)
     """A step ended the start: the run runs nothing."""
 
@@ -400,13 +413,19 @@ def _take_steps(planning: _Planning) -> None:
 
 
 def _loaded_state(planning: _Planning) -> None:
-    """Step 1 of ``plan``; without refusals, nothing."""
+    """Step 1 of ``plan``; without refusals, the state-directory check alone, its refusal kept."""
     if not planning.refuses:
+        planning.refusal = state_dir_mod.start_refusal(planning.project_root)
         return
     pipeline = planning.pipeline
     remedy = {"remedy": RELOAD_THE_SESSION} if planning.watching else {}
     try:
         discovery.require_current_state_dirs(pipeline, **remedy)
+        refusal = state_dir_mod.start_refusal(planning.project_root)
+        if refusal is not None and not planning.watching:
+            raise refusal
+        if refusal is not None:
+            raise StartInvalid(exceptions.describe_error(refusal)) from refusal
         discovery.require_current_source_files(pipeline, **remedy)
         discovery.refuse_cache_overlaps(pipeline, planning.project_root)
     except exceptions.PipelineConfigError as exc:
@@ -467,7 +486,7 @@ def _tracked_files(planning: _Planning) -> None:
         restorable={},
         restored={},
     )
-    if planning.refuses or planning.allow_missing:
+    if planning.refuses or (planning.allow_missing and planning.refusal is None):
         state_dir, cache_dir = planning.located()
         skip = member_skip.own_member_skip(
             project_root, planning.all_stages, state_dir, cache_dir / "files"
@@ -647,7 +666,10 @@ def _resources(planning: _Planning) -> None:
 
 
 def _params(planning: _Planning) -> None:
-    """Step 11 of ``plan``, whose refusal a decision plan takes too."""
+    """Step 11 of ``plan``, whose refusal a decision plan takes too, but where the
+    state-directory check refused (step 1)."""
+    if planning.refusal is not None:
+        return
     try:
         planning.overrides = parameters.load_params_yaml(planning.pipeline, validate_values=False)
     except (exceptions.ParamsError, exceptions.PipelineConfigError) as exc:
@@ -657,11 +679,19 @@ def _params(planning: _Planning) -> None:
 
 
 def _fingerprints(planning: _Planning) -> None:
-    """Step 12 of ``plan``; without refusals, each error is kept (``Start.refused``)."""
-    planning.refused = fingerprint_errors(planning.pipeline, planning.stage_order)
-    if not (planning.refuses and planning.refused):
+    """Step 12 of ``plan``; without refusals, each error is kept (``Start.refused``), and where
+    the state-directory check refused (step 1), that refusal for every stage of the order."""
+    refusal = planning.refusal
+    if refusal is not None:
+        planning.refused = dict[str, exceptions.PivotError | OSError].fromkeys(
+            planning.stage_order, refusal
+        )
         return
-    first = next(iter(planning.refused.values()))
+    errors = fingerprint_errors(planning.pipeline, planning.stage_order)
+    planning.refused = dict(errors)
+    if not (planning.refuses and errors):
+        return
+    first = next(iter(errors.values()))
     if not planning.watching:
         raise first
     raise StartInvalid(display.text_of(first)) from first
@@ -703,15 +733,14 @@ def fingerprint_errors(
 
 
 def open_state_database(state_dir: pathlib.Path, *, writes: bool) -> None:
-    """The start's open of the state database in ``state_dir``: in both modes, the reads that
-    tell whether this user can open it to write; with ``writes``, that open, which makes the
-    state directory (``state_dir.make_state_dir``) and the database where there are none. A
-    database whose data or lock file this user cannot write refuses, and so does a missing one
-    that cannot be made (``state_dir.nearest_entry_problem``), a read-only filesystem included,
-    as ``os.access`` reads it. Any other failure of the open is the run's alone.
+    """The start's open of the state database in ``state_dir``, which step 1 found there or
+    able to be made (``state_dir.start_refusal``): in both modes, the read that tells whether
+    this user can write a database that is there; with ``writes``, the open to write, which
+    makes the state directory (``state_dir.make_state_dir``) and the database where there are
+    none. Any other failure of the open is the run's alone.
 
     Raises:
-        PermissionError: This user cannot open the database to write.
+        PermissionError: This user cannot write the database that is there.
     """
     lmdb_path = state_dir / "state.lmdb"
     data = lmdb_path / "data.mdb"
@@ -721,11 +750,6 @@ def open_state_database(state_dir: pathlib.Path, *, writes: bool) -> None:
                 raise PermissionError(
                     errno.EACCES, "this user cannot open the state database to write", str(path)
                 )
-    elif (problem := state_dir_mod.nearest_entry_problem(data)) is not None:
-        entry, why = problem
-        raise PermissionError(
-            errno.EACCES, f"the state database cannot be made: {entry} {why}", str(data)
-        )
     if writes:
         state_mod.StateDB(state_dir).close()
         return

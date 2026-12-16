@@ -152,6 +152,9 @@ def stage_decisions(
     ``skip`` means its lock and workspace outputs match; ``restore`` restores outputs from the
     cache under a matching lock; ``run_cache`` restores a matching local or remote row. ``run``
     executes code, ``cannot_run`` names a refusal, and ``waits`` needs its direct producers first.
+    Where ``pivot repro`` refuses before any stage on the project's state directory (no state
+    database there and none can be made, as for a ``core.state_dir`` path that cannot be a
+    directory), every stage is ``cannot_run`` with that error as its reason.
     The list includes instances and mapped stages not yet expanded, but no orphaned instance.
     Each row has ``stage``, ``outcome``, ``source``, ``reason``, ``run_key`` and ``waits_on``.
     A run key is the 64-hex key when inputs are known, otherwise None. ``waits_on`` names only

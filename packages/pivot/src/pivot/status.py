@@ -187,18 +187,19 @@ def no_walk() -> WalkResult:
 
 
 def _failed_explanation(
-    stage_name: str, decision: skip.Decision, error: Exception
+    stage_name: str, decision: skip.Decision, error: Exception, *, warn: bool
 ) -> StageExplanation:
     """The explanation of a stage whose step failed with ``error`` (``decision_inputs.Step.run``,
-    whose ``decision`` names it), and a warning that says so."""
+    whose ``decision`` names it), and, with ``warn``, a warning that says so."""
     del error
-    logger.warning(
-        display.compose(
-            "Failed to get explanation for {stage}: {message}",
-            stage=stage_name,
-            message=decision.reason,
+    if warn:
+        logger.warning(
+            display.compose(
+                "Failed to get explanation for {stage}: {message}",
+                stage=stage_name,
+                message=decision.reason,
+            )
         )
-    )
     return decision.explanation
 
 
@@ -243,8 +244,9 @@ class _Walk:
     project_root: pathlib.Path
     overrides: parameters.ParamsOverrides | None
     default_state_dir: pathlib.Path
-    # The error fingerprinting each stage whose definition cannot be fingerprinted
-    refused: dict[str, exceptions.PivotError]
+    # The error each stage is refused with, as the run refuses before any stage: its
+    # fingerprint's, or the state-directory check's (``start.decision_plan``)
+    refused: dict[str, exceptions.PivotError | OSError]
     checks: expansion.InstanceChecks | None
     no_commit: bool
     # The committed locks as the steps read them, as a waiting consumer reads its producers'
@@ -268,6 +270,7 @@ class _Walk:
     single_stage: bool
     targets: Collection[str] | None
     pull_current: bool
+    warn: bool
     # Each source directory's keys, read once so chained mapped stages expand over the same keys
     keys_by_source: dict[ArtifactIdentity, list[tuple[str, str]]] = dataclasses.field(
         default_factory=dict[ArtifactIdentity, list[tuple[str, str]]]
@@ -307,7 +310,7 @@ class _Walk:
             )
             explanation = step.run(
                 functools.partial(self._decide, step, info, state_dir, selected, waits_on),
-                functools.partial(_failed_explanation, stage_name),
+                functools.partial(_failed_explanation, stage_name, warn=self.warn),
             )
             self.entries.append((state_dir, step.file_hash_entries))
             self.result.explanations[stage_name] = explanation
@@ -448,6 +451,7 @@ class _Walk:
             tracked_trie=self.tracked_trie,
             restored=self.restored,
             remote=self._lookup if self.remote is not None else None,
+            no_commit=self.no_commit,
         )
         stages_dir = lock.get_stages_dir(state_dir)
         self.result.locks[stage_name] = decided.lock_data
@@ -509,7 +513,7 @@ class _WalkInputs(NamedTuple):
     graph: nx.DiGraph[str]
     stage_dag: nx.DiGraph[str]
     overrides: parameters.ParamsOverrides | None
-    refused: dict[str, exceptions.PivotError]
+    refused: dict[str, exceptions.PivotError | OSError]
     checks: expansion.InstanceChecks | None
     no_commit: bool
     tracked: Mapping[str, PvtData] | None
@@ -531,6 +535,7 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
     targets: Collection[str] | None,
     pull_current: bool,
     writes: bool,
+    warn: bool,
 ) -> WalkResult:
     """Walk ``order`` (``walk_plan``, ``walk_run_cache``)."""
     with state_dir_mod.entry_invocation(pipeline.resolved_state_dirs):
@@ -605,6 +610,7 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
             single_stage=single_stage,
             targets=targets,
             pull_current=pull_current,
+            warn=warn,
         )
         try:
             for name in order:
@@ -639,6 +645,7 @@ def walk_plan(  # noqa: PLR0913 - the plan beside the run's options
     targets: Collection[str] | None = None,
     pull_current: bool = False,
     writes: bool = True,
+    warn: bool = True,
 ) -> WalkResult:
     """Decide what a run of ``plan`` does to each stage of its execution order, in that order,
     without running or restoring anything: ``start.plan``'s, which each prediction of the run
@@ -654,16 +661,17 @@ def walk_plan(  # noqa: PLR0913 - the plan beside the run's options
     A stage whose lock cannot be read, or whose state directory cannot be made, is cannot_run
     with that error, and the stages below it wait on it, as a run fails that stage alone; a
     stage waiting on a producer reads neither, as the run reaches both once that producer is
-    current. A stage of ``plan.refused`` is cannot_run with its fingerprint error, where the run
-    refuses before any stage. Each missing tracked file the plan's ``--checkout-missing`` restore
-    brings back (``Start.found``), and under ``allow_missing`` every tracked file
-    (``Start.tracked``), counts as present with its ``.pvt``'s hash, however the stage reads it
-    (``explain.dependency_hashes``).
+    current. A stage of ``plan.refused`` is cannot_run with its fingerprint error, or the
+    state-directory check's refusal, where the run refuses before any stage. Each missing
+    tracked file the plan's ``--checkout-missing`` restore brings back (``Start.found``), and
+    under ``allow_missing`` every tracked file (``Start.tracked``), counts as present with its
+    ``.pvt``'s hash, however the stage reads it (``explain.dependency_hashes``).
 
     ``single_stage`` hashes dependencies outside ``targets`` from workspace bytes; with no
     targets each stage is decided alone. ``pull_current`` takes a stage a pull recovers as
     current, for verify's own batched remote-object check. ``writes`` saves the file hashes the
-    walk read; a prediction of a run writes nothing."""
+    walk read; a prediction of a run writes nothing. Without ``warn`` it warns about no stage
+    whose step failed."""
     _t = metrics.start()
     try:
         templates = set(plan.run_templates)
@@ -692,6 +700,7 @@ def walk_plan(  # noqa: PLR0913 - the plan beside the run's options
             targets=targets,
             pull_current=pull_current,
             writes=writes,
+            warn=warn,
         )
     finally:
         metrics.end("status.walk_plan", _t)
@@ -757,6 +766,7 @@ def walk_run_cache(  # noqa: PLR0913 - the walk's options
             targets=None,
             pull_current=False,
             writes=writes,
+            warn=True,
         )
     finally:
         metrics.end("status.walk_run_cache", _t)
@@ -1038,6 +1048,17 @@ def stage_decisions(
     return rows
 
 
+def shown_explanation(
+    walked: WalkResult, stage: str, remote: run_cache.RemoteRef | None
+) -> StageExplanation:
+    """``stage``'s explanation as the walk decided it, a copy: with no ``remote`` it names no
+    row's source, which a command shows only with ``--remote-run-cache``."""
+    explanation = walked.explanations[stage].copy()
+    if remote is None:
+        explanation.pop("source", None)
+    return explanation
+
+
 def explanations_shown(
     pipeline: registry.PipelineLike,
     walked: WalkResult,
@@ -1046,17 +1067,13 @@ def explanations_shown(
     *,
     single_stage: bool = False,
 ) -> list[StageExplanation]:
-    """The explanation of each stage the walk decided, in ``shown_order``; with no ``remote``
-    none names a row's source."""
-    explanations = list[StageExplanation]()
-    for name in shown_order(pipeline, walked, targets, single_stage=single_stage):
-        if name in walked.mapped["not_expanded"]:
-            continue
-        explanation = walked.explanations[name].copy()
-        if remote is None:
-            explanation.pop("source", None)
-        explanations.append(explanation)
-    return explanations
+    """The explanation of each stage the walk decided, in ``shown_order``, as
+    ``shown_explanation`` shows it."""
+    return [
+        shown_explanation(walked, name, remote)
+        for name in shown_order(pipeline, walked, targets, single_stage=single_stage)
+        if name not in walked.mapped["not_expanded"]
+    ]
 
 
 def template_waits_on(

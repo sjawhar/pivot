@@ -1,28 +1,25 @@
-"""A pipeline keeps the `.pivot` fallback its stages took for a path that could not be a directory.
+"""A pipeline keeps the outcome its load decided for a path that could not be a directory.
 
 `core.state_dir: s1`, where `s1` cannot become a directory when the pipeline loads (a regular
 file, or a link to a path under a regular file), so its stages record `.pivot`. A library caller
-then leaves the file and runs the pipeline it loaded: its locks, its run record, its database
-entries, its fingerprint caches and its cache objects all go to `.pivot`, and the configured path
-gets nothing. Or the caller removes the file, or re-points the link at a usable directory, and
-then runs it: the configuration now names `s1`, where `pivot gc` reads, so the run refuses,
-naming both directories, and writes no lock. Or the caller loads `pa` while `s1` is a file,
-removes the file, then loads `pb` and includes `pa`, after `pb`'s `with` block or inside it:
-`pa` keeps its state in `.pivot` and `pb` in `s1`, so the include is refused, naming both
-directories, and nothing runs.
+then leaves the file and runs the pipeline it loaded: the run refuses before any stage with the
+line `pivot repro` prints there, and writes no lock and no cache object. Or the caller removes
+the file, or re-points the link at a usable directory, and then runs it: the configuration now
+names `s1`, where `pivot gc` reads, so the run refuses, naming both directories, and writes no
+lock. Or the caller loads `pa` while `s1` is a file, removes the file, then loads `pb` and
+includes `pa`, after `pb`'s `with` block or inside it: `pa` keeps its state in `.pivot` and `pb`
+in `s1`, so the include is refused, naming both directories, and nothing runs.
 """
 
 from __future__ import annotations
 
 import os
-import shlex
 import subprocess
 import sys
 import typing
 
 import pytest
 
-from pivot.storage import state
 from tests import helpers
 
 if typing.TYPE_CHECKING:
@@ -128,7 +125,7 @@ def main() -> None:
             return
     try:
         results = executor.run(pipeline=pipeline)
-    except exceptions.PipelineConfigError as e:
+    except exceptions.PivotError as e:
         print("REFUSED " + str(e))
         return
     print("RAN " + " ".join(sorted(f"{k}={v['status']}" for k, v in results.items())))
@@ -175,62 +172,32 @@ def _run(tmp_path: pathlib.Path, shape: str) -> tuple[pathlib.Path, str]:
     return root, ran.stdout + ran.stderr
 
 
-def _keys(state_dir: pathlib.Path, prefix: bytes) -> int:
-    with state.StateDB(state_dir, readonly=True) as db:
-        return len(list(db.iter_prefix(prefix)))
-
-
-def test_a_pipeline_loaded_while_its_path_could_not_be_used_runs_in_pivot(
+def test_a_pipeline_loaded_while_its_path_could_not_be_used_refuses_as_pivot_repro_does(
     tmp_path: pathlib.Path,
 ) -> None:
+    """`s1` is still a file, so the library run refuses before any stage with the one line
+    `pivot repro` prints, and writes no lock and no cache object. The caller is told that line
+    once, at the load, and never that `.pivot` is used; `pivot status` refuses with the same one
+    line, and no warning."""
     root, output = _run(tmp_path, "file-kept")
+    ran = helpers.run_pivot(root, tmp_path / "home", "repro")
 
-    assert "RAN test/a=ran test/b=ran" in output, output
+    assert ran.returncode == 1, ran.stdout + ran.stderr
+    (refusal,) = [line for line in ran.stderr.splitlines() if line.startswith("Error: ")]
+    assert f"REFUSED {refusal.removeprefix('Error: ')}" in output.splitlines(), (output, refusal)
+    assert "core.state_dir" in refusal, refusal
     assert (root / "s1").is_file(), output
-    pivot_dir = root / ".pivot"
-    locks = sorted(path.name for path in (pivot_dir / "stages" / "test").iterdir())
-    assert locks == ["a.lock", "b.lock"], output
-    databases = sorted(path.relative_to(root).as_posix() for path in root.rglob("state.lmdb"))
-    assert databases == [".pivot/state.lmdb"], output
-    # The run's manifest and both stages' fingerprint manifests.
-    assert (_keys(pivot_dir, b"run:"), _keys(pivot_dir, b"sm:")) == (1, 2), output
-    objects = [
-        path
-        for path in (pivot_dir / "cache" / "files").rglob("*")
-        if path.is_file() and not path.name.startswith(".")
-    ]
-    assert len(objects) == 2, output
+    assert not list(root.rglob("*.lock")), output
+    objects = [path for path in root.rglob("files/*/*") if path.is_file()]
+    assert objects == [], output
 
-    # The library caller gets the command's warning once, at the load: the path cannot be used
-    # and Pivot uses `.pivot`.
-    real_root = os.path.realpath(root)
-    warning = (
-        f"core.state_dir must be a directory: {real_root}/s1 (core.state_dir in "
-        + f"{real_root}/.pivot/config.yaml). The state directory cannot be used; Pivot uses the "
-        + "default .pivot."
-    )
-    assert output.splitlines().count(warning) == 1, output
-    assert output.count("Pivot uses the default .pivot.") == 1, output
-    # The same line a command prints while the path still cannot be used.
+    assert output.splitlines().count(refusal.removeprefix("Error: ")) == 1, output
+    assert "Pivot uses the default .pivot." not in output, output
     status = helpers.run_pivot(root, tmp_path / "home", "status")
-    assert status.stderr.splitlines().count(warning) == 1, status.stderr
-
-    # Once a later command can use `s1`, it reads the locks from `.pivot`; its notice must name
-    # every source of locks there, and a move that works although git tracks none of them.
-    (root / "s1").unlink()
-    status = helpers.run_pivot(root, tmp_path / "home", "status")
-    assert status.returncode == 0, status.stdout + status.stderr
-    assert (
-        "holds stage locks or cache objects of this project: earlier Pivot releases kept them "
-        + "there, and so does a run while core.state_dir is unset or cannot be used"
-    ) in status.stderr, status.stderr
-    move = shlex.join(["mv", f"{real_root}/.pivot/stages", f"{real_root}/s1/stages"])
-    assert f"move the locks with `{move}`" in status.stderr, status.stderr
-    assert "or delete them if a run that could not use core.state_dir made them." in status.stderr
-    # Run as printed, from a subdirectory, with no lock tracked by git.
-    moved = subprocess.run(shlex.split(move), cwd=root / "data", capture_output=True, check=False)
-    assert moved.returncode == 0, moved.stderr
-    assert sorted(path.name for path in (root / "s1" / "stages" / "test").iterdir()) == locks
+    assert status.returncode == 1, status.stdout + status.stderr
+    assert "Pivot uses the default .pivot." not in status.stderr, status.stderr
+    errors = [line for line in status.stderr.splitlines() if line.startswith("Error: ")]
+    assert errors == [refusal], status.stderr
 
 
 @pytest.mark.parametrize("shape", ["file-removed", "link-re-pointed"])
