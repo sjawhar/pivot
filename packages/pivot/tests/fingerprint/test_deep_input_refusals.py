@@ -2302,7 +2302,8 @@ def test_status_json_deep_fingerprint_refusal_preserves_project(
     pipeline_dir: pathlib.Path, kind: str, depth: int
 ) -> None:
     """`pivot status --json` names the stage ``cannot_run`` with the registry-prefixed refusal as
-    its reason and leaves the project untouched; `pivot repro` refuses with that refusal."""
+    its reason and leaves the project untouched; `pivot repro` fails the stage alone,
+    ``cannot_run``, with that refusal as its reason."""
     lock = _helper_init_project(pipeline_dir)
     source = _helper_source(kind, depth)
     # Register before rebinding target annotations so discovery does not run the deep hint walk.
@@ -2328,11 +2329,14 @@ def test_status_json_deep_fingerprint_refusal_preserves_project(
     assert _helper_snapshot(pipeline_dir) == before, "Read-only status mutated project files"
     assert _helper_git_status(pipeline_dir) == git_before, "Read-only status changed git status"
     assert lock.read_bytes() == lock_before, "Read-only status mutated untouched lock file"
-    ran = runner.invoke(cli.cli, ["--quiet", "repro"])
-    refusal = _helper_registry_refusal(kind, depth, ran.stderr)
-    assert (ran.exit_code, ran.stdout) == (1, ""), ran.output
-    # Before it refuses, the run warns that data.txt differs from the hash its .pvt records
-    assert ran.stderr.endswith(f"\nError: {refusal}\n"), ran.stderr
+    ran = runner.invoke(cli.cli, ["--quiet", "repro", "--json"])
+    assert ran.exit_code == 1, ran.output
+    failed = helpers.completed_stages(ran.stdout)["measure/target"]
+    assert (failed["status"], failed["outcome"], failed["reason"]) == (
+        "failed",
+        "cannot_run",
+        expected,
+    ), failed
     deep_input_support.assert_no_generic_report(ran.stderr)
 
 

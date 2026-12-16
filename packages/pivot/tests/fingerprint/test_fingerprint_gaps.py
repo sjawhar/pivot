@@ -4747,17 +4747,21 @@ def test_a_two_function_wrapped_cycle_is_refused_by_name(tmp_path: pathlib.Path)
 
 
 def _helper_refused_and_named(project: pathlib.Path, home: pathlib.Path) -> str:
-    """`pivot repro` refuses at its start, and `pivot status --json` names t/use ``cannot_run``
-    with the error the run refused with as its reason; returns what the run printed."""
-    ran = helpers.run_pivot(project, home, "repro")
-    message = ran.stdout + ran.stderr
-    assert ran.returncode == 1, message
+    """`pivot status --json` names t/use ``cannot_run``, and `pivot repro --json` fails it alone,
+    ``cannot_run``, with the same reason, and exits 1; returns that reason."""
     status = helpers.run_pivot(project, home, "status", "--json")
     assert status.returncode == 0, status.stdout + status.stderr
     (row,) = json.loads(status.stdout)["stages"]
     assert (row["name"], row["outcome"]) == ("t/use", "cannot_run"), row
-    assert f"Error: {row['reason']}\n" in ran.stderr, (row["reason"], message)
-    return message
+    ran = helpers.run_pivot(project, home, "repro", "--json")
+    assert ran.returncode == 1, ran.stdout + ran.stderr
+    failed = helpers.completed_stages(ran.stdout)["t/use"]
+    assert (failed["status"], failed["outcome"], failed["reason"]) == (
+        "failed",
+        "cannot_run",
+        row["reason"],
+    ), (failed, row)
+    return row["reason"]
 
 
 @pytest.mark.parametrize("slotted", [False, True], ids=["method", "slot"])

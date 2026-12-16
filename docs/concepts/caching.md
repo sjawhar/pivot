@@ -451,7 +451,11 @@ anything. Workers do not make another skip decision.
 Every caller reaches `decide` through one per-stage step (`decision_inputs.Step`).
 It builds the stage with one fingerprint function, reads its lock and takes each
 dependency's hash from its producer's decided result. Any error in the step is
-that stage's `cannot_run`, with one formatter's reason. The run's settle, the
+that stage's `cannot_run`, with one formatter's reason, a stage whose fingerprint
+cannot be computed included: the run fails that stage as it fails any other. The
+run settles a stage only once the producers it waits on are current, so a
+prediction decides such a stage `waits` even where its lock cannot be read or its
+fingerprint cannot be computed. The run's settle, the
 prediction walk and `pivot commit` differ only in what they apply. The
 coordinator decides under artifact locks and applies restores; workers run only
 stages already decided to run.
@@ -470,7 +474,9 @@ The first stage a run sends to a worker starts its worker pool, which first
 refuses a project file that would hide a module its workers import. A prediction
 of a one-shot run makes the same check when a stage it decides would go to a
 worker, and refuses with the run's error. A watch session's run fails each such
-stage instead, so its prediction does not refuse.
+stage instead, so its prediction does not refuse. A watch session fingerprints
+every stage before its first run and waits, with its pipeline invalid, where one
+fails; its prediction refuses with the errors the session shows.
 
 | Outcome | Meaning |
 |---------|---------|

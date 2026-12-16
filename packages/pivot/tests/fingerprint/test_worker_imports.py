@@ -1436,19 +1436,20 @@ def test_a_module_every_interpreter_imports_at_startup_is_the_one_its_worker_run
     assert confirm.call_count == 1
 
 
-def test_a_module_from_another_file_fails_the_run_before_a_worker_runs_it(
+def test_a_module_from_another_file_fails_its_stage_before_a_worker_runs_it(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The run fails at fingerprinting: no worker runs the project's file under a fingerprint of
-    the program's."""
+    """The stage fails at fingerprinting, alone, with that error: no worker runs the project's
+    file under a fingerprint of the program's."""
     _held("wi_run", tmp_path / "program" / "wi_run.py", monkeypatch)
     helpers.discover_project(
         tmp_path, monkeypatch, {"wi_run.py": _PLAIN}, _pipeline("import wi_run", "wi_run.plain()")
     )
 
-    with pytest.raises(exceptions.PivotError, match=_ANOTHER_FILE):
-        executor.run()
+    results = executor.run()
 
+    assert results["p/use"]["status"] == pivot_types.StageStatus.FAILED, results
+    assert _ANOTHER_FILE in results["p/use"]["reason"], results
     assert not (tmp_path / "project" / "data" / "p" / "use.txt").exists()
 
 
@@ -1673,14 +1674,15 @@ def test_an_expanded_instances_output_loader_module_is_compared(
     assert f"module 'wi_mq' is {held.resolve()} in this process" in str(instance.value)
 
 
-def test_a_static_stage_whose_module_is_another_file_refuses_the_run_before_any_stage(
+def test_a_static_stage_whose_module_is_another_file_fails_alone_after_its_producer(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The static `p/use` reads the program's `wi_mr`: the run's start fingerprints every stage
-    and refuses before any runs, so neither the producer nor `p/use` writes anything and no
-    worker runs the root's `wi_mr` under a fingerprint of the program's."""
+    """The static `p/use` reads the program's `wi_mr`: the producer runs, then `p/use`'s
+    fingerprint fails inside its own step, so it fails alone with that error, as
+    ``Pipeline.ensure_fingerprint`` gives it, and no worker runs the root's `wi_mr` under a
+    fingerprint of the program's."""
     _held("wi_mr", tmp_path / "program" / "wi_mr.py", monkeypatch)
-    helpers.discover_project(
+    pipeline = helpers.discover_project(
         tmp_path,
         monkeypatch,
         {"wi_mr.py": _PLAIN, **_PLAN},
@@ -1688,10 +1690,15 @@ def test_a_static_stage_whose_module_is_another_file_refuses_the_run_before_any_
     )
     data = tmp_path / "project" / "data" / "p"
 
-    with pytest.raises(exceptions.PivotError, match=f"Stage 'p/use'.*{_ANOTHER_FILE}"):
-        executor.run()
+    results = executor.run()
 
-    assert not (data / "plan" / "a.yaml").exists()
+    with pytest.raises(exceptions.PivotError, match=_ANOTHER_FILE) as refused:
+        pipeline.ensure_fingerprint("p/use")
+    assert (results["p/use"]["status"], results["p/use"]["reason"]) == (
+        pivot_types.StageStatus.FAILED,
+        exceptions.describe_error(refused.value),
+    ), results
+    assert (data / "plan" / "a.yaml").exists()
     assert not (data / "use.txt").exists()
 
 

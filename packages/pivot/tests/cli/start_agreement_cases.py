@@ -374,6 +374,8 @@ KINDS: Mapping[str, Kind] = {
 }
 
 NOT_REACHED: Mapping[str, str] = {
+    "step 0": "it checks only in a watch or serve session, which no group of this grid starts; "
+    + "tests/cli/test_definition_error.py holds a watch session's refusal there",
     "step 3": "its refusals are the state database's read checks, which guard (a) "
     + "(tests/engine/test_start_writes_agree.py) injects at each path; it reads an instance "
     + "target as its mapped stage, which the cases with an instance target (p/cut@a, p/cut@b) "

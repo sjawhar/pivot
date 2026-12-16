@@ -736,6 +736,18 @@ def repro_status(project: Project, stage: str) -> tuple[str, str]:
     return statuses[stage], output
 
 
+def stage_failure(project: Project) -> tuple[str, str]:
+    """The reason one `pivot repro --json` fails `STAGE` with, alone and `cannot_run`, from its
+    `stage_complete` event, and the command's output; the test fails unless the command exits 1
+    with that stage failed."""
+    ran = run_pivot(project, "repro", "--json")
+    output = shown(ran)
+    assert ran.returncode == 1, f"pivot must fail {STAGE}:\n{output}"
+    (event,) = [event for event in stage_complete_events(ran) if event["stage"] == STAGE]
+    assert (event["status"], event.get("outcome")) == ("failed", "cannot_run"), output
+    return event["reason"], output
+
+
 def stage_statuses(project: Project) -> tuple[dict[str, str], str]:
     """Each stage's status in one `pivot status --json`, by the stage's name, and the command's
     output."""

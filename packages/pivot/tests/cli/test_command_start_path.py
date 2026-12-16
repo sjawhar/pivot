@@ -159,7 +159,9 @@ class _ReachedStart(BaseException):  # noqa: N818 - a signal that ends the trace
 
 
 _PLAN = start.plan.__code__
-_PLAN_IGNORED = frozenset({"writes", "on_inputs_met"})
+# What the run passes that a prediction cannot: its writes, its replay callback and its engine's
+# fingerprint lock
+_PLAN_IGNORED = frozenset({"writes", "on_inputs_met", "fingerprinting"})
 
 
 def _layers(command: click.Command) -> list[types.CodeType]:
