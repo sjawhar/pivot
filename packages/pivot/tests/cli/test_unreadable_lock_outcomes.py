@@ -9,9 +9,9 @@ stage's outputs, the expansion's check of an instance's, or the run start's sear
 read's error, which names the lock, blocks the stages below it, and skips every other stage as
 before. A listing the expansion cannot look up fails the mapped stage over it in the same way.
 Each prediction of that run (``pivot status``, ``pivot.api.stage_decisions``, ``repro --dry-run``
-and ``--explain``, ``run --dry-run`` and ``--explain`` of the stage, and the leave-out dry run
-against its own run) names each stage's outcome and run key as the run gives them, and a stage
-the run blocks as waiting.
+and ``--explain``, each also with ``--allow-missing``, ``run --dry-run`` and ``--explain`` of the
+stage, and the leave-out dry run against its own run) names each stage's outcome and run key as
+the run gives them, and a stage the run blocks as waiting.
 
 The runs keep going after a failure (``--keep-going``), so their results do not depend on timing:
 under fail-fast, a stage that fails can stop a stage settling beside it.
@@ -357,8 +357,14 @@ def test_a_lock_the_run_cannot_read_fails_that_stage_alone_on_every_surface(
         if row["status"] != "orphaned"
     ]
     dry_run = _document(root, home, "repro", "--keep-going", "--dry-run", "--json")
+    dry_run_allow_missing = _document(
+        root, home, "repro", "--keep-going", "--dry-run", "--allow-missing", "--json"
+    )
     leave_out = _document(root, home, "repro", "--all", "--keep-going", "--dry-run", "--json")
     explained = _explained(root, home, "repro", "--keep-going", unreadable=unreadable)
+    explained_allow_missing = _explained(
+        root, home, "repro", "--keep-going", "--allow-missing", unreadable=unreadable
+    )
     alone = dict[str, tuple[Seen, Seen]]()
     for stage in case.alone:
         document = _document(root, home, "run", stage, "--dry-run", "--json")
@@ -384,7 +390,9 @@ def test_a_lock_the_run_cannot_read_fails_that_stage_alone_on_every_surface(
     assert {row["stage"]: Seen(row["outcome"], row["run_key"]) for row in decided} == outcomes
     assert {row["name"]: Seen(row["outcome"], row["run_key"]) for row in shown} == outcomes
     assert _rows(dry_run) == outcomes
+    assert _rows(dry_run_allow_missing) == outcomes
     assert explained == outcomes
+    assert explained_allow_missing == outcomes
     assert _rows(leave_out) == _ran(leave_out_ran.stdout) == outcomes
     for stage, predicted in alone.items():
         assert predicted == (outcomes[stage], outcomes[stage]), stage
@@ -392,6 +400,7 @@ def test_a_lock_the_run_cannot_read_fails_that_stage_alone_on_every_surface(
         "stage_decisions": [row["reason"] for row in decided if row["stage"] == case.stage],
         "status": [row["reason"] for row in shown if row["name"] == case.stage],
         "dry_run": [dry_run["stages"][case.stage]["reason"]],
+        "dry_run_allow_missing": [dry_run_allow_missing["stages"][case.stage]["reason"]],
         "leave_out": [leave_out["stages"][case.stage]["reason"]],
     }
     for surface, found in reasons.items():
@@ -412,9 +421,9 @@ def test_commands_that_act_on_the_files_keep_their_result_beside_a_member_of_an_
     fault: Callable[[pathlib.Path], None],
     error: int,
 ) -> None:
-    """`verify`, `pull` and `track` cannot tell m/tree's `fake.pvt` from a user's tracked file
-    without m/tree's lock: each refuses, naming that lock. `push`, which reads no stage's members,
-    pushes as it does with the lock intact."""
+    """`checkout`, `verify`, `pull` and `track` cannot tell m/tree's `fake.pvt` from a user's
+    tracked file without m/tree's lock: each refuses, naming that lock. `push`, which reads no
+    stage's members, pushes as it does with the lock intact."""
     root, home = _seeded(tmp_path, _MEMBER)
     remote = shared._remote_for(request, "s3")
     helpers.ok(helpers.run_pivot(root, home, "config", "set", "remotes.origin", remote.url))
@@ -426,7 +435,7 @@ def test_commands_that_act_on_the_files_keep_their_result_beside_a_member_of_an_
 
     refused = [
         helpers.run_pivot(root, home, *command, extra_env=remote.env)
-        for command in (("verify",), ("pull",), ("track", "data/raw/new.txt"))
+        for command in (("checkout",), ("verify",), ("pull",), ("track", "data/raw/new.txt"))
     ]
     pushed = helpers.run_pivot(root, home, "push", extra_env=remote.env)
 

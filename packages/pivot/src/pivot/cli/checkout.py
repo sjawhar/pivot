@@ -442,7 +442,9 @@ def checkout(
     unreadable = list[tuple[pathlib.Path, str]]()
     listing_errors = dict[pathlib.Path, OSError]()
     import_sidecars = dict[str, pathlib.Path]()
-    member_skip = cli_helpers.own_member_skip(cache_dir, attribute_listing_errors=True)
+    member_skip = cli_helpers.own_member_skip(
+        cache_dir, attribute_listing_errors=True, refuse_unreadable_lock=True
+    )
 
     def skip(path: pathlib.Path, data: track.PvtData | None) -> bool:
         try:

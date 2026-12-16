@@ -628,7 +628,9 @@ def verify(
 
     # Verify stages; verify's own checks share one scan of the project's .pvt files. A stage's
     # own .pvt member of its output, in any pipeline, is no tracked file or directory.
-    tracked_files = _project_tracked_files(cli_helpers.own_member_skip(cache_dir / "files"))
+    tracked_files = _project_tracked_files(
+        cli_helpers.own_member_skip(cache_dir / "files", refuse_unreadable_lock=True)
+    )
     passed, results = _verify_stages(pipeline_status, cache_dir, allow_missing, tracked_files)
     not_expanded = status_mod.not_expanded_status(result, shown_templates)
     results.extend(

@@ -241,7 +241,7 @@ def status(  # noqa: PLR0913 - one value per option
 
     # A stage's own .pvt member of its output, in any pipeline, is no tracked file or import
     skip = (
-        cli_helpers.own_member_skip(resolved_cache_dir / "files", claim_unreadable=True)
+        cli_helpers.own_member_skip(resolved_cache_dir / "files")
         if show_tracked or check_imports
         else None
     )

@@ -1156,8 +1156,8 @@ class ListingLookupError(OSError):
 
 def _members_on_disk(output_path: pathlib.Path) -> StageMembers:
     """Each ``*.pvt`` file under ``output_path`` with its content now, as a member: what a stage
-    whose lock cannot be read claims (``members_reader``'s ``claim_unreadable``). A file whose
-    content cannot be read is listed with none, which still claims it while it does not parse."""
+    whose lock cannot be read claims (``members_reader``). A file whose content cannot be read is
+    listed with none, which still claims it while it does not parse."""
     members = dict[pathlib.Path, frozenset[str]]()
     for dirpath, _dirnames, filenames in os.walk(normalized(output_path)):
         for name in filenames:
@@ -1177,7 +1177,7 @@ def members_reader(
     cache_dir: pathlib.Path,
     *,
     attribute_listing_errors: bool = False,
-    claim_unreadable: bool = False,
+    refuse_unreadable_lock: bool = False,
 ) -> Callable[[pathlib.Path], StageMembers]:
     """A reader of an output's own ``*.pvt`` members: ``stage_members`` of the claims that
     ``locked`` gives for the output (the hash its stage's lock records and that directory's
@@ -1188,19 +1188,19 @@ def members_reader(
     raises ``ListingLookupError`` naming the output, rather than leaving every ``*.pvt`` in it
     to be decided without the listing. Every other caller reads as before.
 
-    An output whose stage's lock raises ``OSError`` (``LockedOutput.unreadable``) raises that
-    error, naming the lock: a command that acts on the files (checkout, verify, track, push,
-    pull) cannot tell its stage's members from a user's tracked files without it. With
-    ``claim_unreadable`` (a run's start, its predictions and ``pivot status``, which decide what
-    runs) each ``*.pvt`` under that output is the stage's instead: the stage's own decision reads
-    the lock again and gives it ``cannot_run``, so the run fails it alone, and none of those
-    files is taken for a missing tracked file that would stop the run."""
+    An output whose stage's lock raises ``OSError`` (``LockedOutput.unreadable``) has each
+    ``*.pvt`` under it for the stage's, as the run, its predictions and ``pivot status`` decide
+    what runs: the stage's own decision reads the lock again and gives it ``cannot_run``, so the
+    run fails it alone, and none of those files is taken for a missing tracked file that would
+    stop the run. With ``refuse_unreadable_lock`` that error raises instead, naming the lock: a
+    command that acts on the files (checkout, verify, track, update, gc, push, pull, fetch)
+    cannot tell its stage's members from a user's tracked files without it."""
 
     @functools.cache
     def members_of(output_path: pathlib.Path) -> StageMembers:
         output = locked(output_path)
         if output.unreadable is not None:
-            if not claim_unreadable:
+            if refuse_unreadable_lock:
                 raise output.unreadable
             return _members_on_disk(output_path)
         if (
@@ -1290,14 +1290,11 @@ def saved_input_warnings(
     root) draw no warning. The stage's claims are read only for an output that holds a
     ``*.pvt``, so a project with none pays one walk per directory output. Only a run's start, its
     predictions and ``pivot status`` warn, so a stage whose lock raises ``OSError`` claims each
-    ``*.pvt`` in its outputs (``members_reader``'s ``claim_unreadable``).
+    ``*.pvt`` in its outputs (``members_reader``).
     """
     outputs = registry_outputs(stages, workspace.resolve_display_path, default_state_dir)
     members_of = members_reader(
-        project_root,
-        lambda path: locked_output(path, outputs[path], cache_dir),
-        cache_dir,
-        claim_unreadable=True,
+        project_root, lambda path: locked_output(path, outputs[path], cache_dir), cache_dir
     )
     replacements = [stage_output(path, output.stage_name) for path, output in outputs.items()]
     return [

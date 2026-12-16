@@ -1875,7 +1875,7 @@ def collect_roots(
             # Read only when a directory .pvt's listing is missing: the locks it needs are the
             # ones `member_skip` reads for every other command's discovery.
             stage_member = member_skip.own_member_skip(
-                scope["root"], {}, scope["state_dir"], object_root
+                scope["root"], {}, scope["state_dir"], object_root, refuse_unreadable_lock=True
             )
             for pvt_path in walked.pvt_paths:
                 roots["counts"]["pvt_files"] += 1

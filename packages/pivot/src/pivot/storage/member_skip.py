@@ -121,7 +121,7 @@ def own_member_skip(
     cache_dir: pathlib.Path,
     *,
     attribute_listing_errors: bool = False,
-    claim_unreadable: bool = False,
+    refuse_unreadable_lock: bool = False,
 ) -> Callable[[pathlib.Path, track.PvtData | None], bool]:
     """Whether a ``*.pvt`` file is a stage's own member of its output
     (``ownership.stage_members``, the rule every write, restore and commit uses): ``skip`` for
@@ -142,9 +142,10 @@ def own_member_skip(
     output refuses it. A stage's claims are read only for an output that holds a ``*.pvt``.
     ``attribute_listing_errors`` (checkout's) raises ``ownership.ListingLookupError`` for an
     output whose listing lookup fails (``ownership.members_reader``). A stage of ``stages`` whose
-    lock raises ``OSError`` raises it here, naming the lock, unless ``claim_unreadable`` (a run's
-    start, its predictions and ``pivot status``): then each ``*.pvt`` in its outputs is its member,
-    and its decision fails it on that lock (``ownership.members_reader``).
+    lock raises ``OSError`` claims each ``*.pvt`` in its outputs, and its decision fails it on
+    that lock, as the run, its predictions and ``pivot status`` take it; with
+    ``refuse_unreadable_lock`` (checkout, verify, track, update, gc, push, pull and fetch, which
+    act on the files) that error raises here, naming the lock (``ownership.members_reader``).
     """
     outputs = ownership.registry_outputs(
         stages, lambda out: project_root / store_mod.relative_output_path(out), default_state_dir
@@ -154,7 +155,7 @@ def own_member_skip(
         lambda path: ownership.locked_output(path, outputs[path], cache_dir),
         cache_dir,
         attribute_listing_errors=attribute_listing_errors,
-        claim_unreadable=claim_unreadable,
+        refuse_unreadable_lock=refuse_unreadable_lock,
     )
     recorded = functools.cache(
         functools.partial(

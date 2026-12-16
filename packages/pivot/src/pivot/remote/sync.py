@@ -394,7 +394,9 @@ def get_target_hashes(
             continue
 
         if skip is None:
-            skip = member_skip.own_member_skip(proj_root, all_stages or {}, state_dir, files_dir)
+            skip = member_skip.own_member_skip(
+                proj_root, all_stages or {}, state_dir, files_dir, refuse_unreadable_lock=True
+            )
         pvt_blobs = _get_file_hash_from_pvt(
             rel_path,
             proj_root,
@@ -1044,7 +1046,9 @@ def _pull_hashes(
         if "reads" in lock_data:
             hashes.update(lock_data["reads"])
     proj_root = project.get_project_root()
-    skip = member_skip.own_member_skip(proj_root, all_stages or {}, state_dir, files_dir)
+    skip = member_skip.own_member_skip(
+        proj_root, all_stages or {}, state_dir, files_dir, refuse_unreadable_lock=True
+    )
     tracked = track.discover_pvt_files(proj_root, skip=skip, warned=warned)
     for data_path, pvt_data in tracked.items():
         hashes |= _tracked_blobs(

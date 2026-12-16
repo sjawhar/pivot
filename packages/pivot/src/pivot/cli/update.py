@@ -87,7 +87,11 @@ def update(targets: tuple[str, ...], rev: str | None, dry_run: bool) -> None:
         @functools.cache
         def own_member_skip() -> track.PvtSkip:
             return member_skip.own_member_skip(
-                root, {}, config.locate_state_dir(), config.locate_cache_dir() / "files"
+                root,
+                {},
+                config.locate_state_dir(),
+                config.locate_cache_dir() / "files",
+                refuse_unreadable_lock=True,
             )
 
         def skip(path: pathlib.Path, data: track.PvtData | None) -> bool:

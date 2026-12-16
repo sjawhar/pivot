@@ -558,8 +558,6 @@ def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
 ) -> None:
     """Run watch mode with unified event-driven execution."""
 
-    from pivot.engine import graph as engine_graph
-
     # Use async serve mode for headless daemon
     if serve and not tui:
         return _run_serve_mode(
@@ -576,10 +574,8 @@ def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
             resource_capacity=resource_capacity,
         )
 
-    # Build bipartite graph for watch paths: a mapped stage's inputs are watched as a stage's
-    all_stages = cli_helpers.get_graph_stages()
-    engine_graph.build_graph(all_stages)  # Cycle check only (graph result unused)
-    watch_paths = _watch_paths_from_registry(all_stages)
+    # A mapped stage's inputs are watched as a stage's
+    watch_paths = _watch_paths_from_registry(cli_helpers.get_graph_stages())
 
     pipeline = cli_decorators.get_pipeline_from_context()
     use_all_pipelines = cli_decorators.get_all_pipelines_from_context()
@@ -731,7 +727,6 @@ def _run_serve_mode(
     """
     from pivot import project
     from pivot.engine import agent_rpc
-    from pivot.engine import graph as engine_graph
 
     # Get project paths
     state_dir = state_dir_mod.ensure_state_dir(project.get_project_root())
@@ -744,10 +739,8 @@ def _run_serve_mode(
         use_all_pipelines = cli_decorators.get_all_pipelines_from_context()
 
         async def _serve() -> None:
-            # Build watch paths: a mapped stage's inputs are watched as a stage's
-            all_stages = cli_helpers.get_graph_stages()
-            engine_graph.build_graph(all_stages)  # Cycle check only (graph result unused)
-            watch_paths = _watch_paths_from_registry(all_stages)
+            # A mapped stage's inputs are watched as a stage's
+            watch_paths = _watch_paths_from_registry(cli_helpers.get_graph_stages())
 
             async with engine.Engine(
                 pipeline=pipeline,
