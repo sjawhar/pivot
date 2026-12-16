@@ -443,9 +443,28 @@ while a lock, `.pvt` or run-cache row this Pivot wrote records a single file's b
 ## The skip decision
 
 `pivot.skip.decide` chooses one outcome for each stage. The coordinator uses it
-before dispatching work; `pivot status`, explanations, dry runs and
-`pivot.api.stage_decisions` use it to predict without running or restoring anything.
-Workers do not make another skip decision.
+before dispatching work, and `pivot commit` to choose what it commits;
+`pivot status`, explanations, dry runs, `pivot verify`, the RPC `explain` query
+and `pivot.api.stage_decisions` use it to predict without running or restoring
+anything. Workers do not make another skip decision.
+
+Every caller reaches `decide` through one per-stage step (`decision_inputs.Step`).
+It builds the stage with one fingerprint function, reads its lock and takes each
+dependency's hash from its producer's decided result. Any error in the step is
+that stage's `cannot_run`, with one formatter's reason. The run's settle, the
+prediction walk and `pivot commit` differ only in what they apply. The
+coordinator decides under artifact locks and applies restores; workers run only
+stages already decided to run.
+
+A prediction takes the run's own steps with the writes switched off at the write
+points, so it refuses or fails exactly where and as its run does, with these
+differences:
+
+- A write that fails after the read that checked it (a full disk, an I/O error,
+  a change between the read and the write) is the run's alone.
+- A command-line usage error is outside this rule.
+- A prediction confirms a remote object without reading its bytes, so only
+  `pivot repro` finds a remote object whose bytes fail their hash.
 
 | Outcome | Meaning |
 |---------|---------|
