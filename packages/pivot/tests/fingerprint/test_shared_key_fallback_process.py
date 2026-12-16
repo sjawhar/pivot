@@ -1610,15 +1610,23 @@ with Pipeline("probe") as pipeline:
     result()
 """
 # A body whose syntax tree takes more frames to normalize than `_MASK_FRAMES` leaves, and the
-# frames past the current depth that `_helper_shallow_holder_code` leaves to the mask.
+# frames past the current depth that `_helper_shallow` leaves to the mask.
 _DEEP_BODY = " + 0" * 200
 _MASK_FRAMES = 60
 
+
 def _helper_shallow(
-    refusals: list[str], call: typing.Callable[..., object], obj: object, *args: object
+    refusals: list[str],
+    call: typing.Callable[..., object],
+    skip: str | None,
+    obj: object,
+    *args: object,
 ) -> object:
     """`call(obj, *args)` under a recursion limit `_MASK_FRAMES` past the current depth, keeping
-    the tag of each holder whose source it refuses."""
+    the tag of each holder whose source it refuses; at full depth where the function `skip`
+    names calls it."""
+    if skip is not None and sys._getframe(1).f_code.co_name == skip:
+        return call(obj, *args)
     depth, frame = 0, sys._getframe()
     while frame is not None:
         depth, frame = depth + 1, frame.f_back
@@ -1667,11 +1675,18 @@ def _helper_assert_refusal_reruns(fallbacks: list[int], refusals: list[str], ref
 
 @pytest.mark.parametrize("cached", [False, True], ids=["walk_parses", "walk_cached"])
 @pytest.mark.parametrize(
-    ("site", "container"),
+    ("site", "skip", "container"),
     [
-        pytest.param("_relation_holder_code", "tuple", id="holder_codes-tuple"),
-        pytest.param("_relation_holder_code", "frozenset", id="holder_codes-frozenset"),
-        pytest.param("_relation_masked_label", "frozenset", id="masked_label-frozenset"),
+        pytest.param(
+            "_relation_holder_code", "_relation_masked_label", "tuple", id="holder_codes-tuple"
+        ),
+        pytest.param(
+            "_relation_holder_code",
+            "_relation_masked_label",
+            "frozenset",
+            id="holder_codes-frozenset",
+        ),
+        pytest.param("_relation_masked_label", None, "frozenset", id="masked_label-frozenset"),
     ],
 )
 def test_a_holder_too_deep_to_mask_takes_the_fallback(
@@ -1679,6 +1694,7 @@ def test_a_holder_too_deep_to_mask_takes_the_fallback(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     site: str,
+    skip: str | None,
     container: str,
     cached: bool,
 ) -> None:
@@ -1687,13 +1703,14 @@ def test_a_holder_too_deep_to_mask_takes_the_fallback(
     refuses one holder's source, the stage takes the per-object fallback, with a warning that
     names the stage and the refusal, before and after a source swap of the holders' values: no
     label stands for the code the mask could not write. The limit is lowered around one site of
-    the mask, the holders' code digests or the labels of holders the graph masks as owners (the
-    frozenset). Each fingerprint runs either where the walk parses the holders or, once their
+    the mask: the holders' code digests, but not where a masked owner's label asks for its code,
+    or the labels of holders the graph masks as owners (the frozenset), so each site alone
+    refuses. Each fingerprint runs either where the walk parses the holders or, once their
     digests are hashed at full depth, where it reads them from its cache."""
     caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
     refusals = list[str]()
     hashed = list[str]()
-    shallow = functools.partial(_helper_shallow, refusals, getattr(fingerprint, site))
+    shallow = functools.partial(_helper_shallow, refusals, getattr(fingerprint, site), skip)
     monkeypatch.setattr(
         fingerprint,
         "_compute_function_hash",

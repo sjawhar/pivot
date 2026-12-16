@@ -9710,7 +9710,6 @@ _NO_CYCLE = sys.maxsize
 # a part too deep to write (`_FormBuilder.too_deep`), and the key of a node walked for code too
 # deep to key (`_add_callable`): the stage is refused, so nothing holding it is kept.
 _TOO_DEEP = "<too deep>"
-_TOO_DEEP_TEXT = json.dumps(_TOO_DEEP)
 # The types of a formed tree's parts that hold other parts (`_RelationRendering`).
 _CONTAINER_TYPES = frozenset((list, tuple, dict, _Members, _Entries))
 # The step a set member or a dict key takes while its form is built: its step (`s:RANK`,
