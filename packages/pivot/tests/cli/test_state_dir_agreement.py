@@ -192,6 +192,46 @@ def test_each_surface_refuses_with_the_run_s_line_where_the_run_refuses(
 
 
 @pytest.mark.parametrize(
+    "seeded", [pytest.param(False, id="fresh"), pytest.param(True, id="seeded")]
+)
+@pytest.mark.parametrize(
+    "state",
+    [
+        pytest.param(_nul_byte, id="nul-byte"),
+        pytest.param(_dangling_link, id="dangling-link"),
+        pytest.param(_file_in_place, id="file-in-place"),
+        pytest.param(_cannot_be_created, id="cannot-be-created", marks=_AS_ROOT),
+        pytest.param(_unreadable_config, id="unreadable-config", marks=_AS_ROOT),
+    ],
+)
+def test_a_mapped_stage_is_cannot_run_with_the_run_s_line_where_the_run_refuses(
+    tmp_path: pathlib.Path,
+    seeds: agreement._Seeds,
+    state: Callable[[pathlib.Path], None],
+    seeded: bool,
+) -> None:
+    """The run refuses before any stage, a mapped stage it never reaches included: as for every
+    other stage, `stage_decisions` and the RPC name the mapped stage cannot_run with the run's
+    line, no run key and nothing it waits on, on a project never run and on one a run filled."""
+    root = seeds.copy(tmp_path, "mapped")[0] if seeded else agreement._project(tmp_path, "mapped")
+    state(root)
+
+    (error,) = _errors(_refused_by_the_run(root))
+
+    refused = ("cannot_run", None, list[str](), error.removeprefix("Error: "))
+    rows = agreement._api_rows(root)
+    assert "test/read" in [row["stage"] for row in rows], rows
+    assert {
+        row["stage"]: (row["outcome"], row["run_key"], row["waits_on"], row["reason"])
+        for row in rows
+    } == dict.fromkeys([row["stage"] for row in rows], refused), rows
+    with agreement._loaded(root) as pipeline:
+        rpc = anyio.run(agreement._rpc_rows, pipeline, ["test/plan", "test/read"])
+    read = rpc["test/read"]
+    assert (read["outcome"], read["run_key"], read["waits_on"], read["reason"]) == refused, rpc
+
+
+@pytest.mark.parametrize(
     ("state", "cause"),
     [
         pytest.param(_file_in_place, exceptions.StateDirTargetError, id="file-in-place"),

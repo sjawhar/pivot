@@ -249,6 +249,9 @@ class _Walk:
     # The error each stage is refused with, as the run refuses before any stage: its
     # fingerprint's, or the state-directory check's (``start.decision_plan``)
     refused: dict[str, exceptions.PivotError | OSError]
+    # The state-directory check's refusal (``start.Start.refusal``), which refuses the mapped
+    # stages too, though they hold no entry in ``refused``
+    refusal: exceptions.ConfigError | OSError | None
     checks: expansion.InstanceChecks | None
     no_commit: bool
     # The committed locks as the steps read them, as a waiting consumer reads its producers'
@@ -348,9 +351,14 @@ class _Walk:
         in this walk, from the producer's lock as the walk decided it: the row's lock where a row
         restores it, else its lock; no older lock is read. Each instance it adds is decided where
         it stands. A mapped stage over one that is not expanded, or whose producer is not
-        current, is not expanded, with why; one the step refuses fails with the run's reason."""
-        assert self.checks is not None, "a walk that reaches a mapped stage has the plan's checks"
+        current, is not expanded, with why; one the step refuses fails with the run's reason, and
+        where the state-directory check refuses, every mapped stage fails with that refusal."""
         mapped = self.result.mapped
+        if self.refusal is not None:
+            mapped["not_expanded"][name] = decision_inputs.failed_reason(self.refusal)
+            mapped["refused"].add(name)
+            return
+        assert self.checks is not None, "a walk that reaches a mapped stage has the plan's checks"
         template = self.pipeline.get_template(name)
         source = template["source"]
         producer = source.producer
@@ -608,6 +616,7 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
             overrides=inputs.overrides,
             default_state_dir=default_state_dir,
             refused=inputs.refused,
+            refusal=inputs.refusal,
             checks=inputs.checks,
             no_commit=inputs.no_commit,
             lock_producers=lock_producers,
