@@ -77,19 +77,20 @@ Changes that trigger re-runs:
 - Editing a stage's Python source code (detected by [fingerprinting](../concepts/fingerprinting.md))
 - Editing parameter files
 - Any reload, for a stage that takes the per-object fallback (Pivot warns "Using non-deterministic
-  fallback"): its holders differ only in values, in state Pivot does not read, or in text that runs
-  when a holder is created, so its label is drawn at each fingerprint and every reload reruns it,
-  even after an edit that changes nothing it reads; a `Pipeline.map` instance in this case reruns on
-  every run, since each run expands it afresh. Each such run writes its lock with new bytes, no
-  run-cache row from before the reload restores the stage (a row written since the reload, for the
-  same inputs, can), and each row such a run writes for it is new; `pivot verify` fails the stage
-  and every stage downstream of it, and `pivot pull` recovers nothing at or below it. A downstream
-  stage whose inputs are unchanged stays cached. To end the reruns, give the holders distinct names,
-  or make them differ in something the fingerprint keeps other than their values under a shared key,
-  such as a function holder's body or an attribute Pivot reads (text that runs when a holder is
-  created does not count). Pivot also takes this fallback, with the same reruns, where a holder's
-  value or source is too deep to compare the holders without their values (the warning names the
-  refusal; make that source or value shallower) ([Shared value
+  fallback"): its holders differ only in values, in state Pivot does not read, in text that runs
+  when a holder is created, in a literal equal to one of their values, or in a class those values
+  reach, so its label is drawn at each fingerprint and every reload reruns it, even after an edit
+  that changes nothing it reads; a `Pipeline.map` instance in this case reruns on every run, since
+  each run expands it afresh. Each such run writes its lock with new bytes, no run-cache row from
+  before the reload restores the stage (a row written since the reload, for the same inputs, can),
+  and each row such a run writes for it is new; `pivot verify` fails the stage and every stage
+  downstream of it, and `pivot pull` recovers nothing at or below it. A downstream stage whose
+  inputs are unchanged stays cached. To end the reruns, give the holders distinct names, or make
+  them differ in something the fingerprint keeps other than their values under a shared key, such as
+  a function holder's body or an attribute Pivot reads (text that runs when a holder is created does
+  not count). Pivot also takes this fallback, with the same reruns, where a holder's value or source
+  is too deep to compare the holders without their values (the warning names the refusal; make that
+  source or value shallower) ([Shared value
   keys](../architecture/fingerprinting.md#shared-value-keys))
 
 Changes that do **not** trigger re-runs:

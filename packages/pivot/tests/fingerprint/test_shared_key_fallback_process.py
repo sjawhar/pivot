@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import enum
 import functools
 import gc
 import importlib
@@ -1248,6 +1249,15 @@ def made_holder(cls):
     return type(cls.__name__, (cls,), namespace)
 
 
+_ELSEWHERE = {{"__name__": "helpers"}}
+_EXEC(
+    "def made_elsewhere(cls):\\n"
+    + "    return type(cls.__name__, (cls,), {{'SCALE': cls.read(None)}})\\n",
+    _ELSEWHERE,
+)
+made_elsewhere = _ELSEWHERE["made_elsewhere"]
+
+
 def from_type_parameter(func):
     parameter = func.__type_params__[0]
     if parameter.has_default():
@@ -1487,12 +1497,15 @@ with Pipeline("probe") as pipeline:
 """
 # How `make` reaches the holders' values from the object it is given, by reader: the attribute
 # `SCALE` of a class, or that enum member's value, also beside the class's method `read` held in a
-# cell of its own; that of a class inside `Outer` or of the class
-# `factory` makes, also where `factory` renames it `C`, with `Outer` or `factory` reached too;
-# the default of the method `read` of a class `K`, of a function `read`, or of the function
-# `read` that `factory` makes, with `factory` reached too; or a pydantic model's schema, the
-# annotation of its field `SCALE`, or its `model_config` as a method reads it. Each with the name
-# of that object and the shared key its holders write.
+# cell of its own, and also of a class made in another module, `helpers`; that of a class inside
+# `Outer`, of the class `factory` makes, also where `factory` renames it `C`, or of the class
+# `factory` registers in a box, with `Outer` or `factory` reached too; the default of the method
+# `read` of a class `K`, also beside its method `other`'s, of a function `read`, of the function
+# `read` that `factory` makes, with `factory` reached too, or of a `functools.wraps` wrapper of
+# `read`; the cell of such a wrapper; the `cache_parameters` of the `lru_cache` function `read`
+# that `factory` makes; or a pydantic model's schema, the annotation of its field `SCALE`, or its
+# `model_config` as a method reads it. Each with the name of that object and the shared key its
+# holders write.
 _CLASS_READERS = {
     "class": ("C", "held", "inner.SCALE", "values:const:pipeline.C.SCALE"),
     "member-value": ("C", "held", "inner.SCALE.value", "values:const:pipeline.C.SCALE"),
@@ -1527,6 +1540,12 @@ _CLASS_READERS = {
         "held.read",
         "(held.SCALE, inner(None))",
         "values:const:pipeline.C.SCALE",
+    ),
+    "made-elsewhere": (
+        "C",
+        "held.read",
+        "(held.SCALE, inner(None))",
+        "values:const:helpers.C.SCALE",
     ),
     "function": ("read", "held", "inner()", "values:default:pipeline.read.x"),
     "wrapper-cell": (
@@ -1585,9 +1604,11 @@ class _HolderCase(typing.NamedTuple):
 
 # Each holder whose value moves with text the value-blind graph hides: a class holder's
 # statement whole, with its decorators, bases, keywords, body and every definition in it, as is
-# that of a class whose MRO holds a class holder; a function holder's decorators, defaults and
-# annotations; every definition around a holder, with every other definition in it; and the
-# reads that hidden text makes, decided over both holders.
+# that of a class whose MRO holds a class holder and that of a decorated statement a class is
+# made from; a function holder's decorators, defaults, annotations and type parameters, as are
+# those of each function on its `__wrapped__` chain; every definition around a holder, with every
+# other definition in it; and the reads that hidden text makes, decided over both holders. One
+# case is the other place where a value's text is masked: an enum class the values reach.
 _HIDDEN_TEXT_CASES = {
     "top-level": _HolderCase("class C:\n    SCALE = {v}\n"),
     "annotated": _HolderCase("class C:\n    SCALE: int = {v}\n"),
@@ -1868,6 +1889,9 @@ _HIDDEN_TEXT_CASES = {
     "decorator-made-class": _HolderCase(
         "@made_holder\nclass C:\n    def read(self):\n        return {v}\n", "class-and-method"
     ),
+    "decorator-made-class-elsewhere": _HolderCase(
+        "@made_elsewhere\nclass C:\n    def read(self):\n        return {v}\n", "made-elsewhere"
+    ),
     "type-parameter-default": _HolderCase(
         "@from_type_parameter\ndef read[T = typing.Literal[{v}]](x=0):\n    return x\n",
         "function",
@@ -2106,9 +2130,11 @@ def test_a_value_swapped_in_text_the_mask_hides_reruns_the_stage(
     that text writes it, by a binding in or out of a block, `exec` or `vars()` by any name, a
     frame, a decorator, a base, a metaclass, a descriptor's `__set_name__`, an annotation, an
     enum's `_generate_next_value_` or a pydantic field or `Config`; a function holder's
-    decorators, defaults and annotations; a definition around the holder, a name it binds or a
-    sibling definition; and the reads hidden text makes, over both holders, so also a body's read
-    of the global only the other holder's default names. A source edit swaps the values. In a
+    decorators, defaults, annotations and type parameters, and those of the definition a wrapper
+    holder wraps; a definition around the holder, a name it binds or a sibling definition; and the
+    reads hidden text makes, over both holders, so also a body's read of the global only the
+    other holder's default names; or an enum class the values reach, whose key and identity are
+    the value's. A source edit swaps the values. In a
     set, each fingerprint, the fresh and the cache-enabled one of each source, takes the
     symmetric fallback with one warning that names the stage and the shared key, so the swap
     reruns, and a cache-enabled fingerprint equals the fresh one outside the labels; in a tuple,
@@ -2187,6 +2213,119 @@ def test_class_holders_told_apart_rerun_without_a_fallback(
     outputs, warnings, manifests = _helper_class_runs(
         same_stat_project, monkeypatch, caplog, case, container, told, hashed, shared.FALLBACK
     )
+    assert outputs[0] != outputs[1], f"The swap must change the stage's output: {outputs}"
+    assert warnings == [(0, 0)] * 4, f"Fallback warnings, by fingerprint: {warnings}"
+    agree = _helper_equal_pairs(manifests)
+    assert agree == _EACH_SOURCE_AGREES, f"Fingerprints, by place, whose manifests agree: {agree}"
+
+
+# Two class holders `C` of one key, a functional `enum.Enum` and a class statement, whose bases
+# tell them apart; and two function holders `read` of another key, in another set, told apart only
+# by their bodies. `{padding}` places every line of the module on the lines that `enum.Enum`'s own
+# source spans in `enum.py`.
+_FUNCTIONAL_ENUM_PIPELINE = """{padding}import enum
+import functools
+
+from pivot import Pipeline, stage
+
+
+def reader(held):
+    def _helper():
+        return held.SCALE
+
+    _helper.__qualname__ = "_helper"
+    return _helper
+
+
+def caller(read):
+    def _call():
+        return read()
+
+    _call.__qualname__ = "_call"
+    return _call
+
+
+C = enum.Enum("C", {{"SCALE": 5}})
+_C_LEFT = reader(C)
+
+
+class C:
+    SCALE = 6
+
+
+_C_RIGHT = reader(C)
+del C
+
+
+def read(x={left}):
+    return x + 10
+
+
+_LEFT = caller(read)
+_LEFT.tag = "left"
+
+
+def read(x={right}):
+    return x + 20
+
+
+_RIGHT = caller(read)
+_RIGHT.tag = "right"
+del read
+
+
+def _helper_collect(classes, calls):
+    return (sorted(str(c()) for c in classes), sorted((call.tag, call()) for call in calls))
+
+
+_BOUND = functools.partial(
+    _helper_collect, frozenset((_C_LEFT, _C_RIGHT)), frozenset((_LEFT, _RIGHT))
+)
+
+
+@stage
+def result() -> str:
+    return str(_BOUND())
+
+
+with Pipeline("probe") as pipeline:
+    result()
+"""
+
+
+def test_a_functional_enum_holder_hides_no_definition_of_the_pipeline(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A functional `enum.Enum` class holder has no source of its own: the first class of its
+    MRO with a `__firstlineno__` is `enum.Enum`, whose source lies in `enum.py`, so the span it
+    hides is there. The pipeline module is padded so that its two function holders, told apart
+    only by their bodies, sit on the lines that span covers in `enum.py`; a source edit swaps
+    their defaults. The manifest changes with no warning, and a cache-enabled fingerprint equals
+    the fresh one."""
+    first = enum.Enum.__firstlineno__
+    last = first + loaded_source.getsource(enum.Enum).count("\n") - 1
+    padding = "\n" * first
+    if first + _FUNCTIONAL_ENUM_PIPELINE.count("\n") > last:
+        pytest.fail(f"enum.Enum's source spans lines {first} to {last}: too few for the module")
+    caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    outputs = list[str]()
+    warnings = list[tuple[int, int]]()
+    manifests = list[dict[str, str]]()
+    for left, right in ((1, 2), (2, 1)):
+        route.write(
+            _FUNCTIONAL_ENUM_PIPELINE.format(padding=padding, left=left, right=right).encode()
+        )
+        module = route.load(monkeypatch)
+        info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
+        outputs.append(info["func"]())
+        fingerprinted = _helper_fingerprint_twice(
+            info, caplog, shared.FALLBACK, "values:default:pipeline.read.x"
+        )
+        warnings.extend(fingerprinted[0])
+        manifests.extend(fingerprinted[1])
     assert outputs[0] != outputs[1], f"The swap must change the stage's output: {outputs}"
     assert warnings == [(0, 0)] * 4, f"Fallback warnings, by fingerprint: {warnings}"
     agree = _helper_equal_pairs(manifests)

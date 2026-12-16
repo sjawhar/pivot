@@ -303,7 +303,7 @@ def make(factory):
 
 
 def factory():
-    return {made}
+    return {left}
 
 
 _LEFT = make(factory)
@@ -311,7 +311,7 @@ _LEFT.tag = "left"
 
 
 def factory():
-    return {made}
+    return {right}
 
 
 _RIGHT = make(factory)
@@ -338,8 +338,7 @@ def _helper_made_project(made: str, values: tuple[int, int]) -> dict[str, str]:
     from the first of `values` and the second (tag `right`) from the second."""
     holder, read = _MADE_HOLDERS[made]
     left, right = (holder.format(v=value) for value in values)
-    pipeline = _MADE_PIPELINE.replace("{read}", read)
-    pipeline = pipeline.replace("{made}", left, 1).replace("{made}", right, 1)
+    pipeline = _MADE_PIPELINE.format(read=read, left=left, right=right)
     return {"pipeline.py": pipeline + _STAGE_TAIL.format(output="_BOUND()")}
 
 

@@ -3535,13 +3535,14 @@ class _ValueBlindLeaf:
     # key: a holder's own binding is state that tells it apart, and one that moves with a value
     # writes an observation of its own, so it is eligible.
     copies: frozenset[int] = frozenset()
-    # The ids of the objects of the nodes whose code digest is hidden (`*` in `codes`): each one's
-    # key ends in `@*` (`node_key`), it keeps no identity forms (`keeps_identity`) and its walked
-    # reads derived from its text go (`reads`).
+    # The ids of the objects of the nodes whose code digest is hidden (`*` in `codes`): each one
+    # keeps no identity forms (`keeps_identity`) and its walked reads derived from its text go
+    # (`reads`).
     hidden: frozenset[int] = frozenset()
     # Each masked part's id, with its owner, or None for a copy.
     masked: dict[int, object | None] = dataclasses.field(default_factory=dict[int, object | None])
-    # The ids of the objects of the nodes an eligible value reaches (`values`).
+    # The ids of the objects of the nodes an eligible value reaches (`values`), and those whose
+    # code digest is hidden (`hidden`).
     anonymous: frozenset[int] = dataclasses.field(init=False)
 
     def __post_init__(self) -> None:
@@ -3898,8 +3899,7 @@ def _relation_blind(
     """The value-blind graph's texts (`_ValueBlindLeaf`): each eligible observation's value, and
     each value of an eligible binding that writes no text of its own (`_BindingMember.unwritten`),
     formed as a tree, its digest an observation's, and the nodes its objects are; and each binding
-    of an owner that holds no eligible key whose own such value is one of those. `fields` holds
-    each pydantic model's field metadata items, by the model's id (`_metadata_items`)."""
+    of an owner that holds no eligible key whose own such value is one of those."""
     digests = _RelationDigests()
     observed = set[bytes]()
     candidates = set[object]()
@@ -3929,8 +3929,7 @@ def _relation_blind(
     hidden = frozenset(
         id(node.obj)
         for node in nodes
-        if (code := codes.get(_relation_node_code(node, relations[node]) or "")) is not None
-        and code == "*"
+        if codes.get(_relation_node_code(node, relations[node]) or "") == "*"
     )
     leaf = _ValueBlindLeaf(
         eligible,
@@ -5107,26 +5106,31 @@ def _relation_holder_codes(
         if isinstance(obj, type) and any(id(base) in classes for base in obj.__mro__[1:]):
             classes.setdefault(id(obj), obj)
     # The decorator line of a definition a holder wraps runs when the holder is created, so each
-    # function on a holder's `__wrapped__` chain is placed and masked as a function holder.
+    # function on a holder's `__wrapped__` chain, as the walk follows it, is placed and masked as
+    # a function holder.
     holders = dict(owners)
     for owner in owners.values():
-        current = owner
-        while type(current) in _WRAPPING_FUNCTIONS:
-            current = _read_step(current, "wr")
-            if type(current) not in _WRAPPING_FUNCTIONS or id(current) in holders:
-                break
-            holders[id(current)] = current
+        if type(owner) not in _WRAPPING_FUNCTIONS:
+            continue
+        try:
+            chain = list(wrapper_chain(owner, stop=fingerprinted_by_name, follow_partials=True))
+        except _WrapperChainError:
+            # The walk refuses the stage at this owner's node.
+            continue
+        for function in chain:
+            if type(function) in _WRAPPING_FUNCTIONS:
+                holders.setdefault(id(function), function)
     places = [place for place in map(_relation_start, holders.values()) if place is not None]
     hidden_objects = set(classes)
-    class_spans = list[tuple[str, int, int]]()
+    # Each source whose definitions are hidden, with whether a holder defined in it is hidden
+    # too: a class holder's statement and a definition that holds two or more holders' sources,
+    # where every holder is another definition inside it, hide all of them; a definition that
+    # holds one holder's source hides everything in it but that holder.
+    spans = list[tuple[str, int, int, bool]]()
     for cls in classes.values():
         start = _relation_start(cls)
         if start is not None:
-            class_spans.append((*start, _relation_end(cls, start[1])))
-    # Each definition that holds a holder's source, and those that hold two or more: there, every
-    # holder is another definition inside it, so none keeps its body.
-    enclosing_spans = list[tuple[str, int, int]]()
-    shared_spans = list[tuple[str, int, int]]()
+            spans.append((*start, _relation_end(cls, start[1]), True))
     for node in nodes:
         obj = node.obj
         start = _relation_start(obj)
@@ -5139,10 +5143,8 @@ def _relation_holder_codes(
         end = _relation_end(obj, first)
         inside = sum(line <= end for line in later)
         if inside:
-            enclosing_spans.append((module, first, end))
+            spans.append((module, first, end, inside > 1))
             hidden_objects.add(id(obj))
-        if inside > 1:
-            shared_spans.append((module, first, end))
     hidden = set[str]()
     owned = dict[str, _Node]()
     for node in nodes:
@@ -5151,11 +5153,12 @@ def _relation_holder_codes(
             continue
         start = _relation_start(node.obj)
         holder = id(_binding_owner(node.obj)) in holders
-        if (
-            id(node.obj) in hidden_objects
-            or _relation_within(start, class_spans)
-            or _relation_within(start, shared_spans)
-            or (not holder and _relation_within(start, enclosing_spans))
+        if id(node.obj) in hidden_objects or (
+            start is not None
+            and any(
+                module == start[0] and first <= start[1] <= end and (all_hidden or not holder)
+                for module, first, end, all_hidden in spans
+            )
         ):
             hidden.add(digest)
         elif holder:
@@ -5164,14 +5167,6 @@ def _relation_holder_codes(
     for digest, node in owned.items():
         codes.setdefault(digest, _relation_holder_code(node.obj))
     return codes
-
-
-def _relation_within(start: tuple[str, int] | None, spans: list[tuple[str, int, int]]) -> bool:
-    """Whether a source that starts at `start` lies in any of `spans`, each a module and the first
-    and last line of a source in it."""
-    return start is not None and any(
-        module == start[0] and first <= start[1] <= end for module, first, end in spans
-    )
 
 
 def _relation_source(obj: object) -> types.FunctionType | type[Any] | None:
@@ -5191,30 +5186,32 @@ def _relation_source(obj: object) -> types.FunctionType | type[Any] | None:
 
 
 def _relation_start(obj: object) -> tuple[str, int] | None:
-    """The module of a function or class, and the line its source starts on (`_relation_source`):
-    its code's first line, or the `__firstlineno__` of the class that holds its source; None for
-    any other object."""
+    """The module and the first line of the source text that holds a function's or a class's
+    (`_relation_source`): its code's, or the `__module__` and `__firstlineno__` of the class that
+    holds its source; None for any other object."""
     source = _relation_source(obj)
     if type(source) is types.FunctionType:
         return source.__module__, source.__code__.co_firstlineno
     if source is None:
         return None
-    module = _class_namespace(cast("type[Any]", obj)).get("__module__")
-    line = cast("int", _class_namespace(source)["__firstlineno__"])
-    return (module, line) if type(module) is str else None
+    namespace = _class_namespace(source)
+    module = namespace.get("__module__")
+    return (module, cast("int", namespace["__firstlineno__"])) if type(module) is str else None
 
 
 def _relation_end(obj: object, first: int) -> int:
     """The last line of the source text (`_relation_source`) of a function or class that starts
     on line `first`, as `inspect.getsource` reads it, not following `__wrapped__`; `first` where
-    none is read."""
+    none is read. A source too deep to read refuses the relation digest (`_relation_digest`)."""
     source = _relation_source(obj)
     if source is None or _source_object(source) is None:
         return first
     try:
         text = loaded_source.getsource(source, follow_wrapped=False)
-    except (OSError, TypeError, RecursionError):
+    except (OSError, TypeError):
         return first
+    except RecursionError:
+        raise _DeepInputRefusal(_deep_source_message(source)) from None
     return first + text.count("\n") - 1
 
 
@@ -11342,8 +11339,8 @@ def _lru_cache_settings(function: Any) -> list[Any] | None:
 
 
 _LRU_CACHE_TYPE: type[Any] = functools._lru_cache_wrapper  # pyright: ignore[reportPrivateUsage] - the C cache wrapper has no public type name
-# The wrappers whose `__wrapped__` `_read_step` reads from their own `__dict__`, so the read
-# runs no user code.
+# The callables the walk expands as function nodes, following each one's `__wrapped__` chain
+# (`_expand_function`).
 _WRAPPING_FUNCTIONS = (types.FunctionType, _LRU_CACHE_TYPE)
 
 # The code of the `cache_parameters` functions `functools.lru_cache` gives a wrapper: one where it
