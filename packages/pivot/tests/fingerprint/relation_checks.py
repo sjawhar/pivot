@@ -182,7 +182,8 @@ def _schema_hash(model: Any, schema: object, defaults: list[str]) -> str | None:
     """The hash `fingerprint._compute_schema_parts` writes for `model`'s JSON schema (`schema`)
     and the form texts of its field defaults (`defaults`), in field order, beside the code hash
     of each field's default factory; None where the defaults are not one per field that has
-    one."""
+    one. An oracle, written apart from the producer so a wrong root shows: a change to how
+    `_compute_schema_parts` builds its payload must be made here too."""
     texts = iter(defaults)
     hashes = dict[str, str]()
     for name, field in model.model_fields.items():

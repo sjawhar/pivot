@@ -2,9 +2,9 @@
 and it checks only the shared-key modules (`test_shared_key_*.py`); a module opts in to any
 other fixture."""
 
+import functools
 import json
 import pathlib
-import re
 import sys
 import types
 import typing
@@ -138,19 +138,40 @@ def _helper_tree_misses(build: relation_checks.Build) -> list[object]:
     ]
 
 
-# A member step as `fingerprint._binding_text` writes it into a reference: a set member's rank
-# (`{0}`), a dict key's text (`["key"]`) or a key's own step (`.kk:`). An entry written from such
-# a reference needs a record of how it was written (`_EntryEvent`), or the value-blind graph
-# writes it as the walk did, value and all.
-_MEMBER_TEXT = re.compile(r'\{\d+\}|\["|\.kk:')
+def _helper_binding_text(
+    write: typing.Callable[[str, tuple[str, ...]], str],
+    member_refs: set[str],
+    binding: str,
+    path: tuple[str, ...],
+) -> str:
+    """`fingerprint._binding_text` (`write`), keeping in `member_refs` each reference it writes
+    for a binding from a path with a member step (`fingerprint._MEMBER_STEP`): its text alone
+    cannot tell a dict key `k:1` from an index `i:1`, which both write `[1]`."""
+    text = write(binding, path)
+    if binding and any(map(fingerprint._MEMBER_STEP, path)):
+        member_refs.add(text)
+    return text
 
 
-def _helper_walk_text_misses(build: relation_checks.Build) -> list[object]:
+def _helper_unresolved(texts: Any, node: Any, path: tuple[str, ...], target: object) -> list[str]:
+    """Each member step (`fingerprint._MEMBER_STEP`) of `path` that `texts.resolve` leaves as the
+    walk wrote it, not as its place in a tree (`fingerprint._TreeStep`): the value-blind graph
+    writes such a step as it is, value and all."""
+    return [
+        step
+        for step in texts.resolve(node, path, target)
+        if fingerprint._MEMBER_STEP(step) and type(step) is not fingerprint._TreeStep
+    ]
+
+
+def _helper_walk_text_misses(member_refs: set[str], build: relation_checks.Build) -> list[object]:
     """Each walk text an exact graph's rendering (`texts`) writes otherwise than the walk wrote
-    it: a node's key, each entry key it wrote from a reference (`_NodeRelations.entry_texts`), a
-    holder site's path or a reach's path, rendered from the trees the walk's values formed; and
-    each entry key a node wrote that holds a member step (`_MEMBER_TEXT`) with no record of how
-    it was written."""
+    it: a node's key, each entry key it wrote from a reference (`_NodeRelations.entry_texts`), as
+    `texts.entry` and as its own record write it, a holder site's path or a reach's path,
+    rendered from the trees the walk's values formed; each such path, and each reference's, with
+    a member step `texts.resolve` leaves unresolved (`_helper_unresolved`); and each entry key a
+    node wrote with no record of how it was written, from a reference `_binding_text` wrote from
+    a path with a member step (`member_refs`)."""
     if build.blind:
         return []
     texts = build.texts
@@ -159,7 +180,10 @@ def _helper_walk_text_misses(build: relation_checks.Build) -> list[object]:
         relation = build.relations[node]
         found: list[tuple[object, object, object]] = [("key", node.key, texts.names[node])]
         found.extend(
-            ("entry", entry, f"{prefix}{texts.ref(text)}{suffix}")
+            ("entry", entry, texts.entry(entry)) for entry, _, _, _ in relation.entry_texts
+        )
+        found.extend(
+            ("entry record", entry, f"{prefix}{texts.ref(text)}{suffix}")
             for entry, prefix, text, suffix in relation.entry_texts
         )
         found.extend(
@@ -177,10 +201,25 @@ def _helper_walk_text_misses(build: relation_checks.Build) -> list[object]:
             for kind, walk, rendered in found
             if json.dumps(walk) != json.dumps(rendered)
         )
+        refs = [text for _, _, text, _ in relation.entry_texts]
+        if relation.key_text is not None:
+            refs.append(relation.key_text)
+        paths = [
+            *(("site", node, member.path, member.owner) for member in node.members),
+            *(
+                ("reach", node, path, getattr(target, "obj", target))
+                for path, target in relation.relation_reaches
+            ),
+            *(("ref", ref.node, ref.path, ref.target) for ref in refs if ref.node is not None),
+        ]
+        for kind, start, path, target in paths:
+            unresolved = _helper_unresolved(texts, start, path, target)
+            if unresolved:
+                misses.append(("unresolved member step", node.key, kind, path, unresolved))
         misses.extend(
             ("unrecorded entry", node.key, key)
             for key in node.entries
-            if key not in texts.entries and _MEMBER_TEXT.search(key)
+            if key not in texts.entries and any(ref in key for ref in member_refs)
         )
     return misses
 
@@ -204,7 +243,8 @@ def value_blind_relations(
     (`_helper_walk_text_misses`), as must the texts of the trees it is rendered from
     (`_helper_tree_misses`): the value-blind graph's are the value-blind rendering of those
     trees, so an exact one that misses would leave the value-blind one rendered from a place the
-    walk never wrote.
+    walk never wrote. To tell which entries hold a member step, the test's walks write each
+    reference through `_helper_binding_text`.
     In a test that requests `mocker`, every check runs after the test, so a test that spies on
     the relation search or on `json.dumps` counts only its own calls. It reads private
     `fingerprint` functions, against `docs/contributing/testing.md`, because no public surface
@@ -215,10 +255,20 @@ def value_blind_relations(
     ):
         yield
         return
+    member_refs = set[str]()
+    monkeypatch.setattr(
+        fingerprint,
+        "_binding_text",
+        functools.partial(_helper_binding_text, fingerprint._binding_text, member_refs),
+    )
     recorder = relation_checks.RelationRecorder(
         fingerprint._relation_graph,
         _helper_holder_pin,
-        (_helper_walk_text_misses, _helper_tree_misses, relation_checks.unproduced_writes),
+        (
+            functools.partial(_helper_walk_text_misses, member_refs),
+            _helper_tree_misses,
+            relation_checks.unproduced_writes,
+        ),
         deferred="mocker" in request.fixturenames,
     )
     monkeypatch.setattr(fingerprint, "_relation_graph", recorder)

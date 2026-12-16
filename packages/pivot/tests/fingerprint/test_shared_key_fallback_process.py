@@ -796,15 +796,19 @@ def test_a_large_value_beside_holders_is_formed_a_bounded_number_of_times(
     """The relation digest forms each value the graphs label once, as a tree
     (`_RelationBuilder`), and draws both graphs from that tree, though they read `_TABLE` as a
     key, an entry and a member of its dict: so `_TABLE` enters a tree builder once per
-    fingerprint, and the number of `_form` calls in a fingerprint does not grow with the table's
-    size. The test spies on private functions because how often a value is formed is the cost it
-    bounds, and only `_form` and `_FormBuilder.enter`, which every part of every form takes, show
-    it. Each size has a pipeline of its own, as its relation graphs are another stage's, not a
+    fingerprint, each structured default is formed once though both the holder's identity and its
+    observation read it (`_RelationForms.bound`), and the number of `_form` calls in a fingerprint
+    does not grow with the table's size. The test spies on private functions because how often a
+    value is formed is the cost it bounds, and only `_form`, `_FormBuilder.enter`, which every part
+    of every form takes, and `_FormBuilder.leave`, which a part met again in a builder's memo does
+    not take, show it. Each size has a pipeline of its own, as its relation graphs are another stage's, not a
     swap of this one's."""
     forms = mocker.spy(fingerprint, "_form")
     enters = mocker.spy(fingerprint._FormBuilder, "enter")
+    leaves = mocker.spy(fingerprint._FormBuilder, "leave")
     calls = list[int]()
     trees = list[int]()
+    defaults_formed = list[list[int]]()
     route = source_races.Route(same_stat_project, "pipeline", "project")
     for size in (20, 2000):
         source = _TABLE_ENTRIES_TEMPLATE.format(size=size, entries=entries, left=left, right=right)
@@ -815,6 +819,7 @@ def test_a_large_value_beside_holders_is_formed_a_bounded_number_of_times(
         assert info["func"]() == output
         forms.reset_mock()
         enters.reset_mock()
+        leaves.reset_mock()
         manifest = api.stage_fingerprint(stage, info, use_manifest_cache=False).manifest
         assert shared.DEFAULT_VALUE_KEY in manifest, manifest
         calls.append(forms.call_count)
@@ -825,8 +830,24 @@ def test_a_large_value_beside_holders_is_formed_a_bounded_number_of_times(
                 if call.args[1] is module._TABLE
             )
         )
+        formed = [
+            call.args[1].value
+            for call in leaves.call_args_list
+            if type(call.args[0]) is fingerprint._RelationBuilder
+        ]
+        # A scalar default takes no row, so no frame leaves it.
+        defaults_formed.append(
+            [
+                sum(value is default for value in formed)
+                for default in (module._LEFT.__defaults__[0], module._RIGHT.__defaults__[0])
+                if not isinstance(default, int)
+            ]
+        )
     assert calls[1] == calls[0], f"_form calls by size 20 and 2,000: {calls}"
     assert trees == [1, 1], f"Tree builders the table entered per fingerprint: {trees}"
+    assert all(count == 1 for counts in defaults_formed for count in counts), (
+        f"Times each structured default was formed per fingerprint: {defaults_formed}"
+    )
 
 
 # Three holders of one key, told apart by an unread tag; the first two observe one frozenset
@@ -903,8 +924,84 @@ def test_a_value_two_holders_observe_is_formed_once_per_fingerprint(
     assert len(shared_roots) == 1, f"Roots formed for the shared default: {shared_roots}"
 
 
-# Two holders of one key, which `read` calls by their names, at the bottom of a frozenset nest
-# `{depth}` deep in the `Annotated` metadata of `read`'s return hint.
+# Two holders of one key, told apart by an unread tag, each with a default that holds the holder
+# itself and its value, written by `{defaults}`.
+_SELF_DEFAULT_TEMPLATE = """import functools
+
+from pivot import Pipeline, stage
+
+
+def _helper(x=None):
+    return x
+
+
+_helper.tag = "left"
+_LEFT = _helper
+
+
+def _helper(x=None):
+    return x
+
+
+_helper.tag = "right"
+_RIGHT = _helper
+{defaults}
+
+
+def _helper_collect(helpers):
+    return sum(
+        min(part for part in helper() if type(part) is int) * (1 if helper.tag == "left" else 10)
+        for helper in helpers
+    )
+
+
+_BOUND = functools.partial(_helper_collect, frozenset((_LEFT, _RIGHT)))
+
+
+@stage
+def result() -> str:
+    return str(_BOUND())
+
+
+with Pipeline("probe") as pipeline:
+    result()
+"""
+
+
+@pytest.mark.parametrize(
+    "default",
+    [
+        pytest.param("frozenset(({value}, {holder}))", id="set"),
+        pytest.param("({holder}, {value})", id="tuple"),
+    ],
+)
+def test_a_default_that_holds_its_own_holder_takes_the_fallback_on_a_swap(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    default: str,
+) -> None:
+    """Each holder's default holds the holder itself, so the holder's identity reaches its own
+    default and, through it, the holder again: the relation digest forms such a default in place,
+    where the cycle back to the holder is written as a cycle (`_RelationForms.bound`), and the
+    symmetric holders take the fallback before and after a swap of their values."""
+    caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    for (left, right), output in (((1, 2), "21"), ((2, 1), "12")):
+        defaults = "".join(
+            f"{holder}.__defaults__ = ({default.format(value=value, holder=holder)},)\n"
+            for holder, value in (("_LEFT", left), ("_RIGHT", right))
+        )
+        route.write(_SELF_DEFAULT_TEMPLATE.format(defaults=defaults).encode())
+        module = route.load(monkeypatch)
+        info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
+        assert info["func"]() == output
+        shared.metadata_manifest(info, caplog, 1, shared.DEFAULT_VALUE_KEY)
+
+
+# Two holders of one key, which `read` calls by their names, at the bottom of a nest `{depth}`
+# deep in the `Annotated` metadata of `read`'s return hint: `{bottom}` holds them, and each
+# `{level}` the level below it.
 _NEST_METADATA_TEMPLATE = """import typing
 
 from pivot import Pipeline, stage
@@ -925,9 +1022,9 @@ def _helper(x=2):
 _helper.tag = "right"
 _RIGHT = _helper
 
-_NEST = frozenset((_LEFT, _RIGHT))
+_NEST = {bottom}
 for _index in range({depth}):
-    _NEST = frozenset((_NEST, _index))
+    _NEST = {level}
 
 
 def read() -> typing.Annotated[int, _NEST]:
@@ -944,21 +1041,32 @@ with Pipeline("probe{depth}") as pipeline:
 """
 
 
+# How each container of a nest holds the holders, and the level below it.
+_NESTS = {
+    "frozenset": ("frozenset((_LEFT, _RIGHT))", "frozenset((_NEST, _index))"),
+    "dict": ('{"a": _LEFT, "b": _RIGHT}', '{"n": _NEST, "i": _index}'),
+}
+
+
+@pytest.mark.parametrize("container", list(_NESTS))
 @pytest.mark.parametrize("depth", [1500, 3000])
-def test_a_frozenset_nest_past_the_recursion_limit_in_metadata_is_rendered(
+def test_a_nest_past_the_recursion_limit_in_metadata_is_rendered(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    container: str,
     depth: int,
 ) -> None:
-    """The value-blind graph rewrites each set of the nest that holds a holder, so each one's
-    text is written on its own, from the texts of the sets inside it: written children first
-    (`_RelationRendering.nested`), a nest past the recursion limit is rendered as any other, with
-    no error, and the holders, which the names `read` calls tell apart, take no fallback."""
+    """The value-blind graph rewrites each set or dict of the nest that holds a holder, so each
+    one's text, and each dict entry's key and value texts, is written on its own, from the texts
+    of the levels inside it: written children first (`_RelationRendering.nested`), a nest past
+    the recursion limit is rendered as any other, with no error, and the holders, which the names
+    `read` calls tell apart, take no fallback."""
     assert sys.getrecursionlimit() < depth, "The nest must go past the limit"
     caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
     route = source_races.Route(same_stat_project, "pipeline", "project")
-    route.write(_NEST_METADATA_TEMPLATE.format(depth=depth).encode())
+    bottom, level = _NESTS[container]
+    route.write(_NEST_METADATA_TEMPLATE.format(depth=depth, bottom=bottom, level=level).encode())
     module = route.load(monkeypatch)
     stage = f"probe{depth}/result"
     info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage(stage))
@@ -1363,3 +1471,106 @@ def test_unread_state_without_symmetry_is_cached_in_a_fresh_process(
     assert results[0].stdout == results[1].stdout, (
         "Unread state with no symmetry must keep complete manifest bytes across processes"
     )
+
+
+# Two definitions of `_helper` holding their values as defaults, with a body (`_DEEP_BODY`) whose
+# syntax tree takes more frames to normalize than the `_MASK_FRAMES` frames past the current depth
+# that `_helper_shallow_holder_code` leaves to the mask.
+_DEEP_HOLDERS_TEMPLATE = """import functools
+
+from pivot import Pipeline, stage
+
+
+def _helper_collect(holders):
+    return sum(holder() * (1 if holder.tag == "left" else 2) for holder in holders)
+
+
+def _helper(x={left}):
+    return x{body}
+
+
+_helper.tag = "left"
+_LEFT = _helper
+
+
+def _helper(x={right}):
+    return x{body}
+
+
+_helper.tag = "right"
+_BOUND = functools.partial(_helper_collect, {container}((_LEFT, _helper)))
+
+
+@stage
+def result() -> str:
+    return str(_BOUND())
+
+
+with Pipeline("probe") as pipeline:
+    result()
+"""
+_DEEP_BODY = " + 0" * 200
+_MASK_FRAMES = 60
+
+
+def _helper_shallow_holder_code(
+    refusals: list[str],
+    code: typing.Callable[[object, frozenset[str] | None], str],
+    obj: object,
+    steps: frozenset[str] | None,
+) -> str:
+    """`code` under a recursion limit `_MASK_FRAMES` past the current depth, recording each
+    refusal it raises."""
+    depth, frame = 0, sys._getframe()
+    while frame is not None:
+        depth, frame = depth + 1, frame.f_back
+    limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(depth + _MASK_FRAMES)
+    try:
+        return code(obj, steps)
+    except fingerprint._DeepInputRefusal as refusal:
+        refusals.append(str(refusal))
+        raise
+    finally:
+        sys.setrecursionlimit(limit)
+
+
+@pytest.mark.parametrize("container", ["tuple", "frozenset"])
+def test_a_holder_too_deep_to_mask_is_written_too_deep(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    container: str,
+) -> None:
+    """The walk reads a holder's cached code digest without parsing, so the value-blind graph's
+    mask can parse its source first, with less stack left than the walk had. A refusal there
+    writes the holder's code too deep, in its code digest and, for holders the graph masks as
+    owners (the frozenset), in their labels: no exception escapes, an unchanged fingerprint writes
+    the same manifest or takes the fallback with its warning, and a swap of the values reruns."""
+    caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
+    refusals = list[str]()
+    monkeypatch.setattr(
+        fingerprint,
+        "_relation_holder_code",
+        functools.partial(_helper_shallow_holder_code, refusals, fingerprint._relation_holder_code),
+    )
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    manifests = list[dict[str, str]]()
+    fallbacks = list[int]()
+    for left, right in ((1, 2), (1, 2), (2, 1)):
+        route.write(
+            _DEEP_HOLDERS_TEMPLATE.format(
+                left=left, right=right, container=container, body=_DEEP_BODY
+            ).encode()
+        )
+        module = route.load(monkeypatch)
+        info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
+        manifests.append(
+            api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+        )
+        fallbacks.append(shared.fallback_count(caplog))
+    assert refusals, "The lowered limit must refuse the mask's parse of the holders' source"
+    assert manifests[1] == manifests[0] or fallbacks[1] > 0, (
+        "An unchanged fingerprint must write the same manifest or take the fallback with its warning"
+    )
+    assert manifests[2] != manifests[1], "A swap of the holders' values must rerun the stage"

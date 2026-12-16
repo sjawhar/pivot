@@ -240,7 +240,11 @@ set as it was, so a copy that moves with its value, also one that copies another
 is masked before and after it. Pivot cannot tell a literal from a copy, so a literal label equal
 to any eligible observation is masked too: where that leaves the holders symmetric, the stage
 takes the fallback, as `{1: h1.read, 2: h2.read}` with values 1 and 2 does, and `None`,
-booleans, 0 and 1 collide most often. A label stays unmasked only if it cannot change when only
+booleans, 0 and 1 collide most often. The mask can also be the first parse of a holder's source, as
+the walk reads a cached digest without parsing, so a source too deep for the stack left there writes
+the holder's code as `<too deep>`; where two holders both take it, the stage can take the fallback
+although the exact graph tells them apart. Both places only add reruns.
+A label stays unmasked only if it cannot change when only
 eligible values change, at run time or by a source edit of a holder's own value-writing
 expression: a copy left unmasked would make the value-blind graph less symmetric than the swap,
 and the swap would stay stale. When an automorphism of the value-blind graph maps a holder onto a
