@@ -23,6 +23,7 @@ from pivot import (
     exceptions,
     expansion,
     explain,
+    fingerprint,
     import_artifact,
     metrics,
     names,
@@ -246,11 +247,8 @@ class _Walk:
     project_root: pathlib.Path
     overrides: parameters.ParamsOverrides | None
     default_state_dir: pathlib.Path
-    # The error each stage is refused with, as the run refuses before any stage: its
-    # fingerprint's, or the state-directory check's (``start.decision_plan``)
-    refused: dict[str, exceptions.PivotError | OSError]
-    # The state-directory check's refusal (``start.Start.refusal``), which refuses the mapped
-    # stages too, though they hold no entry in ``refused``
+    # The state-directory check's refusal (``start.Start.refusal``), which refuses every stage
+    # and mapped stage the walk reaches, as the run refuses before any stage
     refusal: exceptions.ConfigError | OSError | None
     checks: expansion.InstanceChecks | None
     no_commit: bool
@@ -437,9 +435,8 @@ class _Walk:
         waits_on: list[str],
     ) -> StageExplanation:
         stage_name = info["name"]
-        refused = self.refused.get(stage_name)
-        if refused is not None:
-            raise refused
+        if self.refusal is not None:
+            raise self.refusal
         # A run makes the stage's state directory when it settles the stage, once the producers
         # it waits on are current
         if not waits_on:
@@ -527,7 +524,6 @@ class _WalkInputs(NamedTuple):
     graph: nx.DiGraph[str]
     stage_dag: nx.DiGraph[str]
     overrides: parameters.ParamsOverrides | None
-    refused: dict[str, exceptions.PivotError | OSError]
     checks: expansion.InstanceChecks | None
     no_commit: bool
     tracked: Mapping[str, PvtData] | None
@@ -615,7 +611,6 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
             project_root=project.get_project_root(),
             overrides=inputs.overrides,
             default_state_dir=default_state_dir,
-            refused=inputs.refused,
             refusal=inputs.refusal,
             checks=inputs.checks,
             no_commit=inputs.no_commit,
@@ -695,8 +690,9 @@ def walk_plan(  # noqa: PLR0913 - the plan beside the run's options
     A stage whose lock cannot be read, or whose state directory cannot be made, is cannot_run
     with that error, and the stages below it wait on it, as a run fails that stage alone; a
     stage waiting on a producer reads neither, as the run reaches both once that producer is
-    current. A stage of ``plan.refused`` is cannot_run with its fingerprint error, or the
-    state-directory check's refusal, where the run refuses before any stage. Each missing
+    current. A stage whose fingerprint cannot be computed is cannot_run with that error, as the
+    run fails that stage alone, and every stage is cannot_run with the state-directory check's
+    refusal where the run refuses before any stage. Each missing
     tracked file the plan's ``--checkout-missing`` restore brings back (``Start.found``), and
     under ``allow_missing`` every tracked file (``Start.tracked``), counts as present with its
     ``.pvt``'s hash, however the stage reads it (``explain.dependency_hashes``).
@@ -719,7 +715,6 @@ def walk_plan(  # noqa: PLR0913 - the plan beside the run's options
                 graph=plan.graph,
                 stage_dag=plan.stage_dag,
                 overrides=plan.overrides,
-                refused=plan.refused,
                 checks=plan.checks,
                 no_commit=plan.no_commit,
                 tracked=plan.tracked,
@@ -767,14 +762,13 @@ def walk_run_cache(  # noqa: PLR0913 - the walk's options
 
     Raises:
         PivotError: The first stage of ``order`` whose fingerprint cannot be computed, with that
-            error (``start.fingerprint_errors``): these commands refuse it, as the run does,
-            where a prediction names the stage cannot_run.
+            error: these commands refuse it, where the run fails that stage alone.
     """
     _t = metrics.start()
     try:
-        refused = start.fingerprint_errors(pipeline, order)
-        if refused:
-            raise next(iter(refused.values()))
+        with fingerprint.fingerprint_pass():
+            for name in order:
+                pipeline.ensure_fingerprint(name)
         return _walk(
             pipeline,
             order,
@@ -787,7 +781,6 @@ def walk_run_cache(  # noqa: PLR0913 - the walk's options
                 # included, makes each stage that reads it cannot_run (``skip.decide``), not the
                 # whole walk an error
                 overrides=parameters.load_params_yaml(pipeline, validate_values=False),
-                refused={},
                 checks=None,
                 no_commit=False,
                 tracked=None,
@@ -1014,7 +1007,6 @@ def walk_decisions(  # noqa: PLR0913 - the targets beside the plan's and the wal
         single_stage=single_stage,
         force=force,
         allow_missing=allow_missing,
-        fingerprinting=fingerprinting,
     )
     walked = walk_plan(
         pipeline,

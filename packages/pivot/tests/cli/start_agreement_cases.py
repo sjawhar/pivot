@@ -230,15 +230,6 @@ KINDS: Mapping[str, Kind] = {
         decisions_refuse=True,
         refusal=(_CONFIG_ERROR, "{subject}"),
     ),
-    # `pivot status` and `stage_decisions` name the stage cannot_run with the run's error and
-    # refuse nothing (`engine.start.fingerprint_errors`)
-    "definition_error": Kind(
-        "step 12: a stage whose code fingerprinting refuses",
-        ("p/copy", "p/make"),
-        ("code:{stage}",),
-        ("repro", "start"),
-        refusal=("pivot.exceptions.PivotError", "Stage '{subject}': fingerprinting failed"),
-    ),
     # On the mapped stage, a restart proof beside each instance's lock, the mapped stage named
     "instance_restart_proof": Kind(
         "expansion.plan_instances: an instance's restart proof",

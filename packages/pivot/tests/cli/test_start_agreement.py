@@ -446,18 +446,6 @@ def _params(
     return setup
 
 
-def _reads_globals(root: pathlib.Path, subject: str) -> _Modes:
-    """Make the subject's stage call ``globals()``, which fingerprinting refuses."""
-    function = subject.removeprefix("p/")
-    path = root / "pipeline.py"
-    text = path.read_text()
-    head = f"def {function}("
-    assert text.count(head) == 1, function
-    body = text.index("    return ", text.index(head))
-    path.write_text(f"{text[:body]}    globals()\n{text[body:]}")
-    return []
-
-
 def _plan_listing(root: pathlib.Path) -> pathlib.Path:
     return root / ".pivot" / "stages" / "p" / "plan=.listing"
 
@@ -543,7 +531,6 @@ _SETUP: dict[str, Callable[[pathlib.Path, str], _Modes]] = {
     "resource_lowered": _requests(2),
     "params_unknown_key": _params(lambda subject: ("p/nosuchstage", {"suffix": "x"})),
     "params_unknown_field": _params(lambda subject: (subject, {"sufix": "x"})),
-    "definition_error": _reads_globals,
     "instance_restart_proof": _guarded("restart-proof"),
     "instance_uncached": _guarded("uncached"),
     "listing_missing": _listing_missing,

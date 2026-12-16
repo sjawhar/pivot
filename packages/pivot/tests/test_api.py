@@ -1477,24 +1477,22 @@ with Pipeline("p") as pipeline:
 `p/below` reads its output and `p/apart` reads nothing."""
 
 
-def test_stage_decisions_and_status_name_a_stage_whose_fingerprint_raises_where_the_run_refuses(
+def test_a_stage_whose_fingerprint_raises_fails_alone_as_stage_decisions_and_status_name_it(
     tmp_path: pathlib.Path,
 ) -> None:
-    """`pivot repro` refuses before any stage with `p/broken`'s fingerprint error. Neither
-    `stage_decisions` nor `pivot status --json` refuses: each names `p/broken` cannot_run, with
-    no run key and that error as its reason, and every other stage as the decision names it:
-    `p/below` waits on `p/broken`, `p/first` and `p/apart` run."""
+    """`stage_decisions` and `pivot status --json` name `p/broken` cannot_run, with no run key and
+    its fingerprint error as its reason, and every other stage as the decision names it:
+    `p/below` waits on `p/broken`, `p/first` and `p/apart` run. `pivot repro --keep-going` then
+    runs `p/first` and `p/apart`, fails `p/broken` alone with that reason, blocks `p/below` behind
+    it, and exits 1."""
     root, home = helpers.git_project(tmp_path)
     (root / "pipeline.py").write_text(_BROKEN_BETWEEN)
 
-    ran = helpers.run_pivot(root, home, "repro")
     shown = helpers.run_pivot(root, home, "status", "--json")
     with api.project_scope(root):
         rows = _decisions(_load_decision_pipeline(root))
+    ran = helpers.run_pivot(root, home, "repro", "--keep-going", "--json")
 
-    assert ran.returncode == 1, ran.stdout + ran.stderr
-    (refusal,) = [line for line in ran.stderr.splitlines() if line.startswith("Error: ")]
-    assert not (root / ".pivot" / "stages" / "p" / "first.lock").exists(), ran.stderr
     decided = {row["stage"]: row for row in rows}
     assert [row["stage"] for row in rows] == ["p/first", "p/broken", "p/below", "p/apart"]
     assert {
@@ -1506,13 +1504,26 @@ def test_stage_decisions_and_status_name_a_stage_whose_fingerprint_raises_where_
         "p/below": ("waits", True, ["p/broken"]),
         "p/apart": ("run", False, []),
     }, rows
-    assert decided["p/broken"]["reason"].splitlines()[0] == refusal.removeprefix("Error: ")
+    assert "Stage 'p/broken': fingerprinting failed" in decided["p/broken"]["reason"], rows
     helpers.ok(shown)
     statuses = {row["name"]: row for row in json.loads(shown.stdout)["stages"]}
     assert statuses["p/broken"]["reason"] == decided["p/broken"]["reason"], statuses
     assert {name: row["status"] for name, row in statuses.items()} == dict.fromkeys(
         decided, "stale"
     ), statuses
+    assert ran.returncode == 1, ran.stdout + ran.stderr
+    completed = helpers.completed_stages(ran.stdout)
+    assert {name: event["status"] for name, event in completed.items()} == {
+        "p/first": "ran",
+        "p/broken": "failed",
+        "p/below": "blocked",
+        "p/apart": "ran",
+    }, completed
+    assert (completed["p/broken"]["outcome"], completed["p/broken"]["run_key"]) == (
+        "cannot_run",
+        None,
+    ), completed
+    assert completed["p/broken"]["reason"] == decided["p/broken"]["reason"], completed
 
 
 _PRE_IMPORTED_MODULES = [

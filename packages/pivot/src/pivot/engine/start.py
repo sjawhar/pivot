@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import errno
 import logging
@@ -13,7 +12,6 @@ from pivot import (
     display,
     exceptions,
     expansion,
-    fingerprint,
     incremental_checks,
     parameters,
     project,
@@ -30,8 +28,7 @@ from pivot.types import OnError
 
 if TYPE_CHECKING:
     import pathlib
-    import threading
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Callable, Mapping
 
     from networkx import DiGraph
 
@@ -89,14 +86,9 @@ class Start(NamedTuple):
     """Under a prediction's ``--allow-missing``, every ``.pvt``'s data, each a stage's own member
     of its output aside (``member_skip.own_member_skip``): a missing dependency takes its
     tracked file's hash. None otherwise."""
-    refused: dict[str, exceptions.PivotError | OSError]
-    """Each stage whose fingerprint cannot be computed, with that error: none in a run's plan,
-    which refuses on the first; a decision plan's (``decision_plan``) names each cannot_run.
-    Where the state-directory check refuses (step 1), every stage of the order, with that
-    refusal, as the run refuses with it before any stage."""
     refusal: exceptions.ConfigError | OSError | None
     """A decision plan's state-directory refusal (step 1), which refuses every stage of the order
-    before it reads anything (``refused``); None in a run's plan, which raises it."""
+    before it reads anything; None in a run's plan, which raises it."""
 
 
 class StartInvalid(Exception):  # noqa: N818 - a watch session's signal, not an error it shows
@@ -188,15 +180,17 @@ def plan(  # noqa: PLR0913 - the run's options
         (``resources.resolve``), plain stages first.
     11. ``params.yaml`` (``parameters.load_params_yaml``; a value a params class rejects is
         that stage's ``cannot_run``, not an error here).
-    12. The fingerprint of each stage, in the execution order (``fingerprint_errors``): a
-        stage definition error refuses the run.
+
+    No step fingerprints a stage: a stage whose fingerprint cannot be computed is that stage's
+    own fault, its ``cannot_run`` in the per-stage step (``decision_inputs.Step``), which the
+    run fails alone.
 
     A run that passes every check gets the instances its stages keep from when they were
     mapped (``Start.old_instances``), the one list it removes and its dry run names.
     ``no_commit`` is the run's ``--no-commit``, which its expansion reads keys by.
 
     ``watching``: a watch or serve session, which reloads where 1 refuses and waits for a
-    missing input or an edit where 6, 10, 11 or 12 refuse (``StartInvalid``).
+    missing input or an edit where 6, 10 or 11 refuse (``StartInvalid``).
     ``awaiting_inputs``: the session replays a run that missing inputs stopped, so a target
     still missing one stays out, and ``on_inputs_met`` is called once 6 passes. Without
     ``warn`` (``pivot status``, which asks only whether the run starts) none of 4, 5 and 6
@@ -252,7 +246,6 @@ def decision_plan(
     single_stage: bool,
     force: bool,
     allow_missing: bool = False,
-    fingerprinting: threading.Lock | None = None,
 ) -> Start:
     """The plan ``pivot status``, ``pivot.api.stage_decisions``, the RPC ``explain`` and
     ``pivot verify`` decide with: the steps of ``plan`` (``STEPS``) with their refusals off
@@ -261,15 +254,12 @@ def decision_plan(
     targets (step 3, ``expansion.mapped_targets``); under ``allow_missing``, every ``.pvt``'s
     data (step 4, ``Start.tracked``); the graph of the stages and templates (step 4); the
     execution order (step 8, which raises ``StageNotFoundError`` for a target the graph lacks),
-    going on where it is empty; ``params.yaml`` (step 11); and the fingerprint of each stage of
-    the order (step 12), whose errors it keeps (``Start.refused``) for the walk to name each
-    such stage cannot_run, where the run refuses before any stage. Where the state-directory
-    check refuses, it keeps that refusal for every stage of the order instead, and reads no
-    ``.pvt``, ``params.yaml`` or fingerprint. A template adds the instances the targets name
-    and fails on a key no file has, and refuses nothing else
+    going on where it is empty; and ``params.yaml`` (step 11). Where the state-directory check
+    refuses, it keeps that refusal (``Start.refusal``), which the walk gives every stage of the
+    order, and reads no ``.pvt`` or ``params.yaml``. A template adds the instances the targets
+    name and fails on a key no file has, and refuses nothing else
     (``expansion.InstanceChecks.refuses``). No tracked file, missing input, incremental output
-    or resource is checked, and nothing is written or warned about. ``fingerprinting``, where
-    given, is held around the fingerprints alone (``engine.Engine.fingerprinting``)."""
+    or resource is checked, and nothing is written or warned about."""
     planning = _Planning(
         pipeline=pipeline,
         stages=stages,
@@ -292,7 +282,6 @@ def decision_plan(
         allow_missing=allow_missing,
         no_commit=False,
         warn=False,
-        fingerprinting=fingerprinting,
     )
     _take_steps(planning)
     return planning.planned()
@@ -330,8 +319,6 @@ class _Planning:
     allow_missing: bool
     no_commit: bool
     warn: bool
-    fingerprinting: threading.Lock | None = None
-    """Held around step 12's fingerprints alone, where given (``decision_plan``)."""
     all_stages: dict[str, RegistryStageInfo] = dataclasses.field(init=False)
     templates: dict[str, registry.MapTemplate] = dataclasses.field(init=False)
     targets: list[str] = dataclasses.field(init=False)
@@ -359,9 +346,6 @@ class _Planning:
     stage_resources: dict[str, dict[str, int]] = dataclasses.field(init=False, default_factory=dict)
     capacities: dict[str, int] = dataclasses.field(init=False, default_factory=dict)
     overrides: parameters.ParamsOverrides = dataclasses.field(init=False, default_factory=dict)
-    refused: dict[str, exceptions.PivotError | OSError] = dataclasses.field(
-        init=False, default_factory=dict
-    )
     refusal: exceptions.ConfigError | OSError | None = dataclasses.field(init=False, default=None)
     """A decision plan's state-directory refusal (step 1), which the run raises."""
     ended: bool = dataclasses.field(init=False, default=False)
@@ -408,7 +392,6 @@ class _Planning:
             old_instances={},
             no_commit=self.no_commit,
             tracked=self.tracked,
-            refused=self.refused,
             refusal=self.refusal,
         )
 
@@ -687,26 +670,6 @@ def _params(planning: _Planning) -> None:
         raise StartInvalid(display.text_of(exc)) from exc
 
 
-def _fingerprints(planning: _Planning) -> None:
-    """Step 12 of ``plan``; without refusals, each error is kept (``Start.refused``), and where
-    the state-directory check refused (step 1), that refusal for every stage of the order."""
-    refusal = planning.refusal
-    if refusal is not None:
-        planning.refused = dict[str, exceptions.PivotError | OSError].fromkeys(
-            planning.stage_order, refusal
-        )
-        return
-    with planning.fingerprinting or contextlib.nullcontext():
-        errors = fingerprint_errors(planning.pipeline, planning.stage_order)
-    planning.refused = dict(errors)
-    if not (planning.refuses and errors):
-        return
-    first = next(iter(errors.values()))
-    if not planning.watching:
-        raise first
-    raise StartInvalid(display.text_of(first)) from first
-
-
 STEPS: tuple[Callable[[_Planning], None], ...] = (
     _loaded_state,
     _registration,
@@ -719,27 +682,9 @@ STEPS: tuple[Callable[[_Planning], None], ...] = (
     _incremental_outputs,
     _resources,
     _params,
-    _fingerprints,
 )
 """The steps of ``plan``, in its order, one for each step its docstring numbers: the one list
 ``plan`` and ``decision_plan`` take."""
-
-
-def fingerprint_errors(
-    pipeline: PipelineLike, order: Iterable[str]
-) -> dict[str, exceptions.PivotError]:
-    """Each stage of ``order`` whose fingerprint cannot be computed (``ensure_fingerprint``),
-    with that error, in ``order``: the start's step 12, which a run and its predictions refuse
-    on, and the step ``pivot status`` and ``stage_decisions`` take to name each such stage
-    ``cannot_run`` with its error. The stages share one fingerprint pass."""
-    errors = dict[str, exceptions.PivotError]()
-    with fingerprint.fingerprint_pass():
-        for name in order:
-            try:
-                pipeline.ensure_fingerprint(name)
-            except exceptions.PivotError as error:
-                errors[name] = error
-    return errors
 
 
 def open_state_database(state_dir: pathlib.Path, *, writes: bool) -> None:
