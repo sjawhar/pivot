@@ -4065,6 +4065,67 @@ class _RelationGraph:
     holders: dict[int, int]
 
 
+def _relation_reduced(graph: _RelationGraph) -> _RelationGraph:
+    """`graph` with each class of interchangeable vertices merged into one vertex whose label
+    holds the class's size, until no class is left. A class is two or more vertices, neither the
+    root (0) nor a holder, with one label, one multiset of labelled out-edges by target and one
+    of labelled in-edges by source, and no edge among them, self-loops included. Swapping two
+    vertices of a class is an automorphism, and copying each merged vertex back as many times as
+    its size rebuilds the graph, so two graphs are isomorphic exactly when their reductions are,
+    and each holder keeps its orbit: the canonical search then meets one vertex where it would
+    meet the whole class one vertex at a time. A source keeps its edges to the merged vertex as
+    many times as it had them to each vertex of the class."""
+    while True:
+        count = len(graph.local)
+        incoming = [list[tuple[str, int]]() for _ in range(count)]
+        for source, row in enumerate(graph.edges):
+            for label, target in row:
+                incoming[target].append((label, source))
+        kept = {0, *graph.holders.values()}
+        classes = dict[
+            tuple[str, tuple[tuple[str, int], ...], tuple[tuple[str, int], ...]], list[int]
+        ]()
+        for vertex in range(count):
+            if vertex not in kept:
+                key = (
+                    graph.local[vertex],
+                    tuple(sorted(graph.edges[vertex])),
+                    tuple(sorted(incoming[vertex])),
+                )
+                classes.setdefault(key, []).append(vertex)
+        merged = dict[int, int]()
+        sizes = dict[int, int]()
+        for members in classes.values():
+            inside = set(members)
+            # Implied by the key: an edge inside a class makes it complete, self-loops included.
+            if len(members) < 2 or any(
+                target in inside for member in members for _, target in graph.edges[member]
+            ):
+                continue
+            sizes[members[0]] = len(members)
+            merged.update((member, members[0]) for member in members[1:])
+        if not merged:
+            return graph
+        indices = dict[int, int]()
+        local = list[str]()
+        for vertex, label in enumerate(graph.local):
+            if vertex not in merged:
+                indices[vertex] = len(local)
+                size = sizes.get(vertex)
+                local.append(
+                    label
+                    if size is None
+                    else json.dumps(("twins", size, label), separators=(",", ":"))
+                )
+        edges = [
+            [(label, indices[target]) for label, target in row if target not in merged]
+            for vertex, row in enumerate(graph.edges)
+            if vertex not in merged
+        ]
+        holders = {identity: indices[vertex] for identity, vertex in graph.holders.items()}
+        graph = _RelationGraph(local, edges, holders)
+
+
 def _relation_node_label(
     node: _Node, relation: _NodeRelations, blind: _RelationTexts | None
 ) -> str:
@@ -4364,10 +4425,14 @@ def _relation_digest(
             for node in nodes
         }
         exact = _RelationTexts(nodes, relations, False)
-        graph = _relation_graph(nodes, relations, families, records, metadata, exact)
+        graph = _relation_reduced(
+            _relation_graph(nodes, relations, families, records, metadata, exact)
+        )
         blind = _relation_blind(nodes, relations, families, owners, eligible)
         blind_records, _ = _relation_records(nodes, families, blind)
-        value_blind = _relation_graph(nodes, relations, families, blind_records, metadata, blind)
+        value_blind = _relation_reduced(
+            _relation_graph(nodes, relations, families, blind_records, metadata, blind)
+        )
         texts = {
             identity: json.dumps(sites, separators=(",", ":"))
             for identity, sites in records.items()

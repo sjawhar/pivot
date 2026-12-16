@@ -2,12 +2,13 @@
 and it checks only the shared-key modules (`test_shared_key_*.py`); a module opts in to any
 other fixture."""
 
+import dataclasses
 import inspect
 import json
 import pathlib
 import sys
 import types
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from typing import Any
 
 import pytest
@@ -103,19 +104,50 @@ def _helper_walk_text_misses(nodes: list[Any], relations: Any, texts: Any) -> li
     return misses
 
 
+@dataclasses.dataclass
+class _RelationRecorder:
+    """Each relation graph `fingerprint._relation_graph` builds (`build`), as the relation digest
+    hashes it (`fingerprint._relation_reduced`): each value-blind one's certificate input, with
+    each holder pinned to where it is defined (`_helper_holder_pin`), by its stage, root, set of
+    eligible keys and count of their owners; and each exact one's walk texts that its rendering
+    writes otherwise (`_helper_walk_text_misses`)."""
+
+    build: Callable[..., Any]
+    graphs: list[tuple[tuple[object, ...], list[str], list[list[tuple[str, int]]]]] = (
+        dataclasses.field(default_factory=list)
+    )
+    misses: list[object] = dataclasses.field(default_factory=list)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        graph = self.build(*args, **kwargs)
+        # By name, so a renamed or reordered parameter fails here instead of hiding the check.
+        arguments = inspect.signature(self.build).bind(*args, **kwargs).arguments
+        nodes, texts = arguments["nodes"], arguments["texts"]
+        if not texts.blind:
+            self.misses.extend(_helper_walk_text_misses(nodes, arguments["relations"], texts))
+            return graph
+        scope = (fingerprint._current_stage_name.get(), nodes[0].key, texts.keys, len(texts.owners))
+        reduced = fingerprint._relation_reduced(graph)
+        owners = {id(member.owner): member.owner for node in nodes for member in node.members}
+        pinned = list(reduced.local)
+        for identity, index in reduced.holders.items():
+            pinned[index] = json.dumps([pinned[index], _helper_holder_pin(owners[identity])])
+        self.graphs.append((scope, pinned, [list(row) for row in reduced.edges]))
+        return graph
+
+
 @pytest.fixture(autouse=True)
 def value_blind_relations(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> Generator[None]:
     """In a shared-key module, every value-blind relation graph one test builds for one stage,
-    root, set of eligible keys and count of their owners has one canonical certificate: a swap of
-    eligible values, at run time or by a source edit of each holder's own expression that writes
-    it (a literal or a name, as the source-swap tests make), changes nothing that graph sees, or
-    the orbit check that reads it misses a symmetry the swap breaks (`fingerprint._relation_graph`).
-    The graph must also keep one certificate with each holder pinned to where it is defined
-    (`_helper_holder_pin`): a graph whose shape follows the values can stay isomorphic across a
-    swap while it tells the holders apart differently, as when a swap changes which two of three
-    holders share a value.
+    root, set of eligible keys and count of their owners has one canonical certificate with each
+    holder pinned to where it is defined (`_helper_holder_pin`): a swap of eligible values, at
+    run time or by a source edit of each holder's own expression that writes it (a literal or a
+    name, as the source-swap tests make), changes nothing that graph sees, or the orbit check
+    that reads it misses a symmetry the swap breaks (`fingerprint._relation_graph`). Pinned, a
+    graph whose shape follows the values cannot stay isomorphic across a swap while it tells the
+    holders apart differently, as when a swap changes which two of three holders share a value.
     Each exact graph's walk texts must also be the walk's own, byte for byte
     (`_helper_walk_text_misses`): the value-blind graph's are the value-blind rendering of the
     trees the exact ones are rendered from, so an exact one that misses would leave the
@@ -130,39 +162,14 @@ def value_blind_relations(
     ):
         yield
         return
-    graphs = list[tuple[tuple[object, ...], list[str], list[list[tuple[str, int]]]]]()
-    misses = list[object]()
-    build = fingerprint._relation_graph
-    signature = inspect.signature(build)
-
-    def recorded(*args: Any, **kwargs: Any) -> Any:
-        graph = build(*args, **kwargs)
-        # By name, so a renamed or reordered parameter fails here instead of hiding the check.
-        arguments = signature.bind(*args, **kwargs).arguments
-        nodes, texts = arguments["nodes"], arguments["texts"]
-        if not texts.blind:
-            misses.extend(_helper_walk_text_misses(nodes, arguments["relations"], texts))
-        else:
-            scope = (
-                fingerprint._current_stage_name.get(),
-                nodes[0].key,
-                texts.keys,
-                len(texts.owners),
-            )
-            edges = [list(row) for row in graph.edges]
-            graphs.append(((*scope, "isomorphic"), list(graph.local), edges))
-            owners = {id(member.owner): member.owner for node in nodes for member in node.members}
-            pinned = list(graph.local)
-            for identity, index in graph.holders.items():
-                pinned[index] = json.dumps([pinned[index], _helper_holder_pin(owners[identity])])
-            graphs.append(((*scope, "pinned"), pinned, edges))
-        return graph
-
-    monkeypatch.setattr(fingerprint, "_relation_graph", recorded)
+    recorder = _RelationRecorder(fingerprint._relation_graph)
+    monkeypatch.setattr(fingerprint, "_relation_graph", recorder)
     yield
-    assert not misses, f"The exact rendering wrote walk texts the walk did not: {misses[:5]}"
+    assert not recorder.misses, (
+        f"The exact rendering wrote walk texts the walk did not: {recorder.misses[:5]}"
+    )
     certificates = dict[tuple[object, ...], set[str]]()
-    for scope, local, edges in graphs:
+    for scope, local, edges in recorder.graphs:
         certificate = fingerprint._canonical_relation_digest(local, edges)
         certificates.setdefault(scope, set[str]()).add(certificate)
     changed = [scope for scope, found in certificates.items() if len(found) > 1]

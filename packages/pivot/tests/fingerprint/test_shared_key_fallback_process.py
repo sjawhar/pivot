@@ -959,25 +959,21 @@ with Pipeline("probe") as pipeline:
 
 
 @pytest.mark.parametrize(
-    ("wide", "size"),
+    "wide",
     [
         pytest.param(
             '{**{f"k{index}": functools.partial(leaf, index) for index in range({size})}, '
             + '"h0": _LEFT, "h1": _RIGHT}',
-            2000,
             id="dict",
         ),
         pytest.param(
             "frozenset((*(functools.partial(leaf, index) for index in range({size})), _LEFT, "
             + "_RIGHT))",
-            2000,
             id="frozenset",
         ),
-        # Equal texts, which tie and share one rank. Its members are interchangeable, which the
-        # canonical search of the relation graphs pays for at each one, so it is narrower.
+        # Equal texts, which tie and share one rank.
         pytest.param(
             "frozenset((*(functools.partial(leaf, 0) for _ in range({size})), _LEFT, _RIGHT))",
-            200,
             id="frozenset-equal",
         ),
     ],
@@ -994,17 +990,17 @@ def test_a_wide_container_beside_holders_ranks_its_texts_a_bounded_number_of_tim
     monkeypatch: pytest.MonkeyPatch,
     mocker: MockerFixture,
     wide: str,
-    size: int,
     bound: str,
     metadata: str,
 ) -> None:
     """The value-blind graph rewrites a container that holds a holder, and orders its members or
     entries, their ranks and their ties, by the texts it has just written for them, ranked once
-    per container (`_ranked`): so for a container of thousands of functions beside the holders,
-    in the walk or in metadata, with distinct or equal texts, it ranks fewer than four texts per
-    function, where ranking each member or key against every other would rank thousands. The
-    test spies on `_ranked`, a private function, as how often sibling texts are compared is the
-    cost it bounds, and every rank and order a rendering writes takes it."""
+    per container (`_ranked`): so for a container of 2,000 functions beside the holders, in the
+    walk or in metadata, with distinct or equal texts, it ranks fewer than four texts per
+    function, where ranking each member or key against every other would rank 2,000. The test
+    spies on `_ranked`, a private function, as how often sibling texts are compared is the cost
+    it bounds, and every rank and order a rendering writes takes it."""
+    size = 2000
     ranked = mocker.spy(fingerprint, "_ranked")
     route = source_races.Route(same_stat_project, "pipeline", "project")
     container = wide.replace("{size}", str(size))
