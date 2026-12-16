@@ -6,8 +6,8 @@ import sys
 import typing
 
 import pytest
+from tests.fingerprint import shared_key_routes as shared
 from tests.fingerprint import source_races
-from tests.fingerprint import test_shared_key_hint_routes as routes
 
 from pivot import api, fingerprint, loaded_source
 
@@ -291,7 +291,7 @@ def _helper_step(
     value_key: str | None,
 ) -> tuple[str, dict[str, str]]:
     info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
-    return info["func"](), routes._helper_metadata_manifest(info, caplog, fallbacks, value_key)
+    return info["func"](), shared.metadata_manifest(info, caplog, fallbacks, value_key)
 
 
 def _helper_steps(

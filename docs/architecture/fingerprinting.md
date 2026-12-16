@@ -199,41 +199,42 @@ value. Where only state the walk does not read tells such holders apart, a swap 
 leaves the manifest as it was. Labels that load-time code computes from a shared-key value and
 that equal no value are the same limit: a computed key (`{h.VALUE * 10: h.read}`), a computed
 name, an index set from a value (`slots[h.VALUE] = h`) and a set built from a value
-(`frozenset({1, h.VALUE})`). Tests record each of them: a stage reads only what it declares, and
-state the walk does not read is not such a read.
+(`frozenset({1, h.VALUE})`). So is a copy of a part of an observation that is not the whole of
+it, such as one field of a model's `model_config`, one field of an `lru_cache` holder's
+`cache_parameters()` or one element of a tuple default: only load-time code can take such a part
+out of the value, so Pivot masks a copy of a whole observation and leaves a part unmasked. Tests
+record each of them: a stage reads only what it declares, and state the walk does not read is not
+such a read.
 
 A swap of eligible values between holders that only unread state tells apart leaves the exact
 relation graph isomorphic, so its digest would not change. The relation digest therefore also
-builds a value-blind graph, which masks every eligible key's values and their copies: every
-recorded value in holder records, as another key's value can hash a form that holds an eligible
-one, and the eligible values in node entries; a holder's own code digest, without the source
-expression that writes each of its eligible observations (a parameter default, a class
-statement's assignment, an `lru_cache` decorator's arguments), as a source edit moves a value with
-its expression, while body constants, other source and every other node's code stay whole; the
-set ranks and dict key texts of a walk path, and of each path inside a metadata or identity form
-the graph writes, and the keys they render, each written as its twin of the member or key the
-walk or the form built at that step, also where it refers back to its container: the rank among
-the members' texts, and the key's text, with each owner of an eligible key written as a label
-without its state and each part, at any depth and scalar or not, whose text equals any eligible
-observation masked as a copy, so a key copied from a holder's value, whole or inside a tuple, is
-masked and a literal key that equals no observation stays, and only a form too deep to write as
-JSON is written as too deep; members and entries grouped by their twins, as the walk groups
-those whose exact texts are equal, which follows the values, with each path's twin prefix reaching
-a member vertex of its own, so what one member reaches stays together and which members share a
-vertex does not move with a value; every name or attribute step label whose text equals any
-eligible observation, and the keys it renders, so a name set
-from a holder's value at load (`setattr(Registry, h.NAME, h)`) is masked (an index is never
-masked, as a tuple whose holders' values equal their positions would otherwise rerun every
-time); each owner of an eligible key inside a form, which is written as a label without its
-state, and each part of any other form the graph writes, a dict entry's key and value
-and a metadata or identity form among them, whose text equals an eligible observation; a key's
-digest of a class's state (`<name>@<digest>`), in node entries and code contributions alike, and
-the code digest of a class with no source, as both hash the class's namespace, while a class a
-form names and no node walks is labelled by its value-blind identity, its bases and namespace with
-the owners and copies masked, so a namespace the walk reads still tells holders apart; every edge
-below an eligible binding's path, as everything there is that binding's value; and, on the nodes of
-such a value and what they reach, the plain `<name>` key and the identity form, as whether a
-module holds a value class by its name moves with the value. The copy mask follows label texts
+builds a value-blind graph. Both graphs come from one tree of each value they label: the relation
+digest forms each such value once, keeping its typed leaves, the owners in it, its cycles, its
+unordered members and the walk's reports, and one renderer draws both graphs from those trees,
+each under a leaf map of its own. The exact graph's leaf map replaces nothing, so each of its
+texts and steps is the walk's own. The value-blind graph's leaf map writes each owner of an
+eligible key as a label without its state, and each part whose exact text equals that of an
+eligible observation's own formed tree as a copy, at any depth and scalar or not; parts compare
+by type and value, so `True`, `1` and `1.0` stay apart. A set's ranks, a dict's key texts, which
+members and entries tie, and the order of entries all come from the texts the rendering writes,
+so a copy masked inside a member masks its rank too, and a key copied from a holder's value,
+whole or inside a tuple, is masked while a literal key that equals no observation stays. A node's
+key and an entry's key are written as the walk wrote them: the key of the node they start with,
+as the rendering writes it, then the walk's steps, each resolved to its place in the formed tree
+one container at a time and written as the rendering writes it there; a key that ends in a digest
+of a class's form takes that digest from the rendering of the form; and on the nodes of an
+eligible value and what they reach, a key is `<name>@*` and no identity form is written, as
+whether a module holds a value class by its name moves with the value. A step that is no place in
+a formed tree is `*` where it is a member step, and labelled as a copy where its label equals an
+observation, so a name set from a holder's value at load (`setattr(Registry, h.NAME, h)`) is
+masked (an index is never masked, as a tuple whose holders' values equal their positions would
+otherwise rerun every time). The value-blind graph also leaves out every recorded value in holder
+records, the code digest of a class with no source, which hashes the class's namespace, and every
+edge below an eligible binding's path, as everything there is that binding's value. A holder's own
+code digest is written without the source expression that writes each of its eligible observations
+(a parameter default, a class statement's assignment, an `lru_cache` decorator's arguments), as a
+source edit moves a value with its expression, while body constants, other source and every other
+node's code stay whole. The copy mask follows label texts
 and the set of eligible observations alone, whichever holder a label reaches: a swap leaves that
 set as it was, so a copy that moves with its value, also one that copies another holder's value,
 is masked before and after it. Pivot cannot tell a literal from a copy, so a literal label equal
@@ -282,6 +283,15 @@ tell apart take no fallback. The value-blind graph, the holders' code digests wi
 expressions and the orbit search run only for an eligible projection.
 
 Classes named only in metadata receive relation labels, not a new ordinary code walk.
+
+Before the search, interchangeable vertices merge: two or more vertices with one label, one
+multiset of labelled edges to each target and one from each source, and no edge among them,
+neither the root nor a holder, become one vertex whose label gains their count, until nothing
+more merges. Swapping such vertices is an automorphism, and expanding each merged vertex rebuilds
+the graph, so the merge changes no isomorphism class and no holder's orbit, while a set of
+thousands of equal members costs the search one vertex. A walk's path in an edge label is written
+as its steps, and as the digest of that text where it is longer than 1,024 characters, so the
+labels along a deep chain stay short and equal paths keep equal labels.
 
 Two-way colour refinement starts with the root distinguished and uses exact integer ranks for
 each vertex's local label and its labelled incoming and outgoing colour multisets. Refinement

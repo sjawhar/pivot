@@ -13,8 +13,8 @@ The module is loaded again and the stage fingerprinted again. For every shape an
   swap. A literal equal to an observation is masked as a copy would be, and no shape here writes
   one.
 - P3: fingerprinting raises nothing, and the values its form builders visit and the characters
-  `json.dumps` writes stay within bounds linear in the parts of the stage's container and in
-  the text the stage's own walk writes for it.
+  `json.dumps` and the relation graphs' renderings write stay within bounds linear in the parts
+  of the stage's container and in the text the stage's own walk writes for it.
 - P4: a second fingerprint of the same source in this process, with the code hashes cached, gives
   the same certificates as the first.
 
@@ -44,15 +44,18 @@ if typing.TYPE_CHECKING:
 
     import pytest_mock
 
+# Derandomized, with no stored database and a bounded count, so CI runs the same examples within
+# its budget: a wide shape takes seconds, as each fingerprint is counted through spies.
 _SETTINGS = hypothesis.settings(
-    max_examples=60,
+    max_examples=20,
     deadline=None,
     derandomize=True,
     database=None,
     suppress_health_check=[hypothesis.HealthCheck.function_scoped_fixture],
 )
 _NAMES = "ABCD"
-_WIDTH = 200
+# How many entries a wide container holds beside the holders' container.
+_WIDTHS = (0, 200, 2000)
 
 # Each kind of eligible value, as four distinct expressions of it: a tuple's is a call, as a
 # literal tuple default is part of its holder's code, not an observation. An absence is a default
@@ -60,14 +63,23 @@ _WIDTH = 200
 # holder gets another default at run time, so that move edits no source.
 _KINDS: dict[str, tuple[str, ...]] = {
     "int": ("1", "2", "3", "7"),
+    "negative": ("-1", "-2", "-3", "-7"),
+    "complex": ("complex(1, 2)", "complex(3, -4)", "complex(-5, 6)", "complex(7, 0)"),
     "str": ('"it\'s"', '"b\'x"', '"a\'b"', '"c\'d"'),
     "escaped": ('"a\\nb"', '"\\u00e9"', '"tab\\t"', '"\\u2603"'),
+    "punctuation": ('"q\\"t"', '"s]q"', '"c,m"', '"b\\\\s"'),
     "bytes": ('b"ab"', 'b"cd"', 'b"ef"', 'b"gh"'),
     "bool": ("True", "False"),
     "bool-int": ("True", "1", "False", "0"),
     "none": ("None", "1"),
     "float": ('float("nan")', 'float("inf")', '-float("inf")', "-0.0"),
     "tuple": ("tuple((1, 2))", "tuple((3,))", "tuple((4, 5))", "tuple((6,))"),
+    "nested-tuple": (
+        "tuple((1, (2,)))",
+        "tuple(((3,), 4))",
+        "tuple((5, (6, (7,))))",
+        "tuple(((8,),))",
+    ),
     "frozenset": ("frozenset({1})", "frozenset({2})", "frozenset({3})", "frozenset({4})"),
     "digits16": ("1234567890123456", "2345678901234567", "3456789012345678", "4567890123456789"),
     "intenum": ("Number.ONE", "Number.TWO", "Number.THREE", "Number.FOUR"),
@@ -94,6 +106,11 @@ _PRODUCERS: dict[str, tuple[str, str]] = {
         "\n\nclass _Pick{index}(_make_pick({x})):\n    pass\n\n\n_H{index} = _Pick{index}()\n",
         "type(holder).X",
     ),
+    # A copy of the element of a default that is a tuple: a part of the observation, not all of it.
+    "default-element": (
+        "\n\ndef _helper(x=tuple(({x},)){y}):\n    return x\n\n\n_H{index} = _helper\n",
+        "holder.__defaults__[0][0]",
+    ),
 }
 # The producers whose holder is a load of `held` (`held_loads.LOADS`, one per holder, each loaded
 # as a project module is, so its source is read), which takes its value from `order`, the next
@@ -114,13 +131,27 @@ _HELD_PRODUCERS: dict[str, tuple[str, str]] = {
     "partial": (
         "\n\ndef _leaf(value):\n    return value\n\n\nHOLDER = functools.partial(_leaf, VALUE)\n\n\n"
         + "def read():\n    return HOLDER()\n",
-        'holder.__globals__["HOLDER"].args[0]',
+        'holder.__globals__["HOLDER"].args',
     ),
     "model-config": (
         "\n\nclass Holder(pydantic.BaseModel):\n    model_config = pydantic.ConfigDict(title=VALUE)"
         + '\n\n    def title(self):\n        return self.model_config["title"]\n\n\n'
         + "def read():\n    return Holder().title()\n",
+        'holder.__globals__["Holder"].model_config',
+    ),
+    "model-config-field": (
+        "\n\nclass Holder(pydantic.BaseModel):\n    model_config = pydantic.ConfigDict(title=VALUE)"
+        + '\n\n    def title(self):\n        return self.model_config["title"]\n\n\n'
+        + "def read():\n    return Holder().title()\n",
         'holder.__globals__["Holder"].model_config["title"]',
+    ),
+    # A class whose `singledispatchmethod` takes the value as the default of its function and of
+    # a registered implementation.
+    "dispatch": (
+        "\n\nclass Holder:\n    @functools.singledispatchmethod\n    def run(self, arg, x=VALUE):\n"
+        + "        return x\n\n    @run.register\n    def _(self, arg: int, x=VALUE):\n"
+        + "        return x\n\n\ndef read():\n    return Holder().run(0)\n",
+        'holder.__globals__["Holder"].__dict__["run"].func.__defaults__[0]',
     ),
     "schema": (
         "\n\nclass Holder(pydantic.BaseModel):\n    value: object = VALUE\n\n\n"
@@ -132,12 +163,26 @@ _PRODUCERS.update(
     (name, ("\nimport held_loads\n\n_H{index} = held_loads.LOADS[{index}].read\n", copy))
     for name, (_, copy) in _HELD_PRODUCERS.items()
 )
+# The producers whose copies the generator draws none of. A copy of a part of an observation, not
+# all of it, can only be computed from the observation at load time, so it is a named limit of
+# decision 3 (dispatch://BET-2642/comment/db80b58a-a527-415a-8121-ea2d2edf8f12, BET-1969), held as
+# expected failures below: `cache_parameters()` holds the fields of an `lru_cache` holder's
+# `[maxsize, typed]` observation, and is never that list itself.
+_PART_PRODUCERS = ("cache-parameters", "default-element", "model-config-field")
+# The producers whose copy is a dict, which only a placement that hashes no copy can hold.
+_UNHASHABLE_PRODUCERS = ("model-config",)
+# The producers whose copy holds the value inside the observation, a partial's arguments or a
+# model's config, so no route that needs a string copy takes it.
+_WRAPPING_PRODUCERS = ("partial", "model-config")
+_UNHASHED_PLACEMENTS = ("dict-value", "name-key", "instance", "slots", "nested-set")
 # The kinds `order` writes on its own, for a `held` holder: neither enum, as those are the
 # pipeline's classes.
 _HELD_KINDS = (
     "int",
+    "negative",
     "str",
     "escaped",
+    "punctuation",
     "bytes",
     "bool",
     "bool-int",
@@ -148,16 +193,43 @@ _HELD_KINDS = (
     "digits16",
     "library",
 )
+# The kinds Pivot forms only as a partial's arguments: as a default, a global or an attribute it
+# refuses them as captures that are not scalars.
+_PARTIAL_KINDS = ("complex", "nested-tuple")
+_ENUM_KINDS = ("intenum", "strenum")
 # The kinds a model's JSON schema writes.
-_JSON_KINDS = ("int", "str", "escaped", "bool", "bool-int", "none", "digits16")
+_JSON_KINDS = (
+    "int",
+    "negative",
+    "str",
+    "escaped",
+    "punctuation",
+    "bool",
+    "bool-int",
+    "none",
+    "digits16",
+)
 # The kinds each producer takes: a cache's size is an int, a model's title a string, a schema's
 # default one that its JSON schema writes, and only a function's default is moved at run time.
 _PRODUCER_KINDS: dict[str, tuple[str, ...]] = {
     **dict.fromkeys(_HELD_PRODUCERS, _HELD_KINDS),
     "cache-parameters": ("int",),
-    "model-config": ("str", "escaped"),
+    "model-config": ("str", "escaped", "punctuation"),
+    "model-config-field": ("str", "escaped", "punctuation"),
     "schema": _JSON_KINDS,
-    "default": tuple(_KINDS),
+    "default": tuple(kind for kind in _KINDS if kind not in _PARTIAL_KINDS),
+    # A cell or a loader's class attribute that holds an enum member is a capture Pivot refuses,
+    # and a loader reads a library function or None in its class as no value of its own.
+    "cell": tuple(
+        kind for kind in _KINDS if kind not in (*_PARTIAL_KINDS, *_ENUM_KINDS, "absence")
+    ),
+    "loader": tuple(
+        kind
+        for kind in _KINDS
+        if kind not in (*_PARTIAL_KINDS, *_ENUM_KINDS, "absence", "library", "none")
+    ),
+    "partial": (*_HELD_KINDS, "complex", "nested-tuple"),
+    "default-element": ("int",),
 }
 _HELD = """import dataclasses
 import functools
@@ -176,15 +248,23 @@ VALUE = order.VALUES.pop(0)
 # `Box()`, distinct from every other entry's and written alike; or an empty tuple.
 _PLACEMENTS: dict[str, str] = {
     "dict-key": "{{(_copy(h), {item}): h for h, name in zip(_HS, NAMES)}}",
+    "one-tuple-key": "{{(_copy(h),): (h, {item}) for h, name in zip(_HS, NAMES)}}",
+    "crossed": (
+        "{{(_copy(_HS[(index + 1) % len(_HS)]), {item}): h"
+        " for index, (h, name) in enumerate(zip(_HS, NAMES))}}"
+    ),
     "dict-value": "{{h: (_copy(h), {item}) for h, name in zip(_HS, NAMES)}}",
     "name-key": "{{name: (_copy(h), {item}, h) for h, name in zip(_HS, NAMES)}}",
     "set-member": "frozenset((_copy(h), {item}, h) for h, name in zip(_HS, NAMES))",
+    "list-member": "[(_copy(h), {item}, h) for h, name in zip(_HS, NAMES)]",
     "tuple-in-member": "frozenset(((_copy(h), {item}), h) for h, name in zip(_HS, NAMES))",
     "nested-set": "frozenset(frozenset((h, {item})) for h, name in zip(_HS, NAMES))",
     "instance": "frozenset(Pair(_copy(h), {item}, h) for h, name in zip(_HS, NAMES))",
     "slots": "frozenset(SlotPair(_copy(h), {item}, h) for h, name in zip(_HS, NAMES))",
 }
-_MAPPINGS = ("dict-key", "dict-value", "name-key")
+_MAPPINGS = ("dict-key", "one-tuple-key", "crossed", "dict-value", "name-key")
+# The placements whose dict keys hold copies, which equal copies would collapse into one key.
+_KEYED = ("dict-key", "one-tuple-key", "crossed")
 # The type that holds the entries: each wraps the placement's dict or frozenset.
 _WRAPPERS: dict[str, str] = {
     "plain": "{container}",
@@ -226,6 +306,18 @@ _ROUTES: dict[str, tuple[str, str, str]] = {
         "_HS",
         "Model",
     ),
+    "pydantic-alias": (
+        '\nModel = pydantic.create_model("Model", **{f"f{index}": (int, pydantic.Field(0, '
+        + "serialization_alias=_copy(h))) for index, h in enumerate(_HS)})\n",
+        "_HS",
+        "Model",
+    ),
+    "pydantic-description": (
+        '\nModel = pydantic.create_model("Model", **{f"f{index}": (int, pydantic.Field(0, '
+        + "description=_copy(h))) for index, h in enumerate(_HS)})\n",
+        "_HS",
+        "Model",
+    ),
     "dataclass-metadata": (
         "\n\n@dataclasses.dataclass\nclass Config:\n"
         + '    field: int = dataclasses.field(default=0, metadata={"items": LABELLED})\n',
@@ -260,10 +352,9 @@ import pydantic
 from pivot import Pipeline, loaders, stage
 
 NAMES = {names!r}
-_DEEP = 0
+_DEEP = "deep"
 for _ in range({depth}):
     _DEEP = (_DEEP,)
-{constants}
 
 class Box:
     pass
@@ -309,6 +400,9 @@ class Word(enum.StrEnum):
     TWO = "two"
     THREE = "three"
     FOUR = "four"
+
+
+{constants}
 
 
 def _leaf(value):
@@ -387,8 +481,11 @@ class _Shape:
     item: str
     depth: int
     selfref: bool
-    wide: bool
+    wide: int
     moves: tuple[tuple[_Values, _Values | None], ...]
+    # Whether each move gives the holders their values at run time (`__defaults__`), the source
+    # keeping the first ones, rather than by a source edit.
+    runtime: bool = False
 
     def literal(self, value: str) -> str:
         """The expression a holder's source writes: the value's own, or the module constant that
@@ -426,7 +523,9 @@ class _Shape:
                 copy=copy,
                 container=container,
                 selfref='LABELLED["self"] = LABELLED\n' if self.selfref else "",
-                wide=f"{{(_BOX, i): i for i in range({_WIDTH})}}" if self.wide else "None",
+                wide=f'{{(_BOX, f"w{{i}}"): f"w{{i}}" for i in range({self.wide})}}'
+                if self.wide
+                else "()",
                 route=extra,
                 bound=bound,
                 annotation=annotation,
@@ -442,16 +541,33 @@ class _Shape:
         return f"import math\n\nVALUES = [{', '.join(values)}]\n"
 
     def parts(self) -> int:
-        return 8 * len(self.values) + self.depth + (_WIDTH if self.wide else 0) + 16
+        return 8 * len(self.values) + self.depth + self.wide + 16
+
+
+# The routes that need a string value: an attribute name, a pydantic alias or description.
+_STRING_ROUTES = ("setattr-name", "pydantic-alias", "pydantic-description")
+_STRING_KINDS = ("str", "escaped", "punctuation")
+# What else each entry holds beside a copy: a name, which tells the holders apart; an empty tuple;
+# `_BOX` or `Ns`, which refer back to the container; a new `Box()`, distinct from every other
+# entry's and written alike; or a closure or a class one factory makes from the copy.
+_ITEMS = ("name", "()", "_BOX", "Ns", "Box()", "_make(_copy(h))", "_make_pick(_copy(h))")
+# The items distinct in every entry, whatever the copies beside them.
+_DISTINCT_ITEMS = ("name", "Box()", "_make(_copy(h))", "_make_pick(_copy(h))")
 
 
 @st.composite
 def _shapes(draw: st.DrawFn) -> _Shape:
-    producer = draw(st.sampled_from(sorted(_PRODUCERS)))
-    kinds = _PRODUCER_KINDS.get(producer, tuple(kind for kind in _KINDS if kind != "absence"))
+    producer = draw(st.sampled_from(sorted(set(_PRODUCERS) - set(_PART_PRODUCERS))))
+    kinds = _PRODUCER_KINDS.get(
+        producer, tuple(kind for kind in _KINDS if kind not in ("absence", *_PARTIAL_KINDS))
+    )
     kind = draw(st.sampled_from(sorted(kinds)))
     literals = _KINDS[kind]
-    count = draw(st.integers(min_value=2, max_value=4))
+    wide = draw(st.sampled_from(_WIDTHS))
+    # The widest container's cost is its width: two holders and one move check it, so the
+    # committed run stays within CI's budget.
+    widest = wide == _WIDTHS[-1]
+    count = 2 if widest else draw(st.integers(min_value=2, max_value=4))
 
     def values() -> _Values:
         return tuple(draw(st.sampled_from(literals)) for _ in range(count))
@@ -461,33 +577,55 @@ def _shapes(draw: st.DrawFn) -> _Shape:
     two_keys = producer == "default" and kind != "absence" and draw(st.booleans())
     second = values() if two_keys else None
     names = kind != "absence" and producer not in _HELD_PRODUCERS and draw(st.booleans())
-    placement = draw(st.sampled_from(sorted(_PLACEMENTS)))
+    placements = _UNHASHED_PLACEMENTS if producer in _UNHASHABLE_PRODUCERS else _PLACEMENTS
+    placement = draw(st.sampled_from(sorted(placements)))
     wrapper = draw(st.sampled_from(_MAPPING_WRAPPERS if placement in _MAPPINGS else _SET_WRAPPERS))
     # Pivot reads an `OrderedDict` only with keys whose order it can write.
     hypothesis.assume(wrapper != "ordered" or placement == "name-key")
-    routes = [route for route in _ROUTES if route != "setattr-name" or kind in ("str", "escaped")]
+    routes = [
+        route
+        for route in _ROUTES
+        if route not in _STRING_ROUTES
+        or (kind in _STRING_KINDS and producer not in _WRAPPING_PRODUCERS)
+    ]
     route = draw(st.sampled_from(routes))
     # A model's JSON schema writes its fields' extra, which holds the copies alone there.
     hypothesis.assume(route != "pydantic-extra" or kind in _JSON_KINDS)
     hypothesis.assume(route != "literal" or wrapper in ("plain", "frozenset-subclass"))
     hypothesis.assume(route != "literal" or placement not in _MAPPINGS)
     depth = draw(st.sampled_from((0, 2, 999, 1500, 4000)))
-    item = draw(st.sampled_from(("name", "()", "_BOX", "Ns", "Box()", "_DEEP" if depth else "()")))
+    item = draw(st.sampled_from((*_ITEMS, "_DEEP" if depth else "()")))
+    # main (90a763ee) refuses a loader class whose `X` holds a tuple of tuples or of complex
+    # numbers, as a partial's arguments copied there do, once a wide container's key holds it:
+    # `captures non-scalar variable`, the same at the head.
+    hypothesis.assume(
+        not (
+            producer == "partial"
+            and item == "_make_pick(_copy(h))"
+            and wide
+            and kind in ("tuple", "nested-tuple", "complex")
+        )
+    )
     # Equal copies beside equal items would be one dict key, and equal names one attribute, so
     # which holders the stage reaches would follow the values: a change of structure, which the
     # value-blind graph must see (`conftest.rewired_relations`), not a move. Every absence's copy
     # is taken at import, before the run-time defaults, so its copies are all equal.
-    collapsing = route == "setattr-name" or (
-        placement == "dict-key" and item not in ("name", "Box()")
+    collapsing = (
+        route == "setattr-name"
+        or placement == "one-tuple-key"
+        or (placement in _KEYED and item not in _DISTINCT_ITEMS)
     )
     selfref = (
         placement in _MAPPINGS
         and wrapper in ("plain", "ordered", "default", "dict-subclass")
         and draw(st.booleans())
     )
+    # A run-time move permutes the values: the copies are taken at import, so values drawn again
+    # at run time would leave them equal to no observation, a literal's case.
+    runtime = producer == "default" and kind != "absence" and draw(st.booleans())
     moves = list[tuple[_Values, _Values | None]]()
-    for _ in range(draw(st.integers(min_value=1, max_value=2))):
-        if draw(st.booleans()):
+    for _ in range(1 if widest else draw(st.integers(min_value=1, max_value=2))):
+        if runtime or draw(st.booleans()):
             permutation = draw(st.permutations(range(count)))
             moved = tuple(first[index] for index in permutation)
             moved_second = None if second is None else tuple(second[i] for i in permutation)
@@ -509,8 +647,9 @@ def _shapes(draw: st.DrawFn) -> _Shape:
         item,
         depth,
         selfref,
-        draw(st.booleans()),
+        wide,
         tuple(moves),
+        runtime,
     )
 
 
@@ -543,7 +682,7 @@ class _GraphRecorder:
         reduced = fingerprint._relation_reduced(graph)
         self.graphs.append(
             (
-                arguments["texts"].blind,
+                arguments["texts"].leaf.blind,
                 list(reduced.local),
                 [list(row) for row in reduced.edges],
                 dict(reduced.holders),
@@ -577,7 +716,10 @@ def _helper_fingerprint(
         held.load(monkeypatch) for _ in values if shape.producer in _HELD_PRODUCERS
     ]
     monkeypatch.setitem(sys.modules, "held_loads", loads)
-    route.write(shape.source(values, second).encode())
+    if shape.runtime:
+        route.write(shape.source(shape.values, shape.second).encode())
+    else:
+        route.write(shape.source(values, second).encode())
     module = route.load(monkeypatch)
     pins = dict[int, int]()
     for place, (holder, value) in enumerate(zip(module._HS, values, strict=True)):
@@ -592,6 +734,9 @@ def _helper_fingerprint(
             pins[id(type(holder).__bases__[0])] = place
         if value == "present":
             holder.__defaults__ = (2,)
+        if shape.runtime:
+            written = (value,) if second is None else (value, second[place])
+            holder.__defaults__ = tuple(_helper_value(module, literal) for literal in written)
     info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
     text = len(fingerprint._partial_forms(module._BOUND)[0].text)
     recorder = _GraphRecorder(fingerprint._relation_graph)
@@ -599,12 +744,16 @@ def _helper_fingerprint(
     orbits = mocker.spy(fingerprint, "_relation_orbit_fallback")
     visits = mocker.spy(fingerprint._FormBuilder, "enter")
     written = mocker.spy(json, "dumps")
+    rendered = mocker.spy(fingerprint._RelationRendering, "render")
     try:
         manifest = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
     finally:
-        for mock in (patched, orbits, visits, written):
+        for mock in (patched, orbits, visits, written, rendered):
             mocker.stop(mock)
-    counts = (visits.call_count, sum(len(text) for text in written.spy_return_list))
+    counts = (
+        visits.call_count,
+        sum(len(text) for text in written.spy_return_list) + _helper_rendered(rendered),
+    )
     certificates = dict[bool, list[str]]({True: [], False: []})
     for blind, local, edges, holders in recorder.graphs:
         if blind:
@@ -619,6 +768,25 @@ def _helper_fingerprint(
         frozenset(key for key in manifest if key.startswith("values:")),
         text,
     )
+
+
+def _helper_value(module: types.ModuleType, literal: str) -> object:
+    """The value a literal of `_KINDS` writes, evaluated in `module`, whose names it may read."""
+    return eval(literal, vars(module))  # noqa: S307 - a literal of `_KINDS`
+
+
+def _helper_rendered(rendered: typing.Any) -> int:
+    """The characters each rendering (`fingerprint._RelationRendering.render`, spied) wrote: each
+    part's text, which it joins from the texts of the parts under it, counted once per rendering
+    and part, as a part's text met again is the one it kept."""
+    seen = set[tuple[int, int]]()
+    total = 0
+    for call, text in zip(rendered.call_args_list, rendered.spy_return_list, strict=True):
+        rendering, part = call.args
+        if (id(rendering), id(part)) not in seen:
+            seen.add((id(rendering), id(part)))
+            total += len(text)
+    return total
 
 
 def _helper_moves_keep_the_value_blind_graph(
@@ -670,7 +838,7 @@ _PLAIN = _Shape(
     item="()",
     depth=0,
     selfref=False,
-    wide=False,
+    wide=0,
     moves=(),
 )
 
@@ -740,6 +908,63 @@ def test_keys_computed_from_values_are_a_named_limit(
     _helper_moves_keep_the_value_blind_graph(same_stat_project, monkeypatch, mocker, computed)
 
 
+@hypothesis.settings(_SETTINGS, max_examples=30)
+@hypothesis.given(shape=_shapes())
+def test_equal_observations_write_no_values_entry_and_take_no_fallback(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+    shape: _Shape,
+) -> None:
+    """Holders that all observe one value under their shared key, in every generated shape, leave
+    the key ineligible: the stage writes no `values:` entry, draws no value-blind graph and takes
+    no fallback, as a stage with no shared key would."""
+    equal = dataclasses.replace(
+        shape,
+        values=(shape.values[0],) * len(shape.values),
+        second=None if shape.second is None else (shape.second[0],) * len(shape.second),
+        moves=(),
+    )
+    monkeypatch.syspath_prepend(str(same_stat_project))
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    found = _helper_fingerprint(route, monkeypatch, mocker, equal, equal.values, equal.second)
+    assert not found.eligible, f"Equal observations wrote {sorted(found.eligible)}"
+    assert not (found.blind or found.fallback), "Equal observations drew a value-blind graph"
+
+
+# A copy of a part of an observation of each kind: a field of `cache_parameters()`, a field of a
+# `model_config` and the element of a default that is a tuple.
+_PARTS = (
+    _helper_shape("int", ("1", "3"), ("1", "2"), producer="cache-parameters", item="name"),
+    _helper_shape(
+        "escaped",
+        ('"a\\nb"', '"\\u00e9"'),
+        ('"\\u00e9"', '"a\\nb"'),
+        producer="model-config-field",
+        item="name",
+    ),
+    _helper_shape("int", ("1", "2"), ("2", "1"), producer="default-element", item="name"),
+)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="A copy of a part of an observation is a named limit of decision 3",
+)
+@pytest.mark.parametrize("shape", _PARTS, ids=[shape.producer for shape in _PARTS])
+def test_copies_of_a_part_of_an_observation_are_a_named_limit(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+    shape: _Shape,
+) -> None:
+    """A key that copies a part of an observation, not all of it, equals no observation, so the
+    value-blind graph does not mask it, and it moves with the value: P1 fails by design
+    (dispatch://BET-2642/comment/db80b58a-a527-415a-8121-ea2d2edf8f12, BET-1969)."""
+    _helper_moves_keep_the_value_blind_graph(same_stat_project, monkeypatch, mocker, shape)
+
+
 def test_each_producer_and_route_builds_a_value_blind_graph(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -753,8 +978,10 @@ def test_each_producer_and_route_builds_a_value_blind_graph(
         ((producer, "metadata") for producer in _PRODUCERS),
         (("default", way) for way in _ROUTES if way != "setattr-name"),
     ):
-        kind = _PRODUCER_KINDS.get(producer, ("int",))[0]
+        kind = "str" if way in _STRING_ROUTES else _PRODUCER_KINDS.get(producer, ("int",))[0]
         values = _KINDS[kind][:2]
-        shape = _helper_shape(kind, values, values[::-1], producer=producer, route=way)
+        shape = _helper_shape(
+            kind, values, values[::-1], producer=producer, route=way, placement="dict-value"
+        )
         found = _helper_fingerprint(route, monkeypatch, mocker, shape, values, None)
         assert found.blind, f"{producer} through {way} builds no value-blind graph"

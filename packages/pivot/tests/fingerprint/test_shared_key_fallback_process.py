@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import gc
 import json
 import logging
@@ -13,8 +14,8 @@ import weakref
 
 import pytest
 from tests import helpers
+from tests.fingerprint import shared_key_routes as shared
 from tests.fingerprint import source_races
-from tests.fingerprint import test_shared_key_hint_routes as routes
 
 from pivot import api, fingerprint, loaded_source
 
@@ -415,7 +416,7 @@ def _helper_repro(root: pathlib.Path, home: pathlib.Path, **env: str) -> tuple[o
     return (
         helpers.stage_statuses(done.stdout)["probe/result"],
         (root / "data" / "probe" / "result.txt").read_text(),
-        done.stderr.count(routes._FALLBACK),
+        done.stderr.count(shared.FALLBACK),
     )
 
 
@@ -466,7 +467,7 @@ def _helper_fresh_runs[Values: tuple[int, ...]](
         write(values)
         result = _helper_process(root, script, seed)
         output, manifest = json.loads(result.stdout)
-        runs.append((values, output, manifest, result.stderr.count(routes._FALLBACK)))
+        runs.append((values, output, manifest, result.stderr.count(shared.FALLBACK)))
     record: dict[str, object] = {
         "fallback warnings": [(values, warnings) for values, _, _, warnings in runs],
         "unchanged run kept the manifest": runs[1][2] == runs[0][2],
@@ -480,6 +481,12 @@ def _helper_fresh_runs[Values: tuple[int, ...]](
     }, record
     assert runs[2][2] != runs[0][2], f"The edit must change the manifest; {record}"
     return [manifest for _, _, manifest, _ in runs], record
+
+
+def _helper_write_metas(order: source_races.Route, values: tuple[int, int]) -> None:
+    """Write `order`, which gives each load of `held` its tag and value in turn."""
+    metas = [("left", values[0]), ("right", values[1])]
+    order.write(f"METAS = {metas!r}\nLOADS = []\n".encode())
 
 
 def _helper_assert_fresh_runs[Values: tuple[int, ...]](
@@ -521,7 +528,7 @@ def test_hint_metadata_keeps_no_old_module_alive_after_a_reload(
     module = pipeline_route.load(monkeypatch)
     info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
     assert info["func"]() == "5"
-    routes._helper_metadata_manifest(info, caplog, 1, _SCALAR_VALUE_KEY)
+    shared.metadata_manifest(info, caplog, 1, _SCALAR_VALUE_KEY)
     old = [
         weakref.ref(function)
         for reader in order.READERS
@@ -589,7 +596,7 @@ def test_a_move_along_the_symmetry_reruns_after_a_watch_reload(tmp_path: pathlib
     runs = json.loads(result.stdout)
     assert [output for _, output in runs] == ["5", "4"], f"A reload must rerun the stage: {runs}"
     assert [status for status, _ in runs] == ["ran", "ran"]
-    assert result.stderr.count(routes._FALLBACK) == 2, result.stderr
+    assert result.stderr.count(shared.FALLBACK) == 2, result.stderr
 
 
 def test_one_loaded_pipeline_reads_one_label_for_its_status_and_runs(
@@ -605,12 +612,12 @@ def test_one_loaded_pipeline_reads_one_label_for_its_status_and_runs(
     result = _helper_process(root, _LOADED_PIPELINE_RUN, "1")
     run = json.loads(result.stdout)
     first, *later = run["labels"]
-    assert routes._DEFAULT_VALUE_KEY in first, run
+    assert shared.DEFAULT_VALUE_KEY in first, run
     assert later == [first, first], f"The status and both runs must read one label: {run}"
     assert run["status"] == ["cached"], run
     assert run["runs"] == ["ran", "cached"], run
     assert (root / "data" / "probe" / "result.txt").read_text() == "5"
-    assert result.stderr.count(routes._FALLBACK) == 1, result.stderr
+    assert result.stderr.count(shared.FALLBACK) == 1, result.stderr
 
 
 def test_an_unchanged_fresh_process_reruns_a_fallback_stage_with_the_manifest_cache_on(
@@ -647,12 +654,12 @@ def test_a_seeded_global_random_gives_new_labels_across_a_reimport(
     )
     result = _helper_process(same_stat_project, _REIMPORT_PROCESS_RUN, "1")
     first, second = json.loads(result.stdout)
-    key = routes._DEFAULT_VALUE_KEY
+    key = shared.DEFAULT_VALUE_KEY
     assert first[key] != second[key], "A seeded global `random` must not repeat the label"
     assert {name: value for name, value in first.items() if name != key} == {
         name: value for name, value in second.items() if name != key
     }
-    assert result.stderr.count(routes._FALLBACK) == 2, result.stderr
+    assert result.stderr.count(shared.FALLBACK) == 2, result.stderr
 
 
 def test_each_fingerprint_off_the_memo_draws_a_label_of_its_own(
@@ -661,7 +668,7 @@ def test_each_fingerprint_off_the_memo_draws_a_label_of_its_own(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Two calls of `pivot.api.stage_fingerprint` on the fallback stage give two manifests that
-    differ only in their `values:` entries, with a warning each (`_helper_metadata_manifest`),
+    differ only in their `values:` entries, with a warning each (`shared_key_routes.metadata_manifest`),
     while two calls of `Pipeline.ensure_fingerprint` on one loaded pipeline give one manifest
     and one warning."""
     caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
@@ -670,10 +677,10 @@ def test_each_fingerprint_off_the_memo_draws_a_label_of_its_own(
     module = route.load(monkeypatch)
     info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
     assert info["func"]() == "5"
-    routes._helper_metadata_manifest(info, caplog, 1, routes._DEFAULT_VALUE_KEY)
+    shared.metadata_manifest(info, caplog, 1, shared.DEFAULT_VALUE_KEY)
     memo = [module.pipeline.ensure_fingerprint("probe/result") for _ in range(2)]
     assert memo[1] == memo[0], "One loaded pipeline must keep one label"
-    assert routes._helper_fallback_count(caplog) == 1
+    assert shared.fallback_count(caplog) == 1
 
 
 def _helper_replaced(source: bytes, *edits: tuple[bytes, bytes]) -> bytes:
@@ -710,7 +717,7 @@ def test_a_member_nested_past_the_recursion_limit_beside_the_holders_takes_the_f
     module = route.load(monkeypatch)
     info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
     assert info["func"]() == "5"
-    routes._helper_metadata_manifest(info, caplog, 1, routes._DEFAULT_VALUE_KEY)
+    shared.metadata_manifest(info, caplog, 1, shared.DEFAULT_VALUE_KEY)
 
 
 # Two holders of one key, told apart by an unread tag, with the defaults `{left}` and `{right}`,
@@ -809,7 +816,7 @@ def test_a_large_value_beside_holders_is_formed_a_bounded_number_of_times(
         forms.reset_mock()
         enters.reset_mock()
         manifest = api.stage_fingerprint(stage, info, use_manifest_cache=False).manifest
-        assert routes._DEFAULT_VALUE_KEY in manifest, manifest
+        assert shared.DEFAULT_VALUE_KEY in manifest, manifest
         calls.append(forms.call_count)
         trees.append(
             sum(
@@ -873,7 +880,18 @@ with Pipeline("probe{depth}") as pipeline:
 """
 
 
-def test_copies_inside_a_deep_value_beside_holders_are_found_writing_a_bounded_number_of_texts(
+def _helper_written(written: typing.Any, rendered: typing.Any) -> int:
+    """The characters `json.dumps` (`written`, spied) and the renderings
+    (`fingerprint._RelationRendering.render`, spied) wrote: a rendering's text for each part once,
+    as a part's text met again is the one it kept."""
+    texts = {
+        (id(call.args[0]), id(call.args[1])): text
+        for call, text in zip(rendered.call_args_list, rendered.spy_return_list, strict=True)
+    }
+    return sum(map(len, written.spy_return_list)) + sum(map(len, texts.values()))
+
+
+def test_copies_inside_a_deep_value_beside_holders_write_characters_linear_in_its_depth(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     mocker: MockerFixture,
@@ -884,9 +902,9 @@ def test_copies_inside_a_deep_value_beside_holders_are_found_writing_a_bounded_n
     `json.dumps` writes in a fingerprint grow linearly with `_DEEP`'s depth, where writing each
     level on its own would write as many texts as levels, each as long as the level, and grow
     with the depth's square. A depth four times as deep writes at most six times as many
-    characters. The test spies on `json.dumps`, which every text of a form takes, whoever writes
-    it, as how much text is written is the cost it bounds."""
-    written = mocker.spy(json, "dumps")
+    characters. The test spies on `json.dumps`, which writes each part written as it was formed,
+    and on `_RelationRendering.render`, which joins each rewritten part's text, as how much text
+    is written is the cost it bounds."""
     characters = list[int]()
     route = source_races.Route(same_stat_project, "pipeline", "project")
     for depth in (150, 600):
@@ -895,10 +913,15 @@ def test_copies_inside_a_deep_value_beside_holders_are_found_writing_a_bounded_n
         stage = f"probe{depth}/result"
         info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage(stage))
         assert info["func"]() == "5"
-        written.reset_mock()
-        manifest = api.stage_fingerprint(stage, info, use_manifest_cache=False).manifest
-        assert routes._DEFAULT_VALUE_KEY in manifest, manifest
-        characters.append(sum(map(len, written.spy_return_list)))
+        written = mocker.spy(json, "dumps")
+        rendered = mocker.spy(fingerprint._RelationRendering, "render")
+        try:
+            manifest = api.stage_fingerprint(stage, info, use_manifest_cache=False).manifest
+        finally:
+            mocker.stop(written)
+            mocker.stop(rendered)
+        assert shared.DEFAULT_VALUE_KEY in manifest, manifest
+        characters.append(_helper_written(written, rendered))
     assert characters[1] <= 6 * characters[0], f"Characters by depth 150 and 600: {characters}"
 
 
@@ -1014,6 +1037,54 @@ def test_a_wide_container_beside_holders_ranks_its_texts_a_bounded_number_of_tim
     assert texts < 4 * size, f"Texts ranked: {texts}"
 
 
+@pytest.mark.parametrize(
+    "wide",
+    [
+        pytest.param(
+            "frozenset([frozenset((index, leaf)) for index in range({size})]"
+            + ' + [frozenset(("h0", _LEFT)), frozenset(("h1", _RIGHT))])',
+            id="frozenset-of-frozensets",
+        ),
+        pytest.param(
+            '[{"k": index, "f": leaf} for index in range({size})]'
+            + ' + [{"k": "h0", "f": _LEFT}, {"k": "h1", "f": _RIGHT}]',
+            id="list-of-dicts",
+        ),
+    ],
+)
+def test_wide_metadata_beside_holders_merges_each_forms_objects_once(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+    wide: str,
+) -> None:
+    """The value-blind graph rewrites the containers in metadata that hold a holder, and reads
+    the steps of the 2,000 others, which it writes as they were formed: each step carries the
+    map of the objects its builder formed, which the rendering merges once per builder, so the
+    entries it merges stay within a bound linear in the container, where merging the map again
+    at each step would merge it 2,000 times over. The test spies on
+    `_RelationRendering.merge`, a private method every merge takes, as how much it copies is the
+    cost it bounds."""
+    size = 2000
+    merges = mocker.spy(fingerprint._RelationRendering, "merge")
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    container = wide.replace("{size}", str(size))
+    route.write(
+        _WIDE_TEMPLATE.format(wide=container, bound="(_LEFT, _RIGHT)", metadata="_WIDE").encode()
+    )
+    module = route.load(monkeypatch)
+    info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
+    assert info["func"]() == "5"
+    merges.reset_mock()
+    api.stage_fingerprint("probe/result", info, use_manifest_cache=False)
+    merged = sum(
+        len(call.args[1])
+        for call, copied in zip(merges.call_args_list, merges.spy_return_list, strict=True)
+        if copied
+    )
+    assert merged < 10 * size, f"Object entries merged: {merged}"
+
+
 def test_verify_in_a_fresh_process_fails_a_fallback_stage_and_its_downstream_stage(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -1052,7 +1123,7 @@ def test_verify_in_a_fresh_process_fails_a_fallback_stage_and_its_downstream_sta
     )
 
 
-@pytest.mark.parametrize(("before", "after"), routes._FORWARD_REVERSE)
+@pytest.mark.parametrize(("before", "after"), shared.FORWARD_REVERSE)
 def test_literal_dict_keys_equal_to_reached_holder_values_rerun_on_a_swap(
     same_stat_project: pathlib.Path,
     before: tuple[int, int],
@@ -1067,15 +1138,15 @@ def test_literal_dict_keys_equal_to_reached_holder_values_rerun_on_a_swap(
     _helper_assert_fresh_runs(
         same_stat_project,
         lambda values: route.write(
-            routes._helper_holders_source(
+            shared.holders_source(
                 "default-literal", values, "_helper_keyed", _LITERAL_KEYS_CONTAINER
             ).encode()
         ),
         _STAGE_PROCESS_RUN,
         (before, after),
-        routes._KEYED_OUTPUTS,
+        shared.KEYED_OUTPUTS,
         {(1, 2): 1, (2, 1): 1},
-        routes._DEFAULT_VALUE_KEY,
+        shared.DEFAULT_VALUE_KEY,
     )
 
 
@@ -1102,8 +1173,8 @@ def test_dict_keys_equal_to_the_other_holders_value_record_their_fallback(
     _helper_assert_fresh_runs(
         same_stat_project,
         lambda values: route.write(
-            routes._HOLDERS_PIPELINE_TEMPLATE.format(
-                holders=routes._TAGGED_DEFAULT_HOLDERS.format(first=values[0], second=values[1]),
+            shared.HOLDERS_PIPELINE_TEMPLATE.format(
+                holders=shared.TAGGED_DEFAULT_HOLDERS.format(first=values[0], second=values[1]),
                 collect="_helper_keyed",
                 container=_LITERAL_KEYS_CONTAINER,
             ).encode()
@@ -1112,11 +1183,11 @@ def test_dict_keys_equal_to_the_other_holders_value_record_their_fallback(
         (before, after),
         _CROSSED_KEYS_OUTPUTS,
         {(2, 1): 1, (3, 1): 0},
-        routes._DEFAULT_VALUE_KEY,
+        shared.DEFAULT_VALUE_KEY,
     )
 
 
-@pytest.mark.parametrize(("before", "after"), routes._FORWARD_REVERSE)
+@pytest.mark.parametrize(("before", "after"), shared.FORWARD_REVERSE)
 def test_a_literal_beside_a_copied_value_reruns_on_a_swap(
     same_stat_project: pathlib.Path,
     before: tuple[int, int],
@@ -1132,14 +1203,9 @@ def test_a_literal_beside_a_copied_value_reruns_on_a_swap(
         _COPY_AND_LITERAL_PIPELINE_SOURCE
     )
     order = source_races.Route(same_stat_project, "order", "project")
-
-    def _write(values: tuple[int, int]) -> None:
-        metas = [("left", values[0]), ("right", values[1])]
-        order.write(f"METAS = {metas!r}\nLOADS = []\n".encode())
-
     _helper_assert_fresh_runs(
         same_stat_project,
-        _write,
+        functools.partial(_helper_write_metas, order),
         _LOADS_PROCESS_RUN,
         (before, after),
         _COPY_AND_LITERAL_OUTPUTS,
@@ -1155,16 +1221,16 @@ def test_unread_state_without_symmetry_is_cached_in_a_fresh_process(
     `random.SystemRandom`, which no row reads) take no fallback: that state's label is its kind
     and class, never its address, so a second fingerprint with new unread objects at other
     addresses, and two fresh processes, write the same manifest bytes."""
-    source_races.Route(same_stat_project, "order", "project").write(routes._METADATA_ORDER_SOURCE)
+    source_races.Route(same_stat_project, "order", "project").write(shared.METADATA_ORDER_SOURCE)
     source_races.Route(same_stat_project, "held", "project").write(_TYPED_HELD_SOURCE)
-    source_races.Route(same_stat_project, "pipeline", "project").write(routes._PIPELINE_SOURCE)
+    source_races.Route(same_stat_project, "pipeline", "project").write(shared.PIPELINE_SOURCE)
     results = [
         _helper_process(same_stat_project, _TYPED_PROCESS_MANIFEST, seed) for seed in ("1", "2")
     ]
     for result in results:
-        assert routes._FALLBACK not in result.stderr, result.stderr
+        assert shared.FALLBACK not in result.stderr, result.stderr
         first, second = json.loads(result.stdout)
-        assert routes._VALUE_KEY in first, result.stdout
+        assert shared.VALUE_KEY in first, result.stdout
         assert first == second, "New unread objects of the same types must keep the manifest"
     assert results[0].stdout == results[1].stdout, (
         "Unread state with no symmetry must keep complete manifest bytes across processes"

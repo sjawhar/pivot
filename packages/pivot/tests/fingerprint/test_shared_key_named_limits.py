@@ -5,7 +5,7 @@ import typing
 
 import pytest
 from tests import helpers
-from tests.fingerprint import test_shared_key_hint_routes as routes
+from tests.fingerprint import shared_key_routes as shared
 
 if typing.TYPE_CHECKING:
     import pathlib
@@ -126,9 +126,7 @@ def _helper_holders_project(
 ) -> dict[str, str]:
     """A one-file project whose two `_helper` definitions hold `values` as their defaults, told
     apart only by a `tag` no walk reads; `collect` reads them from `container`."""
-    return {
-        "pipeline.py": routes._helper_holders_source("default-literal", values, collect, container)
-    }
+    return {"pipeline.py": shared.holders_source("default-literal", values, collect, container)}
 
 
 def _helper_pivot(root: pathlib.Path, home: pathlib.Path, *args: str) -> None:

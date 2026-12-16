@@ -1139,7 +1139,7 @@ def test_every_value_producer_has_a_shared_key_case() -> None:
                 "_default_token",
             }, f"Uninventoried value-prefix constant: {name}"
     with pytest.raises(RuntimeError, match="const:x"):
-        put_value("const:x", "1")
+        put_value("const:x", "1", ("value", 1, "A value"))
     for kind, case_ids in _KIND_CASES.items():
         assert case_ids, kind
         assert set(case_ids) <= _CASES.keys(), kind

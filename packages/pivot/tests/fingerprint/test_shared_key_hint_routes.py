@@ -11,6 +11,7 @@ import types
 import typing
 
 import pytest
+from tests.fingerprint import shared_key_routes as shared
 from tests.fingerprint import source_races
 
 from pivot import api, fingerprint
@@ -157,24 +158,6 @@ def result() -> str:
 with Pipeline("probe") as pipeline:
     result()
 """
-_PIPELINE_SOURCE = b"""from pivot import Pipeline, stage
-
-class Token:
-    pass
-
-def _helper_collect(readers):
-    return sum(reader() for reader in readers)
-
-_BOUND = None
-
-@stage
-def result() -> str:
-    return str(_BOUND())
-
-with Pipeline("probe") as pipeline:
-    result()
-"""
-_VALUE_KEY = "values:default:held.marker.value"
 
 
 @pytest.mark.parametrize(
@@ -199,7 +182,7 @@ def test_user_class_generic_hint_routes_preserve_scalar_default_pairing(
     expected_after: str,
 ) -> None:
     pipeline_route = source_races.Route(same_stat_project, "pipeline", "project")
-    pipeline_route.write(_PIPELINE_SOURCE)
+    pipeline_route.write(shared.PIPELINE_SOURCE)
     module = pipeline_route.load(monkeypatch)
     order_route = source_races.Route(same_stat_project, "order", "project")
     order_route.write(_ORDER_SOURCE)
@@ -219,17 +202,19 @@ def test_user_class_generic_hint_routes_preserve_scalar_default_pairing(
     caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
     assert info["func"]() == expected_before
     before = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
-    assert _helper_fallback_count(caplog) == 0, "No fingerprint may take the fallback"
+    assert shared.fallback_count(caplog) == 0, "No fingerprint may take the fallback"
     assert not any(key.startswith("unreadable-source:") for key in before)
-    assert _VALUE_KEY in before, "Both scalar default holders must have eligible observations"
+    assert shared.VALUE_KEY in before, "Both scalar default holders must have eligible observations"
 
     monkeypatch.setattr(left.marker, "__defaults__", (after_values[0],))
     monkeypatch.setattr(right.marker, "__defaults__", (after_values[1],))
     assert info["func"]() == expected_after
     after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
-    assert _helper_fallback_count(caplog) == 0, "No fingerprint may take the fallback"
+    assert shared.fallback_count(caplog) == 0, "No fingerprint may take the fallback"
     assert not any(key.startswith("unreadable-source:") for key in after)
-    assert _VALUE_KEY in after, "Both scalar default holders must remain eligible after the swap"
+    assert shared.VALUE_KEY in after, (
+        "Both scalar default holders must remain eligible after the swap"
+    )
     assert before != after, "User-class hint positions must preserve their scalar default pairing"
 
 
@@ -255,7 +240,7 @@ def test_pydantic_field_user_class_routes_preserve_scalar_default_pairing(
     expected_after: str,
 ) -> None:
     pipeline_route = source_races.Route(same_stat_project, "pipeline", "project")
-    pipeline_route.write(_PIPELINE_SOURCE)
+    pipeline_route.write(shared.PIPELINE_SOURCE)
     module = pipeline_route.load(monkeypatch)
     order_route = source_races.Route(same_stat_project, "order", "project")
     order_route.write(_ORDER_SOURCE)
@@ -275,17 +260,19 @@ def test_pydantic_field_user_class_routes_preserve_scalar_default_pairing(
     caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
     assert info["func"]() == expected_before
     before = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
-    assert _helper_fallback_count(caplog) == 0, "No fingerprint may take the fallback"
+    assert shared.fallback_count(caplog) == 0, "No fingerprint may take the fallback"
     assert not any(key.startswith("unreadable-source:") for key in before)
-    assert _VALUE_KEY in before, "Both scalar default holders must have eligible observations"
+    assert shared.VALUE_KEY in before, "Both scalar default holders must have eligible observations"
 
     monkeypatch.setattr(left.marker, "__defaults__", (after_values[0],))
     monkeypatch.setattr(right.marker, "__defaults__", (after_values[1],))
     assert info["func"]() == expected_after
     after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
-    assert _helper_fallback_count(caplog) == 0, "No fingerprint may take the fallback"
+    assert shared.fallback_count(caplog) == 0, "No fingerprint may take the fallback"
     assert not any(key.startswith("unreadable-source:") for key in after)
-    assert _VALUE_KEY in after, "Both scalar default holders must remain eligible after the swap"
+    assert shared.VALUE_KEY in after, (
+        "Both scalar default holders must remain eligible after the swap"
+    )
     assert before != after, (
         "Pydantic field user-class positions must preserve their scalar default pairing"
     )
@@ -331,14 +318,16 @@ def test_singledispatchmethod_partial_registrations_preserve_type_pairing(
     assert info["func"]() == expected_before
     before = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
     assert not any(key.startswith("unreadable-source:") for key in before)
-    assert _VALUE_KEY in before, "Both scalar default holders must have eligible observations"
+    assert shared.VALUE_KEY in before, "Both scalar default holders must have eligible observations"
 
     monkeypatch.setattr(left.marker, "__defaults__", (after_values[0],))
     monkeypatch.setattr(right.marker, "__defaults__", (after_values[1],))
     assert info["func"]() == expected_after
     after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
     assert not any(key.startswith("unreadable-source:") for key in after)
-    assert _VALUE_KEY in after, "Both scalar default holders must remain eligible after the swap"
+    assert shared.VALUE_KEY in after, (
+        "Both scalar default holders must remain eligible after the swap"
+    )
     assert before != after, (
         "Colliding singledispatchmethod partial registrations must preserve type-to-implementation pairing"
     )
@@ -375,14 +364,16 @@ def test_singledispatchmethod_bound_classmethod_registrations_preserve_type_pair
     assert info["func"]() == expected_before
     before = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
     assert not any(key.startswith("unreadable-source:") for key in before)
-    assert _VALUE_KEY in before, "Both scalar default holders must have eligible observations"
+    assert shared.VALUE_KEY in before, "Both scalar default holders must have eligible observations"
 
     monkeypatch.setattr(left.marker, "__defaults__", (after_values[0],))
     monkeypatch.setattr(right.marker, "__defaults__", (after_values[1],))
     assert info["func"]() == expected_after
     after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
     assert not any(key.startswith("unreadable-source:") for key in after)
-    assert _VALUE_KEY in after, "Both scalar default holders must remain eligible after the swap"
+    assert shared.VALUE_KEY in after, (
+        "Both scalar default holders must remain eligible after the swap"
+    )
     assert before != after, (
         "Colliding singledispatchmethod bound-classmethod registrations must preserve type pairing"
     )
@@ -437,22 +428,22 @@ def test_loader_class_user_mro_routes_preserve_scalar_default_pairing(
     caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
     assert info["func"]() == expected_before
     before = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
-    assert _helper_fallback_count(caplog) == 0, "No fingerprint may take the fallback"
+    assert shared.fallback_count(caplog) == 0, "No fingerprint may take the fallback"
     assert not any(key.startswith("unreadable-source:") for key in before)
-    assert _VALUE_KEY in before, "Both scalar default holders must have eligible observations"
+    assert shared.VALUE_KEY in before, "Both scalar default holders must have eligible observations"
 
     monkeypatch.setattr(left.marker, "__defaults__", (after_values[0],))
     monkeypatch.setattr(right.marker, "__defaults__", (after_values[1],))
     assert info["func"]() == expected_after
     after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
-    assert _helper_fallback_count(caplog) == 0, "No fingerprint may take the fallback"
+    assert shared.fallback_count(caplog) == 0, "No fingerprint may take the fallback"
     assert not any(key.startswith("unreadable-source:") for key in after)
-    assert _VALUE_KEY in after, "Both scalar default holders must remain eligible after the swap"
+    assert shared.VALUE_KEY in after, (
+        "Both scalar default holders must remain eligible after the swap"
+    )
     assert before != after, "Loader-class user MRO bases must preserve their scalar default pairing"
 
 
-_FALLBACK = "Using non-deterministic fallback"
-_METADATA_ORDER_SOURCE = b"METAS = []\n"
 _METADATA_HELD_TEMPLATE = """{future}import dataclasses
 import typing
 import pydantic
@@ -589,7 +580,7 @@ _METADATA_KINDS = {
     "cycle": "meta[0] == 5",
 }
 _METADATA_PIPELINE_SOURCE = (
-    _PIPELINE_SOURCE
+    shared.PIPELINE_SOURCE
     + b"""
 class Metadata:
     def __init__(self, label):
@@ -610,7 +601,7 @@ def make_hooked(tag):
 """
 )
 _DEEP_PIPELINE_SOURCE = (
-    _PIPELINE_SOURCE
+    shared.PIPELINE_SOURCE
     + b"""
 def make_deep(tag):
     value = []
@@ -690,6 +681,17 @@ _SWAPS = [
     pytest.param(tuple, (2, 1), (1, 2), "4", "5", id="tuple-control-reverse"),
 ]
 _SWAP_NAMES = ("container", "before_values", "after_values", "expected_before", "expected_after")
+# The same swaps with the fallback warnings each takes: the set members tie, and only the tuple
+# keeps each holder at its index.
+_FALLBACK_SWAPS = [
+    pytest.param(set, (1, 2), (2, 1), "5", "4", 1, id="set-forward"),
+    pytest.param(set, (2, 1), (1, 2), "4", "5", 1, id="set-reverse"),
+    pytest.param(frozenset, (1, 2), (2, 1), "5", "4", 1, id="frozenset-forward"),
+    pytest.param(frozenset, (2, 1), (1, 2), "4", "5", 1, id="frozenset-reverse"),
+    pytest.param(tuple, (1, 2), (2, 1), "5", "4", 0, id="tuple-control-forward"),
+    pytest.param(tuple, (2, 1), (1, 2), "4", "5", 0, id="tuple-control-reverse"),
+]
+_FALLBACK_SWAP_NAMES = (*_SWAP_NAMES, "fallbacks")
 
 
 def _helper_cyclic_metadata() -> tuple[object, object]:
@@ -712,7 +714,7 @@ def _helper_metadata_holders(
     pipeline_route.write(pipeline_source)
     module = pipeline_route.load(monkeypatch)
     order_route = source_races.Route(root, "order", "project")
-    order_route.write(_METADATA_ORDER_SOURCE)
+    order_route.write(shared.METADATA_ORDER_SOURCE)
     order = order_route.load(monkeypatch)
     monkeypatch.setattr(order, "METAS", list(metas(module)))
     held_route = source_races.Route(root, "held", "project")
@@ -734,46 +736,6 @@ def _helper_set_markers(
 ) -> None:
     monkeypatch.setattr(left.marker, "__defaults__", (default(left, values[0]),))
     monkeypatch.setattr(right.marker, "__defaults__", (default(right, values[1]),))
-
-
-def _helper_fallback_count(caplog: pytest.LogCaptureFixture) -> int:
-    count = sum(_FALLBACK in record.getMessage() for record in caplog.records)
-    caplog.clear()
-    return count
-
-
-def _helper_metadata_manifest(
-    info: api.RegistryStageInfo,
-    caplog: pytest.LogCaptureFixture,
-    fallbacks: int,
-    value_key: str | None = _VALUE_KEY,
-) -> dict[str, str]:
-    """The fresh manifest, after checking that each fingerprint warned of the fallback `fallbacks`
-    times and that a cache-enabled fingerprint, a second call outside a pipeline's memo, gives the
-    same manifest, or, where the stage takes the fallback, the same keys and the same entries but
-    for those `_has_values_entries` counts, whose labelled `values:` entry differs, as each
-    fingerprint draws its own label. `value_key`, unless None, is a `values:` key the manifest
-    must hold."""
-    _helper_fallback_count(caplog)
-    fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
-    assert _helper_fallback_count(caplog) == fallbacks
-    cached = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
-    assert _helper_fallback_count(caplog) == fallbacks
-    assert not any(key.startswith("unreadable-source:") for key in fresh)
-    assert value_key is None or value_key in fresh, "Both holders must have eligible observations"
-    if fallbacks:
-        labelled = {key for key in fresh if key.startswith("values:") or ":values:" in key}
-        assert cached.keys() == fresh.keys()
-        assert {key: value for key, value in cached.items() if key not in labelled} == {
-            key: value for key, value in fresh.items() if key not in labelled
-        }
-        drawn = [value_key] if value_key is not None else sorted(labelled)
-        assert any(cached[key] != fresh[key] for key in drawn), (
-            "Each fingerprint of a fallback stage must draw its own label"
-        )
-    else:
-        assert cached == fresh, "A cache-enabled fingerprint must equal the fresh one"
-    return fresh
 
 
 def _helper_assert_metadata_swap(
@@ -801,11 +763,11 @@ def _helper_assert_metadata_swap(
     info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
     _helper_set_markers(left, right, before_values, monkeypatch, default)
     assert info["func"]() == expected_before
-    before = _helper_metadata_manifest(info, caplog, fallbacks)
+    before = shared.metadata_manifest(info, caplog, fallbacks)
 
     _helper_set_markers(left, right, after_values, monkeypatch, default)
     assert info["func"]() == expected_after
-    after = _helper_metadata_manifest(info, caplog, fallbacks)
+    after = shared.metadata_manifest(info, caplog, fallbacks)
     assert before != after, "Annotated metadata must preserve its scalar default pairing"
 
 
@@ -899,7 +861,7 @@ def test_annotated_metadata_preserves_scalar_default_pairing(
         )
     ],
 )
-@pytest.mark.parametrize(_SWAP_NAMES, _SWAPS)
+@pytest.mark.parametrize(_FALLBACK_SWAP_NAMES, _FALLBACK_SWAPS)
 def test_holders_told_apart_only_by_unread_state_rerun_with_the_fallback(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -911,6 +873,7 @@ def test_holders_told_apart_only_by_unread_state_rerun_with_the_fallback(
     after_values: tuple[int, int],
     expected_before: str,
     expected_after: str,
+    fallbacks: int,
 ) -> None:
     """The relation graph does not hold these routes' state, so their holders look symmetric with
     the values masked: the stage takes the per-object fallback, unless an ordered container
@@ -935,11 +898,11 @@ def test_holders_told_apart_only_by_unread_state_rerun_with_the_fallback(
         monkeypatch,
         caplog,
         (container, before_values, after_values, expected_before, expected_after),
-        fallbacks=0 if container is tuple else 1,
+        fallbacks=fallbacks,
     )
 
 
-@pytest.mark.parametrize(_SWAP_NAMES, _SWAPS)
+@pytest.mark.parametrize(_FALLBACK_SWAP_NAMES, _FALLBACK_SWAPS)
 def test_hooked_metadata_class_takes_a_per_object_fallback_without_running_its_hook(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -949,6 +912,7 @@ def test_hooked_metadata_class_takes_a_per_object_fallback_without_running_its_h
     after_values: tuple[int, int],
     expected_before: str,
     expected_after: str,
+    fallbacks: int,
 ) -> None:
     _, declaration, lookup = _METADATA_ROUTES["hint"]
     source = _METADATA_HELD_TEMPLATE.format(
@@ -968,7 +932,7 @@ def test_hooked_metadata_class_takes_a_per_object_fallback_without_running_its_h
         monkeypatch,
         caplog,
         (container, before_values, after_values, expected_before, expected_after),
-        fallbacks=0 if container is tuple else 1,
+        fallbacks=fallbacks,
     )
     assert module.HOOK_CALLS == [], "Fingerprinting must not run a metaclass attribute hook"
 
@@ -1059,10 +1023,10 @@ def test_holders_a_rotation_maps_onto_each_other_rerun_with_the_fallback(
     """Holders in a directed ring (`NEXT`), told apart only by alias metadata: rotating their
     values is a symmetry of the value-blind graph that no swap of two holders shows."""
     pipeline_route = source_races.Route(same_stat_project, "pipeline", "project")
-    pipeline_route.write(_PIPELINE_SOURCE)
+    pipeline_route.write(shared.PIPELINE_SOURCE)
     module = pipeline_route.load(monkeypatch)
     order_route = source_races.Route(same_stat_project, "order", "project")
-    order_route.write(_METADATA_ORDER_SOURCE)
+    order_route.write(shared.METADATA_ORDER_SOURCE)
     order = order_route.load(monkeypatch)
     monkeypatch.setattr(order, "METAS", list("abcd"[:size]))
     held_route = source_races.Route(same_stat_project, "held", "project")
@@ -1084,7 +1048,7 @@ def test_holders_a_rotation_maps_onto_each_other_rerun_with_the_fallback(
             monkeypatch.setattr(held.marker, "__defaults__", (value,))
         expected = sum(value * 10**index for index, value in enumerate(assigned))
         assert info["func"]() == str(expected)
-        manifests.append(_helper_metadata_manifest(info, caplog, fallbacks=1))
+        manifests.append(shared.metadata_manifest(info, caplog, fallbacks=1))
     assert manifests[0] != manifests[1], "A rotation of the values must change the manifest"
 
 
@@ -1107,7 +1071,7 @@ def read(source=marker):
 """
 
 
-@pytest.mark.parametrize(_SWAP_NAMES, _SWAPS)
+@pytest.mark.parametrize(_FALLBACK_SWAP_NAMES, _FALLBACK_SWAPS)
 def test_a_value_copied_into_a_member_form_still_takes_the_fallback(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1117,6 +1081,7 @@ def test_a_value_copied_into_a_member_form_still_takes_the_fallback(
     after_values: tuple[int, int],
     expected_before: str,
     expected_after: str,
+    fallbacks: int,
 ) -> None:
     """`read`'s default holds `marker`, so each `read` member's form copies `marker`'s default:
     the copy must be masked too, or it alone breaks the symmetry the fallback needs."""
@@ -1125,7 +1090,7 @@ def test_a_value_copied_into_a_member_form_still_takes_the_fallback(
         monkeypatch,
         _DUPLICATED_HELD_SOURCE,
         lambda _module: ("left", "right"),
-        pipeline_source=_PIPELINE_SOURCE,
+        pipeline_source=shared.PIPELINE_SOURCE,
     )
     caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
     _helper_assert_metadata_swap(
@@ -1135,7 +1100,7 @@ def test_a_value_copied_into_a_member_form_still_takes_the_fallback(
         monkeypatch,
         caplog,
         (container, before_values, after_values, expected_before, expected_after),
-        fallbacks=0 if container is tuple else 1,
+        fallbacks=fallbacks,
     )
 
 
@@ -1155,7 +1120,7 @@ def read(value=0):
 """
 
 
-@pytest.mark.parametrize(_SWAP_NAMES, _SWAPS)
+@pytest.mark.parametrize(_FALLBACK_SWAP_NAMES, _FALLBACK_SWAPS)
 def test_a_holder_held_in_the_set_still_takes_the_fallback(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1165,6 +1130,7 @@ def test_a_holder_held_in_the_set_still_takes_the_fallback(
     after_values: tuple[int, int],
     expected_before: str,
     expected_after: str,
+    fallbacks: int,
 ) -> None:
     """Each `read` is a set member and holds the eligible value as its own default, so the only
     other copy of the value is in the member's identity form: that copy must be masked too."""
@@ -1173,7 +1139,7 @@ def test_a_holder_held_in_the_set_still_takes_the_fallback(
         monkeypatch,
         _SELF_HELD_SOURCE,
         lambda _module: ("left", "right"),
-        pipeline_source=_PIPELINE_SOURCE,
+        pipeline_source=shared.PIPELINE_SOURCE,
     )
     monkeypatch.setattr(
         module,
@@ -1182,14 +1148,13 @@ def test_a_holder_held_in_the_set_still_takes_the_fallback(
     )
     info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
     caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
-    fallbacks = 0 if container is tuple else 1
     manifests = list[dict[str, str]]()
     for values, expected in ((before_values, expected_before), (after_values, expected_after)):
         monkeypatch.setattr(left.read, "__defaults__", (values[0],))
         monkeypatch.setattr(right.read, "__defaults__", (values[1],))
         assert info["func"]() == expected
         manifests.append(
-            _helper_metadata_manifest(info, caplog, fallbacks, "values:default:held.read.value")
+            shared.metadata_manifest(info, caplog, fallbacks, "values:default:held.read.value")
         )
     assert manifests[0] != manifests[1], "A holder held in the set must keep its value pairing"
 
@@ -1204,7 +1169,7 @@ def test_the_orbit_fallback_warning_names_the_stage_key_and_holders(
         monkeypatch,
         _SELF_HELD_SOURCE,
         lambda _module: ("left", "right"),
-        pipeline_source=_PIPELINE_SOURCE,
+        pipeline_source=shared.PIPELINE_SOURCE,
     )
     monkeypatch.setattr(
         module, "_BOUND", functools.partial(module._helper_collect, {left.read, right.read})
@@ -1215,7 +1180,7 @@ def test_the_orbit_fallback_warning_names_the_stage_key_and_holders(
     caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
     api.stage_fingerprint("probe/result", info, use_manifest_cache=False)
     messages = [record.getMessage() for record in caplog.records]
-    warned = [message for message in messages if _FALLBACK in message]
+    warned = [message for message in messages if shared.FALLBACK in message]
     assert len(warned) == 1, messages
     assert "Stage 'probe/result'" in warned[0]
     assert "'values:default:held.read.value'" in warned[0]
@@ -1316,208 +1281,14 @@ def test_dispatch_registrations_named_underscore_keep_their_defaults_without_a_f
         for registered, value in zip((int, str), values, strict=True):
             monkeypatch.setattr(registry[registered], "__defaults__", (value,))
         assert info["func"]() == f"{values[0]}:{values[1]}"
-        manifests.append(_helper_metadata_manifest(info, caplog, 0, _DISPATCH_KEYS[form]))
+        manifests.append(shared.metadata_manifest(info, caplog, 0, _DISPATCH_KEYS[form]))
     assert route.path.read_bytes() == source
     assert manifests[0] != manifests[1], "Each dispatch type must keep its registration's default"
 
 
-_HOLDERS_PIPELINE_TEMPLATE = """import functools
-
-from pivot import Pipeline, stage
-
-A = 1
-B = 2
-
-
-def make(value, tag):
-    def _helper():
-        return value
-
-    _helper.tag = tag
-    return _helper
-
-
-def make_offset(value, tag):
-    def _helper():
-        return value + 0
-
-    _helper.tag = tag
-    return _helper
-
-
-{holders}
-
-
-def _helper_collect(helpers):
-    return sum(helper() * (1 if helper.tag == "left" else 2) for helper in helpers)
-
-
-def _helper_sum(helpers):
-    return sum(helper() for helper in helpers)
-
-
-def _helper_members(pairs):
-    return sum(helper() * (1 if helper.tag == "left" else 2) for _, helper in pairs)
-
-
-def _helper_held_keys(entries):
-    items = entries.items() if type(entries) is dict else entries
-    return sum(key() * value * (1 if key.tag == "left" else 2) for key, value in items)
-
-
-def _helper_keyed(entries):
-    items = entries.items() if type(entries) is dict else entries
-    return sum(key * helper() * (1 if helper.tag == "left" else 2) for key, helper in items)
-
-
-def _helper_valued(entries):
-    items = entries.items() if type(entries) is dict else entries
-    return sum(helper() * (1 if helper.tag == "left" else 2) for _, helper in items)
-
-
-def _helper_boxed(entries):
-    items = entries.items() if type(entries) is dict else entries
-    return sum(key[0] * helper() * (1 if helper.tag == "left" else 2) for key, helper in items)
-
-
-def _helper_named(entries):
-    return sum(helper() * (1 if name == "left" else 2) for name, helper in entries.items())
-
-
-def _helper_with_mode(helpers):
-    pair = Holder.MODE.value
-    return sum(
-        helper() * (1 if helper.tag == "left" else 2) for helper in helpers if helper in pair
-    )
-
-
-def _helper_named_sizes(entries):
-    return sum(
-        helper.cache_parameters()["maxsize"] * (1 if name == "left" else 2)
-        for name, helper in entries.items()
-    )
-
-
-_BOUND = functools.partial({collect}, {container})
-
-
-@stage
-def result() -> str:
-    return str(_BOUND())
-
-
-with Pipeline("probe") as pipeline:
-    result()
-"""
-_TAGGED_DEFAULT_HOLDERS = """def _helper(x={first}):
-    return x
-
-
-_helper.tag = "left"
-_H0 = _helper
-
-
-def _helper(x={second}):
-    return x
-
-
-_helper.tag = "right"
-_H1 = _helper"""
-_UNTAGGED_DEFAULT_HOLDERS = """def _helper(x={first}):
-    return x
-
-
-_H0 = _helper
-
-
-def _helper(x={second}):
-    return x
-
-
-_H1 = _helper"""
-_BODY_CONSTANT_HOLDERS = """def _helper(x={first}):
-    return x * 1
-
-
-_H0 = _helper
-
-
-def _helper(x={second}):
-    return x * 2
-
-
-_H1 = _helper"""
-_CACHED_HOLDERS = """@functools.lru_cache(maxsize={first})
-def _helper():
-    return 0
-
-
-_H0 = _helper
-
-
-@functools.lru_cache(maxsize={second})
-def _helper():
-    return 0
-
-
-_H1 = _helper"""
-_LAMBDA_HOLDERS = """_H0 = lambda x={first}: x
-_H0.tag = "left"
-_H1 = lambda x={second}: x
-_H1.tag = "right\""""
-# The tagged defaults also held, as a frozenset, by an enum member a class attribute holds: the
-# walk reaches that frozenset's members through the member's value (`enum-value`).
-_ENUM_PAIR_HOLDERS = (
-    _TAGGED_DEFAULT_HOLDERS
-    + """
-
-
-import enum
-
-
-class Mode(enum.Enum):
-    PAIR = frozenset((_H0, _H1))
-
-
-class Holder:
-    MODE = Mode.PAIR"""
-)
-# Each kind: the module code that binds the holders `_H0` and `_H1`, and the source expression of
-# each value from 1 up, which the code writes as `{first}` and `{second}`. Only the `tag` of the
-# closures, the tagged defaults and the lambdas tells their holders apart, and the pipeline reads
-# no `tag`.
-_HOLDER_KINDS = {
-    "default-literal": (_TAGGED_DEFAULT_HOLDERS, ("1", "2")),
-    "default-name": (_TAGGED_DEFAULT_HOLDERS, ("A", "B")),
-    "closure": ('_H0 = make({first}, "left")\n_H1 = make({second}, "right")', ("1", "2")),
-    "offset-closure": (
-        '_H0 = make({first}, "left")\n_H1 = make_offset({second}, "right")',
-        ("1", "2"),
-    ),
-    "untagged-default": (_UNTAGGED_DEFAULT_HOLDERS, ("1", "2")),
-    "body-constant": (_BODY_CONSTANT_HOLDERS, ("1", "2")),
-    "lru-cache": (_CACHED_HOLDERS, ("1", "2")),
-    "lambda-literal": (_LAMBDA_HOLDERS, ("1", "2")),
-    "lambda-name": (_LAMBDA_HOLDERS, ("A", "B")),
-    "enum-pair": (_ENUM_PAIR_HOLDERS, ("1", "2")),
-}
-_FORWARD_REVERSE = [
-    pytest.param((1, 2), (2, 1), id="forward"),
-    pytest.param((2, 1), (1, 2), id="reverse"),
-]
 # The output of each collector, by the values of `_H0` and `_H1`.
 _TAGGED_OUTPUTS = {(1, 2): "5", (2, 1): "4"}
-_KEYED_OUTPUTS = {(1, 2): "9", (2, 1): "6"}
 _TENFOLD_OUTPUTS = {(1, 2): "90", (2, 1): "60"}
-_DEFAULT_VALUE_KEY = "values:default:pipeline._helper.x"
-
-
-def _helper_holders_source(kind: str, values: tuple[int, int], collect: str, container: str) -> str:
-    holders, expressions = _HOLDER_KINDS[kind]
-    first, second = (expressions[value - 1] for value in values)
-    return _HOLDERS_PIPELINE_TEMPLATE.format(
-        holders=holders.format(first=first, second=second), collect=collect, container=container
-    )
 
 
 def _helper_moved_manifests[Values: tuple[int, ...]](
@@ -1546,7 +1317,7 @@ def _helper_moved_manifests[Values: tuple[int, ...]](
                 helper.__closure__[0].cell_contents = value
         info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
         assert info["func"]() == expected
-        manifests.append(_helper_metadata_manifest(info, caplog, fallbacks, value_key))
+        manifests.append(shared.metadata_manifest(info, caplog, fallbacks, value_key))
     return manifests
 
 
@@ -1570,14 +1341,14 @@ def _helper_recorded_runs(
         info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
         output = info["func"]()
         runs.append(
-            (output, _helper_metadata_manifest(info, caplog, fallbacks, _DEFAULT_VALUE_KEY))
+            (output, shared.metadata_manifest(info, caplog, fallbacks, shared.DEFAULT_VALUE_KEY))
         )
     return runs
 
 
 @pytest.mark.parametrize("container", ["set((_H0, _H1))", "frozenset((_H0, _H1))"])
 @pytest.mark.parametrize("move", ["runtime", "source"])
-@pytest.mark.parametrize(("before_values", "after_values"), _FORWARD_REVERSE)
+@pytest.mark.parametrize(("before_values", "after_values"), shared.FORWARD_REVERSE)
 def test_closures_whose_code_differs_keep_their_pairing_without_a_fallback(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1594,7 +1365,7 @@ def test_closures_whose_code_differs_keep_their_pairing_without_a_fallback(
         same_stat_project,
         monkeypatch,
         caplog,
-        lambda values: _helper_holders_source(
+        lambda values: shared.holders_source(
             "offset-closure", values, "_helper_collect", container
         ),
         move,
@@ -1613,7 +1384,7 @@ def test_closures_whose_code_differs_keep_their_pairing_without_a_fallback(
         pytest.param("(_H0, _H1)", 0, id="tuple-control"),
     ],
 )
-@pytest.mark.parametrize(("before_values", "after_values"), _FORWARD_REVERSE)
+@pytest.mark.parametrize(("before_values", "after_values"), shared.FORWARD_REVERSE)
 def test_holder_default_expressions_swapped_in_the_source_rerun_with_the_fallback(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1633,13 +1404,13 @@ def test_holder_default_expressions_swapped_in_the_source_rerun_with_the_fallbac
         same_stat_project,
         monkeypatch,
         caplog,
-        lambda values: _helper_holders_source(kind, values, "_helper_collect", container),
+        lambda values: shared.holders_source(kind, values, "_helper_collect", container),
         "source",
         [
             (values, _TAGGED_OUTPUTS[values], fallbacks)
             for values in (before_values, before_values, after_values)
         ],
-        _DEFAULT_VALUE_KEY,
+        shared.DEFAULT_VALUE_KEY,
     )
     assert manifests[0] != manifests[2], "Swapped default expressions must change the manifest"
     assert (manifests[1] == manifests[0]) is (fallbacks == 0), (
@@ -1655,7 +1426,7 @@ def test_holder_default_expressions_swapped_in_the_source_rerun_with_the_fallbac
         pytest.param("((_H0, 1), (_H1, 1))", 0, id="tuple-control"),
     ],
 )
-@pytest.mark.parametrize(("before_values", "after_values"), _FORWARD_REVERSE)
+@pytest.mark.parametrize(("before_values", "after_values"), shared.FORWARD_REVERSE)
 def test_holders_as_dict_keys_swapping_their_defaults_rerun_with_the_fallback(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1676,10 +1447,10 @@ def test_holders_as_dict_keys_swapping_their_defaults_rerun_with_the_fallback(
         same_stat_project,
         monkeypatch,
         caplog,
-        lambda values: _helper_holders_source(kind, values, "_helper_held_keys", container),
+        lambda values: shared.holders_source(kind, values, "_helper_held_keys", container),
         "source",
         [(values, _TAGGED_OUTPUTS[values], fallbacks) for values in (before_values, after_values)],
-        _DEFAULT_VALUE_KEY,
+        shared.DEFAULT_VALUE_KEY,
     )
     assert manifests[0] != manifests[1], "Holders as dict keys must keep their default pairing"
 
@@ -1767,7 +1538,7 @@ def test_three_holders_with_a_repeated_value_rerun_on_a_swap(
             (values, _THREE_HOLDER_OUTPUTS[values], fallbacks)
             for values in ((1, 1, 2), (1, 1, 2), after_values)
         ],
-        _DEFAULT_VALUE_KEY,
+        shared.DEFAULT_VALUE_KEY,
     )
     assert (manifests[1] == manifests[0]) is (fallbacks == 0), (
         "Only the fallback reruns an unchanged stage"
@@ -1794,17 +1565,19 @@ def _helper(x={value}):
 _helper.weight = {weight}
 _HS.append(_helper)
 """
+# The rest of a weighted holders' pipeline: `{prelude}` defines what `{collect}`, the body of
+# `_helper_collect`, and the partial's `{bound}` and `read`'s `{metadata}` read.
 _METADATA_COPIES_TAIL = """
+{prelude}
 
 def _helper_collect(holders):
-    return sum(holder() * holder.weight for holder in holders)
+{collect}
 
 
-_BOUND = functools.partial(_helper_collect, frozenset(_HS))
-{metadata}
+_BOUND = functools.partial(_helper_collect, {bound})
 
 
-def read() -> typing.Annotated[int, META]:
+def read() -> typing.Annotated[int, {metadata}]:
     return _BOUND()
 
 
@@ -1824,6 +1597,7 @@ _METADATA_PLACEMENTS = {
     "sourceless-class": "META = type('Registry', (), {{'ITEMS': {container}}})",
     "class": "\n\nclass META:\n    ITEMS = {container}",
 }
+_WEIGHTED_COLLECT = "    return sum(holder() * holder.weight for holder in holders)"
 # Each container holds every holder with a copy of its value: as a frozenset of pairs, as the
 # keys of a dict, and, the control, as a tuple of pairs, which keeps each holder at its index.
 _METADATA_CONTAINERS = {
@@ -1844,12 +1618,33 @@ def _helper_metadata_copies_source(values: tuple[int, ...], placement: str, cont
         _METADATA_COPIES_HOLDER.format(value=value, weight=10**index)
         for index, value in enumerate(values)
     )
-    metadata = _METADATA_PLACEMENTS[placement].format(container=_METADATA_CONTAINERS[container])
-    return _METADATA_COPIES_HEAD + holders + _METADATA_COPIES_TAIL.format(metadata=metadata)
+    prelude = _METADATA_PLACEMENTS[placement].format(container=_METADATA_CONTAINERS[container])
+    tail = _METADATA_COPIES_TAIL.format(
+        prelude=prelude, collect=_WEIGHTED_COLLECT, bound="frozenset(_HS)", metadata="META"
+    )
+    return _METADATA_COPIES_HEAD + holders + tail
 
 
-@pytest.mark.parametrize("container", list(_METADATA_CONTAINERS))
-@pytest.mark.parametrize("placement", list(_METADATA_PLACEMENTS))
+# Each placement and container of the copies, with the fallback warnings a fingerprint takes: a
+# tuple of pairs keeps each holder at its index, so it takes none but in a class from source,
+# whose namespace the walk does not read.
+_METADATA_COPIES_CASES = [
+    pytest.param(placement, container, fallbacks, id=f"{placement}-{container}")
+    for placement, container, fallbacks in (
+        ("metadata", "frozenset-pairs", 1),
+        ("metadata", "dict-keys", 1),
+        ("metadata", "tuple-control", 0),
+        ("sourceless-class", "frozenset-pairs", 1),
+        ("sourceless-class", "dict-keys", 1),
+        ("sourceless-class", "tuple-control", 0),
+        ("class", "frozenset-pairs", 1),
+        ("class", "dict-keys", 1),
+        ("class", "tuple-control", 1),
+    )
+]
+
+
+@pytest.mark.parametrize(("placement", "container", "fallbacks"), _METADATA_COPIES_CASES)
 @pytest.mark.parametrize(
     ("before_values", "after_values"),
     [pytest.param((1, 2), (2, 1), id="two"), pytest.param((1, 1, 2), (1, 2, 1), id="three")],
@@ -1860,17 +1655,17 @@ def test_copies_of_holder_values_inside_metadata_rerun_on_a_swap(
     caplog: pytest.LogCaptureFixture,
     placement: str,
     container: str,
+    fallbacks: int,
     before_values: tuple[int, ...],
     after_values: tuple[int, ...],
 ) -> None:
     """Metadata that holds each holder beside a copy of its value, in a frozenset of pairs or as
     dict keys, directly or in a class's namespace (with source or none): a member's rank and a
-    key's text inside that form follow the values, so the value-blind graph writes them as their
-    twins, which tie, and a source swap of the values takes the fallback; with three holders, two
-    of which share a value, the grouping of tied members follows the values too. A tuple of pairs
-    keeps each holder at its index, so there the swap changes the manifest with no fallback,
-    except in a class from source, whose namespace the walk does not read."""
-    fallbacks = 0 if container == "tuple-control" and placement != "class" else 1
+    key's text inside that form follow the values, so the value-blind graph writes them from its
+    masked texts, which tie, and a source swap of the values takes the fallback; with three
+    holders, two of which share a value, which members tie follows the values too. A tuple of
+    pairs keeps each holder at its index, so there the swap changes the manifest with no
+    fallback, except in a class from source, whose namespace the walk does not read."""
     manifests = _helper_moved_manifests(
         same_stat_project,
         monkeypatch,
@@ -1881,7 +1676,7 @@ def test_copies_of_holder_values_inside_metadata_rerun_on_a_swap(
             (values, _WEIGHTED_OUTPUTS[values], fallbacks)
             for values in (before_values, before_values, after_values)
         ],
-        _DEFAULT_VALUE_KEY,
+        shared.DEFAULT_VALUE_KEY,
     )
     assert (manifests[1] == manifests[0]) is (fallbacks == 0), (
         "Only the fallback reruns an unchanged stage"
@@ -1894,8 +1689,9 @@ def test_copies_of_holder_values_inside_metadata_rerun_on_a_swap(
 # `_DEEP`, a tuple nested past the recursion limit; `{bound}` and `{metadata}` place `LABELLED`
 # in the walk or in the `Annotated` metadata of `read`'s return hint. A holder's value is a
 # number or a frozenset of one number, which `_number` reads.
-_LABELLED_HOLDERS_TAIL = """
-
+# What a labelled container needs beside the holders, and how `_helper_collect` reads the holders
+# from it.
+_LABELLED_PRELUDE = """
 class Box:
     pass
 
@@ -1910,32 +1706,13 @@ _BOX.ref = LABELLED
 
 def _number(value):
     return value if type(value) is int else min(value)
-
-
-def _helper_collect(labelled):
-    holders = (
-        labelled.values()
-        if type(labelled) is dict
-        else [member if callable(member) else member[2] for member in labelled]
-    )
-    return sum(_number(holder()) * holder.weight for holder in holders)
-
-
-_BOUND = functools.partial(_helper_collect, {bound})
-
-
-def read() -> typing.Annotated[int, {metadata}]:
-    return _BOUND()
-
-
-@stage
-def result() -> str:
-    return str(read())
-
-
-with Pipeline("probe") as pipeline:
-    result()
 """
+_LABELLED_COLLECT = """    holders = (
+        holders.values()
+        if type(holders) is dict
+        else [member if callable(member) else member[2] for member in holders]
+    )
+    return sum(_number(holder()) * holder.weight for holder in holders)"""
 _LABELLED_CONTAINERS = {
     "cyclic-keys": "{(_BOX, name): h for name, h in zip('ABC', _HS)}",
     "cyclic-members": "frozenset((_BOX, name, h) for name, h in zip('ABC', _HS))",
@@ -1958,8 +1735,11 @@ def _helper_labelled_source(
         for index, value in enumerate(values)
     )
     bound, metadata = _LABELLED_PLACEMENTS[placement]
-    tail = _LABELLED_HOLDERS_TAIL.format(
-        labelled=_LABELLED_CONTAINERS[labelled], bound=bound, metadata=metadata
+    tail = _METADATA_COPIES_TAIL.format(
+        prelude=_LABELLED_PRELUDE.format(labelled=_LABELLED_CONTAINERS[labelled]),
+        collect=_LABELLED_COLLECT,
+        bound=bound,
+        metadata=metadata,
     )
     return _METADATA_COPIES_HEAD + holders + tail
 
@@ -1998,7 +1778,7 @@ def test_holders_labelled_beside_a_cycle_or_a_deep_part_take_no_fallback(
             (values, _WEIGHTED_OUTPUTS[values], 0)
             for values in (before_values, before_values, after_values)
         ],
-        _DEFAULT_VALUE_KEY,
+        shared.DEFAULT_VALUE_KEY,
     )
     assert manifests[1] == manifests[0], "An unchanged stage must keep its manifest"
     assert manifests[0] != manifests[2], "A moved value must change the manifest"
@@ -2013,7 +1793,7 @@ def test_holders_labelled_beside_a_cycle_or_a_deep_part_take_no_fallback(
         pytest.param("(_H0, _H1)", id="tuple-control"),
     ],
 )
-@pytest.mark.parametrize(("before_values", "after_values"), _FORWARD_REVERSE)
+@pytest.mark.parametrize(("before_values", "after_values"), shared.FORWARD_REVERSE)
 def test_rank_keyed_lambdas_swapping_their_defaults_change_the_manifest(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2031,7 +1811,7 @@ def test_rank_keyed_lambdas_swapping_their_defaults_change_the_manifest(
         same_stat_project,
         monkeypatch,
         caplog,
-        lambda values: _helper_holders_source(kind, values, "_helper_collect", container),
+        lambda values: shared.holders_source(kind, values, "_helper_collect", container),
         "source",
         [(values, _TAGGED_OUTPUTS[values], 0) for values in (before_values, after_values)],
         value_key=None,
@@ -2042,8 +1822,8 @@ def test_rank_keyed_lambdas_swapping_their_defaults_change_the_manifest(
     assert manifests[0] != manifests[1], "Swapped lambda defaults must change the manifest"
 
 
-@pytest.mark.parametrize(("before_values", "after_values"), _FORWARD_REVERSE)
-def test_an_unreadable_member_step_with_differing_values_reruns_on_a_swap(
+@pytest.mark.parametrize(("before_values", "after_values"), shared.FORWARD_REVERSE)
+def test_a_member_step_through_an_enum_value_with_differing_values_reruns_on_a_swap(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -2051,16 +1831,15 @@ def test_an_unreadable_member_step_with_differing_values_reruns_on_a_swap(
     after_values: tuple[int, int],
 ) -> None:
     """`_helper_with_mode` reads `Holder.MODE`, an enum member whose value is a frozenset of the
-    two holders, so the walk also reaches them through the member's value (`enum-value`), a step
-    the value-blind graph cannot read again: their rank steps there are `s:*`
-    (`_RelationTwins.steps`). The holders differ in their defaults, and the tuple that `_BOUND`
-    holds tells them apart: an unchanged fingerprint and an unchanged reload keep the manifest
+    two holders, so the walk also reaches them through the member's value (`enum-value`), where
+    each rank step is the one the value-blind rendering of that frozenset's tree writes. The
+    holders differ in their defaults, and the tuple that `_BOUND` holds tells them apart: an unchanged fingerprint and an unchanged reload keep the manifest
     with no fallback, and a swap of the defaults in the source changes it."""
     manifests = _helper_moved_manifests(
         same_stat_project,
         monkeypatch,
         caplog,
-        lambda values: _helper_holders_source(
+        lambda values: shared.holders_source(
             "enum-pair", values, "_helper_with_mode", "(_H0, _H1)"
         ),
         "source",
@@ -2068,7 +1847,7 @@ def test_an_unreadable_member_step_with_differing_values_reruns_on_a_swap(
             (values, _TAGGED_OUTPUTS[values], 0)
             for values in (before_values, before_values, after_values)
         ],
-        _DEFAULT_VALUE_KEY,
+        shared.DEFAULT_VALUE_KEY,
     )
     assert manifests[1] == manifests[0], "An unchanged reload must keep the manifest"
     assert manifests[0] != manifests[2], "Swapped defaults must change the manifest"
@@ -2087,7 +1866,7 @@ def read_b():
     return VALUE
 """
 _NAMED_READERS_PIPELINE_SOURCE = (
-    _PIPELINE_SOURCE
+    shared.PIPELINE_SOURCE
     + b"""
 def _helper_named_readers(readers):
     return sum(reader() * (1 if reader.__name__ == "read_a" else 2) for reader in readers)
@@ -2095,8 +1874,8 @@ def _helper_named_readers(readers):
 )
 
 
-@pytest.mark.parametrize(("before_values", "after_values"), _FORWARD_REVERSE)
-def test_an_unrendered_member_key_with_differing_values_reruns_on_a_swap(
+@pytest.mark.parametrize(("before_values", "after_values"), shared.FORWARD_REVERSE)
+def test_readers_keyed_by_their_names_with_differing_values_rerun_on_a_swap(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -2105,8 +1884,7 @@ def test_an_unrendered_member_key_with_differing_values_reruns_on_a_swap(
 ) -> None:
     """`read_a` and `read_b`, from two loads of `held`, each read their own load's `VALUE` (1 and
     2, or 2 and 1), and a frozenset holds them. Each reader's key is its qualified name, which
-    does not render its rank, so the value-blind graph writes the key as `*`
-    (`_relation_twin_keys`), while the readers' names still rank them: an unchanged fingerprint
+    the value-blind graph writes as it is, and the readers' names rank them: an unchanged fingerprint
     and an unchanged reload keep the manifest with no fallback, and a swap of the values between
     the loads changes it."""
     caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
@@ -2116,7 +1894,7 @@ def test_an_unrendered_member_key_with_differing_values_reruns_on_a_swap(
         pipeline_route.write(_NAMED_READERS_PIPELINE_SOURCE)
         module = pipeline_route.load(monkeypatch)
         order_route = source_races.Route(same_stat_project, "order", "project")
-        order_route.write(_METADATA_ORDER_SOURCE)
+        order_route.write(shared.METADATA_ORDER_SOURCE)
         order = order_route.load(monkeypatch)
         monkeypatch.setattr(order, "METAS", list(values))
         held_route = source_races.Route(same_stat_project, "held", "project")
@@ -2128,7 +1906,7 @@ def test_an_unrendered_member_key_with_differing_values_reruns_on_a_swap(
         )
         info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
         assert info["func"]() == _TAGGED_OUTPUTS[values]
-        manifests.append(_helper_metadata_manifest(info, caplog, 0, "values:const:held.VALUE"))
+        manifests.append(shared.metadata_manifest(info, caplog, 0, "values:const:held.VALUE"))
     assert manifests[1] == manifests[0], "An unchanged reload must keep the manifest"
     assert manifests[0] != manifests[2], "Swapped values must change the manifest"
 
@@ -2136,7 +1914,7 @@ def test_an_unrendered_member_key_with_differing_values_reruns_on_a_swap(
 @pytest.mark.parametrize(
     ("kind", "collect", "value_key"),
     [
-        pytest.param("untagged-default", "_helper_named", _DEFAULT_VALUE_KEY, id="default"),
+        pytest.param("untagged-default", "_helper_named", shared.DEFAULT_VALUE_KEY, id="default"),
         pytest.param(
             "lru-cache",
             "_helper_named_sizes",
@@ -2145,7 +1923,7 @@ def test_an_unrendered_member_key_with_differing_values_reruns_on_a_swap(
         ),
     ],
 )
-@pytest.mark.parametrize(("before_values", "after_values"), _FORWARD_REVERSE)
+@pytest.mark.parametrize(("before_values", "after_values"), shared.FORWARD_REVERSE)
 def test_holders_told_apart_by_string_dict_keys_take_no_fallback(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2163,7 +1941,7 @@ def test_holders_told_apart_by_string_dict_keys_take_no_fallback(
         same_stat_project,
         monkeypatch,
         caplog,
-        lambda values: _helper_holders_source(kind, values, collect, '{"left": _H0, "right": _H1}'),
+        lambda values: shared.holders_source(kind, values, collect, '{"left": _H0, "right": _H1}'),
         "source",
         [
             (values, _TAGGED_OUTPUTS[values], 0)
@@ -2176,7 +1954,7 @@ def test_holders_told_apart_by_string_dict_keys_take_no_fallback(
 
 
 @pytest.mark.parametrize("container", ["set((_H0, _H1))", "frozenset((_H0, _H1))"])
-@pytest.mark.parametrize(("before_values", "after_values"), _FORWARD_REVERSE)
+@pytest.mark.parametrize(("before_values", "after_values"), shared.FORWARD_REVERSE)
 def test_holders_told_apart_by_a_body_constant_take_no_fallback(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2192,13 +1970,13 @@ def test_holders_told_apart_by_a_body_constant_take_no_fallback(
         same_stat_project,
         monkeypatch,
         caplog,
-        lambda values: _helper_holders_source("body-constant", values, "_helper_sum", container),
+        lambda values: shared.holders_source("body-constant", values, "_helper_sum", container),
         "source",
         [
             (values, _TAGGED_OUTPUTS[values], 0)
             for values in (before_values, before_values, after_values)
         ],
-        _DEFAULT_VALUE_KEY,
+        shared.DEFAULT_VALUE_KEY,
     )
     assert manifests[1] == manifests[0], "An unchanged reload must keep the manifest"
     assert manifests[0] != manifests[2], "Swapped defaults must change the manifest"
@@ -2270,7 +2048,7 @@ _METADATA_CLASSES = {
         pytest.param((10, 10), 1, {(1, 2): "30", (2, 1): "30"}, id="equal-weights-control"),
     ],
 )
-@pytest.mark.parametrize(("before_values", "after_values"), _FORWARD_REVERSE)
+@pytest.mark.parametrize(("before_values", "after_values"), shared.FORWARD_REVERSE)
 def test_readers_told_apart_by_a_metadata_class_namespace_take_no_fallback(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2300,7 +2078,7 @@ def test_readers_told_apart_by_a_metadata_class_namespace_take_no_fallback(
             (values, outputs[values], fallbacks)
             for values in (before_values, before_values, after_values)
         ],
-        _DEFAULT_VALUE_KEY,
+        shared.DEFAULT_VALUE_KEY,
     )
     assert (manifests[1] == manifests[0]) is (fallbacks == 0), (
         "Only the fallback reruns an unchanged stage"
@@ -2316,7 +2094,7 @@ def test_readers_told_apart_by_a_metadata_class_namespace_take_no_fallback(
         pytest.param("((_H0(), _H0), (_H1(), _H1))", 0, id="tuple-control"),
     ],
 )
-@pytest.mark.parametrize(("before_values", "after_values"), _FORWARD_REVERSE)
+@pytest.mark.parametrize(("before_values", "after_values"), shared.FORWARD_REVERSE)
 def test_dict_keys_copied_from_holder_values_in_the_source_rerun_with_the_fallback(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2335,15 +2113,18 @@ def test_dict_keys_copied_from_holder_values_in_the_source_rerun_with_the_fallba
         same_stat_project,
         monkeypatch,
         caplog,
-        lambda values: _helper_holders_source(kind, values, "_helper_keyed", container),
+        lambda values: shared.holders_source(kind, values, "_helper_keyed", container),
         "source",
-        [(values, _KEYED_OUTPUTS[values], fallbacks) for values in (before_values, after_values)],
+        [
+            (values, shared.KEYED_OUTPUTS[values], fallbacks)
+            for values in (before_values, after_values)
+        ],
         value_key=None,
     )
     assert manifests[0] != manifests[1], "Keys copied from holder values must keep their pairing"
 
 
-@pytest.mark.parametrize(("before_values", "after_values"), _FORWARD_REVERSE)
+@pytest.mark.parametrize(("before_values", "after_values"), shared.FORWARD_REVERSE)
 def test_dict_keys_equal_to_no_holder_value_take_no_fallback(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2358,7 +2139,7 @@ def test_dict_keys_equal_to_no_holder_value_take_no_fallback(
         same_stat_project,
         monkeypatch,
         caplog,
-        lambda values: _helper_holders_source(
+        lambda values: shared.holders_source(
             "default-literal", values, "_helper_keyed", "{10: _H0, 20: _H1}"
         ),
         "source",
@@ -2366,7 +2147,7 @@ def test_dict_keys_equal_to_no_holder_value_take_no_fallback(
             (values, _TENFOLD_OUTPUTS[values], 0)
             for values in (before_values, before_values, after_values)
         ],
-        _DEFAULT_VALUE_KEY,
+        shared.DEFAULT_VALUE_KEY,
     )
     assert manifests[1] == manifests[0], "An unchanged reload must keep the manifest"
     assert manifests[0] != manifests[2], "Swapped defaults must change the manifest"
@@ -2401,24 +2182,25 @@ def test_a_projection_with_no_eligible_key_builds_no_tree(
     """Two same-code holders keyed `10` and `20`, in a dict or as frozenset pairs: closures,
     whose cells each sit under a key of their own, and `_helper` defaults that share a key but
     observe one value, give the projection no eligible key, so it forms no value as a tree and
-    draws no relation graph (`_relation_replay`, `_relation_graph`), and such a stage pays
-    nothing for them. Defaults that observe two values under their shared key make it do both.
+    draws no relation graph (`_relation_replay`, `_relation_graph`). Defaults that observe two values under their shared key make it do both.
     It reads private `fingerprint` names, against `docs/contributing/testing.md`, because no
     public surface shows whether a projection forms the trees."""
     trees = mocker.spy(fingerprint, "_relation_replay")
     graphs = mocker.spy(fingerprint, "_relation_graph")
     route = source_races.Route(same_stat_project, "pipeline", "project")
-    route.write(_helper_holders_source(kind, values, "_helper_keyed", container).encode())
+    route.write(shared.holders_source(kind, values, "_helper_keyed", container).encode())
     module = route.load(monkeypatch)
     info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
     assert info["func"]() == output
-    manifest = _helper_metadata_manifest(info, caplog, 0, _DEFAULT_VALUE_KEY if eligible else None)
+    manifest = shared.metadata_manifest(
+        info, caplog, 0, shared.DEFAULT_VALUE_KEY if eligible else None
+    )
     assert any(key.startswith("values:") for key in manifest) is eligible
     built = (trees.call_count > 0, graphs.call_count > 0)
     assert built == (eligible, eligible), f"Trees and graphs built: {built}"
 
 
-@pytest.mark.parametrize(("before_values", "after_values"), _FORWARD_REVERSE)
+@pytest.mark.parametrize(("before_values", "after_values"), shared.FORWARD_REVERSE)
 def test_a_tuple_of_computed_value_pairs_changes_the_manifest_on_a_swap(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2434,7 +2216,7 @@ def test_a_tuple_of_computed_value_pairs_changes_the_manifest_on_a_swap(
         same_stat_project,
         monkeypatch,
         caplog,
-        lambda values: _helper_holders_source(
+        lambda values: shared.holders_source(
             "default-literal", values, "_helper_keyed", "((_H0() * 10, _H0), (_H1() * 10, _H1))"
         ),
         (before_values, after_values),
@@ -2453,7 +2235,7 @@ def test_a_tuple_of_computed_value_pairs_changes_the_manifest_on_a_swap(
         pytest.param("((_H1(), _H0), (_H0(), _H1))", 0, id="tuple-control"),
     ],
 )
-@pytest.mark.parametrize(("before_values", "after_values"), _FORWARD_REVERSE)
+@pytest.mark.parametrize(("before_values", "after_values"), shared.FORWARD_REVERSE)
 def test_dict_keys_copied_from_the_other_holders_value_rerun_with_the_fallback(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2474,7 +2256,7 @@ def test_dict_keys_copied_from_the_other_holders_value_rerun_with_the_fallback(
         same_stat_project,
         monkeypatch,
         caplog,
-        lambda values: _helper_holders_source(
+        lambda values: shared.holders_source(
             "default-literal", values, "_helper_valued", container
         ),
         (before_values, after_values),
@@ -2494,7 +2276,7 @@ def test_dict_keys_copied_from_the_other_holders_value_rerun_with_the_fallback(
         pytest.param("((_H0(), _H0), (_H1(), _H1))", 0, id="tuple-control"),
     ],
 )
-@pytest.mark.parametrize(("before_values", "after_values"), _FORWARD_REVERSE)
+@pytest.mark.parametrize(("before_values", "after_values"), shared.FORWARD_REVERSE)
 def test_set_members_copying_their_holders_values_rerun_with_the_fallback(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2512,7 +2294,7 @@ def test_set_members_copying_their_holders_values_rerun_with_the_fallback(
         same_stat_project,
         monkeypatch,
         caplog,
-        lambda values: _helper_holders_source(kind, values, "_helper_members", container),
+        lambda values: shared.holders_source(kind, values, "_helper_members", container),
         "source",
         [(values, _TAGGED_OUTPUTS[values], fallbacks) for values in (before_values, after_values)],
         value_key=None,
@@ -2528,7 +2310,7 @@ def test_set_members_copying_their_holders_values_rerun_with_the_fallback(
         pytest.param("(((_H0(),), _H0), ((_H1(),), _H1))", 0, id="tuple-control"),
     ],
 )
-@pytest.mark.parametrize(("before_values", "after_values"), _FORWARD_REVERSE)
+@pytest.mark.parametrize(("before_values", "after_values"), shared.FORWARD_REVERSE)
 def test_tuple_dict_keys_copying_their_holders_values_rerun_with_the_fallback(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2546,10 +2328,13 @@ def test_tuple_dict_keys_copying_their_holders_values_rerun_with_the_fallback(
         same_stat_project,
         monkeypatch,
         caplog,
-        lambda values: _helper_holders_source(kind, values, "_helper_boxed", container),
+        lambda values: shared.holders_source(kind, values, "_helper_boxed", container),
         "source",
-        [(values, _KEYED_OUTPUTS[values], fallbacks) for values in (before_values, after_values)],
-        _DEFAULT_VALUE_KEY,
+        [
+            (values, shared.KEYED_OUTPUTS[values], fallbacks)
+            for values in (before_values, after_values)
+        ],
+        shared.DEFAULT_VALUE_KEY,
     )
     assert manifests[0] != manifests[1], "Tuple keys copying holder values keep their pairing"
 
@@ -2572,7 +2357,7 @@ def read():
     return (marker() * 10 + marker.__wrapped__.v) * (1 if meta == "left" else 2)
 """
 _SITE_SWAP_PIPELINE_SOURCE = (
-    _PIPELINE_SOURCE
+    shared.PIPELINE_SOURCE
     + b"""
 from pivot import StageParams
 
@@ -2627,7 +2412,7 @@ def test_holders_swapping_which_site_writes_which_value_change_the_manifest(
             monkeypatch.setattr(held.marker, "__wrapped__", sources[wrapped], raising=False)
         assert info["func"]() == expected
         manifests.append(
-            _helper_metadata_manifest(
+            shared.metadata_manifest(
                 info, caplog, fallbacks, "values:default:held.marker.<wrapper>.__wrapped__"
             )
         )
@@ -2665,7 +2450,7 @@ def test_an_owner_writing_one_value_from_more_sites_changes_the_manifest(
     from one holder to the other, so each holder keeps its one value and only the number of
     sites that write it changes. It rebinds which holder a reader reads (`rewired_relations`)."""
     pipeline_route = source_races.Route(same_stat_project, "pipeline", "project")
-    pipeline_route.write(_PIPELINE_SOURCE)
+    pipeline_route.write(shared.PIPELINE_SOURCE)
     module = pipeline_route.load(monkeypatch)
     held_route = source_races.Route(same_stat_project, "held", "project")
     held_route.write(_SITES_HELD_SOURCE)
@@ -2684,7 +2469,7 @@ def test_an_owner_writing_one_value_from_more_sites_changes_the_manifest(
     for index, expected in ((before_index, expected_before), (after_index, expected_after)):
         monkeypatch.setattr(readers[1], "CFG", configs[index])
         assert info["func"]() == expected
-        manifests.append(_helper_metadata_manifest(info, caplog, 0, "values:const:held.CFG.VALUE"))
+        manifests.append(shared.metadata_manifest(info, caplog, 0, "values:const:held.CFG.VALUE"))
     assert held_route.path.read_bytes() == _SITES_HELD_SOURCE
     assert manifests[0] != manifests[1], "A holder's count of writing sites must reach the manifest"
 
@@ -2755,7 +2540,7 @@ def read():
 """
 
 
-@pytest.mark.parametrize(_SWAP_NAMES, _SWAPS)
+@pytest.mark.parametrize(_FALLBACK_SWAP_NAMES, _FALLBACK_SWAPS)
 def test_holders_whose_code_digest_holds_their_value_rerun_with_the_fallback(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2765,6 +2550,7 @@ def test_holders_whose_code_digest_holds_their_value_rerun_with_the_fallback(
     after_values: tuple[int, int],
     expected_before: str,
     expected_after: str,
+    fallbacks: int,
 ) -> None:
     """`CFG` has no source, so its node's key and code digest hash the `VALUE` it holds: the
     value-blind graph masks both, keeping the holders symmetric."""
@@ -2773,7 +2559,7 @@ def test_holders_whose_code_digest_holds_their_value_rerun_with_the_fallback(
         monkeypatch,
         _SOURCELESS_HELD_SOURCE,
         lambda _module: ("left", "right"),
-        pipeline_source=_PIPELINE_SOURCE,
+        pipeline_source=shared.PIPELINE_SOURCE,
     )
     monkeypatch.setattr(
         module,
@@ -2782,20 +2568,19 @@ def test_holders_whose_code_digest_holds_their_value_rerun_with_the_fallback(
     )
     info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
     caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
-    fallbacks = 0 if container is tuple else 1
     manifests = list[dict[str, str]]()
     for values, expected in ((before_values, expected_before), (after_values, expected_after)):
         monkeypatch.setattr(left.CFG, "VALUE", values[0])
         monkeypatch.setattr(right.CFG, "VALUE", values[1])
         assert info["func"]() == expected
         manifests.append(
-            _helper_metadata_manifest(info, caplog, fallbacks, "values:const:held.CFG.VALUE")
+            shared.metadata_manifest(info, caplog, fallbacks, "values:const:held.CFG.VALUE")
         )
     assert manifests[0] != manifests[1], "Holders with no source must keep their value pairing"
 
 
 @pytest.mark.parametrize("route", list(_SYMMETRIC_ROUTES))
-@pytest.mark.parametrize(_SWAP_NAMES, _SWAPS)
+@pytest.mark.parametrize(_FALLBACK_SWAP_NAMES, _FALLBACK_SWAPS)
 def test_holders_symmetric_but_for_their_values_rerun_with_the_fallback(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2806,6 +2591,7 @@ def test_holders_symmetric_but_for_their_values_rerun_with_the_fallback(
     after_values: tuple[int, int],
     expected_before: str,
     expected_after: str,
+    fallbacks: int,
 ) -> None:
     """A holder's value can also reach the relation graph as a walked function or class, or as
     metadata naming the holder. Masking each copy keeps the holders symmetric, so set and
@@ -2819,7 +2605,7 @@ def test_holders_symmetric_but_for_their_values_rerun_with_the_fallback(
         monkeypatch,
         source,
         lambda _module: ("left", "right"),
-        pipeline_source=_PIPELINE_SOURCE,
+        pipeline_source=shared.PIPELINE_SOURCE,
     )
     caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
     _helper_assert_metadata_swap(
@@ -2829,7 +2615,7 @@ def test_holders_symmetric_but_for_their_values_rerun_with_the_fallback(
         monkeypatch,
         caplog,
         (container, before_values, after_values, expected_before, expected_after),
-        fallbacks=0 if container is tuple else 1,
+        fallbacks=fallbacks,
         default=default,
     )
 
@@ -2852,7 +2638,7 @@ def read():
     return 1 if meta == "left" else 2
 """.encode()
 _PAIRS_PIPELINE_SOURCE = (
-    _PIPELINE_SOURCE
+    shared.PIPELINE_SOURCE
     + b"""
 def _helper_pairs(pairs):
     items = pairs.items() if type(pairs) is dict else pairs
@@ -2860,14 +2646,14 @@ def _helper_pairs(pairs):
 """
 )
 _ENTRY_SWAPS = [
-    pytest.param(dict, (1, 2), (2, 1), "5", "4", id="dict-forward"),
-    pytest.param(dict, (2, 1), (1, 2), "4", "5", id="dict-reverse"),
-    pytest.param(tuple, (1, 2), (2, 1), "5", "4", id="tuple-control-forward"),
-    pytest.param(tuple, (2, 1), (1, 2), "4", "5", id="tuple-control-reverse"),
+    pytest.param(dict, (1, 2), (2, 1), "5", "4", 1, id="dict-forward"),
+    pytest.param(dict, (2, 1), (1, 2), "4", "5", 1, id="dict-reverse"),
+    pytest.param(tuple, (1, 2), (2, 1), "5", "4", 0, id="tuple-control-forward"),
+    pytest.param(tuple, (2, 1), (1, 2), "4", "5", 0, id="tuple-control-reverse"),
 ]
 
 
-@pytest.mark.parametrize(_SWAP_NAMES, _ENTRY_SWAPS)
+@pytest.mark.parametrize(_FALLBACK_SWAP_NAMES, _ENTRY_SWAPS)
 def test_entries_under_one_key_text_keep_their_value_pairing(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2877,6 +2663,7 @@ def test_entries_under_one_key_text_keep_their_value_pairing(
     after_values: tuple[int, int],
     expected_before: str,
     expected_after: str,
+    fallbacks: int,
 ) -> None:
     """Two `read` keys of equal text map to the holders: each entry's value text copies its
     holder's default, so the masked entry must keep the holders symmetric and a dict takes the
@@ -2898,13 +2685,12 @@ def test_entries_under_one_key_text_keep_their_value_pairing(
     )
     info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
     caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
-    fallbacks = 0 if container is tuple else 1
     _helper_set_markers(left, right, before_values, monkeypatch)
     assert info["func"]() == expected_before
-    before = _helper_metadata_manifest(info, caplog, fallbacks)
+    before = shared.metadata_manifest(info, caplog, fallbacks)
     _helper_set_markers(left, right, after_values, monkeypatch)
     assert info["func"]() == expected_after
-    after = _helper_metadata_manifest(info, caplog, fallbacks)
+    after = shared.metadata_manifest(info, caplog, fallbacks)
     assert before != after, "Entries under one key text must keep their value pairing"
 
 
@@ -2926,7 +2712,7 @@ def read():
     return marker() * (1 if meta == "left" else 2)
 """
 _KEYED_PIPELINE_SOURCE = (
-    _PIPELINE_SOURCE
+    shared.PIPELINE_SOURCE
     + b"""
 def _helper_keyed(entries):
     items = entries.items() if type(entries) is dict else entries
@@ -2934,14 +2720,14 @@ def _helper_keyed(entries):
 """
 )
 _KEYED_SWAPS = [
-    pytest.param(dict, (1, 2), (2, 1), "9", "6", id="dict-forward"),
-    pytest.param(dict, (2, 1), (1, 2), "6", "9", id="dict-reverse"),
-    pytest.param(tuple, (1, 2), (2, 1), "9", "6", id="tuple-control-forward"),
-    pytest.param(tuple, (2, 1), (1, 2), "6", "9", id="tuple-control-reverse"),
+    pytest.param(dict, (1, 2), (2, 1), "9", "6", 1, id="dict-forward"),
+    pytest.param(dict, (2, 1), (1, 2), "6", "9", 1, id="dict-reverse"),
+    pytest.param(tuple, (1, 2), (2, 1), "9", "6", 0, id="tuple-control-forward"),
+    pytest.param(tuple, (2, 1), (1, 2), "6", "9", 0, id="tuple-control-reverse"),
 ]
 
 
-@pytest.mark.parametrize(_SWAP_NAMES, _KEYED_SWAPS)
+@pytest.mark.parametrize(_FALLBACK_SWAP_NAMES, _KEYED_SWAPS)
 def test_dict_keys_that_copy_a_holder_value_still_take_the_fallback(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2951,6 +2737,7 @@ def test_dict_keys_that_copy_a_holder_value_still_take_the_fallback(
     after_values: tuple[int, int],
     expected_before: str,
     expected_after: str,
+    fallbacks: int,
 ) -> None:
     """Each `read` is keyed by its holder's value, so the key text is a copy of that value:
     the walk path's `k:`/`kk:` text must be masked too, or it alone breaks the symmetry the
@@ -2964,14 +2751,13 @@ def test_dict_keys_that_copy_a_holder_value_still_take_the_fallback(
     )
     info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
     caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
-    fallbacks = 0 if container is tuple else 1
     manifests = list[dict[str, str]]()
     for values, expected in ((before_values, expected_before), (after_values, expected_after)):
         _helper_set_markers(left, right, values, monkeypatch)
         entries = container(((values[0], left.read), (values[1], right.read)))
         monkeypatch.setattr(module, "_BOUND", functools.partial(module._helper_keyed, entries))
         assert info["func"]() == expected
-        manifests.append(_helper_metadata_manifest(info, caplog, fallbacks))
+        manifests.append(shared.metadata_manifest(info, caplog, fallbacks))
     assert manifests[0] != manifests[1], "Readers keyed by their holders' values keep their pairing"
 
 
@@ -3008,7 +2794,7 @@ def test_metadata_naming_a_function_without_readable_source_adds_no_ordinary_ent
     )
 
 
-@pytest.mark.parametrize(_SWAP_NAMES, _SWAPS)
+@pytest.mark.parametrize(_FALLBACK_SWAP_NAMES, _FALLBACK_SWAPS)
 def test_opaque_metadata_takes_a_per_object_fallback(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3018,6 +2804,7 @@ def test_opaque_metadata_takes_a_per_object_fallback(
     after_values: tuple[int, int],
     expected_before: str,
     expected_after: str,
+    fallbacks: int,
 ) -> None:
     first, second = random.Random(1), random.Random(2)
     word = first.getstate()[1][1]
@@ -3037,7 +2824,7 @@ def test_opaque_metadata_takes_a_per_object_fallback(
         monkeypatch,
         caplog,
         (container, before_values, after_values, expected_before, expected_after),
-        fallbacks=0 if container is tuple else 1,
+        fallbacks=fallbacks,
     )
 
 
@@ -3058,7 +2845,7 @@ def read():
 """
 
 
-@pytest.mark.parametrize(_SWAP_NAMES, _SWAPS)
+@pytest.mark.parametrize(_FALLBACK_SWAP_NAMES, _FALLBACK_SWAPS)
 def test_opaque_enum_value_takes_a_per_object_fallback(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3068,6 +2855,7 @@ def test_opaque_enum_value_takes_a_per_object_fallback(
     after_values: tuple[int, int],
     expected_before: str,
     expected_after: str,
+    fallbacks: int,
 ) -> None:
     first, second = random.Random(1), random.Random(2)
     word = first.getstate()[1][1]
@@ -3086,11 +2874,11 @@ def test_opaque_enum_value_takes_a_per_object_fallback(
         monkeypatch,
         caplog,
         (container, before_values, after_values, expected_before, expected_after),
-        fallbacks=0 if container is tuple else 1,
+        fallbacks=fallbacks,
     )
 
 
-@pytest.mark.parametrize(_SWAP_NAMES, _SWAPS)
+@pytest.mark.parametrize(_FALLBACK_SWAP_NAMES, _FALLBACK_SWAPS)
 def test_metadata_only_class_too_deep_to_identify_takes_a_per_object_fallback(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3100,6 +2888,7 @@ def test_metadata_only_class_too_deep_to_identify_takes_a_per_object_fallback(
     after_values: tuple[int, int],
     expected_before: str,
     expected_after: str,
+    fallbacks: int,
 ) -> None:
     _, declaration, lookup = _METADATA_ROUTES["hint"]
     source = _METADATA_HELD_TEMPLATE.format(
@@ -3120,7 +2909,7 @@ def test_metadata_only_class_too_deep_to_identify_takes_a_per_object_fallback(
         monkeypatch,
         caplog,
         (container, before_values, after_values, expected_before, expected_after),
-        fallbacks=0 if container is tuple else 1,
+        fallbacks=fallbacks,
     )
 
 
@@ -3144,8 +2933,8 @@ def test_readable_library_metadata_keeps_an_eligible_manifest_stable(
     info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
     assert info["func"]() == "3"
     caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
-    first = _helper_metadata_manifest(info, caplog, fallbacks=0)
-    assert _helper_metadata_manifest(info, caplog, fallbacks=0) == first
+    first = shared.metadata_manifest(info, caplog, fallbacks=0)
+    assert shared.metadata_manifest(info, caplog, fallbacks=0) == first
 
     manifests = list[bytes]()
     tests_path = str(pathlib.Path(source_races.__file__).resolve().parents[2])
@@ -3163,7 +2952,7 @@ def test_readable_library_metadata_keeps_an_eligible_manifest_stable(
             check=False,
         )
         assert result.returncode == 0, result.stderr.decode()
-        assert _FALLBACK not in result.stderr.decode()
+        assert shared.FALLBACK not in result.stderr.decode()
         manifests.append(result.stdout)
     assert manifests[0] == manifests[1], (
         "Readable library metadata must keep complete manifest bytes across processes"
@@ -3171,7 +2960,7 @@ def test_readable_library_metadata_keeps_an_eligible_manifest_stable(
 
 
 _CALLABLE_PIPELINE_SOURCE = (
-    _PIPELINE_SOURCE
+    shared.PIPELINE_SOURCE
     + b"""
 import dataclasses
 from pivot import loaders
@@ -3297,7 +3086,7 @@ def test_walked_callable_loader_metadata_keeps_manifest_bytes_across_processes(
             check=False,
         )
         assert result.returncode == 0, result.stderr.decode()
-        assert _FALLBACK not in result.stderr.decode()
+        assert shared.FALLBACK not in result.stderr.decode()
         manifests.append(result.stdout)
     assert manifests[0] == manifests[1], (
         "A callable loader whose class the walk reads must keep complete manifest bytes"
