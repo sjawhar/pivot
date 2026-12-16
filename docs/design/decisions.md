@@ -23,12 +23,20 @@ only by the maintainer's decision, and the pull request that changes a rule says
   against the inputs on disk now, also when a `--no-commit` run wrote those outputs from other
   inputs; no rule here approves that.
 - One skip decision: `pivot.skip.decide` chooses the outcome for execution and for
-  `pivot status`, `--explain`, `--dry-run` and `pivot.api.stage_decisions`. It validates params
-  and inputs, compares the lock, then considers the local run-cache row and, when requested,
-  the remote row ([The skip decision](../concepts/caching.md#the-skip-decision)).
+  `pivot status`, `--explain`, both dry runs, `pivot commit`, `pivot verify`, the RPC `explain`
+  query and `pivot.api.stage_decisions`. Each reaches it through one per-stage step
+  (`decision_inputs.Step`), which builds the stage with one fingerprint function, reads its lock,
+  takes each dependency's hash from its producer's decided result and makes any error in the
+  step that stage's `cannot_run`; the callers differ only in what they apply. It validates
+  params and inputs, compares the lock, then considers the local run-cache row and, when
+  requested, the remote row ([The skip decision](../concepts/caching.md#the-skip-decision)).
   Predictions always consider local rows. Only a key with no local row filed may read the
   remote; an unusable local row leaves the stage to run. The coordinator decides under
-  artifact locks and applies restores; workers run only stages already decided to run.
+  artifact locks and applies restores; workers run only stages already decided to run. A
+  prediction takes the run's own steps with the writes switched off at the write points, so it
+  refuses or fails exactly where and as its run does; only a write that fails after the read
+  that checked it (a full disk, an I/O error, a change between the read and the write) is the
+  run's alone, and a command-line usage error is outside this rule.
 - An output edited by hand is restored: the next `pivot repro` replaces it with the version its
   lock file records, from the cache. A metric output, which Pivot does not cache, or an output
   the cache has lost, is rebuilt by running the stage.
