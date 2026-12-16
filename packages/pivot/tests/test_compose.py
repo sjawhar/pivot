@@ -15,7 +15,7 @@ import pandas as pd
 import pytest
 import yaml
 
-from pivot import exceptions, fingerprint, loaders, stage_def, types
+from pivot import decision_inputs, exceptions, fingerprint, loaders, stage_def, types
 from pivot.compose import (
     SINGLE_OUTPUT_KEY,
     ArtifactHandle,
@@ -39,7 +39,7 @@ from pivot.config import io as config_io
 from pivot.executor import core as executor_core
 from pivot.executor import worker
 from pivot.executor.worker import _reconstruct_list_kwargs
-from pivot.registry import RegistryStageInfo, _compute_fingerprint
+from pivot.registry import RegistryStageInfo, compute_fingerprint
 from pivot.storage import cache, listing, lock
 from pivot.storage import store as store_mod
 from tests import deep_input_support, helpers
@@ -1543,8 +1543,8 @@ def test_output_loader_change_detected(
     merges loader keys by class name only, so two CSV outputs with different
     configs clobber each other's config hash.
     """
-    fp_before = _compute_fingerprint("s", _make_stage_info(_dummy_stage, outs=before_outs)).manifest
-    fp_after = _compute_fingerprint("s", _make_stage_info(_dummy_stage, outs=after_outs)).manifest
+    fp_before = compute_fingerprint("s", _make_stage_info(_dummy_stage, outs=before_outs)).manifest
+    fp_after = compute_fingerprint("s", _make_stage_info(_dummy_stage, outs=after_outs)).manifest
     assert fp_before != fp_after
 
 
@@ -1564,8 +1564,8 @@ def test_output_tag_change_changes_the_fingerprint(after_tag: types.ArtifactTag)
     before = _make_out("a", loaders.YAML())
     after = _make_out("a", loaders.YAML(), tag=after_tag)
 
-    fp_before = _compute_fingerprint("s", _make_stage_info(_dummy_stage, outs=[before])).manifest
-    fp_after = _compute_fingerprint("s", _make_stage_info(_dummy_stage, outs=[after])).manifest
+    fp_before = compute_fingerprint("s", _make_stage_info(_dummy_stage, outs=[before])).manifest
+    fp_after = compute_fingerprint("s", _make_stage_info(_dummy_stage, outs=[after])).manifest
 
     assert fp_before != fp_after
 
@@ -1586,7 +1586,7 @@ def test_no_fingerprint_output_loader_collision(set_project_root: pathlib.Path) 
         set_project_root, _NO_FINGERPRINT_OUTPUT_STAGE, "nofp_stages"
     ).nofp_stage
 
-    fp_before = _compute_fingerprint(
+    fp_before = compute_fingerprint(
         "s",
         _make_stage_info(
             nofp_stage,
@@ -1597,7 +1597,7 @@ def test_no_fingerprint_output_loader_collision(set_project_root: pathlib.Path) 
             no_fingerprint=True,
         ),
     ).manifest
-    fp_after = _compute_fingerprint(
+    fp_after = compute_fingerprint(
         "s",
         _make_stage_info(
             nofp_stage,
@@ -1614,7 +1614,7 @@ def test_no_fingerprint_output_loader_collision(set_project_root: pathlib.Path) 
 
 def test_dep_loader_config_collision() -> None:
     """Two deps with same loader class but different configs must both be fingerprinted."""
-    fp_before = _compute_fingerprint(
+    fp_before = compute_fingerprint(
         "s",
         _make_stage_info(
             _dummy_stage,
@@ -1624,7 +1624,7 @@ def test_dep_loader_config_collision() -> None:
             },
         ),
     ).manifest
-    fp_after = _compute_fingerprint(
+    fp_after = compute_fingerprint(
         "s",
         _make_stage_info(
             _dummy_stage,
@@ -2208,9 +2208,10 @@ def _helper_execute_compose_stage(
         input_bindings=pipeline.input_bindings,
         checkout_modes=[cache.CheckoutMode.COPY],
     )
+    registered = pipeline.get_stage(stage_name)
     stage_info = executor_core.prepare_worker_info(
-        pipeline.get_stage(stage_name),
-        pipeline,
+        registered,
+        decision_inputs.stage_code(pipeline, registered, tmp_path),
         overrides={},
         run_id="test_run",
         force=False,

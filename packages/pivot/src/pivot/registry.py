@@ -356,7 +356,7 @@ class StageRegistry:
             "source_evidence" in info and not info["source_evidence"].reusable()
         ):
             computed, evidence = fingerprint.until_current(
-                functools.partial(_compute_fingerprint, stage_name, info)
+                functools.partial(compute_fingerprint, stage_name, info)
             )
             info["fingerprint"] = computed.manifest
             info["unsafe_fingerprint"] = computed.unsafe
@@ -649,7 +649,7 @@ def _check_output_path_free(
 
 
 class ComputedFingerprint(NamedTuple):
-    """What `_compute_fingerprint` gives of a stage."""
+    """What `compute_fingerprint` gives of a stage."""
 
     # The fingerprint as a lock records it (`fingerprint.as_locked`).
     manifest: dict[str, str]
@@ -661,7 +661,7 @@ class ComputedFingerprint(NamedTuple):
     read_submodules: tuple[str, ...]
 
 
-def _compute_fingerprint(
+def compute_fingerprint(
     stage_name: str, info: RegistryStageInfo, *, use_manifest_cache: bool = True
 ) -> ComputedFingerprint:
     """Compute a stage's fingerprint (`ComputedFingerprint`), read from the whole manifest on a

@@ -7,9 +7,10 @@ fails exactly when, and as, its run does, and decides with the plan the run deci
 these refusals; status asks only whether a run of the same targets starts, so it promises no
 removal of an orphan that run never reaches.
 
-The run passes ``writes``: it registers the project in the cache (``naming.register_use``) and
-restores the missing tracked files that ``--checkout-missing`` brings back. A prediction passes
-the read-only check of the registration (``naming.check_use``), which foresees each of its writes
+The run passes ``writes``: it registers the project in the cache (``naming.register_use``),
+creates its state directory and that directory's database, which its settles read, and restores
+the missing tracked files that ``--checkout-missing`` brings back. A prediction passes the
+read-only check of the registration (``naming.check_use``), which foresees each of its writes
 from reads, and the same tracked-file pass with its writes off
 (``executor.core.verify_tracked_files``). A failure only a write meets (a full disk, an I/O
 error, a change between a read and the write) is the run's alone.
@@ -17,14 +18,18 @@ error, a change between a read and the write) is the run's alone.
 
 from __future__ import annotations
 
+import errno
 import logging
+import os
 from typing import TYPE_CHECKING, NamedTuple
 
 from pivot import (
+    config,
     discovery,
     display,
     exceptions,
     expansion,
+    fingerprint,
     incremental_checks,
     parameters,
     project,
@@ -35,11 +40,12 @@ from pivot import state_dir as state_dir_mod
 from pivot.engine import graph as engine_graph
 from pivot.executor import core as executor_core
 from pivot.storage import member_skip, naming, ownership
+from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
 
     from networkx import DiGraph
 
@@ -84,6 +90,10 @@ class Start(NamedTuple):
     overrides: parameters.ParamsOverrides
     checks: expansion.InstanceChecks
     """What the run checks each template's instances against when it expands it."""
+    old_instances: dict[str, str]
+    """Each instance a stage of ``stage_order`` keeps from when it was mapped, with that stage
+    (``expansion.old_instances``): the run removes each before any stage, unless it commits
+    nothing, and ``pivot run --dry-run`` names each."""
 
 
 class StartInvalid(Exception):  # noqa: N818 - a watch session's signal, not an error it shows
@@ -129,7 +139,11 @@ def plan(  # noqa: C901, PLR0912, PLR0913, PLR0915 - the run's steps, in its ord
     2. The registration in ``cache_dir`` (``writes``: ``naming.register_use``; else
        ``naming.check_use``).
     3. The mapped targets: an instance target stands for its template, which adds that instance
-       alone (``expansion.mapped_targets``).
+       alone (``expansion.mapped_targets``). Then the state directory (``writes``: created) and
+       its database, which the run's settles read and its results write
+       (``open_state_database``): a database this user cannot open to write refuses here.
+       With ``writes``, the configured cache's state directory is created too, and a cache in
+       the project that has no ignore file is named (``config.get_cache_dir``).
     4. The tracked files (``executor.core.verify_tracked_files``, which restores with
        ``checkout_missing`` and ``writes``), a missing one tolerated in leave-out mode and in a
        run given targets, whose restore keeps stopping on a failure. A tracked path that cannot
@@ -151,12 +165,18 @@ def plan(  # noqa: C901, PLR0912, PLR0913, PLR0915 - the run's steps, in its ord
         (``resources.resolve``), plain stages first.
     11. ``params.yaml`` (``parameters.load_params_yaml``; a value a params class rejects is
         that stage's ``cannot_run``, not an error here).
+    12. The fingerprint of each stage, in the execution order (``fingerprint_errors``): a
+        stage definition error refuses the run.
+
+    A run that passes every check gets the instances its stages keep from when they were
+    mapped (``Start.old_instances``), the one list it removes and its dry run names.
 
     ``watching``: a watch or serve session, which reloads where 1 refuses and waits for a
-    missing input or an edit where 6, 10 or 11 refuse (``StartInvalid``). ``awaiting_inputs``:
-    the session replays a run that missing inputs stopped, so a target still missing one stays
-    out, and ``on_inputs_met`` is called once 6 passes. Without ``warn`` (``pivot status``,
-    which asks only whether the run starts) none of 4, 5 and 6 warns.
+    missing input or an edit where 6, 10, 11 or 12 refuse (``StartInvalid``).
+    ``awaiting_inputs``: the session replays a run that missing inputs stopped, so a target
+    still missing one stays out, and ``on_inputs_met`` is called once 6 passes. Without
+    ``warn`` (``pivot status``, which asks only whether the run starts) none of 4, 5 and 6
+    warns.
 
     Raises:
         StartInvalid: With ``watching``, where the session invalidates its pipeline.
@@ -181,7 +201,7 @@ def plan(  # noqa: C901, PLR0912, PLR0913, PLR0915 - the run's steps, in its ord
         # outputs in place takes none; and a peer's `pivot gc` reads only registered projects.
         naming.register_use(cache_dir, project_root, state_dir)
     else:
-        naming.check_use(cache_dir)
+        naming.check_use(cache_dir, project_root, state_dir)
 
     pipeline.reset_expansions()
     all_stages = {name: pipeline.get_stage(name) for name in pipeline.list_stages()}
@@ -198,9 +218,9 @@ def plan(  # noqa: C901, PLR0912, PLR0913, PLR0915 - the run's steps, in its ord
     outputs = ownership.stage_output_paths(project_root, all_stages) if tolerate_missing else None
     if writes:
         state_dir_mod.ensure_state_dir(project_root)
-    skip = member_skip.own_member_skip(
-        project_root, all_stages, state_dir, cache_dir / "files", claim_unreadable=True
-    )
+        config.get_cache_dir()
+    open_state_database(state_dir, writes=writes)
+    skip = member_skip.own_member_skip(project_root, all_stages, state_dir, cache_dir / "files")
     found = executor_core.MissingTrackedFiles(
         missing=ownership.MissingTracked(paths=[], checkout_attempted=checkout_missing),
         restorable={},
@@ -303,6 +323,7 @@ def plan(  # noqa: C901, PLR0912, PLR0913, PLR0915 - the run's steps, in its ord
             allow_uncached_incremental=allow_uncached_incremental,
             force=force,
         ),
+        old_instances={},
     )
     if awaiting_inputs and stages and dep_errors:
         # Across all pipelines with keep-going, a stage still missing an input stays out
@@ -375,6 +396,13 @@ def plan(  # noqa: C901, PLR0912, PLR0913, PLR0915 - the run's steps, in its ord
             raise
         raise StartInvalid(display.text_of(exc)) from exc
 
+    refused = fingerprint_errors(pipeline, stage_order)
+    if refused:
+        first = next(iter(refused.values()))
+        if not watching:
+            raise first
+        raise StartInvalid(display.text_of(first)) from first
+
     return nothing._replace(
         execution_order=execution_order,
         run_templates=run_templates,
@@ -382,4 +410,60 @@ def plan(  # noqa: C901, PLR0912, PLR0913, PLR0915 - the run's steps, in its ord
         stage_resources=stage_resources,
         capacities=capacities,
         overrides=overrides,
+        old_instances=expansion.old_instances(
+            {name: all_stages[name] for name in stage_order},
+            {*pipeline.list_stages(), *templates},
+            default_state_dir=state_dir,
+            cache_dir=cache_dir / "files",
+        ),
     )
+
+
+def fingerprint_errors(
+    pipeline: PipelineLike, order: Iterable[str]
+) -> dict[str, exceptions.PivotError]:
+    """Each stage of ``order`` whose fingerprint cannot be computed (``ensure_fingerprint``),
+    with that error, in ``order``: the start's step 12, which a run and its predictions refuse
+    on, and the step ``pivot status`` and ``stage_decisions`` take to name each such stage
+    ``cannot_run`` with its error. The stages share one fingerprint pass."""
+    errors = dict[str, exceptions.PivotError]()
+    with fingerprint.fingerprint_pass():
+        for name in order:
+            try:
+                pipeline.ensure_fingerprint(name)
+            except exceptions.PivotError as error:
+                errors[name] = error
+    return errors
+
+
+def open_state_database(state_dir: pathlib.Path, *, writes: bool) -> None:
+    """The start's open of the state database in ``state_dir``: in both modes, the reads that
+    tell whether this user can open it to write; with ``writes``, that open, which makes the
+    database where there is none. A database whose data or lock file this user cannot write
+    refuses, and so does a missing one that cannot be made (``state_dir.nearest_entry_problem``),
+    a read-only filesystem included, as ``os.access`` reads it. Any other failure of the open
+    is the run's alone.
+
+    Raises:
+        PermissionError: This user cannot open the database to write.
+    """
+    lmdb_path = state_dir / "state.lmdb"
+    data = lmdb_path / "data.mdb"
+    if os.path.lexists(data):
+        for path in (data, lmdb_path / "lock.mdb"):
+            if os.path.lexists(path) and not os.access(path, os.W_OK):
+                raise PermissionError(
+                    errno.EACCES, "this user cannot open the state database to write", str(path)
+                )
+    elif (problem := state_dir_mod.nearest_entry_problem(data)) is not None:
+        entry, why = problem
+        raise PermissionError(
+            errno.EACCES, f"the state database cannot be made: {entry} {why}", str(data)
+        )
+    if writes:
+        state_mod.StateDB(state_dir).close()
+        return
+    # The same open read-only, so a database that open refuses (damaged, a FIFO in its place)
+    # stops a prediction at this step, as it stops the run
+    with state_mod.open_readonly(state_dir, create=False):
+        pass

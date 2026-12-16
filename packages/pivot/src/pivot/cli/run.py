@@ -422,9 +422,7 @@ def run(
     # stage (Pipeline.map) or one of its instances is refused: it expands only in `pivot repro`.
     targets = cli_helpers.stages_to_list(stages)
     if targets:
-        from pivot import status as status_mod
-
-        targets = status_mod.single_stage_targets(cli_helpers.get_pipeline(), targets)
+        targets = expansion.single_stage_targets(cli_helpers.get_pipeline(), targets)
     stages_list = _validate_stages_required(targets)
 
     # Validate mutual exclusions
@@ -462,17 +460,8 @@ def run(
             remote=None,
         )
         # The run expands no mapped stage, so it removes no instance whose key left a listing:
-        # only those its stages keep from when they were mapped, before any stage starts
-        orphans = (
-            dict[str, str]()
-            if no_commit
-            else expansion.old_instances(
-                {name: started.stages[name] for name in started.stage_order},
-                {*pipeline.list_stages(), *pipeline.list_templates()},
-                default_state_dir=config.locate_state_dir(),
-                cache_dir=config.locate_cache_dir() / "files",
-            )
-        )
+        # only those its stages keep from when they were mapped, its start's one list
+        orphans = dict[str, str]() if no_commit else started.old_instances
         if explain:
             status_cli.output_explain_text(
                 explanations,

@@ -980,12 +980,17 @@ def _get_state_db() -> "StateDB | None":
     When that directory changes, as for a pipeline loaded after an edit of ``core.state_dir``,
     the handle is closed and the new directory's opened, so no handle outlives the resolution
     it was opened for. One that fails to open is not tried again until the directory changes
-    or the caches flush (graceful degradation).
+    or the caches flush (graceful degradation). A directory with no database yet is a miss
+    and is looked at again by the next lookup: opening a StateDB makes the directory and the
+    database, a write a read-only command, such as a prediction of a run, must not make, and
+    a run makes them at its start (``engine.start.open_state_database``).
 
     Not thread-safe: nothing guards this state, and two threads of one process can fingerprint at
     once (see the comment on `_hash_function_ast_cache`). Workers use separate memory spaces.
     """
     global _state_db, _state_db_init_attempted, _state_db_dir
+    from pivot.storage import state
+
     state_dir = _producing_state_dir()
     if state_dir != _state_db_dir:
         _close_state_db()
@@ -994,14 +999,14 @@ def _get_state_db() -> "StateDB | None":
         return _state_db
     if _state_db_init_attempted or state_dir is None:
         return None  # Already tried and failed, or no directory to read
+    if not state.has_database(state_dir):
+        return None
     _state_db_init_attempted = True
     try:
-        from pivot.storage import state
-
         _state_db = state.StateDB(state_dir, readonly=True)
         return _state_db
     except Exception:
-        # OSError (filesystem), ImportError (module), lmdb.Error, etc.
+        # OSError (filesystem), lmdb.Error, etc.
         return None
 
 

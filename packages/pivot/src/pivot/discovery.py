@@ -829,10 +829,7 @@ def fingerprint_with_evidence(
     computes it (``api.stage_fingerprint``), with the source evidence it was computed from."""
     return fingerprint.until_current(
         functools.partial(
-            registry._compute_fingerprint,  # pyright: ignore[reportPrivateUsage] - uncached compute
-            stage_name,
-            info,
-            use_manifest_cache=use_manifest_cache,
+            registry.compute_fingerprint, stage_name, info, use_manifest_cache=use_manifest_cache
         )
     )
 

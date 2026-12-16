@@ -393,7 +393,7 @@ async def test_watched_startup_fingerprints_each_stage_once(
     (watch_project / "pipeline.py").write_text(_helper_pipeline_source("-v1", third="other"))
     pipeline = _helper_discover(watch_project)
     calls = list[str]()
-    compute = registry._compute_fingerprint
+    compute = registry.compute_fingerprint
 
     def _counting_compute(
         stage_name: str, info: registry.RegistryStageInfo
@@ -401,7 +401,7 @@ async def test_watched_startup_fingerprints_each_stage_once(
         calls.append(stage_name)
         return compute(stage_name, info)
 
-    monkeypatch.setattr(registry, "_compute_fingerprint", _counting_compute)
+    monkeypatch.setattr(registry, "compute_fingerprint", _counting_compute)
     recorder = _Recorder()
 
     async with engine_mod.Engine(pipeline=pipeline, max_workers=1) as eng:
@@ -438,7 +438,7 @@ async def test_watched_startup_serves_rpc_while_fingerprinting(
 
     (watch_project / "pipeline.py").write_text(_helper_pipeline_source("-v1", third="other"))
     pipeline = _helper_discover(watch_project)
-    compute = registry._compute_fingerprint
+    compute = registry.compute_fingerprint
     calls = list[str]()
     finished = list[str]()
 
@@ -451,7 +451,7 @@ async def test_watched_startup_serves_rpc_while_fingerprinting(
         finished.append(stage_name)
         return result
 
-    monkeypatch.setattr(registry, "_compute_fingerprint", _slow_compute)
+    monkeypatch.setattr(registry, "compute_fingerprint", _slow_compute)
     recorder = _Recorder()
     socket_path = watch_project / "rpc.sock"
     ready = threading.Event()
@@ -531,7 +531,7 @@ async def test_reload_fingerprints_off_the_event_loop(
                 await client.connect(socket_path)
             await _helper_wait_until_watching(eng)
 
-            compute = registry._compute_fingerprint
+            compute = registry.compute_fingerprint
             reload_started = threading.Event()
             finished = list[str]()
 
@@ -543,7 +543,7 @@ async def test_reload_fingerprints_off_the_event_loop(
                 finished.append(stage_name)
                 return compute(stage_name, info)
 
-            monkeypatch.setattr(registry, "_compute_fingerprint", _slow_compute)
+            monkeypatch.setattr(registry, "compute_fingerprint", _slow_compute)
             helpers.publish_file(
                 pipeline_py, _helper_pipeline_source("-v1", third="added"), staging=staging
             )
@@ -900,7 +900,7 @@ async def test_data_edit_during_reload_still_reruns_the_code_edited_stage(
             first_idle = await recorder.wait_for(_helper_is_idle)
             assert (a_output.read_text(), b_output.read_text()) == ("a1-a", "b1-v1")
 
-            compute = registry._compute_fingerprint
+            compute = registry.compute_fingerprint
             reload_started = threading.Event()
 
             def _slow_compute(
@@ -910,7 +910,7 @@ async def test_data_edit_during_reload_still_reruns_the_code_edited_stage(
                 time.sleep(1.0)
                 return compute(stage_name, info)
 
-            monkeypatch.setattr(registry, "_compute_fingerprint", _slow_compute)
+            monkeypatch.setattr(registry, "compute_fingerprint", _slow_compute)
             helpers.publish_file(pipeline_py, _helper_chains_source("-v2"), staging=staging)
             with anyio.fail_after(10):
                 while not reload_started.is_set():
@@ -1091,7 +1091,7 @@ async def test_run_requested_during_startup_snapshot_is_refused_at_once(
         _helper_pipeline_source("-v1", third="other", refused=refused)
     )
     pipeline = _helper_discover(watch_project)
-    compute = registry._compute_fingerprint
+    compute = registry.compute_fingerprint
     finished = list[str]()
 
     def _slow_compute(
@@ -1101,7 +1101,7 @@ async def test_run_requested_during_startup_snapshot_is_refused_at_once(
         finished.append(stage_name)
         return compute(stage_name, info)
 
-    monkeypatch.setattr(registry, "_compute_fingerprint", _slow_compute)
+    monkeypatch.setattr(registry, "compute_fingerprint", _slow_compute)
     recorder = _Recorder()
     socket_path = watch_project / "rpc.sock"
     ready = threading.Event()

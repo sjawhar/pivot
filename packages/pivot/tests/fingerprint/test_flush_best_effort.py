@@ -781,3 +781,55 @@ def test_a_fork_child_can_flush_after_the_parent_metadata_lock_was_held(
     assert os.waitstatus_to_exitcode(status) == 0
     assert _read_ast_value(state_dir) == _AST_ENTRY[-1]
     assert _read_manifest_value(state_dir) == _MANIFEST_ENTRY[1]
+
+
+_LOOKUP_PIPELINE = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def run() -> str:
+    return "value"
+
+
+with Pipeline("s") as pipeline:
+    run()
+"""
+
+
+def test_a_lookup_where_no_database_is_makes_none_and_a_later_one_reads_it(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stage's manifest is looked up while its state directory holds no database, as a
+    prediction looks it up before any run: the lookup misses and makes neither the directory
+    nor a database. Once a run's start has made the database and the miss's entry is flushed
+    into it, the next lookup in the same process reads it there."""
+    project_root = tmp_path / "project"
+    (project_root / ".pivot").mkdir(parents=True)
+    (project_root / ".git").mkdir()
+    (project_root / "pipeline.py").write_text(_LOOKUP_PIPELINE)
+    state_dir = tmp_path / "state"
+    monkeypatch.setattr(project, "_project_root_cache", project_root)
+    monkeypatch.setattr(fingerprint, "_producing_state_dir", lambda: state_dir)
+    monkeypatch.setattr(fingerprint, "_state_db", None)
+    monkeypatch.setattr(fingerprint, "_state_db_init_attempted", False)
+    monkeypatch.setattr(fingerprint, "_state_db_dir", None)
+    monkeypatch.setattr(
+        fingerprint, "_pending_manifest_writes", dict[pathlib.Path, list[tuple[bytes, bytes]]]()
+    )
+    pipeline = discovery.discover_pipeline(project_root)
+    assert pipeline is not None
+    stage_fn = pipeline.get_stage("s/run")["func"]
+    try:
+        manifest = fingerprint.get_stage_fingerprint_cached("s/run", stage_fn)
+        missed = fingerprint._try_manifest_cache_hit("s/run", stage_fn)
+        made_before_the_run = state_dir.exists()
+        with state.StateDB(state_dir):
+            pass
+        fingerprint.flush_manifest_cache()
+        found = fingerprint._try_manifest_cache_hit("s/run", stage_fn)
+    finally:
+        fingerprint._close_state_db()
+
+    assert (missed, made_before_the_run) == (None, False), "a lookup made the state directory"
+    assert found == manifest, "the lookup after the database was made did not read it"

@@ -20,8 +20,10 @@ For each fault both modes end alike: the same error class and whole message, the
 among them, or the same plan (``_Outcome``). The prediction writes nothing, and both read the
 same paths in the same order (``_Recorder.reads``), outside the steps at which the run reads
 only to decide its writes and the prediction reads to check them (``_REGIONS``): the making of
-the state directory (``state_dir.ensure_state_dir``), the registration in the cache and its
-foresight (``naming.register_use``, ``naming.check_use``, ``naming.register_refuses_links``),
+the state directory and the cache's (``state_dir.ensure_state_dir``, ``config.get_cache_dir``),
+the open of the state database and its check (``start.open_state_database``), the registration
+in the cache and its foresight (``naming.register_use``, ``naming.check_use``,
+``naming.register_refuses_links``),
 the walk memo's root, open and write (``track._memo_root``, ``track._open_memo``,
 ``track._write_memo``), the restore of each path the plan brings back
 (``tracked_restore.restore_tracked``), the prediction's check of a dependency against the paths
@@ -54,7 +56,7 @@ import click.testing
 import lmdb
 import pytest
 
-from pivot import api, cli, compose
+from pivot import api, cli, compose, config
 from pivot import state_dir as state_dir_mod
 from pivot.engine import graph as engine_graph
 from pivot.engine import start
@@ -135,7 +137,11 @@ def _helper_project(root: pathlib.Path) -> pathlib.Path:
     """The project the faults are made in: ``_INPUT``, ``_IMAGES``, ``_EXTRA`` and ``_GONE``
     tracked with the real ``pivot track`` (their objects in the project's cache, the project
     registered there), ``_PLAIN`` untracked, and test/_helper_grow's incremental output on disk
-    with no lock, so the cache does not hold it."""
+    with no lock, so the cache does not hold it. Each stage is fingerprinted once here, so both
+    modes, which share this process, start the fingerprint step equally warm, as two processes
+    of the same project start it equally cold: the first walk of a stage's code in a process
+    reads its sources, and caches keyed by the stage functions serve each later walk. Without
+    it the mode that runs first reads more, a difference of this process's caches, not of disk."""
     root.mkdir()
     (root / ".pivot").mkdir()
     (root / ".git").mkdir()
@@ -153,6 +159,8 @@ def _helper_project(root: pathlib.Path) -> pathlib.Path:
         )
         assert tracked.exit_code == 0, tracked.output
         pipeline = _helper_pipeline(root)
+        for name in pipeline.list_stages():
+            pipeline.ensure_fingerprint(name)
         workspace = store_mod.WorkspaceStore(
             project_root=root, pipeline_name=pipeline.name, input_bindings=pipeline.input_bindings
         )
@@ -202,6 +210,8 @@ class _Blocked(Exception):  # noqa: N818 - a mode's end, not an error it gives
 # check them, by module and function: their reads are compared by the outcome of each fault
 _REGIONS = (
     (state_dir_mod, "ensure_state_dir"),
+    (config, "get_cache_dir"),
+    (start, "open_state_database"),
     (naming, "register_use"),
     (naming, "check_use"),
     (naming, "register_refuses_links"),
@@ -851,8 +861,9 @@ def test_a_fault_only_the_write_tells_is_the_runs_own(
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
 def test_a_damaged_state_database_stops_both_starts_alike(tmp_path: pathlib.Path) -> None:
     """The state database's data file holds other bytes of its size, and ``params.yaml`` names a
-    stage that does not exist, a refusal at the last step: the run's start and the prediction's
-    each open the database at the tracked files' step and stop there with the same error."""
+    stage that does not exist, a refusal at the last step: the run's start, at its open of the
+    database to write, and the prediction's, at its read of the database for the tracked files,
+    stop with the same error."""
     project = _helper_project(tmp_path / "project")
     (project / "params.yaml").write_text("test/nosuchstage:\n  value: 1\n")
     damaged = functools.partial(_helper_at, _FAULTS["other_bytes"], ".pivot/state.lmdb/data.mdb")
@@ -862,6 +873,40 @@ def test_a_damaged_state_database_stops_both_starts_alike(tmp_path: pathlib.Path
     assert compared.departures == []
     assert compared.run.outcome.kind == "raised"
     assert compared.run.outcome.detail[0] not in ("ParamsError", "PipelineConfigError")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
+@pytest.mark.parametrize(
+    ("fault", "relative"),
+    [
+        pytest.param(
+            _Fault(_FILE, functools.partial(_helper_mode, 0o444)),
+            ".pivot/state.lmdb/data.mdb",
+            id="data-file-not-writable",
+        ),
+        pytest.param(_FAULTS["gone_below_unwritable"], ".pivot/state.lmdb", id="cannot-be-made"),
+    ],
+)
+def test_a_state_database_this_user_cannot_open_to_write_stops_both_starts_alike(
+    tmp_path: pathlib.Path, fault: _Fault, relative: str
+) -> None:
+    """A state database whose data file is readable and not writable, which a read of the
+    database does not mind, or none in a state directory this user cannot write in: the run's
+    start refuses before it opens the database to write, which would make it, and the
+    prediction's start, which reads the same, refuses with the same error."""
+    project = _helper_project(tmp_path / "project")
+
+    compared = _helper_compare(
+        project,
+        tmp_path,
+        _MODES["plain"],
+        _FLAGS["base"],
+        functools.partial(_helper_at, fault, relative),
+    )
+
+    assert compared.departures == []
+    assert compared.run.outcome.kind == "raised", compared.run.outcome
+    assert compared.run.outcome.detail[0] == "PermissionError", compared.run.outcome
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
