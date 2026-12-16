@@ -837,11 +837,7 @@ def _one_line(text: str) -> str:
 
 def _explanation_error(message: str) -> str:
     """The reason status gives a stage whose explanation raised ``RuntimeError(message)``."""
-    return (
-        f"Error: Unexpected RuntimeError: {message}"
-        if message
-        else "Error: Unexpected RuntimeError"
-    )
+    return f"Unexpected RuntimeError: {message}" if message else "Unexpected RuntimeError"
 
 
 def _traceback_tail(message: str) -> str:

@@ -228,6 +228,7 @@ def _helper_chain_refusal(message: str, depth: int) -> str:
     outermost in, each reached through the fields of the models above it. Pydantic overflows the
     stack at a model whose place depends on the caller's frames, so the innermost model reported
     is read from `message`; more than one must be."""
+    assert "Schema of 'Level" in message, f"Expected a model of the chain reported: {message!r}"
     innermost = int(message.rsplit("Schema of 'Level", 1)[-1].split("'", 1)[0])
     assert innermost < depth - 1, f"Expected each model too deep to be reported: {message!r}"
     return "\n\n".join(
@@ -2270,8 +2271,19 @@ def test_default_factory_deep_source_replays_as_cache_miss(
 
 
 # ---------------------------------------------------------------------------------------------
-# CLI registry surface (pivot --quiet status --json) for W02, W03, W04, W05
+# CLI registry surface (pivot --quiet status --json, pivot --quiet repro) for W02, W03, W04, W05
 # ---------------------------------------------------------------------------------------------
+
+
+def _helper_registry_refusal(kind: str, depth: int, message: str) -> str:
+    """What a command gives for ``target`` registered as measure/target; for `_CHAIN`, the
+    innermost model too deep is read from ``message``, that command's report of it."""
+    refusal = (
+        _helper_chain_refusal(message.rstrip("\n"), depth)
+        if kind == "chain"
+        else _helper_refusal(kind, depth)
+    )
+    return "Stage 'measure/target': fingerprinting failed: " + refusal
 
 
 @pytest.mark.parametrize(
@@ -2289,7 +2301,8 @@ def test_default_factory_deep_source_replays_as_cache_miss(
 def test_status_json_deep_fingerprint_refusal_preserves_project(
     pipeline_dir: pathlib.Path, kind: str, depth: int
 ) -> None:
-    """`pivot status --json` reports registry-prefixed refusal and leaves project untouched."""
+    """`pivot status --json` names the stage ``cannot_run`` with the registry-prefixed refusal as
+    its reason and leaves the project untouched; `pivot repro` refuses with that refusal."""
     lock = _helper_init_project(pipeline_dir)
     source = _helper_source(kind, depth)
     # Register before rebinding target annotations so discovery does not run the deep hint walk.
@@ -2303,19 +2316,24 @@ def test_status_json_deep_fingerprint_refusal_preserves_project(
     git_before = _helper_git_status(pipeline_dir)
     lock_before = lock.read_bytes()
 
-    result = click.testing.CliRunner().invoke(cli.cli, ["--quiet", "status", "--json"])
+    runner = click.testing.CliRunner()
+    result = runner.invoke(cli.cli, ["--quiet", "status", "--json"])
 
-    refusal = (
-        _helper_chain_refusal(result.stderr.rstrip("\n"), depth)
-        if kind == "chain"
-        else _helper_refusal(kind, depth)
-    )
-    expected = "Stage 'measure/target': fingerprinting failed: " + refusal
-    deep_input_support.assert_cli_refusal(result, expected)
+    assert result.exit_code == 0, result.output
+    rows = {row["name"]: row for row in json.loads(result.stdout)["stages"]}
+    row = rows["measure/target"]
+    expected = _helper_registry_refusal(kind, depth, row["reason"])
+    assert (row["outcome"], row["reason"]) == ("cannot_run", expected), row
     deep_input_support.assert_no_generic_report(result.stderr)
     assert _helper_snapshot(pipeline_dir) == before, "Read-only status mutated project files"
     assert _helper_git_status(pipeline_dir) == git_before, "Read-only status changed git status"
     assert lock.read_bytes() == lock_before, "Read-only status mutated untouched lock file"
+    ran = runner.invoke(cli.cli, ["--quiet", "repro"])
+    refusal = _helper_registry_refusal(kind, depth, ran.stderr)
+    assert (ran.exit_code, ran.stdout) == (1, ""), ran.output
+    # Before it refuses, the run warns that data.txt differs from the hash its .pvt records
+    assert ran.stderr.endswith(f"\nError: {refusal}\n"), ran.stderr
+    deep_input_support.assert_no_generic_report(ran.stderr)
 
 
 # ---------------------------------------------------------------------------------------------

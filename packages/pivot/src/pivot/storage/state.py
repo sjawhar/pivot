@@ -1436,8 +1436,10 @@ class StateDB:
 
 
 def has_database(state_dir: pathlib.Path) -> bool:
-    """Whether ``state_dir`` holds a state database: the one a save without ``create`` writes."""
-    return (state_dir / "state.lmdb").exists()
+    """Whether ``state_dir`` holds a state database: the one a save without ``create`` writes.
+    False where this user cannot search the way to it, as no save or cache read can reach it
+    there (``Path.exists`` raises for that on Python 3.13; ``os.path.exists`` does not)."""
+    return os.path.exists(state_dir / "state.lmdb")
 
 
 def save_best_effort(

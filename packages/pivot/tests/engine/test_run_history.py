@@ -40,9 +40,7 @@ async def test_engine_writes_run_history(
 ) -> None:
     """Engine writes run history after execution."""
     cache_dir = tmp_path / "cache"
-    state_dir = tmp_path / "state"
     monkeypatch.setattr(config, "get_cache_dir", lambda: cache_dir)
-    monkeypatch.setattr(config, "get_state_dir", lambda: state_dir)
 
     collector = sinks.ResultCollectorSink()
     test_engine.add_sink(collector)
@@ -59,7 +57,7 @@ async def test_engine_writes_run_history(
 
     assert registered_stage in results
 
-    with state_mod.StateDB(state_dir) as state_db:
+    with state_mod.StateDB(config.locate_state_dir()) as state_db:
         runs = state_db.list_runs(limit=1)
 
     assert len(runs) >= 1
@@ -79,9 +77,7 @@ async def test_engine_run_history_contains_stage_records(
 ) -> None:
     """Engine run history contains records for executed stages."""
     cache_dir = tmp_path / "cache"
-    state_dir = tmp_path / "state"
     monkeypatch.setattr(config, "get_cache_dir", lambda: cache_dir)
-    monkeypatch.setattr(config, "get_state_dir", lambda: state_dir)
 
     collector = sinks.ResultCollectorSink()
     test_engine.add_sink(collector)
@@ -95,7 +91,7 @@ async def test_engine_run_history_contains_stage_records(
     )
     await test_engine.run(exit_on_completion=True)
 
-    with state_mod.StateDB(state_dir) as state_db:
+    with state_mod.StateDB(config.locate_state_dir()) as state_db:
         runs = state_db.list_runs(limit=1)
 
     assert len(runs) >= 1
@@ -118,9 +114,7 @@ async def test_engine_writes_run_cache_entry(
 ) -> None:
     """Engine writes run cache entries for successful stages."""
     cache_dir = tmp_path / "cache"
-    state_dir = tmp_path / "state"
     monkeypatch.setattr(config, "get_cache_dir", lambda: cache_dir)
-    monkeypatch.setattr(config, "get_state_dir", lambda: state_dir)
 
     # First run - executes the stage
     async with Engine(pipeline=test_pipeline) as engine1:

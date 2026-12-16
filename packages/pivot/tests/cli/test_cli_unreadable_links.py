@@ -188,7 +188,8 @@ def test_commit_refuses_an_unreadable_checkout_link(tmp_path: pathlib.Path) -> N
 
     assert "Failed 1 stage(s)" in output, output
     assert "Failed 2 stage(s)" in every, every
-    assert "unreadable deps" in every, every
+    refusal = f"Stage 'p/use': Unreadable deps: p/big (Cannot read symlink '{link}':"
+    assert "".join(refusal.split()) in "".join(every.split()), every
     assert {name: path.read_bytes() for name, path in locks.items()} == before
 
 

@@ -188,15 +188,16 @@ def _push_the_chain(
 ) -> None:
     """Another clone of the chain project runs it (``_SETUP_RUN``), and the remote is given what a
     push of that run sends, through the backend (``restores._push_chain_stage``): each stage's
-    objects, then its row. Every clone here logs to one stage log, so each clone's pipeline, and
-    each stage's run key, is the same."""
+    objects, then its row at the run key the run reported for it. Every clone here logs to one
+    stage log, so each clone's pipeline, and each stage's run key, is the same."""
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
         _chain_project(runner, root, tmp_path / "stage-runs.log", bucket, ())
-        _ok(runner.invoke(cli.cli, list(_SETUP_RUN), env=_env(tmp_path, bucket)))
+        ran = _ok(runner.invoke(cli.cli, [*_SETUP_RUN, "--jsonl"], env=_env(tmp_path, bucket)))
+    run_keys = helpers.run_keys(ran.stdout)
     remote = storage.S3Remote(bucket.remote.url)
     clone = restores._Clone(root, root / ".pivot" / "cache")
     for stage in shared._CHAIN:
-        restores._push_chain_stage(remote, clone, stage)
+        restores._push_chain_stage(remote, clone, stage, run_keys[stage])
 
 
 def _rows_on_remote(bucket: shared._Bucket) -> list[str]:
