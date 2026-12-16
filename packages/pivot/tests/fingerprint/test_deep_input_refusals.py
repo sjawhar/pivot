@@ -13,7 +13,7 @@ import pydantic
 import pytest
 from tests import deep_input_support, helpers, recursion_gc_support
 
-from pivot import cli, exceptions, fingerprint
+from pivot import cli, exceptions, fingerprint, registry
 from pivot.storage import state
 
 if TYPE_CHECKING:
@@ -226,9 +226,9 @@ def _helper_refusal(kind: str, depth: int) -> str:
 def _helper_chain_refusal(message: str, depth: int) -> str:
     """The exact refusal of `_CHAIN` at `depth`: each model whose own schema is too deep, from the
     outermost in, each reached through the fields of the models above it. Pydantic overflows the
-    stack at a model whose place depends on its release and the recursion limit, though not on the
-    caller's frames (``fingerprint._at_fixed_depth``), so the innermost model reported is read
-    from `message`; more than one must be."""
+    stack at a model whose place depends on its release, the recursion limit and the frames below
+    the walk (the same for every stage's computation, `fingerprint.at_fixed_depth`), so the
+    innermost model reported is read from `message`; more than one must be."""
     assert "Schema of 'Level" in message, f"Expected a model of the chain reported: {message!r}"
     innermost = int(message.rsplit("Schema of 'Level", 1)[-1].split("'", 1)[0])
     assert innermost < depth - 1, f"Expected each model too deep to be reported: {message!r}"
@@ -427,18 +427,11 @@ def test_pydantic_schema_nested_too_deep_refuses_stage_by_name(
     )
 
 
-def _helper_at_depth(frames: int, call: Callable[[], object]) -> object:
-    """``call()``, made ``frames`` frames deeper than this function's own caller makes it."""
-    return call() if frames == 0 else _helper_at_depth(frames - 1, call)
-
-
 def test_nested_model_chain_too_deep_for_schema_refuses_stage_by_name(
     same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A create_model chain deeper than model_json_schema can walk is refused by name: each model
-    whose own schema is too deep reports its depth. The models it names are the same whatever
-    stack the fingerprint is asked from, as the run's settle, a prediction's walk and `pivot
-    status` each ask from another."""
+    whose own schema is too deep reports its depth."""
     # Under uv.lock's pydantic 2.14.1, create_model chains fail around 65 models (40 in 2.14.4).
     depth = 100
     module = helpers.project_module(
@@ -446,17 +439,54 @@ def test_nested_model_chain_too_deep_for_schema_refuses_stage_by_name(
     )
     # create_model classes have no source file of their own, so is_user_code reads sys.modules.
     monkeypatch.setitem(sys.modules, module.__name__, module)
-    messages = list[str]()
-    for frames in (0, 300):
-        with pytest.raises(exceptions.StageDefinitionError) as caught:
-            _helper_at_depth(
-                frames, functools.partial(fingerprint.get_stage_fingerprint, _helper_func(module))
-            )
-        messages.append(str(caught.value))
-    message = messages[0]
+    with pytest.raises(exceptions.StageDefinitionError) as caught:
+        fingerprint.get_stage_fingerprint(_helper_func(module))
+    message = str(caught.value)
     assert message == _helper_chain_refusal(message, depth), message
-    assert messages[1] == message, "the chain's refusal named other models from a deeper stack"
     deep_input_support.assert_no_generic_report(message)
+
+
+def _helper_at_depth(frames: int, call: Callable[[], object]) -> object:
+    """``call()``, made ``frames`` frames deeper than this function's own caller makes it."""
+    return call() if frames == 0 else _helper_at_depth(frames - 1, call)
+
+
+@pytest.mark.parametrize(
+    ("kind", "depth", "expected"),
+    [
+        # pydantic's schema of the chain overflows at a model that the stack below it decides,
+        # and the refusal names each model from the outermost to that one
+        pytest.param("chain", 100, str, id="chain-refused"),
+        # The hint's walk fits the recursion limit from a fresh stack, not 600 frames deeper
+        pytest.param("hint", 500, registry.ComputedFingerprint, id="hint-accepted"),
+    ],
+)
+def test_a_stage_fingerprints_alike_from_any_caller_depth(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    depth: int,
+    expected: type,
+) -> None:
+    """`registry.compute_fingerprint` gives a stage the same fingerprint, or the same refusal,
+    whatever stack asks for it, as the run's settle, a prediction's walk and `pivot status` each
+    ask from another: each part whose depth ``RecursionError`` bounds is met at the same place."""
+    module = helpers.project_module(
+        same_stat_project, _helper_source(kind, depth), name=f"{kind}_stages"
+    )
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    info = helpers.registry_stage_info(_helper_func(module))
+
+    def outcome() -> object:
+        try:
+            return registry.compute_fingerprint("api/use", info, use_manifest_cache=False)
+        except exceptions.PivotError as error:
+            return str(error)
+
+    # 600 frames of the default recursion limit of 1000
+    shallow, deep = (_helper_at_depth(frames, outcome) for frames in (0, 600))
+    assert isinstance(shallow, expected), shallow
+    assert deep == shallow, "a deeper caller met a depth bound of the walk at another place"
 
 
 def test_schema_json_payload_nested_too_deep_refuses_stage_by_name(

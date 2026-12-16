@@ -54,6 +54,12 @@ A function whose source is nested too deep to hash refuses fingerprinting at the
 that holds it. Other loader fields, defaults and bound values are still checked, so their refusals
 are reported together. A refused walk is not kept as a cached manifest.
 
+Each stage's fingerprint is computed on a thread started for it (`registry.compute_fingerprint`,
+`fingerprint.at_fixed_depth`), in the caller's context and under its trace and profile functions.
+Python's recursion limit then bounds a source's parse, a type hint, a pydantic schema and every
+other nested part at the same place whatever stack asked: the run, each prediction and `pivot
+status` accept the same inputs and name the same refusals.
+
 Receiver-attribute analysis reads each Python method body reached through a wrapper chain,
 including cached methods, partialmethod targets and the function beneath a forwarding decorator.
 It stops at a `@fingerprint_by_name` mark.

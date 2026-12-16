@@ -664,10 +664,21 @@ class ComputedFingerprint(NamedTuple):
 def compute_fingerprint(
     stage_name: str, info: RegistryStageInfo, *, use_manifest_cache: bool = True
 ) -> ComputedFingerprint:
-    """Compute a stage's fingerprint (`ComputedFingerprint`), read from the whole manifest on a
-    manifest-cache hit or miss alike; wrap errors in one that names the stage once, first: a
-    refusal that starts with the stage's name is given without it
-    (`fingerprint.without_stage_prefix`)."""
+    """Compute a stage's fingerprint (`ComputedFingerprint`) on a thread of its own, so every
+    surface meets each depth bound of the walk at the same place (`fingerprint.at_fixed_depth`)."""
+    return fingerprint.at_fixed_depth(
+        functools.partial(
+            _compute_stage_fingerprint, stage_name, info, use_manifest_cache=use_manifest_cache
+        )
+    )
+
+
+def _compute_stage_fingerprint(
+    stage_name: str, info: RegistryStageInfo, *, use_manifest_cache: bool
+) -> ComputedFingerprint:
+    """`compute_fingerprint`, read from the whole manifest on a manifest-cache hit or miss alike;
+    wrap errors in one that names the stage once, first: a refusal that starts with the stage's
+    name is given without it (`fingerprint.without_stage_prefix`)."""
     try:
         with fingerprint.stage_fingerprint_scope(stage_name) as scope:
             no_fp = info["no_fingerprint"]
