@@ -1,14 +1,25 @@
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import inspect
 import pathlib
+import threading
 from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
 
 from pivot import exceptions, explain, loaded_source, reads, registry, run_history, skip, types
-from pivot.executor import worker
+from pivot import state_dir as state_dir_mod
 from pivot.remote import run_cache
-from pivot.storage import listing, lock
-from pivot.types import ArtifactIdentity, FileHashEntry, HashInfo, LockData, UnavailableReads
+from pivot.storage import listing, lock, stage_files, state
+from pivot.types import (
+    ArtifactIdentity,
+    FileHashEntry,
+    HashInfo,
+    LockData,
+    StageResult,
+    StageStatus,
+    UnavailableReads,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -16,7 +27,7 @@ if TYPE_CHECKING:
     import pygtrie
 
     from pivot import parameters
-    from pivot.storage import ownership, state, track
+    from pivot.storage import ownership, track
     from pivot.storage import store as store_mod
 
 
@@ -28,7 +39,7 @@ class StageCode(NamedTuple):
     """``ensure_fingerprint``'s, as ``worker.WorkerStageInfo.fingerprint`` sends it."""
     effective: dict[str, str]
     """``manifest`` with the marks of the user modules it uses that changed after pivot loaded
-    them or whose source pivot cannot read (``worker.source_marked_fingerprint``)."""
+    them or whose source pivot cannot read (``source_marked_fingerprint``)."""
     sources_token: str
     """The token of the loaded-source records the stage carries (``loaded_source.stage_records``)."""
     sources: dict[str, str] | None
@@ -61,7 +72,7 @@ def stage_code(
         if info["no_fingerprint"]
         else ()
     )
-    effective = worker.source_marked_fingerprint(
+    effective = source_marked_fingerprint(
         manifest,
         func=info["func"],
         outs=info["outs"],
@@ -72,6 +83,72 @@ def stage_code(
         sources=sources,
     )
     return StageCode(manifest, effective, token, sources, declared)
+
+
+def used_modules(
+    func: Callable[..., Any],
+    no_fingerprint: bool,
+    declared_code_files: tuple[str, ...],
+    manifest: dict[str, str],
+    project_root: pathlib.Path,
+) -> tuple[dict[str, str], set[str]]:
+    """The entries of ``manifest`` a source check reads, and the user modules the stage's code
+    is: a ``@no_fingerprint`` stage's declared files (its loaders' entries kept, the files that
+    no run read marked unreadable), else the module that defines ``func`` when pivot holds a
+    record of it or it lies in ``project_root``."""
+    if no_fingerprint:
+        files = set(declared_code_files)
+        # The body contributes only file hashes; code and owner entries belong to loaders.
+        # check_stage uses manifest_entries to parse their dependency/output prefixes.
+        loaders = {
+            key: value
+            for key, value in manifest.items()
+            if key.startswith(("dep:", "out:", "owner:"))
+        }
+        skip.mark_unreadable_source(loaders, loaded_source.modules_without_one_run(files))
+        return loaders, loaded_source.modules_from_files(files)
+    used = set[str]()
+    stage_func = inspect.unwrap(func)
+    stage_file = inspect.getsourcefile(stage_func)
+    if (
+        loaded_source.coordinator_record(stage_func.__module__) is not None
+        or isinstance(stage_file, str)
+        and pathlib.Path(stage_file).resolve().is_relative_to(project_root)
+    ):
+        used.add(stage_func.__module__)
+    return manifest, used
+
+
+def source_marked_fingerprint(  # noqa: PLR0913 - the parts of a stage its source check reads
+    manifest: dict[str, str],
+    *,
+    func: Callable[..., Any],
+    outs: list[types.ArtifactRef],
+    no_fingerprint: bool,
+    declared_code_files: tuple[str, ...],
+    project_root: pathlib.Path,
+    sources_token: str,
+    sources: dict[str, str] | None,
+) -> dict[str, str]:
+    """``manifest`` with the marks of the user modules the stage uses that changed after pivot
+    loaded them or whose source pivot cannot read (``loaded_source.check_stage`` against the
+    loaded-source records ``sources_token`` and ``sources``); ``manifest`` itself when none
+    does."""
+    outputs = {types.identity_key(out.identity) for out in outs}
+    checked_manifest, used = used_modules(
+        func, no_fingerprint, declared_code_files, manifest, project_root
+    )
+    edited, unreadable = loaded_source.check_stage(
+        checked_manifest, outputs, used, sources_token, sources
+    )
+    if not edited and not unreadable:
+        return manifest
+    effective = dict(manifest)
+    if edited:
+        skip.mark_edited_source(effective, edited)
+    if unreadable:
+        skip.mark_unreadable_source(effective, unreadable)
+    return effective
 
 
 class Prepared(NamedTuple):
@@ -162,7 +239,7 @@ def try_skip_via_run_cache(
     """Restore all cached outputs from the run-cache row ``entry``: the local one
     (``run_cache_row``) or one read from the remote (``executor.settle``). With ``restore``
     False, only check that every output can be restored, writing nothing to the workspace or
-    cache (``worker.restore_outputs_to_hashes``).
+    cache (``stage_files.restore_outputs_to_hashes``).
 
     No lock records the entry's outputs until one is written (never, under ``--no-commit``), so
     each restore records the ``*.pvt`` members it writes as the stage's (``claims``) first. An
@@ -176,10 +253,10 @@ def try_skip_via_run_cache(
     if output_hashes is None:
         return None
     restored_entries = list[FileHashEntry]()
-    restoration = worker.restore_outputs_to_hashes(
+    restoration = stage_files.restore_outputs_to_hashes(
         store,
         stage_outs,
-        {types.identity_from_key(key): info for key, info in output_hashes.items()},
+        stage_files.identity_hashes(output_hashes),
         state_db,
         state_dir=state_dir,
         restore=restore,
@@ -209,7 +286,7 @@ def restored_lock_data(
 ) -> LockData:
     """The lock a restore from a run-cache row writes: the stage's current fingerprint and the
     decision's ``params`` and dependency hashes, the row's output hashes, each sorted and keyed
-    by identity, its outputs' paths (``worker.lock_output_paths``), ``row_reads``, the objects
+    by identity, its outputs' paths (``stage_files.lock_output_paths``), ``row_reads``, the objects
     the row's run read by hash, when it read any, and the mapped stage of an instance, when it is
     one."""
     lock_data = LockData(
@@ -219,7 +296,7 @@ def restored_lock_data(
         output_hashes={
             types.identity_from_key(key): info for key, info in sorted(output_hashes.items())
         },
-        output_paths=worker.lock_output_paths(stage.outs, store, project_root),
+        output_paths=stage_files.lock_output_paths(stage.outs, store, project_root),
     )
     if row_reads:
         lock_data["reads"] = row_reads
@@ -356,14 +433,16 @@ class Observer:
     def unavailable_reads(self, lock_data: LockData) -> UnavailableReads | None:
         return reads.lock_unavailable(lock_data, self.store.cache_dir)
 
-    def outputs(self, stage: skip.DecisionStage, lock_data: LockData) -> skip.OutputRestoreResult:
+    def outputs(
+        self, stage: skip.DecisionStage, lock_data: LockData
+    ) -> stage_files.OutputRestoreResult:
         listing_lock = (
             _current_stage_lock(stage.name, self.state_dir)
             if "older_format" not in lock_data
             and any(types.is_dir_hash(record) for record in lock_data["output_hashes"].values())
             else None
         )
-        return worker.restore_outputs_to_hashes(
+        return stage_files.restore_outputs_to_hashes(
             self.store,
             stage.outs,
             lock_data["output_hashes"],
@@ -563,7 +642,7 @@ def failed_decision(
         waits_on=[],
         explanation=types.StageExplanation(
             stage_name=stage_name,
-            will_run=True,
+            will_run=skip.will_run(outcome),
             is_forced=False,
             reason=reason,
             code_changes=[],
@@ -582,9 +661,58 @@ def failed_decision(
     )
 
 
+def failed_result(decision: skip.Decision) -> StageResult:
+    """The result of a stage that fails with ``decision`` (``failed_decision``, or ``decide``'s
+    cannot_run): FAILED with its reason, outcome and run key. Its caller logs the one line that
+    names the stage and why, so the console prints no second copy (``display_reason``)."""
+    return StageResult(
+        status=StageStatus.FAILED,
+        reason=decision.reason,
+        display_reason="",
+        outcome=decision.outcome,
+        run_key=decision.run_key,
+        input_hash=None,
+        output_lines=[],
+    )
+
+
+class StateDBs:
+    """The state database of each state directory a run's settles, a walk's steps or a commit
+    read, opened once and shared, each reading in transactions of its own: read-only, where a
+    directory with no database yet is opened by the first step that finds one there, or, for a
+    commit (``writes``), opened to write, made where there is none."""
+
+    def __init__(self, *, writes: bool = False) -> None:
+        self._writes: bool = writes
+        self._lock: threading.Lock = threading.Lock()
+        self._opened: contextlib.ExitStack = contextlib.ExitStack()
+        self._dbs: dict[pathlib.Path, state.StateDB] = {}
+
+    def get(self, state_dir: pathlib.Path) -> state.StateDB | None:
+        """``state_dir``'s database; None, read-only, where there is none to read."""
+        with self._lock:
+            if state_dir not in self._dbs:
+                db = self._opened.enter_context(
+                    state.StateDB(state_dir)
+                    if self._writes
+                    else state.open_readonly(state_dir, create=False)
+                )
+                if db is None:
+                    return None
+                self._dbs[state_dir] = db
+            return self._dbs[state_dir]
+
+    def close(self) -> None:
+        """Close every database this opened; every step that read one has ended."""
+        with self._lock:
+            self._dbs.clear()
+            self._opened.close()
+
+
 class Step:
     """One stage's step, which the run's settle, the prediction walk and ``pivot commit`` share:
-    it prepares the stage (``prepare``), reads its lock, builds the observer and decides it
+    it makes the stage's state directory or tells why it cannot be made (``make_state_dir``),
+    prepares the stage (``prepare``), reads its lock, builds the observer and decides it
     (``decide``), and names any error inside it the stage's (``run``). Only what the caller does
     with a decision differs.
     The worker still hashes the disk for its lock, which must record the bytes the stage read."""
@@ -597,14 +725,12 @@ class Step:
         state_dir: pathlib.Path,
         project_root: pathlib.Path,
         force: bool,
-        on_decided: Callable[[skip.Decision | None], None] | None = None,
     ) -> None:
         self.name: str = name
         self.store: store_mod.WorkspaceStore = store
         self.state_dir: pathlib.Path = state_dir
         self.project_root: pathlib.Path = project_root
         self.force: bool = force
-        self.on_decided: Callable[[skip.Decision | None], None] | None = on_decided
         self.decision: skip.Decision | None = None
         """The decision the step made last, None before one returns."""
         self.file_hash_entries: list[FileHashEntry] = []
@@ -621,16 +747,23 @@ class Step:
             return failed(failed_decision(self.name, error, self.decision), error)
 
     def tell(self, decision: skip.Decision | None) -> None:
-        """Keep ``decision`` as the step's last, and tell ``on_decided``; None as a decision
-        starts, so an error in it comes after none."""
+        """Keep ``decision`` as the step's last; None as a decision starts, so an error in it
+        comes after none."""
         self.decision = decision
-        if self.on_decided is not None:
-            self.on_decided(decision)
 
     def read_lock(self) -> tuple[lock.StageLock, LockData | None]:
         """The stage's lock and what it records, None for a stage that has not run."""
         stage_lock = lock.StageLock(self.name, lock.get_stages_dir(self.state_dir))
         return stage_lock, stage_lock.read(cache_dir=self.store.cache_dir)
+
+    def make_state_dir(self, *, writes: bool) -> None:
+        """Make the stage's state directory, where its lock and records go
+        (``state_dir.make_state_dir``); without ``writes``, raise the error making it meets, as
+        reads tell (``state_dir.make_problem``)."""
+        if writes:
+            state_dir_mod.make_state_dir(self.state_dir)
+        elif (problem := state_dir_mod.make_problem(self.state_dir)) is not None:
+            raise problem
 
     def decide(  # noqa: PLR0913 - the observer's sources beside the decision's own inputs
         self,
@@ -638,7 +771,6 @@ class Step:
         state_db: state.StateDB | None,
         *,
         waits_on: Sequence[str] = (),
-        lock_read: Callable[[], tuple[lock.StageLock, LockData | None]] | None = None,
         known: Mapping[ArtifactIdentity, HashInfo] | None = None,
         lock_known: Mapping[ArtifactIdentity, HashInfo | None] | None = None,
         unreadable_listings: Mapping[ArtifactIdentity, str] | None = None,
@@ -648,12 +780,19 @@ class Step:
         restored: explain.RestoredTracked | None = None,
         remote: RemoteRead | None = None,
     ) -> Decided:
-        """Read the stage's lock (``read_lock``, else ``lock_read``), observe the workspace
-        through ``state_db`` and decide the stage on them (``skip.decide``), dependencies taking
-        ``known``'s hashes before the disk's. ``on_decided`` is told None first and the decision
-        once it returns."""
+        """Read the stage's lock (``read_lock``), observe the workspace through ``state_db`` and
+        decide the stage on them (``skip.decide``), dependencies taking ``known``'s hashes before
+        the disk's. A stage that waits on producers decides with no lock where its lock cannot
+        be read: a run reads that lock when it settles the stage, once those producers are
+        current. The step keeps None as its decision first and the decision once it returns."""
         self.tell(None)
-        stage_lock, lock_data = self.read_lock() if lock_read is None else lock_read()
+        try:
+            stage_lock, lock_data = self.read_lock()
+        except Exception:  # noqa: BLE001 - any error reading the lock, which the run meets later
+            if not waits_on:
+                raise
+            stage_lock = lock.StageLock(self.name, lock.get_stages_dir(self.state_dir))
+            lock_data = None
         entries = list[FileHashEntry]()
         hashed_dirs = dict[str, listing.HashedDirectory]()
         observer = Observer(

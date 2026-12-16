@@ -76,6 +76,14 @@ with Pipeline("reload") as pipeline:
 """
 
 
+_CLOSE_A_CYCLE = """
+keep_out = pipeline.get_stage("reload/keep")["outs"][0]
+change_out = pipeline.get_stage("reload/change")["outs"][0]
+pipeline.get_stage("reload/keep")["deps"]["loop"] = change_out
+pipeline.get_stage("reload/change")["deps"]["loop"] = keep_out
+"""
+
+
 class _Recorder:
     """Sink that records every output event; tests wait on predicates over what it saw."""
 
@@ -1157,6 +1165,11 @@ async def test_run_requested_during_startup_snapshot_is_refused_at_once(
     [
         pytest.param("def broken(:\n", "Failed to load", id="syntax-error"),
         pytest.param("value = 1\n", "No pipeline found during reload", id="no-pipeline-variable"),
+        pytest.param(
+            _helper_pipeline_source("-v1", third="removed") + _CLOSE_A_CYCLE,
+            "Circular dependency detected",
+            id="cycle",
+        ),
     ],
 )
 async def test_broken_pipeline_edit_runs_nothing_until_fixed(

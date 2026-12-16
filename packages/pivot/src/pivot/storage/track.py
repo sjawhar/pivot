@@ -364,7 +364,7 @@ def present_kind(path: pathlib.Path) -> Literal["file", "directory"] | None:
 UNREADABLE_ERRORS = (OSError, exceptions.UnreadableLinkError)
 """What a read of a path that is there raises where it cannot be read, once ``FileNotFoundError``
 (nothing is there) is caught first: a dependency is then unreadable
-(``worker.hash_dependencies``), and a tracked path is left to the stages that read it
+(``stage_files.hash_dependencies``), and a tracked path is left to the stages that read it
 (``hash_tracked``)."""
 
 
@@ -384,7 +384,7 @@ def hash_tracked(
         FileNotFoundError: ``path`` is missing, or went while it was hashed.
         OSError, exceptions.UnreadableLinkError: ``UNREADABLE_ERRORS``: ``path``, or a member of
             it, cannot be read, which makes a stage that reads it ``cannot_run``
-            (``worker.hash_dependencies``) and nothing else.
+            (``stage_files.hash_dependencies``) and nothing else.
     """
     kind = present_kind(path)
     if kind is None:

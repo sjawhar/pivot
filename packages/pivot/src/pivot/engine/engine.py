@@ -132,6 +132,7 @@ class _RunState(Enum):
 class _PendingStage(NamedTuple):
     stage_name: str
     call: executor_core.StageCall
+    decision: skip.Decision  # the decision that sent the stage to the worker
 
 
 @dataclass(slots=True)
@@ -276,7 +277,7 @@ class _RunScope:
         default_factory=dict[pathlib.Path, state_mod.StateDB]
     )
     # The read-only StateDB of each state directory the settles read, opened once for the run
-    read_dbs: settle.ReadStateDBs = field(default_factory=settle.ReadStateDBs)
+    read_dbs: decision_inputs.StateDBs = field(default_factory=decision_inputs.StateDBs)
     # Each finished stage's decided result, which the settles of the stages that read its outputs
     # take their dependency hashes from (``decided_results``)
     producers: decision_inputs.Producers | None = None
@@ -358,11 +359,12 @@ class _RunRecord:
 
 def _file_identity(path: pathlib.Path) -> tuple[int, int, int] | None:
     """``path``'s (inode, mtime, size), or None when it cannot be stat'ed: absent, or under a
-    directory this user cannot search, a file in a directory's place or a symbolic link loop.
-    The stage whose lock it is fails on its own read of it."""
+    directory this user cannot search, a file in a directory's place, a symbolic link loop, or
+    a path holding a NUL byte (``ValueError``). The stage whose lock it is fails on its own read
+    of it."""
     try:
         info = path.stat()
-    except OSError:
+    except (OSError, ValueError):
         return None
     return (info.st_ino, info.st_mtime_ns, info.st_size)
 
@@ -863,16 +865,12 @@ class Engine:
     _first_submission_workers: int
     # The running run's settle tasks (``_settle_and_dispatch``): the stages still settling, an
     # event a settle task sets once it has announced a stage it dispatched and once it ends
-    # (``_notify_progress``; the main loop renews it), the artifact locks each stage sent to a
-    # worker holds until it ends, and each stage's latest decision, which a failure after that
-    # decision keeps (``_fail_stage``, ``_collect``), the start of the settle's next decision
-    # drops, and the stage's completion drops. The settle's thread records and drops the
-    # decision (``settle_stage``'s ``on_decided``) with one atomic item assignment or pop, and
-    # the event loop reads it only after that thread's call has returned or raised.
+    # (``_notify_progress``; the main loop renews it), and the artifact locks each stage sent to
+    # a worker holds until it ends. A worker's failure keeps the decision that sent the stage to
+    # it (``_PendingStage.decision``).
     _settling: set[str]
     _settled: anyio.Event
     _held_artifact_locks: dict[str, artifact_lock.LockHandle]
-    _decisions: dict[str, skip.Decision]
     # The state directory and the file hashes each stage's settle read that its result does not
     # carry (``settle.Settled.file_hash_entries``): a stage sent to run has its worker match them
     # first (``worker.WorkerStageInfo.known_file_hashes``), the stage's completion saves them
@@ -1046,7 +1044,6 @@ class Engine:
         self._settling = set[str]()
         self._settled = anyio.Event()
         self._held_artifact_locks = dict[str, artifact_lock.LockHandle]()
-        self._decisions = dict[str, skip.Decision]()
         self._unsaved_file_hashes = dict[str, tuple[pathlib.Path, list[types.FileHashEntry]]]()
         self._wake = None
         self._pool_lock = anyio.Lock()
@@ -2388,7 +2385,7 @@ class Engine:
         pickle_trials: executor_core.PickleTrials = {}
         # Per-stage StateDB cache: routes deferred writes to correct database
         state_dbs = dict[pathlib.Path, state_mod.StateDB]()
-        read_dbs = settle.ReadStateDBs()
+        read_dbs = decision_inputs.StateDBs()
 
         # The lock and listing files as they stand before this run, so the run names each one
         # it writes that git ignores, whatever path wrote it (a run, a run-cache restore).
@@ -2420,7 +2417,6 @@ class Engine:
         # stopped, and no start of the pool was refused
         self._settling.clear()
         self._held_artifact_locks.clear()
-        self._decisions.clear()
         self._unsaved_file_hashes.clear()
         self._wake = None
         self._start_again = False
@@ -2873,7 +2869,6 @@ class Engine:
                 await self._set_stage_state(stage_name, StageExecutionState.PREPARING)
                 stage_info = self._get_stage(stage_name)
                 state_dir = registry.get_stage_state_dir(stage_info, scope.state_dir)
-                state_dir_mod.make_state_dir(state_dir)
                 request = settle.SettleRequest(
                     prepare=functools.partial(
                         _prepare_one_at_a_time,
@@ -2945,7 +2940,6 @@ class Engine:
                         remote_unreachable=self._remote_unreachable,
                         producers=scope.decided_results(),
                         on_lock_status=self._lock_waiter(stage_name),
-                        on_decided=functools.partial(self._note_decision, stage_name),
                         read_dbs=scope.read_dbs,
                         stop=self._settle_stop,
                     ),
@@ -2986,21 +2980,15 @@ class Engine:
                 await anyio.lowlevel.checkpoint_if_cancelled()
                 if self._submitted(stage_name):
                     raise
-                await self._fail_stage(stage_name, exc, scope)
+                await self._fail_stage(
+                    stage_name, exc, scope, None if settled is None else settled.decision
+                )
         finally:
             if settled is not None and settled.held is not None and not self._submitted(stage_name):
                 settled.held.release()
             self._settling.discard(stage_name)
             self._notify_progress()
         await self._start_ready_stages(scope)
-
-    def _note_decision(self, stage_name: str, decision: skip.Decision | None) -> None:
-        """``settle_stage``'s ``on_decided`` for ``stage_name``: keep its decision, or drop the
-        one kept as the settle starts its next decision (None)."""
-        if decision is None:
-            self._decisions.pop(stage_name, None)
-        else:
-            self._decisions[stage_name] = decision
 
     def _save_unsaved_file_hashes(self) -> None:
         """Save, best-effort, the file hashes settles read that no completion of their stage
@@ -3015,31 +3003,22 @@ class Engine:
         the stage."""
         return any(pending.stage_name == stage_name for pending in self._futures.values())
 
-    async def _fail_stage(self, stage_name: str, error: Exception, scope: _RunScope) -> None:
-        """Fail ``stage_name``, which has no result yet, for an error of its settle or of its
-        result's path: FAILED, with the error's text as its reason (``exceptions.describe_error``),
-        the one the line naming the stage gives, and the outcome and run key of the stage's
-        latest decision (``_decisions``). An error before any decision gives ``cannot_run`` and
-        no run key, as every prediction names such an error. The result takes the path every
-        result takes, and fail-fast follows it. One line names the stage and why; --verbose shows
-        the traceback."""
-        message = exceptions.describe_error(error)
-        _logger.error("Stage %s failed: %s", stage_name, message)
+    async def _fail_stage(
+        self, stage_name: str, error: Exception, scope: _RunScope, after: skip.Decision | None
+    ) -> None:
+        """Fail ``stage_name``, which has no result yet, for an error of its settle's task or of
+        its result's path, as its step's error rule fails it (``decision_inputs.failed_decision``,
+        ``after`` its last decision, None before any): FAILED, with the error's text as its
+        reason. The result takes the path every result takes, and fail-fast follows it. One
+        line names the stage and why; --verbose shows the traceback."""
+        decision = decision_inputs.failed_decision(stage_name, error, after)
+        _logger.error("Stage %s failed: %s", stage_name, decision.reason)
         _logger.debug("Traceback of stage %s's failure", stage_name, exc_info=error)
         if stage_name in scope.results:
             return
-        decision = self._decisions.get(stage_name)
         await self._complete_stage(
             stage_name,
-            StageResult(
-                status=StageStatus.FAILED,
-                reason=message,
-                display_reason="",
-                outcome="cannot_run" if decision is None else decision.outcome,
-                run_key=None if decision is None else decision.run_key,
-                input_hash=None,
-                output_lines=[],
-            ),
+            decision_inputs.failed_result(decision),
             scope.start_times.get(stage_name, time.perf_counter()),
             scope,
             on_lock=False,
@@ -3114,7 +3093,7 @@ class Engine:
             pool.output_queue(),
             prestart_target=prestart_target,
         )
-        self._futures[future] = _PendingStage(stage_name, call)
+        self._futures[future] = _PendingStage(stage_name, call, settled.decision)
         if settled.held is not None:
             self._held_artifact_locks[stage_name] = settled.held
         pool.keep_consumers_warm(stage_name, direct_consumers)
@@ -3231,23 +3210,15 @@ class Engine:
             # logged as a stage failure.
             await anyio.lowlevel.checkpoint_if_cancelled()
             error = pending.call.refusal_for(e)
-            # One line names the stage and why; --verbose shows the traceback. The reason
-            # records the selected error, and the console prints no second copy under the stage
-            # line.
-            _logger.error("Stage %s failed: %s", stage_name, exceptions.describe_error(error))
+            # One line names the stage and why, with the error's type; --verbose shows the
+            # traceback. The result keeps the error's own words, and its empty display reason
+            # keeps the console from printing a second copy.
+            decision = decision_inputs.failed_decision(stage_name, error, pending.decision)
+            _logger.error("Stage %s failed: %s", stage_name, decision.reason)
             _logger.debug("Traceback of stage %s's failure", stage_name, exc_info=True)
             if self._worker_pool is not None:
                 self._worker_pool.mark_workers_unverified()
-            result = StageResult(
-                display_reason="",
-                status=StageStatus.FAILED,
-                reason=str(error),
-                input_hash=None,
-                output_lines=[],
-            )
-            if (decision := self._decisions.get(stage_name)) is not None:
-                result["outcome"] = decision.outcome
-                result["run_key"] = decision.run_key
+            result = decision_inputs.failed_result(decision._replace(reason=str(error)))
         else:
             if "user_code_files" in result and self._worker_pool is not None:
                 self._worker_pool.record_user_code_files(result["user_code_files"])
@@ -3269,7 +3240,7 @@ class Engine:
             await self._complete_stage(stage_name, result, start_time, scope, on_lock=False)
         except Exception as exc:
             await anyio.lowlevel.checkpoint_if_cancelled()
-            await self._fail_stage(stage_name, exc, scope)
+            await self._fail_stage(stage_name, exc, scope, pending.decision)
 
     async def _complete_stage(
         self,
@@ -3370,27 +3341,22 @@ class Engine:
         await self._set_stage_state(name, StageExecutionState.PREPARING)
         reason: str | None = None
         added = list[str]()
-        try:
-            keys = map_run.keys.get(source)
-            if keys is None:
-                keys = await anyio.to_thread.run_sync(_read_map_keys, source, map_run)
-                map_run.keys[source] = keys
-        except OSError as exc:
-            reason = expansion.lookup_refusal_reason(source.producer, exc)
-        except exceptions.PivotError as exc:
-            reason = expansion.refusal_reason(source, exc)
+        reached = await anyio.to_thread.run_sync(
+            functools.partial(
+                expansion.plan_reached,
+                template,
+                functools.partial(_read_map_keys, source, map_run),
+                keys_by_source=map_run.keys,
+                checks=map_run.checks,
+            )
+        )
+        if isinstance(reached.planned, str):
+            reason = reached.planned
         else:
             try:
-                planned = await anyio.to_thread.run_sync(
-                    expansion.plan_instances, template, keys, map_run.checks
-                )
-                if isinstance(planned, str):
-                    reason = planned
-                else:
-                    # Adding instances waits for a thread reading the registry, as a run start
-                    # does
-                    await self._wait_for_registry_readers()
-                    added = pipeline.expand_template(name, planned)
+                # Adding instances waits for a thread reading the registry, as a run start does
+                await self._wait_for_registry_readers()
+                added = pipeline.expand_template(name, reached.planned)
             except exceptions.PivotError as exc:
                 reason = expansion.refusal_reason(source, exc)
         if reason is not None:
@@ -3675,7 +3641,6 @@ class Engine:
         held = self._held_artifact_locks.pop(stage_name, None)
         if held is not None:
             held.release()
-        self._decisions.pop(stage_name, None)
         # Stop keeping this stage's consumer workers warm; from here they are ordinary idle
         # workers that the consumers reuse or the idle timeout reclaims.
         if self._worker_pool is not None:
@@ -4440,15 +4405,15 @@ class Engine:
         """Reload configuration and re-import the pipeline definition.
 
         Returns the old pipeline's stages if reload succeeded, or the error message if the
-        pipeline is invalid: configuration is refused, it fails to load, one of its stages fails
-        to fingerprint, or ``params.yaml`` fails its checks against it. On refusal the last loaded
-        pipeline stays loaded but is marked invalid, so nothing runs until a good reload. The new
-        fingerprints stay cached for the reload event's diff. The caller should emit the reload
-        event using the returned stages.
+        pipeline is invalid: configuration is refused, it fails to load, its stage graph holds a
+        cycle, one of its stages fails to fingerprint, or ``params.yaml`` fails its checks against
+        it. On refusal the last loaded pipeline stays loaded but is marked invalid, so nothing runs
+        until a good reload. The new fingerprints stay cached for the reload event's diff. The
+        caller should emit the reload event using the returned stages.
 
-        Config reads, then the import, fingerprints and ``params.yaml`` checks run in daemon
-        threads, so the RPC server keeps answering and an exit never waits for a read or import
-        that hangs; the pipeline swap happens here, on the event loop.
+        Config reads, then the import, the cycle check, fingerprints and ``params.yaml`` checks
+        run in daemon threads, so the RPC server keeps answering and an exit never waits for a
+        read or import that hangs; the pipeline swap happens here, on the event loop.
         """
         old_pipeline = self._pipeline
         old_stages = old_pipeline.snapshot() if old_pipeline else {}
@@ -4497,7 +4462,8 @@ class Engine:
     def _load_pipeline(
         self, root: pathlib.Path
     ) -> tuple[registry.PipelineLike | None, list[str], set[str]]:
-        """Re-import the project's pipeline, fingerprint every stage and check ``params.yaml``.
+        """Re-import the project's pipeline, check its stage graph for a cycle, fingerprint every
+        stage and check ``params.yaml``.
 
         Runs in a daemon thread. All of a reload's ``sys.modules`` changes happen in this one
         call, on one thread: discovery's import session drops the project modules the previous
@@ -4505,7 +4471,8 @@ class Engine:
         target (``_pipeline_files``) is loaded again beside the discovered one and included, so
         the session keeps the stages it was given to run. Returns the new pipeline, or None if
         the project defines none, the errors that make it invalid, and the stages and mapped
-        stages the named files hold now.
+        stages the named files hold now. A cycle is the reload's error here, as a syntax error
+        is: the session waits for a fix, where a cycle at its start (``start.plan``) ends it.
         """
         from pivot import discovery
 
@@ -4533,6 +4500,17 @@ class Engine:
                     errors.append(
                         display.compose("{path}: {error}", path=path, error=display.text_of(exc))
                     )
+        graph_stages = {
+            **{name: new_pipeline.get_stage(name) for name in new_pipeline.list_stages()},
+            **{
+                name: new_pipeline.get_template(name)["info"]
+                for name in new_pipeline.list_templates()
+            },
+        }
+        try:
+            engine_graph.build_graph(graph_stages)
+        except exceptions.CyclicGraphError as exc:
+            errors.append(display.text_of(exc))
         with fingerprint.fingerprint_pass():
             for stage_name in new_pipeline.list_stages():
                 try:

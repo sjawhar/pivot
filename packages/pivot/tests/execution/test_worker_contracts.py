@@ -1268,14 +1268,13 @@ def test_missing_and_unreadable_dependencies_are_named(
 @pytest.mark.parametrize(
     ("change", "reason"),
     [
-        pytest.param("removed", "missing deps: raw", id="input-removed"),
+        pytest.param("removed", "Missing deps: raw", id="input-removed"),
         pytest.param(
             "unreadable",
-            "unreadable deps: raw",
+            "Unreadable deps: raw",
             id="input-unreadable",
             marks=pytest.mark.skipif(os.geteuid() == 0, reason="root ignores mode 000"),
         ),
-        pytest.param("params", "Invalid params.yaml:", id="params-invalid"),
     ],
 )
 def test_an_input_changed_after_the_decision_fails_the_run_with_the_decisions_outcome(
@@ -1286,21 +1285,20 @@ def test_an_input_changed_after_the_decision_fails_the_run_with_the_decisions_ou
     reason: str,
 ) -> None:
     """The coordinator decides the stage `run` with its run key. Before the worker runs it, its
-    input is removed or made unreadable, or the params it gets no longer validate. The worker
-    fails the stage with a reason that names that input, and the result keeps the decision's
-    outcome and run key: the worker decides nothing."""
+    input is removed or made unreadable. The worker fails the stage with a reason that names
+    that input, worded as the decision words it, and the result keeps the decision's outcome
+    and run key: the worker decides nothing."""
     info = helpers.worker_stage_info(_describe_factor, project, worker_env)
     info["params"] = _FactorParams()
     info["params_arg_name"] = "params"
     raw = project / "raw.txt"
 
     def between(run_info: worker.WorkerStageInfo) -> None:
+        del run_info
         if change == "removed":
             raw.unlink()
-        elif change == "unreadable":
-            raw.chmod(0)
         else:
-            run_info["overrides"] = {helpers.WORKER_STAGE: {"factor": "many"}}
+            raw.chmod(0)
 
     try:
         result, settled = helpers.settle_and_execute(

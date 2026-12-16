@@ -576,7 +576,7 @@ def test_file_hash_keeps_unreadable_for_live_wrapped_untrusted_loader_after_prun
         if "loaded_sources" in worker_info:
             del worker_info["loaded_sources"]
 
-        checked_manifest, _used = worker._used_modules(
+        checked_manifest, _used = decision_inputs.used_modules(
             worker_info["func"],
             worker_info["no_fingerprint"],
             worker_info["declared_code_files"],

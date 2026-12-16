@@ -159,11 +159,11 @@ def _expand_mapped_targets(
     transfer that follows counts (``transfer.pull``'s ``prefetched``).
 
     With ``remote`` (`pivot pull --remote-run-cache`), the run-cache walk on it decides whether
-    each producer is current (``cli_helpers.expand_mapped_stages_walked``, ``jobs`` requests at
-    once, the pull's limit), also with no targets, so every instance is walked. The expansion
-    after a fetch keeps what that walk settled (``WalkResult.settled``): it reads again no row
-    the first walk found, and decides again each stage a missing listing left stale. The walk is
-    returned third (None without ``remote``).
+    each producer is current (``cli_helpers.expand_mapped_stages``, ``jobs`` requests at once,
+    the pull's limit), also with no targets, so every instance is walked. The expansion after a
+    fetch keeps what that walk settled (``WalkResult.settled``): it reads again no row the first
+    walk found, and decides again each stage a missing listing left stale. The walk is returned
+    third (None without ``remote``).
 
     Raises:
         click.ClickException: A target names a mapped stage that is not expanded, saying why;
@@ -172,11 +172,8 @@ def _expand_mapped_targets(
     """
     if pipeline is None or (not targets and remote is None):
         return targets, frozenset(), None
-    walked: WalkResult | None = None
-    if remote is None:
-        result, _ = cli_helpers.expand_mapped_stages(pullable=True)
-    else:
-        result, walked = cli_helpers.expand_mapped_stages_walked(remote, jobs=jobs, pullable=True)
+    result, expanded_walk = cli_helpers.expand_mapped_stages(remote, jobs=jobs, pullable=True)
+    walked = None if remote is None else expanded_walk
     if not targets:
         return targets, frozenset(), walked
     mapped = _mapped_targets(targets, pipeline)
@@ -191,13 +188,14 @@ def _expand_mapped_targets(
     downloaded = frozenset[str]()
     if records and fetch_listings is not None:
         fetched, downloaded, errors = fetch_listings(records)
-        if remote is None:
-            result, _ = cli_helpers.expand_mapped_stages(fetched=fetched, pullable=True)
-        else:
-            assert walked is not None, "the first expansion walked the remote"
-            result, walked = cli_helpers.expand_mapped_stages_walked(
-                remote, fetched=fetched, known=walked.settled(), jobs=jobs, pullable=True
-            )
+        result, expanded_walk = cli_helpers.expand_mapped_stages(
+            remote,
+            fetched=fetched,
+            known=None if walked is None else walked.settled(),
+            jobs=jobs,
+            pullable=True,
+        )
+        walked = None if remote is None else expanded_walk
         unfetched = sorted(name for name in needed if name in result["listings"])
         if unfetched:
             cli_helpers.print_transfer_errors(errors)
@@ -316,17 +314,15 @@ def _walk_unlocked(  # noqa: PLR0913 - the targets, the remote, the walk so far,
         remote,
         stage_dag=stage_dag,
         force=False,
-        allow_missing=False,
         known=walked,
         jobs=jobs,
     )
     for miss in result.misses.values():
         if miss.kind == "unreachable":
             raise click.ClickException(miss.detail)
-    explained = status_mod.get_pipeline_explanations(
-        unlocked, False, all_stages, pipeline, graph=graph, remote=remote, walked=result
+    return _Unlocked(
+        unlocked, result, {name: result.explanations[name].copy() for name in unlocked}
     )
-    return _Unlocked(unlocked, result, {exp["stage_name"]: exp for exp in explained})
 
 
 def _not_fetched(stage: str, explanation: StageExplanation) -> str:

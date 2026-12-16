@@ -7,7 +7,7 @@ import pytest
 
 from pivot import decision_inputs, run_history, skip, types
 from pivot.executor import worker
-from pivot.storage import cache, listing, lock, ownership, state
+from pivot.storage import cache, listing, lock, ownership, stage_files, state
 from pivot.storage import store as store_mod
 from pivot.types import DepEntry, DirHash, FileHash, LockData
 from tests import helpers
@@ -61,8 +61,8 @@ def _restore(
     outs: list[types.ArtifactRef],
     hashes: dict[types.ArtifactIdentity, HashInfo],
     state_db: state.StateDB,
-) -> skip.OutputRestoreResult:
-    return worker.restore_outputs_to_hashes(store, outs, hashes, state_db, report_changes=True)
+) -> stage_files.OutputRestoreResult:
+    return stage_files.restore_outputs_to_hashes(store, outs, hashes, state_db, report_changes=True)
 
 
 def _cached_output(
@@ -85,7 +85,7 @@ def test_restore_reports_matching_outputs_available_without_writing(
 
     result = _restore(store, [ref], {ref.identity: file_hash}, state_db)
 
-    assert result == skip.OutputRestoreResult(
+    assert result == stage_files.OutputRestoreResult(
         available=True,
         outputs_restored=False,
         unavailable=[],
@@ -103,7 +103,7 @@ def test_restore_verifies_directory_output(project: pathlib.Path, state_db: stat
 
     result = _restore(store, [ref], {ref.identity: output_hash}, state_db)
 
-    assert result == skip.OutputRestoreResult(
+    assert result == stage_files.OutputRestoreResult(
         available=True,
         outputs_restored=False,
         unavailable=[],
@@ -139,7 +139,7 @@ def test_restore_uses_committed_listing_when_its_cache_object_is_missing(
     cache.remove_output(directory)
 
     assert store.cached_listing(record) is None
-    result = worker.restore_outputs_to_hashes(
+    result = stage_files.restore_outputs_to_hashes(
         store,
         [ref],
         {ref.identity: record},
@@ -148,7 +148,7 @@ def test_restore_uses_committed_listing_when_its_cache_object_is_missing(
         report_changes=True,
     )
 
-    assert result == skip.OutputRestoreResult(
+    assert result == stage_files.OutputRestoreResult(
         available=True,
         outputs_restored=True,
         unavailable=[],
@@ -168,7 +168,7 @@ def test_restore_brings_back_deleted_output_from_cache(
 
     result = _restore(store, [ref], {ref.identity: file_hash}, state_db)
 
-    assert result == skip.OutputRestoreResult(
+    assert result == stage_files.OutputRestoreResult(
         available=True,
         outputs_restored=True,
         unavailable=[],
@@ -188,7 +188,7 @@ def test_restore_reports_output_without_recorded_hash_unavailable(
 
     result = _restore(store, [unrecorded, recorded], {recorded.identity: file_hash}, state_db)
 
-    assert result == skip.OutputRestoreResult(
+    assert result == stage_files.OutputRestoreResult(
         available=False,
         outputs_restored=False,
         unavailable=[unrecorded],
@@ -211,7 +211,7 @@ def test_restore_reports_output_missing_from_cache_unavailable(
         store, [ref], {ref.identity: FileHash(hash=file_hash, isexec=False)}, state_db
     )
 
-    assert result == skip.OutputRestoreResult(
+    assert result == stage_files.OutputRestoreResult(
         available=False,
         outputs_restored=False,
         unavailable=[ref],
@@ -236,7 +236,7 @@ def test_restore_reports_failed_restore_unavailable(
 
     result = _restore(store, [ref], {ref.identity: file_hash}, state_db)
 
-    assert result == skip.OutputRestoreResult(
+    assert result == stage_files.OutputRestoreResult(
         available=False,
         outputs_restored=False,
         unavailable=[ref],
@@ -270,19 +270,19 @@ def test_check_lists_every_unavailable_output_and_writes_nothing(
         uncached.identity: uncached_hash,
     }
 
-    checked = worker.restore_outputs_to_hashes(
+    checked = stage_files.restore_outputs_to_hashes(
         store, outs, hashes, state_db, restore=False, report_changes=True
     )
     restored = _restore(store, outs, hashes, state_db)
 
-    assert checked == skip.OutputRestoreResult(
+    assert checked == stage_files.OutputRestoreResult(
         available=False,
         outputs_restored=False,
         unavailable=[unrecorded, uncached],
         empty_dirs_unrecorded=[],
         to_restore=[restorable],
     )
-    assert restored == skip.OutputRestoreResult(
+    assert restored == stage_files.OutputRestoreResult(
         available=False,
         outputs_restored=False,
         unavailable=[unrecorded],
@@ -313,7 +313,7 @@ def test_restore_keeps_checking_outputs_after_restoring_one(
         state_db,
     )
 
-    assert result == skip.OutputRestoreResult(
+    assert result == stage_files.OutputRestoreResult(
         available=False,
         outputs_restored=True,
         unavailable=[uncached],
@@ -359,11 +359,11 @@ def test_old_lock_without_empty_dirs_makes_the_stage_run_instead_of_stripping_th
         "a restore would be possible"
     )
 
-    result = worker.restore_outputs_to_hashes(
+    result = stage_files.restore_outputs_to_hashes(
         store, [ref], {ref.identity: old_record}, state_db, restore=restore, report_changes=True
     )
 
-    assert result == skip.OutputRestoreResult(
+    assert result == stage_files.OutputRestoreResult(
         available=False,
         outputs_restored=False,
         unavailable=[],
@@ -385,7 +385,7 @@ def test_old_lock_still_restores_a_directory_whose_files_changed(
 
     result = _restore(store, [ref], {ref.identity: old_record}, state_db)
 
-    assert result == skip.OutputRestoreResult(
+    assert result == stage_files.OutputRestoreResult(
         available=True,
         outputs_restored=True,
         unavailable=[],
@@ -404,10 +404,12 @@ def test_unrecorded_empty_dirs_only_needs_matching_files_and_no_recorded_empty_d
         empty_dirs=["logs"],
     )
 
-    assert worker.unrecorded_empty_dirs_only(old, with_dirs)
-    assert not worker.unrecorded_empty_dirs_only(with_dirs, old), "a newer lock is authoritative"
-    assert not worker.unrecorded_empty_dirs_only(old, other_files), "the files differ"
-    assert not worker.unrecorded_empty_dirs_only(old, old)
+    assert stage_files.unrecorded_empty_dirs_only(old, with_dirs)
+    assert not stage_files.unrecorded_empty_dirs_only(with_dirs, old), (
+        "a newer lock is authoritative"
+    )
+    assert not stage_files.unrecorded_empty_dirs_only(old, other_files), "the files differ"
+    assert not stage_files.unrecorded_empty_dirs_only(old, old)
 
 
 # =============================================================================
@@ -423,7 +425,7 @@ def test_hash_dependencies_reports_unreadable_dependency(
     raw.write_text("secret")
     raw.chmod(0)
     try:
-        hashes, missing, unreadable, entries = worker.hash_dependencies(
+        hashes, missing, unreadable, entries = stage_files.hash_dependencies(
             {"data": helpers.artifact_ref("raw", tag=types.ArtifactTag.INPUT)}, store, state_db
         )
     finally:
@@ -447,7 +449,7 @@ def test_hash_dependencies_reports_a_dependency_that_is_not_a_regular_file_by_it
     helpers.occupy(raw, kind)
 
     hashed = helpers.call_without_waiting(
-        lambda: worker.hash_dependencies(
+        lambda: stage_files.hash_dependencies(
             {"data": helpers.artifact_ref("raw", tag=types.ArtifactTag.INPUT)}, store, state_db
         ),
         lambda: helpers.free_fifo(raw),
@@ -469,7 +471,7 @@ def test_hash_dependencies_records_stat_write_backs_for_each_file_it_read(
     (project / "tree" / "a.txt").write_text("a")
 
     with state.StateDB(project / ".pivot", readonly=True) as readonly_db:
-        hashes, missing, unreadable, entries = worker.hash_dependencies(
+        hashes, missing, unreadable, entries = stage_files.hash_dependencies(
             {
                 "data": helpers.artifact_ref("raw", tag=types.ArtifactTag.INPUT),
                 "tree": helpers.artifact_ref("tree", tag=types.ArtifactTag.INPUT),
@@ -656,7 +658,7 @@ def test_output_check_hands_back_the_files_it_read(project: pathlib.Path) -> Non
     entries = list[types.FileHashEntry]()
 
     with state.StateDB(project / ".pivot", readonly=True) as readonly_db:
-        restoration = worker.restore_outputs_to_hashes(
+        restoration = stage_files.restore_outputs_to_hashes(
             store,
             [out],
             {out.identity: FileHash(hash=output_hash, isexec=False)},

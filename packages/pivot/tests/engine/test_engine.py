@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import concurrent.futures
+import errno
 import fcntl
 import functools
 import hashlib
@@ -64,7 +65,7 @@ from pivot.engine.types import (
 from pivot.engine.worker_pool import WorkerPool
 from pivot.executor import admission, settle, worker
 from pivot.executor import core as executor_core
-from pivot.storage import artifact_lock, cache, lock
+from pivot.storage import artifact_lock, cache, lock, stage_files
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import LockData, OnError, StageStatus
@@ -1232,8 +1233,7 @@ async def test_engine_cancel_during_coordinator_settle_releases_resources_withou
             remote_unreachable: threading.Event,
             producers: decision_inputs.Producers | None = None,
             on_lock_status: artifact_lock.StatusCallback | None = None,
-            on_decided: Callable[[skip.Decision | None], None] | None = None,
-            read_dbs: settle.ReadStateDBs | None = None,
+            read_dbs: decision_inputs.StateDBs | None = None,
             stop: threading.Event | None = None,
         ) -> settle.Settled:
             anyio.from_thread.run(engine._handle_cancel_requested)
@@ -2581,7 +2581,7 @@ def _helper_current_lock(tmp_path: pathlib.Path, pipeline: Pipeline, stage_name:
                     dep.identity: store.hash_artifact(dep, state_db)
                     for dep in stage_info["deps"].values()
                 },
-                output_hashes={out.identity: worker.hash_output(output_path, state_db)[0]},
+                output_hashes={out.identity: stage_files.hash_output(output_path, state_db)[0]},
             )
         )
 
@@ -2757,8 +2757,7 @@ def _helper_held_until(
 @final
 class _HelperSettles:
     """Stands for ``settle.settle_stage``: each stage's settle is the function the test gives
-    for it, run on the settle's thread, whose decision is told to ``on_decided`` as the settle
-    tells it, and each call is recorded."""
+    for it, run on the settle's thread, and each call is recorded."""
 
     def __init__(self, settles: dict[str, Callable[[], settle.Settled]]) -> None:
         self.settles = settles
@@ -2775,15 +2774,27 @@ class _HelperSettles:
         remote_unreachable: threading.Event,
         producers: decision_inputs.Producers | None = None,
         on_lock_status: artifact_lock.StatusCallback | None = None,
-        on_decided: Callable[[skip.Decision | None], None] | None = None,
-        read_dbs: settle.ReadStateDBs | None = None,
+        read_dbs: decision_inputs.StateDBs | None = None,
         stop: threading.Event | None = None,
     ) -> settle.Settled:
         with self._lock:
             self.calls.append(stage_name)
         settled = self.settles[stage_name]()
-        if on_decided is not None:
-            on_decided(settled.decision)
+        return settled
+
+
+@final
+class _HelperReturnedSettles:
+    """Stands for ``settle.settle_stage``: every stage settles as ``real`` settles it, and each
+    stage whose settle returned its decision is recorded."""
+
+    def __init__(self, real: Callable[..., settle.Settled]) -> None:
+        self.real = real
+        self.decided = list[str]()
+
+    def __call__(self, stage_name: str, *args: object, **kwargs: object) -> settle.Settled:
+        settled = self.real(stage_name, *args, **kwargs)
+        self.decided.append(stage_name)
         return settled
 
 
@@ -2814,8 +2825,7 @@ class _HelperHeldSettle:
         remote_unreachable: threading.Event,
         producers: decision_inputs.Producers | None = None,
         on_lock_status: artifact_lock.StatusCallback | None = None,
-        on_decided: Callable[[skip.Decision | None], None] | None = None,
-        read_dbs: settle.ReadStateDBs | None = None,
+        read_dbs: decision_inputs.StateDBs | None = None,
         stop: threading.Event | None = None,
     ) -> settle.Settled:
         if stage_name == self.held:
@@ -2829,7 +2839,6 @@ class _HelperHeldSettle:
             remote_unreachable=remote_unreachable,
             producers=producers,
             on_lock_status=on_lock_status,
-            on_decided=on_decided,
             read_dbs=read_dbs,
             stop=stop,
         )
@@ -3180,6 +3189,8 @@ async def test_a_run_cancelled_while_a_settle_waits_for_its_lock_stops_at_once(
     pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
     pool = _HelperRunPool()
     monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+    settles = _HelperReturnedSettles(settle.settle_stage)
+    monkeypatch.setattr(settle, "settle_stage", settles)
     first_key = _helper_out_key(pipeline, _HELPER_FIRST)
     holder = _helper_take_write(tmp_path, first_key)
     late_release = threading.Timer(30, holder.release)
@@ -3210,7 +3221,7 @@ async def test_a_run_cancelled_while_a_settle_waits_for_its_lock_stops_at_once(
                         results = await _helper_orchestrate(engine, tmp_path)
                     ended_at.append(time.monotonic())
                     await events.close()
-            decided = set(engine._decisions)
+            decided = set(settles.decided)
     finally:
         late_release.cancel()
         late_release.join()
@@ -3279,35 +3290,23 @@ async def test_each_settle_the_worker_count_admits_waits_for_its_lock_on_a_threa
 
 @final
 class _HelperLockTakenAfterDecision:
-    """Stands for ``settle.settle_stage``, which it calls (``real``): once ``stage_name``'s settle
-    tells its first decision, a directory takes the place of that stage's lock (``lock_path``),
-    as another process can put something there between the settle's decisions."""
+    """Stands for ``skip.decide``, which it calls (``real``): once it returns a decision of
+    ``stage_name``, a directory takes the place of that stage's lock (``lock_path``), as another
+    process can put something there between the settle's decisions."""
 
     def __init__(
-        self, real: Callable[..., settle.Settled], stage_name: str, lock_path: pathlib.Path
+        self, real: Callable[..., skip.Decision], stage_name: str, lock_path: pathlib.Path
     ) -> None:
         self.real = real
         self.stage_name = stage_name
         self.lock_path = lock_path
 
-    def _take_lock(
-        self, on_decided: Callable[[skip.Decision | None], None], told: skip.Decision | None
-    ) -> None:
-        on_decided(told)
-        if told is not None and not self.lock_path.is_dir():
+    def __call__(self, stage: skip.DecisionStage, *args: object, **kwargs: object) -> skip.Decision:
+        decision = self.real(stage, *args, **kwargs)
+        if stage.name == self.stage_name and not self.lock_path.is_dir():
             self.lock_path.parent.mkdir(parents=True, exist_ok=True)
             self.lock_path.mkdir()
-
-    def __call__(
-        self,
-        stage_name: str,
-        *args: object,
-        on_decided: Callable[[skip.Decision | None], None],
-        **kwargs: object,
-    ) -> settle.Settled:
-        if stage_name == self.stage_name:
-            on_decided = functools.partial(self._take_lock, on_decided)
-        return self.real(stage_name, *args, on_decided=on_decided, **kwargs)
+        return decision
 
 
 @pytest.mark.anyio
@@ -3324,9 +3323,7 @@ async def test_a_lock_taken_between_a_settles_decisions_fails_its_stage_as_stage
     monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
     lock_path = lock.StageLock(_HELPER_FIRST, lock.get_stages_dir(tmp_path / ".pivot")).path
     monkeypatch.setattr(
-        settle,
-        "settle_stage",
-        _HelperLockTakenAfterDecision(settle.settle_stage, _HELPER_FIRST, lock_path),
+        skip, "decide", _HelperLockTakenAfterDecision(skip.decide, _HELPER_FIRST, lock_path)
     )
 
     async with Engine(pipeline=pipeline) as engine:
@@ -3349,6 +3346,103 @@ async def test_a_lock_taken_between_a_settles_decisions_fails_its_stage_as_stage
     ), first
     assert (decided["outcome"], decided["run_key"]) == ("cannot_run", None), decided
     assert results[_HELPER_OTHER]["status"] == StageStatus.RAN, results
+
+
+def _helper_file_in_place(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib.Path:
+    """A state directory whose parent is a regular file."""
+    del monkeypatch
+    blocker = tmp_path / "blocked"
+    blocker.write_text("a file")
+    return blocker / "state"
+
+
+def _helper_gone_below_unwritable(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> pathlib.Path:
+    """A state directory whose missing parent lies in a directory this user cannot write in."""
+    del monkeypatch
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0o555)
+    return locked / "gone" / "state"
+
+
+def _helper_nul_byte(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib.Path:
+    """A state directory whose path holds a NUL byte, which no path can."""
+    del monkeypatch
+    return tmp_path / "state\0dir"
+
+
+def _helper_read_only_mount(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> pathlib.Path:
+    """A state directory to be made on a filesystem mounted read-only at ``mount``, which this
+    user cannot mount: ``os.statvfs`` at or below it reports ``ST_RDONLY`` and each directory
+    made below it fails with ``EROFS``, as on such a mount."""
+    mount = tmp_path / "mount"
+    mount.mkdir()
+    real_statvfs = os.statvfs
+    real_mkdir = os.mkdir
+
+    def statvfs(path: os.PathLike[str] | str | int) -> os.statvfs_result:
+        found = real_statvfs(path)
+        if isinstance(path, int) or not pathlib.Path(path).is_relative_to(mount):
+            return found
+        fields = list(found)
+        fields[8] |= os.ST_RDONLY
+        return os.statvfs_result(fields)
+
+    def mkdir(
+        path: os.PathLike[str] | str, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> None:
+        if pathlib.Path(path).is_relative_to(mount):
+            raise OSError(errno.EROFS, os.strerror(errno.EROFS), os.fspath(path))
+        real_mkdir(path, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "statvfs", statvfs)
+    monkeypatch.setattr(os, "mkdir", mkdir)
+    return mount / "state"
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        pytest.param(_helper_file_in_place, id="file-in-place"),
+        pytest.param(_helper_gone_below_unwritable, id="gone-below-unwritable"),
+        pytest.param(_helper_nul_byte, id="nul-byte"),
+        pytest.param(_helper_read_only_mount, id="read-only-mount"),
+    ],
+)
+@pytest.mark.anyio
+async def test_a_stage_whose_state_dir_cannot_be_made_fails_alone_as_stage_decisions_names_it(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: Callable[[pathlib.Path, pytest.MonkeyPatch], pathlib.Path],
+) -> None:
+    """first keeps its state in a directory that cannot be made. The run fails first alone,
+    cannot_run with no run key and the error making the directory meets as its reason, which
+    ``stage_decisions`` gives it before the run; other runs."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
+    pipeline.get_stage(_HELPER_FIRST)["state_dir"] = fault(tmp_path, monkeypatch)
+    pool = _HelperRunPool()
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+    (decided,) = [row for row in api.stage_decisions(pipeline) if row["stage"] == _HELPER_FIRST]
+
+    async with Engine(pipeline=pipeline) as engine:
+        with anyio.fail_after(30):
+            results = await _helper_orchestrate(engine, tmp_path)
+
+    first = results[_HELPER_FIRST]
+    ran = (
+        first["status"],
+        first["outcome"] if "outcome" in first else None,
+        first["run_key"] if "run_key" in first else None,
+        first["reason"],
+    )
+    assert ran == (StageStatus.FAILED, "cannot_run", None, decided["reason"]), (first, decided)
+    assert (decided["outcome"], decided["run_key"]) == ("cannot_run", None), decided
+    assert results[_HELPER_OTHER]["status"] == StageStatus.RAN, results
+    assert pool.submitted == [_HELPER_OTHER], pool.submitted
 
 
 @final

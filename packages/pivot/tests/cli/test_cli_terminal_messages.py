@@ -244,7 +244,8 @@ def test_nested_mapping_refusal_keeps_layout_and_raw_reason(
 
     result = expansion.empty_expansion()
     result["not_expanded"]["demo/cut"] = reason
-    row = status.not_expanded_status(result)[0]
+    result["refused"].add("demo/cut")
+    row = status.not_expanded_status(compose.Pipeline("demo"), result)[0]
     assert row["reason"] == "Not yet expanded: " + raw
     assert display.terminal_message(row["reason"]) == "Not yet expanded: " + shown
     output = io.StringIO()

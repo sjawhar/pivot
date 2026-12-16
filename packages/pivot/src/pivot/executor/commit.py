@@ -26,9 +26,9 @@ from pivot import (
     skip,
     types,
 )
+from pivot import fingerprint as fingerprint_mod
 from pivot import state_dir as state_dir_mod
-from pivot.executor import worker
-from pivot.storage import cache, listing, lock, naming
+from pivot.storage import cache, listing, lock, naming, stage_files
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import ArtifactTag, DeferredWrites, HashInfo, LockData
@@ -117,12 +117,7 @@ def _commit_stages(
     # As the run loads it: a value one stage's params class rejects fails that stage alone
     overrides = parameters.load_params_yaml(pipeline, validate_values=False)
 
-    state_dbs = dict[pathlib.Path, state_mod.StateDB]()
-
-    def _get_state_db(stage_state_dir: pathlib.Path) -> state_mod.StateDB:
-        if stage_state_dir not in state_dbs:
-            state_dbs[stage_state_dir] = state_mod.StateDB(stage_state_dir)
-        return state_dbs[stage_state_dir]
+    state_dbs = decision_inputs.StateDBs(writes=True)
 
     try:
         for stage_name in targets:
@@ -142,7 +137,7 @@ def _commit_stages(
                     pipeline,
                     stage_info,
                     overrides=overrides,
-                    open_db=_get_state_db,
+                    open_db=state_dbs.get,
                     stale_only=stale_only,
                 ),
                 _refused,
@@ -150,7 +145,12 @@ def _commit_stages(
             if checked is None:
                 continue
             if isinstance(checked, str):
-                logger.error("Stage '%s': %s — skipping", stage_name, checked)
+                # A fingerprint's error already names the stage this line names
+                logger.error(
+                    "Stage '%s': %s — skipping",
+                    stage_name,
+                    fingerprint_mod.without_stage_prefix(checked, stage_name),
+                )
                 failed.append(stage_name)
                 continue
             fingerprint = checked.prepared.code.manifest
@@ -198,7 +198,7 @@ def _commit_stages(
             # The stage's own *.pvt files are the ones its lock or its nocommit: record lists.
             # Every other *.pvt in an output is a user's: the commit refuses before it would
             # claim one, so a later run cannot delete it as the stage's.
-            claims = worker.stage_claims(
+            claims = stage_files.stage_claims(
                 store,
                 stage_outs,
                 previous_lock,
@@ -397,7 +397,7 @@ def _commit_stages(
             # nocommit: record's, or the previous lock's that a trust-me commit keeps) may have
             # left the cache since. Fetch each again before the unit (no download inside one);
             # inside it, the reads the lock will record must be in the cache.
-            fetches = reads.Recording(worker.store_cache_dir(store))
+            fetches = reads.Recording(store.cache_dir)
             unfetched = reads.fetch_missing([*run_reads, *lock_reads], fetches)
 
             # 6. Under the naming lock (shared), the naming step only: re-check and link each
@@ -504,7 +504,7 @@ def _commit_stages(
                     production_lock.write(
                         new_lock_data,
                         hashed_dirs=hashed_dirs,
-                        input_paths=worker.input_listing_paths(
+                        input_paths=stage_files.input_listing_paths(
                             stage_info["deps"], store, new_lock_data["dep_hashes"]
                         ),
                         cache_dir=store.cache_dir,
@@ -552,8 +552,7 @@ def _commit_stages(
 
             committed.append(stage_name)
     finally:
-        for db in state_dbs.values():
-            db.close()
+        state_dbs.close()
 
     return committed, failed
 
@@ -577,7 +576,7 @@ def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
     stage_info: registry.RegistryStageInfo,
     *,
     overrides: parameters.ParamsOverrides,
-    open_db: Callable[[pathlib.Path], state_mod.StateDB],
+    open_db: Callable[[pathlib.Path], state_mod.StateDB | None],
     stale_only: bool,
 ) -> _Checked | str | None:
     """The stage the commit records, through its step (``decision_inputs.Step``): the reason it
@@ -593,19 +592,20 @@ def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
         pipeline, stage_info, overrides=overrides, project_root=step.project_root
     )
     stage_db = open_db(step.state_dir)
-    stage_lock, previous_lock = step.read_lock()
+    assert stage_db is not None, "a commit opens each state database to write"
     hashed_dirs = dict[str, listing.HashedDirectory]()
-    dep_hashes, missing, unreadable, _ = worker.hash_dependencies(
+    dep_hashes, missing, unreadable, _ = stage_files.hash_dependencies(
         stage_info["deps"], step.store, stage_db, hashed_dirs=hashed_dirs
     )
     run_record = stage_db.get_no_commit_record(step.name)
     if stale_only:
-        decision = step.decide(
+        decided = step.decide(
             prepared.stage,
             stage_db,
-            lock_read=lambda: (stage_lock, previous_lock),
             known={types.identity_from_key(key): info for key, info in dep_hashes.items()},
-        ).decision
+        )
+        decision = decided.decision
+        stage_lock, previous_lock = decided.stage_lock, decided.lock_data
         if decision.outcome == "cannot_run":
             return decision.reason
         records_a_run = (
@@ -615,13 +615,15 @@ def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
         )
         if decision.outcome in ("skip", "restore") and not records_a_run:
             return None
+    else:
+        stage_lock, previous_lock = step.read_lock()
     params = skip.effective_params(prepared.stage, force=step.force)
     if isinstance(params, skip.Decision):
         return params.reason
     if missing:
-        return f"missing deps: {', '.join(missing)}"
+        return skip.missing_deps_reason(missing)
     if unreadable:
-        return f"unreadable deps: {', '.join(unreadable)}"
+        return skip.unreadable_deps_reason(unreadable)
     return _Checked(
         prepared,
         params,

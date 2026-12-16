@@ -447,17 +447,20 @@ def run(
             allow_uncached_incremental=allow_uncached_incremental,
             checkout_missing=checkout_missing,
             resource_capacity=resource_capacity,
+            no_commit=no_commit,
         )
         pipeline = cli_helpers.get_pipeline()
-        explanations = status_mod.get_pipeline_explanations(
-            stages_list,
-            single_stage=True,
-            all_stages=cli_helpers.get_all_stages(),
-            pipeline=pipeline,
+        walked = status_mod.walk_plan(
+            pipeline,
+            started,
+            None,
             force=force,
-            restorable=started.found.restorable,
-            linked=started.found.linked,
-            remote=None,
+            single_stage=True,
+            targets=started.targets,
+            writes=False,
+        )
+        explanations = status_mod.explanations_shown(
+            pipeline, walked, started.targets, None, single_stage=True
         )
         # The run expands no mapped stage, so it removes no instance whose key left a listing:
         # only those its stages keep from when they were mapped, its start's one list

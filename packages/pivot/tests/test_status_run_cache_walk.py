@@ -519,7 +519,6 @@ def test_walk_a_remote_row_is_a_remote_hit(
             _ref(url),
             stage_dag=_stage_dag(all_stages),
             force=False,
-            allow_missing=False,
             known=None,
         )
 
@@ -917,7 +916,6 @@ def test_walk_a_file_of_a_remote_directory_gets_its_hash_from_the_remote_listing
             _ref(url),
             stage_dag=_stage_dag(all_stages),
             force=False,
-            allow_missing=False,
             known=None,
         )
 
@@ -1288,12 +1286,17 @@ def test_walk_a_stage_the_run_cache_never_restores_is_decided_as_today(
             _unsafe(all_stages, pipeline)
         if cause == "rerun-mark":
             _marked(root, all_stages)
-        plain = status.get_pipeline_explanations(None, False, all_stages, pipeline)
+        _, plain_walk = status.walk_decisions(
+            pipeline, None, None, None, single_stage=False, force=False
+        )
+        plain = status.explanations_shown(pipeline, plain_walk, None, None)
         calls = _record(mocker, url)
         local_reads = _record_local_rows(mocker)
-        walked = status.get_pipeline_explanations(
-            None, False, all_stages, pipeline, remote=_ref(url)
+        remote = _ref(url)
+        _, remote_walk = status.walk_decisions(
+            pipeline, None, None, remote, single_stage=False, force=False
         )
+        walked = status.explanations_shown(pipeline, remote_walk, None, remote)
 
     assert walked == plain
     assert plain[0]["will_run"] is True

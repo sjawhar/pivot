@@ -602,22 +602,19 @@ class _HeldMethod:
         )
 
     def explain(
-        self, _pipeline: object, stages: list[str], _remote: object
-    ) -> list[types.StageExplanation]:
+        self, _pipeline: object, stage: str, _template: object, _remote: object
+    ) -> types.StageExplanation:
         self.hold()
-        return [
-            types.StageExplanation(
-                stage_name=name,
-                will_run=False,
-                is_forced=False,
-                reason="held",
-                code_changes=[],
-                param_changes=[],
-                dep_changes=[],
-                upstream_stale=[],
-            )
-            for name in stages
-        ]
+        return types.StageExplanation(
+            stage_name=stage,
+            will_run=False,
+            is_forced=False,
+            reason="held",
+            code_changes=[],
+            param_changes=[],
+            dep_changes=[],
+            upstream_stale=[],
+        )
 
 
 def _helper_restore_none(_path: str, _hash: str) -> None:
@@ -656,7 +653,7 @@ async def test_the_end_waits_for_a_worker_thread_then_ends_within_2_s(
     monkeypatch.setattr(commit, "commit_stages", held.commit)
     monkeypatch.setattr(data, "restore_data_from_cache", _helper_restore_none)
     monkeypatch.setattr(data, "diff_data_files", held.diff)
-    monkeypatch.setattr(stage_queries, "_walk_explanations", held.explain)
+    monkeypatch.setattr(stage_queries, "_decided_explanation", held.explain)
     pipeline = make_pipeline(set_project_root)
     with socket_waits.record_socket_waits() as waits:
         async with _helper_server(set_project_root, mode=mode, pipeline=pipeline) as server:

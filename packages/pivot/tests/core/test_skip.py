@@ -13,7 +13,7 @@ import yaml
 from pivot import decision_inputs, exceptions, loaders, parameters, run_history, skip, stage_def
 from pivot import explain as explain_mod
 from pivot.remote import run_cache
-from pivot.storage import lock, state
+from pivot.storage import lock, stage_files, state
 from pivot.types import (
     ArtifactIdentity,
     ArtifactRef,
@@ -34,6 +34,8 @@ from tests import helpers
 if TYPE_CHECKING:
     import pathlib
     from collections.abc import Callable, Sequence
+
+    from pivot.types import DecisionOutcome
 
 
 def _id(producer: str, key: str | None = None) -> ArtifactIdentity:
@@ -1003,11 +1005,11 @@ _METRIC_REF = _ref(_OUTPUT, ArtifactTag.METRIC)
 # `p/a` hashed as the lock records it
 _HASHES = explain_mod.DependencyHashes({_FILE_DEP: FileHash(hash=_DEP_HASH, isexec=False)}, [], [])
 # Every output matches its locked hash
-_OUTPUTS_MATCH = skip.OutputRestoreResult(
+_OUTPUTS_MATCH = stage_files.OutputRestoreResult(
     available=True, outputs_restored=False, unavailable=[], empty_dirs_unrecorded=[], to_restore=[]
 )
 # The output neither matches its locked hash nor can be restored from the cache
-_OUTPUTS_LOST = skip.OutputRestoreResult(
+_OUTPUTS_LOST = stage_files.OutputRestoreResult(
     available=False,
     outputs_restored=False,
     unavailable=[_OUT_REF],
@@ -1162,7 +1164,7 @@ class _Observer:
     hashes: explain_mod.DependencyHashes
     refusal: str | None = None
     reads: UnavailableReads | None = None
-    restoration: skip.OutputRestoreResult = _OUTPUTS_MATCH
+    restoration: stage_files.OutputRestoreResult = _OUTPUTS_MATCH
     link_error: exceptions.UnreadableLinkError | None = None
     local: skip.RowFound | skip.LocalRow | None = None
     remote: skip.RowFound | run_cache.RowMiss | None = None
@@ -1184,7 +1186,9 @@ class _Observer:
         self.calls.append(("unavailable_reads", None))
         return self.reads
 
-    def outputs(self, stage: skip.DecisionStage, lock_data: LockData) -> skip.OutputRestoreResult:
+    def outputs(
+        self, stage: skip.DecisionStage, lock_data: LockData
+    ) -> stage_files.OutputRestoreResult:
         self.calls.append(("outputs", None))
         if self.link_error is not None:
             raise self.link_error
@@ -1726,3 +1730,31 @@ def test_decide_declines_an_owner_bit_change_of_a_dependency(
         )
     assert decision.outcome == outcome
     assert decision.reason == ("unchanged" if outcome == "skip" else "Input dependencies changed")
+
+
+@pytest.mark.parametrize(
+    ("outcome", "will_run"),
+    [
+        ("run", True),
+        ("cannot_run", True),
+        ("waits", True),
+        ("skip", False),
+        ("restore", False),
+        ("run_cache", False),
+    ],
+)
+def test_a_step_that_fails_after_a_decision_shows_stale_as_that_outcome_does(
+    outcome: DecisionOutcome, will_run: bool
+) -> None:
+    """A step that fails after its decision returned keeps that decision's outcome and run key
+    (``decision_inputs.failed_decision``), and shows the stage stale exactly when that outcome
+    does (``skip.will_run``)."""
+    first = RuntimeError("first")
+    after = decision_inputs.failed_decision("s", first, None)._replace(
+        outcome=outcome, run_key="0123456789abcdef"
+    )
+
+    failed = decision_inputs.failed_decision("s", RuntimeError("later"), after)
+
+    assert (failed.outcome, failed.run_key) == (outcome, "0123456789abcdef")
+    assert failed.explanation["will_run"] is will_run is skip.will_run(outcome)

@@ -595,12 +595,20 @@ def verify(
     quiet = cli_ctx["quiet"]
 
     # Each mapped stage expands into its instances when its producer is current, as a run would
-    # expand it; one that cannot fails verification, since its instances cannot be checked.
-    result, known = cli_helpers.expand_mapped_stages(
-        allow_missing=allow_missing, pullable=True, pull_current=allow_missing
-    )
-    stages_list, shown_templates = cli_helpers.resolve_mapped_targets(
-        cli_helpers.stages_to_list(stages), result
+    # expand it; one that cannot fails verification, since its instances cannot be checked. With
+    # --allow-missing a stage a pull brings up to date counts as current.
+    pipeline = cli_helpers.get_pipeline()
+    targets = cli_helpers.stages_to_list(stages)
+    resolved = status_mod.decision_targets(pipeline, targets, single_stage=False)
+    _, walked = status_mod.walk_decisions(
+        pipeline,
+        targets,
+        resolved,
+        None,
+        single_stage=False,
+        force=False,
+        allow_missing=allow_missing,
+        pull_current=allow_missing,
     )
 
     # Check if any stages are registered
@@ -610,17 +618,9 @@ def verify(
 
     cache_dir = config.locate_cache_dir()
 
-    # Get rich explanations so lock-only dependency mismatches identify the
-    # producer artifact in verification output.
-    explanations = status_mod.get_pipeline_explanations(
-        stages_list,
-        single_stage=False,
-        all_stages=all_stages,
-        pipeline=cli_helpers.get_pipeline(),
-        allow_missing=allow_missing,
-        known=known,
-        pull_current=allow_missing,
-    )
+    # Rich explanations, so lock-only dependency mismatches identify the producer artifact in
+    # verification output
+    explanations = status_mod.explanations_shown(pipeline, walked, resolved, None)
     pipeline_status = _status_from_explanations(explanations, allow_missing=allow_missing)
 
     if not pipeline_status:
@@ -632,13 +632,13 @@ def verify(
         cli_helpers.own_member_skip(cache_dir / "files", refuse_unreadable_lock=True)
     )
     passed, results = _verify_stages(pipeline_status, cache_dir, allow_missing, tracked_files)
-    not_expanded = status_mod.not_expanded_status(result, shown_templates)
+    not_expanded = status_mod.not_expanded_status(pipeline, walked.mapped)
     results.extend(
         StageVerifyInfo(name=row["name"], status="failed", reason=row["reason"], missing_files=[])
         for row in not_expanded
     )
     passed = passed and not not_expanded
-    if stages_list is None:
+    if targets is None:
         tracked_failures = _tracked_listing_failures(cache_dir / "files", tracked_files)
         results.extend(tracked_failures)
         passed = passed and not tracked_failures

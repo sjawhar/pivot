@@ -1703,6 +1703,67 @@ def test_stage_decisions_lists_the_execution_order_with_a_mapped_stage_in_place(
     assert rows[1]["run_key"] is None
 
 
+# p/plan writes a file per letter of p/source's output, and p/cut is mapped over them
+_UPSTREAM_MAPPED_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, stage
+
+
+@stage
+def source() -> str:
+    return "ab"
+
+
+@stage
+def plan(source: str) -> Annotated[dict[str, str], directory]:
+    return {f"{letter}.txt": letter for letter in source}
+
+
+@stage
+def cut(entry: str) -> str:
+    return entry
+
+
+with Pipeline("p") as pipeline:
+    cut(pipeline.map(plan(source())))
+"""
+
+
+def test_stage_decisions_single_stage_expands_a_mapped_stage_whose_producer_alone_is_current(
+    tmp_path: pathlib.Path,
+) -> None:
+    """p/source's code changes but not its output, so p/plan, decided alone, is current while
+    p/source above it would run. `stage_decisions(single_stage=True)`, `pivot run`'s surface,
+    decides each stage alone, as `pivot run p/plan --dry-run` decides p/plan: p/plan skips and
+    p/cut expands, with each instance decided as `stage_decisions` decides it once `pivot
+    commit` has recorded p/source, which makes p/plan current with its upstream too."""
+    root, home = helpers.git_project(tmp_path)
+    path = root / "pipeline.py"
+    path.write_text(_UPSTREAM_MAPPED_PIPELINE)
+    helpers.ok(helpers.run_pivot(root, home, "repro"))
+    path.write_text(path.read_text().replace('return "ab"', 'return "a" + "b"'))
+
+    with api.project_scope(root):
+        alone = _decisions(_load_decision_pipeline(root), single_stage=True)
+    run_plan = helpers.run_pivot(root, home, "run", "p/plan", "--dry-run", "--json")
+    helpers.ok(run_plan)
+    helpers.ok(helpers.run_pivot(root, home, "commit"))
+    with api.project_scope(root):
+        committed = _decisions(_load_decision_pipeline(root))
+
+    assert [(row["stage"], row["outcome"]) for row in alone] == [
+        ("p/source", "run"),
+        ("p/plan", "skip"),
+        ("p/cut@a", "skip"),
+        ("p/cut@b", "skip"),
+    ], alone
+    assert json.loads(run_plan.stdout)["stages"]["p/plan"]["would_run"] is False, run_plan.stdout
+    assert [row for row in alone if row["stage"].startswith("p/cut")] == [
+        row for row in committed if row["stage"].startswith("p/cut")
+    ], committed
+
+
 def test_stage_decisions_refuses_the_remote_with_single_stage(tmp_path: pathlib.Path) -> None:
     root, _home = _decision_project(tmp_path)
     with api.project_scope(root), pytest.raises(ValueError) as refused:

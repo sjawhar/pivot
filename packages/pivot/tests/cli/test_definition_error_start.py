@@ -66,3 +66,21 @@ def test_a_stage_definition_error_refuses_the_run_and_its_predictions_before_any
     for args, proc in predictions.items():
         assert proc.returncode == 1, (args, proc.stdout + proc.stderr)
         assert _error_line(proc.stderr) == refusal, (args, proc.stderr)
+
+
+def test_commit_fails_a_stage_whose_fingerprint_fails_naming_it_once(
+    tmp_path: pathlib.Path,
+) -> None:
+    """`pivot commit` with no stage named fails p/broken with the fingerprint's error, on one
+    line that names the stage once, and exits 1."""
+    root, home = helpers.git_project(tmp_path)
+    (root / "pipeline.py").write_text(_PIPELINE)
+
+    committed = helpers.run_pivot(root, home, "commit")
+
+    out = committed.stdout + committed.stderr
+    assert committed.returncode == 1, out
+    (line,) = [line for line in out.splitlines() if "fingerprinting failed" in line]
+    assert line.count("p/broken") == 1, out
+    assert "Stage 'p/broken': fingerprinting failed" in line, out
+    assert "globals()" in line, out

@@ -267,19 +267,6 @@ def control_paths(cache_root: pathlib.Path, layout: StoreLayout) -> tuple[pathli
     )
 
 
-def _on_read_only(path: pathlib.Path) -> bool:
-    """Whether ``path``, or the nearest directory above it that exists, where a write would
-    make it, lies on a filesystem mounted read-only here (``os.statvfs``'s ``ST_RDONLY``).
-    Raises the ``OSError`` of ``statvfs`` but "no such file"."""
-    while True:
-        try:
-            return bool(os.statvfs(path).f_flag & os.ST_RDONLY)
-        except FileNotFoundError:
-            if path.parent == path:
-                raise
-            path = path.parent
-
-
 def _mount_root(path: pathlib.Path) -> bool:
     """Whether ``path`` is the root of a mount in this view: on another device than its
     parent, or a mount point the mount table lists (a bind mount keeps its device)."""
@@ -1377,15 +1364,10 @@ def _error(number: int, path: pathlib.Path) -> OSError:
 
 
 def _creation_problem(directory: pathlib.Path) -> OSError | None:
-    """The error a new entry in ``directory``, or below it, meets, as a read tells: a
-    filesystem mounted read-only, which the kernel answers first, or a nearest existing entry
-    at or above it that is not a directory this user can write in and search
-    (``state_dir.nearest_entry_problem``)."""
-    if _on_read_only(directory):
-        return _error(errno.EROFS, directory)
-    if state_dir_mod.nearest_entry_problem(directory) is not None:
-        return _error(errno.EACCES, directory)
-    return None
+    """The error a new entry in ``directory``, or below it, meets, as a read tells
+    (``state_dir.creation_errno``), naming ``directory``."""
+    number = state_dir_mod.creation_errno(directory)
+    return None if number is None else _error(number, directory)
 
 
 def _made_problem(directory: pathlib.Path) -> OSError | None:
@@ -1417,7 +1399,7 @@ def _opened_problem(path: pathlib.Path, *, follow: bool, needs: int) -> OSError 
         return _error(errno.EISDIR, path)
     if stat.S_ISSOCK(mode):
         return _error(errno.ENXIO, path)
-    if stat.S_ISREG(mode) and _on_read_only(path):
+    if stat.S_ISREG(mode) and state_dir_mod.on_read_only(path):
         return _error(errno.EROFS, path)
     return None if os.access(path, needs) else _error(errno.EACCES, path)
 
@@ -1506,7 +1488,7 @@ class _RegistrationWrites:
         """Open a naming lock file (``cache.open_cache_lock``)."""
         if not self.foresee:
             self._locks[path] = cache.open_cache_lock(path)
-        elif _on_read_only(path.parent):
+        elif state_dir_mod.on_read_only(path.parent):
             raise _error(errno.EROFS, path)
         elif (error := _opened_problem(path, follow=True, needs=os.R_OK)) is not None:
             raise error

@@ -14,7 +14,7 @@ import functools
 import os
 import threading
 import time
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import pytest
 
@@ -68,7 +68,6 @@ def _helper_settle(
     remote: run_cache.RemoteRef | None = None,
     unreachable: threading.Event | None = None,
     on_lock_status: artifact_lock.StatusCallback | None = None,
-    on_decided: Callable[[skip.Decision | None], None] | None = None,
     stop: threading.Event | None = None,
 ) -> settle.Settled:
     return settle.settle_stage(
@@ -78,9 +77,27 @@ def _helper_settle(
         remote=remote,
         remote_unreachable=threading.Event() if unreachable is None else unreachable,
         on_lock_status=on_lock_status,
-        on_decided=on_decided,
         stop=stop,
     )
+
+
+def _helper_decisions(
+    mocker: MockerFixture, after: Callable[[skip.Decision], None] | None = None
+) -> list[skip.Decision]:
+    """Each decision ``skip.decide`` returns from now on, in order; ``after`` runs on each as it
+    returns, before the caller applies it."""
+    decided = list[skip.Decision]()
+    real = skip.decide
+
+    def _decide(*args: Any, **kwargs: Any) -> skip.Decision:
+        decision = real(*args, **kwargs)
+        decided.append(decision)
+        if after is not None:
+            after(decision)
+        return decision
+
+    mocker.patch.object(skip, "decide", _decide)
+    return decided
 
 
 def _helper_settle_into(
@@ -396,9 +413,9 @@ def test_settle_fails_a_stage_whose_restore_finds_nothing_twice(
             _helper_restore_nothing, restores, decision_inputs.try_skip_via_run_cache
         ),
     )
-    decided = list[skip.Decision | None]()
+    decided = _helper_decisions(mocker)
 
-    settled = _helper_settle(info, worker_env, on_decided=decided.append)
+    settled = _helper_settle(info, worker_env)
 
     assert settled.result is not None, settled
     assert (settled.result["status"], settled.result["reason"], settled.held) == (
@@ -411,9 +428,7 @@ def test_settle_fails_a_stage_whose_restore_finds_nothing_twice(
     assert {
         (decision.explanation["stage_name"], decision.outcome, decision.run_key)
         for decision in decided
-        if decision is not None
     } == {(helpers.WORKER_STAGE, "run_cache", restored_key)}
-    assert decided[-1] is not None, "the caller was told to forget the decision before the error"
     assert (len(restores), restores[0] == restores[-1]) == (2, True), restores
     with state.StateDB(info["state_dir"], readonly=True) as state_db:
         assert state_db.get(raw, raw.stat()) == cache.hash_file(raw)[0]
@@ -468,46 +483,34 @@ def test_settle_fails_cannot_run_without_a_worker(
     assert _helper_output_free(project), "the settle left an artifact lock held"
 
 
-def _helper_lock_unreadable_once_decided(
-    decided: list[skip.Decision | None], lock_path: pathlib.Path, told: skip.Decision | None
-) -> None:
-    """An ``on_decided`` that notes what it is told in ``decided``, and puts a directory in
-    place of the stage's lock once it is told a decision, as another process can between the
-    settle's decisions: each later read of the lock fails."""
-    decided.append(told)
-    if told is not None and not lock_path.is_dir():
+def _helper_lock_unreadable(lock_path: pathlib.Path, decision: skip.Decision) -> None:
+    """Put a directory in place of the stage's lock once a decision returns, as another process
+    can between the settle's decisions: each later read of the lock fails."""
+    del decision
+    if not lock_path.is_dir():
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         lock_path.mkdir()
 
 
 def test_settle_forgets_its_decision_before_it_decides_again(
-    project: pathlib.Path, worker_env: pathlib.Path
+    project: pathlib.Path, worker_env: pathlib.Path, mocker: MockerFixture
 ) -> None:
     """No previous run: the decision under READ sends the stage to run. Before the decision
     under WRITE, a directory takes the lock's place, and that decision's read of the lock fails.
-    The caller is told to forget the decision it holds (None) before each decision, so the
-    error comes after no decision: the settle fails the stage cannot_run with no run key and the
-    error naming the lock, as each prediction of the same lock does. No artifact lock stays
-    held."""
+    The settle's step forgets its decision before each decision, so the error comes after no
+    decision: the settle fails the stage cannot_run with no run key and the error naming the
+    lock, as each prediction of the same lock does. No artifact lock stays held."""
     info = _helper_info(project, worker_env)
     lock_path = lock.StageLock(helpers.WORKER_STAGE, lock.get_stages_dir(info["state_dir"])).path
-    decided = list[skip.Decision | None]()
+    decided = _helper_decisions(mocker, functools.partial(_helper_lock_unreadable, lock_path))
 
-    settled = _helper_settle(
-        info,
-        worker_env,
-        on_decided=functools.partial(_helper_lock_unreadable_once_decided, decided, lock_path),
-    )
+    settled = _helper_settle(info, worker_env)
 
     assert settled.result is not None, settled
     assert (settled.result["status"], settled.held) == (StageStatus.FAILED, None), settled
     assert _helper_decided(settled.result) == ("cannot_run", None)
     assert str(lock_path) in settled.result["reason"], settled.result
-    assert [None if told is None else (told.outcome, told.reason) for told in decided] == [
-        None,
-        ("run", "No previous run"),
-        None,
-    ]
+    assert [(told.outcome, told.reason) for told in decided] == [("run", "No previous run")]
     assert _helper_output_free(project), "the settle left an artifact lock held"
 
 
@@ -530,11 +533,11 @@ def test_settle_saves_the_hashes_its_skip_read_when_applying_the_skip_fails(
         assert state_db.get(raw, raw.stat()) is None, "no run saved raw.txt's hash at its stat"
     refused = OSError(errno.EROFS, os.strerror(errno.EROFS))
     mocker.patch.object(worker, "record_membership", autospec=True, side_effect=refused)
-    decided = list[skip.Decision | None]()
+    decided = _helper_decisions(mocker)
 
-    settled = _helper_settle(info, worker_env, on_decided=decided.append)
+    settled = _helper_settle(info, worker_env)
 
-    skipped = [told for told in decided if told is not None]
+    skipped = list(decided)
     assert [told.outcome for told in skipped] == ["skip"]
     assert settled.result is not None, settled
     assert (settled.result["status"], settled.result["reason"]) == (

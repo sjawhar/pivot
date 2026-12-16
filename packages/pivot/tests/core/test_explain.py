@@ -27,7 +27,7 @@ from pivot import (
     skip,
     status,
 )
-from pivot.storage import cache, listing, lock, state, track
+from pivot.storage import cache, listing, lock, stage_files, state, track
 from pivot.storage import store as store_mod
 from pivot.types import (
     ArtifactIdentity,
@@ -470,7 +470,7 @@ def _explain_with_outputs(
         path = store.resolve_display_path(ref)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("value: 1\n")
-        output_hashes[ref.identity] = executor.worker.hash_output(path)[0]
+        output_hashes[ref.identity] = stage_files.hash_output(path)[0]
     manifest = {"self:summarize": "abc123"}
     lock_data = LockData(
         code_manifest=manifest, params={}, dep_hashes={}, output_hashes=output_hashes
@@ -621,7 +621,7 @@ def test_a_lock_without_bits_whose_outputs_are_unavailable_gives_the_no_bits_rea
                     {
                         "key": "table",
                         "hash": output_hash,
-                        "path": executor.worker.lock_output_paths([table], store, tmp_path)[
+                        "path": stage_files.lock_output_paths([table], store, tmp_path)[
                             table.identity
                         ],
                     }
@@ -959,10 +959,10 @@ def test_get_stage_explanation_force_with_missing_deps(tmp_path: pathlib.Path) -
     assert "missing" in result["reason"].lower()
 
 
-def test_get_pipeline_explanations_upstream_propagation(
+def test_the_plan_walk_propagates_upstream_staleness(
     mock_discovery: compose.Pipeline,
 ) -> None:
-    """get_pipeline_explanations propagates staleness to downstream stages."""
+    """The walk of the plan that refuses nothing propagates staleness to downstream stages."""
     input_path = mock_discovery.root / "data" / "raw" / "input.txt"
     input_path.parent.mkdir(parents=True)
     input_path.write_text("data")
@@ -971,12 +971,8 @@ def test_get_pipeline_explanations_upstream_propagation(
     executor.run(pipeline=initial_pipeline)
 
     pipeline = _build_upstream_pipeline(mock_discovery.root, value=2)
-    explanations = status.get_pipeline_explanations(
-        stages=None,
-        single_stage=False,
-        all_stages=pipeline.snapshot(),
-        pipeline=pipeline,
-    )
+    _, walked = status.walk_decisions(pipeline, None, None, None, single_stage=False, force=False)
+    explanations = status.explanations_shown(pipeline, walked, None, None)
 
     stage_b_exp = next(
         (
@@ -1028,10 +1024,11 @@ class _TrackedCorpus(TypedDict):
 
 
 def _discover_corpus(root: pathlib.Path) -> _TrackedCorpus:
-    """Discover the tracked paths under ``root`` as ``pivot status --allow-missing`` does. These
-    tests register no stage, so no ``*.pvt`` there is a stage's own member."""
-    tracked_files, tracked_trie = status._discover_tracked_files(allow_missing=True, all_stages={})
-    assert tracked_files is not None and tracked_trie is not None
+    """Discover the tracked paths under ``root`` as ``pivot status --allow-missing`` does
+    (``engine.start.decision_plan``). These tests register no stage, so no ``*.pvt`` there is a
+    stage's own member."""
+    tracked_files = track.discover_pvt_files(project.get_project_root())
+    tracked_trie = status._tracked_trie(tracked_files)
     return _TrackedCorpus(
         tracked_files=tracked_files,
         tracked_trie=tracked_trie,
@@ -1448,7 +1445,7 @@ def test_workspace_observer_local_row_keeps_the_restored_lock_and_file_hash_entr
     path = workspace.resolve_display_path(output)
     path.parent.mkdir(parents=True)
     path.write_text("value: 1\n")
-    record = executor.worker.hash_output(path)[0]
+    record = stage_files.hash_output(path)[0]
     stage = skip.DecisionStage(
         name="test/s",
         fingerprint={"self:s": "abc123"},
@@ -1502,7 +1499,7 @@ def test_workspace_observer_local_row_keeps_the_restored_lock_and_file_hash_entr
         params={},
         dep_hashes={},
         output_hashes={output.identity: record},
-        output_paths=executor.worker.lock_output_paths(stage.outs, workspace, tmp_path),
+        output_paths=stage_files.lock_output_paths(stage.outs, workspace, tmp_path),
         instance_of="test/mapped",
     )
     assert row.file_hash_entries == entries

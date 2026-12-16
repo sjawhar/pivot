@@ -4100,7 +4100,6 @@ def prepare_worker_info(
     (`add_sent_submodules`).
     """
     state_dir = registry.get_stage_state_dir(stage_info, default_state_dir)
-    state_dir_mod.make_state_dir(state_dir)
     info = worker.WorkerStageInfo(
         func=stage_info["func"],
         fingerprint=code.manifest,

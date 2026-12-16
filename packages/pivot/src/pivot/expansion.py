@@ -49,7 +49,7 @@ from pivot.storage import cache, listing, lock, ownership
 from pivot.storage import state as state_mod
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
     from pivot.explain import ResolvedListingLookup
     from pivot.storage import store as store_mod
@@ -119,8 +119,9 @@ def without_templates(result: Expansion, names: Collection[str]) -> Expansion:
 
 class InstanceChecks(NamedTuple):
     """What a run checks a template's instances against before it adds them
-    (``plan_instances``). The run (``engine``) builds one from its targets and its start, and
-    ``pivot repro --dry-run`` and ``--explain`` build the same from the same."""
+    (``plan_instances``). The run (``engine``) builds one from its targets and its start, each
+    prediction of the run takes the same from the same start, and ``pivot status`` builds one
+    that refuses nothing (``refuses``)."""
 
     wanted: dict[str, dict[str, set[str]]]
     """The keys each template expands when the run's targets name instances, each with the
@@ -132,6 +133,52 @@ class InstanceChecks(NamedTuple):
     stage reads them; none in any other run, which stops on a missing tracked file."""
     allow_uncached_incremental: bool
     force: bool
+    refuses: bool = True
+    """Whether an instance's output over a missing tracked file or its incremental output
+    refuses the template, as in a run; a surface that names outcomes takes neither."""
+
+
+class Reached(NamedTuple):
+    """What expanding a template when its run reaches it gives (``plan_reached``)."""
+
+    planned: list[tuple[str, str]] | str
+    """The (key, file key) of each instance to add, or why the template fails."""
+    keys: list[tuple[str, str]] | None
+    """The (key, file key) of each file of its source, None where they could not be read."""
+    unknown: list[str]
+    """Each instance the run's targets name whose key no file of the source has."""
+
+
+def plan_reached(
+    template: registry.MapTemplate,
+    read: Callable[[], list[tuple[str, str]]],
+    *,
+    keys_by_source: dict[types.ArtifactIdentity, list[tuple[str, str]]],
+    checks: InstanceChecks,
+) -> Reached:
+    """The step that expands ``template`` once its producer is current, which the run's engine
+    and each walk of a prediction share: the keys of its source, read by ``read`` from the
+    producer's current lock (the one the run just wrote or matched, or the one the walk decided)
+    and its listing, or from the workspace under ``--no-commit``, once for a source
+    (``keys_by_source``), then the instances ``plan_instances`` plans over ``checks``. A read that
+    raises ``OSError`` or a ``PivotError`` fails the template with its reason
+    (``lookup_refusal_reason``, ``refusal_reason``)."""
+    source = template["source"]
+    keys = keys_by_source.get(source)
+    if keys is None:
+        try:
+            keys = read()
+        except OSError as error:
+            return Reached(lookup_refusal_reason(source.producer, error), None, [])
+        except exceptions.PivotError as error:
+            return Reached(refusal_reason(source, error), None, [])
+        keys_by_source[source] = keys
+    wanted = checks.wanted.get(template["info"]["name"], {})
+    present = {key for key, _ in keys}
+    unknown = sorted(
+        {target for key, targets in wanted.items() if key not in present for target in targets}
+    )
+    return Reached(plan_instances(template, keys, checks), keys, unknown)
 
 
 def single_stage_refusal(
@@ -243,10 +290,10 @@ def plan_instances(
                 ownership.stage_output_paths(project_root, planned),
                 project_root,
             )
-            if checks.missing_tracked.paths
+            if checks.missing_tracked.paths and checks.refuses
             else None
         )
-        if refusal is None:
+        if refusal is None and checks.refuses:
             refusal = incremental_checks.incremental_refusal(
                 list(planned),
                 planned,
@@ -454,8 +501,6 @@ def expand_current(
     cache_dir: pathlib.Path | None,
     fetched: Mapping[str, listing.DirListing] | None = None,
     resolved: ResolvedListingLookup | None = None,
-    checks: InstanceChecks | None = None,
-    workspace: store_mod.WorkspaceStore | None = None,
     listing_errors: dict[types.ArtifactIdentity, OSError] | None = None,
 ) -> Expansion:
     """Expand afresh each template of ``pipeline`` whose source's producer is current.
@@ -465,7 +510,7 @@ def expand_current(
     earlier call is removed first (``reset_expansions``), so a command sees the plan as it
     stands. A template mapped over an upstream template's instances expands with it, over the
     same keys, and stays unexpanded when that one does: each is taken after every template it
-    is mapped over (``_mapped_order``), as a run expands it, whatever order the pipeline holds
+    is mapped over (``mapped_order``), as a run expands it, whatever order the pipeline holds
     them in, and the result holds them in the pipeline's order. Each template expands all or
     nothing (``registry.StageRegistry.expand``); a refusal leaves it unexpanded with the reason,
     and names it in ``refused``. ``resolved`` looks up the run-cache walk's listing for the source
@@ -477,22 +522,14 @@ def expand_current(
     committed listing still refuses). If none of these holds the listing, it is named in
     ``listings`` for every template mapped over that source, the ones that reuse its read
     included.
-    ``checks``, when given, are a run's: each template adds the instances ``plan_instances``
-    plans over them, or fails with its reason, recorded as any other refusal (the dry run of
-    ``pivot repro --all --keep-going`` passes the run's own). ``workspace``, when given (that dry
-    run of a ``--no-commit`` run), reads a listing that neither ``fetched``, the committed file
-    nor the cache holds, or that cannot be used, as that run reads its keys: from the directory
-    in the workspace (``workspace_keys``), for a producer the run skips. The run hashes the
-    directory that skip leaves at the lock's record, so a listing any of them holds lists the
-    same files.
     A source whose listing lookup raises ``OSError`` leaves its templates unexpanded and refused
     (``lookup_refusal_reason``), as a run fails them, and the templates after them still expand.
     ``listing_errors``, which only checkout passes, receives that ``OSError``, by source.
     """
     pipeline.reset_expansions()
     result = empty_expansion()
-    read_by_source = dict[types.ArtifactIdentity, _SourceKeys | OSError]()
-    for name in _mapped_order(pipeline):
+    read_by_source = dict[types.ArtifactIdentity, SourceKeys | OSError]()
+    for name in mapped_order(pipeline):
         template = pipeline.get_template(name)
         source = template["source"]
         producer = source.producer
@@ -512,7 +549,7 @@ def expand_current(
         read = read_by_source.get(source)
         if read is None:
             try:
-                read = _source_keys(
+                read = source_keys(
                     source,
                     pipeline.get_stage(producer),
                     locks[producer],
@@ -520,7 +557,7 @@ def expand_current(
                     cache_dir=cache_dir,
                     fetched=fetched,
                     resolved=resolved,
-                    workspace=workspace,
+                    workspace=None,
                 )
             except OSError as error:
                 read = error
@@ -538,22 +575,18 @@ def expand_current(
             result["not_expanded"][name] = refusal_reason(source, keys)
             result["refused"].add(name)
             continue
-        planned = keys if checks is None else plan_instances(template, keys, checks)
-        if isinstance(planned, str):
-            reason = planned
-        else:
-            try:
-                result["expanded"][name] = pipeline.expand_template(name, planned)
-                result["listed"][name] = [f"{name}@{key}" for key, _ in keys]
-                continue
-            except exceptions.PivotError as e:
-                reason = refusal_reason(source, e)
+        try:
+            result["expanded"][name] = pipeline.expand_template(name, keys)
+            result["listed"][name] = [f"{name}@{key}" for key, _ in keys]
+            continue
+        except exceptions.PivotError as e:
+            reason = refusal_reason(source, e)
         result["not_expanded"][name] = reason
         result["refused"].add(name)
     return _in_order(result, pipeline.list_templates())
 
 
-def _mapped_order(pipeline: registry.PipelineLike) -> list[str]:
+def mapped_order(pipeline: registry.PipelineLike) -> list[str]:
     """The templates of ``pipeline`` in an order a run could expand them in: each after every
     template it is mapped over (its ``mapped_deps``). Of the templates that can come next, the
     one the pipeline holds first comes first, so a pipeline that holds each template after the
@@ -589,8 +622,8 @@ def _in_order(result: Expansion, names: list[str]) -> Expansion:
     )
 
 
-class _SourceKeys(NamedTuple):
-    """What ``_source_keys`` read of a template's source directory."""
+class SourceKeys(NamedTuple):
+    """What ``source_keys`` read of a template's source directory."""
 
     keys: list[tuple[str, str]] | exceptions.PivotError
     """The (key, file key) of each file of the directory, or why its templates cannot expand
@@ -601,7 +634,7 @@ class _SourceKeys(NamedTuple):
     or ``fetched`` holds it."""
 
 
-def _source_keys(
+def source_keys(
     source: types.ArtifactIdentity,
     producer: registry.RegistryStageInfo,
     lock_data: types.LockData | None,
@@ -611,7 +644,7 @@ def _source_keys(
     fetched: Mapping[str, listing.DirListing] | None,
     resolved: ResolvedListingLookup | None,
     workspace: store_mod.WorkspaceStore | None,
-) -> _SourceKeys:
+) -> SourceKeys:
     """The (key, file key) of each file of directory output ``source`` of ``producer``, whose
     lock is ``lock_data``, as ``expand_current`` reads them: for a producer the run-cache walk
     resolved from a row (``resolved``, ``explain.WalkListing``), from the listing the walk read,
@@ -630,8 +663,8 @@ def _source_keys(
                 if walked.members is not None
                 else listing.read(None, record, cache_dir, recorded_by=recorded_by)
             )
-            return _SourceKeys(keys_of(members), None)
-        return _SourceKeys(
+            return SourceKeys(keys_of(members), None)
+        return SourceKeys(
             read_keys(
                 source,
                 producer,
@@ -651,19 +684,19 @@ def _source_keys(
                     cache_dir=cache_dir,
                 )
             except (exceptions.ListingMissingError, exceptions.PipelineConfigError) as error:
-                return _SourceKeys(error, None)
-            return _SourceKeys(keys, None)
+                return SourceKeys(error, None)
+            return SourceKeys(keys, None)
         if isinstance(e, exceptions.CorruptListingError):
-            return _SourceKeys(e, None)
+            return SourceKeys(e, None)
         members = None if record is None or fetched is None else fetched.get(record["hash"])
         if members is None:
-            return _SourceKeys(e, None if record is None else MissingListing(record, recorded_by))
+            return SourceKeys(e, None if record is None else MissingListing(record, recorded_by))
         try:
-            return _SourceKeys(keys_of(members), None)
+            return SourceKeys(keys_of(members), None)
         except exceptions.PipelineConfigError as error:
-            return _SourceKeys(error, None)
+            return SourceKeys(error, None)
     except exceptions.PipelineConfigError as e:
-        return _SourceKeys(e, None)
+        return SourceKeys(e, None)
 
 
 def instance_files(

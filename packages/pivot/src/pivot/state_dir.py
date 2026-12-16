@@ -897,6 +897,51 @@ def make_state_dir(state_dir: pathlib.Path) -> pathlib.Path:
     return state_dir
 
 
+def on_read_only(path: pathlib.Path) -> bool:
+    """Whether ``path``, or the nearest directory above it that exists, where a write would
+    make it, lies on a filesystem mounted read-only here (``os.statvfs``'s ``ST_RDONLY``).
+    Raises the ``OSError`` of ``statvfs`` but "no such file"."""
+    while True:
+        try:
+            return bool(os.statvfs(path).f_flag & os.ST_RDONLY)
+        except FileNotFoundError:
+            if path.parent == path:
+                raise
+            path = path.parent
+
+
+def creation_errno(directory: pathlib.Path) -> int | None:
+    """The error number a new entry in ``directory``, or below it, meets, as a read tells: a
+    filesystem mounted read-only, which the kernel answers first (``EROFS``), or a nearest
+    existing entry at or above it that is not a directory this user can write in and search
+    (``EACCES``, ``nearest_entry_problem``)."""
+    if on_read_only(directory):
+        return errno.EROFS
+    if nearest_entry_problem(directory) is not None:
+        return errno.EACCES
+    return None
+
+
+def make_problem(state_dir: pathlib.Path) -> OSError | None:
+    """The error ``make_state_dir`` meets making ``state_dir``, as reads tell, or None: a NUL
+    byte in the path; a file where a directory on the way stands (``ENOTDIR``, naming
+    ``state_dir``); else the error of the first directory missing on the way, which it names
+    (``creation_errno`` of the nearest existing one). A path that exists makes nothing."""
+    if "\0" in os.fspath(state_dir):
+        return OSError(errno.EINVAL, "core.state_dir holds a NUL byte", os.fspath(state_dir))
+    if os.path.lexists(state_dir):
+        return None
+    first = state_dir
+    nearest = state_dir.parent
+    while not os.path.lexists(nearest) and nearest.parent != nearest:
+        first = nearest
+        nearest = nearest.parent
+    if not os.path.isdir(nearest):
+        return OSError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), os.fspath(state_dir))
+    number = creation_errno(nearest)
+    return None if number is None else OSError(number, os.strerror(number), os.fspath(first))
+
+
 def locate_state_dir(root: pathlib.Path) -> pathlib.Path:
     """Return an initialized project's state directory without creating anything.
 

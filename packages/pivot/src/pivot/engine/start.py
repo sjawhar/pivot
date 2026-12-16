@@ -1,21 +1,3 @@
-"""The start of a run: every check ``Engine._orchestrate_execution`` makes before its first
-stage, in its order, as the one function (``plan``) that the run and each prediction of it call:
-``pivot repro --dry-run`` and ``--explain``, ``pivot run --dry-run`` and ``--explain``, and the
-dry run and ``--explain`` of ``pivot repro --all --keep-going``. So each prediction refuses or
-fails exactly when, and as, its run does, and decides with the plan the run decides with.
-``pivot status`` and ``pivot.api.stage_decisions`` name each stage's outcome and take none of
-these refusals; status asks only whether a run of the same targets starts, so it promises no
-removal of an orphan that run never reaches.
-
-The run passes ``writes``: it registers the project in the cache (``naming.register_use``),
-creates its state directory and that directory's database, which its settles read, and restores
-the missing tracked files that ``--checkout-missing`` brings back. A prediction passes the
-read-only check of the registration (``naming.check_use``), which foresees each of its writes
-from reads, and the same tracked-file pass with its writes off
-(``executor.core.verify_tracked_files``). A failure only a write meets (a full disk, an I/O
-error, a change between a read and the write) is the run's alone.
-"""
-
 from __future__ import annotations
 
 import errno
@@ -39,7 +21,7 @@ from pivot import (
 from pivot import state_dir as state_dir_mod
 from pivot.engine import graph as engine_graph
 from pivot.executor import core as executor_core
-from pivot.storage import member_skip, naming, ownership
+from pivot.storage import member_skip, naming, ownership, track
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 
@@ -94,6 +76,16 @@ class Start(NamedTuple):
     """Each instance a stage of ``stage_order`` keeps from when it was mapped, with that stage
     (``expansion.old_instances``): the run removes each before any stage, unless it commits
     nothing, and ``pivot run --dry-run`` names each."""
+    no_commit: bool
+    """The run commits nothing (``--no-commit``): its expansion reads a producer's keys from the
+    workspace (``expansion.workspace_keys``)."""
+    tracked: dict[str, track.PvtData] | None
+    """Under a prediction's ``--allow-missing``, every ``.pvt``'s data, each a stage's own member
+    of its output aside (``member_skip.own_member_skip``): a missing dependency takes its
+    tracked file's hash. None otherwise."""
+    refused: dict[str, exceptions.PivotError]
+    """Each stage whose fingerprint cannot be computed, with that error: none in a run's plan,
+    which refuses on the first; a decision plan's (``decision_plan``) names each cannot_run."""
 
 
 class StartInvalid(Exception):  # noqa: N818 - a watch session's signal, not an error it shows
@@ -127,11 +119,25 @@ def plan(  # noqa: C901, PLR0912, PLR0913, PLR0915 - the run's steps, in its ord
     awaiting_inputs: bool = False,
     on_inputs_met: Callable[[], None] | None = None,
     allow_missing: bool = False,
+    no_commit: bool = False,
     warn: bool = True,
 ) -> Start:
     """The checks a run of ``stages`` (resolved names, an instance's included; None for every
-    stage) makes before its first stage, in its order, and the plan it starts with. Each check
-    refuses with the run's own error.
+    stage) makes before its first stage, in its order, and the plan it starts with: the one
+    function ``Engine._orchestrate_execution`` and each prediction of the run call (``pivot repro
+    --dry-run`` and ``--explain``, ``pivot run --dry-run`` and ``--explain``, and the dry run and
+    ``--explain`` of ``pivot repro --all --keep-going``). Each check refuses with the run's own
+    error, so each prediction refuses or fails exactly when, and as, its run does, and walks the
+    execution order this returns (``status.walk_run_cache``). ``pivot status`` and
+    ``pivot.api.stage_decisions`` take none of these refusals (``decision_plan``).
+
+    The run passes ``writes``: it registers the project in the cache (``naming.register_use``),
+    creates its state directory and that directory's database, which its settles read, and
+    restores the missing tracked files that ``--checkout-missing`` brings back. A prediction
+    passes the read-only check of the registration (``naming.check_use``), which foresees each
+    of its writes from reads, and the same tracked-file pass with its writes off
+    (``executor.core.verify_tracked_files``). A failure only a write meets (a full disk, an I/O
+    error, a change between a read and the write) is the run's alone.
 
     In order:
     1. The pipeline's state directories and source files are the ones it loaded with, and no
@@ -155,7 +161,8 @@ def plan(  # noqa: C901, PLR0912, PLR0913, PLR0915 - the run's steps, in its ord
        missing tracked file a stage reads; a run in leave-out mode leaves out each stage with a
        missing input, with a ``Skipping:`` warning each, and every target whose stage it leaves
        out (``expansion.keep_targets``); any other run stops on the one missing input, or on
-       every one. ``allow_missing``, which only a prediction takes, skips 4 and 6.
+       every one. ``allow_missing``, which only a prediction takes, skips 4 and 6 and reads
+       every ``.pvt`` instead (``Start.tracked``).
     7. An unknown target stage, and, for a run of named stages only (``single_stage``), a
        target that is a template (``expansion.single_stage_refusal``).
     8. The execution order; with none, the run runs nothing and the start ends here.
@@ -170,6 +177,7 @@ def plan(  # noqa: C901, PLR0912, PLR0913, PLR0915 - the run's steps, in its ord
 
     A run that passes every check gets the instances its stages keep from when they were
     mapped (``Start.old_instances``), the one list it removes and its dry run names.
+    ``no_commit`` is the run's ``--no-commit``, which its expansion reads keys by.
 
     ``watching``: a watch or serve session, which reloads where 1 refuses and waits for a
     missing input or an edit where 6, 10, 11 or 12 refuse (``StartInvalid``).
@@ -225,7 +233,10 @@ def plan(  # noqa: C901, PLR0912, PLR0913, PLR0915 - the run's steps, in its ord
         restorable={},
         restored={},
     )
-    if not allow_missing:
+    tracked: dict[str, track.PvtData] | None = None
+    if allow_missing:
+        tracked = track.discover_pvt_files(project_root, skip=skip)
+    else:
         found = executor_core.verify_tracked_files(
             project_root,
             writes=writes,
@@ -323,6 +334,9 @@ def plan(  # noqa: C901, PLR0912, PLR0913, PLR0915 - the run's steps, in its ord
             force=force,
         ),
         old_instances={},
+        no_commit=no_commit,
+        tracked=tracked,
+        refused={},
     )
     if awaiting_inputs and stages and dep_errors:
         # Across all pipelines with keep-going, a stage still missing an input stays out
@@ -415,6 +429,84 @@ def plan(  # noqa: C901, PLR0912, PLR0913, PLR0915 - the run's steps, in its ord
             default_state_dir=state_dir,
             cache_dir=cache_dir / "files",
         ),
+    )
+
+
+def decision_plan(
+    pipeline: PipelineLike,
+    stages: list[str] | None,
+    *,
+    single_stage: bool,
+    force: bool,
+    allow_missing: bool = False,
+) -> Start:
+    """The plan ``pivot status``, ``pivot.api.stage_decisions``, the RPC ``explain`` and
+    ``pivot verify`` decide with, from the steps of ``plan`` that refuse nothing: the mapped
+    targets (step 3, ``expansion.mapped_targets``), the graph of the stages and templates, the
+    execution order (step 8, which raises ``StageNotFoundError`` for a target the graph lacks),
+    ``params.yaml`` (step 11) and the fingerprint of each stage of the order (step 12), whose
+    errors it keeps (``Start.refused``) for the walk to name each such stage cannot_run, where
+    the run refuses before any stage. A template adds the instances the targets name and fails
+    on a key no file has, and refuses nothing else (``expansion.InstanceChecks.refuses``).
+    Under ``allow_missing``, every ``.pvt``'s data (``Start.tracked``). No tracked file, missing
+    input, incremental output or resource is checked, and nothing is written."""
+    project_root = project.get_project_root()
+    pipeline.reset_expansions()
+    all_stages = {name: pipeline.get_stage(name) for name in pipeline.list_stages()}
+    templates = {name: pipeline.get_template(name) for name in pipeline.list_templates()}
+    graph_targets = stages
+    wanted = dict[str, dict[str, set[str]]]()
+    if stages:
+        graph_targets, wanted = expansion.mapped_targets(stages, templates)
+    graph_stages = {**all_stages, **{name: t["info"] for name, t in templates.items()}}
+    graph = engine_graph.build_graph(graph_stages)
+    stage_dag = engine_graph.get_stage_dag(graph)
+    execution_order = engine_graph.get_execution_order(
+        stage_dag, graph_targets, single_stage=single_stage
+    )
+    stage_order = [name for name in execution_order if name not in templates]
+    tracked = None
+    if allow_missing:
+        tracked = track.discover_pvt_files(
+            project_root,
+            skip=member_skip.own_member_skip(
+                project_root,
+                all_stages,
+                config.locate_state_dir(),
+                config.locate_cache_dir() / "files",
+            ),
+        )
+    missing = ownership.MissingTracked(paths=[], checkout_attempted=False)
+    return Start(
+        found=executor_core.MissingTrackedFiles(missing=missing, restorable={}, restored={}),
+        stages=graph_stages,
+        left_out={},
+        targets=list(stages) if stages else [],
+        left_out_targets={},
+        store=store_mod.WorkspaceStore(
+            project_root=project_root,
+            pipeline_name=pipeline.name,
+            input_bindings=pipeline.input_bindings,
+        ),
+        graph=graph,
+        stage_dag=stage_dag,
+        execution_order=execution_order,
+        run_templates=[name for name in execution_order if name in templates],
+        stage_order=stage_order,
+        stage_resources={},
+        capacities={},
+        overrides=parameters.load_params_yaml(pipeline, validate_values=False),
+        checks=expansion.InstanceChecks(
+            wanted=wanted,
+            missing_tracked=missing,
+            allow_uncached_incremental=True,
+            force=force,
+            refuses=False,
+        ),
+        old_instances={},
+        no_commit=False,
+        tracked=tracked,
+        refused=fingerprint_errors(pipeline, stage_order),
     )
 
 

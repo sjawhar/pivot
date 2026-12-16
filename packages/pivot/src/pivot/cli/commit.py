@@ -79,9 +79,15 @@ def commit_command(ctx: click.Context, stages: tuple[str, ...]) -> None:
     )
     try:
         if (mapped is None or mapped) and pipeline.list_templates():
-            # The producers are committed now: expand as a run would, then commit the instances
-            # (every stale one, or those the targets name)
-            result, _ = cli_helpers.expand_mapped_stages()
+            from pivot import status
+
+            # The producers are committed now: expand as a run would, through the walk of the
+            # plan that refuses nothing, then commit the instances (every stale one, or those
+            # the targets name)
+            _, walked = status.walk_decisions(
+                pipeline, mapped, mapped, None, single_stage=False, force=False
+            )
+            result = walked.mapped
             instances = (
                 [name for added in result["expanded"].values() for name in added]
                 if mapped is None

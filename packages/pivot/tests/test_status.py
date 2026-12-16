@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from pytest_mock import MockerFixture
 
     from pivot.registry import PipelineLike as Pipeline
+    from pivot.types import PipelineStatusInfo, StageExplanation
 
 # =============================================================================
 # Note: Tests use set_project_root fixture from conftest.py which patches
@@ -68,6 +69,25 @@ def _helper_write_tracked_directory(project_root: pathlib.Path, name: str) -> No
     )
 
 
+def _helper_explanations(
+    pipeline: Pipeline, targets: list[str] | None = None
+) -> list[StageExplanation]:
+    """Each stage's explanation as ``pivot status --explain`` gives it, for ``targets`` (None for
+    every stage)."""
+    _, walked = status.walk_decisions(
+        pipeline, targets, targets, None, single_stage=False, force=False
+    )
+    return status.explanations_shown(pipeline, walked, targets, None)
+
+
+def _helper_status(
+    pipeline: Pipeline, targets: list[str] | None = None
+) -> list[PipelineStatusInfo]:
+    """Each stage's status row as ``pivot status`` gives it, for ``targets`` (None for every
+    stage)."""
+    return status.explanations_to_status(_helper_explanations(pipeline, targets))
+
+
 # =============================================================================
 # Pipeline Status Tests
 # =============================================================================
@@ -86,13 +106,7 @@ def test_pipeline_status_all_cached(
 
     monkeypatch.chdir(set_project_root)
     executor.run(pipeline=test_pipeline)
-    all_stages = test_pipeline.snapshot()
-    results, _ = status.get_pipeline_status(
-        None,
-        single_stage=False,
-        all_stages=all_stages,
-        pipeline=test_pipeline,
-    )
+    results = _helper_status(test_pipeline)
 
     assert len(results) == 1
     assert results[0]["name"] == "test/stage_a"
@@ -109,13 +123,7 @@ def test_pipeline_status_some_stale(
 
     helpers.register_test_stage(_helper_stage_a, name="stage_a", deps={"input_file": "input.txt"})
 
-    all_stages = test_pipeline.snapshot()
-    results, _ = status.get_pipeline_status(
-        None,
-        single_stage=False,
-        all_stages=all_stages,
-        pipeline=test_pipeline,
-    )
+    results = _helper_status(test_pipeline)
 
     assert len(results) == 1
     assert results[0]["name"] == "test/stage_a"
@@ -132,13 +140,7 @@ def test_pipeline_status_upstream_stale(
 
     _helper_register_two_stages()
 
-    all_stages = test_pipeline.snapshot()
-    results, _ = status.get_pipeline_status(
-        None,
-        single_stage=False,
-        all_stages=all_stages,
-        pipeline=test_pipeline,
-    )
+    results = _helper_status(test_pipeline)
 
     assert len(results) == 2
 
@@ -171,10 +173,8 @@ def test_status_carries_each_stages_recovery_and_marks_one_stale_only_for_its_up
     for record in locked["output_hashes"].values():
         cache.get_cache_path(config.get_cache_dir() / "files", record["hash"]).unlink()
 
-    enriched = status.get_pipeline_explanations(
-        None, False, mock_discovery.snapshot(), mock_discovery
-    )
-    rows = status._explanations_to_status(enriched)
+    enriched = _helper_explanations(mock_discovery)
+    rows = status.explanations_to_status(enriched)
     expected = {"test/make": Recovery.PULL_OUTPUTS, "test/use": Recovery.UPSTREAM}
     for entries in (
         {e["stage_name"]: e["recovery"] for e in enriched if "recovery" in e},
@@ -202,9 +202,7 @@ def test_a_stage_downstream_of_one_that_must_run_has_no_recovery(
     stage_lock.write(locked)
     (root / "input.txt").write_text("changed")
 
-    enriched = status.get_pipeline_explanations(
-        None, False, mock_discovery.snapshot(), mock_discovery
-    )
+    enriched = _helper_explanations(mock_discovery)
     assert {e["stage_name"]: e["upstream_stale"] for e in enriched} == {
         "test/run": [],
         "test/fetch": ["test/run"],
@@ -222,13 +220,7 @@ def test_pipeline_status_specific_stages(
 
     _helper_register_two_stages()
 
-    all_stages = test_pipeline.snapshot()
-    results, _ = status.get_pipeline_status(
-        ["test/stage_a"],
-        single_stage=False,
-        all_stages=all_stages,
-        pipeline=test_pipeline,
-    )
+    results = _helper_status(test_pipeline, ["test/stage_a"])
 
     assert len(results) == 1
     assert results[0]["name"] == "test/stage_a"
@@ -277,14 +269,10 @@ def test_pipeline_status_uses_per_stage_state_dir(
     all_stages["test/stage_a"]["state_dir"] = custom_state_dir
     _helper_make_state_dbs(config.get_state_dir(), custom_state_dir)
 
-    status.get_pipeline_status(
-        None, single_stage=False, all_stages=all_stages, pipeline=test_pipeline
-    )
+    _helper_status(test_pipeline)
     assert _helper_saved_hash(custom_state_dir, input_file) == cache.hash_file(input_file)[0]
     write_back = mocker.spy(state_mod, "save_file_hashes")
-    status.get_pipeline_status(
-        None, single_stage=False, all_stages=all_stages, pipeline=test_pipeline
-    )
+    _helper_status(test_pipeline)
 
     assert [(call.args[0], list(call.args[1])) for call in write_back.call_args_list] == [
         (custom_state_dir, [])
@@ -308,9 +296,7 @@ def test_pipeline_status_saves_each_stages_reads_in_its_own_state_dir(
     _helper_make_state_dbs(stage_a_dir, custom_state_dir)
     write_back = mocker.spy(state_mod, "save_file_hashes")
 
-    status.get_pipeline_status(
-        None, single_stage=False, all_stages=all_stages, pipeline=test_pipeline
-    )
+    _helper_status(test_pipeline)
 
     assert {
         directory: (
@@ -345,9 +331,7 @@ def test_pipeline_status_saves_stages_sharing_a_state_dir_in_one_write(
     _helper_make_state_dbs(state_dir)
     write_back = mocker.spy(state_mod, "save_file_hashes")
 
-    status.get_pipeline_status(
-        None, single_stage=False, all_stages=all_stages, pipeline=test_pipeline
-    )
+    _helper_status(test_pipeline)
 
     write_back.assert_called_once()
     assert write_back.call_args.args[0] == state_dir
@@ -865,84 +849,6 @@ def test_suggestions_orphaned_instances_suggest_repro(count: int, expected: str)
     assert suggestions == [expected]
 
 
-# =============================================================================
-# Graph Parameter Tests
-# =============================================================================
-
-
-def _helper_test_stage(input_file: str) -> str:
-    return f"output:{input_file}"
-
-
-def test_get_pipeline_status_uses_provided_graph(
-    set_project_root: pathlib.Path,
-    test_pipeline: Pipeline,
-) -> None:
-    """get_pipeline_status uses provided graph instead of building one."""
-    from pivot.engine import graph as engine_graph
-
-    (set_project_root / ".git").mkdir(exist_ok=True)
-    (set_project_root / "test_input.txt").write_text("data")
-
-    helpers.register_test_stage(
-        _helper_test_stage, name="test_stage", deps={"input_file": "test_input.txt"}
-    )
-
-    # Build graph externally (simulating Engine)
-    all_stages = test_pipeline.snapshot()
-    external_graph = engine_graph.build_graph(all_stages)
-
-    # Call status with provided graph
-    results, returned_graph = status.get_pipeline_status(
-        stages=["test/test_stage"],
-        single_stage=False,
-        all_stages=all_stages,
-        pipeline=test_pipeline,
-        graph=external_graph,
-    )
-
-    # Verify it found the stage
-    assert len(results) == 1
-    assert results[0]["name"] == "test/test_stage"
-
-    # Verify returned graph is a stage-only DAG (not the bipartite graph)
-    assert "test/test_stage" in returned_graph.nodes()
-    # Bipartite graph would have "stage:test/test_stage", not "test/test_stage"
-    assert "stage:test/test_stage" not in returned_graph.nodes()
-
-
-def test_get_pipeline_explanations_uses_provided_graph(
-    set_project_root: pathlib.Path,
-    test_pipeline: Pipeline,
-) -> None:
-    """get_pipeline_explanations uses provided graph instead of building one."""
-    from pivot.engine import graph as engine_graph
-
-    (set_project_root / ".git").mkdir(exist_ok=True)
-    (set_project_root / "test_input.txt").write_text("data")
-
-    helpers.register_test_stage(
-        _helper_test_stage, name="test_stage", deps={"input_file": "test_input.txt"}
-    )
-
-    # Build graph externally (simulating Engine)
-    all_stages = test_pipeline.snapshot()
-    external_graph = engine_graph.build_graph(all_stages)
-
-    # Call explanations with provided graph
-    explanations = status.get_pipeline_explanations(
-        stages=["test/test_stage"],
-        single_stage=False,
-        all_stages=all_stages,
-        pipeline=test_pipeline,
-        graph=external_graph,
-    )
-
-    # Verify it found the stage
-    assert len(explanations) == 1
-    assert explanations[0]["stage_name"] == "test/test_stage"
-
-
 def _helper_read(path: str) -> str:
     return path
 
@@ -966,14 +872,20 @@ def _helper_decisions(
     pipeline: Pipeline, restorable: dict[str, track.PvtData] | None = None
 ) -> dict[str, tuple[str | None, str | None]]:
     """Each stage's outcome and run key, explained with the missing tracked files of
-    ``restorable`` counted as restored (``status.get_pipeline_explanations``)."""
-    explanations = status.get_pipeline_explanations(
+    ``restorable`` counted as restored (``status.walk_run_cache``)."""
+    all_stages = pipeline.snapshot()
+    stage_dag = engine_graph.get_stage_dag(engine_graph.build_graph(all_stages))
+    walked = status.walk_run_cache(
+        engine_graph.get_execution_order(stage_dag, None),
+        all_stages,
+        pipeline,
         None,
-        single_stage=False,
-        all_stages=pipeline.snapshot(),
-        pipeline=pipeline,
+        stage_dag=stage_dag,
+        force=False,
+        known=None,
         restorable=restorable,
     )
+    explanations = list(walked.explanations.values())
     return {
         explanation["stage_name"]: (explanation.get("outcome"), explanation.get("run_key"))
         for explanation in explanations

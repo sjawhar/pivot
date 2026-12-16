@@ -173,7 +173,7 @@ def test_a_current_producer_expands_every_template(
         refused=set[str](),
     )
     assert sorted(pipeline.list_stages()) == sorted(["p/_stage_plan", *_CUTS, *_BUILDS])
-    assert list(known) == ["p/_stage_plan"], "the explanations it read, for the caller to reuse"
+    assert list(known.explanations) == ["p/_stage_plan"], "the walk's decisions, for reuse"
 
 
 def test_a_template_reached_through_another_pipeline_expands_after_the_one_it_is_mapped_over(
@@ -334,7 +334,7 @@ def test_a_stale_producer_leaves_its_templates_not_expanded_naming_why(
     _write_plan(root, {"a": 1, "b": 3})
 
     result, _ = status.expand_current(pipeline)
-    rows = status.not_expanded_status(result)
+    rows = status.not_expanded_status(pipeline, result)
 
     assert result["expanded"] == {}
     assert result["not_expanded"]["p/_stage_cut"].startswith("waits for 'p/_stage_plan': ")
@@ -590,16 +590,16 @@ def test_a_pipeline_without_templates_reads_nothing(
     with compose.Pipeline("p", root=root) as pipeline:
         compose.stage(_stage_build)(pipeline.input("cut.yaml", t=dict[str, int]))
 
-    def _no_explanation(*_args: object, **_kwargs: object) -> NoReturn:
-        pytest.fail("no explanation is read")
+    def _no_walk(*_args: object, **_kwargs: object) -> NoReturn:
+        pytest.fail("no stage is walked")
 
-    monkeypatch.setattr(status, "_explanations_for", _no_explanation)
+    monkeypatch.setattr(status, "walk_run_cache", _no_walk)
 
     assert status.expand_current(pipeline) == (
         expansion.Expansion(
             expanded={}, listed={}, not_expanded={}, listings={}, refused=set[str]()
         ),
-        {},
+        status.no_walk(),
     )
 
 

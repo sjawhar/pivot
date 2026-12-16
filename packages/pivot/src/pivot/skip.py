@@ -5,7 +5,9 @@ import enum
 import json
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
-from pivot import exceptions, gc_guard, types
+import pydantic
+
+from pivot import display, exceptions, gc_guard, parameters, run_history, types
 from pivot.types import (
     ArtifactIdentity,
     ChangeDecision,
@@ -24,11 +26,10 @@ from pivot.types import (
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
 
-    import pydantic
-
-    from pivot import explain, parameters, run_history
+    from pivot import explain
     from pivot.registry import RegistryStageInfo
     from pivot.remote import run_cache
+    from pivot.storage import stage_files
 
 # A code manifest carries one of these prefixes, followed by module names, when it does not
 # describe the user code its stage runs: modules a run imported that the fingerprint does not
@@ -73,27 +74,6 @@ def empty_dirs_unrecorded_reason(refs: list[types.ArtifactRef]) -> str:
     not record the empty directories they hold."""
     keys = ", ".join(types.identity_key(ref.identity) for ref in refs)
     return f"Output holds empty directories its lock does not record: {keys}"
-
-
-class OutputRestoreResult(NamedTuple):
-    """Whether output restoration succeeded and wrote workspace bytes.
-
-    ``unavailable`` lists outputs that neither match their locked hash nor can be restored
-    from the cache. ``empty_dirs_unrecorded`` lists outputs that hold every file their locked
-    listing records plus empty directories it records none of
-    (``worker.unrecorded_empty_dirs_only``): restoring such an output would delete the
-    directories, so the stage runs instead. ``to_restore`` lists outputs that differ from their
-    locked hash and that the cache holds: a restore writes them from the cache, a check only
-    names them, so a check whose result is available with nothing to restore writes nothing when
-    restored. A check (``restore=False``) lists every such output; a restore stops at the first
-    unusable one, since the stage must run anyway.
-    """
-
-    available: bool
-    outputs_restored: bool
-    unavailable: list[types.ArtifactRef]
-    empty_dirs_unrecorded: list[types.ArtifactRef]
-    to_restore: list[types.ArtifactRef]
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -188,7 +168,9 @@ class Observer(RestartProofs, Protocol):
 
     def unavailable_reads(self, lock_data: LockData) -> UnavailableReads | None: ...
 
-    def outputs(self, stage: DecisionStage, lock_data: LockData) -> OutputRestoreResult: ...
+    def outputs(
+        self, stage: DecisionStage, lock_data: LockData
+    ) -> stage_files.OutputRestoreResult: ...
 
     def unavailable_outputs_reason(self, unavailable: list[types.ArtifactRef]) -> str: ...
 
@@ -218,6 +200,22 @@ class Observer(RestartProofs, Protocol):
         ...
 
 
+def will_run(outcome: types.DecisionOutcome) -> bool:
+    """Whether a stage decided ``outcome`` shows stale: it runs, cannot run or waits."""
+    return outcome in ("run", "cannot_run", "waits")
+
+
+def missing_deps_reason(missing: Sequence[str]) -> str:
+    """The reason that names each dependency of ``missing`` that does not exist."""
+    return f"Missing deps: {', '.join(missing)}"
+
+
+def unreadable_deps_reason(unreadable: Sequence[str]) -> str:
+    """The reason that names each dependency of ``unreadable`` that cannot be read, as
+    ``storage.stage_files.unreadable_dependency`` names it."""
+    return f"Unreadable deps: {', '.join(unreadable)}"
+
+
 def _decision(  # noqa: PLR0913 - keep the outcome and its explanation consistent
     stage: DecisionStage,
     outcome: types.DecisionOutcome,
@@ -238,7 +236,7 @@ def _decision(  # noqa: PLR0913 - keep the outcome and its explanation consisten
     waiting = list(waits_on)
     explanation = types.StageExplanation(
         stage_name=stage.name,
-        will_run=outcome in ("run", "cannot_run", "waits"),
+        will_run=will_run(outcome),
         is_forced=force,
         reason=reason,
         code_changes=changes["code_changes"]
@@ -284,13 +282,6 @@ def effective_params(stage: DecisionStage, *, force: bool) -> dict[str, Any] | D
         PipelineConfigError: The params are nested too deep to serialize, or a secret in them is
             nested too deep to hash (``parameters.encode_params``).
     """
-    # These modules reach skip through their own imports; loading them here also keeps the
-    # CLI's import of the lock comparison independent of the executor and remote clients, and
-    # keeps pydantic out of each process that imports the fingerprint, which imports this module.
-    import pydantic
-
-    from pivot import display, parameters
-
     try:
         return parameters.get_effective_params(stage.params_instance, stage.name, stage.overrides)
     except pydantic.ValidationError as error:
@@ -338,9 +329,6 @@ def decide(
     waits_on: Sequence[str] = (),
 ) -> Decision:
     """Decide one stage: validate inputs, compare its lock, then try local and remote rows."""
-    # Loaded here, as ``effective_params`` loads its modules
-    from pivot import display, run_history
-
     params = effective_params(stage, force=force)
     if isinstance(params, Decision):
         return params
@@ -360,9 +348,9 @@ def decide(
         if param_changes:
             reasons.append("Params changed")
         if hashed.missing:
-            reasons.append(f"Missing deps: {', '.join(hashed.missing)}")
+            reasons.append(missing_deps_reason(hashed.missing))
         if hashed.unreadable:
-            reasons.append(f"Unreadable deps: {', '.join(hashed.unreadable)}")
+            reasons.append(unreadable_deps_reason(hashed.unreadable))
         return _decision(
             stage,
             "cannot_run",

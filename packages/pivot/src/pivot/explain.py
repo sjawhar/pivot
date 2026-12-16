@@ -6,8 +6,7 @@ import pathlib
 from typing import TYPE_CHECKING, NamedTuple
 
 from pivot import exceptions, project, registry, types
-from pivot.executor import worker
-from pivot.storage import cache, listing, lock, path_forms, state, track
+from pivot.storage import cache, listing, lock, path_forms, stage_files, state, track
 from pivot.storage import store as store_mod
 from pivot.types import ArtifactIdentity, FileHashEntry, HashInfo, LockData, identity_from_key
 
@@ -377,7 +376,7 @@ class DependencyHashes(NamedTuple):
     missing: list[str]
     """The key of each dependency that exists nowhere and that no tracked file gives a hash."""
     unreadable: list[str]
-    """Each dependency that cannot be read, named with why (``worker.hash_dependencies``)."""
+    """Each dependency that cannot be read, named with why (``stage_files.hash_dependencies``)."""
 
 
 def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's hash can come from
@@ -397,7 +396,7 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
     """The hash of each of a stage's dependencies, as a stage's decision takes them
     (``decision_inputs.Observer``), in the run and in the prediction walk: ``known``'s for a
     dependency it holds, the disk's for every
-    other (``worker.hash_dependencies``, with ``state_db``), and, for one
+    other (``stage_files.hash_dependencies``, with ``state_db``), and, for one
     missing on disk, the ``.pvt`` hash of the tracked file of ``tracked_files`` that tracks it,
     else, with ``allow_missing``, the hash ``recorded`` (the stage's lock, None for none) holds.
     With ``restored``, the paths a ``--checkout-missing`` restore brings back, a directory on
@@ -422,7 +421,7 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
     )
     if hashed_dirs is None and restored is not None:
         hashed_dirs = dict[str, listing.HashedDirectory]()
-    str_hashes, missing_deps, unreadable_deps, dep_entries = worker.hash_dependencies(
+    str_hashes, missing_deps, unreadable_deps, dep_entries = stage_files.hash_dependencies(
         {name: ref for name, ref in pending_deps.items() if name not in restoring},
         store,
         state_db,

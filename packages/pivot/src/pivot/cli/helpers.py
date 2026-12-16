@@ -18,13 +18,13 @@ if TYPE_CHECKING:
     from pivot.cli import CliContext
     from pivot.config import CheckoutMode
     from pivot.engine.start import Start
-    from pivot.expansion import Expansion, InstanceChecks
+    from pivot.expansion import Expansion
     from pivot.registry import PipelineLike, RegistryStageInfo
     from pivot.remote.run_cache import RemoteRef, RowPush
     from pivot.status import WalkResult
     from pivot.storage import listing, track
     from pivot.storage.store import WorkspaceStore
-    from pivot.types import ArtifactIdentity, OnError, StageExplanation
+    from pivot.types import ArtifactIdentity, OnError
 
 from pivot import display, exceptions, incremental_checks, names, project
 from pivot.cli import decorators as cli_decorators
@@ -89,88 +89,40 @@ def get_graph_stages(expanded: Collection[str] = ()) -> dict[str, RegistryStageI
     }
 
 
-def expand_mapped_stages(
+def expand_mapped_stages(  # noqa: PLR0913 - status.expand_current's options
+    remote: RemoteRef | None = None,
     *,
     force: bool = False,
-    allow_missing: bool = False,
     fetched: Mapping[str, listing.DirListing] | None = None,
-    restorable: Mapping[str, track.PvtData] | None = None,
-    linked: Collection[str] = (),
-    checks: InstanceChecks | None = None,
-    no_commit: bool = False,
-    pullable: bool = False,
-    pull_current: bool = False,
-    listing_errors: dict[ArtifactIdentity, OSError] | None = None,
-) -> tuple[Expansion, dict[str, StageExplanation]]:
-    """Expand each mapped stage of the Pipeline in context whose producer is current, as a run
-    would (``status.expand_current``, a listing the cache lacks taken from ``fetched``, the
-    missing tracked files of ``restorable`` counted as present, the restore linking those of
-    ``linked`` as the cache's whole tree, the instances ``expansion.plan_instances`` plans over
-    ``checks`` added, the keys read as a ``--no-commit`` run reads them with ``no_commit``), and
-    return the expansion with the explanations it read. A command that lists stages calls it
-    first, so the stages it lists hold the instances.
-    ``pullable`` (the commands that show or move stages rather than predict a run) and
-    ``pull_current`` (verify --allow-missing) also count current a producer a pull brings up to
-    date (``status.expand_current``).
-    ``listing_errors``, which only checkout passes, receives, by source, the ``OSError`` of each
-    mapped source whose listing lookup raised one; the expansion goes on past it
-    (``expansion.expand_current``)."""
-    from pivot import status as status_mod
-
-    return status_mod.expand_current(
-        get_pipeline(),
-        force=force,
-        allow_missing=allow_missing,
-        fetched=fetched,
-        restorable=restorable,
-        linked=linked,
-        checks=checks,
-        no_commit=no_commit,
-        pullable=pullable,
-        pull_current=pull_current,
-        listing_errors=listing_errors,
-    )
-
-
-def expand_mapped_stages_walked(
-    remote: RemoteRef | None,
-    *,
-    force: bool = False,
-    allow_missing: bool = False,
-    fetched: Mapping[str, listing.DirListing] | None = None,
-    restorable: Mapping[str, track.PvtData] | None = None,
-    linked: Collection[str] = (),
-    checks: InstanceChecks | None = None,
-    no_commit: bool = False,
     known: WalkResult | None = None,
     jobs: int | None = None,
     pullable: bool = False,
-    pull_current: bool = False,
+    restorable: Mapping[str, track.PvtData] | None = None,
+    linked: Collection[str] = (),
+    listing_errors: dict[ArtifactIdentity, OSError] | None = None,
+    writes: bool = True,
 ) -> tuple[Expansion, WalkResult]:
-    """``expand_mapped_stages`` under ``--remote-run-cache``: the run-cache walk on ``remote``
-    decides whether each producer is current (``status.expand_current_walked``, ``jobs``
-    requests at once: `pivot pull`'s limit, None for the backends' default), keeping the
-    decisions of ``known``, what an earlier such walk of the command settled
-    (``WalkResult.settled``), with ``pullable`` and ``pull_current`` as ``expand_mapped_stages``
-    takes them. Returns the expansion with the walk, which the command passes on as ``walked``."""
+    """Expand each mapped stage of the Pipeline in context whose producer is current, for a
+    command that lists or moves stages (``status.expand_current``, its options as it takes
+    them; ``jobs``, `pivot pull`'s limit on ``remote``'s requests at once, None for the
+    backends' default), so the stages it lists hold the instances. Returns the expansion with the
+    walk, which a command with ``remote`` passes on as ``known`` once settled."""
     # The CLI keeps pivot.remote out of import time, so the default is read here
     from pivot import status as status_mod
     from pivot.remote import batch
 
-    return status_mod.expand_current_walked(
+    return status_mod.expand_current(
         get_pipeline(),
         remote,
         force=force,
-        allow_missing=allow_missing,
         fetched=fetched,
-        restorable=restorable,
-        linked=linked,
-        checks=checks,
-        no_commit=no_commit,
         known=known,
         jobs=batch.DEFAULT_CONCURRENCY if jobs is None else jobs,
         pullable=pullable,
-        pull_current=pull_current,
+        restorable=restorable,
+        linked=linked,
+        listing_errors=listing_errors,
+        writes=writes,
     )
 
 
@@ -191,13 +143,12 @@ def templates_and_upstream(templates: Iterable[str], pipeline: PipelineLike) -> 
 
 def resolve_run_targets(targets: list[str]) -> list[str]:
     """``targets`` for a run that expands mapped stages (``Pipeline.map``) as it goes,
-    ``pivot repro``.
-
-    A name of a stage, a template or one of its instances becomes the name
-    ``names.resolve_target`` gives; the run reaches an instance through its template and adds
-    that instance alone of the template's, with its chain. An instance is checked as
-    ``pivot status`` checks it (``resolve_mapped_targets``): when its template expands now, the
-    expansion must add it. Any other target is left for the caller to resolve as an output path.
+    ``pivot repro``: a name of a stage, a template or one of its instances becomes the name
+    ``names.resolve_target`` gives, and the run reaches an instance through its template, which
+    adds that instance alone with its chain (``engine.start.plan``'s mapping). An instance is
+    checked as ``pivot status`` checks it: when its template expands now, the expansion must add
+    it. That expansion saves nothing (``writes``): the run, or its prediction, decides each
+    stage afterwards. Any other target is left for the caller to resolve as an output path.
 
     Raises:
         StageNotFoundError: Naming every instance whose template expands now without it, as
@@ -209,7 +160,6 @@ def resolve_run_targets(targets: list[str]) -> list[str]:
     registered = dict.fromkeys(pipeline.list_stages())
     templates = pipeline.list_templates()
     named = list[str]()
-    # Each instance named, by the target naming it
     instances = dict[str, str]()
     for target in targets:
         name = names.resolve_target(target, registered, templates)
@@ -218,14 +168,15 @@ def resolve_run_targets(targets: list[str]) -> list[str]:
             instances[target] = name
     if not instances:
         return named
-    result, _ = expand_mapped_stages()
+    result, _ = expand_mapped_stages(writes=False)
     available = [*pipeline.list_stages(), *templates]
     pipeline.reset_expansions()
-    unknown = list[str]()
-    for target, name in instances.items():
-        template = registry.template_of(name, templates)
-        if template in result["expanded"] and name not in result["expanded"][template]:
-            unknown.append(target)
+    unknown = [
+        target
+        for target, name in instances.items()
+        if (template := registry.template_of(name, templates)) in result["expanded"]
+        and name not in result["expanded"][template]
+    ]
     if unknown:
         raise exceptions.StageNotFoundError(unknown, available_stages=available)
     return named
@@ -331,52 +282,6 @@ def not_expanded_note(waiting: Mapping[str, str]) -> str:
     return "\n".join(lines)
 
 
-def resolve_mapped_targets(
-    stages: list[str] | None, result: Expansion
-) -> tuple[list[str] | None, list[str] | None]:
-    """Resolve stage targets after an expansion (``expand_mapped_stages``).
-
-    Each target is resolved by ``names.resolve_targets``. An expanded template stands for its
-    instances. A template not expanded, or an instance named for one (``<template>@<key>``),
-    stands for its producer, whose run would expand it, and is returned beside the stages with
-    every template it is mapped over, to show as not yet expanded.
-    Returns (stage targets, templates to show; None for every unexpanded one when no target).
-
-    Raises:
-        StageNotFoundError: Naming every target that names nothing, or more than one; else every
-            instance of an expanded template that has no such key.
-    """
-    from pivot import registry
-
-    if not stages:
-        return stages, None
-    pipeline = get_pipeline()
-    registered = pipeline.list_stages()
-    templates = pipeline.list_templates()
-    known = dict.fromkeys(registered)
-    resolved = list[str]()
-    shown = list[str]()
-    unknown = list[str]()
-    for stage, name in zip(stages, names.resolve_targets(stages, known, templates), strict=True):
-        if name in known:
-            resolved.append(name)
-            continue
-        template = registry.run_target(name, templates)
-        if template in result["expanded"]:
-            if name == template:
-                resolved.extend(result["expanded"][template])
-            else:
-                unknown.append(stage)  # an instance of a key the expansion did not add
-        else:
-            for current in templates_and_upstream([template], pipeline):
-                if current not in shown:
-                    shown.append(current)
-                    resolved.append(pipeline.get_template(current)["source"].producer)
-    if unknown:
-        raise exceptions.StageNotFoundError(unknown, available_stages=[*registered, *templates])
-    return list(dict.fromkeys(resolved)), shown
-
-
 def predicted_start(  # noqa: PLR0913 - the run's options, each as the run takes it
     stages: list[str] | None,
     *,
@@ -388,12 +293,14 @@ def predicted_start(  # noqa: PLR0913 - the run's options, each as the run takes
     checkout_missing: bool,
     resource_capacity: Mapping[str, int],
     allow_missing: bool = False,
+    no_commit: bool = False,
 ) -> Start:
     """The start of the run a prediction shows (``engine.start.plan``), read-only: each of its
     refusals before any stage, raised as the run raises it, and the plan it starts with, for
     the command's pipeline. ``pivot repro`` and ``pivot run`` run in parallel, so the ``cpu``
     capacity is the configured worker count; the cache is the one the configuration names, read
-    without creating anything. ``allow_missing`` is the prediction's own ``--allow-missing``.
+    without creating anything. ``allow_missing`` is the prediction's own ``--allow-missing``;
+    ``no_commit`` is the run's ``--no-commit``.
 
     Raises:
         PivotError: The run's refusal before any stage.
@@ -416,6 +323,7 @@ def predicted_start(  # noqa: PLR0913 - the run's options, each as the run takes
         cache_dir=config.locate_cache_dir(),
         writes=False,
         allow_missing=allow_missing,
+        no_commit=no_commit,
     )
 
 

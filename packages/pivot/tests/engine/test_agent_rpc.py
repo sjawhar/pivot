@@ -1331,17 +1331,17 @@ def test_a_run_waits_for_an_rpc_explain_reading_the_stages(
     # the explain was still reading
     walked = list[list[str]]()
     changes = list[tuple[str, bool]]()
-    walk = stage_queries._walk_explanations
+    walk = stage_queries._decided_explanation
 
     def _held_walk(
-        walking: PipelineLike, stages: list[str], remote: run_cache.RemoteRef | None
-    ) -> list[StageExplanation]:
+        walking: PipelineLike, stage: str, template: str | None, remote: run_cache.RemoteRef | None
+    ) -> StageExplanation:
         reading.set()
         release.wait(timeout=30)
         walked.append(walking.list_stages())
-        explanations = walk(walking, stages, remote)
+        explanation = walk(walking, stage, template, remote)
         read.set()
-        return explanations
+        return explanation
 
     def _recorded(change: str, method: Callable[..., object]) -> Callable[..., object]:
         # The copy the explain expands makes these changes too; only the session's count
@@ -1353,7 +1353,7 @@ def test_a_run_waits_for_an_rpc_explain_reading_the_stages(
 
         return _record
 
-    monkeypatch.setattr(stage_queries, "_walk_explanations", _held_walk)
+    monkeypatch.setattr(stage_queries, "_decided_explanation", _held_walk)
     monkeypatch.setattr(
         compose.Pipeline, "reset_expansions", _recorded("reset", compose.Pipeline.reset_expansions)
     )
