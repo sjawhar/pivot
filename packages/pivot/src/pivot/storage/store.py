@@ -3,7 +3,7 @@ from __future__ import annotations
 import dataclasses
 import os
 import pathlib
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, NamedTuple, TypedDict
 
 from pivot import config, ignore, loaders, types
 from pivot.storage import cache, listing, ownership
@@ -30,6 +30,15 @@ class StoreSpec(TypedDict):
     pipeline_name: str
     input_bindings: dict[str, str]
     checkout_modes: list[config.CheckoutMode]
+
+
+class _RestoreTarget(NamedTuple):
+    """What a restore of one output writes, once its checks passed
+    (``WorkspaceStore._restore_target``)."""
+
+    path: pathlib.Path
+    target: ownership.ForcedRestore
+    members: listing.DirListing | None
 
 
 class WorkspaceStore:
@@ -386,18 +395,68 @@ class WorkspaceStore:
 
         The stage's own ``*.pvt`` files are ``ownership.stage_members`` of ``claims`` and the
         restored hash, whose files a directory's listing names: ``members``, else the cache's
-        listing, read once here for the checks and the restore. ``ownership.record_restored``
+        listing, read once here for the checks and the restore. The checks before any write are
+        ``restore_problem``'s, which a prediction makes alone. ``ownership.record_restored``
         records the ones ``output_hash`` writes that the stage's lock does not list before the
         restore writes them. ``recorded`` is as ``cache.restore_from_cache`` says.
         """
+        checked = self._restore_target(ref, output_hash, members, claims)
+        if checked is None:
+            return False
+        output_path, target, members = checked
+        if claims is not None:
+            ownership.record_restored(lambda: claims, output_path, output_hash, members)
+
+        def before_swap(entry: pathlib.Path) -> None:
+            refusal = ownership.swap_refusal(self._project_root, target, entry)
+            if refusal is not None:
+                raise refusal
+
+        assert self._cache_dir is not None, "a restore target has a cache"
+        return cache.restore_from_cache(
+            output_path,
+            output_hash,
+            self._cache_dir,
+            checkout_modes=checkout_modes if checkout_modes is not None else self._checkout_modes,
+            state_dir=state_dir,
+            members=members,
+            before_swap=before_swap,
+            recorded=recorded,
+        )
+
+    def restore_problem(
+        self,
+        ref: types.ArtifactRef,
+        output_hash: types.HashInfo,
+        *,
+        members: listing.DirListing | None = None,
+        claims: ownership.StageClaims | None = None,
+    ) -> None:
+        """Raise what ``restore_from_cache`` of ``ref`` meets before it writes anything, as reads
+        tell: a prediction, which restores nothing, ends where and as the restore ends. The
+        refusal of a control path or of a user's file in the output (``_output_target``,
+        ``ownership.refuse_output_replacements``), then what the restore's writes meet that a
+        read tells (``cache.restore_problem``)."""
+        self._restore_target(ref, output_hash, members, claims)
+
+    def _restore_target(
+        self,
+        ref: types.ArtifactRef,
+        output_hash: types.HashInfo,
+        members: listing.DirListing | None,
+        claims: ownership.StageClaims | None,
+    ) -> _RestoreTarget | None:
+        """The checks a restore of ``ref`` makes before it writes, all reads (``restore_problem``),
+        and what it restores; None where it restores nothing: no cache, a metric, a directory
+        whose listing the cache lacks."""
         if self._cache_dir is None:
-            return False
+            return None
         if ref.tag is types.ArtifactTag.METRIC:
-            return False
+            return None
         if members is None and types.is_dir_hash(output_hash):
             members = self.cached_listing(output_hash)
             if members is None:
-                return False
+                return None
         output_path = self._resolve_output_path(ref)
         target = self._output_target(output_path, ref.identity.producer, claims, None)
         target["restored"] = output_hash
@@ -411,24 +470,10 @@ class WorkspaceStore:
                 path, claims, restored=output_hash, restored_members=members
             ),
         )
-        if claims is not None:
-            ownership.record_restored(lambda: claims, output_path, output_hash, members)
-
-        def before_swap(entry: pathlib.Path) -> None:
-            refusal = ownership.swap_refusal(self._project_root, target, entry)
-            if refusal is not None:
-                raise refusal
-
-        return cache.restore_from_cache(
-            output_path,
-            output_hash,
-            self._cache_dir,
-            checkout_modes=checkout_modes if checkout_modes is not None else self._checkout_modes,
-            state_dir=state_dir,
-            members=members,
-            before_swap=before_swap,
-            recorded=recorded,
-        )
+        problem = cache.restore_problem(output_path, output_hash, self._cache_dir)
+        if problem is not None:
+            raise problem
+        return _RestoreTarget(output_path, target, members)
 
     def hash_artifact(
         self,

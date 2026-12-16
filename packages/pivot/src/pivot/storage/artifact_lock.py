@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import enum
+import errno
 import fcntl
 import hashlib
 import os
+import stat
 import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, TypedDict, final
 
 import pivot.types as types
 from pivot import config, exceptions
+from pivot import state_dir as state_dir_mod
 
 if TYPE_CHECKING:
     import pathlib
@@ -67,6 +70,55 @@ def expand_lock_requests(
 def _lock_key(ref: types.ArtifactRef) -> str:
     """One file of a directory output is locked as its directory, the unit its producer writes."""
     return types.identity_key(types.source_identity(ref))
+
+
+def lock_path(lock_dir: pathlib.Path, key: str) -> pathlib.Path:
+    """The file that holds the artifact lock of ``key`` in ``lock_dir``."""
+    return lock_dir / hashlib.sha256(key.encode()).hexdigest()
+
+
+def acquire_problem(lock_dir: pathlib.Path, requests: list[LockRequest]) -> OSError | None:
+    """The error ``LocalFlockLockService(lock_dir).acquire_many(requests)`` meets, as reads tell,
+    or None: making ``lock_dir`` (``config.make_dirs``), then opening each lock file in the order
+    it takes them, to read and write, made where none is, symlinks followed. A prediction takes
+    no lock: it raises this where its run would take them, so both end with the same error. A
+    FIFO opened to read and write does not wait; what only the attempt tells (a full disk, an I/O
+    error, a change between the read and the open) is the run's alone."""
+    if not os.path.isdir(lock_dir):
+        if os.path.lexists(lock_dir):
+            return _error(errno.EEXIST, lock_dir)
+        number = state_dir_mod.creation_errno(lock_dir)
+        if number is not None:
+            return _error(number, lock_dir)
+    for key in sorted({request["key"] for request in requests}):
+        problem = _open_problem(lock_path(lock_dir, key))
+        if problem is not None:
+            return problem
+    return None
+
+
+def _error(number: int, path: pathlib.Path) -> OSError:
+    return OSError(number, os.strerror(number), str(path))
+
+
+def _open_problem(path: pathlib.Path) -> OSError | None:
+    """The error ``LocalFlockLockService._acquire_one``'s open of ``path`` meets, as reads tell,
+    in the kernel's order: the walk to it, then a directory or a socket there, then a read-only
+    filesystem, then this user's access; a new file needs its directory's."""
+    try:
+        mode = os.stat(path).st_mode
+    except FileNotFoundError:
+        number = state_dir_mod.creation_errno(path.parent)
+        return None if number is None else _error(number, path)
+    except OSError as error:
+        return error
+    if stat.S_ISDIR(mode):
+        return _error(errno.EISDIR, path)
+    if stat.S_ISSOCK(mode):
+        return _error(errno.ENXIO, path)
+    if state_dir_mod.on_read_only(path):
+        return _error(errno.EROFS, path)
+    return None if os.access(path, os.R_OK | os.W_OK) else _error(errno.EACCES, path)
 
 
 # ---------------------------------------------------------------------------
@@ -158,9 +210,7 @@ class LocalFlockLockService:
         on_status: StatusCallback | None,
         stop: threading.Event | None,
     ) -> int:
-        filename = hashlib.sha256(key.encode()).hexdigest()
-        lock_path = self._lock_dir / filename
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+        fd = os.open(lock_path(self._lock_dir, key), os.O_CREAT | os.O_RDWR, 0o644)
 
         op = fcntl.LOCK_SH if mode is LockMode.READ else fcntl.LOCK_EX
         start = time.monotonic()

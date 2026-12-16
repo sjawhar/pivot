@@ -915,7 +915,8 @@ def test_a_state_directory_below_an_unwritable_parent_stops_both_starts_alike(
 ) -> None:
     """The configured state directory does not exist, below a directory this user cannot write
     in: the run's start, which would make it, and the prediction's, which reads that it cannot
-    be made, refuse with the same error, and neither makes anything there."""
+    be made, refuse with the same error, the state-directory check's that every surface makes
+    first (``exceptions.StateDirTargetError``), and neither makes anything there."""
     project = _helper_project(tmp_path / "project")
     (project / "outer").mkdir()
     (project / ".pivot" / "config.yaml").write_text("core:\n  state_dir: outer/state\n")
@@ -927,7 +928,7 @@ def test_a_state_directory_below_an_unwritable_parent_stops_both_starts_alike(
 
     assert compared.departures == []
     assert compared.run.outcome.kind == "raised", compared.run.outcome
-    assert compared.run.outcome.detail[0] == "PermissionError", compared.run.outcome
+    assert compared.run.outcome.detail[0] == "StateDirTargetError", compared.run.outcome
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")

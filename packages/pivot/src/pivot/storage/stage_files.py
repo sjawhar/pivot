@@ -101,6 +101,7 @@ def restore_outputs_to_hashes(
     state_dir: pathlib.Path | None = None,
     listing_lock: lock.StageLock | None = None,
     restore: bool = True,
+    foresee: bool = False,
     report_changes: Literal[False] = False,
     file_hash_entries: list[FileHashEntry] | None = None,
     claims: ownership.StageClaims | None = None,
@@ -119,6 +120,7 @@ def restore_outputs_to_hashes(
     state_dir: pathlib.Path | None = None,
     listing_lock: lock.StageLock | None = None,
     restore: bool = True,
+    foresee: bool = False,
     report_changes: Literal[True],
     file_hash_entries: list[FileHashEntry] | None = None,
     claims: ownership.StageClaims | None = None,
@@ -136,6 +138,7 @@ def restore_outputs_to_hashes(
     state_dir: pathlib.Path | None = None,
     listing_lock: lock.StageLock | None = None,
     restore: bool = True,
+    foresee: bool = False,
     report_changes: bool = False,
     file_hash_entries: list[FileHashEntry] | None = None,
     claims: ownership.StageClaims | None = None,
@@ -158,7 +161,9 @@ def restore_outputs_to_hashes(
     (``store.WorkspaceStore.restore_from_cache``). With no ``listing_lock``, ``recorded_by``
     supplies the words for hash, count and size refusals: ``listing.RUN_CACHE_ROW_RECORDS``
     for a run-cache row's records, a lock's or a ``.pvt``'s words by default. Reads through
-    ``listing_lock`` keep a lock's words.
+    ``listing_lock`` keep a lock's words. With ``restore`` off, ``foresee`` raises what the
+    restore of each output it would restore meets before it writes, as reads tell
+    (``store.WorkspaceStore.restore_problem``): a prediction of the restore ends as it ends.
     """
     unavailable = list[types.ArtifactRef]()
     empty_dirs_unrecorded = list[types.ArtifactRef]()
@@ -219,6 +224,8 @@ def restore_outputs_to_hashes(
             ):
                 to_restore.append(ref)
                 if not restore:
+                    if foresee:
+                        store.restore_problem(ref, expected_hash, members=members, claims=claims)
                     continue
                 restored = list[tuple[pathlib.Path, os.stat_result, str]]()
                 if register is not None:

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import errno
 import functools
 import logging
 import os
@@ -1459,6 +1460,23 @@ class StageLock:
         It is not evidence for removing an instance (``expansion.recorded_instance_of``)."""
         return self._read_path != self.path
 
+    def write_problem(self) -> OSError | None:
+        """The error ``write`` meets before it writes anything, as reads tell, or None: a
+        filesystem mounted read-only at the lock (``state_dir.on_read_only``), named by the lock;
+        the error making the lock's directory meets (``state_dir.make_problem``), named by the
+        first directory it makes; a directory there this user cannot write in and search, named
+        by the lock. A write's files are staged under random names, so ``write`` checks this
+        first, and a prediction of the write, which writes nothing, ends with the same error."""
+        if state_dir_mod.on_read_only(self.path):
+            return OSError(errno.EROFS, os.strerror(errno.EROFS), str(self.path))
+        directory = self.path.parent
+        problem = state_dir_mod.make_problem(directory)
+        if problem is not None:
+            return problem
+        if os.path.isdir(directory) and not os.access(directory, os.W_OK | os.X_OK):
+            return OSError(errno.EACCES, os.strerror(errno.EACCES), str(self.path))
+        return None
+
     def write(
         self,
         data: LockData,
@@ -1617,6 +1635,9 @@ class StageLock:
             _to_document(storage_data), Dumper=yaml_config.Dumper, sort_keys=False
         )
 
+        problem = self.write_problem()
+        if problem is not None:
+            raise problem
         written = list[pathlib.Path]()
         for item in to_write:
             if cache_dir is not None:

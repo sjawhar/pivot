@@ -2671,6 +2671,39 @@ def store_hashed_output(
         )
 
 
+def restore_problem(
+    path: pathlib.Path, output_hash: HashInfo, cache_dir: pathlib.Path
+) -> OSError | None:
+    """The error ``restore_from_cache`` of ``output_hash`` at ``path`` meets, as reads tell, or
+    None: a filesystem mounted read-only at ``path`` (``state_dir.on_read_only``), where the
+    restore makes its entry beside ``path``, named by ``path``; the error making the directory
+    ``path`` goes in meets (``state_dir.make_problem``), named by the first directory it makes;
+    a new ``path`` in a directory this user cannot write in and search, named by ``path``; then,
+    for a single file, a cache object this user cannot read, which every checkout mode opens
+    (``_fstat_staged`` opens a link or a symlink, a copy reads it), named by the object. The
+    restore checks these before it writes, whose staged entries take random names, so a
+    prediction, which restores nothing, ends where and as the restore ends. An entry already at
+    ``path`` in a directory this user cannot write is left to the restore, which makes that
+    directory writable to replace it."""
+    if state_dir_mod.on_read_only(path):
+        return OSError(errno.EROFS, os.strerror(errno.EROFS), str(path))
+    problem = state_dir_mod.make_problem(path.parent)
+    if problem is not None:
+        return problem
+    if (
+        not os.path.lexists(path)
+        and os.path.isdir(path.parent)
+        and not os.access(path.parent, os.W_OK | os.X_OK)
+    ):
+        return OSError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+    if "nfiles" in output_hash:
+        return None
+    cache_path = resolve_cache_object_path(cache_dir, output_hash["hash"])
+    if cache_path is not None and not os.access(cache_path, os.R_OK):
+        return OSError(errno.EACCES, os.strerror(errno.EACCES), str(cache_path))
+    return None
+
+
 def restore_from_cache(
     path: pathlib.Path,
     output_hash: HashInfo,
