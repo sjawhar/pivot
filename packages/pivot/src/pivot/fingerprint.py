@@ -2698,8 +2698,9 @@ class _NodeRelations:
 @dataclasses.dataclass(slots=True)
 class _RelationForms:
     """The forms one relation digest forms, each once, kept with what formed them so no id is
-    reused: each value root (`root`), each piece of `Annotated` metadata (`metadata`) and each
-    identity target's (`target`), which the replay, the value-blind texts and both graphs read."""
+    reused: each value root (`root`), each piece of `Annotated` metadata (`metadata`), each
+    identity target's (`target`) and each identity form of those both graphs label
+    (`identity`), which the replay, the value-blind texts and both graphs read."""
 
     roots: dict[tuple[str, int, str], tuple[object, "_Form"]] = dataclasses.field(
         default_factory=dict[tuple[str, int, str], tuple[object, "_Form"]]
@@ -2709,6 +2710,9 @@ class _RelationForms:
     )
     targets: dict[tuple[int, "_ReportKind | None"], tuple[object, "_Form"]] = dataclasses.field(
         default_factory=dict[tuple[int, "_ReportKind | None"], tuple[object, "_Form"]]
+    )
+    identities: dict[int, tuple["_Form", "_Form"]] = dataclasses.field(
+        default_factory=dict[int, tuple["_Form", "_Form"]]
     )
 
     def root(self, root: "_RelationRoot") -> "_Form":
@@ -2731,6 +2735,12 @@ class _RelationForms:
         found = self.targets.get(key)
         if found is None:
             found = self.targets[key] = (target.obj, _relation_target_form(target, walked_classes))
+        return found[1]
+
+    def identity(self, form: "_Form") -> "_Form":
+        found = self.identities.get(id(form))
+        if found is None:
+            found = self.identities[id(form)] = (form, _identity_form(form))
         return found[1]
 
 
@@ -3796,7 +3806,10 @@ def _relation_member_step(step: str) -> bool:
     return step.startswith(("s:", "k:", "kk:"))
 
 
-# The length past which a relation edge's path is labelled by its digest (`_RelationEdges.add`).
+# The length past which a relation edge's path is labelled by its text's digest
+# (`_RelationEdges.add`). Along a deep chain each path repeats every step before its last, so
+# labels written out grow with the square of the depth; a digest keeps each one short, and equal
+# paths keep equal labels. Paths up to about a hundred steps, nearly all, stay as text.
 _RELATION_PATH_LIMIT = 1024
 
 
@@ -3828,8 +3841,6 @@ class _RelationEdges:
         else:
             steps = ",".join(map(self.texts.quoted, map(self.texts.step, path)))
         if len(steps) > _RELATION_PATH_LIMIT:
-            # A long path is labelled by its text's digest, so the labels along a deep chain stay
-            # short while equal paths keep equal labels.
             steps = json.dumps(xxhash.xxh3_128_hexdigest(steps))
         self.edges[source].append((f"[{json.dumps(kind)},[{steps}]]", target))
 
@@ -4661,7 +4672,7 @@ def _relation_graph(
         if key in seen_forms:
             continue
         seen_forms.add(key)
-        form = _identity_form(original)
+        form = forms.identity(original)
         index = len(local)
         local.append(json.dumps(("metadata", rendering.text(form)), separators=(",", ":")))
         edges.append([])
@@ -9298,6 +9309,17 @@ def _identity_form(form: _Form) -> _Form:
         elif kind is _ReportKind.DEEP:
             reports.append((path, kind, obj))
         positions.append(len(reports))
+    if len(reports) == len(form.reports):
+        # Every report kept its place, so every bound stands as it is.
+        return _Form(
+            form.text,
+            tuple(reports),
+            form.occurrences,
+            form.roots,
+            form.built,
+            form.objects,
+            form.spans,
+        )
     return _Form(
         form.text,
         tuple(reports),
