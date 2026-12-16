@@ -133,17 +133,24 @@ def _get_explanations(  # noqa: PLR0913 - the run's options, each shown as the r
     *,
     resource_capacity: Mapping[str, int],
     on_error: OnError,
+    watching: bool,
     checkout_missing: bool = False,
     remote: RemoteRef | None = None,
 ) -> Explained:
     """What the run would do (``status_cli.explained``), shared by --explain and --dry-run: from
     the run's start, read-only (``cli_helpers.predicted_start``), which raises each refusal of
     the run before any stage, before anything is read or shown, exactly when and as the run
-    raises it. ``allow_missing``, which only a prediction takes, skips the start's checks of the
-    tracked files and the missing inputs. In leave-out mode (``repro --all --keep-going``, which
-    refuses ``allow_missing``) the start leaves out each stage with a missing input and each
-    target whose stage it leaves out, as that run does. With ``remote``
-    (``--remote-run-cache``), the walk reads its rows too."""
+    raises it; under ``watching`` (``--watch``), the start of the session's first run.
+    ``allow_missing``, which only a prediction takes, skips the start's checks of the tracked
+    files and the missing inputs. In leave-out mode (``repro --all --keep-going`` outside a
+    session) the start leaves out each stage with a missing input and each target whose stage it
+    leaves out, as that run does. With ``remote`` (``--remote-run-cache``), the walk reads its
+    rows too.
+
+    Raises:
+        click.UsageError: ``allow_missing`` in leave-out mode, which would show a stage the run
+            leaves out as one that runs.
+    """
     from pivot.cli import status as status_cli
 
     started = cli_helpers.predicted_start(
@@ -155,16 +162,17 @@ def _get_explanations(  # noqa: PLR0913 - the run's options, each shown as the r
         allow_uncached_incremental=allow_uncached_incremental,
         checkout_missing=checkout_missing,
         resource_capacity=resource_capacity,
+        watching=watching,
         allow_missing=allow_missing,
         no_commit=no_commit,
     )
+    if allow_missing and started.leave_out:
+        raise click.UsageError(
+            "--allow-missing cannot be used with --all --keep-going, which leaves out each stage "
+            + "with a missing input"
+        )
     return status_cli.explained(
-        started,
-        stages_list,
-        force=force,
-        allow_missing=allow_missing,
-        allow_uncached_incremental=allow_uncached_incremental,
-        remote=remote,
+        started, stages_list, force=force, allow_missing=allow_missing, remote=remote
     )
 
 
@@ -177,6 +185,7 @@ def _output_explain(  # noqa: PLR0913 - the run's options, each shown as the run
     *,
     resource_capacity: Mapping[str, int],
     on_error: OnError,
+    watching: bool,
     checkout_missing: bool = False,
     remote: RemoteRef | None = None,
 ) -> None:
@@ -199,6 +208,7 @@ def _output_explain(  # noqa: PLR0913 - the run's options, each shown as the run
         allow_uncached_incremental,
         resource_capacity=resource_capacity,
         on_error=on_error,
+        watching=watching,
         checkout_missing=checkout_missing,
         remote=remote,
     )
@@ -228,6 +238,7 @@ def _dry_run(  # noqa: PLR0913 - the run's options, each shown as the run takes 
     *,
     resource_capacity: Mapping[str, int],
     on_error: OnError,
+    watching: bool,
     checkout_missing: bool = False,
     remote: RemoteRef | None = None,
 ) -> None:
@@ -253,6 +264,7 @@ def _dry_run(  # noqa: PLR0913 - the run's options, each shown as the run takes 
         allow_uncached_incremental,
         resource_capacity=resource_capacity,
         on_error=on_error,
+        watching=watching,
         checkout_missing=checkout_missing,
         remote=remote,
     )
@@ -1270,22 +1282,8 @@ def repro(
         raise click.ClickException("--serve requires --watch mode")
     if debounce_from_cli and not watch:
         raise click.ClickException("--debounce requires --watch mode")
-    # The run's leave-out mode, decided as the engine decides it: the dry run and --explain show
-    # what that run would do. --explain takes --fail-fast with --keep-going, which is not that
-    # mode.
+    # --explain takes --fail-fast with --keep-going, and predicts the run that fails fast
     predicted_on_error = OnError.KEEP_GOING if keep_going and not fail_fast else OnError.FAIL
-    leave_out = engine_graph.is_leave_out_mode(
-        all_pipelines=cli_decorators.get_all_pipelines_from_context(),
-        on_error=predicted_on_error,
-        watching=watch,
-    )
-    if allow_missing and leave_out:
-        # Leave-out mode leaves out each stage with a missing input; --allow-missing would show
-        # such a stage as one that runs
-        raise click.UsageError(
-            "--allow-missing cannot be used with --all --keep-going, which leaves out each stage "
-            + "with a missing input"
-        )
     if allow_missing and not dry_run and not explain:
         raise click.UsageError("--allow-missing can only be used with --dry-run or --explain")
 
@@ -1320,6 +1318,7 @@ def repro(
             allow_uncached_incremental=allow_uncached_incremental,
             resource_capacity=resource_capacity,
             on_error=predicted_on_error,
+            watching=watch,
             checkout_missing=checkout_missing,
             remote=run_cache_remote,
         )
@@ -1339,6 +1338,7 @@ def repro(
             allow_uncached_incremental,
             resource_capacity=resource_capacity,
             on_error=on_error,
+            watching=watch,
             checkout_missing=checkout_missing,
             remote=run_cache_remote,
         )

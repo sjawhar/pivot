@@ -677,15 +677,19 @@ class AgentRpcHandler:
             case "commit":
                 # Commit fingerprints every stage, so it never runs alongside the startup
                 # snapshot or a reload. Over the socket it is refused while either runs instead.
+                # A run's settles can fingerprint the same registry entries on their threads
+                # meanwhile, so it holds the lock they hold (``Engine.fingerprinting``).
                 await self._engine.wait_for_fingerprints()
                 pipeline = self._engine._pipeline  # pyright: ignore[reportPrivateUsage]
                 if pipeline is None:
                     raise ValueError("No pipeline loaded")
+                fingerprinting = self._engine.fingerprinting
 
                 def _do_commit() -> CommitResult:
                     from pivot.executor import commit as commit_mod
 
-                    committed, failed = commit_mod.commit_stages(pipeline)
+                    with fingerprinting:
+                        committed, failed = commit_mod.commit_stages(pipeline)
                     return CommitResult(committed=committed, failed=failed)
 
                 # Its thread reads the registry, so no run start or expansion changes it meanwhile

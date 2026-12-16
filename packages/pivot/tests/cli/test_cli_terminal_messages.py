@@ -879,7 +879,10 @@ def test_terminal_failed_explanation_keeps_warning_and_reason_layout(
     error = exceptions.TrackedFileMissingError([cases.FRAGMENT])
     with caplog.at_level(logging.WARNING, logger="pivot.status"):
         explanation = status._failed_explanation(
-            cases.FRAGMENT, decision_inputs.failed_decision(cases.FRAGMENT, error, None), error
+            cases.FRAGMENT,
+            decision_inputs.failed_decision(cases.FRAGMENT, error, None),
+            error,
+            warn=True,
         )
     record = caplog.records[-1]
     assert logging.Formatter("%(message)s").format(record) == (

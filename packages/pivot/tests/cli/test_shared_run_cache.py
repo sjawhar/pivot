@@ -57,7 +57,7 @@ from pivot import run_history, skip, types
 from pivot.remote import keys
 from pivot.storage import cache, listing, lock, state
 from tests import deep_input_support, helpers
-from tests.cli import map_removal_project
+from tests.cli import keep_going_agreement, map_removal_project
 
 if TYPE_CHECKING:
     import pathlib
@@ -579,6 +579,45 @@ def test_a_mapped_instance_restored_from_the_remote_records_its_membership(
     )
     helpers.ok(status)
     assert "orphaned" not in status.stdout + status.stderr, status.stdout + status.stderr
+
+
+def test_predictions_of_an_instance_its_remote_expansion_lacks_agree_with_the_run(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """Clone B, with no lock, cache or state, finds p/plan current only by the remote's row, so
+    before that row no expansion of p/cut is known and p/cut@zzz is no unknown stage. `pivot
+    repro --remote-run-cache --keep-going p/cut@zzz p/pick` restores p/plan and p/pick from their
+    rows, expands p/cut, whose files have no key zzz, and fails p/cut alone, exit 1. Its dry run
+    agrees with it row by row (``keep_going_agreement.disagreements``): p/cut is a mapped stage
+    the run would fail, with the run's reason, which `--explain` shows too, exit 0."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote, _MAPPED_PIPELINE, _MAPPED_FILES)
+    _pushed(made, bucket)
+    command = ("repro", "--remote-run-cache", "--keep-going")
+    targets = ("p/cut@zzz", "p/pick")
+    env = bucket.remote.env
+
+    dry = helpers.run_pivot(
+        made.b, made.home, *command, "--dry-run", "--jsonl", *targets, extra_env=env
+    )
+    explain = helpers.run_pivot(made.b, made.home, *command, "--explain", *targets, extra_env=env)
+    ran = helpers.run_pivot(made.b, made.home, *command, "--jsonl", *targets, extra_env=env)
+
+    shown = (
+        f"{dry.stdout}{dry.stderr}\n--- --explain\n{explain.stdout}{explain.stderr}"
+        + f"\n--- the run\n{ran.stdout}{ran.stderr}"
+    )
+    found = keep_going_agreement.disagreements(dry, ran, roots=(made.b,), mapped=("p/cut",))
+    assert found == [], f"{found}\n{shown}"
+    outcomes = _outcomes(ran.stdout)
+    assert (ran.returncode, outcomes["p/plan"], outcomes["p/pick"]) == (
+        1,
+        _REMOTE_HIT,
+        _REMOTE_HIT,
+    ), shown
+    assert outcomes["p/cut"][0] == "failed", shown
+    assert explain.returncode == 0, shown
+    assert str(outcomes["p/cut"][1]) in explain.stdout + explain.stderr, shown
 
 
 _MOVED_STAGES = ("p/plan", "p/cut@a", "p/cut@c", "p/pack@a", "p/pack@c")

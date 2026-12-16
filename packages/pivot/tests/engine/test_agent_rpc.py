@@ -1164,18 +1164,16 @@ def _decisions(root: Path, *, chain: bool) -> dict[str, tuple[object, ...]]:
 
 
 def _decided_as(explanation: object, decided: tuple[object, ...]) -> None:
-    """``explanation``, an RPC answer, names the outcome, run key and `waits_on` of
-    ``decided``, a `stage_decisions` row, with its reason: after `Not yet expanded: ` where it
-    is a mapped stage's refusal."""
+    """``explanation``, an RPC answer, names the outcome, reason, run key and `waits_on` of
+    ``decided``, a `stage_decisions` row."""
     assert isinstance(explanation, dict), explanation
     outcome, reason, run_key, waits_on = decided
-    shown = f"Not yet expanded: {reason}" if outcome == "cannot_run" and run_key is None else reason
     assert (
         explanation["reason"],
         explanation.get("outcome"),
         explanation.get("run_key"),
         explanation.get("waits_on"),
-    ) == (shown, outcome, run_key, waits_on), (explanation, decided)
+    ) == (reason, outcome, run_key, waits_on), (explanation, decided)
 
 
 def _ran(root: Path, *, chain: bool) -> dict[str, dict[str, object]]:
@@ -1210,8 +1208,8 @@ def _ran_as(explanation: object, ran: Mapping[str, Mapping[str, object]]) -> Non
     """``explanation``, an RPC answer, decides its stage as the run ``ran`` (``_ran``) does: a
     stage the run decides, with the run's outcome and run key; a mapped stage the run fails as
     it expands it (no decision), or an instance of it, `cannot_run` with no run key and the
-    run's reason after `Not yet expanded: `; and a stage that waits, with no run key, on stages
-    the run finds not current (``_not_current``)."""
+    run's reason; and a stage that waits, with no run key, on stages the run finds not current
+    (``_not_current``)."""
     answer = cast("StageExplanation", explanation)
     assert isinstance(explanation, dict), explanation
     assert "outcome" in answer and "run_key" in answer and "waits_on" in answer, answer
@@ -1232,7 +1230,7 @@ def _ran_as(explanation: object, ran: Mapping[str, Mapping[str, object]]) -> Non
     assert (answer["outcome"], answer["run_key"], answer["reason"], event["status"]) == (
         "cannot_run",
         None,
-        f"Not yet expanded: {event['reason']}",
+        event["reason"],
         "failed",
     ), (answer, event)
 
@@ -1334,12 +1332,16 @@ def test_a_run_waits_for_an_rpc_explain_reading_the_stages(
     walk = stage_queries._decided_explanation
 
     def _held_walk(
-        walking: PipelineLike, stage: str, template: str | None, remote: run_cache.RemoteRef | None
+        fingerprinting: threading.Lock,
+        walking: PipelineLike,
+        stage: str,
+        template: str | None,
+        remote: run_cache.RemoteRef | None,
     ) -> StageExplanation:
         reading.set()
         release.wait(timeout=30)
         walked.append(walking.list_stages())
-        explanation = walk(walking, stage, template, remote)
+        explanation = walk(fingerprinting, walking, stage, template, remote)
         read.set()
         return explanation
 

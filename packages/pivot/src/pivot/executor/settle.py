@@ -77,6 +77,15 @@ def with_file_hashes(result: StageResult, entries: list[FileHashEntry]) -> Stage
     return merged
 
 
+def report_failure(stage_name: str, decision: skip.Decision, error: BaseException) -> None:
+    """Log the one line that names ``stage_name`` and why it failed, ``decision``'s reason
+    (``decision_inputs.failed_decision``'s, the one formatter's), with ``error``'s traceback at
+    debug level, which --verbose shows. The stage's result keeps the console from printing a
+    second copy (``decision_inputs.failed_result``)."""
+    _logger.error("Stage %s failed: %s", stage_name, decision.reason)
+    _logger.debug("Traceback of stage %s's failure", stage_name, exc_info=error)
+
+
 def settle_stage(  # noqa: PLR0913 - the run's shared state each settle reads beside its stage's
     stage_name: str,
     request: SettleRequest,
@@ -324,14 +333,11 @@ class _Settle:
 
     def failed(self, decision: skip.Decision, error: Exception) -> Settled:
         """The settle of a stage its step's error rule fails: the file hashes every decision read
-        saved, as no result carries them, and one line naming the stage and why (the traceback
-        at debug level), which the result's empty ``display_reason`` keeps from being printed
-        twice."""
+        saved, as no result carries them, and its failure reported (``report_failure``)."""
         state.save_file_hashes(
             self.state_dir, self._kept([], self.step.file_hash_entries), create=False
         )
-        _logger.error("Stage %s failed: %s", self.step.name, decision.reason)
-        _logger.debug("Traceback of stage %s's failure", self.step.name, exc_info=error)
+        report_failure(self.step.name, decision, error)
         return self._settled(decision, decision_inputs.failed_result(decision))
 
     def _kept(
@@ -419,7 +425,6 @@ class _Settle:
             listing_lock=None if "older_format" in lock_data else decided.stage_lock,
             file_hash_entries=entries,
             claims=self._claims(decided, state_db),
-            register=self._register,
         )
         if not restored:
             return None
@@ -537,13 +542,6 @@ class _Settle:
                 self.stage.name,
             ),
             stage_lock=decided.stage_lock,
-        )
-
-    def _register(self) -> None:
-        """Register the project in the cache before a restore links its objects outside a
-        naming unit: ``settle_stage`` is called without the run start's registration too."""
-        naming.register_use(
-            self.cache_dir, self.request.project_root, self.project_state_dir, stop=self.stop
         )
 
     def _record_membership(

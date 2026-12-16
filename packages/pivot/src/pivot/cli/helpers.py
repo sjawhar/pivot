@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from pivot.storage.store import WorkspaceStore
     from pivot.types import ArtifactIdentity, OnError
 
-from pivot import display, exceptions, incremental_checks, names, project
+from pivot import display, exceptions, names, project
 from pivot.cli import decorators as cli_decorators
 
 _WARNED_CONTEXT_KEY = "_pivot_warned"
@@ -292,15 +292,21 @@ def predicted_start(  # noqa: PLR0913 - the run's options, each as the run takes
     allow_uncached_incremental: bool,
     checkout_missing: bool,
     resource_capacity: Mapping[str, int],
+    watching: bool,
     allow_missing: bool = False,
     no_commit: bool = False,
+    warn: bool = True,
+    pipeline: PipelineLike | None = None,
 ) -> Start:
     """The start of the run a prediction shows (``engine.start.plan``), read-only: each of its
     refusals before any stage, raised as the run raises it, and the plan it starts with, for
-    the command's pipeline. ``pivot repro`` and ``pivot run`` run in parallel, so the ``cpu``
-    capacity is the configured worker count; the cache is the one the configuration names, read
-    without creating anything. ``allow_missing`` is the prediction's own ``--allow-missing``;
-    ``no_commit`` is the run's ``--no-commit``.
+    ``pipeline`` (None: the command's). ``pivot repro`` and ``pivot run`` run in parallel, so the
+    ``cpu`` capacity is the configured worker count; the cache is the one the configuration
+    names, read without creating anything. ``watching`` is the run's ``--watch``: a watch
+    session's first run starts in its own mode, and where its start waits for an input or an
+    edit (``start.StartInvalid``), the prediction refuses with the error the session shows.
+    ``allow_missing`` is the prediction's own ``--allow-missing``; ``no_commit`` is the run's
+    ``--no-commit``; without ``warn`` the start warns about nothing.
 
     Raises:
         PivotError: The run's refusal before any stage.
@@ -309,39 +315,45 @@ def predicted_start(  # noqa: PLR0913 - the run's options, each as the run takes
     from pivot.engine import start
     from pivot.executor import core as executor_core
 
-    return start.plan(
-        get_pipeline(),
-        stages,
-        single_stage=single_stage,
-        force=force,
-        on_error=on_error,
-        all_pipelines=all_pipelines,
-        allow_uncached_incremental=allow_uncached_incremental,
-        checkout_missing=checkout_missing,
-        resource_capacity=resource_capacity,
-        cpu_capacity=executor_core.configured_worker_count(),
-        cache_dir=config.locate_cache_dir(),
-        writes=False,
-        allow_missing=allow_missing,
-        no_commit=no_commit,
-    )
+    try:
+        return start.plan(
+            get_pipeline() if pipeline is None else pipeline,
+            stages,
+            single_stage=single_stage,
+            force=force,
+            on_error=on_error,
+            all_pipelines=all_pipelines,
+            allow_uncached_incremental=allow_uncached_incremental,
+            checkout_missing=checkout_missing,
+            resource_capacity=resource_capacity,
+            cpu_capacity=executor_core.configured_worker_count(),
+            cache_dir=config.locate_cache_dir(),
+            writes=False,
+            watching=watching,
+            allow_missing=allow_missing,
+            no_commit=no_commit,
+            warn=warn,
+        )
+    except start.StartInvalid as invalid:
+        shown = invalid.__cause__
+        assert isinstance(shown, exceptions.PivotError), "a session's start check chains its error"
+        raise shown from None
 
 
-def run_removing_stages(result: Expansion, targets: list[str] | None) -> list[str]:
+def run_removing_stages(targets: list[str] | None) -> list[str]:
     """``removing_stages`` of a ``pivot repro`` of ``targets``, names as ``pivot status`` takes
-    them, over the order of the plan that run starts with (``engine.start.plan``), made
-    read-only and silently on a copy of the pipeline, whose instances ``result``'s expansion
-    added stay; none where that run refuses before any stage. A file that cannot be read
-    (``OSError``) counts as such a refusal where the start raises it, and where the check of a
-    mapped stage's instances (``removing_stages``) raises it: the run raises it when it expands
-    that stage and ends there, though it may have removed the orphans of a mapped stage it
-    expanded first. An instance whose lock cannot be read raises nothing there: the run adds it,
-    fails it alone and still removes the orphans. ``pivot status`` asks only this, so it promises
-    no removal of an orphan the run never reaches, and it names each stage's outcome whatever the
+    them, by the plan that run starts with (``predicted_start``) and that plan's walk
+    (``status.walk_plan``), both made silently on a copy of the pipeline, so the instances the
+    command's own walk added stay; none where that run refuses before any stage. A file that
+    cannot be read (``OSError``) counts as such a refusal where the start raises it, and where
+    the walk's expansion of a mapped stage raises it: the run raises it when it expands that
+    stage and ends there, though it may have removed the orphans of a mapped stage it expanded
+    first. An instance whose lock cannot be read raises nothing there: the run adds it, fails it
+    alone and still removes the orphans. ``pivot status`` asks only this, so it promises no
+    removal of an orphan the run never reaches, and it names each stage's outcome whatever the
     run refuses."""
-    from pivot import compose, config
-    from pivot.engine import start
-    from pivot.executor import core as executor_core
+    from pivot import compose
+    from pivot import status as status_mod
     from pivot.types import OnError
 
     pipeline = get_pipeline()
@@ -354,9 +366,9 @@ def run_removing_stages(result: Expansion, targets: list[str] | None) -> list[st
             targets, dict.fromkeys(pipeline.list_stages()), pipeline.list_templates()
         )
     )
+    copy = pipeline.expansion_copy()
     try:
-        started = start.plan(
-            pipeline.expansion_copy(),
+        started = predicted_start(
             named,
             single_stage=False,
             force=False,
@@ -365,45 +377,33 @@ def run_removing_stages(result: Expansion, targets: list[str] | None) -> list[st
             allow_uncached_incremental=False,
             checkout_missing=False,
             resource_capacity={},
-            cpu_capacity=executor_core.configured_worker_count(),
-            cache_dir=config.locate_cache_dir(),
-            writes=False,
+            watching=False,
             warn=False,
+            pipeline=copy,
         )
     except (exceptions.PivotError, OSError):
         return []
     try:
-        return removing_stages(result, started.execution_order)
+        walked = status_mod.walk_plan(copy, started, None, force=False, writes=False, warn=False)
     except OSError:
         return []
+    return removing_stages(walked.mapped, started.execution_order)
 
 
-def removing_stages(
-    result: Expansion,
-    order: list[str],
-    *,
-    force: bool = False,
-    allow_uncached_incremental: bool = False,
-) -> list[str]:
+def removing_stages(result: Expansion, order: list[str]) -> list[str]:
     """The stages and templates of a run that starts, whose execution order is ``order``
     (``engine.start.Start.execution_order``), that can lose an orphan in it, in that order: each
     stage, which loses the instances it keeps from when it was mapped
-    (``status.orphaned_instances``), and each template that no template incremental-output
-    refusal stops, itself or one it is mapped over, which loses each instance whose key left its
+    (``status.orphaned_instances``), and each template whose expansion the run does not refuse,
+    itself or one it is mapped over, by ``result``, the expansion of the walk of that run's own
+    plan (``status.walk_plan``): such a template loses each instance whose key left its
     producer's listing when it expands. Status and ``repro --dry-run`` use this rule so neither
     promises a removal a run never reaches; a run that refuses before any stage reaches none."""
     pipeline = get_pipeline()
     templates = set(pipeline.list_templates())
-    refused = set[str]()
+    refused = set(result["refused"])
     for name in (name for name in order if name in templates):
-        upstream = {dep for dep in pipeline.get_template(name)["mapped_deps"].values() if dep}
-        instances = {stage: pipeline.get_stage(stage) for stage in result["expanded"].get(name, [])}
-        if upstream & refused or incremental_checks.incremental_refusal(
-            list(instances),
-            instances,
-            allow_uncached_incremental=allow_uncached_incremental,
-            force=force,
-        ):
+        if refused.intersection(pipeline.get_template(name)["mapped_deps"].values()):
             refused.add(name)
     return [name for name in order if name not in refused]
 

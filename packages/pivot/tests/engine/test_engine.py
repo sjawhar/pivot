@@ -292,12 +292,12 @@ async def test_wrapper_refusals_do_not_cross_submissions(
     refused = "submission/_helper_refused_stage"
     unrelated = "submission/_helper_unrelated_pickle_failure"
     async with Engine(pipeline=pipeline) as engine:
-        with caplog.at_level(logging.DEBUG, logger=engine_mod.__name__):
+        with caplog.at_level(logging.DEBUG, logger=settle.__name__):
             results, events = await _helper_orchestrate_submissions(
                 engine, pool, monkeypatch, tmp_path, on_error=OnError.KEEP_GOING, max_workers=3
             )
 
-    expected = {refused: _LOCK_REFUSAL, unrelated: _FEEDER_ERROR}
+    expected = {refused: _LOCK_REFUSAL, unrelated: f"Unexpected PicklingError: {_FEEDER_ERROR}"}
     assert {name: results[name]["reason"] for name in expected} == expected, (
         "only the matching failed submission should receive the refusal"
     )
@@ -345,8 +345,8 @@ async def test_unrelated_errors_keep_their_original_reason(
             )
 
     assert {name: results[name]["reason"] for name in (refused, unrelated)} == {
-        refused: "worker body failed",
-        unrelated: _FEEDER_ERROR,
+        refused: "Unexpected RuntimeError: worker body failed",
+        unrelated: f"Unexpected PicklingError: {_FEEDER_ERROR}",
     }, "neither a non-pickling error nor a pickle without a refusal should be replaced"
     assert sorted(
         record.getMessage() for record in caplog.records if record.levelno == logging.ERROR

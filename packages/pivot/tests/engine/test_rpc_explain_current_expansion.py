@@ -28,12 +28,27 @@ def _helper_cut(entry: dict[str, int]) -> dict[str, int]:
     return entry
 
 
+@compose.stage
+def _helper_spaced_plan(
+    raw: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], compose.directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name} x.yaml": {"value": value} for name, value in raw.items()}
+
+
 _CUT = "p/_helper_cut"
 
 
 def _helper_pipeline(root: Path) -> Pipeline:
     with Pipeline("p", root=root) as pipeline:
         _helper_cut(pipeline.map(_helper_plan(pipeline.input("plan.yaml", t=dict[str, int]))))
+    return pipeline
+
+
+def _helper_spaced_pipeline(root: Path) -> Pipeline:
+    with Pipeline("p", root=root) as pipeline:
+        _helper_cut(
+            pipeline.map(_helper_spaced_plan(pipeline.input("plan.yaml", t=dict[str, int])))
+        )
     return pipeline
 
 
@@ -100,3 +115,37 @@ def test_explain_decides_a_mapped_stage_from_its_current_listing_as_stage_decisi
     ) == (row["stage"], row["reason"], row["outcome"], row["run_key"], row["waits_on"]), added
     assert isinstance(removed, ValueError), removed
     assert str(removed) == refused.value.format_user_message()
+
+
+def test_explain_of_a_mapped_stage_its_expansion_refuses_names_it_as_stage_decisions_does(
+    set_project_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The plan's files have keys with a space, which name no stage, so the session's run fails
+    `p/_helper_cut` when it expands it. `explain` of that mapped stage gives what
+    `stage_decisions` gives it on the same state: cannot_run, with no run key, nothing it waits
+    on, and the refusal as its reason, word for word."""
+    root = set_project_root
+    monkeypatch.chdir(root)
+    (root / "data" / "raw").mkdir(parents=True)
+    (root / "data" / "raw" / "plan.yaml").write_text("a: 1\n")
+
+    async def _explain() -> StageExplanation:
+        async with Engine(pipeline=_helper_spaced_pipeline(root)) as session:
+            await _run(session, None)
+            handler = AgentRpcHandler(engine=session)
+            return cast("StageExplanation", await handler.handle_query("explain", {"stage": _CUT}))
+
+    answer = anyio.run(_explain)
+    with api.project_scope(root):
+        row = {row["stage"]: row for row in api.stage_decisions(_helper_spaced_pipeline(root))}[
+            _CUT
+        ]
+
+    assert row["outcome"] == "cannot_run", row
+    assert "outcome" in answer and "run_key" in answer and "waits_on" in answer, answer
+    assert (answer["reason"], answer["outcome"], answer["run_key"], answer["waits_on"]) == (
+        row["reason"],
+        row["outcome"],
+        row["run_key"],
+        row["waits_on"],
+    ), answer

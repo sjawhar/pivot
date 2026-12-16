@@ -521,6 +521,32 @@ def test_a_mapped_stage_refused_at_expansion_promises_no_removal(tmp_path: pathl
         map_removal_project.assert_kept_whole(root, instance)
 
 
+def test_a_mapped_stage_refused_over_a_missing_tracked_file_promises_no_removal(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Key b left `p/plan`'s listing, and `p/cut@a`'s output is a missing tracked file that no
+    cache holds. A run of `p/cut` keeps going past the missing file, as a run given targets
+    does, then fails `p/cut` when it expands it (an instance's output over a missing tracked
+    file), so it removes no instance. `pivot status p/cut`, in text and in JSON, promises no
+    removal either."""
+    root, home = map_removal_project.dropped_by_the_producer_alone(tmp_path)
+    output = map_removal_project.outputs(root, "p/cut@a")
+    output.unlink()
+    helpers.track_without_data(output)
+
+    text = map_removal_project.ok(helpers.run_pivot(root, home, "status", "--stages-only", "p/cut"))
+    document = map_removal_project.status_document(root, home, "p/cut")
+    ran = helpers.run_pivot(root, home, "repro", "p/cut")
+
+    out = ran.stdout + ran.stderr
+    assert ran.returncode == 1, out
+    assert map_removal_project.removals(out) == [], out
+    for instance in map_removal_project.DROPPED:
+        map_removal_project.assert_kept_whole(root, instance)
+    assert "orphaned" not in {row["status"] for row in document["stages"]}, document
+    assert _REASON not in text, text
+
+
 _ORPHAN_BESIDE_INCREMENTAL_PIPELINE = """\
 from typing import Annotated
 

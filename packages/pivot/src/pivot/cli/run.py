@@ -447,6 +447,7 @@ def run(
             allow_uncached_incremental=allow_uncached_incremental,
             checkout_missing=checkout_missing,
             resource_capacity=resource_capacity,
+            watching=False,
             no_commit=no_commit,
         )
         pipeline = cli_helpers.get_pipeline()

@@ -1333,15 +1333,20 @@ def _want_rpc_unknown_stage(shown: str, text: str) -> _Wanted:
 
 
 def _drive_rpc_explain(text: str, env: _Env) -> _Shown:
-    """An ``explain`` request for p/_helper_plan, whose explanation's reason is ``text``."""
+    """An ``explain`` request for p/_helper_plan, whose explanation's reason, as the RPC's walk
+    decides it (``status.walk_decisions``), is ``text``."""
     request: dict[str, object] = {
         "jsonrpc": "2.0",
         "method": "explain",
         "params": {"stage": "p/_helper_plan"},
         "id": 1,
     }
-    explained = [_helper_explanation("p/_helper_plan", text)]
-    with patch.object(status_mod, "get_pipeline_explanations", return_value=explained):
+    walked = status_mod.no_walk()._replace(
+        explanations={"p/_helper_plan": _helper_explanation("p/_helper_plan", text)}
+    )
+    with patch.object(
+        status_mod, "walk_decisions", autospec=True, return_value=(MagicMock(), walked)
+    ):
         return _drive_rpc(
             agent_rpc.AgentRpcHandler(engine=_helper_rpc_engine(env.tmp_path)), request, env
         )

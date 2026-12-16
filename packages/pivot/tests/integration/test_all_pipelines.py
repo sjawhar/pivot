@@ -23,6 +23,7 @@ from tests import helpers
 from tests.conftest import isolated_pivot_dir
 
 if TYPE_CHECKING:
+    import subprocess
     from collections.abc import Callable, Generator
 
     from click.testing import CliRunner, Result
@@ -1945,33 +1946,80 @@ def test_repro_all_dry_run_keep_going_target_naming_no_stage_lists_what_the_run_
         assert helpers.stage_statuses(ran.stdout) == {"alpha/stage_a": "ran"}, ran.output
 
 
-@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "run"])
+_LEAVE_OUT_ALLOW_MISSING = (
+    "--allow-missing cannot be used with --all --keep-going, which leaves out each stage "
+    + "with a missing input"
+)
+
+
+@pytest.mark.parametrize(
+    ("flags", "refusal"),
+    [
+        pytest.param(["--dry-run"], _LEAVE_OUT_ALLOW_MISSING, id="dry-run"),
+        pytest.param(["--explain"], _LEAVE_OUT_ALLOW_MISSING, id="explain"),
+        pytest.param([], "--allow-missing can only be used with --dry-run or --explain", id="run"),
+    ],
+)
 def test_repro_all_dry_run_keep_going_refuses_allow_missing(
-    runner: CliRunner, tmp_path: pathlib.Path, dry_run: bool
+    runner: CliRunner, tmp_path: pathlib.Path, flags: list[str], refusal: str
 ) -> None:
-    """R5, D8: --allow-missing with --all --keep-going is a usage error, with or without
-    --dry-run, before anything runs."""
+    """R5, D8: --allow-missing with --all --keep-going is a usage error before anything runs:
+    the dry run and --explain refuse it in the mode their start takes, leave-out mode, and the
+    run refuses --allow-missing itself."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         _helper_reader_project(cwd)
 
         result = runner.invoke(
-            cli.cli,
-            [
-                "repro",
-                "--all",
-                "--keep-going",
-                "--allow-missing",
-                *(["--dry-run"] if dry_run else []),
-            ],
+            cli.cli, ["repro", "--all", "--keep-going", "--allow-missing", *flags]
         )
 
         assert result.exit_code == 2, result.output
-        assert (
-            "--allow-missing cannot be used with --all --keep-going, which leaves out each stage "
-            + "with a missing input"
-        ) in result.stderr, result.output
+        assert refusal in result.stderr, result.output
         assert "Skipping:" not in result.output, result.output
         assert not (cwd / "data" / "alpha" / "stage_a.txt").exists()
+
+
+def _helper_refused(proc: subprocess.CompletedProcess[str]) -> tuple[int, str]:
+    """A command's exit code, and its stderr from its first ``Error:`` (empty without one)."""
+    stderr = proc.stderr
+    return proc.returncode, stderr[stderr.find("Error:") :] if "Error:" in stderr else ""
+
+
+@pytest.mark.parametrize(
+    "prediction",
+    [
+        pytest.param(("--dry-run", "--jsonl"), id="dry-run"),
+        pytest.param(("--explain",), id="explain"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("tracked", "targets"),
+    [
+        pytest.param(True, (), id="missing-tracked-file"),
+        pytest.param(False, ("broken/after",), id="target-of-a-stage-with-a-missing-input"),
+    ],
+)
+def test_repro_watch_all_keep_going_predicts_the_sessions_first_run(
+    tmp_path: pathlib.Path, prediction: tuple[str, ...], tracked: bool, targets: tuple[str, ...]
+) -> None:
+    """With --watch beside --all --keep-going, the run is a watch session, whose first run is
+    not in leave-out mode: on A1's tree it stops on the missing tracked file, and given a target
+    whose stage is left out for a missing input, it finds no such stage. The dry run and
+    --explain of that session refuse as its first run does, with the same error, and run
+    nothing."""
+    root, home = helpers.git_project(tmp_path)
+    _helper_reader_project(root, tracked=tracked)
+    command = ("repro", "--watch", "--all", "--keep-going")
+
+    predicted = helpers.run_pivot(root, home, *command, *prediction, *targets, timeout=120)
+    session = helpers.run_pivot(root, home, *command, *targets, timeout=120)
+
+    shown = (
+        f"{predicted.stdout}{predicted.stderr}\n--- the session\n{session.stdout}{session.stderr}"
+    )
+    assert session.returncode == 1, shown
+    assert _helper_refused(predicted) == _helper_refused(session), shown
+    assert not (root / "data" / "alpha" / "stage_a.txt").exists(), shown
 
 
 @pytest.mark.parametrize(

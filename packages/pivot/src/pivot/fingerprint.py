@@ -218,15 +218,16 @@ _PIVOT_PACKAGE_DIRS = (pathlib.Path(__file__).resolve().parent, *_pivot_tui_dirs
 # Note: this cache, the caches below and the persistent-cache state after them have no lock.
 # Stages are fingerprinted in the process that runs the pipeline, never in a worker (a worker is
 # a process of its own, with its own memory). There a stage is fingerprinted on the thread that
-# asks for it: `pivot status` and `pivot commit` on their main thread, the engine's skip check
-# and watched startup snapshot in anyio worker threads, a stage the skip check did not
-# fingerprint (`--force`, no lock yet) on the engine's event loop as it is sent to a worker
-# (`executor.core.prepare_worker_info`), a watch reload in a daemon thread. Those ask for one
-# stage at a time. An engine that serves RPC (`pivot repro --tui`, `pivot repro --watch
-# --serve`, `pivot run --tui`) does not: it fingerprints for an `explain` request on its event
-# loop and for a `commit` request in a worker thread, waiting only for the startup snapshot and a
-# reload (`Engine.wait_for_fingerprints`), so either can run while a run's skip check, or the
-# other request, fingerprints on another thread, and both use these caches at once.
+# asks for it: `pivot status` and `pivot commit` on their main thread, a run's start on the
+# engine's event loop (`engine.start.plan`), a run's settle on its settle thread
+# (`decision_inputs.prepare`), the watched startup snapshot in anyio worker threads, a watch
+# reload in a daemon thread. An engine that serves RPC (`pivot repro --tui`, `pivot repro --watch
+# --serve`, `pivot run --tui`) also fingerprints for an `explain` request and for a `commit`
+# request in worker threads, waiting only for the startup snapshot and a reload
+# (`Engine.wait_for_fingerprints`). The settles, the startup snapshot and those requests, which
+# share registry entries, take turns on the engine's lock (`Engine.fingerprinting`). A reload
+# fingerprints the new pipeline's own entries without it, so a request that began before the
+# reload can fingerprint on another thread meanwhile, and both use these caches at once.
 _hash_function_ast_cache: "weakref.WeakKeyDictionary[Callable[..., Any], loaded_source.CacheEntry[str]]" = weakref.WeakKeyDictionary()
 
 # Cache for getclosurevars results. This is expensive (~0.5ms per call) and the same

@@ -281,10 +281,6 @@ class _RunScope:
     # Each finished stage's decided result, which the settles of the stages that read its outputs
     # take their dependency hashes from (``decided_results``)
     producers: decision_inputs.Producers | None = None
-    # A settle's step fingerprints its stage on the settle's thread when the start did not (an
-    # instance a mapped stage added): one at a time, as the registry entry and the fingerprint's
-    # caches are filled by one thread at a time everywhere else
-    fingerprinting: threading.Lock = field(default_factory=threading.Lock)
     # The output queue and shutdown event of the drain the run's pool start started, if one did
     drain: tuple[mp.Queue[OutputMessage], threading.Event] | None = None
 
@@ -317,11 +313,19 @@ def _prepare_one_at_a_time(
     overrides: parameters.ParamsOverrides,
     project_root: pathlib.Path,
 ) -> decision_inputs.Prepared:
-    """``decision_inputs.prepare``, holding ``fingerprinting`` (``_RunScope.fingerprinting``)."""
+    """``decision_inputs.prepare``, holding ``fingerprinting`` (``Engine.fingerprinting``)."""
     with fingerprinting:
         return decision_inputs.prepare(
             pipeline, stage_info, overrides=overrides, project_root=project_root
         )
+
+
+def _fingerprint_one_at_a_time(
+    fingerprinting: threading.Lock, pipeline: registry.PipelineLike, stage_name: str
+) -> None:
+    """``pipeline.ensure_fingerprint``, holding ``fingerprinting`` (``Engine.fingerprinting``)."""
+    with fingerprinting:
+        pipeline.ensure_fingerprint(stage_name)
 
 
 # The states of a stage that ``Engine.active_stages`` lists as running, and as pending
@@ -546,14 +550,19 @@ def _split_project_writes(
     return stage_writes, types.DeferredWrites(remote_hashes=stage_writes.pop("remote_hashes"))
 
 
-def _read_map_keys(source: types.ArtifactIdentity, map_run: _MapRun) -> list[tuple[str, str]]:
+def _read_map_keys(
+    source: types.ArtifactIdentity, map_run: _MapRun, decided: decision_inputs.Producers
+) -> list[tuple[str, str]]:
     """The (key, file key) of each file of directory output ``source``, whose producer has
-    finished in this run, by the listing the producer recorded for it
-    (``expansion.read_keys``): the one its lock records, which it just wrote or matched.
+    finished in this run, through the key reader the prediction walk takes too
+    (``expansion.source_keys``), by the producer's current lock: its decided result's
+    (``decided``, ``_RunScope.decided_results``) where it skipped or was restored, a row's lock
+    included; for a producer that ran, the lock its run just wrote, read from disk, as its
+    worker wrote that lock in its own process and its result carries none.
 
-    A ``--no-commit`` run writes no lock, listing or cache object, so its producer's listing is
+    A ``--no-commit`` run writes no lock, listing or cache object, so a producer that ran gives
     the directory it left in the workspace, hashed as recording a listing hashes it
-    (``expansion.workspace_keys``). That hash holds READ on the directory, the lock every stage
+    (``expansion.workspace_keys``). The read holds READ on the directory, the lock every stage
     reading it as a dependency takes, so another pivot run cannot rewrite it mid-walk.
 
     Raises:
@@ -566,23 +575,30 @@ def _read_map_keys(source: types.ArtifactIdentity, map_run: _MapRun) -> list[tup
     producer = map_run.all_stages[source.producer]
     files_dir = map_run.cache_dir / "files"
     default_state_dir = map_run.default_state_dir
-    if not map_run.no_commit:
-        return expansion.read_keys(
+    lock_data = decided.locks.get(source.producer)
+    if lock_data is None and not map_run.no_commit:
+        lock_data = expansion.stage_lock(producer, default_state_dir).read(cache_dir=files_dir)
+    with contextlib.ExitStack() as held:
+        if map_run.no_commit:
+            output = next(out for out in producer["outs"] if out.identity == source)
+            lock_dir = registry.get_stage_state_dir(producer, default_state_dir) / "locks"
+            requests = artifact_lock.expand_lock_requests(
+                {"source": output}, [], map_run.project_root
+            )
+            held.enter_context(artifact_lock.LocalFlockLockService(lock_dir).acquire_many(requests))
+        found = expansion.source_keys(
             source,
             producer,
-            expansion.stage_lock(producer, default_state_dir).read(cache_dir=files_dir),
+            lock_data,
             default_state_dir=default_state_dir,
             cache_dir=files_dir,
+            fetched=None,
+            resolved=None,
+            workspace=map_run.store if map_run.no_commit else None,
         )
-    output = next(out for out in producer["outs"] if out.identity == source)
-    lock_dir = registry.get_stage_state_dir(producer, default_state_dir) / "locks"
-    requests = artifact_lock.expand_lock_requests({"source": output}, [], map_run.project_root)
-    with artifact_lock.LocalFlockLockService(lock_dir).acquire_many(requests):
-        return expansion.workspace_keys(
-            map_run.store.resolve_display_path(output),
-            project_root=map_run.project_root,
-            cache_dir=files_dir,
-        )
+    if isinstance(found.keys, exceptions.PivotError):
+        raise found.keys
+    return found.keys
 
 
 def _remove_orphan(
@@ -895,6 +911,8 @@ class Engine:
     _settle_stop: threading.Event
     # What the running run's start passes, settle tasks and result path share
     _run_scope: _RunScope | None
+    # Held by each thread that fingerprints a stage while the engine serves (``fingerprinting``)
+    _fingerprinting: threading.Lock
 
     # Run state machine (Task 10/11)
     _run_state: _RunState
@@ -1053,6 +1071,7 @@ class Engine:
         self._remote_unreachable = threading.Event()
         self._settle_stop = threading.Event()
         self._run_scope = None
+        self._fingerprinting = threading.Lock()
 
         # Run state machine (Task 10/11)
         self._run_state = _RunState.IDLE
@@ -1250,6 +1269,20 @@ class Engine:
         """Wait until no caller reads the registry in a worker thread (``reading_registry``)."""
         while self._registry_readers:
             await self._registry_unread.wait()
+
+    @property
+    def fingerprinting(self) -> threading.Lock:
+        """The lock held by each thread that fingerprints this engine's stages beside the event
+        loop: a run's settle (``_prepare_one_at_a_time``), the watched startup snapshot
+        (``_fingerprint_watched_stages``), and the RPC ``explain``'s walk and ``commit``
+        (``engine.stage_queries``, ``agent_rpc``), which can run at once with a run's settles.
+        The walk fingerprints on a copy of the registry that shares every stage's entry
+        (``registry.StageRegistry.copy``), and ``StageRegistry.ensure_fingerprint`` writes an
+        entry's manifest and its source evidence as separate keys once each is computed, so two
+        threads fingerprinting one entry at once can leave one's manifest beside the other's
+        evidence: a manifest of older source that evidence of the current source calls
+        reusable."""
+        return self._fingerprinting
 
     @property
     def sources(self) -> list[EventSource]:
@@ -2854,7 +2887,9 @@ class Engine:
             # A template starts no worker: it adds its instances, which this loop reaches.
             # One that fails under fail-fast stops this pass, as a failed stage stops the next.
             if self._map_run is not None and stage_name in self._map_run.templates:
-                await self._expand_template(stage_name, self._map_run, scope.results, scope.run_id)
+                await self._expand_template(
+                    stage_name, self._map_run, scope.results, scope.run_id, scope.decided_results()
+                )
                 # An expanded template has no result; a failed one has its failure
                 if self._map_run.fail_fast and stage_name in scope.results:
                     await self._apply_fail_fast(scope.results, scope.run_id)
@@ -2872,7 +2907,7 @@ class Engine:
                 request = settle.SettleRequest(
                     prepare=functools.partial(
                         _prepare_one_at_a_time,
-                        scope.fingerprinting,
+                        self._fingerprinting,
                         pipeline,
                         stage_info,
                         overrides=scope.overrides,
@@ -3012,8 +3047,7 @@ class Engine:
         reason. The result takes the path every result takes, and fail-fast follows it. One
         line names the stage and why; --verbose shows the traceback."""
         decision = decision_inputs.failed_decision(stage_name, error, after)
-        _logger.error("Stage %s failed: %s", stage_name, decision.reason)
-        _logger.debug("Traceback of stage %s's failure", stage_name, exc_info=error)
+        settle.report_failure(stage_name, decision, error)
         if stage_name in scope.results:
             return
         await self._complete_stage(
@@ -3210,15 +3244,12 @@ class Engine:
             # logged as a stage failure.
             await anyio.lowlevel.checkpoint_if_cancelled()
             error = pending.call.refusal_for(e)
-            # One line names the stage and why, with the error's type; --verbose shows the
-            # traceback. The result keeps the error's own words, and its empty display reason
-            # keeps the console from printing a second copy.
+            # The traceback reported is loky's own error's, which a refusal stands in for
             decision = decision_inputs.failed_decision(stage_name, error, pending.decision)
-            _logger.error("Stage %s failed: %s", stage_name, decision.reason)
-            _logger.debug("Traceback of stage %s's failure", stage_name, exc_info=True)
+            settle.report_failure(stage_name, decision, e)
             if self._worker_pool is not None:
                 self._worker_pool.mark_workers_unverified()
-            result = decision_inputs.failed_result(decision._replace(reason=str(error)))
+            result = decision_inputs.failed_result(decision)
         else:
             if "user_code_files" in result and self._worker_pool is not None:
                 self._worker_pool.record_user_code_files(result["user_code_files"])
@@ -3320,19 +3351,21 @@ class Engine:
         map_run: _MapRun,
         results: dict[str, executor_core.ExecutionSummary],
         run_id: str,
+        decided: decision_inputs.Producers,
     ) -> None:
         """Add template ``name``'s instances to the run (``Pipeline.map``), then complete it.
 
         Its upstream stages have finished, its producer among them, so the producer's directory
-        holds what the producer wrote or restored. The instances are those
-        ``expansion.plan_instances`` plans over the run's checks (``_MapRun.checks``), each added
-        to the registry, the run's graph and its schedule. The template then completes, so a
-        template mapped over its instances can expand next. A refusal (a listing that cannot be
-        read, or a lock of the producer or a listing lookup that raises ``OSError``, a file whose
-        key cannot name a stage, a refusal of ``expansion.plan_instances``, an instance whose name
-        or output path another stage holds) fails the template with the reason and adds none of
-        its instances. When the expansion succeeds, each instance whose key left the producer's
-        listing is removed (``_remove_orphans``) before the new instances are scheduled, unless
+        holds what the producer wrote or restored, and ``decided`` its decided result
+        (``_read_map_keys``). The instances are those ``expansion.plan_instances`` plans over the
+        run's checks (``_MapRun.checks``), each added to the registry, the run's graph and its
+        schedule. The template then completes, so a template mapped over its instances can expand
+        next. A refusal (a listing that cannot be read, or a lock of the producer or a listing
+        lookup that raises ``OSError``, a file whose key cannot name a stage, a refusal of
+        ``expansion.plan_instances``, an instance whose name or output path another stage holds)
+        fails the template with the reason and adds none of its instances. When the expansion
+        succeeds, each instance whose key left the producer's listing is removed
+        (``_remove_orphans``) before the new instances are scheduled, unless
         the run commits nothing; a refused expansion removes nothing.
         """
         pipeline = self._require_pipeline()
@@ -3345,7 +3378,7 @@ class Engine:
             functools.partial(
                 expansion.plan_reached,
                 template,
-                functools.partial(_read_map_keys, source, map_run),
+                functools.partial(_read_map_keys, source, map_run, decided),
                 keys_by_source=map_run.keys,
                 checks=map_run.checks,
             )
@@ -3958,7 +3991,9 @@ class Engine:
         with fingerprint.fingerprint_pass():
             for stage_name in pipeline.list_stages():
                 try:
-                    _ = await anyio.to_thread.run_sync(pipeline.ensure_fingerprint, stage_name)
+                    await anyio.to_thread.run_sync(
+                        _fingerprint_one_at_a_time, self._fingerprinting, pipeline, stage_name
+                    )
                 except exceptions.PivotError as exc:
                     errors.append(display.text_of(exc))
         try:

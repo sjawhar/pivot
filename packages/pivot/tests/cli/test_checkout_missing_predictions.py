@@ -1007,6 +1007,35 @@ def test_checkout_missing_leave_out_dry_run_agrees_with_the_run_on_a_mapped_stag
         assert after_restore.get(relpath) not in (None, before.get(relpath)), relpath
 
 
+def test_checkout_missing_predictions_of_an_instance_its_restored_expansion_lacks(
+    tmp_path: pathlib.Path, initialized: pathlib.Path
+) -> None:
+    """Before the restore p/plan's input lacks f.txt, so no expansion of p/cut is known yet and
+    p/cut@zzz is no unknown stage. `pivot repro --all --checkout-missing p/cut@zzz` restores
+    f.txt, finds p/plan current, expands p/cut, whose files have no key zzz, and fails p/cut,
+    exit 1. Its dry run agrees with it row by row (``keep_going_agreement.disagreements``):
+    p/cut is a mapped stage the run would fail, with the run's reason, which `--explain` shows
+    too, exit 0."""
+    root, home = _project(initialized, tmp_path / "project")
+    _only_the_restored_input(_Project(root, home))
+    command = ("repro", "--all", "--checkout-missing")
+
+    dry = helpers.run_pivot(root, home, *command, "--dry-run", "--jsonl", "p/cut@zzz")
+    explain = helpers.run_pivot(root, home, *command, "--explain", "p/cut@zzz")
+    ran = helpers.run_pivot(root, home, *command, "--jsonl", "p/cut@zzz")
+
+    shown = (
+        f"{dry.stdout}{dry.stderr}\n--- --explain\n{explain.stdout}{explain.stderr}"
+        + f"\n--- the run\n{ran.stdout}{ran.stderr}"
+    )
+    found = keep_going_agreement.disagreements(dry, ran, roots=(root,), mapped=("p/cut",))
+    assert found == [], f"{found}\n{shown}"
+    cut = helpers.completed_stages(ran.stdout)["p/cut"]
+    assert (ran.returncode, cut["status"]) == (1, "failed"), shown
+    assert explain.returncode == 0, shown
+    assert str(cut["reason"]) in explain.stdout + explain.stderr, shown
+
+
 def test_checkout_missing_checkout_expands_a_mapped_stage_whose_producer_reads_a_restored_path(
     tmp_path: pathlib.Path, initialized: pathlib.Path
 ) -> None:
