@@ -35,7 +35,7 @@ from tests.remote import test_remote_run_cache as restores
 
 if TYPE_CHECKING:
     import subprocess
-    from collections.abc import Callable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 
 
 class Seen(NamedTuple):
@@ -645,9 +645,11 @@ def assert_agree(predicted: dict[str, dict[str, Seen]], ran: dict[str, Seen]) ->
             selected = [
                 row for row in after if row["stage"] == name or row["stage"].startswith(f"{name}@")
             ]
-            assert {row["stage"] for row in selected} == {
-                stage for stage in actual if stage == name or stage.startswith(f"{name}@")
-            }
+            assert (
+                {row["stage"] for row in selected}
+                == {stage for stage in actual if stage == name or stage.startswith(f"{name}@")}
+                == {stage for stage in ran if stage == name or stage.startswith(f"{name}@")}
+            )
             assert selected != []
             for row in selected:
                 assert _seen(row, row["waits_on"]) == actual[row["stage"]] == ran[row["stage"]]
@@ -1567,7 +1569,7 @@ def _missing_read(
     request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
     index: str = "absent",
-) -> pathlib.Path:
+) -> tuple[pathlib.Path, shared._Remote]:
     root = _project(tmp_path, "hash")
     remote = shared._remote_for(request, "s3")
     for name, value in remote.env.items():
@@ -1596,7 +1598,7 @@ def _missing_read(
         with state.StateDB(cold / ".pivot") as db:
             db.remote_set_url("origin", remote.url if index == "indexed" else remote.url + "-other")
             db.remote_hashes_add("origin", [content_hash])
-    return cold
+    return cold, remote
 
 
 @pytest.mark.parametrize("index_state", ["absent", "other_url"])
@@ -1606,19 +1608,32 @@ def test_absent_objects_read_by_hash_are_run(
     monkeypatch: pytest.MonkeyPatch,
     index_state: str,
 ) -> None:
-    root = _missing_read(tmp_path, request, monkeypatch, index=index_state)
-    predicted = _prediction(root)
+    """The fresh clone's cache lacks the object test/read read by hash, and no remote index entry
+    records it for the remote's URL: every surface runs the stage, and each that shows a recovery
+    names `pivot pull`. That check asks the remote nothing: while every surface predicts, the
+    remote sees one request, the leave-out run's read of the object, which the run makes too."""
+    root, remote = _missing_read(tmp_path, request, monkeypatch, index=index_state)
+    pin = (root / "data/raw/pin.txt").read_text()
+    bucket = urllib.parse.urlsplit(remote.url).netloc
+    read = f"GET /{bucket}/{keys.hash_to_key(shared._PREFIX, pin)} HTTP/1.1"
+    with _serving(_RecordingServer(remote.env["AWS_ENDPOINT_URL"])) as server:
+        monkeypatch.setenv("AWS_ENDPOINT_URL", f"http://127.0.0.1:{server.server_port}")
+        predicted = _prediction(root)
+        predicting = list(server.requests)
+        ran = _run(root)
+    assert predicting == [read], predicting
+    assert server.requests[len(predicting) :] == [read], server.requests
     _outcome(predicted, {"test/read": "run"})
     assert isinstance(predicted, _Predicted)
     for surface in ("status", "status_explain", "rpc"):
         assert predicted.rows[surface]["test/read"]["recovery"] == "pull_reads"
-    assert_agree(predicted, _run(root))
+    assert_agree(predicted, ran)
 
 
 def test_dry_run_allow_missing_with_absent_objects_read_by_hash_is_run(
     tmp_path: pathlib.Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    root = _missing_read(tmp_path, request, monkeypatch)
+    root, _ = _missing_read(tmp_path, request, monkeypatch)
     predicted = _prediction(root, extra=("--allow-missing",))
     _outcome(predicted, {"test/read": "run"})
     assert_agree(predicted, _run(root))
@@ -1629,7 +1644,7 @@ def test_read_objects_known_on_the_current_remote_are_skip(
     request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    root = _missing_read(tmp_path, request, monkeypatch, index="indexed")
+    root, _ = _missing_read(tmp_path, request, monkeypatch, index="indexed")
     # A read of the object through the resetting endpoint fails at its first reset, not after
     # retries that outlast the command's timeout
     helpers.ok(_cli(root, "config", "set", "remote.retries", "0"))
@@ -1713,7 +1728,13 @@ def test_a_mapped_stage_whose_producer_is_not_current_waits(
     """The skip decision runs test/plan: its params changed, or its directory output is gone
     from the disk and the cache, also where a remote holds that output and its run-cache row,
     so a pull would restore it. A run never pulls: it runs test/plan, then expands test/read. So
-    every surface gives test/read `waits` on test/plan and lists none of its instances."""
+    every surface gives test/read `waits` on test/plan and lists none of its instances.
+
+    Each instance depends on its own file alone: test/read@a, whose file test/plan writes again
+    with the bytes test/read@a's lock records, skips, as does test/read@b where test/plan's params
+    stay, and test/read@c, whose file only the changed params make, runs. The run and the
+    leave-out run give each stage that outcome at the run key of the lock the run leaves, and the
+    decision after the run skips each stage at that key."""
     root = _project(tmp_path, "mapped")
     if producer == "output_lost_on_remote":
         remote = shared._remote_for(request, "s3")
@@ -1736,10 +1757,23 @@ def test_a_mapped_stage_whose_producer_is_not_current_waits(
     assert predicted.rows["status"]["test/read"]["status"] == "not_expanded"
     if producer != "params_changed":
         assert predicted.rows["status"]["test/plan"]["recovery"] == "pull_outputs"
-    assert_agree(predicted, _run(root))
+    ran = _run(root)
+    assert_agree(predicted, ran)
+    if producer == "params_changed":
+        instances = {"test/read@a": "skip", "test/read@c": "run"}
+    else:
+        instances = {"test/read@a": "skip", "test/read@b": "skip"}
+    expected = {
+        stage: Seen(outcome, helpers.lock_run_key(root, stage), [])
+        for stage, outcome in {"test/plan": "run", **instances}.items()
+    }
+    assert ran == expected
+    assert predicted.leave_out_ran == expected
     after = _api_rows(root)
-    keys = "ac" if producer == "params_changed" else "ab"
-    assert [row["stage"] for row in after] == ["test/plan", *(f"test/read@{key}" for key in keys)]
+    assert [row["stage"] for row in after] == list(expected)
+    assert {row["stage"]: _seen(row, row["waits_on"]) for row in after} == {
+        stage: Seen("skip", seen.run_key, []) for stage, seen in expected.items()
+    }
 
 
 @pytest.mark.parametrize(
@@ -1812,9 +1846,42 @@ def _commit_project(tmp_path: pathlib.Path) -> pathlib.Path:
     return root
 
 
+def _disk_output_hashes(root: pathlib.Path, stages: Collection[str]) -> dict[str, str]:
+    """The hash of the bytes on disk at the one output of each of ``stages``."""
+    with _loaded(root) as pipeline:
+        return {
+            stage: cache.hash_file(helpers.get_output_path(stage, pipeline=pipeline))[0]
+            for stage in stages
+        }
+
+
+def _lock_files(root: pathlib.Path) -> dict[pathlib.Path, bytes]:
+    """The bytes of each lock file in the project's stages directory, by path."""
+    return {path: path.read_bytes() for path in (root / ".pivot" / "stages").rglob("*.lock")}
+
+
+def _assert_commit_locks(
+    root: pathlib.Path, run_keys: Mapping[str, str | None], outputs: Mapping[str, str]
+) -> None:
+    """The lock of each stage of ``run_keys`` records the run key named there and, as its one
+    output, the hash ``outputs`` names."""
+    with _loaded(root) as pipeline:
+        for stage, run_key in run_keys.items():
+            assert helpers.lock_run_key(root, stage, pipeline) == run_key, stage
+            locked = lock.StageLock(stage, root / ".pivot" / "stages").read()
+            assert locked is not None, stage
+            assert [record["hash"] for record in locked["output_hashes"].values()] == [
+                outputs[stage]
+            ], stage
+
+
 def test_commit_with_no_stage_named_commits_what_the_decision_does_not_skip_or_restore(
     tmp_path: pathlib.Path,
 ) -> None:
+    """`pivot commit` writes the lock of each stage that `stage_decisions(single_stage=True)`
+    does not name skip or restore, and no other lock. Each lock it writes records the run key
+    that `pivot run` of the same workspace reports for the stage, and the bytes on disk as its
+    output: commit records the workspace's outputs, where that run writes its own."""
     root = _commit_project(tmp_path)
     rows = _api_rows(root, run_mode=True)
     assert {row["stage"]: row["outcome"] for row in rows} == {
@@ -1826,21 +1893,40 @@ def test_commit_with_no_stage_named_commits_what_the_decision_does_not_skip_or_r
     }
     expected = {row["stage"] for row in rows if row["outcome"] not in ("skip", "restore")}
     _compare_copy(_prediction(root))
+    with tempfile.TemporaryDirectory(dir=root.parent) as scratch:
+        copied = pathlib.Path(scratch) / "project"
+        shutil.copytree(root, copied, symlinks=True)
+        ran = _run(copied, targets=[row["stage"] for row in rows], run_mode=True)
+    outputs = _disk_output_hashes(root, expected)
+    before = _lock_files(root)
     proc = _cli(root, "commit")
     helpers.ok(proc)
     assert {line.strip() for line in proc.stdout.splitlines() if line.startswith("  ")} == expected
+    after = _lock_files(root)
+    assert {
+        path for path in before.keys() | after.keys() if before.get(path) != after.get(path)
+    } == {lock.StageLock(stage, root / ".pivot" / "stages").path for stage in expected}
+    _assert_commit_locks(root, {stage: ran[stage].run_key for stage in expected}, outputs)
 
 
 def test_commit_commits_a_stage_with_a_no_commit_record(tmp_path: pathlib.Path) -> None:
+    """A forced --no-commit run leaves its record, and the decision skips test/value: commit
+    still commits it, and the one lock in the project records the run key that run reported and
+    the bytes it wrote."""
     root = _project(tmp_path)
     _seed(root)
-    _seed(root, "--force", "--no-commit")
+    recorded = _run(root, extra=("--force", "--no-commit"))
     rows = _api_rows(root, run_mode=True)
     assert [(row["stage"], row["outcome"]) for row in rows] == [("test/value", "skip")]
     _compare_copy(_prediction(root))
+    outputs = _disk_output_hashes(root, ["test/value"])
     proc = _cli(root, "commit")
     helpers.ok(proc)
     assert proc.stdout.splitlines() == ["Committed 1 stage(s):", "  test/value"]
+    assert list(_lock_files(root)) == [
+        lock.StageLock("test/value", root / ".pivot" / "stages").path
+    ]
+    _assert_commit_locks(root, {"test/value": recorded["test/value"].run_key}, outputs)
 
 
 def test_verify_passes_only_skip_and_restore(tmp_path: pathlib.Path) -> None:
