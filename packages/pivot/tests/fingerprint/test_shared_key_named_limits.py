@@ -107,8 +107,8 @@ _SET_PIPELINE = (
     + _STAGE_TAIL.format(output="_BOUND()")
 )
 # Two `_helper` definitions in a set, told apart only by a `tag` no walk reads, each holding the
-# defaults `x` and `y` of its row of `_JOINT_CODE_ROWS`.
-_JOINT_CODE_PIPELINE = """import functools
+# defaults `x` and `y` of a row of `_JOINT_ROWS`.
+_JOINT_PIPELINE = """import functools
 
 from pivot import Pipeline, stage
 
@@ -142,9 +142,12 @@ def _helper_named(helpers):
 
 _BOUND = functools.partial(_helper_named, frozenset((_LEFT, _helper)))
 """
-# `x` is a user function on one holder and 1 on the other, so it is eligible; `y` is a user
-# function on one and a user class on the other, which record one absence.
-_JOINT_CODE_ROWS = {1: ("_leaf", "_leaf"), 2: ("1", "Pair")}
+# `x` is a user function on one holder and 1 on the other, so it is eligible. `y` holds 3 and 4,
+# so it is eligible too, or a user function and a user class, which record one absence.
+_JOINT_ROWS = {
+    "second-key-eligible": {1: ("_leaf", "3"), 2: ("1", "4")},
+    "second-key-code-only": {1: ("_leaf", "_leaf"), 2: ("1", "Pair")},
+}
 _SWAP = ((1, 2), (2, 1))
 _LIMIT = "Named limit placed on BET-1969: the swap leaves the stage cached with the old output"
 
@@ -168,11 +171,13 @@ def _helper_holders_project(
     return {"pipeline.py": shared.holders_source("default-literal", values, collect, container)}
 
 
-def _helper_joint_code_project(values: tuple[int, int]) -> dict[str, str]:
-    """A one-file project whose first `_helper` (tag `left`) holds the row of `_JOINT_CODE_ROWS`
-    the first of `values` names, and the second (tag `right`) the row the second names."""
-    left, right = (_JOINT_CODE_ROWS[value] for value in values)
-    pipeline = _JOINT_CODE_PIPELINE.format(left=left, right=right)
+def _helper_joint_project(
+    rows: dict[int, tuple[str, str]], values: tuple[int, int]
+) -> dict[str, str]:
+    """A one-file project whose first `_helper` (tag `left`) holds the row of `rows` the first of
+    `values` names, and the second (tag `right`) the row the second names."""
+    left, right = (rows[value] for value in values)
+    pipeline = _JOINT_PIPELINE.format(left=left, right=right)
     return {"pipeline.py": pipeline + _STAGE_TAIL.format(output="_BOUND()")}
 
 
@@ -328,20 +333,33 @@ def test_a_swap_of_values_in_sets_built_from_them_reruns_the_stage(
     assert cached == forced, "The swap must rerun the stage: the cached output is the old one"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_LIMIT)
-def test_a_value_swapped_with_the_code_that_tells_its_holders_apart_reruns_the_stage(
-    tmp_path: pathlib.Path,
+@pytest.mark.parametrize(
+    "rows",
+    [
+        pytest.param(_JOINT_ROWS["second-key-eligible"], id="second-key-eligible"),
+        pytest.param(
+            _JOINT_ROWS["second-key-code-only"],
+            id="second-key-code-only",
+            marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=_LIMIT),
+        ),
+    ],
+)
+def test_a_value_swapped_together_with_a_second_keys_values_reruns_the_stage(
+    tmp_path: pathlib.Path, rows: dict[int, tuple[str, str]]
 ) -> None:
-    """A named limit (dispatch://BET-2642/comment/c5125885-202d-42ca-8868-81cb1c1edd9f), placed
-    on BET-1969 (dispatch://BET-1969): two holders in a set, told apart only by a tag no walk
-    reads. `x` is eligible, and `y` holds different code on each holder, one absence, so it is not
-    eligible and its code tells the holders apart in the value-blind graph. A source edit that
-    swaps `x` and `y` together leaves all Pivot reads as it was and changes only which tag goes
-    with it, so `pivot repro` keeps the old output while `pivot repro --force` writes the new one:
-    the last assertion fails until BET-1969 sees the read."""
+    """Two holders in a set, told apart only by a tag no walk reads, and a source edit that swaps
+    both their keys' values together. `x` is eligible. Where `y` is eligible too, the value-blind
+    graph masks both and the stage takes the fallback, so `pivot repro` reruns it. Where `y` holds
+    different code on each holder, one absence, it is not eligible, so its code tells the holders
+    apart in the value-blind graph, and the swap leaves all Pivot reads as it was and changes only
+    which tag goes with it: a named limit placed on BET-1969
+    (dispatch://BET-1969/comment/80f37248-bcc2-4574-8018-9075c07f6dad), where `pivot repro`
+    keeps the old output while `pivot repro --force` writes the new one, so the last assertion
+    fails until BET-1969 sees the read."""
     outputs = {
         (1, 2): "[('left', '_leaf'), ('right', 1)]",
         (2, 1): "[('left', 1), ('right', '_leaf')]",
     }
-    cached, forced = _helper_cached_and_forced(tmp_path, _helper_joint_code_project, _SWAP, outputs)
+    project = functools.partial(_helper_joint_project, rows)
+    cached, forced = _helper_cached_and_forced(tmp_path, project, _SWAP, outputs)
     assert cached == forced, "The swap must rerun the stage: the cached output is the old one"

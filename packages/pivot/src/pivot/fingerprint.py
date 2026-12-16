@@ -780,16 +780,23 @@ class _DeepInputRefusal(exceptions.StageDefinitionError):
     """
 
 
+@typing.final
+class _UnmaskedValueError(Exception):
+    """A class holder's source can still move an eligible value with it after the value-blind
+    mask (`_relation_mask_expressions`): the relation digest takes the per-object fallback
+    (`_relation_refused_digest`), as with a part too deep to form."""
+
+
 @dataclasses.dataclass(slots=True, eq=False)
 class _BindingMember:
     """One considered binding: its strong owner, its relative path (the render tag), the lens
     that locates the owner on replay, and every ordered value write, with how to form the value
     it observes (`observed`, each `_RelationRoot` a relation digest forms as a tree, so a copy of
     the value is told by its form, never by its manifest text), and how to form its value where
-    that value writes no text of its own, a user class, function or module (`unwritten`), so a
-    copy of it is told by its form too. The lens is `holder` when the path's last step selects
-    its owner (`_read_step` with `binding_owner`), and `value-holder` when the owner is the
-    object the path reaches."""
+    that value writes no text of its own, a user class, function or module or a partial
+    (`unwritten`), so a copy of it is told by its form too. The lens is `holder` when the path's
+    last step selects its owner (`_read_step` with `binding_owner`), and `value-holder` when the
+    owner is the object the path reaches."""
 
     kind: str
     binding_ref: str
@@ -812,8 +819,8 @@ _active_binding: contextvars.ContextVar[_BindingMember | None] = contextvars.Con
 class _IdentityTarget:
     obj: object
     form: "_Form | None" = None
-    # The kind of report whose state no row reads (`_UNREAD_KINDS`), or DEEP for a part too deep to
-    # form; None for an identity a reader reads.
+    # The kind of report whose state no row reads (`_UNREAD_KINDS`); None for an identity a reader
+    # reads.
     unread: "_ReportKind | None" = None
 
 
@@ -2683,7 +2690,8 @@ class _NodeRelations:
     holds a digest of a form (`_Digested`), and
     `metadata` the owners whose `Annotated` metadata only a relation digest reads
     (`_metadata_items`). `roots` holds each value it formed, as a tree, with its path, and
-    `bounds` each of those with where each report's reaches start in `relation_reaches`.
+    `bounds` each of those with reports under its parts (`_Form.spans`), with where each report's
+    reaches start in `relation_reaches`.
     `key_text` is how its key was written, where it was written from a reference
     (`_KeyEvent`), and `entry_texts` how each entry it wrote from a reference was
     (`_EntryEvent`, `_OwnEvent`)."""
@@ -3371,6 +3379,8 @@ def _relation_records(
     owners = dict[int, object]()
     for node in nodes:
         for member in node.members:
+            if texts.leaf.copied(member, families):
+                continue
             path = texts.steps(node, member.path, member.owner)
             for key in sorted(families[member.binding_ref]):
                 values = sorted(value for written, value in member.written if written == key)
@@ -3480,6 +3490,9 @@ class _ExactLeaf:
     def held(self, _node: _Node, _families: Mapping[str, set[str]], /) -> list[_BindingMember]:
         return []
 
+    def copied(self, _member: _BindingMember, _families: Mapping[str, set[str]], /) -> bool:
+        return False
+
     def dropped(self, _form: "_Form", /) -> set[int]:
         return set()
 
@@ -3489,8 +3502,9 @@ class _ValueBlindLeaf:
     """The value-blind relation graph's leaf map, from the eligible keys (`keys`) and the ids of
     their owners (`owners`). A part (`part`) that is an owner is written as a label without its
     state (`_relation_masked_label`), and any other part whose exact text is an observation's
-    (`observed`, the digests of the trees each eligible observation's value forms:
-    `_BindingMember.observed`) as `_RELATION_COPY`, so a copy that moves
+    (`observed`, the digests of the trees each eligible observation's value forms,
+    `_BindingMember.observed`, and of each eligible binding's own value that writes no text,
+    `_BindingMember.unwritten`) as `_RELATION_COPY`, so a copy that moves
     with its value is masked before and after a swap, and a literal equal to an observation looks
     the same as a copy; parts are told apart by the digests of their exact texts (`digests`), so
     `True`, `1` and `1.0` stay apart. A report under a masked owner reaches what only the owner's
@@ -3501,7 +3515,9 @@ class _ValueBlindLeaf:
     values (`written`); every entry of a class with no source is `*`, and any other code digest
     is the one with the expressions that write the eligible observations left out (`codes`,
     `_relation_holder_code`); what lies under an eligible binding's path is the binding's value,
-    so a view leaves it out (`held`)."""
+    and what lies under the path of a binding whose own value is an eligible binding's code value
+    (`copies`, by object: code is not copied) is that value too, so a view leaves both out
+    (`held`)."""
 
     keys: frozenset[str]
     owners: frozenset[int]
@@ -3512,6 +3528,9 @@ class _ValueBlindLeaf:
     # The candidate key (`_relation_candidate`) of each observed tree's root: a part whose key is
     # none of these equals no observation, so its digest is not computed.
     candidates: frozenset[object] = frozenset()
+    # The ids of the binding members whose own value that writes no text
+    # (`_BindingMember.unwritten`) is an eligible binding's.
+    copies: frozenset[int] = frozenset()
     # Each masked part's id, with its owner, or None for a copy.
     masked: dict[int, object | None] = dataclasses.field(default_factory=dict[int, object | None])
 
@@ -3522,6 +3541,8 @@ class _ValueBlindLeaf:
         part_type = _type_of(part)
         if part_type is _EmbeddedText or part_type is _Digested:
             return None
+        if part_type is str and part in self.codes:
+            return ["masked-code", self.codes[part]]
         if _relation_candidate(part) in self.candidates and self.digests.of(part) in self.observed:
             if obj is not None:
                 self.masked[id(part)] = None
@@ -3573,7 +3594,17 @@ class _ValueBlindLeaf:
         )
 
     def held(self, node: _Node, families: Mapping[str, set[str]]) -> list[_BindingMember]:
-        return _relation_held(node, families, self.keys)
+        return [
+            member
+            for member in node.members
+            if families[member.binding_ref] & self.keys or id(member) in self.copies
+        ]
+
+    def copied(self, member: _BindingMember, families: Mapping[str, set[str]]) -> bool:
+        """Whether `member` is a binding whose own value is an eligible binding's code value
+        (`copies`) and binds no eligible key: its sites and its edge to its owner move with that
+        value, so a view and the holders' records leave them out."""
+        return id(member) in self.copies and not families[member.binding_ref] & self.keys
 
     def dropped(self, form: "_Form") -> set[int]:
         """The reports of `form`, by their index, under an owner or a copy this leaf map masked,
@@ -3675,6 +3706,14 @@ class _RelationTexts:
                 self.entries.setdefault(entry, (prefix, text, suffix))
         for node in self.nodes:
             self.name(node)
+
+    def dropped(self, form: "_Form") -> set[int]:
+        """The reports of `form`, by their index, the leaf map leaves out
+        (`_ValueBlindLeaf.dropped`), once the rendering has marked each of its parts
+        (`_RelationRendering.mark_form`): the leaf map meets the owners and copies it masks only
+        while parts are marked."""
+        self.rendering.mark_form(form)
+        return self.leaf.dropped(form)
 
     def resolve(
         self, node: _Node, path: Sequence[str], target: object = None, end: int | None = None
@@ -3825,16 +3864,19 @@ def _relation_blind(
 ) -> _RelationTexts:
     """The value-blind graph's texts (`_ValueBlindLeaf`): each eligible observation's value, and
     each value of an eligible binding that writes no text of its own (`_BindingMember.unwritten`),
-    formed as a tree, its digest an observation's, and the nodes its objects are."""
+    formed as a tree, its digest an observation's, and the nodes its objects are; and each binding
+    whose own such value is one of those."""
     digests = _RelationDigests()
     observed = set[bytes]()
     candidates = set[object]()
     objects = set[int]()
+    unwritten = set[int]()
     for node in nodes:
         for member in node.members:
             roots = [root for key, held in member.observed if key in eligible for root in held]
             if member.unwritten and not families[member.binding_ref].isdisjoint(eligible):
                 roots.extend(member.unwritten)
+                unwritten.update(id(root[1]) for root in member.unwritten)
             for root in roots:
                 form = forms.root(root)
                 observed.add(digests.of(form.built))
@@ -3842,6 +3884,12 @@ def _relation_blind(
                 if form.objects is not None:
                     objects.update(id(obj) for obj in form.objects.values())
                 objects.update(id(getattr(obj, "obj", obj)) for _, _, obj in form.reports)
+    copies = frozenset(
+        id(member)
+        for node in nodes
+        for member in node.members
+        if any(id(root[1]) in unwritten for root in member.unwritten)
+    )
     leaf = _ValueBlindLeaf(
         eligible,
         owners,
@@ -3850,6 +3898,7 @@ def _relation_blind(
         _relation_value_nodes(nodes, relations, objects),
         digests,
         frozenset(candidates),
+        copies,
     )
     return _RelationTexts(nodes, relations, leaf)
 
@@ -4016,8 +4065,13 @@ class _RelationEdges:
         self.edges[source].append((f"[{json.dumps(kind)},[{steps}]]", target))
 
 
-# An `Annotated` metadata item at its path from a node, with the owner whose hints hold it.
-type _MetadataItem = tuple[tuple[str, ...], object, object]
+class _MetadataItem(typing.NamedTuple):
+    """An `Annotated` metadata item (`item`) at its path from a node (`path`), with the owner whose
+    hints hold it (`owner`)."""
+
+    path: tuple[str, ...]
+    item: object
+    owner: object
 
 
 @dataclasses.dataclass(slots=True)
@@ -4056,8 +4110,7 @@ def _relation_view(
     ]
     dropped = set[int]()
     for form, bounds in relation.bounds:
-        rendering.mark_form(form)
-        for index in texts.leaf.dropped(form):
+        for index in texts.dropped(form):
             dropped.update(range(bounds[index], bounds[index + 1]))
     positions = [0]
     reaches = list[tuple[tuple[str, ...], _Node | str | _IdentityTarget]]()
@@ -4077,11 +4130,15 @@ def _relation_view(
     return _RelationView(
         children,
         [(path, entry) for path, entry in relation.read_edges if not held.under(path)],
-        [member for member in node.members if not held.under(member.path, member)],
+        [
+            member
+            for member in node.members
+            if not held.under(member.path, member) and not texts.leaf.copied(member, families)
+        ],
         reaches,
         occurrences,
         roots,
-        [item for item in metadata if not held.under(item[0])],
+        [item for item in metadata if not held.under(item.path)],
     )
 
 
@@ -4245,7 +4302,7 @@ def _index_identity_target(
 ) -> None:
     """Give `target` its object's vertex. A target with neither a form nor an unread kind of its
     own gets one only where its object is the graph's for another reason, which a later target
-    can settle, so it waits in `deferred` (`_relation_deferred_targets`)."""
+    can settle, so it waits in `deferred` until every target is met (`_relation_graph`)."""
     identity = id(target.obj)
     if identity not in objects:
         # A class's identity form holds what its key's digest hashes; labelled by it, the class
@@ -4258,22 +4315,6 @@ def _index_identity_target(
     indices[target] = index
     if target.unread is not None or target.form is not None:
         pending.append((index, '["metadata"]', target))
-
-
-def _relation_deferred_targets(
-    deferred: list[_IdentityTarget],
-    indices: dict[_Node | str | _IdentityTarget, int],
-    objects: dict[int, object],
-    object_indices: dict[int, int],
-    local: list[str],
-    edges: list[list[tuple[str, int]]],
-) -> None:
-    """Give each deferred target (`_index_identity_target`) its object's vertex where, once every
-    target is met, its object is the graph's, whichever target was met first."""
-    for target in deferred:
-        identity = id(target.obj)
-        if identity in objects:
-            indices[target] = _relation_object_index(identity, object_indices, local, edges)
 
 
 def _relation_unread_label(obj: object, kind: "_ReportKind") -> object:
@@ -4869,7 +4910,7 @@ def _relation_graph(
         local.append(json.dumps(("metadata", rendering.text(form)), separators=(",", ":")))
         edges.append([])
         edges[source].append((label, index))
-        dropped = texts.leaf.dropped(form)
+        dropped = texts.dropped(form)
         positions = [0]
         reaches = list[tuple[tuple[str, ...], _IdentityTarget]]()
         for position, (path, _, target) in enumerate(form.reports):
@@ -4894,7 +4935,9 @@ def _relation_graph(
             positions,
         )
         formed.append((reaches, occurrences, roots, index))
-    _relation_deferred_targets(deferred, indices, objects, object_indices, local, edges)
+    for target in deferred:
+        if id(target.obj) in objects:
+            indices[target] = _relation_object_index(id(target.obj), object_indices, local, edges)
     for reaches, occurrences, roots, index in formed:
         _relation_occurrences(reaches, occurrences, roots, index, indices, adder, walked=False)
     for node, view in zip(nodes, views, strict=True):
@@ -5030,7 +5073,7 @@ def _relation_digest(
             records, objects = _relation_records(nodes, families, exact)
             metadata = {
                 node: [
-                    ((*prefix, *route), item, owner)
+                    _MetadataItem((*prefix, *route), item, owner)
                     for prefix, owner, kind in relations[node].metadata
                     for route, item in _metadata_items(owner, kind)
                 ]
@@ -5049,7 +5092,7 @@ def _relation_digest(
                 for identity, sites in records.items()
             }
             symmetric = _relation_orbit_fallback(value_blind, texts)
-        except _DeepInputRefusal as refusal:
+        except (_DeepInputRefusal, _UnmaskedValueError) as refusal:
             return _relation_refused_digest(refusal, eligible)
     if symmetric is not None:
         token = os.urandom(8).hex()
@@ -5075,19 +5118,28 @@ def _relation_digest(
     return _canonical_relation_digest(graph.local, graph.edges)
 
 
-def _relation_refused_digest(refusal: _DeepInputRefusal, eligible: frozenset[str]) -> str:
-    """The relation digest of a projection whose relation digest refused a part for depth: one
-    drawn for this fingerprint, as the fallback's, with one warning that names the stage, the
-    refusal and the shared keys, unless the stage holds a refusal of its own already."""
+def _relation_refused_digest(
+    refusal: _DeepInputRefusal | _UnmaskedValueError, eligible: frozenset[str]
+) -> str:
+    """The relation digest of a projection whose relation digest refused a part for depth, or a
+    class holder's source that can still move a value with it: one drawn for this fingerprint,
+    as the fallback's, with one warning that names the stage, the refusal and the shared keys,
+    unless the stage holds a refusal of its own already."""
     if not _capture_errors.get():
+        way_out = (
+            "Make that source or value shallower"
+            if type(refusal) is _DeepInputRefusal
+            else "Write that attribute as an assignment of its own value in the class body"
+        )
         _logger.warning(
             "Stage '%s': %s, so Pivot cannot compare the holders of %s without their values. "
             + "Using non-deterministic fallback — this stage will re-run in every new process and "
-            + "after every watch reload, and pivot verify will not pass. Make that source or value "
-            + "shallower for stable fingerprinting.",
+            + "after every watch reload, and pivot verify will not pass. %s for stable "
+            + "fingerprinting.",
             _current_stage_name.get() or "<unknown>",
             refusal,
             ", ".join(f"'values:{key}'" for key in sorted(eligible)),
+            way_out,
         )
     return xxhash.xxh64(os.urandom(16)).hexdigest()
 
@@ -8129,6 +8181,7 @@ def _process_captured_value(
     entries = _entries()
     match _value_kind(value):
         case _ValueKind.PARTIAL:
+            _observe_unwritten(binding_ref, value)
             _process_partial_dependency(binding_ref, value)
         case _ValueKind.USER:
             _observe_unwritten(binding_ref, value)
@@ -9878,9 +9931,10 @@ class _FormBuilder:
         """The class that declares slot `label`, an identity only a relation digest reads: none
         here."""
 
-    def formed_by(self, part: list[Any], _obj: Any, /) -> list[Any]:
-        """`part`, a row formed from `obj` without `enter`, whose object only a relation digest's
-        leaf maps read (`_RelationBuilder`): none here."""
+    def formed_by(self, part: list[Any], _obj: Any, _start: int, /) -> list[Any]:
+        """`part`, a row formed from `obj` without `enter`, its reports from `start` on, whose
+        object and bounds only a relation digest's leaf maps read (`_RelationBuilder`): none
+        here."""
         return part
 
     def too_deep(self, error: _DeepInputRefusal) -> None:
@@ -10808,7 +10862,7 @@ class _RelationBuilder(_FormBuilder):
 
     @typing.override
     def report(self, kind: _ReportKind, obj: Any, *steps: str) -> None:
-        if self.quiet and kind not in (_ReportKind.IDENTITY, _ReportKind.DEEP):
+        if self.quiet and kind is not _ReportKind.IDENTITY:
             if kind in _UNREAD_KINDS:
                 obj = _IdentityTarget(obj, unread=kind)
             elif kind not in (_ReportKind.FUNCTION, _ReportKind.CLASS, _ReportKind.LOADER):
@@ -10821,8 +10875,9 @@ class _RelationBuilder(_FormBuilder):
         self.report(_ReportKind.IDENTITY, obj, *steps)
 
     @typing.override
-    def formed_by(self, part: list[Any], obj: Any, /) -> list[Any]:
+    def formed_by(self, part: list[Any], obj: Any, start: int, /) -> list[Any]:
         self.objects[id(part)] = obj
+        self.add_span(id(part), start, len(self.reports))
         return part
 
     @typing.override
@@ -12836,11 +12891,108 @@ def _compute_function_hash(
         metrics.end("fingerprint._compute_function_hash", _t)
 
 
-def _relation_mask_expressions(tree: ast.Module, steps: frozenset[str] | None) -> None:
+def _relation_bound_names(target: ast.expr) -> list[str]:
+    """The names an assignment target binds: a name, or each name a tuple, list or starred
+    target holds, at any depth (an attribute or subscript binds none)."""
+    names = list[str]()
+    pending = [target]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.Name):
+            names.append(node.id)
+        elif isinstance(node, (ast.Tuple, ast.List)):
+            pending.extend(node.elts)
+        elif isinstance(node, ast.Starred):
+            pending.append(node.value)
+    return names
+
+
+def _relation_class_bindings(
+    body: list[ast.stmt],
+) -> tuple[list[tuple[list[str], ast.AST, str]], set[str]]:
+    """Each place in a class body that binds names in the class's namespace from an expression, at
+    any depth of its compound statements but not inside a nested definition: the names, and the
+    node and field that hold the expression (an assigned value, absent for an annotation alone, a
+    loop's iterable, a `with` item's context, a `match` subject, an assignment expression's
+    value); and every name the body binds, a nested definition's and an import's included.
+    Statements and expressions are walked on explicit stacks, so no step's limit depends on the
+    stack left."""
+    writes = list[tuple[list[str], ast.AST, str]]()
+    bound = set[str]()
+    pending: list[ast.AST] = list(body)
+    while pending:
+        node = pending.pop()
+        match node:
+            case (
+                ast.FunctionDef(name=name)
+                | ast.AsyncFunctionDef(name=name)
+                | ast.ClassDef(name=name)
+            ):
+                bound.add(name)
+                continue
+            case (
+                ast.Lambda() | ast.ListComp() | ast.SetComp() | ast.DictComp() | ast.GeneratorExp()
+            ):
+                continue
+            case ast.Import(names=aliases) | ast.ImportFrom(names=aliases):
+                bound.update(alias.asname or alias.name.split(".")[0] for alias in aliases)
+            case ast.ExceptHandler(name=str(name)):
+                bound.add(name)
+            case ast.Assign(targets=targets):
+                names = [name for target in targets for name in _relation_bound_names(target)]
+                writes.append((names, node, "value"))
+            case ast.AnnAssign(target=target) | ast.AugAssign(target=target):
+                writes.append((_relation_bound_names(target), node, "value"))
+            case ast.For(target=target) | ast.AsyncFor(target=target):
+                writes.append((_relation_bound_names(target), node, "iter"))
+            case ast.withitem(optional_vars=target) if target is not None:
+                writes.append((_relation_bound_names(target), node, "context_expr"))
+            case ast.Match(cases=cases):
+                names = [
+                    name
+                    for case in cases
+                    for pattern in ast.walk(case.pattern)
+                    for name in (
+                        getattr(pattern, "name", None),
+                        getattr(pattern, "rest", None),
+                    )
+                    if isinstance(name, str)
+                ]
+                writes.append((names, node, "subject"))
+            case ast.NamedExpr(target=ast.Name(id=name)):
+                writes.append(([name], node, "value"))
+            case _:
+                pass
+        pending.extend(ast.iter_child_nodes(node))
+    for names, _, _ in writes:
+        bound.update(names)
+    return writes, bound
+
+
+def _relation_wanted_names(steps: frozenset[str]) -> set[str]:
+    """The class attributes whose values `steps` observe (`ca:`, `fd:`, `m:<name>`, and `mc` for
+    `model_config`)."""
+    names = set[str]()
+    for step in steps:
+        kind, _, name = step.partition(":")
+        if kind in ("ca", "fd", "m") and name:
+            names.add(name)
+        elif step == "mc":
+            names.add("model_config")
+    return names
+
+
+def _relation_mask_expressions(tree: ast.Module, steps: frozenset[str] | None) -> str | None:
     """Replace, in the first definition of `tree`, the expression that writes each observation
     `steps` names (each one it can write for None) by one placeholder: a parameter's default
-    (`d:<name>`), the arguments of its decorators' calls (`lc`, an `lru_cache`'s settings), a
-    class statement's assigned value (`ca:`, `fd:`, `m:<name>`, `mc` for `model_config`)."""
+    (`d:<name>`), the arguments of its decorators' calls (`lc`, an `lru_cache`'s settings), and
+    each expression of a class statement that binds a name (`ca:`, `fd:`, `m:<name>`, `mc` for
+    `model_config`) wherever it sits in the body (`_relation_class_bindings`).
+
+    For a class it also returns why the source can still move a value with it, or None: a name
+    `steps` observe that no binding the mask replaced writes (set through `vars()`, `exec`, a
+    decorator, a metaclass or a nested function), or a replaced expression that names something
+    else the body binds (`SCALE = _make()`), whose own code the mask leaves whole."""
     definition = next(
         (
             node
@@ -12850,28 +13002,39 @@ def _relation_mask_expressions(tree: ast.Module, steps: frozenset[str] | None) -
         None,
     )
     if definition is None:
-        return
+        return None
 
     def wanted(*names: str) -> bool:
         return steps is None or not steps.isdisjoint(names)
 
     if isinstance(definition, ast.ClassDef):
-        for statement in definition.body:
-            if isinstance(statement, ast.Assign):
-                targets = [
-                    target.id for target in statement.targets if isinstance(target, ast.Name)
-                ]
-            elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
-                targets = [statement.target.id] if isinstance(statement.target, ast.Name) else []
-            else:
-                continue
+        writes, bound = _relation_class_bindings(definition.body)
+        replaced = set[str]()
+        expressions = list[tuple[str, ast.AST]]()
+        for names, node, field in writes:
             if any(
                 wanted(f"ca:{name}", f"fd:{name}", f"m:{name}")
                 or (name == "model_config" and wanted("mc"))
-                for name in targets
+                for name in names
             ):
-                statement.value = ast.Name(id="*", ctx=ast.Load())
-        return
+                if (expression := getattr(node, field)) is not None:
+                    expressions.append((names[0], expression))
+                setattr(node, field, ast.Name(id="*", ctx=ast.Load()))
+                replaced.update(names)
+        if steps is None:
+            return None
+        observed = _relation_wanted_names(steps)
+        for name in sorted(observed - replaced):
+            return f"writes '{name}' outside a binding in its body"
+        for name, expression in expressions:
+            for part in ast.walk(expression):
+                if (
+                    isinstance(part, ast.Name)
+                    and part.id in bound
+                    and not (part.id in observed and part.id in replaced)
+                ):
+                    return f"computes '{name}' from '{part.id}' of its body"
+        return None
     arguments = definition.args
     positional = [*arguments.posonlyargs, *arguments.args]
     first = len(positional) - len(arguments.defaults)
@@ -12887,6 +13050,7 @@ def _relation_mask_expressions(tree: ast.Module, steps: frozenset[str] | None) -
                 decorator.args = [ast.Name(id="*", ctx=ast.Load()) for _ in decorator.args]
                 for keyword in decorator.keywords:
                     keyword.value = ast.Name(id="*", ctx=ast.Load())
+    return None
 
 
 def _relation_holder_code(obj: Any, steps: frozenset[str] | None) -> str:
@@ -12895,8 +13059,8 @@ def _relation_holder_code(obj: Any, steps: frozenset[str] | None) -> str:
     writes each of its eligible observations `steps` one placeholder
     (`_relation_mask_expressions`), as a source edit can move a value between holders with its
     expression. Code read other than as source, a code object or a name, holds no such
-    expression and keeps its digest. A source too deep to parse here refuses the relation
-    digest (`_relation_digest`)."""
+    expression and keeps its digest. A source too deep to parse here, or a class's source that
+    can still move a value with it, refuses the relation digest (`_relation_digest`)."""
     target = _source_object(obj)
     if target is None or (hasattr(obj, "__wrapped__") and hasattr(obj, "__code__")):
         return hash_function_ast(obj)
@@ -12908,12 +13072,14 @@ def _relation_holder_code(obj: Any, steps: frozenset[str] | None) -> str:
         with gc_guard.pause_gc():
             tree = ast.parse(textwrap.dedent(source))
             _strip_stage_decorator(tree, cast("dict[str, Any]", getattr(obj, "__globals__", {})))
-            _relation_mask_expressions(tree, steps)
+            escaped = _relation_mask_expressions(tree, steps)
             text = ast.dump(_normalize_ast(tree), annotate_fields=True, include_attributes=False)
     except SyntaxError:
         return hash_function_ast(obj)
     except RecursionError:
         raise _DeepInputRefusal(_deep_source_message(obj)) from None
+    if escaped is not None:
+        raise _UnmaskedValueError(f"Class '{_class_qualname(obj)}' {escaped}")
     return xxhash.xxh64(text.encode()).hexdigest()
 
 
@@ -13025,6 +13191,8 @@ def _process_sourceless_namespace(cls: type) -> None:
         step = f"ns:{name}"
         _record_read(cls, step)
         with _binding_scope("sourceless-namespace", binding, step, cls), _walking(step):
+            if _value_kind(value) in (_ValueKind.PARTIAL, _ValueKind.USER, _ValueKind.MODULE):
+                _observe_unwritten(binding, value)
             message = _sourceless_opaque_message(_definition_ref(cls), name)
             subject = _class_entry_subject(cls)
             form = _form(value, recording=True, subject=subject)
@@ -13123,7 +13291,10 @@ def _decorator_info_form(info: Any, builder: _FormBuilder, route: str) -> Any:
 def _sourceless_form(value: Any, builder: _FormBuilder, *steps: str) -> Any:
     """A form of one namespace entry of a class with no source (`_sourceless_class_hash`): a
     function by its code (`_sourceless_function_form`), a class by its name, a dataclass's fields
-    by their names, types and defaults, and any other value by its form in `builder`."""
+    by their names, types and defaults, and any other value by its form in `builder`. A
+    function's, class's or method wrapper's row is kept by its object with the reports made while
+    forming it (`formed_by`), as `builder` keeps a part it enters, so a value-blind leaf map masks
+    a holder or a copy of a value here as it does in any other form."""
     if steps:
         depth = len(builder.path)
         builder.path.extend(steps)
@@ -13131,23 +13302,26 @@ def _sourceless_form(value: Any, builder: _FormBuilder, *steps: str) -> Any:
             return _sourceless_form(value, builder)
         finally:
             del builder.path[depth:]
+    start = len(builder.reports)
     if isinstance(value, (staticmethod, classmethod)):
         wrapper = cast("staticmethod[..., Any] | classmethod[Any, ..., Any]", value)
-        return [
+        row = [
             type(wrapper).__name__,
             _sourceless_form(cast("Any", wrapper).__func__, builder, "function"),
         ]
+        return builder.formed_by(row, value, start)
     if isinstance(value, property):
-        return [
+        row = [
             "property",
             _sourceless_form(value.fget, builder, "getter"),
             _sourceless_form(value.fset, builder, "setter"),
         ]
+        return builder.formed_by(row, value, start)
     if inspect.isfunction(value):
-        return _sourceless_function_form(value, builder)
+        return builder.formed_by(_sourceless_function_form(value, builder), value, start)
     if isinstance(value, type):
         builder.report(_ReportKind.IDENTITY, value)
-        return ["class", _definition_ref(value)]
+        return builder.formed_by(["class", _definition_ref(value)], value, start)
     if isinstance(value, dataclasses.Field):
         field = cast("dataclasses.Field[Any]", value)
         return [
@@ -13181,9 +13355,7 @@ def _sourceless_function_form(function: types.FunctionType, builder: _FormBuilde
     filename = function.__code__.co_filename
     if _written_in_user_source(function):
         builder.report(_ReportKind.IDENTITY, function)
-        # Kept by its object, so a value-blind leaf map masks a holder here as it does in any
-        # other form: its identity's code digest holds its own value-writing expressions.
-        return builder.formed_by(["function", builder.identity(function)], function)
+        return ["function", builder.identity(function)]
     if os.path.isfile(filename):
         return ["external", f"{function.__module__}.{function.__qualname__}"]
     return [

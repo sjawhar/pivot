@@ -237,11 +237,16 @@ namespace; every edge below an eligible binding's path, as everything there is t
 value; and every reach under an owner it writes as a label, but the owner's own, and under a
 copy, as an identity formed inside a container holds what only the owner's state holds, and a
 copy moves with its value. An eligible binding's value that writes no text of its own, a user
-class, function or module, which records an absence, is still formed as a tree for the copy mask.
-A holder's own code digest is written without the source expression that writes each of
-its eligible observations (a parameter default, a class statement's assignment, an `lru_cache`
-decorator's arguments), as a source edit moves a value with its expression, while body constants,
-other source and every other node's code stay whole. The copy mask follows label texts
+class, function or module or a partial, which records an absence, is still formed as a tree for
+the copy mask, and so is such a value in the namespace of a class with no source; a binding whose
+own value is such a value, and that binds no eligible key, is left out with its sites and its edge
+to its owner, as all of it moves with the value. A holder's own code digest is written without the
+source expression that writes each of its eligible observations, wherever a form holds that digest:
+a parameter default, an `lru_cache` decorator's arguments, and in a class body each expression
+that binds a wanted name, through `if`, `try`, `with`, `for`, `while` and `match` blocks but not
+into nested definitions, also as an unpacking, annotated, augmented, `for` or `with ... as`
+target. A source edit moves a value with its expression, while body constants, other source and
+every other node's code stay whole. The copy mask follows label texts
 and the set of eligible observations alone, whichever holder a label reaches: a swap leaves that
 set as it was, so a copy that moves with its value, also one that copies another holder's value,
 is masked before and after it. Pivot cannot tell a literal from a copy, so a literal label equal
@@ -292,9 +297,27 @@ expressions and the orbit search run only for an eligible projection.
 The relation digest forms values, parses holders' sources and writes texts again, deeper in the
 stack than the walk, and parses a source whose digest the walk read from its cache. Where any of
 that refuses for depth, metadata too deep to write as text included, the stage takes the
-per-object fallback, with a warning that names the stage and the refusal, as no label can stand
-for what was not formed. With the literal labels above, this is the second place where the
-fallback can fire although the exact graph tells the holders apart; both only add reruns.
+per-object fallback, as no label can stand for what was not formed, with a warning that names the
+stage, the refusal and the shared keys and says how to end it: "Make that source or value
+shallower".
+
+A class body can also write a wanted name where the mask cannot see it: `vars()['SCALE'] = v`,
+`exec`, a decorator or a metaclass that sets it, or a nested function the body calls. So the stage
+takes the per-object fallback where the mask replaced no binding of a wanted name in a class
+holder's body, and where a replaced expression names anything the class body itself binds, other
+than a wanted name whose own binding the mask replaced, as `SCALE = _make()` with a nested
+`_make` that returns the literal. Its warning names the stage, the class and the attribute, the
+shared keys, and says how to end it: "Write that attribute as an assignment of its own value in
+the class body". An attribute set after the class statement, or inherited, already takes the
+fallback where the holders are otherwise alike, as the class that writes it is the holder.
+
+Two masked-label places can make the value-blind graph symmetric although the exact graph tells
+the holders apart: a literal label equal to an eligible observation, above, and a class with no
+source that the eligible values reach, whose key the value-blind graph writes as `<name>@*` with
+neither its identity forms nor its code digest, on both sides of a swap alike. Besides the
+symmetry case, three triggers take the fallback: a depth refusal, a wanted name the mask
+replaced no binding of, and a replaced expression that names a name the class body binds. Each
+only adds reruns.
 
 Classes named only in metadata receive relation labels, not a new ordinary code walk.
 

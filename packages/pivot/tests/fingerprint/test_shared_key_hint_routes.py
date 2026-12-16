@@ -1687,59 +1687,91 @@ def test_copies_of_holder_values_inside_metadata_rerun_on_a_swap(
     assert manifests[0] != manifests[2], "A moved value must change the manifest"
 
 
-# In the metadata, one class with no source of its own per holder, holding the holder and a copy
-# of its value as entries; `_STRING_COLLECT` writes each holder's value by its weight.
+# One class with no source of its own per holder, holding the holder and a copy of its value as
+# entries, read in the metadata or, beside the holders, in the walk; `_ENTRY_COLLECT` writes each
+# holder's value by its weight, a class, function or partial by its function's name. A holder's
+# default is a source expression, and `Kind` and `_leaf` are user code a default can name.
+_ENTRY_CLASSES_PRELUDE = """import types
+
+
+class Kind:
+    pass
+
+
+def _leaf(value):
+    return value
+
+
+def _shown(value):
+    return getattr(getattr(value, "func", value), "__name__", value)
+"""
 _ENTRY_CLASSES_PLACEMENT = (
     "META = frozenset(type('Entry', (), {'V': h.__defaults__[0], 'H': h}) for h in _HS)"
 )
-_STRING_COLLECT = (
-    "    return ','.join(f'{h.weight}:{h()}' for h in sorted(holders, key=lambda h: h.weight))"
-)
+_ENTRY_COLLECT = """    helpers = [h for h in holders if isinstance(h, types.FunctionType)]
+    return ','.join(f'{h.weight}:{_shown(h())}' for h in sorted(helpers, key=lambda h: h.weight))"""
+# The partial's `{bound}` and `read`'s `{metadata}` for each route of the entry classes.
+_ENTRY_ROUTES = {"metadata": ("frozenset(_HS)", "META"), "walk": ("frozenset(_HS) | META", "int")}
 
 
-def _helper_string_copies_source(values: tuple[str, ...]) -> str:
+def _helper_entry_copies_source(route: str, values: tuple[str, ...]) -> str:
     holders = "".join(
-        _METADATA_COPIES_HOLDER.format(value=repr(value), weight=10**index)
+        _METADATA_COPIES_HOLDER.format(value=value, weight=10**index)
         for index, value in enumerate(values)
     )
+    bound, metadata = _ENTRY_ROUTES[route]
     tail = _METADATA_COPIES_TAIL.format(
-        prelude=_ENTRY_CLASSES_PLACEMENT,
-        collect=_STRING_COLLECT,
-        bound="frozenset(_HS)",
-        metadata="META",
+        prelude=_ENTRY_CLASSES_PLACEMENT, collect=_ENTRY_COLLECT, bound=bound, metadata=metadata
     )
-    return _METADATA_COPIES_HEAD + holders + tail
+    return _METADATA_COPIES_HEAD + _ENTRY_CLASSES_PRELUDE + holders + tail
 
 
+@pytest.mark.parametrize("route", list(_ENTRY_ROUTES))
 @pytest.mark.parametrize(
-    ("before_values", "after_values"),
+    ("before_values", "after_values", "shown"),
     [
-        pytest.param(("a", "b"), ("b", "a"), id="strings"),
-        pytest.param(("<too deep>", "b"), ("b", "<too deep>"), id="placeholder-forward"),
-        pytest.param(("b", "<too deep>"), ("<too deep>", "b"), id="placeholder-reverse"),
+        pytest.param(("'a'", "'b'"), ("'b'", "'a'"), ("a", "b"), id="strings"),
+        pytest.param(
+            ("'<too deep>'", "'b'"), ("'b'", "'<too deep>'"), ("<too deep>", "b"), id="placeholder"
+        ),
+        pytest.param(("Kind", "1"), ("1", "Kind"), ("Kind", "1"), id="class"),
+        pytest.param(("_leaf", "1"), ("1", "_leaf"), ("_leaf", "1"), id="function"),
+        pytest.param(
+            ("functools.partial(_leaf)", "1"),
+            ("1", "functools.partial(_leaf)"),
+            ("_leaf", "1"),
+            id="partial",
+        ),
     ],
 )
 def test_holders_in_classes_with_no_source_beside_copies_take_the_fallback_on_a_swap(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    route: str,
     before_values: tuple[str, str],
     after_values: tuple[str, str],
+    shown: tuple[str, str],
 ) -> None:
-    """Each holder in a class with no source of its own, beside a copy of its value: the
-    holder's identity there holds its code digest, which holds its value-writing expression, so
-    the value-blind graph masks the holder as it masks one in any other form, and the copy as
-    any copy, also a copy that is the text Pivot writes for a part too deep to write. The
-    holders tie, and a source swap of the values takes the fallback."""
+    """Each holder in a class with no source of its own, beside a copy of its value, in the
+    metadata or in the walk: the holder's row there holds its code digest, which holds its
+    value-writing expression, so the value-blind graph masks the holder as it masks one in any
+    other form, with what its row reaches, and the copy as any copy, also a copy that is the
+    text Pivot writes for a part too deep to write, or code: a class, a function or a partial,
+    which records an absence, whose entry's edge to it is left out. The holders tie, and a source
+    swap of the values takes the fallback."""
+    first, second = shown
+    outputs = (f"1:{first},10:{second}", f"1:{second},10:{first}")
     manifests = _helper_moved_manifests(
         same_stat_project,
         monkeypatch,
         caplog,
-        _helper_string_copies_source,
+        functools.partial(_helper_entry_copies_source, route),
         "source",
         [
-            (values, ",".join(f"{10**index}:{value}" for index, value in enumerate(values)), 1)
-            for values in (before_values, before_values, after_values)
+            (before_values, outputs[0], 1),
+            (before_values, outputs[0], 1),
+            (after_values, outputs[1], 1),
         ],
         shared.DEFAULT_VALUE_KEY,
     )

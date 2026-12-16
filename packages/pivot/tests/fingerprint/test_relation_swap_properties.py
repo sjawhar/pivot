@@ -88,8 +88,9 @@ _KINDS: dict[str, tuple[str, ...]] = {
     "intenum": ("Number.ONE", "Number.TWO", "Number.THREE", "Number.FOUR"),
     "strenum": ("Word.ONE", "Word.TWO", "Word.THREE", "Word.FOUR"),
     "library": ("math.floor", "math.ceil", "math.trunc", "math.fabs"),
-    # A user class, a user function and a module, each recording an absence, beside a value.
-    "code": ("Pair", "_leaf", "math", "1"),
+    # A user class, a user function, a module and a partial of a user function, each recording an
+    # absence, beside a value.
+    "code": ("Pair", "_leaf", "math", "functools.partial(_leaf)", "1"),
     "absence": ("absent", "present"),
 }
 
@@ -187,6 +188,8 @@ _UNHASHED_PLACEMENTS = (
     "nested-set",
     "sourceless-class",
     "sourceless-instance",
+    "sourceless-entries",
+    "sourceless-static",
 )
 # The kinds `order` writes on its own, for a `held` holder: neither enum, as those are the
 # pipeline's classes.
@@ -276,9 +279,18 @@ _PLACEMENTS: dict[str, str] = {
     "instance": "frozenset(Pair(_copy(h), {item}, h) for h, name in zip(_HS, NAMES))",
     "slots": "frozenset(SlotPair(_copy(h), {item}, h) for h, name in zip(_HS, NAMES))",
     # Classes, and instances of a class, with no source of their own, whose namespaces and
-    # identities hold the holders.
+    # identities hold the holders: inside a tuple, as entries of the namespace, the holder as a
+    # static method there, or as instance attributes.
     "sourceless-class": (
         "frozenset(type('Entry', (), {{'parts': (_copy(h), {item}, h)}}) for h, name in zip(_HS, NAMES))"
+    ),
+    "sourceless-entries": (
+        "frozenset(type('Entry', (), {{'V': _copy(h), 'I': {item}, 'H': h}})"
+        " for h, name in zip(_HS, NAMES))"
+    ),
+    "sourceless-static": (
+        "frozenset(type('Entry', (), {{'V': _copy(h), 'I': {item}, 'H': staticmethod(h)}})"
+        " for h, name in zip(_HS, NAMES))"
     ),
     "sourceless-instance": (
         "frozenset(SourcelessPair(_copy(h), {item}, h) for h, name in zip(_HS, NAMES))"
@@ -897,8 +909,9 @@ def _helper_shape(kind: str, values: _Values, moved: _Values, **axes: typing.Any
 # and in its instance, in metadata too, where a report with no form of its own names that class
 # before the report that labels it; copies of an enum member or a library function, whose
 # observation text is no form's text; and code values: a class beside copies of it, also in a
-# class with no source and in metadata, and a function in a container a wide one reaches again
-# through `_BOX`.
+# class with no source, as an entry of its namespace beside the holder or its static method, and
+# in metadata, a function in a container a wide one reaches again through `_BOX`, and a partial
+# beside copies of it.
 _CLASSES = (
     _helper_shape("bool", ("True", "False"), ("False", "True"), route="metadata", item="name"),
     _helper_shape("int", ("1", "1", "2"), ("1", "2", "1"), placement="nested-set"),
@@ -940,23 +953,37 @@ _CLASSES = (
         item="Box()",
         route="metadata",
     ),
+    _helper_shape("code", ("1", "Pair"), ("Pair", "1"), placement="sourceless-entries"),
+    _helper_shape(
+        "code", ("_leaf", "1"), ("1", "_leaf"), placement="sourceless-static", route="metadata"
+    ),
+    _helper_shape(
+        "code",
+        ("functools.partial(_leaf)", "1"),
+        ("1", "functools.partial(_leaf)"),
+        placement="set-member",
+    ),
+    _helper_shape(
+        "code",
+        ("1", "functools.partial(_leaf)"),
+        ("functools.partial(_leaf)", "1"),
+        placement="dict-key",
+        route="metadata",
+    ),
 )
+type _Test = typing.Callable[..., None]
+
+
+def _helper_classes(test: _Test) -> _Test:
+    """`test` with each shape of `_CLASSES` as an explicit example."""
+    for shape in _CLASSES:
+        test = hypothesis.example(shape=shape)(test)
+    return test
 
 
 @_SETTINGS
 @hypothesis.given(shape=_shapes())
-@hypothesis.example(shape=_CLASSES[0])
-@hypothesis.example(shape=_CLASSES[1])
-@hypothesis.example(shape=_CLASSES[2])
-@hypothesis.example(shape=_CLASSES[3])
-@hypothesis.example(shape=_CLASSES[4])
-@hypothesis.example(shape=_CLASSES[5])
-@hypothesis.example(shape=_CLASSES[6])
-@hypothesis.example(shape=_CLASSES[7])
-@hypothesis.example(shape=_CLASSES[8])
-@hypothesis.example(shape=_CLASSES[9])
-@hypothesis.example(shape=_CLASSES[10])
-@hypothesis.example(shape=_CLASSES[11])
+@_helper_classes
 def test_a_move_of_eligible_values_keeps_the_value_blind_graph_and_fires_no_needless_fallback(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,

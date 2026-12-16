@@ -1006,16 +1006,14 @@ def test_a_value_change_under_a_shared_key_reruns_the_stage(
 
 
 def test_a_swap_of_changed_literal_defaults_changes_the_manifest(
-    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    value_blind_relations: relation_checks.RelationRecorder,
 ) -> None:
     """A run-time swap of two holders' changed-literal defaults, each recorded by the hash of its
     form, changes the manifest. It runs in this process, unlike the
     `row17-default-changed-literal` row's `pivot repro`, so each write's value is checked in the
     test to be the one its producer computes from the default (`unproduced_writes`)."""
-    recorder = relation_checks.RelationRecorder(
-        fingerprint._relation_graph, repr, (relation_checks.unproduced_writes,), deferred=False
-    )
-    monkeypatch.setattr(fingerprint, "_relation_graph", recorder)
     route = source_races.Route(same_stat_project, "pipeline", "project")
     route.write(_CASES["row17-default-changed-literal"]["before"].encode())
     module = route.load(monkeypatch)
@@ -1029,8 +1027,11 @@ def test_a_swap_of_changed_literal_defaults_changes_the_manifest(
     key = "values:default:pipeline._helper.x"
     assert _helper_value_keys(before) == _helper_value_keys(after) == {key}
     assert after[key] != before[key], "Swapped defaults must change which holder holds which"
-    assert recorder.graphs, "Both fingerprints build relation graphs"
-    assert not recorder.misses, f"Writes no producer computes: {recorder.misses[:3]}"
+    blind = [graph for graph in value_blind_relations.graphs if graph.blind]
+    assert len(blind) == 2, "Each fingerprint builds one value-blind graph"
+    assert not value_blind_relations.misses, (
+        f"Writes no producer computes: {value_blind_relations.misses[:3]}"
+    )
 
 
 def test_a_code_change_without_values_reruns_the_stage(tmp_path: pathlib.Path) -> None:

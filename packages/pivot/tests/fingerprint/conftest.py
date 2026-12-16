@@ -233,7 +233,7 @@ def _helper_walk_text_misses(member_refs: set[str], build: relation_checks.Build
 @pytest.fixture(autouse=True)
 def value_blind_relations(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
-) -> Generator[None]:
+) -> Generator[relation_checks.RelationRecorder | None]:
     """In a shared-key module, every value-blind relation graph one test builds for one stage,
     root, set of eligible keys and count of their owners has one canonical certificate with each
     holder pinned to where it is defined (`_helper_holder_pin`): a swap of eligible values, at
@@ -252,14 +252,16 @@ def value_blind_relations(
     walk never wrote. To tell which entries hold a member step, the test's walks write each
     reference through `_helper_binding_text`.
     In a test that requests `mocker`, every check runs after the test, so a test that spies on
-    the relation search or on `json.dumps` counts only its own calls. It reads private
+    the relation search or on `json.dumps` counts only its own calls; in any other, each graph is
+    checked as it is built, and a test that requests this fixture gets the recorder, to assert on
+    its graphs and misses itself. It reads private
     `fingerprint` functions, against `docs/contributing/testing.md`, because no public surface
     shows the relation graphs this check is about."""
     if (
         not request.path.name.startswith("test_shared_key_")
         or "rewired_relations" in request.fixturenames
     ):
-        yield
+        yield None
         return
     member_refs = set[str]()
     monkeypatch.setattr(
@@ -278,7 +280,7 @@ def value_blind_relations(
         deferred="mocker" in request.fixturenames,
     )
     monkeypatch.setattr(fingerprint, "_relation_graph", recorder)
-    yield
+    yield recorder
     recorder.finish()
     assert not recorder.misses, f"Relation graph checks found: {recorder.misses[:5]}"
     certificates = dict[tuple[object, ...], set[str]]()
