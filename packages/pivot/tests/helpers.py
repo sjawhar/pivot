@@ -55,7 +55,6 @@ from pivot import (
     discovery,
     exceptions,
     loaders,
-    parameters,
     project,
     registry,
     skip,
@@ -82,13 +81,10 @@ if TYPE_CHECKING:
     from multiprocessing.synchronize import Event
 
     import click.testing
-    import pydantic
-    import pygtrie
 
     from pivot.registry import PipelineLike
     from pivot.remote import run_cache
     from pivot.storage import ownership
-    from pivot.storage.store import WorkspaceStore
 
 DepValue = compose.ArtifactHandle | str | list[compose.ArtifactHandle]
 
@@ -913,53 +909,6 @@ def run_keys(stdout: str) -> dict[str, str]:
         if isinstance(key, str):
             keys[stage] = key
     return keys
-
-
-def explain_stage(  # noqa: PLR0913 - mirror the former explanation API for its test callers
-    stage_name: str,
-    fingerprint: dict[str, str],
-    deps: dict[str, types.ArtifactRef],
-    outs: list[types.ArtifactRef],
-    params_instance: pydantic.BaseModel | None,
-    overrides: parameters.ParamsOverrides | None,
-    state_dir: pathlib.Path,
-    store: WorkspaceStore,
-    *,
-    lock_data: types.LockData | None,
-    force: bool = False,
-    allow_missing: bool = False,
-    tracked_files: dict[str, track.PvtData] | None = None,
-    tracked_trie: pygtrie.Trie[str] | None = None,
-    producer_hashes: dict[types.ArtifactIdentity, types.HashInfo] | None = None,
-    file_hash_entries: list[types.FileHashEntry] | None = None,
-    unreadable_listings: Mapping[types.ArtifactIdentity, str] | None = None,
-) -> types.StageExplanation:
-    """Explain a stage through the shared decision with the test's workspace observations."""
-    stage = skip.DecisionStage(
-        name=stage_name,
-        fingerprint=fingerprint,
-        params_instance=params_instance,
-        overrides=overrides,
-        deps=deps,
-        outs=outs,
-        incremental=any(ref.tag is types.ArtifactTag.INCREMENTAL for ref in outs),
-        unsafe_fingerprint=False,
-        instance_of=None,
-    )
-    with state.open_readonly(state_dir, create=False) as state_db:
-        observer = decision_inputs.Observer(
-            store,
-            state_db,
-            state_dir=state_dir,
-            project_root=store._project_root,
-            known=producer_hashes,
-            allow_missing=allow_missing,
-            tracked_files=tracked_files,
-            tracked_trie=tracked_trie,
-            file_hash_entries=file_hash_entries,
-            unreadable_listings=unreadable_listings,
-        )
-        return skip.decide(stage, lock_data, observer, force=force).explanation
 
 
 def decision_of(explanation: types.StageExplanation) -> skip.Decision:

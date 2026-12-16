@@ -134,12 +134,16 @@ def _helper_decided(result: StageResult) -> tuple[str, str | None]:
     return result["outcome"], result["run_key"]
 
 
-def _helper_take_write(root: pathlib.Path, taken: threading.Event) -> None:
+def _helper_take_write(
+    root: pathlib.Path,
+    taken: threading.Event,
+    on_status: artifact_lock.StatusCallback | None = None,
+) -> None:
     """Take WRITE on WORKER_STAGE's output, as another process's run of a stage that writes it
-    does, say so, and give it back."""
+    does, say so, and give it back; ``on_status`` is told each time the lock is not free yet."""
     service = artifact_lock.LocalFlockLockService(root / ".pivot" / "locks")
     request = artifact_lock.LockRequest(key=helpers.WORKER_STAGE, mode=artifact_lock.LockMode.WRITE)
-    with service.acquire_many([request]):
+    with service.acquire_many([request], on_status=on_status):
         taken.set()
 
 
@@ -440,14 +444,22 @@ def test_settle_holds_the_artifact_locks_of_a_stage_it_sends_to_run(
     project: pathlib.Path, worker_env: pathlib.Path
 ) -> None:
     """A stage that must run (no previous run, no row) comes back with no result and its
-    artifact locks held: until the stage ends, another process's WRITE on its output gets
-    nothing, and it gets it once the handle is released."""
+    artifact locks held: until the stage ends, another process's WRITE on its output waits, and
+    it gets it once the handle is released."""
     settled = _helper_settle(_helper_info(project, worker_env), worker_env)
 
     assert settled.held is not None, settled
+    waits = list[tuple[str, artifact_lock.LockMode]]()
+    waited = threading.Event()
     taken = threading.Event()
     writer = threading.Thread(
-        target=functools.partial(_helper_take_write, project, taken), daemon=True
+        target=functools.partial(
+            _helper_take_write,
+            project,
+            taken,
+            functools.partial(_helper_note_wait, waits, waited),
+        ),
+        daemon=True,
     )
     with settled.held:
         assert (settled.decision.outcome, settled.decision.reason, settled.result) == (
@@ -456,9 +468,11 @@ def test_settle_holds_the_artifact_locks_of_a_stage_it_sends_to_run(
             None,
         )
         writer.start()
-        assert not taken.wait(timeout=1), "another WRITE on the output got it while it was held"
+        assert waited.wait(timeout=30), "another WRITE on the output never waited for it"
+        assert not taken.is_set(), "another WRITE on the output got it while it was held"
     assert taken.wait(timeout=10), "the WRITE on the output got nothing after the release"
     writer.join(timeout=10)
+    assert set(waits) == {(helpers.WORKER_STAGE, artifact_lock.LockMode.WRITE)}
 
 
 def test_settle_fails_cannot_run_without_a_worker(

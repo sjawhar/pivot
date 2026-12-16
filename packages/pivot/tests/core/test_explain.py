@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import pathlib
 import shutil
+import threading
 from typing import TYPE_CHECKING, ClassVar, TypedDict
 
 import pydantic
 import pygtrie
 import pytest
-import yaml
 
 from pivot import (
     StageParams,
@@ -27,6 +28,8 @@ from pivot import (
     skip,
     status,
 )
+from pivot.engine import start
+from pivot.executor import settle
 from pivot.storage import cache, listing, lock, stage_files, state, track
 from pivot.storage import store as store_mod
 from pivot.types import (
@@ -39,6 +42,7 @@ from pivot.types import (
     FileHashEntry,
     HashInfo,
     LockData,
+    OnError,
     Recovery,
     StageExplanation,
 )
@@ -46,6 +50,8 @@ from tests import helpers
 
 if TYPE_CHECKING:
     import click.testing
+
+    from pivot.parameters import ParamsOverrides
 
 # xxhash64 of the bytes each fixture file holds, worked out by hand from the bytes.
 _BETA_HASH = "f5ee2990398e98c4"  # b"beta"
@@ -96,50 +102,109 @@ def _store(tmp_path: pathlib.Path) -> store_mod.WorkspaceStore:
     )
 
 
-def _lock(state_dir: pathlib.Path, stage_name: str) -> LockData | None:
-    """The stage's lock as status reads it before explaining."""
-    return lock.StageLock(stage_name, lock.get_stages_dir(state_dir)).read()
+def _settled(  # noqa: PLR0913 - the stage's parts beside the run's force
+    root: pathlib.Path,
+    name: str,
+    fingerprint: dict[str, str],
+    *,
+    deps: dict[str, ArtifactRef] | None = None,
+    outs: list[ArtifactRef] | None = None,
+    params_instance: pydantic.BaseModel | None = None,
+    overrides: ParamsOverrides | None = None,
+    force: bool = False,
+) -> StageExplanation:
+    """The explanation of the decision the run's settle (``settle.settle_stage``) applies to
+    stage ``name``, whose code is ``fingerprint``, in ``_store``'s workspace at ``root``, with no
+    remote; a stage it sends to run lets its artifact locks go."""
+    outs = [] if outs is None else outs
+    stage = skip.DecisionStage(
+        name=name,
+        fingerprint=fingerprint,
+        params_instance=params_instance,
+        overrides=overrides,
+        deps={} if deps is None else deps,
+        outs=outs,
+        incremental=any(ref.tag is ArtifactTag.INCREMENTAL for ref in outs),
+        unsafe_fingerprint=False,
+        instance_of=None,
+    )
+    code = decision_inputs.StageCode(
+        manifest=fingerprint,
+        effective=fingerprint,
+        sources_token="",
+        sources=None,
+        declared_code_files=(),
+    )
+    request = settle.SettleRequest(
+        prepare=functools.partial(decision_inputs.Prepared, stage, code),
+        run_id="test_run",
+        force=force,
+        no_commit=True,
+        project_root=root,
+        state_dir=root / ".pivot",
+        store_spec=store_mod.StoreSpec(
+            cache_dir=str(root / ".pivot" / "cache"),
+            project_root=str(root),
+            pipeline_name="test",
+            input_bindings={"data.csv": "data.csv"},
+            checkout_modes=cache.DEFAULT_CHECKOUT_MODE_ORDER.copy(),
+        ),
+    )
+    settled = settle.settle_stage(
+        name, request, root / ".pivot" / "cache", remote=None, remote_unreachable=threading.Event()
+    )
+    if settled.held is not None:
+        settled.held.release()
+    return settled.decision.explanation
+
+
+def _helper_read_data(data: str) -> str:
+    return data.upper()
+
+
+def _helper_make() -> str:
+    return "made"
+
+
+def _read_data(pipeline: compose.Pipeline) -> pathlib.Path:
+    """Register test/read_data, which reads the project's data.csv as its input, and write that
+    file; its path."""
+    data = pipeline.root / "data.csv"
+    data.write_text("id,value\n1,10\n")
+    helpers.register_test_stage(_helper_read_data, name="read_data", deps={"data": "data.csv"})
+    return data
+
+
+def _walked(
+    pipeline: compose.Pipeline, *, force: bool = False, allow_missing: bool = False
+) -> dict[str, StageExplanation]:
+    """Each stage's explanation from the walk `pivot status` takes (``status.walk_decisions``)."""
+    _, walked = status.walk_decisions(
+        pipeline, None, None, None, single_stage=False, force=force, allow_missing=allow_missing
+    )
+    return walked.explanations
+
+
+def _ran_key(pipeline: compose.Pipeline, stage: str, *, force: bool = False) -> str | None:
+    """The run key a run of ``pipeline`` reports for ``stage`` (``executor.run``)."""
+    ran = executor.run(pipeline=pipeline, force=force)[stage]
+    assert "run_key" in ran, ran
+    return ran["run_key"]
 
 
 def test_get_stage_explanation_with_allow_missing_stale_pvt(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    mock_discovery: compose.Pipeline,
 ) -> None:
     """Detects staleness when the tracked hash differs from the stage lock."""
-    state_dir = tmp_path / ".pivot"
-    state_dir.mkdir()
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(project, "_project_root_cache", None)
-    data_path = tmp_path / "data.csv"
-    normalized_path = str(project.normalize_path(data_path))
-    dep = _input_ref("data.csv")
-    tracked_files: dict[str, track.PvtData] = {
-        normalized_path: track.PvtData(path="data.csv", hash="2222222222222222", size=100)
-    }
-    tracked_trie: pygtrie.Trie[str] = pygtrie.Trie()
-    tracked_trie[pathlib.Path(normalized_path).parts] = normalized_path
-    lock.StageLock("pvt_stage", lock.get_stages_dir(state_dir)).write(
-        LockData(
-            code_manifest={"self:pvt_stage": "abc"},
-            params={},
-            dep_hashes={dep.identity: {"hash": "1111111111111111", "isexec": False}},
-            output_hashes={},
-        )
+    data = _read_data(mock_discovery)
+    executor.run(pipeline=mock_discovery)
+    data.unlink()
+    track.write_pvt_file(
+        track.get_pvt_path(data),
+        track.PvtData(path="data.csv", hash="2222222222222222", size=100),
     )
 
-    result = helpers.explain_stage(
-        stage_name="pvt_stage",
-        fingerprint={"self:pvt_stage": "abc"},
-        deps={"data": dep},
-        outs=[],
-        params_instance=None,
-        overrides=None,
-        state_dir=state_dir,
-        store=_store(tmp_path),
-        lock_data=_lock(state_dir, "pvt_stage"),
-        allow_missing=True,
-        tracked_files=tracked_files,
-        tracked_trie=tracked_trie,
-    )
+    result = _walked(mock_discovery, allow_missing=True)["test/read_data"]
 
     assert result["will_run"] is True
     assert "dep" in result["reason"].lower() or "input" in result["reason"].lower()
@@ -368,22 +433,14 @@ def test_diff_deps_unchanged() -> None:
     assert skip.diff_dep_hashes(dep_hashes, dep_hashes) == []
 
 
-def test_get_stage_explanation_no_lock(tmp_path: pathlib.Path) -> None:
-    """Returns 'No previous run' when no lock file exists."""
-    result = helpers.explain_stage(
-        stage_name="new_stage",
-        fingerprint={"self:new_stage": "abc123"},
-        deps={},
-        outs=[],
-        params_instance=None,
-        overrides=None,
-        state_dir=tmp_path / ".pivot",
-        store=_store(tmp_path),
-        lock_data=None,
-    )
+def test_get_stage_explanation_no_lock(mock_discovery: compose.Pipeline) -> None:
+    """Returns 'No previous run' when no lock file exists, at the run key the run reports."""
+    helpers.register_test_stage(_helper_make, name="new_stage")
+
+    result = _walked(mock_discovery)["test/new_stage"]
 
     assert result == StageExplanation(
-        stage_name="new_stage",
+        stage_name="test/new_stage",
         will_run=True,
         is_forced=False,
         reason="No previous run",
@@ -392,7 +449,7 @@ def test_get_stage_explanation_no_lock(tmp_path: pathlib.Path) -> None:
         dep_changes=[],
         upstream_stale=[],
         outcome="run",
-        run_key=run_history.stage_run_key({"self:new_stage": "abc123"}, {}, [], {}, []),
+        run_key=_ran_key(mock_discovery, "test/new_stage"),
         waits_on=[],
     )
 
@@ -403,17 +460,7 @@ def test_get_stage_explanation_unchanged(tmp_path: pathlib.Path) -> None:
     manifest = {"self:unchanged_stage": "abc123"}
     _write_lock(state_dir, "unchanged_stage", manifest)
 
-    result = helpers.explain_stage(
-        stage_name="unchanged_stage",
-        fingerprint=manifest,
-        deps={},
-        outs=[],
-        params_instance=None,
-        overrides=None,
-        state_dir=state_dir,
-        store=_store(tmp_path),
-        lock_data=_lock(state_dir, "unchanged_stage"),
-    )
+    result = _settled(tmp_path, "unchanged_stage", manifest)
 
     assert result["will_run"] is False
     assert result["reason"] == "unchanged"
@@ -423,26 +470,18 @@ def test_get_stage_explanation_unchanged(tmp_path: pathlib.Path) -> None:
 
 
 def test_get_stage_explanation_without_state_db_has_no_side_effects(
-    tmp_path: pathlib.Path,
+    mock_discovery: compose.Pipeline,
 ) -> None:
     """Does not create state.lmdb when explain falls back to hash comparisons."""
-    state_dir = tmp_path / ".pivot"
-    _write_lock(state_dir, "unchanged_stage", {"self:unchanged_stage": "abc123"})
+    helpers.register_test_stage(_helper_make, name="unchanged_stage")
+    executor.run(pipeline=mock_discovery)
+    state_db = mock_discovery.root / ".pivot" / "state.lmdb"
+    shutil.rmtree(state_db)
 
-    result = helpers.explain_stage(
-        stage_name="unchanged_stage",
-        fingerprint={"self:unchanged_stage": "abc123"},
-        deps={},
-        outs=[],
-        params_instance=None,
-        overrides=None,
-        state_dir=state_dir,
-        store=_store(tmp_path),
-        lock_data=_lock(state_dir, "unchanged_stage"),
-    )
+    result = _walked(mock_discovery)["test/unchanged_stage"]
 
     assert result["will_run"] is False
-    assert not (state_dir / "state.lmdb").exists()
+    assert not state_db.exists()
 
 
 def _output_ref(producer: str, key: str, tag: ArtifactTag) -> ArtifactRef:
@@ -454,7 +493,7 @@ def _output_ref(producer: str, key: str, tag: ArtifactTag) -> ArtifactRef:
     )
 
 
-def _explain_with_outputs(
+def _settled_with_outputs(
     tmp_path: pathlib.Path,
     outs: list[ArtifactRef],
     edit: dict[ArtifactRef, str | None],
@@ -462,7 +501,7 @@ def _explain_with_outputs(
     reads: list[str] | None = None,
 ) -> StageExplanation:
     """Lock `outs` at their current bytes, with `reads` when given, apply `edit` (None deletes),
-    and explain the stage."""
+    and settle the stage (``_settled``)."""
     state_dir = tmp_path / ".pivot"
     store = _store(tmp_path)
     output_hashes = dict[ArtifactIdentity, HashInfo]()
@@ -485,17 +524,7 @@ def _explain_with_outputs(
         else:
             path.write_text(text)
 
-    return helpers.explain_stage(
-        stage_name="s",
-        fingerprint=manifest,
-        deps={},
-        outs=outs,
-        params_instance=None,
-        overrides=None,
-        state_dir=state_dir,
-        store=store,
-        lock_data=_lock(state_dir, "s"),
-    )
+    return _settled(tmp_path, "s", manifest, outs=outs)
 
 
 def test_get_stage_explanation_edited_metric_is_not_missing_from_cache(
@@ -505,7 +534,7 @@ def test_get_stage_explanation_edited_metric_is_not_missing_from_cache(
     table = _output_ref("s", "table", ArtifactTag.DATA)
     stats = _output_ref("s", "stats", ArtifactTag.METRIC)
 
-    result = _explain_with_outputs(tmp_path, [stats, table], {stats: "value: 999\n"})
+    result = _settled_with_outputs(tmp_path, [stats, table], {stats: "value: 999\n"})
 
     assert result["will_run"] is True
     assert result["reason"] != explain.OUTPUTS_MISSING_REASON
@@ -517,7 +546,7 @@ def test_get_stage_explanation_deleted_metric_is_reported_missing(tmp_path: path
     """A deleted metric names the metric, not the cache."""
     stats = _output_ref("s", "stats", ArtifactTag.METRIC)
 
-    result = _explain_with_outputs(tmp_path, [stats], {stats: None})
+    result = _settled_with_outputs(tmp_path, [stats], {stats: None})
 
     assert result["will_run"] is True
     assert result["reason"] == "Metric output missing: s:stats"
@@ -528,7 +557,7 @@ def test_get_stage_explanation_missing_cacheable_output_is_recovered_by_pull(
 ) -> None:
     table = _output_ref("s", "table", ArtifactTag.DATA)
 
-    result = _explain_with_outputs(tmp_path, [table], {table: None})
+    result = _settled_with_outputs(tmp_path, [table], {table: None})
 
     assert result["will_run"] is True
     assert result["reason"] == explain.OUTPUTS_MISSING_REASON
@@ -543,7 +572,7 @@ def test_get_stage_explanation_missing_cacheable_output_keeps_cache_reason(
     table = _output_ref("s", "table", ArtifactTag.DATA)
     stats = _output_ref("s", "stats", ArtifactTag.METRIC)
 
-    result = _explain_with_outputs(tmp_path, [stats, table], {stats: "value: 999\n", table: None})
+    result = _settled_with_outputs(tmp_path, [stats, table], {stats: "value: 999\n", table: None})
 
     assert result["will_run"] is True
     assert result["reason"] == explain.OUTPUTS_MISSING_REASON
@@ -578,7 +607,7 @@ def test_read_objects_a_remote_may_hold_are_recovered_by_pull_only_beside_pullab
     stats = _output_ref("s", "stats", ArtifactTag.METRIC)
     refs = {"table": table, "stats": stats}
 
-    result = _explain_with_outputs(
+    result = _settled_with_outputs(
         set_project_root,
         [stats, table],
         {refs[key]: text for key, text in edit.items()},
@@ -594,56 +623,30 @@ def test_read_objects_a_remote_may_hold_are_recovered_by_pull_only_beside_pullab
 
 
 def test_a_lock_without_bits_whose_outputs_are_unavailable_gives_the_no_bits_reason(
-    tmp_path: pathlib.Path,
+    mock_discovery: compose.Pipeline,
 ) -> None:
     """A lock Pivot 0.14.0 wrote, which records its output by its hash alone, whose output is in
     neither the workspace nor the cache. Its code, params and outputs match, so the lock's own
-    reason decides: the stage runs, which writes the output, and `pivot pull` is no recovery."""
-    state_dir = tmp_path / ".pivot"
-    store = _store(tmp_path)
-    table = _output_ref("s", "table", ArtifactTag.DATA)
-    path = store.resolve_display_path(table)
-    path.parent.mkdir(parents=True)
-    path.write_text("value: 1\n")
-    output_hash, _ = cache.hash_file(path)
-    path.unlink()
-    manifest = {"self:summarize": "abc123"}
-    stage_lock = lock.StageLock("s", lock.get_stages_dir(state_dir))
-    stage_lock.path.parent.mkdir(parents=True)
-    stage_lock.path.write_text(
-        yaml.safe_dump(
-            {
-                "schema_version": 3,
-                "code_manifest": manifest,
-                "params": {},
-                "deps": [],
-                "outs": [
-                    {
-                        "key": "table",
-                        "hash": output_hash,
-                        "path": stage_files.lock_output_paths([table], store, tmp_path)[
-                            table.identity
-                        ],
-                    }
-                ],
-            }
-        )
-    )
+    reason decides: the stage runs, at the run key the run reports, which writes the output, and
+    `pivot pull` is no recovery."""
+    helpers.register_test_stage(_helper_make, name="make")
+    executor.run(pipeline=mock_discovery)
+    stage_lock = lock.StageLock("test/make", lock.get_stages_dir(mock_discovery.root / ".pivot"))
+    locked = stage_lock.read()
+    assert locked is not None
+    locked["output_hashes"] = {
+        identity: FileHash(hash=record["hash"], isexec=None)
+        for identity, record in locked["output_hashes"].items()
+    }
+    stage_lock.write(locked)
+    helpers.get_output_path("test/make", pipeline=mock_discovery).unlink()
+    for record in locked["output_hashes"].values():
+        cache.get_cache_path(config.locate_cache_dir() / "files", record["hash"]).unlink()
 
-    result = helpers.explain_stage(
-        stage_name="s",
-        fingerprint=manifest,
-        deps={},
-        outs=[table],
-        params_instance=None,
-        overrides=None,
-        state_dir=state_dir,
-        store=store,
-        lock_data=_lock(state_dir, "s"),
-    )
+    result = _walked(mock_discovery)["test/make"]
 
     assert result == StageExplanation(
-        stage_name="s",
+        stage_name="test/make",
         will_run=True,
         is_forced=False,
         reason="Lock written before Pivot recorded executable bits",
@@ -652,7 +655,7 @@ def test_a_lock_without_bits_whose_outputs_are_unavailable_gives_the_no_bits_rea
         dep_changes=[],
         upstream_stale=[],
         outcome="run",
-        run_key=run_history.stage_run_key(manifest, {}, [], {}, [table]),
+        run_key=_ran_key(mock_discovery, "test/make"),
         waits_on=[],
     )
 
@@ -666,16 +669,8 @@ def test_get_stage_explanation_code_changed(tmp_path: pathlib.Path) -> None:
         {"self:code_stage": "old_hash", "func:helper": "helper_old"},
     )
 
-    result = helpers.explain_stage(
-        stage_name="code_stage",
-        fingerprint={"self:code_stage": "new_hash", "func:helper": "helper_old"},
-        deps={},
-        outs=[],
-        params_instance=None,
-        overrides=None,
-        state_dir=state_dir,
-        store=_store(tmp_path),
-        lock_data=_lock(state_dir, "code_stage"),
+    result = _settled(
+        tmp_path, "code_stage", {"self:code_stage": "new_hash", "func:helper": "helper_old"}
     )
 
     assert result["will_run"] is True
@@ -698,16 +693,12 @@ def test_get_stage_explanation_params_changed(tmp_path: pathlib.Path) -> None:
         {"self:param_stage": "abc"},
         params={"learning_rate": 0.01},
     )
-    result = helpers.explain_stage(
-        stage_name="param_stage",
-        fingerprint={"self:param_stage": "abc"},
-        deps={},
-        outs=[],
+    result = _settled(
+        tmp_path,
+        "param_stage",
+        {"self:param_stage": "abc"},
         params_instance=TrainParams(),
         overrides={"param_stage": {"learning_rate": 0.001}},
-        state_dir=state_dir,
-        store=_store(tmp_path),
-        lock_data=_lock(state_dir, "param_stage"),
     )
 
     assert result["will_run"] is True
@@ -731,17 +722,7 @@ def test_get_stage_explanation_deps_changed(tmp_path: pathlib.Path) -> None:
         dep_hashes={dep.identity: {"hash": "0d0d0d0d0d0d0d0d", "isexec": False}},
     )
 
-    result = helpers.explain_stage(
-        stage_name="dep_stage",
-        fingerprint={"self:dep_stage": "abc"},
-        deps={"input": dep},
-        outs=[],
-        params_instance=None,
-        overrides=None,
-        state_dir=state_dir,
-        store=_store(tmp_path),
-        lock_data=_lock(state_dir, "dep_stage"),
-    )
+    result = _settled(tmp_path, "dep_stage", {"self:dep_stage": "abc"}, deps={"input": dep})
 
     assert result["will_run"] is True
     assert "dep" in result["reason"].lower() or "input" in result["reason"].lower()
@@ -768,16 +749,12 @@ def test_get_stage_explanation_multiple_changes(tmp_path: pathlib.Path) -> None:
         dep_hashes={dep.identity: {"hash": "0000000000000001", "isexec": False}},
     )
 
-    result = helpers.explain_stage(
-        stage_name="multi_stage",
-        fingerprint={"self:multi_stage": "new_code"},
+    result = _settled(
+        tmp_path,
+        "multi_stage",
+        {"self:multi_stage": "new_code"},
         deps={"input": dep},
-        outs=[],
         params_instance=Params(),
-        overrides=None,
-        state_dir=state_dir,
-        store=_store(tmp_path),
-        lock_data=_lock(state_dir, "multi_stage"),
     )
 
     assert result["will_run"] is True
@@ -792,16 +769,8 @@ def test_get_stage_explanation_missing_deps(tmp_path: pathlib.Path) -> None:
     state_dir = tmp_path / ".pivot"
     _write_lock(state_dir, "missing_deps_stage", {"self:missing_deps_stage": "abc"})
 
-    result = helpers.explain_stage(
-        stage_name="missing_deps_stage",
-        fingerprint={"self:missing_deps_stage": "abc"},
-        deps={"input": dep},
-        outs=[],
-        params_instance=None,
-        overrides=None,
-        state_dir=state_dir,
-        store=_store(tmp_path),
-        lock_data=_lock(state_dir, "missing_deps_stage"),
+    result = _settled(
+        tmp_path, "missing_deps_stage", {"self:missing_deps_stage": "abc"}, deps={"input": dep}
     )
 
     assert result["will_run"] is True
@@ -823,16 +792,12 @@ def test_get_stage_explanation_invalid_params(tmp_path: pathlib.Path) -> None:
         params={"learning_rate": 0.01},
     )
 
-    result = helpers.explain_stage(
-        stage_name="stage",
-        fingerprint={"self:stage": "abc"},
-        deps={},
-        outs=[],
+    result = _settled(
+        tmp_path,
+        "stage",
+        {"self:stage": "abc"},
         params_instance=StrictParams(),
         overrides={"stage": {"unknown_field": "value"}},
-        state_dir=state_dir,
-        store=_store(tmp_path),
-        lock_data=_lock(state_dir, "stage"),
     )
 
     assert result["will_run"] is True
@@ -848,16 +813,12 @@ def test_get_stage_explanation_invalid_params_does_not_echo_a_secret(
     state_dir = tmp_path / ".pivot"
     _write_lock(state_dir, "stage", {"self:stage": "abc"}, params={"pin": "x"})
 
-    result = helpers.explain_stage(
-        stage_name="stage",
-        fingerprint={"self:stage": "abc"},
-        deps={},
-        outs=[],
+    result = _settled(
+        tmp_path,
+        "stage",
+        {"self:stage": "abc"},
         params_instance=SecretParams(),
         overrides={"stage": {"pin": "99x999"}},
-        state_dir=state_dir,
-        store=_store(tmp_path),
-        lock_data=_lock(state_dir, "stage"),
     )
 
     assert result["will_run"] is True
@@ -874,29 +835,18 @@ def test_get_stage_explanation_invalid_params_does_not_echo_a_secret(
     ],
 )
 def test_get_stage_explanation_force_without_changes(
-    tmp_path: pathlib.Path, stage_name: str, create_lock: bool
+    mock_discovery: compose.Pipeline, stage_name: str, create_lock: bool
 ) -> None:
-    """Force=True reports a forced run when there are no other changes."""
-    state_dir = tmp_path / ".pivot"
-    fingerprint = {f"self:{stage_name}": "abc123"}
+    """Force=True reports a forced run when there are no other changes, at the run key the
+    forced run reports."""
+    helpers.register_test_stage(_helper_make, name=stage_name)
     if create_lock:
-        _write_lock(state_dir, stage_name, fingerprint)
+        executor.run(pipeline=mock_discovery)
 
-    result = helpers.explain_stage(
-        stage_name=stage_name,
-        fingerprint=fingerprint,
-        deps={},
-        outs=[],
-        params_instance=None,
-        overrides=None,
-        state_dir=state_dir,
-        store=_store(tmp_path),
-        lock_data=_lock(state_dir, stage_name),
-        force=True,
-    )
+    result = _walked(mock_discovery, force=True)[f"test/{stage_name}"]
 
     assert result == StageExplanation(
-        stage_name=stage_name,
+        stage_name=f"test/{stage_name}",
         will_run=True,
         is_forced=True,
         reason="forced",
@@ -905,7 +855,7 @@ def test_get_stage_explanation_force_without_changes(
         dep_changes=[],
         upstream_stale=[],
         outcome="run",
-        run_key=run_history.stage_run_key(fingerprint, {}, [], {}, []),
+        run_key=_ran_key(mock_discovery, f"test/{stage_name}", force=True),
         waits_on=[],
     )
 
@@ -915,18 +865,7 @@ def test_get_stage_explanation_force_with_code_changes(tmp_path: pathlib.Path) -
     state_dir = tmp_path / ".pivot"
     _write_lock(state_dir, "code_stage", {"self:code_stage": "old_hash"})
 
-    result = helpers.explain_stage(
-        stage_name="code_stage",
-        fingerprint={"self:code_stage": "new_hash"},
-        deps={},
-        outs=[],
-        params_instance=None,
-        overrides=None,
-        state_dir=state_dir,
-        store=_store(tmp_path),
-        lock_data=_lock(state_dir, "code_stage"),
-        force=True,
-    )
+    result = _settled(tmp_path, "code_stage", {"self:code_stage": "new_hash"}, force=True)
 
     assert result["will_run"] is True
     assert result["is_forced"] is True
@@ -941,17 +880,8 @@ def test_get_stage_explanation_force_with_missing_deps(tmp_path: pathlib.Path) -
     state_dir = tmp_path / ".pivot"
     _write_lock(state_dir, "dep_stage", {"self:dep_stage": "abc"})
 
-    result = helpers.explain_stage(
-        stage_name="dep_stage",
-        fingerprint={"self:dep_stage": "abc"},
-        deps={"input": dep},
-        outs=[],
-        params_instance=None,
-        overrides=None,
-        state_dir=state_dir,
-        store=_store(tmp_path),
-        lock_data=_lock(state_dir, "dep_stage"),
-        force=True,
+    result = _settled(
+        tmp_path, "dep_stage", {"self:dep_stage": "abc"}, deps={"input": dep}, force=True
     )
 
     assert result["will_run"] is True
@@ -1214,151 +1144,102 @@ def test_find_tracked_hash_reads_a_member_from_an_old_directory_pvt_with_one_war
 
 
 def test_get_stage_explanation_with_allow_missing_uses_pvt_hash(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    mock_discovery: compose.Pipeline,
 ) -> None:
     """Uses a tracked hash when --allow-missing cannot read the input file."""
-    state_dir = tmp_path / ".pivot"
-    state_dir.mkdir()
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(project, "_project_root_cache", None)
-    data_path = tmp_path / "data.csv"
-    normalized_path = str(project.normalize_path(data_path))
-    dep = _input_ref("data.csv")
-    _write_lock(
-        state_dir,
-        "pvt_stage",
-        {"self:pvt_stage": "abc"},
-        dep_hashes={dep.identity: {"hash": "1234123412341234", "isexec": False}},
+    data = _read_data(mock_discovery)
+    executor.run(pipeline=mock_discovery)
+    content_hash, read = cache.hash_file(data)
+    data.unlink()
+    track.write_pvt_file(
+        track.get_pvt_path(data),
+        track.PvtData(path="data.csv", hash=content_hash, size=read.st_size),
     )
-    tracked_files: dict[str, track.PvtData] = {
-        normalized_path: track.PvtData(path="data.csv", hash="1234123412341234", size=100)
-    }
-    tracked_trie: pygtrie.Trie[str] = pygtrie.Trie()
-    tracked_trie[pathlib.Path(normalized_path).parts] = normalized_path
 
-    result = helpers.explain_stage(
-        stage_name="pvt_stage",
-        fingerprint={"self:pvt_stage": "abc"},
-        deps={"data": dep},
-        outs=[],
-        params_instance=None,
-        overrides=None,
-        state_dir=state_dir,
-        store=_store(tmp_path),
-        lock_data=_lock(state_dir, "pvt_stage"),
-        allow_missing=True,
-        tracked_files=tracked_files,
-        tracked_trie=tracked_trie,
-    )
+    result = _walked(mock_discovery, allow_missing=True)["test/read_data"]
 
     assert "missing" not in result["reason"].lower()
     assert result["will_run"] is False
 
 
 def test_get_stage_explanation_allow_missing_untracked_still_fails(
-    tmp_path: pathlib.Path,
+    mock_discovery: compose.Pipeline,
 ) -> None:
     """Still reports missing dependencies when no tracked or locked hash exists."""
-    dep = _input_ref("data.csv")
-    state_dir = tmp_path / ".pivot"
-    _write_lock(state_dir, "stage", {"self:stage": "abc"})
+    _read_data(mock_discovery).unlink()
 
-    result = helpers.explain_stage(
-        stage_name="stage",
-        fingerprint={"self:stage": "abc"},
-        deps={"data": dep},
-        outs=[],
-        params_instance=None,
-        overrides=None,
-        state_dir=state_dir,
-        store=_store(tmp_path),
-        lock_data=_lock(state_dir, "stage"),
-        allow_missing=True,
-        tracked_files={},
-        tracked_trie=pygtrie.Trie(),
-    )
+    result = _walked(mock_discovery, allow_missing=True)["test/read_data"]
 
     assert result["will_run"] is True
     assert "missing" in result["reason"].lower()
 
 
 def test_get_stage_explanation_allow_missing_uses_lock_file_hash(
-    tmp_path: pathlib.Path,
+    mock_discovery: compose.Pipeline,
 ) -> None:
     """Uses the locked hash when --allow-missing has no tracked-file manifest."""
-    dep = _input_ref("data.csv")
-    state_dir = tmp_path / ".pivot"
-    _write_lock(
-        state_dir,
-        "lock_fallback_stage",
-        {"self:lock_fallback_stage": "abc"},
-        dep_hashes={dep.identity: {"hash": "4321432143214321", "isexec": False}},
-    )
+    data = _read_data(mock_discovery)
+    executor.run(pipeline=mock_discovery)
+    data.unlink()
 
-    result = helpers.explain_stage(
-        stage_name="lock_fallback_stage",
-        fingerprint={"self:lock_fallback_stage": "abc"},
-        deps={"data": dep},
-        outs=[],
-        params_instance=None,
-        overrides=None,
-        state_dir=state_dir,
-        store=_store(tmp_path),
-        lock_data=_lock(state_dir, "lock_fallback_stage"),
-        allow_missing=True,
-        tracked_files={},
-        tracked_trie=pygtrie.Trie(),
-    )
+    result = _walked(mock_discovery, allow_missing=True)["test/read_data"]
 
     assert "missing" not in result["reason"].lower()
     assert result["will_run"] is False
 
 
-@pytest.mark.parametrize("tracked", [True, False], ids=["its-pvt", "no-pvt"])
-def test_get_stage_explanation_restorable_of_dry_run_keep_going_has_no_lock_fallback(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, tracked: bool
+def _keep_going_dry_run(pipeline: compose.Pipeline) -> dict[str, StageExplanation]:
+    """Each stage's explanation from the dry run of `pivot repro --all --keep-going
+    --checkout-missing`: the walk of its run's start, made read-only (``start.plan``)."""
+    started = start.plan(
+        pipeline,
+        None,
+        single_stage=False,
+        force=False,
+        on_error=OnError.KEEP_GOING,
+        all_pipelines=True,
+        allow_uncached_incremental=False,
+        checkout_missing=True,
+        resource_capacity={},
+        cpu_capacity=1,
+        cache_dir=config.locate_cache_dir(),
+        writes=False,
+    )
+    return status.walk_plan(pipeline, started, None, force=False, writes=False).explanations
+
+
+def test_get_stage_explanation_restorable_of_dry_run_keep_going_takes_its_pvt_hash(
+    mock_discovery: compose.Pipeline, runner: click.testing.CliRunner
 ) -> None:
     """A dry run that counts restorable tracked files as present (`--all --keep-going
     --checkout-missing`, no --allow-missing) takes a missing dependency's hash from the .pvt of
-    the restorable file that tracks it, which decides against the lock's; a missing dependency
-    that no restorable file tracks stays missing, though the lock records its hash."""
-    state_dir = tmp_path / ".pivot"
-    state_dir.mkdir()
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(project, "_project_root_cache", None)
-    normalized_path = str(project.normalize_path(tmp_path / "data.csv"))
-    dep = _input_ref("data.csv")
-    _write_lock(
-        state_dir,
-        "restorable_stage",
-        {"self:restorable_stage": "abc"},
-        dep_hashes={dep.identity: {"hash": "4321432143214321", "isexec": False}},
-    )
-    tracked_files = dict[str, track.PvtData]()
-    if tracked:
-        tracked_files[normalized_path] = track.PvtData(
-            path="data.csv", hash="1234123412341234", size=100
-        )
-    tracked_trie = pygtrie.Trie((pathlib.Path(path).parts, path) for path in tracked_files)
+    the restorable file that tracks it, which decides against the lock's."""
+    data = _read_data(mock_discovery)
+    executor.run(pipeline=mock_discovery)
+    data.write_text("id,value\n2,20\n")
+    tracked = runner.invoke(cli.cli, ["track", "data.csv"])
+    assert tracked.exit_code == 0, tracked.output
+    data.unlink()
 
-    result = helpers.explain_stage(
-        stage_name="restorable_stage",
-        fingerprint={"self:restorable_stage": "abc"},
-        deps={"data": dep},
-        outs=[],
-        params_instance=None,
-        overrides=None,
-        state_dir=state_dir,
-        store=_store(tmp_path),
-        lock_data=_lock(state_dir, "restorable_stage"),
-        tracked_files=tracked_files,
-        tracked_trie=tracked_trie,
-    )
+    result = _keep_going_dry_run(mock_discovery)["test/read_data"]
 
     assert result["will_run"] is True
-    assert result["reason"] == (
-        "Input dependencies changed" if tracked else "Missing deps: data.csv"
-    ), result
+    assert result["reason"] == "Input dependencies changed", result
+
+
+def test_get_stage_explanation_missing_dep_no_file_tracks_has_no_lock_fallback(
+    mock_discovery: compose.Pipeline,
+) -> None:
+    """Without --allow-missing, a missing dependency that no tracked file restores stays
+    missing, though the lock records its hash."""
+    data = _read_data(mock_discovery)
+    executor.run(pipeline=mock_discovery)
+    data.unlink()
+
+    result = _walked(mock_discovery)["test/read_data"]
+
+    assert result["will_run"] is True
+    assert result["reason"] == "Missing deps: data.csv", result
 
 
 @pytest.mark.parametrize(

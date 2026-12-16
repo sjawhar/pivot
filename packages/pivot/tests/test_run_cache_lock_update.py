@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 from pivot import executor, loaders, stage_def
 from pivot.storage import cache, lock, state
 from pivot.storage import store as store_mod
-from pivot.types import ArtifactIdentity, ArtifactRef, ArtifactTag, LockData
+from pivot.types import ArtifactIdentity, ArtifactRef, ArtifactTag
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -122,7 +122,6 @@ def test_run_cache_skip_updates_lock_file(
     4. Revert dep to state A
     5. Run again -> skips via run cache BUT lock file should be updated to A
     """
-    # Setup: create input file in state A
     input_file = tmp_path / "input.txt"
     input_file.write_text("state_A")
 
@@ -143,22 +142,18 @@ def test_run_cache_skip_updates_lock_file(
 
     state_db_path = tmp_path / ".pivot"
 
-    # The first run records state A.
     result1 = executor.execute_stage("test_stage", stage_info, worker_env, output_queue)
     assert result1["status"] == "ran"
     assert (tmp_path / "output.txt").read_text() == "processed: state_A"
     _apply_deferred_writes("test_stage", stage_info, result1, state_db_path)
 
-    # Read lock file to get hash of state A
     stage_lock = lock.StageLock("test_stage", lock.get_stages_dir(tmp_path / ".pivot"))
     lock_data_a = stage_lock.read()
     assert lock_data_a is not None
     hash_a = list(lock_data_a["dep_hashes"].values())[0]["hash"]
 
-    # Step 2: Modify input to state B
     input_file.write_text("state_B")
 
-    # Step 3: Run again - creates lock with state B, run cache now has A and B
     stage_info_run2 = _make_stage_info(
         stage_func,
         tmp_path,
@@ -172,16 +167,13 @@ def test_run_cache_skip_updates_lock_file(
     assert (tmp_path / "output.txt").read_text() == "processed: state_B"
     _apply_deferred_writes("test_stage", stage_info_run2, result2, state_db_path)
 
-    # Read lock file to confirm state B
     lock_data_b = stage_lock.read()
     assert lock_data_b is not None
     hash_b = list(lock_data_b["dep_hashes"].values())[0]["hash"]
     assert hash_a != hash_b, "Hashes should differ for different states"
 
-    # Step 4: Revert input to state A
     input_file.write_text("state_A")
 
-    # Step 5: Run again - should skip via run cache AND update lock file
     stage_info_run3 = _make_stage_info(
         stage_func,
         tmp_path,
@@ -194,7 +186,6 @@ def test_run_cache_skip_updates_lock_file(
     assert result3["status"] == "cached"
     assert "run cache" in result3["reason"], f"Expected run cache skip, got: {result3['reason']}"
 
-    # CRITICAL: Lock file should now have state A (not stale state B)
     lock_data_after = stage_lock.read()
     assert lock_data_after is not None
     hash_after = list(lock_data_after["dep_hashes"].values())[0]["hash"]
@@ -260,16 +251,11 @@ def test_run_cache_skip_restores_cached_output(
     assert output_path.read_text() == "processed: state_A"
 
 
-def test_explain_shows_cached_after_run_cache_skip(
+def test_settle_after_run_cache_skip_finds_the_stage_unchanged(
     worker_env: pathlib.Path, output_queue: mp.Queue[OutputMessage], tmp_path: pathlib.Path
 ) -> None:
-    """Explain module should show stage as unchanged after run cache skip.
-
-    This verifies that `pivot status` will show cached after `pivot run`
-    skips via run cache, since status uses explain internally.
-    """
-
-    # Setup: create input file in state A
+    """After a run-cache skip, the next settle of the stage, whose step `pivot status` decides
+    through too, finds the lock the restore wrote current: the stage is unchanged."""
     input_file = tmp_path / "input.txt"
     input_file.write_text("state_A")
 
@@ -290,15 +276,12 @@ def test_explain_shows_cached_after_run_cache_skip(
 
     state_db_path = tmp_path / ".pivot"
 
-    # Step 1: First run - creates lock file with state A
     result1 = executor.execute_stage("test_stage", stage_info, worker_env, output_queue)
     assert result1["status"] == "ran"
     _apply_deferred_writes("test_stage", stage_info, result1, state_db_path)
 
-    # Step 2: Modify input to state B
     input_file.write_text("state_B")
 
-    # Step 3: Run again - creates lock with state B
     stage_info_run2 = _make_stage_info(
         stage_func,
         tmp_path,
@@ -311,10 +294,8 @@ def test_explain_shows_cached_after_run_cache_skip(
     assert result2["status"] == "ran"
     _apply_deferred_writes("test_stage", stage_info_run2, result2, state_db_path)
 
-    # Step 4: Revert input to state A
     input_file.write_text("state_A")
 
-    # Step 5: Run again - should skip via run cache
     stage_info_run3 = _make_stage_info(
         stage_func,
         tmp_path,
@@ -327,63 +308,24 @@ def test_explain_shows_cached_after_run_cache_skip(
     assert result3["status"] == "cached"
     assert "run cache" in result3["reason"]
 
-    # CRITICAL: Explain should show stage as NOT needing to run
-    explanation = helpers.explain_stage(
-        stage_name="test_stage",
-        fingerprint=stage_info["fingerprint"],
-        deps=stage_info["deps"],
-        outs=stage_info["outs"],
-        params_instance=None,
-        overrides=None,
-        state_dir=tmp_path / ".pivot",
-        store=store_mod.WorkspaceStore(
-            project_root=tmp_path,
-            pipeline_name="test",
-            input_bindings={"input.txt": "input.txt"},
-            cache_dir=worker_env,
-        ),
-        lock_data=lock.StageLock("test_stage", lock.get_stages_dir(tmp_path / ".pivot")).read(),
-        force=False,
+    stage_info_run4 = _make_stage_info(
+        stage_func,
+        tmp_path,
+        fingerprint={"self:stage_func": "fp123"},
+        deps={"_0": _input_ref("input.txt")},
+        outs=[_output_ref("test_stage")],
+        run_id="run_4",
     )
+    result4, settled = helpers.settle_and_execute(
+        "test_stage", stage_info_run4, worker_env, output_queue
+    )
+    explanation = settled.decision.explanation
 
+    assert result4["status"] == "cached"
     assert not explanation["will_run"], (
         f"Stage should not need to run after run cache skip, got: {explanation}"
     )
     assert explanation["reason"] == "unchanged", explanation
-
-
-def test_explain_does_not_create_state_db(tmp_path: pathlib.Path) -> None:
-    """Explain is read-only: it must not create state.lmdb when none exists."""
-
-    state_dir = tmp_path / ".pivot"
-    lock.StageLock("test_stage", lock.get_stages_dir(state_dir)).write(
-        LockData(
-            code_manifest={"self:test_stage": "abc123"},
-            params={},
-            dep_hashes={},
-            output_hashes={},
-        )
-    )
-
-    explanation = helpers.explain_stage(
-        stage_name="test_stage",
-        fingerprint={"self:test_stage": "abc123"},
-        deps={},
-        outs=[],
-        params_instance=None,
-        overrides=None,
-        state_dir=state_dir,
-        store=store_mod.WorkspaceStore(
-            project_root=tmp_path,
-            pipeline_name="test",
-            input_bindings={},
-            cache_dir=state_dir / "cache",
-        ),
-        lock_data=lock.StageLock("test_stage", lock.get_stages_dir(state_dir)).read(),
-    )
-
-    assert explanation["will_run"] is False
-    assert not (state_dir / "state.lmdb").exists()
 
 
 def test_regular_execution_still_works(
@@ -406,19 +348,16 @@ def test_regular_execution_still_works(
         outs=[_output_ref("test_stage")],
     )
 
-    # First run - should execute and create lock file
     result = executor.execute_stage("test_stage", stage_info, worker_env, output_queue)
     assert result["status"] == "ran"
     assert (tmp_path / "output.txt").read_text() == "result"
 
-    # Lock file should exist with current dep hashes
     stage_lock = lock.StageLock("test_stage", lock.get_stages_dir(tmp_path / ".pivot"))
     lock_data = stage_lock.read()
     assert lock_data is not None
     assert "dep_hashes" in lock_data
     assert len(lock_data["dep_hashes"]) == 1
 
-    # A subsequent coordinator decision keeps the unchanged stage cached.
     result2, _ = helpers.settle_and_execute("test_stage", stage_info, worker_env, output_queue)
     assert result2["status"] == "cached"
     assert "unchanged" in result2["reason"]

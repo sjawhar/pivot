@@ -299,6 +299,47 @@ def _params(root: pathlib.Path, values: dict[str, dict[str, object]]) -> None:
     (root / "params.yaml").write_text(yaml.safe_dump(values))
 
 
+def _seed_project(base: pathlib.Path, name: str) -> tuple[pathlib.Path, dict[str, str]]:
+    """The project ``name`` names, built under ``base``: ``_commit_project``'s for ``commit``,
+    else ``_project``'s pipeline of that name run once (``_seed``); and the run key of each stage
+    that run reported (none for ``commit``)."""
+    base.mkdir()
+    if name == "commit":
+        return _commit_project(base), {}
+    root = _project(base, name)
+    return root, _seed(root)
+
+
+class _Seeds:
+    """The projects this module starts tests from: each built once (``_seed_project``), the
+    first time a test asks for it, and copied for each test."""
+
+    _base: pathlib.Path
+    _seeded: dict[str, tuple[pathlib.Path, dict[str, str]]]
+
+    def __init__(self, base: pathlib.Path) -> None:
+        self._base = base
+        self._seeded = dict[str, tuple[pathlib.Path, dict[str, str]]]()
+
+    def copy(
+        self, directory: pathlib.Path, name: str = "value"
+    ) -> tuple[pathlib.Path, dict[str, str]]:
+        """A copy, made as ``directory``'s project, of the project ``name`` names, and the run
+        key of each stage its seed reported."""
+        if name not in self._seeded:
+            self._seeded[name] = _seed_project(self._base / name, name)
+        source, run_keys = self._seeded[name]
+        directory.mkdir(parents=True, exist_ok=True)
+        root = directory / source.name
+        shutil.copytree(source, root, symlinks=True)
+        return root, dict(run_keys)
+
+
+@pytest.fixture(scope="module")
+def seeds(tmp_path_factory: pytest.TempPathFactory) -> _Seeds:
+    return _Seeds(tmp_path_factory.mktemp("seeds"))
+
+
 def _waits(reason: str) -> list[str]:
     ordinary = re.fullmatch(r"Upstream stale \(([^)]+)\)", reason)
     if ordinary is not None:
@@ -692,10 +733,12 @@ def _lost_output(root: pathlib.Path, stage: str = "test/value") -> None:
     cache.get_cache_path(root / ".pivot/cache/files", record["hash"]).unlink()
 
 
-def _local_row_project(tmp_path: pathlib.Path, pipeline: str = "value") -> tuple[pathlib.Path, str]:
-    root = _project(tmp_path, pipeline)
+def _local_row_project(
+    seeds: _Seeds, tmp_path: pathlib.Path, pipeline: str = "value"
+) -> tuple[pathlib.Path, str]:
+    root, run_keys = seeds.copy(tmp_path, pipeline)
     stage = "test/plan" if pipeline == "mapped" else "test/value"
-    key = _seed(root)[stage]
+    key = run_keys[stage]
     _params(root, {stage: {"value": "c d" if pipeline == "mapped" else "b"}})
     _seed(root)
     _params(root, {stage: {"value": "a b" if pipeline == "mapped" else "a"}})
@@ -730,18 +773,18 @@ def _deepest_leaf(root: pathlib.Path, leaf: str) -> None:
     (root / "params.yaml").write_text(f"test/value:\n  data: {nested}\n")
 
 
-def test_a_matching_lock_with_every_output_on_disk_is_skip(tmp_path: pathlib.Path) -> None:
-    root = _project(tmp_path)
-    _seed(root)
+def test_a_matching_lock_with_every_output_on_disk_is_skip(
+    tmp_path: pathlib.Path, seeds: _Seeds
+) -> None:
+    root, _ = seeds.copy(tmp_path)
     predicted = _prediction(root)
     _outcome(predicted, {"test/value": "skip"})
     _reason(predicted, "test/value", "unchanged")
     assert_agree(predicted, _run(root))
 
 
-def test_an_output_edited_by_hand_is_restore(tmp_path: pathlib.Path) -> None:
-    root = _project(tmp_path)
-    _seed(root)
+def test_an_output_edited_by_hand_is_restore(tmp_path: pathlib.Path, seeds: _Seeds) -> None:
+    root, _ = seeds.copy(tmp_path)
     output = root / "data/test/value.txt"
     output.unlink()
     output.write_text("hand edited")
@@ -756,9 +799,8 @@ def test_an_output_edited_by_hand_is_restore(tmp_path: pathlib.Path) -> None:
     ) == ["RESTORE"]
 
 
-def test_an_output_missing_from_disk_is_restore(tmp_path: pathlib.Path) -> None:
-    root = _project(tmp_path)
-    _seed(root)
+def test_an_output_missing_from_disk_is_restore(tmp_path: pathlib.Path, seeds: _Seeds) -> None:
+    root, _ = seeds.copy(tmp_path)
     output = root / "data/test/value.txt"
     output.unlink()
     predicted = _prediction(root)
@@ -768,9 +810,8 @@ def test_an_output_missing_from_disk_is_restore(tmp_path: pathlib.Path) -> None:
     assert output.read_text() == "a"
 
 
-def test_an_output_on_neither_disk_nor_cache_is_run(tmp_path: pathlib.Path) -> None:
-    root = _project(tmp_path)
-    _seed(root)
+def test_an_output_on_neither_disk_nor_cache_is_run(tmp_path: pathlib.Path, seeds: _Seeds) -> None:
+    root, _ = seeds.copy(tmp_path)
     _lost_output(root)
     predicted = _prediction(root)
     _outcome(predicted, {"test/value": "run"})
@@ -781,10 +822,9 @@ def test_an_output_on_neither_disk_nor_cache_is_run(tmp_path: pathlib.Path) -> N
 
 
 def test_dry_run_allow_missing_with_an_output_on_neither_disk_nor_cache_is_run(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, seeds: _Seeds
 ) -> None:
-    root = _project(tmp_path)
-    _seed(root)
+    root, _ = seeds.copy(tmp_path)
     _lost_output(root)
     predicted = _prediction(root, extra=("--allow-missing",))
     _outcome(predicted, {"test/value": "run"})
@@ -792,9 +832,10 @@ def test_dry_run_allow_missing_with_an_output_on_neither_disk_nor_cache_is_run(
 
 
 @pytest.mark.parametrize("damage", ["changed", "missing"])
-def test_a_changed_or_missing_metric_output_is_run(tmp_path: pathlib.Path, damage: str) -> None:
-    root = _project(tmp_path, "metric")
-    _seed(root)
+def test_a_changed_or_missing_metric_output_is_run(
+    tmp_path: pathlib.Path, seeds: _Seeds, damage: str
+) -> None:
+    root, _ = seeds.copy(tmp_path, "metric")
     with _loaded(root) as pipeline:
         output = helpers.get_output_path("test/value", pipeline=pipeline)
     output.unlink()
@@ -806,8 +847,10 @@ def test_a_changed_or_missing_metric_output_is_run(tmp_path: pathlib.Path, damag
     assert_agree(predicted, _run(root))
 
 
-def test_params_a_b_a_is_run_cache_from_the_local_row(tmp_path: pathlib.Path) -> None:
-    root, key = _local_row_project(tmp_path)
+def test_params_a_b_a_is_run_cache_from_the_local_row(
+    tmp_path: pathlib.Path, seeds: _Seeds
+) -> None:
+    root, key = _local_row_project(seeds, tmp_path)
     predicted = _prediction(root)
     _outcome(predicted, {"test/value": "run_cache"})
     _reason(predicted, "test/value", "local run cache")
@@ -821,6 +864,7 @@ def test_params_a_b_a_is_run_cache_from_the_local_row(tmp_path: pathlib.Path) ->
 )
 def test_params_a_b_a_with_an_output_the_cache_lacks_is_run(
     tmp_path: pathlib.Path,
+    seeds: _Seeds,
     request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
     remote_enabled: bool,
@@ -829,15 +873,14 @@ def test_params_a_b_a_with_an_output_the_cache_lacks_is_run(
     the object of one. No surface and no run restores from that row: the stage runs, at a's
     key. A remote that holds the row and both objects changes nothing, since only a key with
     no local row may read the remote."""
-    root = _project(tmp_path, "pair")
+    root, run_keys = seeds.copy(tmp_path, "pair")
+    key = run_keys["test/value"]
     if remote_enabled:
         remote = shared._remote_for(request, "s3")
         for name, value in remote.env.items():
             monkeypatch.setenv(name, value)
         helpers.ok(_cli(root, "config", "set", "remotes.origin", remote.url))
         helpers.ok(_cli(root, "config", "set", "remote.run_cache", "true"))
-    key = _seed(root)["test/value"]
-    if remote_enabled:
         helpers.ok(_cli(root, "push", "--remote-run-cache"))
     _params(root, {"test/value": {"value": "b"}})
     _seed(root)
@@ -865,14 +908,14 @@ def test_params_a_b_a_with_an_output_the_cache_lacks_is_run(
     ],
 )
 def test_a_locked_param_too_deep_to_compare_is_changed(
-    tmp_path: pathlib.Path, local_row: bool, outcome: str, reason: str
+    tmp_path: pathlib.Path, seeds: _Seeds, local_row: bool, outcome: str, reason: str
 ) -> None:
     """A locked param nested past the C JSON encoder's depth cannot equal the current params, so
     the lock does not match: the seed's local row at the current key restores the stage, and with
     no row the stage runs. Each ``--explain`` surface refuses to show the change, naming the
     stage and the key."""
-    root = _project(tmp_path)
-    key = _seed(root)["test/value"]
+    root, run_keys = seeds.copy(tmp_path)
+    key = run_keys["test/value"]
     if not local_row:
         _drop_local_rows(root)
     _deep_lock_param(root, "test/value", "value", _TOO_DEEP_TO_COMPARE)
@@ -886,13 +929,13 @@ def test_a_locked_param_too_deep_to_compare_is_changed(
 
 
 def test_a_deepest_param_changed_only_at_its_innermost_level_runs_and_back_is_run_cache(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, seeds: _Seeds
 ) -> None:
     """A param as deep as the decision encodes, changed only at its innermost value, gets another
     run key: every surface runs the stage, with no restore. Changed back (a, b, a), every
     surface restores it from the first run's local row, at the first run's key."""
-    root = _project(tmp_path, "deepest")
-    key = _seed(root)["test/value"]
+    root, run_keys = seeds.copy(tmp_path, "deepest")
+    key = run_keys["test/value"]
     _deepest_leaf(root, "b")
     changed = _prediction(root)
     _outcome(changed, {"test/value": "run"})
@@ -1247,9 +1290,9 @@ def test_an_unreachable_remote_is_run_and_named_once(
         assert_agree(predicted, ran)
 
 
-def test_force_is_run(tmp_path: pathlib.Path) -> None:
-    root = _project(tmp_path)
-    key = _seed(root)["test/value"]
+def test_force_is_run(tmp_path: pathlib.Path, seeds: _Seeds) -> None:
+    root, run_keys = seeds.copy(tmp_path)
+    key = run_keys["test/value"]
     predicted = _prediction(root, extra=("--force",))
     _outcome(predicted, {"test/value": "run"})
     _reason(predicted, "test/value", "forced")
@@ -1257,9 +1300,10 @@ def test_force_is_run(tmp_path: pathlib.Path) -> None:
     assert_agree(predicted, _run(root, extra=("--force",)))
 
 
-def test_a_lock_with_a_rerun_mark_is_run_and_reads_no_row(tmp_path: pathlib.Path) -> None:
-    root = _project(tmp_path)
-    _seed(root)
+def test_a_lock_with_a_rerun_mark_is_run_and_reads_no_row(
+    tmp_path: pathlib.Path, seeds: _Seeds
+) -> None:
+    root, _ = seeds.copy(tmp_path)
     path = root / ".pivot/stages/test/value.lock"
     body = yaml.safe_load(path.read_text())
     body["code_manifest"][f"{skip.UNCOVERED_IMPORT_KEY_PREFIX}pipeline"] = "1"
@@ -1277,6 +1321,7 @@ def test_a_lock_with_a_rerun_mark_is_run_and_reads_no_row(tmp_path: pathlib.Path
 @pytest.mark.parametrize("kind", ["incremental", "metric", "unsafe"])
 def test_an_incremental_metric_or_unsafe_stage_with_no_matching_lock_reads_no_row(
     tmp_path: pathlib.Path,
+    seeds: _Seeds,
     request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
     kind: str,
@@ -1285,10 +1330,7 @@ def test_an_incremental_metric_or_unsafe_stage_with_no_matching_lock_reads_no_ro
     decision reads no row, and the stage's output on disk with the bytes the row records, so the
     row would bring the stage up to date if the decision read it: every surface and the run run
     the stage, and no request reaches the remote."""
-    ordinary_dir = tmp_path / "ordinary"
-    ordinary_dir.mkdir()
-    ordinary = _project(ordinary_dir)
-    _seed(ordinary)
+    ordinary, _ = seeds.copy(tmp_path / "ordinary")
     with state.StateDB(ordinary / ".pivot", readonly=True) as db:
         ((_, body),) = db.list_run_cache_rows()
     entry = run_history.deserialize_run_cache_entry(body)
@@ -1343,24 +1385,33 @@ def test_an_incremental_metric_or_unsafe_stage_with_no_matching_lock_reads_no_ro
 
 
 def _assert_refused(
-    root: pathlib.Path, stage: str, reason: str, *, missing_input: str | None = None
+    predicted: dict[str, dict[str, Seen]],
+    stage: str,
+    reason: str,
+    *,
+    missing_input: str | None = None,
 ) -> None:
     """Each command that runs ``stage`` or predicts its run, `repro` and `run` alike, refuses
-    before any stage starts: it exits 1, starts no stage, and gives the run's words."""
-    commands: list[tuple[str, ...]] = [
-        ("repro", "--json"),
-        ("repro", "--dry-run", "--json"),
-        ("repro", "--explain"),
-        ("run", stage, "--json"),
-        ("run", stage, "--dry-run", "--json"),
-        ("run", stage, "--explain"),
-    ]
+    before any stage starts: it exits 1, starts no stage, and gives the run's words. The `repro`
+    predictions are the commands ``_prediction`` ran for ``predicted``; the rest run here."""
+    assert isinstance(predicted, _Predicted)
+    commands: dict[tuple[str, ...], subprocess.CompletedProcess[str]] = {
+        args: _cli(predicted.root, *args)
+        for args in (
+            ("repro", "--json"),
+            ("run", stage, "--json"),
+            ("run", stage, "--dry-run", "--json"),
+            ("run", stage, "--explain"),
+        )
+    }
+    commands["repro", "--dry-run", "--json"] = predicted.commands["dry_run"]
+    commands["repro", "--explain"] = predicted.commands["explain_text"]
     if missing_input is None:
         # A restart proof refuses the leave-out run too; there a missing input leaves out its
         # stage alone (`_prediction` holds that dry run to its run either way)
-        commands.append(("repro", "--all", "--keep-going", "--dry-run", "--json"))
-    for args in commands:
-        proc = _cli(root, *args)
+        leave_out = ("repro", "--all", "--keep-going", "--dry-run", "--json")
+        commands[leave_out] = predicted.commands["leave_out"]
+    for args, proc in commands.items():
         assert proc.returncode == 1, (args, proc.stdout + proc.stderr)
         streamed = "--json" in args and "--dry-run" not in args
         events = helpers.jsonl_events(proc.stdout) if streamed else []
@@ -1402,7 +1453,10 @@ def test_a_missing_dependency_is_cannot_run_and_refused_before_any_stage(
     assert predicted["leave_out"] == {"test/first": first}
     _reason(predicted, "test/read", "Missing deps: data/raw/input.txt")
     _assert_refused(
-        root, "test/read", "Missing deps: data/raw/input.txt", missing_input="data/raw/input.txt"
+        predicted,
+        "test/read",
+        "Missing deps: data/raw/input.txt",
+        missing_input="data/raw/input.txt",
     )
 
 
@@ -1414,14 +1468,13 @@ def test_a_missing_dependency_is_cannot_run_and_refused_before_any_stage(
     ],
 )
 def test_dry_run_allow_missing_decides_a_missing_dependency_as_if_it_were_back(
-    tmp_path: pathlib.Path, record: str, back: str, outcome: str
+    tmp_path: pathlib.Path, seeds: _Seeds, record: str, back: str, outcome: str
 ) -> None:
     """With ``--allow-missing``, a missing input is decided as if the bytes ``back`` were on
     disk: the ones its ``.pvt`` records, which differ from the ones the lock records, so the
     stage runs; or, with no ``.pvt``, the lock's, so it skips. The run with those bytes back
     agrees."""
-    root = _project(tmp_path, "input")
-    _seed(root)
+    root, _ = seeds.copy(tmp_path, "input")
     raw = root / "data/raw/input.txt"
     if record == "pvt":
         raw.write_text(back)
@@ -1557,7 +1610,7 @@ def test_a_restart_proof_is_cannot_run_and_refused_before_any_stage(
         assert predicted[surface]["test/first"] == predicted["api"]["test/first"], surface
         assert predicted[surface]["test/grow"].outcome == "cannot_run"
     _reason(predicted, "test/grow", f"Refused: {reason}")
-    _assert_refused(root, "test/grow", reason)
+    _assert_refused(predicted, "test/grow", reason)
 
 
 def _missing_read(
@@ -1660,9 +1713,8 @@ def test_read_objects_known_on_the_current_remote_are_skip(
         assert requests == []
 
 
-def test_a_chain_below_a_stage_that_runs_waits(tmp_path: pathlib.Path) -> None:
-    root = _project(tmp_path, "chain")
-    _seed(root)
+def test_a_chain_below_a_stage_that_runs_waits(tmp_path: pathlib.Path, seeds: _Seeds) -> None:
+    root, _ = seeds.copy(tmp_path, "chain")
     _params(root, {"test/a": {"value": "new"}})
     predicted = _prediction(root)
     for rows in predicted.values():
@@ -1672,12 +1724,14 @@ def test_a_chain_below_a_stage_that_runs_waits(tmp_path: pathlib.Path) -> None:
     assert_agree(predicted, _run(root))
 
 
-def test_a_lock_that_cannot_be_read_fails_that_stage_alone(tmp_path: pathlib.Path) -> None:
+def test_a_lock_that_cannot_be_read_fails_that_stage_alone(
+    tmp_path: pathlib.Path, seeds: _Seeds
+) -> None:
     """A directory where test/b's lock belongs: every surface names test/b cannot_run with no
     run key, test/a skip, and test/c waiting on test/b. The run skips test/a, fails test/b
     alone with the read's error, and blocks test/c behind it."""
-    root = _project(tmp_path, "chain")
-    key = _seed(root)["test/a"]
+    root, run_keys = seeds.copy(tmp_path, "chain")
+    key = run_keys["test/a"]
     path = lock.StageLock("test/b", root / ".pivot" / "stages").path
     path.unlink()
     path.mkdir()
@@ -1716,6 +1770,7 @@ def _lost_directory(root: pathlib.Path, stage: str) -> None:
 @pytest.mark.parametrize("producer", ["params_changed", "output_lost", "output_lost_on_remote"])
 def test_a_mapped_stage_whose_producer_is_not_current_waits(
     tmp_path: pathlib.Path,
+    seeds: _Seeds,
     request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
     producer: str,
@@ -1730,18 +1785,16 @@ def test_a_mapped_stage_whose_producer_is_not_current_waits(
     stay, and test/read@c, whose file only the changed params make, runs. The run gives each
     stage that outcome, the leave-out run gives each the same outcome at the run key the run
     reports, and the decision after the run skips each stage at that key."""
-    root = _project(tmp_path, "mapped")
-    if producer == "output_lost_on_remote":
-        remote = shared._remote_for(request, "s3")
-        for name, value in remote.env.items():
-            monkeypatch.setenv(name, value)
-        helpers.ok(_cli(root, "config", "set", "remotes.origin", remote.url))
-        helpers.ok(_cli(root, "config", "set", "remote.run_cache", "true"))
-    _seed(root)
+    root, _ = seeds.copy(tmp_path, "mapped")
     if producer == "params_changed":
         _params(root, {"test/plan": {"value": "a c"}})
     else:
         if producer == "output_lost_on_remote":
+            remote = shared._remote_for(request, "s3")
+            for name, value in remote.env.items():
+                monkeypatch.setenv(name, value)
+            helpers.ok(_cli(root, "config", "set", "remotes.origin", remote.url))
+            helpers.ok(_cli(root, "config", "set", "remote.run_cache", "true"))
             helpers.ok(_cli(root, "push", "--remote-run-cache"))
         _lost_directory(root, "test/plan")
     predicted = _prediction(root)
@@ -1780,7 +1833,7 @@ def test_a_mapped_stage_whose_producer_is_not_current_waits(
     ],
 )
 def test_a_mapped_stage_whose_producer_is_current_or_restored_from_a_row_is_expanded(
-    tmp_path: pathlib.Path, producer: str, outcome: str, instance: str
+    tmp_path: pathlib.Path, seeds: _Seeds, producer: str, outcome: str, instance: str
 ) -> None:
     """test/plan's outcome brings it up to date without running it (skip; restore, its
     directory output gone from the disk alone; run_cache): every surface, the RPC of a client's
@@ -1794,10 +1847,9 @@ def test_a_mapped_stage_whose_producer_is_current_or_restored_from_a_row_is_expa
     leave-out run give each stage that outcome, every surface names it at the run key the run
     reports, and the decision after the run skips each stage at that key."""
     if producer == "row":
-        root, _ = _local_row_project(tmp_path, "mapped")
+        root, _ = _local_row_project(seeds, tmp_path, "mapped")
     else:
-        root = _project(tmp_path, "mapped")
-        _seed(root)
+        root, _ = seeds.copy(tmp_path, "mapped")
     if producer == "restore":
         with _loaded(root) as pipeline:
             shutil.rmtree(helpers.get_output_path("test/plan", pipeline=pipeline))
@@ -1818,9 +1870,10 @@ def test_a_mapped_stage_whose_producer_is_current_or_restored_from_a_row_is_expa
     }
 
 
-def test_pivot_run_after_an_upstream_output_edited_by_hand_is_run(tmp_path: pathlib.Path) -> None:
-    root = _project(tmp_path, "chain")
-    _seed(root)
+def test_pivot_run_after_an_upstream_output_edited_by_hand_is_run(
+    tmp_path: pathlib.Path, seeds: _Seeds
+) -> None:
+    root, _ = seeds.copy(tmp_path, "chain")
     output = root / "data/test/a.txt"
     output.unlink()
     output.write_text("hand edited")
@@ -1893,13 +1946,13 @@ def _assert_commit_locks(
 
 
 def test_commit_with_no_stage_named_commits_what_the_decision_does_not_skip_or_restore(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, seeds: _Seeds
 ) -> None:
     """`pivot commit` writes the lock of each stage that `stage_decisions(single_stage=True)`
     does not name skip or restore, and no other lock. Each lock it writes records the run key
     that `pivot run` of the same workspace reports for the stage, and the bytes on disk as its
     output: commit records the workspace's outputs, where that run writes its own."""
-    root = _commit_project(tmp_path)
+    root, _ = seeds.copy(tmp_path, "commit")
     rows = _api_rows(root, run_mode=True)
     assert {row["stage"]: row["outcome"] for row in rows} == {
         "test/value@skip": "skip",
@@ -1924,12 +1977,13 @@ def test_commit_with_no_stage_named_commits_what_the_decision_does_not_skip_or_r
     _assert_commit_locks(root, {stage: ran[stage].run_key for stage in expected}, outputs)
 
 
-def test_commit_commits_a_stage_with_a_no_commit_record(tmp_path: pathlib.Path) -> None:
+def test_commit_commits_a_stage_with_a_no_commit_record(
+    tmp_path: pathlib.Path, seeds: _Seeds
+) -> None:
     """A forced --no-commit run leaves its record, and the decision skips test/value: commit
     still commits it, and the one lock in the project records the run key that run reported and
     the bytes it wrote."""
-    root = _project(tmp_path)
-    _seed(root)
+    root, _ = seeds.copy(tmp_path)
     recorded = _run(root, extra=("--force", "--no-commit"))
     rows = _api_rows(root, run_mode=True)
     assert [(row["stage"], row["outcome"]) for row in rows] == [("test/value", "skip")]
@@ -1942,8 +1996,8 @@ def test_commit_commits_a_stage_with_a_no_commit_record(tmp_path: pathlib.Path) 
     _assert_commit_locks(root, {"test/value": recorded["test/value"].run_key}, outputs)
 
 
-def test_verify_passes_only_skip_and_restore(tmp_path: pathlib.Path) -> None:
-    root = _commit_project(tmp_path)
+def test_verify_passes_only_skip_and_restore(tmp_path: pathlib.Path, seeds: _Seeds) -> None:
+    root, _ = seeds.copy(tmp_path, "commit")
     predicted = _prediction(root)
     _outcome(
         predicted,

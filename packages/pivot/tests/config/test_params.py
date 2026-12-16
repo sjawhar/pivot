@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import collections.abc  # noqa: TC003 - pydantic resolves the field annotations at runtime
+import functools
 import hashlib
 import hmac
 import json
@@ -31,6 +32,9 @@ from pivot import (
     yaml_config,
 )
 from pivot.compose import Pipeline, stage
+from pivot.executor import settle
+from pivot.storage import cache, lock
+from pivot.storage import store as store_mod
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -1587,33 +1591,70 @@ def test_holds_secret_preserves_cyclic_aliases_and_models() -> None:
     assert parameters._holds_secret(_HelperCyclicPlainModel, set()) is False
 
 
-def test_explain_deep_param_annotation_refuses_naming_stage_and_parameter(
+def test_settle_of_a_deep_param_annotation_fails_naming_stage_and_parameter(
     tmp_path: Path,
 ) -> None:
+    """The run's settle fails the stage cannot_run, with no run key, for a param annotation
+    nested too deep: the error names the stage and the parameter, and echoes no value."""
     params_cls = _helper_alias_params(1100)
     state_dir = tmp_path / ".pivot"
-    (state_dir / "stages" / "p").mkdir(parents=True)
-    lock_data = types.LockData(
-        code_manifest={"self:s": "abc"},
-        params={"data": 1},
-        dep_hashes={},
-        output_hashes={},
-    )
-    with pytest.raises(exceptions.PipelineConfigError) as caught:
-        helpers.explain_stage(
-            stage_name="p/s",
-            fingerprint={"self:s": "abc"},
-            deps={},
-            outs=[],
-            params_instance=params_cls(),
-            overrides={"p/s": {"data": "never-echo-this-secret"}},
-            state_dir=state_dir,
-            store=helpers.workspace_store(tmp_path, {}),
-            lock_data=lock_data,
+    lock.StageLock("p/s", lock.get_stages_dir(state_dir)).write(
+        types.LockData(
+            code_manifest={"self:s": "abc"},
+            params={"data": 1},
+            dep_hashes={},
+            output_hashes={},
         )
-    assert str(caught.value) == "Stage 'p/s': parameter 'data' has an annotation nested too deep"
-    deep_input_support.assert_no_generic_report(str(caught.value))
-    assert "never-echo-this-secret" not in str(caught.value)
+    )
+    params_stage = skip.DecisionStage(
+        name="p/s",
+        fingerprint={"self:s": "abc"},
+        params_instance=params_cls(),
+        overrides={"p/s": {"data": "never-echo-this-secret"}},
+        deps={},
+        outs=[],
+        incremental=False,
+        unsafe_fingerprint=False,
+        instance_of=None,
+    )
+    code = decision_inputs.StageCode(
+        manifest=params_stage.fingerprint,
+        effective=params_stage.fingerprint,
+        sources_token="",
+        sources=None,
+        declared_code_files=(),
+    )
+    request = settle.SettleRequest(
+        prepare=functools.partial(decision_inputs.Prepared, params_stage, code),
+        run_id="test_run",
+        force=False,
+        no_commit=True,
+        project_root=tmp_path,
+        state_dir=state_dir,
+        store_spec=store_mod.StoreSpec(
+            cache_dir=str(state_dir / "cache" / "files"),
+            project_root=str(tmp_path),
+            pipeline_name="skip",
+            input_bindings={},
+            checkout_modes=cache.DEFAULT_CHECKOUT_MODE_ORDER.copy(),
+        ),
+    )
+
+    settled = settle.settle_stage(
+        "p/s", request, state_dir / "cache", remote=None, remote_unreachable=threading.Event()
+    )
+
+    assert settled.result is not None, settled
+    assert (settled.result["status"], settled.decision.outcome, settled.decision.run_key) == (
+        types.StageStatus.FAILED,
+        "cannot_run",
+        None,
+    )
+    assert settled.decision.reason == (
+        "Stage 'p/s': parameter 'data' has an annotation nested too deep"
+    )
+    deep_input_support.assert_no_generic_report(settled.decision.reason)
+    assert "never-echo-this-secret" not in settled.decision.reason
 
 
 def test_load_params_yaml_deep_file_under_safeloader_refuses_by_name(
