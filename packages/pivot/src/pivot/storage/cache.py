@@ -1274,12 +1274,19 @@ def allow_links_from(roots: Iterable[pathlib.Path]) -> None:
             _ = _UNREGISTERED_ROOTS.pop(os.path.realpath(root), None)
 
 
-def links_refused(target: pathlib.Path | str) -> bool:
+def links_refused(target: pathlib.Path | str, cache_root: CacheRoot | None = None) -> bool:
     """Whether ``target``, a cache object or tree, is in a cache this process could not register
-    its project in, so that no link to it may be made (``refuse_unregistered_link``)."""
+    its project in, so that no link to it may be made (``refuse_unregistered_link``).
+    ``cache_root``, where given, is the resolved cache directory of the cache object ``target``,
+    whose real path is then read without resolving it again (``_object_realpath``), as a restore
+    of many files reads it."""
     if not _UNREGISTERED_ROOTS:
         return False
-    real = os.path.realpath(target)
+    real = (
+        os.path.realpath(target)
+        if cache_root is None
+        else _object_realpath(pathlib.Path(target), cache_root)
+    )
     return any(real == root or real.startswith(root + os.sep) for root in _UNREGISTERED_ROOTS)
 
 
@@ -2016,8 +2023,9 @@ def _checkout_with_fallback(
     just before the made entry replaces it (``_checkout_from_cache``).
 
     ``cache_root`` is the cache directory holding ``cache_path``, resolved once by a caller
-    restoring many files: a symlink then names the object's real path without resolving it per
-    file (``_object_realpath``). None resolves it.
+    restoring many files: a symlink, and the check below for a cache this process could not
+    register in, then read the object's real path without resolving it per file
+    (``_object_realpath``). None resolves it.
 
     A cache this process could not register its project in (its filesystem is read-only here,
     ``links_refused``) gets no link: a link would name its object where that cache's collection
@@ -2031,7 +2039,7 @@ def _checkout_with_fallback(
     if not checkout_modes:
         raise ValueError("checkout_modes cannot be empty")
     display = display_path if display_path is not None else path
-    if links_refused(cache_path):
+    if links_refused(cache_path, cache_root):
         copied = refused_link_modes(checkout_modes)
         if copied is None:
             refuse_unregistered_link(cache_path, display)

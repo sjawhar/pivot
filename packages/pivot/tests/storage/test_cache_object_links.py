@@ -405,17 +405,28 @@ def _helper_recording_realpath(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return resolved
 
 
+@pytest.mark.parametrize(
+    "refused_elsewhere",
+    [pytest.param(False, id="alone"), pytest.param(True, id="refused-elsewhere")],
+)
 def test_symlink_checkout_names_each_object_without_resolving_it(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, refused_elsewhere: bool
 ) -> None:
     """A file-by-file symlink restore links each member to its object's real path, the text it
-    wrote before, resolving the cache directory once instead of each object's path."""
+    wrote before, resolving the cache directory once instead of each object's path, also in a
+    process that could not register in another cache (``cache.refuse_links_from``), which
+    checks each object against that cache."""
     source, cache_dir = _helper_source(tmp_path, 40)
     output_hash, output_members = _with_members(
         cache_dir, cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.HARDLINK)
     )
     assert is_dir_hash(output_hash)
     restored = tmp_path / "restored"
+    monkeypatch.setattr(cache, "_UNREGISTERED_ROOTS", dict[str, str]())
+    if refused_elsewhere:
+        elsewhere = tmp_path / "other-cache"
+        elsewhere.mkdir()
+        cache.refuse_links_from(elsewhere, (elsewhere,))
     resolved = _helper_recording_realpath(monkeypatch)
 
     assert cache.restore_from_cache(
