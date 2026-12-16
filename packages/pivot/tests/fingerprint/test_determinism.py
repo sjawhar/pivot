@@ -172,6 +172,10 @@ print(fingerprint.hash_function_ast(list))
     assert results[0] == results[1], f"Hashes differ across processes: {results}"
 
 
+# Runs a script as `__main__` through Pivot's source loader, which records the bytes it compiles.
+# Run directly, a script's source is read only once its file is 2 s older than the process
+# (`loaded_source._verified_file`), so a process started just after the test wrote the file hashes
+# its functions as unreadable and a later process does not.
 _RECORDED_MAIN = """\
 import importlib.util
 import sys
@@ -394,7 +398,11 @@ def test_function_argument_hash_is_stable_across_processes(tmp_path: pathlib.Pat
     script.write_text(_FUNCTION_ARGUMENT_SCRIPT)
     results = {
         subprocess.run(
-            [sys.executable, str(script)], cwd=tmp_path, capture_output=True, text=True, check=True
+            [sys.executable, "-c", _RECORDED_MAIN, str(script)],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=True,
         ).stdout.strip()
         for _ in range(3)
     }

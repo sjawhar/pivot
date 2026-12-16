@@ -1444,12 +1444,18 @@ def stage(x):
     return h2(x) + h5(x)
 """
 
+# Each process imports the module through Pivot's user-code loader, as a discovery does, and reads
+# the source that loader compiled. Through CPython's loader the source is judged by the file's
+# change time, and a file written less than 2 s before the process started is unreadable
+# (`loaded_source._verified_file`), so each manifest would depend on when its process started.
 _TWO_CLOSURES_SCRIPT = """\
 import json
 import sys
 
 sys.path.insert(0, sys.argv[1])
-from pivot import fingerprint
+from pivot import discovery, fingerprint
+
+discovery.install_user_code_loader(sys.argv[1])
 import two_closures
 
 print(json.dumps(fingerprint.get_stage_fingerprint(two_closures.stage), sort_keys=True))
@@ -1479,6 +1485,7 @@ def test_two_closures_from_one_factory_keep_their_values_in_every_process(
         manifests.append(json.loads(proc.stdout))
 
     assert all(manifest == manifests[0] for manifest in manifests), manifests
+    assert "unreadable-source:two_closures" not in manifests[0], manifests[0]
     assert manifests[0]["const:two_closures.h2.factor"] == "2", manifests[0]
     assert manifests[0]["const:two_closures.h5.factor"] == "5", manifests[0]
 
