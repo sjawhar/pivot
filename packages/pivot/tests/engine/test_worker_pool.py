@@ -426,10 +426,12 @@ def test_wider_run_after_a_narrow_one_starts_its_stages_together(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A watch session's wide run after a narrow one needs a new executor (its call queue is too
-    small). The replacement must start no worker before the run submits its stages:
-    a worker started and waited for there puts its start-up ahead of every other worker's, so
-    one stage starts a whole worker start-up before the rest. Every stage must then hold a
-    worker at once. The checks are counts, not times, so machine load cannot change them.
+    small). The replacement must wait for no worker before the run submits its stages: a worker
+    started and waited for there puts its start-up ahead of every other worker's, so one stage
+    starts a whole worker start-up before the rest. It begins at most the one worker the pool's
+    start begins and waits for none of (``executor_core.start_one_worker``). Every stage must
+    then hold a worker at once. The checks are counts, not times, so machine load cannot change
+    them.
 
     loky sizes a call queue from the CPU count, so one CPU makes the narrow run's queue (3) too
     small for a run of 4. The width is the same on every machine."""
@@ -455,9 +457,10 @@ def test_wider_run_after_a_narrow_one_starts_its_stages_together(
             f"call queue {executor.queue_size} holds back stages of a {width}-wide run"
         )
         early = sorted(executor._processes)
-        assert not early, (
+        assert len(early) <= 1, (
             f"{len(early)} worker(s) started before the run's first submission: {early}; "
-            + "a stage on one starts a whole worker start-up before the rest"
+            + "the pool's start begins one, and a stage on any other starts a whole worker "
+            + "start-up before the rest"
         )
         futures = [
             pool.submit(_helper_hold_until_released, str(ready_dir), str(release))
@@ -661,7 +664,8 @@ def test_worker_pool_hard_cancel_blocks_new_submissions() -> None:
 def test_hard_cancel_preserves_loky_manager_thread_start_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Teardown reaps workers without replacing an unstarted loky manager's start failure."""
+    """Teardown reaps workers without replacing an unstarted loky manager's start failure, met at
+    the executor's first submission: the one worker the pool's start begins."""
     pool = WorkerPool()
     failure = RuntimeError("injected loky manager thread start failure")
     failed_threads = list[threading.Thread]()
@@ -676,17 +680,16 @@ def test_hard_cancel_preserves_loky_manager_thread_start_failure(
 
     try:
         executor_core.create_fresh_executor(1)
-        _helper_start_run(pool, 1)
-        executor = pool._executor
-        assert executor is not None
         with monkeypatch.context() as patched:
             patched.setattr(threading.Thread, "start", _fail_manager_start)
             with pytest.raises(
                 RuntimeError, match="injected loky manager thread start failure"
             ) as exc:
                 try:
-                    pool.submit(_helper_identity, 1)
+                    _helper_start_run(pool, 1)
                 finally:
+                    executor = pool._executor
+                    assert executor is not None
                     workers.extend(executor._processes.values())
                     pool.hard_cancel()
         assert exc.value is failure, "teardown replaced the manager's original start failure"
@@ -704,7 +707,8 @@ def test_hard_cancel_preserves_loky_manager_thread_start_failure(
 def test_hard_cancel_reaps_workers_after_loky_feeder_thread_start_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An unstarted call-queue feeder does not prevent teardown from stopping loky's workers.
+    """An unstarted call-queue feeder does not prevent teardown from stopping loky's workers. The
+    feeder starts with the executor's first submission, the one worker the pool's start begins.
 
     loky 3.5.6 and 3.6 let the start failure end the manager thread through the thread
     excepthook; 3.7 catches it and breaks the executor, killing its workers. Either way the
@@ -718,22 +722,22 @@ def test_hard_cancel_reaps_workers_after_loky_feeder_thread_start_failure(
 
     try:
         executor_core.create_fresh_executor(1)
-        _helper_start_run(pool, 1)
-        executor = pool._executor
-        assert executor is not None
 
         def _fail_feeder_start(thread: threading.Thread) -> None:
             if thread.name == "QueueFeederThread":
                 failed_threads.append(thread)
                 # Taken here, on the manager thread, before loky 3.7 kills the workers.
-                workers.extend(executor._processes.values())
+                assert pool._executor is not None
+                workers.extend(pool._executor._processes.values())
                 raise failure
             start(thread)
 
         with monkeypatch.context() as patched:
             patched.setattr(threading.Thread, "start", _fail_feeder_start)
             patched.setattr(threading, "excepthook", thread_failures.append)
-            pool.submit(_helper_identity, 1)
+            _helper_start_run(pool, 1)
+            executor = pool._executor
+            assert executor is not None
             manager_thread = executor._executor_manager_thread
             assert manager_thread is not None
             manager_thread.join(timeout=10)

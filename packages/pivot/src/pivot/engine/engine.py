@@ -3096,7 +3096,9 @@ class Engine:
         if pool is None:
             await self._meet_pool_refusal(stage_name, decision, scope)
             return
-        # A cancel can arrive while the pool started; no stage goes to the pool after it
+        # A cancel can arrive while the pool started; no stage goes to the pool after it. A
+        # cancelled task meets its cancel only at a checkpoint, which the start's threads defer
+        await anyio.lowlevel.checkpoint_if_cancelled()
         if stage_name in scope.results or await self._cancel_unsubmitted(stage_name, scope):
             return
         stage_info = self._get_stage(stage_name)

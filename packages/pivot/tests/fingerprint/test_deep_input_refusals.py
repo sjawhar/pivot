@@ -2332,11 +2332,14 @@ def test_status_json_deep_fingerprint_refusal_preserves_project(
     ran = runner.invoke(cli.cli, ["--quiet", "repro", "--json"])
     assert ran.exit_code == 1, ran.output
     failed = helpers.completed_stages(ran.stdout)["measure/target"]
-    assert (failed["status"], failed["outcome"], failed["reason"]) == (
-        "failed",
-        "cannot_run",
-        expected,
-    ), failed
+    reason = failed["reason"]
+    assert isinstance(reason, str), failed
+    # The innermost model a chain's refusal names varies with where it is computed, so it is read
+    # from the run's own reason, as status's is from its row (``_helper_chain_refusal``)
+    refusal = _helper_registry_refusal(kind, depth, reason)
+    assert (failed["status"], failed["outcome"], reason) == ("failed", "cannot_run", refusal), (
+        failed
+    )
     deep_input_support.assert_no_generic_report(ran.stderr)
 
 
