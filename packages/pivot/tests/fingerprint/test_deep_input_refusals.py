@@ -227,7 +227,7 @@ def _helper_chain_refusal(message: str, depth: int) -> str:
     """The exact refusal of `_CHAIN` at `depth`: each model whose own schema is too deep, from the
     outermost in, each reached through the fields of the models above it. Pydantic overflows the
     stack at a model whose place depends on its release, the recursion limit and the frames below
-    the walk (the same for every stage's computation, `fingerprint.at_fixed_depth`), so the
+    the walk (the same for every stage's refusal, `depth_bound.first_at_caller_depth`), so the
     innermost model reported is read from `message`; more than one must be."""
     assert "Schema of 'Level" in message, f"Expected a model of the chain reported: {message!r}"
     innermost = int(message.rsplit("Schema of 'Level", 1)[-1].split("'", 1)[0])

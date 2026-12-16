@@ -48,6 +48,7 @@ import xxhash
 
 from pivot import (
     ast_utils,
+    depth_bound,
     display,
     exceptions,
     gc_guard,
@@ -678,38 +679,6 @@ def until_current[T](compute: Callable[[], T], *, prefix: str = "") -> tuple[T, 
         _retrying.reset(token)
 
 
-def at_fixed_depth[T](compute: Callable[[], T]) -> T:
-    """``compute()``, run on a thread started for it, in the caller's context and under the
-    caller's trace and profile functions, so the stack below it holds the same frames whatever
-    thread and call chain asked. Where ``RecursionError`` bounds a part's depth (a source's
-    parse, a type hint, a pydantic schema), the part overflows at the same place for the run,
-    each prediction and `pivot status` alike, and each names the same refusal or none. A trace
-    or profile function the thread's start set (``threading.settrace``, as coverage does) stays.
-    The result or error is the caller's."""
-    context = contextvars.copy_context()
-    trace = sys.gettrace()
-    profile = sys.getprofile()
-    result = list[T]()
-    error = list[BaseException]()
-
-    def run() -> None:
-        if trace is not None and sys.gettrace() is None:
-            sys.settrace(trace)
-        if profile is not None and sys.getprofile() is None:
-            sys.setprofile(profile)
-        try:
-            result.append(context.run(compute))
-        except BaseException as raised:  # noqa: BLE001 - raised again on the caller's thread
-            error.append(raised)
-
-    thread = threading.Thread(target=run, name="pivot fixed-depth compute", daemon=True)
-    thread.start()
-    thread.join()
-    if error:
-        raise error[0]
-    return result[0]
-
-
 def source_file_record(path: str) -> str | None:
     """Read and retain the bulk file evidence used by a file-hash stage."""
     digest = loaded_source.file_record(path)
@@ -1086,6 +1055,7 @@ def identity_text(func: Callable[..., Any], part: object) -> str:
         with gc_guard.pause_gc():
             return json.dumps(part, sort_keys=True)
     except RecursionError:
+        depth_bound.reached()
         message = f"{_identity_subject(func)} is nested too deep to fingerprint"
         raise _DeepInputRefusal(message) from None
 
@@ -1988,7 +1958,10 @@ def _manifest_row(raw: bytes) -> dict[str, Any] | None:
     try:
         with gc_guard.pause_gc():
             data: object = json.loads(raw)
-    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    except RecursionError:
+        depth_bound.reached()
         return None
     if not isinstance(data, dict):
         return None
@@ -2603,6 +2576,7 @@ def _parse_source(
     except SyntaxError:
         return None
     except RecursionError:
+        depth_bound.reached()
         raise _DeepInputRefusal(_deep_source_message(target)) from None
 
 
@@ -3738,6 +3712,7 @@ def _process_class_body_dependencies(cls: type) -> None:
     except SyntaxError:
         return
     except RecursionError:
+        depth_bound.reached()
         _record_refusal(_deep_source_message(cls), downgradable=False)
         return
     class_def = next((node for node in tree.body if isinstance(node, ast.ClassDef)), None)
@@ -4675,7 +4650,8 @@ def _attribute_or_none(value: Any, name: str) -> Any:
     config, an `AttrDict`, a lazy object) says the attribute is absent."""
     try:
         return getattr(value, name, None)
-    except Exception:  # the error of the value's own `__getattr__` or property
+    except Exception as error:  # the error of the value's own `__getattr__` or property
+        depth_bound.reached_if(error)
         return None
 
 
@@ -4966,6 +4942,7 @@ def _attributes_read(func: Callable[..., Any], chain: str) -> list[str]:
         with gc_guard.pause_gc():
             usage = ast_utils.extract_module_attr_usage(target, follow_wrapped=False)
     except RecursionError:
+        depth_bound.reached()
         # The reads are unknown, so the stage is refused; the walk goes on to its other edges.
         _record_refusal(_deep_source_message(target), downgradable=False)
         return []
@@ -5119,6 +5096,7 @@ def _process_default_values(func: Callable[..., Any]) -> None:
             with gc_guard.pause_gc():
                 source = ast.unparse(expression) if expression is not None else parameter
         except RecursionError:
+            depth_bound.reached()
             # The expression is refused; the default's own object is still walked, named by its
             # parameter as a default with no expression is.
             _record_refusal(_deep_source_message(func), downgradable=False)
@@ -5329,6 +5307,7 @@ def _parse_function(func: Callable[..., Any]) -> ast.FunctionDef | ast.AsyncFunc
     except (ValueError, SyntaxError):
         return None
     except RecursionError:
+        depth_bound.reached()
         raise _DeepInputRefusal(_deep_source_message(func)) from None
 
 
@@ -5345,7 +5324,10 @@ def _literal_value(expression: ast.expr | None) -> object:
     try:
         with gc_guard.pause_gc():
             return ast.literal_eval(expression)
-    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+    except (ValueError, TypeError, SyntaxError, MemoryError):
+        return _NOT_A_LITERAL
+    except RecursionError:
+        depth_bound.reached()
         return _NOT_A_LITERAL
 
 
@@ -5409,6 +5391,7 @@ def _equals_literal_set(value: set[object], literal: set[object]) -> bool:
                 return False
             return all(any(equals_literal(member, item) for item in literal) for member in members)
     except RecursionError:
+        depth_bound.reached()
         return False
 
 
@@ -5454,7 +5437,8 @@ def _resolve_annotations_individually(func: Callable[..., Any]) -> dict[str, Any
             try:
                 with gc_guard.pause_gc():
                     result = eval(annotation, globalns)
-            except Exception:
+            except Exception as error:
+                depth_bound.reached_if(error)
                 continue
             if isinstance(result, str):
                 result = _dict_get(globalns, result, result)
@@ -5495,7 +5479,8 @@ def _resolved_type_hints(func: Callable[..., Any]) -> dict[str, Any]:
                     globalns = None
                 with gc_guard.pause_gc():
                     hints = typing.get_type_hints(func, globalns=globalns)
-            except Exception:
+            except Exception as error:
+                depth_bound.reached_if(error)
                 hints = _resolve_annotations_individually(func)
         # Cache result if function is weakly referenceable
         with contextlib.suppress(TypeError):
@@ -5534,10 +5519,12 @@ def _hint_parts(func: Callable[..., Any]) -> _HintParts:
                     try:
                         _collect_hint_classes(hint, parts)
                     except RecursionError:
+                        depth_bound.reached()
                         too_deep = True
                         del parts.classes[classes:], parts.modules[modules:]
                         _collect_deep_hint_classes(hint, parts)
         except RecursionError:
+            depth_bound.reached()
             raise _DeepInputRefusal(_deep_hint_message(func)) from None
         return parts._replace(too_deep=too_deep)
 
@@ -5753,7 +5740,7 @@ def _compute_schema_parts(model: type[_PydanticModelProtocol]) -> _SchemaParts:
             schema_raw = model.model_json_schema(schema_generator=parameters.SortedSetJsonSchema)
             schema = _strip_schema_metadata(schema_raw)
     except RecursionError:
-        pass
+        depth_bound.reached()
     except ValueError as error:
         if str(error) not in parameters.SERIALIZATION_DEPTH_ERRORS:
             raise
@@ -5781,6 +5768,7 @@ def _compute_schema_parts(model: type[_PydanticModelProtocol]) -> _SchemaParts:
         with gc_guard.pause_gc():
             serialized = json.dumps(payload, sort_keys=True)
     except RecursionError:
+        depth_bound.reached()
         return _SchemaParts(None, defaults, [], schema_too_deep=True)
     return _SchemaParts(xxhash.xxh64(serialized.encode()).hexdigest(), defaults, [])
 
@@ -5806,6 +5794,7 @@ def _model_field_classes(model: Any) -> tuple[list[type], bool]:
                 try:
                     found.extend(_annotation_classes(annotation))
                 except RecursionError:
+                    depth_bound.reached()
                     too_deep = True
                     found.extend(
                         part
@@ -6065,7 +6054,7 @@ class _FormBuilder:
             with gc_guard.pause_gc():
                 return json.dumps(form)
         except RecursionError:
-            pass
+            depth_bound.reached()
         if not self.deep:
             self.deep = True
             self.too_deep(_DeepInputRefusal(f"{self.subject} is nested too deep to fingerprint"))
@@ -6077,6 +6066,7 @@ class _FormBuilder:
             with gc_guard.pause_gc():
                 return [json.dumps(form) for form in forms]
         except RecursionError:
+            depth_bound.reached()
             return [self.text(form) for form in forms]
 
     def sort(self, entries: list[Any]) -> None:
@@ -8438,6 +8428,7 @@ def _compute_function_hash(func: Callable[..., Any]) -> str:
                 ast_str = ast.dump(tree, annotate_fields=True, include_attributes=False)
         except RecursionError:
             metrics.end(step, _t_step)
+            depth_bound.reached()
             raise _DeepInputRefusal(_deep_source_message(func)) from None
         metrics.end(step, _t_step)
         return xxhash.xxh64(ast_str.encode()).hexdigest()
@@ -8495,6 +8486,7 @@ def _sourceless_digest(cls: type, parts: list[Any]) -> str:
         with gc_guard.pause_gc():
             text = json.dumps(parts)
     except RecursionError:
+        depth_bound.reached()
         message = f"{_class_entry_subject(cls)} is nested too deep to fingerprint"
         raise _DeepInputRefusal(message) from None
     return xxhash.xxh64(text.encode()).hexdigest()
@@ -8893,7 +8885,10 @@ def _mark_chain(obj: Any) -> Iterator[Any]:
     while True:
         try:
             current = next(chain)
-        except Exception:  # StopIteration at the end, or the error of user code in a lookup
+        except (
+            Exception
+        ) as error:  # StopIteration at the end, or the error of user code in a lookup
+            depth_bound.reached_if(error)
             return
         yield current
 

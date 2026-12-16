@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
 from pivot import (
+    depth_bound,
     display,
     exceptions,
     fingerprint,
@@ -664,9 +665,10 @@ class ComputedFingerprint(NamedTuple):
 def compute_fingerprint(
     stage_name: str, info: RegistryStageInfo, *, use_manifest_cache: bool = True
 ) -> ComputedFingerprint:
-    """Compute a stage's fingerprint (`ComputedFingerprint`) on a thread of its own, so every
-    surface meets each depth bound of the walk at the same place (`fingerprint.at_fixed_depth`)."""
-    return fingerprint.at_fixed_depth(
+    """Compute a stage's fingerprint (`ComputedFingerprint`) at the caller's depth, or again at a
+    fixed depth where the walk reached a recursion bound, so every surface meets each bound at
+    the same place (`depth_bound.first_at_caller_depth`)."""
+    return depth_bound.first_at_caller_depth(
         functools.partial(
             _compute_stage_fingerprint, stage_name, info, use_manifest_cache=use_manifest_cache
         )
@@ -715,6 +717,7 @@ def _compute_stage_fingerprint(
             read_submodules=fingerprint.read_submodules(result),
         )
     except Exception as exc:
+        depth_bound.reached_if(exc)
         message = fingerprint.without_stage_prefix(display.text_of(exc), stage_name)
         raise exceptions.PivotError(
             display.compose(
