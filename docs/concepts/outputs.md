@@ -554,7 +554,9 @@ key's chain only, and a new file runs the producer and the new chain only.
   `--json`) and removes nothing. Nothing is removed for a mapped stage that does
   not expand: in `pivot repro p/plan`, when `p/plan` is stale and fails, when the
   expansion is refused (the dry-run checks the incremental outputs the run checks),
-  and in a `--no-commit` run, which commits no lock. The same eligibility check
+  and in a `--no-commit` run, which commits no lock. Under fail-fast, another
+  stage's failure can end the run before `p/cut` expands, so an instance `pivot
+  status` lists may stay; with `--keep-going` it is removed. The same eligibility check
   decides what `pivot status` and the dry-run list; `pivot status p/plan` counts
   dropped keys' locks among the files of renamed or removed stages instead.
   A `--no-commit` record from an older Pivot records no paths, so the run cannot
