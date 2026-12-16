@@ -1,4 +1,7 @@
 name: Benchmark
+# A dispatch's request_id, which `legion gh` sends once cybermonklabs/legion#9592 lands, and
+# finds this run by after a lost answer; a run of any other start keeps GitHub's own title.
+run-name: ${{ inputs.request_id && format('{0} · {1}', github.workflow, inputs.request_id) || '' }}
 
 # A pull request runs the benchmark only when it carries the `benchmark` label (AGENTS.md says
 # when one gets it): eight jobs, about 130 job-minutes, on the hosted-job cap that every repository
@@ -33,6 +36,11 @@ on:
         description: Open an issue when the run is red, as the weekly run does
         type: boolean
         default: false
+      request_id:
+        description: The id `legion gh` gives a dispatch, which this run's title carries; leave it empty
+        type: string
+        required: false
+        default: ""
 
 env:
   UV_VERSION: 0.9.18
