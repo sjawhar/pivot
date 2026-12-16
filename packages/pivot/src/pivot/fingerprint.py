@@ -5275,7 +5275,10 @@ def _relation_digest(
             way_out = "Make that source or value shallower"
             return _relation_refused_digest(refusal, eligible, way_out)
         except _UnmaskedValueError as refusal:
-            way_out = "Write that attribute as an assignment of its own value in the class body"
+            way_out = (
+                "Write that attribute as an assignment of its own value at the top level of "
+                "the class body"
+            )
             return _relation_refused_digest(refusal, eligible, way_out)
     if symmetric is not None:
         token = os.urandom(8).hex()
@@ -13157,10 +13160,11 @@ def _relation_class_statements(
 
 def _relation_namespace_call(body: list[ast.stmt], bound: set[str]) -> bool:
     """Whether a call in class body `body`, outside a nested definition, can write the class's
-    namespace from text in its source: one whose callee is `vars`, `locals`, `exec` or `eval`
-    (`_RELATION_NAMESPACE_WRITERS`), or a name the body binds (`bound`), such as a nested
-    function handed the namespace; a call that holds such a call is found through it. Walked on
-    an explicit stack, so no step's limit depends on the stack left."""
+    namespace from text in its source: one whose bare callee is `vars`, `locals`, `exec` or
+    `eval` (`_RELATION_NAMESPACE_WRITERS`), or a name the body binds (`bound`), such as a nested
+    function handed the namespace; a call that holds such a call is found through it. A call
+    through an attribute (`model.eval()`) reaches no name of the namespace. Walked on an explicit
+    stack, so no step's limit depends on the stack left."""
     pending: list[ast.AST] = list(body)
     while pending:
         node = pending.pop()
@@ -13170,8 +13174,6 @@ def _relation_namespace_call(body: list[ast.stmt], bound: set[str]) -> bool:
             case ast.Call(func=ast.Name(id=name)) if (
                 name in _RELATION_NAMESPACE_WRITERS or name in bound
             ):
-                return True
-            case ast.Call(func=ast.Attribute(attr=name)) if name in _RELATION_NAMESPACE_WRITERS:
                 return True
             case _:
                 pass

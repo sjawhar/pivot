@@ -92,8 +92,8 @@ Changes that trigger re-runs:
   shared attribute where Pivot cannot leave its value out of its code: inside an `if`, `for`,
   `while`, `match`, `try` or `with`, through `vars()`, `locals()`, `exec`, `eval` or a function
   the class body defines and calls, or from a name the class body binds (the warning names the
-  class and the attribute; write that attribute as an assignment of its own value in the class
-  body)
+  class and the attribute; write that attribute as an assignment of its own value at the top
+  level of the class body)
   ([Shared value keys](../architecture/fingerprinting.md#shared-value-keys))
 
 Changes that do **not** trigger re-runs:

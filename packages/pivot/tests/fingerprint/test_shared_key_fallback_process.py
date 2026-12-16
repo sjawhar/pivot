@@ -1346,14 +1346,19 @@ _CLASS_BODY_ESCAPES = {
     ),
 }
 # Each class whose body the class-body rule does not refuse: `SCALE` set after the class
-# statement, which the body does not bind, also with a base; and a replaced value whose
-# comprehension variable or lambda parameter shadows a name the body binds. `{told}` is where an
-# extra method tells the right holder apart.
+# statement, which the body does not bind, also with a base; a replaced value whose
+# comprehension variable or lambda parameter shadows a name the body binds; and a call through an
+# attribute named `eval`, which reaches no name of the namespace. `{told}` is where an extra
+# method tells the right holder apart.
 _CLASS_BODY_UNREFUSED = {
     "assigned-after": "class C:\n{told}    pass\n\n\nC.SCALE = {v}\n",
     "assigned-after-with-base": "class C(Base):\n{told}    pass\n\n\nC.SCALE = {v}\n",
     "comprehension-shadow": "class C:\n{told}    i = 0\n    SCALE = [i for i in ({v},)][0]\n",
     "lambda-parameter-shadow": "class C:\n{told}    x = 0\n    SCALE = (lambda x: x)({v})\n",
+    "attribute-eval-call": (
+        "class _Tool:\n    def eval(self):\n        return 0\n\n\n"
+        "class C:\n{told}    SCALE = {v}\n    DONE = _Tool().eval()\n"
+    ),
 }
 _TOLD_APART = "    def extra(self):\n        return 0\n\n"
 # The names of the closures whose holders' code digests are hashed before each fingerprint, the

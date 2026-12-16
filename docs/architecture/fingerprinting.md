@@ -318,23 +318,24 @@ cases: where its body binds that attribute other than by a top-level assignment 
 `for`, `while`, `match`, `try` or `with`, or by a `for` or `with ... as` target, a `match`
 pattern, an assignment expression, an `except ... as`, an import or a definition), as control
 flow can choose its value; where a call in its body, outside a replaced expression and a nested
-definition, can write the namespace, one to `vars`, `locals`, `exec` or `eval` or to a name the
-body binds, also inside another call's arguments; and where a replaced expression names
-anything the class body itself binds, other than a wanted attribute whose own binding was
+definition, can write the namespace, one whose bare callee is `vars`, `locals`, `exec` or `eval`
+or a name the body binds, also inside another call's arguments; and where a replaced expression
+names anything the class body itself binds, other than a wanted attribute whose own binding was
 replaced, as `SCALE = _make()` with a nested `_make` that returns the literal. Its warning names
 the stage, the class and the attribute, the shared keys, and says how to end it: "Write that
-attribute as an assignment of its own value in the class body". A decorator, a base, a metaclass
-or a class keyword is no trigger by being there: decorator arguments and keyword values are
-masked, and a value a decorator, base or metaclass writes from its own code is in no source of
-the holder. A name the class lacks, an attribute set after the class statement and an inherited
-attribute take no such fallback either. Ordinary calls (`field(default_factory=list)`,
-`logging.getLogger(__name__)`) are no trigger. Two shapes stay out of the fallback as named
-limits. A module-level function that writes the class namespace through its caller's frame
-(`sys._getframe`) from arguments the body passes it can leave a swap stale, as the mask cannot
-see that write. Holders told apart by state Pivot reads, code under a non-eligible key or a base
-the class names (pydantic writes a base's `model_config` into each subclass), moved by a source
-edit together with an eligible value, can leave a swap stale, as only which unread tag goes with
-that state changes.
+attribute as an assignment of its own value at the top level of the class body". A decorator, a
+base, a metaclass or a class keyword is no trigger by being there: decorator arguments and
+keyword values are masked, and a value a decorator, base or metaclass writes from its own code is
+in no source of the holder. A name the class lacks, an attribute set after the class statement
+and an inherited attribute take no such fallback either. Ordinary calls
+(`field(default_factory=list)`, `logging.getLogger(__name__)`) and calls through an attribute
+(`model.eval()`), which reach no name of the namespace, are no trigger. Two shapes stay out of
+the fallback as named limits. A module-level function that writes the class namespace through
+its caller's frame (`sys._getframe`) from arguments the body passes it can leave a swap stale,
+as the mask cannot see that write. Holders told apart by state Pivot reads, code under a
+non-eligible key or a base the class names (pydantic writes a base's `model_config` into each
+subclass), moved by a source edit together with an eligible value, can leave a swap stale, as
+only which unread tag goes with that state changes.
 
 Two masked-label places can make the value-blind graph symmetric although the exact graph tells
 the holders apart: a literal label equal to an eligible observation, above, and a class that the
