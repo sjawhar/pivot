@@ -524,6 +524,7 @@ def _helper_settle_all(
     )
     producers = decision_inputs.Producers(store_mod.store_from_spec(spec).cache_dir)
     fingerprinting = threading.Lock()
+    stop = threading.Event()
     ended = dict[str, tuple[object, ...]]()
     cached = set[str]()
     order = list(started.execution_order)
@@ -549,6 +550,7 @@ def _helper_settle_all(
                     info,
                     overrides=started.overrides,
                     project_root=root,
+                    stop=stop,
                 ),
                 run_id="the-run",
                 force=False,

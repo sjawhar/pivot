@@ -6,6 +6,7 @@ status, tracked-file, remote and import reports built on it."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import functools
 import logging
@@ -59,6 +60,7 @@ from pivot.types import (
 )
 
 if TYPE_CHECKING:
+    import threading
     from collections.abc import Callable, Collection, Iterable, Mapping
 
     import networkx as nx
@@ -271,6 +273,8 @@ class _Walk:
     targets: Collection[str] | None
     pull_current: bool
     warn: bool
+    # Held around each stage's fingerprint alone, where given (``engine.Engine.fingerprinting``)
+    fingerprinting: threading.Lock | None
     # Each source directory's keys, read once so chained mapped stages expand over the same keys
     keys_by_source: dict[ArtifactIdentity, list[tuple[str, str]]] = dataclasses.field(
         default_factory=dict[ArtifactIdentity, list[tuple[str, str]]]
@@ -307,6 +311,7 @@ class _Walk:
                 state_dir=state_dir,
                 project_root=self.project_root,
                 force=self.force,
+                writes=False,
             )
             explanation = step.run(
                 functools.partial(self._decide, step, info, state_dir, selected, waits_on),
@@ -430,10 +435,11 @@ class _Walk:
         # A run makes the stage's state directory when it settles the stage, once the producers
         # it waits on are current
         if not waits_on:
-            step.make_state_dir(writes=False)
-        prepared = decision_inputs.prepare(
-            self.pipeline, info, overrides=self.overrides, project_root=self.project_root
-        )
+            step.make_state_dir()
+        with self.fingerprinting or contextlib.nullcontext():
+            prepared = decision_inputs.prepare(
+                self.pipeline, info, overrides=self.overrides, project_root=self.project_root
+            )
         deps = [ref for ref in info["deps"].values() if ref.identity.producer in selected]
         unreadable = dict[ArtifactIdentity, str]()
         known = self.producers.hashes(deps, unreadable, resolved=self.result.resolved_listing)
@@ -441,7 +447,7 @@ class _Walk:
         lock_hashes = self.lock_producers.hashes(waiting_deps, unreadable)
         decided = step.decide(
             prepared.stage,
-            self.state_dbs.get(state_dir),
+            functools.partial(self.state_dbs.get, state_dir),
             waits_on=waits_on,
             known=known,
             lock_known={ref.identity: lock_hashes.get(ref.identity) for ref in waiting_deps},
@@ -519,6 +525,9 @@ class _WalkInputs(NamedTuple):
     tracked: Mapping[str, PvtData] | None
     restorable: Mapping[str, PvtData] | None
     linked: Collection[str]
+    # The plan's state-directory refusal, which refuses every stage before it reads anything
+    # (``start.Start.refusal``)
+    refusal: exceptions.ConfigError | OSError | None
 
 
 def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
@@ -536,11 +545,25 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
     pull_current: bool,
     writes: bool,
     warn: bool,
+    fingerprinting: threading.Lock | None = None,
 ) -> WalkResult:
     """Walk ``order`` (``walk_plan``, ``walk_run_cache``)."""
     with state_dir_mod.entry_invocation(pipeline.resolved_state_dirs):
-        store = _make_workspace_store(pipeline)
-        default_state_dir = config.locate_state_dir()
+        if inputs.refusal is None:
+            store = _make_workspace_store(pipeline)
+            default_state_dir = config.locate_state_dir()
+        else:
+            # The refusal can be that the config cannot be read, and no stage reads anything:
+            # nothing is located through the config
+            root = project.get_project_root()
+            store = store_mod.WorkspaceStore(
+                project_root=root,
+                pipeline_name=pipeline.name,
+                input_bindings=pipeline.input_bindings,
+            )
+            default_state_dir = state_dir_mod.resolved_state_dir(
+                root, state_dir_mod.resolution_for(root)
+            )
         tracked_files = (
             dict(inputs.tracked)
             if inputs.tracked is not None
@@ -611,6 +634,7 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
             targets=targets,
             pull_current=pull_current,
             warn=warn,
+            fingerprinting=fingerprinting,
         )
         try:
             for name in order:
@@ -646,6 +670,7 @@ def walk_plan(  # noqa: PLR0913 - the plan beside the run's options
     pull_current: bool = False,
     writes: bool = True,
     warn: bool = True,
+    fingerprinting: threading.Lock | None = None,
 ) -> WalkResult:
     """Decide what a run of ``plan`` does to each stage of its execution order, in that order,
     without running or restoring anything: ``start.plan``'s, which each prediction of the run
@@ -671,7 +696,8 @@ def walk_plan(  # noqa: PLR0913 - the plan beside the run's options
     targets each stage is decided alone. ``pull_current`` takes a stage a pull recovers as
     current, for verify's own batched remote-object check. ``writes`` saves the file hashes the
     walk read; a prediction of a run writes nothing. Without ``warn`` it warns about no stage
-    whose step failed."""
+    whose step failed. ``fingerprinting``, where given, is held around each stage's
+    fingerprint alone (``engine.Engine.fingerprinting``)."""
     _t = metrics.start()
     try:
         templates = set(plan.run_templates)
@@ -690,6 +716,7 @@ def walk_plan(  # noqa: PLR0913 - the plan beside the run's options
                 tracked=plan.tracked,
                 restorable=plan.found.restorable,
                 linked=plan.found.linked,
+                refusal=plan.refusal,
             ),
             remote,
             force=force,
@@ -701,6 +728,7 @@ def walk_plan(  # noqa: PLR0913 - the plan beside the run's options
             pull_current=pull_current,
             writes=writes,
             warn=warn,
+            fingerprinting=fingerprinting,
         )
     finally:
         metrics.end("status.walk_plan", _t)
@@ -756,6 +784,7 @@ def walk_run_cache(  # noqa: PLR0913 - the walk's options
                 tracked=None,
                 restorable=restorable,
                 linked=linked,
+                refusal=None,
             ),
             remote,
             force=force,
@@ -958,18 +987,25 @@ def walk_decisions(  # noqa: PLR0913 - the targets beside the plan's and the wal
     force: bool,
     allow_missing: bool = False,
     pull_current: bool = False,
+    fingerprinting: threading.Lock | None = None,
 ) -> tuple[start.Start, WalkResult]:
     """The plan that refuses nothing (``start.decision_plan``) of ``resolved``, ``targets`` as
     ``decision_targets`` resolves them, and its walk (``walk_plan``), for the surfaces that
     start no run: ``pivot status``, ``stage_decisions``, the RPC ``explain`` and ``pivot
-    verify``.
+    verify``. ``fingerprinting``, where given, is held around the fingerprints alone
+    (``engine.Engine.fingerprinting``).
 
     Raises:
         StageNotFoundError: Naming each target as given, an instance of a mapped stage that
             expands without it.
     """
     plan = start.decision_plan(
-        pipeline, resolved, single_stage=single_stage, force=force, allow_missing=allow_missing
+        pipeline,
+        resolved,
+        single_stage=single_stage,
+        force=force,
+        allow_missing=allow_missing,
+        fingerprinting=fingerprinting,
     )
     walked = walk_plan(
         pipeline,
@@ -980,6 +1016,7 @@ def walk_decisions(  # noqa: PLR0913 - the targets beside the plan's and the wal
         single_stage=single_stage,
         targets=resolved,
         pull_current=pull_current,
+        fingerprinting=fingerprinting,
     )
     if targets is not None and resolved is not None and walked.unknown:
         unknown = [
@@ -1001,16 +1038,19 @@ def stage_decisions(
 ) -> list[StageDecision]:
     """The public API's decisions, including unexpanded templates at their graph positions:
     ``walk_decisions``, each mapped stage expanding where the walk reaches it, in the order
-    ``shown_order`` gives. ``targets`` are resolved first (``decision_targets``), and then the
-    remote whose rows the walk reads (``run_cache.configured_remote``; none with
-    ``single_stage``).
+    ``shown_order`` gives. ``targets`` are resolved first (``decision_targets``), then the
+    state-directory check is taken (``state_dir.start_refusal``), and then the remote whose rows
+    the walk reads (``run_cache.configured_remote``; none with ``single_stage``, and none where
+    the check refuses, which names every stage cannot_run before it reads anything, the config
+    that cannot be read included).
 
     Raises:
         StageNotFoundError: A target names nothing, or more than one; else, naming each target
             as given, an instance of a mapped stage that expands without it.
     """
     resolved = decision_targets(pipeline, targets, single_stage=single_stage)
-    remote = None if single_stage else run_cache.configured_remote(remote_run_cache)
+    refused = state_dir_mod.start_refusal(project.get_project_root()) is not None
+    remote = None if single_stage or refused else run_cache.configured_remote(remote_run_cache)
     if targets == []:
         return []
     _, walked = walk_decisions(

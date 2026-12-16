@@ -24,12 +24,6 @@ if TYPE_CHECKING:
 PIPELINE_CONTEXT_KEY = "_pivot_pipeline"
 ALL_PIPELINES_CONTEXT_KEY = "_pivot_all_pipelines"
 
-RUN_DECISION_COMMANDS = frozenset({"repro", "run", "status", "verify", "commit"})
-"""The commands that run the pipeline or predict or decide its run, their dry runs and
-``--explain`` included: each refuses before discovery where the run refuses on its state
-directory (``state_dir.start_refusal``), in that one error line, before the load's warning that
-the path cannot be used."""
-
 
 def _refuse_where_the_run_refuses() -> None:
     try:
@@ -80,6 +74,7 @@ def pivot_command(
     auto_discover: bool = True,
     allow_all: bool = False,
     fail_on_partial_discovery: bool = False,
+    refuse_unusable_state_dir: bool = False,
     **attrs: Any,
 ) -> Callable[[Callable[..., Any]], click.Command]:
     """Create a Click command with Pivot error handling and optional auto-discovery.
@@ -94,6 +89,10 @@ def pivot_command(
             don't need the registry (e.g., init, schema).
         allow_all: If True, add --all flag for multi-pipeline discovery.
         fail_on_partial_discovery: Exit 1 after the command if --all skipped a failed load.
+        refuse_unusable_state_dir: Refuse before discovery where the run refuses on its state
+            directory (``state_dir.start_refusal``), in that one error line, before the load's
+            warning that the path cannot be used. Set it on each command that runs the
+            pipeline or predicts or decides its run, its dry runs and ``--explain`` included.
         **attrs: Additional arguments passed to click.command()
 
     Returns:
@@ -114,7 +113,7 @@ def pivot_command(
 
             _t_total = metrics.start()
             try:
-                if cmd.name in RUN_DECISION_COMMANDS:
+                if refuse_unusable_state_dir:
                     _refuse_where_the_run_refuses()
                 # Check if Pipeline is already in context (e.g., when invoking subcommand)
                 if (auto_discover or use_all) and not _has_pipeline_in_context():

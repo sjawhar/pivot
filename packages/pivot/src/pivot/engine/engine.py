@@ -305,19 +305,34 @@ class _RunScope:
         self.state_dbs.clear()
 
 
-def _prepare_one_at_a_time(
+# How often a settle waiting for ``Engine.fingerprinting`` looks at its run's stop flag
+_FINGERPRINTING_POLL_SECONDS = 0.1
+
+
+def _prepare_one_at_a_time(  # noqa: PLR0913 - the lock and the stop flag beside the stage's
     fingerprinting: threading.Lock,
     pipeline: registry.PipelineLike,
     stage_info: RegistryStageInfo,
     *,
     overrides: parameters.ParamsOverrides,
     project_root: pathlib.Path,
+    stop: threading.Event,
 ) -> decision_inputs.Prepared:
-    """``decision_inputs.prepare``, holding ``fingerprinting`` (``Engine.fingerprinting``)."""
-    with fingerprinting:
+    """``decision_inputs.prepare``, holding ``fingerprinting`` (``Engine.fingerprinting``). A
+    wait for it ends with ``exceptions.RunStopped`` once ``stop``, the run's, is set, as a
+    settle's waits for an artifact lock and the naming lock end; a free lock is taken while it
+    is set."""
+    while not fingerprinting.acquire(timeout=_FINGERPRINTING_POLL_SECONDS):
+        if stop.is_set():
+            raise exceptions.RunStopped(
+                f"stopped while waiting to fingerprint stage {stage_info['name']}"
+            )
+    try:
         return decision_inputs.prepare(
             pipeline, stage_info, overrides=overrides, project_root=project_root
         )
+    finally:
+        fingerprinting.release()
 
 
 def _fingerprint_one_at_a_time(
@@ -1273,9 +1288,10 @@ class Engine:
     @property
     def fingerprinting(self) -> threading.Lock:
         """The lock held by each thread that fingerprints this engine's stages beside the event
-        loop: a run's settle (``_prepare_one_at_a_time``), the watched startup snapshot
-        (``_fingerprint_watched_stages``), and the RPC ``explain``'s walk and ``commit``
-        (``engine.stage_queries``, ``agent_rpc``), which can run at once with a run's settles.
+        loop: a run's settle (``_prepare_one_at_a_time``, whose wait ends when the run stops),
+        the watched startup snapshot (``_fingerprint_watched_stages``), and the RPC
+        ``explain``'s walk and ``commit`` (``engine.stage_queries``, ``agent_rpc``) around each
+        fingerprint alone, which can run at once with a run's settles.
         The walk fingerprints on a copy of the registry that shares every stage's entry
         (``registry.StageRegistry.copy``), and ``StageRegistry.ensure_fingerprint`` writes an
         entry's manifest and its source evidence as separate keys once each is computed, so two
@@ -2912,6 +2928,7 @@ class Engine:
                         stage_info,
                         overrides=scope.overrides,
                         project_root=scope.project_root,
+                        stop=self._settle_stop,
                     ),
                     run_id=scope.run_id,
                     force=scope.force,

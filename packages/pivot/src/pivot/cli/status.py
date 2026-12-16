@@ -171,7 +171,9 @@ def explained(
     )
 
 
-@cli_decorators.pivot_command(allow_all=True, fail_on_partial_discovery=True)
+@cli_decorators.pivot_command(
+    allow_all=True, fail_on_partial_discovery=True, refuse_unusable_state_dir=True
+)
 @click.argument("stages", nargs=-1, shell_complete=completion.complete_stages)
 @click.option("--verbose", "-v", is_flag=True, help="Show all stages, not just stale")
 @click.option(

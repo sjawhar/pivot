@@ -451,7 +451,7 @@ def _unusable_target(
     return default if resolution.fallback else resolution.path
 
 
-def start_refusal(root: pathlib.Path) -> exceptions.StateDirTargetError | OSError | None:
+def start_refusal(root: pathlib.Path) -> exceptions.ConfigError | OSError | None:
     """Why a run of ``root``'s pipelines refuses before any stage on its state directory, or
     None: the one check that the run, each prediction of it, ``pivot status``, ``pivot verify``,
     ``pivot commit`` and ``stage_decisions`` make first. It writes nothing and opens nothing.
@@ -463,12 +463,16 @@ def start_refusal(root: pathlib.Path) -> exceptions.StateDirTargetError | OSErro
     refuses: for a path the record keeps although it cannot be used, with the record's
     ``StateDirTargetError``, which names ``core.state_dir`` and why; else with that problem.
     None where a database is there, or can be made, as in a directory that lost its write
-    permission but keeps a database, and where the config cannot be read, which fails each
-    command where it reads it: whether this user can write a database that is there is the
-    start's state-database step's (``engine.start.open_state_database``). Decided once per
-    record.
+    permission but keeps a database: whether this user can write a database that is there is
+    the start's state-database step's (``engine.start.open_state_database``). Where
+    ``.pivot/config.yaml`` cannot be opened or read, the run fails on it before any stage, so
+    this refuses with that error (``exceptions.ConfigReadError``); a config that is read but
+    holds a value that cannot be used gives None, and fails each command where it reads it.
+    Decided once per record.
     """
     resolution = resolution_for(root)
+    if isinstance(resolution, exceptions.ConfigReadError):
+        return copy.copy(resolution)
     if isinstance(resolution, UnicodeDecodeError) or (
         isinstance(resolution, exceptions.ConfigError)
         and not isinstance(

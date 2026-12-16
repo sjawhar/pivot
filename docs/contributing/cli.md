@@ -29,6 +29,11 @@ Set `fail_on_partial_discovery=True` for commands that must exit 1 after
 processing the valid pipelines if initial `--all` discovery skips a failed load.
 `list`, `status`, `run`, and `repro` use this option.
 
+Set `refuse_unusable_state_dir=True` on a command that runs the pipeline or predicts or decides
+its run: before discovery it refuses where the run refuses on its state directory
+(`state_dir.start_refusal`), with the run's one error line. `repro`, `run`, `status`, `verify` and
+`commit` set it.
+
 ```python
 from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers

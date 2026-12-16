@@ -47,6 +47,7 @@ from pivot.compose import Pipeline, stage
 from pivot.engine import engine as engine_mod
 from pivot.engine import graph as engine_graph
 from pivot.engine import worker_pool as worker_pool_mod
+from pivot.engine.agent_rpc import AgentRpcHandler
 from pivot.engine.engine import Engine
 from pivot.engine.sinks import ResultCollectorSink
 from pivot.engine.sources import FilesystemSource, OneShotSource
@@ -77,8 +78,10 @@ if TYPE_CHECKING:
     from anyio.streams.memory import MemoryObjectSendStream
     from pytest_mock import MockerFixture
 
+    from pivot import explain as explain_mod
     from pivot.registry import RegistryStageInfo
     from pivot.remote import run_cache
+    from pivot.types import StageExplanation
 
 
 @stage
@@ -297,7 +300,8 @@ async def test_wrapper_refusals_do_not_cross_submissions(
                 engine, pool, monkeypatch, tmp_path, on_error=OnError.KEEP_GOING, max_workers=3
             )
 
-    expected = {refused: _LOCK_REFUSAL, unrelated: f"Unexpected PicklingError: {_FEEDER_ERROR}"}
+    feeder_reason = decision_inputs.failed_reason(pickle.PicklingError(_FEEDER_ERROR))
+    expected = {refused: _LOCK_REFUSAL, unrelated: feeder_reason}
     assert {name: results[name]["reason"] for name in expected} == expected, (
         "only the matching failed submission should receive the refusal"
     )
@@ -311,7 +315,7 @@ async def test_wrapper_refusals_do_not_cross_submissions(
     ) == sorted(
         [
             f"Stage {refused} failed: {_LOCK_REFUSAL}",
-            f"Stage {unrelated} failed: Unexpected PicklingError: {_FEEDER_ERROR}",
+            f"Stage {unrelated} failed: {feeder_reason}",
         ]
     ), "the one-line errors should select the refusal only for its own stage"
     assert feeder.failures == {
@@ -344,17 +348,16 @@ async def test_unrelated_errors_keep_their_original_reason(
                 engine, pool, monkeypatch, tmp_path, on_error=OnError.KEEP_GOING, max_workers=3
             )
 
+    body_reason = decision_inputs.failed_reason(RuntimeError("worker body failed"))
+    feeder_reason = decision_inputs.failed_reason(pickle.PicklingError(_FEEDER_ERROR))
     assert {name: results[name]["reason"] for name in (refused, unrelated)} == {
-        refused: "Unexpected RuntimeError: worker body failed",
-        unrelated: f"Unexpected PicklingError: {_FEEDER_ERROR}",
+        refused: body_reason,
+        unrelated: feeder_reason,
     }, "neither a non-pickling error nor a pickle without a refusal should be replaced"
     assert sorted(
         record.getMessage() for record in caplog.records if record.levelno == logging.ERROR
     ) == sorted(
-        [
-            f"Stage {refused} failed: Unexpected RuntimeError: worker body failed",
-            f"Stage {unrelated} failed: Unexpected PicklingError: {_FEEDER_ERROR}",
-        ]
+        [f"Stage {refused} failed: {body_reason}", f"Stage {unrelated} failed: {feeder_reason}"]
     ), "unrelated failures should keep their existing display text"
     assert feeder.calls[refused].refusal == _LOCK_REFUSAL, (
         "the non-pickling exception should win even beside a real recorded refusal"
@@ -2845,6 +2848,42 @@ class _HelperHeldSettle:
 
 
 @final
+class _HelperHeldHash:
+    """Stands for ``decision_inputs.Observer.dependency_hashes``: once ``armed`` is set, its
+    first call sets ``walking`` and waits for ``release``; every call hashes as ``real``
+    hashes."""
+
+    def __init__(self, real: Callable[..., explain_mod.DependencyHashes]) -> None:
+        self.real = real
+        self.armed = threading.Event()
+        self.walking = threading.Event()
+        self.release = threading.Event()
+        self._lock = threading.Lock()
+        self._held = False
+
+    def __get__(
+        self, observer: decision_inputs.Observer, owner: type | None = None
+    ) -> Callable[..., explain_mod.DependencyHashes]:
+        return functools.partial(self.hash, observer)
+
+    def hash(
+        self,
+        observer: decision_inputs.Observer,
+        stage: skip.DecisionStage,
+        lock_data: LockData | None,
+        *,
+        waiting: bool,
+    ) -> explain_mod.DependencyHashes:
+        with self._lock:
+            hold = self.armed.is_set() and not self._held
+            self._held = self._held or hold
+        if hold:
+            self.walking.set()
+            assert self.release.wait(30), "the test let the hash go on"
+        return self.real(observer, stage, lock_data, waiting=waiting)
+
+
+@final
 class _HelperUnpolledAnyio:
     """Stands for ``anyio`` in ``pivot.engine.engine``: the main loop's 0.1 s poll for settle
     progress (``Engine._wait_for_progress`` with no future in flight) has no deadline, so only a
@@ -3235,6 +3274,154 @@ async def test_a_run_cancelled_while_a_settle_waits_for_its_lock_stops_at_once(
         and "outcome" not in results[_HELPER_FIRST]
     ), results
     assert _helper_write_free(tmp_path, first_key), "an artifact lock on first's output is held"
+
+
+def _helper_release_once(fingerprinting: threading.Lock, released: threading.Event) -> None:
+    """Let ``fingerprinting`` go, unless ``released`` says it was let go already."""
+    if not released.is_set():
+        released.set()
+        fingerprinting.release()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "cancel",
+    [
+        pytest.param(_helper_cancel_the_task, id="task-cancelled"),
+        pytest.param(_helper_request_a_cancel, id="cancel-requested"),
+    ],
+)
+async def test_a_run_cancelled_while_a_settle_waits_to_fingerprint_stops_at_once(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel: Callable[[Engine, anyio.CancelScope], Awaitable[None]],
+) -> None:
+    """Another thread of the session holds the engine's fingerprinting lock
+    (``Engine.fingerprinting``) for 30 s, as an RPC ``explain`` or ``commit`` holds it while it
+    fingerprints a stage, so first's settle waits for it. The run is cancelled then. Its settle
+    stops waiting (``exceptions.RunStopped``), so the run ends within 5 s of the cancel, not when
+    the lock is let go, and first ends with no decision.
+    In-process: a serve session awaits the explain thread on shutdown, so a process stopped by
+    Ctrl-C ends only when that thread does, whether or not the settle's wait ends."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
+    pool = _HelperRunPool()
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+    entered = threading.Event()
+    let_go = threading.Event()
+    let_go.set()
+    settles = _HelperReturnedSettles(
+        _HelperHeldSettle(settle.settle_stage, _HELPER_FIRST, entered, let_go)
+    )
+    monkeypatch.setattr(settle, "settle_stage", settles)
+    results = dict[str, executor_core.ExecutionSummary]()
+    cancelled_at = list[float]()
+    ended_at = list[float]()
+    async with Engine(pipeline=pipeline) as engine:
+        fingerprinting = engine.fingerprinting
+        assert fingerprinting.acquire(blocking=False), "nothing fingerprints before the run"
+        released = threading.Event()
+        late_release = threading.Timer(
+            30, functools.partial(_helper_release_once, fingerprinting, released)
+        )
+        late_release.daemon = True
+        try:
+            late_release.start()
+            engine._run_state = engine_mod._RunState.RUNNING
+            events = _HelperEvents(engine)
+            run = anyio.CancelScope()
+
+            async def _cancel_once_first_waits() -> None:
+                assert await anyio.to_thread.run_sync(entered.wait, 10), "first's settle began"
+                # From its entry the settle goes straight to the wait for the lock
+                await anyio.sleep(0.5)
+                cancelled_at.append(time.monotonic())
+                await cancel(engine, run)
+
+            with anyio.fail_after(60):
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(events.capture)
+                    tg.start_soon(_cancel_once_first_waits)
+                    with run:
+                        results = await _helper_orchestrate(engine, tmp_path)
+                    ended_at.append(time.monotonic())
+                    await events.close()
+            decided = set(settles.decided)
+        finally:
+            late_release.cancel()
+            late_release.join()
+            _helper_release_once(fingerprinting, released)
+
+    stopped_in = ended_at[0] - cancelled_at[0]
+    assert stopped_in < 5, f"the run ended {stopped_in:.1f} s after its cancel"
+    assert _HELPER_FIRST not in decided, "first was decided after its run stopped"
+    assert _HELPER_FIRST not in results or (
+        _helper_statuses(results)[_HELPER_FIRST] == (StageStatus.CANCELLED, "cancelled")
+        and "outcome" not in results[_HELPER_FIRST]
+    ), results
+
+
+@pytest.mark.anyio
+async def test_a_settle_fingerprints_while_an_rpc_explain_hashes(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Once other ran, an RPC ``explain`` of other walks in a worker thread, and its walk is held
+    in other's dependency hash (``decision_inputs.Observer.dependency_hashes``) while first's
+    settle starts. The walk holds the engine's fingerprinting lock (``Engine.fingerprinting``)
+    around its fingerprints alone, so first's settle fingerprints, decides and runs while the
+    walk is held, and the explanation is given once the walk goes on."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
+    pool = _HelperRunPool()
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+    entered = threading.Event()
+    let_go = threading.Event()
+    monkeypatch.setattr(
+        settle,
+        "settle_stage",
+        _HelperHeldSettle(settle.settle_stage, _HELPER_FIRST, entered, let_go),
+    )
+    held = _HelperHeldHash(decision_inputs.Observer.dependency_hashes)
+    monkeypatch.setattr(decision_inputs.Observer, "dependency_hashes", held)
+    answers = list[object]()
+    ran_while_walking = list[bool]()
+    results = dict[str, executor_core.ExecutionSummary]()
+    async with Engine(pipeline=pipeline) as engine:
+        events = _HelperEvents(engine)
+        handler = AgentRpcHandler(engine=engine)
+
+        def _first_ran() -> bool:
+            return (_HELPER_FIRST, StageStatus.RAN) in events.completed()
+
+        async def _explain() -> None:
+            answers.append(await handler.handle_query("explain", {"stage": _HELPER_OTHER}))
+
+        async def _explain_while_first_settles() -> None:
+            await events.wait_for(lambda: (_HELPER_OTHER, StageStatus.RAN) in events.completed())
+            assert await anyio.to_thread.run_sync(entered.wait, 10), "first's settle began"
+            held.armed.set()
+            try:
+                async with anyio.create_task_group() as explaining:
+                    explaining.start_soon(_explain)
+                    walking = await anyio.to_thread.run_sync(held.walking.wait, 10)
+                    let_go.set()
+                    with anyio.move_on_after(10):
+                        await events.wait_for(_first_ran)
+                    ran_while_walking.append(walking and _first_ran())
+                    held.release.set()
+            finally:
+                let_go.set()
+                held.release.set()
+
+        with anyio.fail_after(60):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                tg.start_soon(_explain_while_first_settles)
+                results = await _helper_orchestrate(engine, tmp_path)
+                await events.close()
+
+    assert ran_while_walking == [True], "first's settle waited for the explain's walk"
+    assert _helper_statuses(results)[_HELPER_FIRST][0] == StageStatus.RAN, results
+    (answer,) = answers
+    assert cast("StageExplanation", answer)["stage_name"] == _HELPER_OTHER, answer
 
 
 @pytest.mark.anyio

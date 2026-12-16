@@ -84,15 +84,24 @@ def _helper_build(cut: dict[str, int]) -> dict[str, int]:
 _diff_expected: DataDiffResult | None = None
 
 
-def _helper_commit_stages_train_eval(_pipeline: object) -> tuple[list[str], list[str]]:
+def _helper_commit_stages_train_eval(
+    _pipeline: object, *, fingerprinting: object
+) -> tuple[list[str], list[str]]:
+    del fingerprinting
     return (["train", "eval"], ["broken_stage"])
 
 
-def _helper_commit_stages_empty(_pipeline: object) -> tuple[list[str], list[str]]:
+def _helper_commit_stages_empty(
+    _pipeline: object, *, fingerprinting: object
+) -> tuple[list[str], list[str]]:
+    del fingerprinting
     return (list[str](), list[str]())
 
 
-def _helper_commit_stages_stage_a(_pipeline: object) -> tuple[list[str], list[str]]:
+def _helper_commit_stages_stage_a(
+    _pipeline: object, *, fingerprinting: object
+) -> tuple[list[str], list[str]]:
+    del fingerprinting
     return (["stage_a"], [])
 
 
@@ -1445,7 +1454,10 @@ def test_a_run_waits_for_an_rpc_commit_reading_the_stages(
     # Each registry change the run makes, and whether the commit was still reading
     changes = list[tuple[str, bool]]()
 
-    def _commit_stages(committing: PipelineLike) -> tuple[list[str], list[str]]:
+    def _commit_stages(
+        committing: PipelineLike, *, fingerprinting: object
+    ) -> tuple[list[str], list[str]]:
+        del fingerprinting
         names = committing.list_stages()
         reading.set()
         release.wait(timeout=30)
@@ -2648,7 +2660,8 @@ async def test_rpc_commit_propagates_error(
     it gets its reply."""
     socket_path = tmp_path / "agent.sock"
 
-    def _raise(_pipeline: object) -> tuple[list[str], list[str]]:
+    def _raise(_pipeline: object, *, fingerprinting: object) -> tuple[list[str], list[str]]:
+        del fingerprinting
         raise RuntimeError("No pipeline loaded")
 
     monkeypatch.setattr(
@@ -2693,7 +2706,8 @@ async def test_rpc_query_pivot_error_gets_an_error_reply(
 
     socket_path = tmp_path / "agent.sock"
 
-    def _raise(_pipeline: object) -> tuple[list[str], list[str]]:
+    def _raise(_pipeline: object, *, fingerprinting: object) -> tuple[list[str], list[str]]:
+        del fingerprinting
         raise exceptions.PivotError("Stage 'test/s': fingerprinting failed: captures 'X'")
 
     monkeypatch.setattr("pivot.executor.commit.commit_stages", _raise)

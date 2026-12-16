@@ -565,7 +565,7 @@ def _output_json(passed: bool, results: list[StageVerifyInfo]) -> None:
     click.echo(display.to_json(output, indent=2))
 
 
-@cli_decorators.pivot_command(allow_all=True)
+@cli_decorators.pivot_command(allow_all=True, refuse_unusable_state_dir=True)
 @click.argument("stages", nargs=-1, shell_complete=completion.complete_stages)
 @click.option("--allow-missing", is_flag=True, help="Allow missing local files if on remote")
 @click.option("--json", "output_json", is_flag=True, help="Output as JSON")

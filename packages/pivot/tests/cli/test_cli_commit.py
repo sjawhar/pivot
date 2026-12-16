@@ -1688,6 +1688,46 @@ def test_commit_fails_only_the_stage_whose_lock_cannot_be_read(
         assert _helper_lock_bytes(root, "note") is not None
 
 
+def _helper_errors(stderr: str) -> list[str]:
+    return [line for line in stderr.splitlines() if line.startswith("Error: ")]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes through any file mode")
+@pytest.mark.parametrize(
+    "args",
+    [pytest.param(["commit"], id="bare"), pytest.param(["commit", "demo/script"], id="named")],
+)
+def test_commit_refuses_with_the_runs_line_where_the_state_database_cannot_be_written(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, args: list[str]
+) -> None:
+    """Both stages committed, then their input changed, and the state database's data file made
+    read-only, as in a replica copied from another user: `pivot repro` refuses before any stage
+    in one line, and `pivot commit`, bare or naming a stage, refuses with that line before it
+    records any stage."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_suffixed_outputs(root)
+        first = runner.invoke(cli.cli, ["commit"])
+        assert first.exit_code == 0, first.output
+        (root / "data" / "raw" / "input.txt").write_text("echo bye\n")
+        locks = {stage: _helper_lock_bytes(root, stage) for stage in ("script", "note")}
+        data = root / ".pivot" / "state.lmdb" / "data.mdb"
+        data.chmod(0o444)
+        try:
+            ran = runner.invoke(cli.cli, ["repro"])
+            committed = runner.invoke(cli.cli, args)
+        finally:
+            data.chmod(0o644)
+
+        refused = _helper_errors(ran.stderr)
+        assert (ran.exit_code, len(refused)) == (1, 1), ran.output
+        assert "this user cannot open the state database to write" in refused[0], ran.output
+        assert (committed.exit_code, _helper_errors(committed.stderr)) == (1, refused), (
+            committed.output
+        )
+        assert _helper_reported(committed.output) == {}, committed.output
+        assert {stage: _helper_lock_bytes(root, stage) for stage in locks} == locks
+
+
 _GROW_PIPELINE = """\
 from typing import Annotated
 

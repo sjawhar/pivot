@@ -579,7 +579,8 @@ class _HeldMethod:
         self.entered.set()
         assert self.release.wait(8), "test did not release the real request's worker thread"
 
-    def commit(self, _pipeline: object) -> tuple[list[str], list[str]]:
+    def commit(self, _pipeline: object, *, fingerprinting: object) -> tuple[list[str], list[str]]:
+        del fingerprinting
         self.hold()
         return [], []
 
@@ -602,7 +603,12 @@ class _HeldMethod:
         )
 
     def explain(
-        self, _pipeline: object, stage: str, _template: object, _remote: object
+        self,
+        _fingerprinting: object,
+        _pipeline: object,
+        stage: str,
+        _template: object,
+        _remote: object,
     ) -> types.StageExplanation:
         self.hold()
         return types.StageExplanation(

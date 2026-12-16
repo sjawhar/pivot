@@ -569,6 +569,11 @@ pivot commit [STAGES...] [OPTIONS]
 
 Without arguments, commits all stale stages. With stage names, unconditionally commits those stages. Without arguments, a mapped stage whose producer is current but which cannot expand (its producer's lock or listing cannot be read or looked up) fails with the reason, and the command exits 1.
 
+Before it records any stage, `pivot commit` refuses where `pivot repro` refuses before any stage
+on its state directory, with the same one error line: a state directory or state database that
+cannot be made, a `.pivot/config.yaml` that cannot be read, and an existing state database this
+user cannot write (a read-only copy of another user's project, for example).
+
 A `.pvt` file inside an output is the stage's only when the stage's lock lists it there, or
 Pivot recorded it there before writing it (a `pivot repro` run, `--no-commit` included, or
 `pivot get` of the stage) and it is unchanged since. `pivot commit` refuses, naming it, any

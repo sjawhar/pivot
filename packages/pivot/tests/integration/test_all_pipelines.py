@@ -1951,6 +1951,22 @@ _LEAVE_OUT_ALLOW_MISSING = (
     + "with a missing input"
 )
 
+# A stage that reads a module-level dict, which no fingerprint records: a run's start refuses it
+_UNFINGERPRINTABLE_PIPELINE = """\
+from pivot.compose import Pipeline, stage
+
+_SETTINGS = {"scale": 2}
+
+
+@stage
+def scaled() -> str:
+    return str(_SETTINGS["scale"])
+
+
+with Pipeline("refused") as pipeline:
+    scaled()
+"""
+
 
 @pytest.mark.parametrize(
     ("flags", "refusal"),
@@ -1960,14 +1976,28 @@ _LEAVE_OUT_ALLOW_MISSING = (
         pytest.param([], "--allow-missing can only be used with --dry-run or --explain", id="run"),
     ],
 )
+@pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param({}, id="start-passes"),
+        pytest.param({"refused": _UNFINGERPRINTABLE_PIPELINE}, id="start-refuses"),
+    ],
+)
 def test_repro_all_dry_run_keep_going_refuses_allow_missing(
-    runner: CliRunner, tmp_path: pathlib.Path, flags: list[str], refusal: str
+    runner: CliRunner,
+    tmp_path: pathlib.Path,
+    flags: list[str],
+    refusal: str,
+    extra: dict[str, str],
 ) -> None:
-    """R5, D8: --allow-missing with --all --keep-going is a usage error before anything runs:
-    the dry run and --explain refuse it in the mode their start takes, leave-out mode, and the
-    run refuses --allow-missing itself."""
+    """R5, D8: --allow-missing with --all --keep-going is a usage error before anything runs,
+    also where the run's start would refuse (``extra``, a stage it cannot fingerprint): the dry
+    run and --explain refuse it in the mode their start takes, leave-out mode, before that
+    start, and the run refuses --allow-missing itself."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         _helper_reader_project(cwd)
+        for name, code in extra.items():
+            helpers.write_pipeline(cwd, name, code)
 
         result = runner.invoke(
             cli.cli, ["repro", "--all", "--keep-going", "--allow-missing", *flags]

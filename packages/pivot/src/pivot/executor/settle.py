@@ -154,6 +154,7 @@ def settle_stage(  # noqa: PLR0913 - the run's shared state each settle reads be
                 state_dir=request.state_dir,
                 project_root=request.project_root,
                 force=request.force,
+                writes=True,
             ),
             store=store,
             cache_dir=cache_dir,
@@ -279,8 +280,14 @@ class _Settle:
         """The stage's state database to read, opened once (``decision_inputs.StateDBs``)."""
         return self.read_dbs.get(self.state_dir)
 
+    def _reader(self, known: list[FileHashEntry]) -> state.StateDB | None:
+        """``_state_db``, matching ``known``'s file hashes first
+        (``state.StateDB.with_known_file_hashes``)."""
+        state_db = self._state_db()
+        return None if state_db is None else state_db.with_known_file_hashes(known)
+
     def settle(self, on_lock_status: artifact_lock.StatusCallback | None) -> Settled:
-        self.step.make_state_dir(writes=True)
+        self.step.make_state_dir()
         self.prepared = self.request.prepare()
         stage = self.prepared.stage
         if self.remote is not None and self.store.cache_dir is not None:
@@ -296,10 +303,9 @@ class _Settle:
             self.step.tell(params)
             return self._settled(params, self._result(params, StageStatus.FAILED, DeferredWrites()))
         with self._locked(artifact_lock.LockMode.READ, on_lock_status):
-            state_db = self._state_db()
-            decided = self._decide(state_db, produced, unreadable, read_remote=False)
+            decided = self._decide(self._state_db, produced, unreadable, read_remote=False)
             if decided.decision.outcome in ("skip", "cannot_run"):
-                result = self._apply(decided, state_db)
+                result = self._apply(decided)
                 assert result is not None, "a skip or a refusal always applies"
                 return self._settled(decided.decision, result, decided=decided)
         known = self._kept([], decided.file_hash_entries)
@@ -309,10 +315,10 @@ class _Settle:
             # The first decision under WRITE, and one more when what the first found to apply was
             # gone when it applied it (a row a prune removed, a remote row the restore cannot use)
             for _ in range(2):
-                state_db = self._state_db()
-                reader = None if state_db is None else state_db.with_known_file_hashes(known)
-                decided = self._decide(reader, produced, unreadable, read_remote=True)
-                result = None if decided.decision.outcome == "run" else self._apply(decided, reader)
+                decided = self._decide(
+                    functools.partial(self._reader, known), produced, unreadable, read_remote=True
+                )
+                result = None if decided.decision.outcome == "run" else self._apply(decided)
                 if result is not None:
                     return self._settled(
                         decided.decision, result, file_hash_entries=known, decided=decided
@@ -364,29 +370,29 @@ class _Settle:
 
     def _decide(
         self,
-        state_db: state.StateDB | None,
+        open_db: Callable[[], state.StateDB | None],
         produced: dict[ArtifactIdentity, HashInfo],
         unreadable: dict[ArtifactIdentity, str],
         *,
         read_remote: bool,
     ) -> decision_inputs.Decided:
-        """Decide the stage through its step on a fresh read of its lock, dependencies taking
-        ``produced``'s hashes, then the disk's through the file-hash cache; with
-        ``read_remote``, a key with no local row reads the remote's row (``_RemoteRows``)."""
+        """Decide the stage through its step on a fresh read of its lock, through the database
+        ``open_db`` opens, dependencies taking ``produced``'s hashes, then the disk's through the
+        file-hash cache; with ``read_remote``, a key with no local row reads the remote's row
+        (``_RemoteRows``)."""
         return self.step.decide(
             self.stage,
-            state_db,
+            open_db,
             known=produced,
             unreadable_listings=unreadable,
             remote=self.rows.row if read_remote and self.rows is not None else None,
         )
 
-    def _apply(
-        self, decided: decision_inputs.Decided, state_db: state.StateDB | None
-    ) -> StageResult | None:
-        """The result of doing what ``decided`` says; None when what it found to restore was gone
-        when the restore read it again."""
+    def _apply(self, decided: decision_inputs.Decided) -> StageResult | None:
+        """The result of doing what ``decided`` says, through the database it read; None when
+        what it found to restore was gone when the restore read it again."""
         decision = decided.decision
+        state_db = decided.state_db
         match decision.outcome:
             case "skip":
                 self._record_membership(decided, state_db)
@@ -425,12 +431,21 @@ class _Settle:
             listing_lock=None if "older_format" in lock_data else decided.stage_lock,
             file_hash_entries=entries,
             claims=self._claims(decided, state_db),
+            register=self._register,
         )
         if not restored:
             return None
         self._record_membership(decided, state_db)
         return self._result(
             decided.decision, StageStatus.CACHED, DeferredWrites(file_hash_entries=entries)
+        )
+
+    def _register(self) -> None:
+        """Register the project in the cache a restore links objects from, before it links them
+        outside a naming unit: the run's start registers the project in its configured cache,
+        and a restore can read another (``cache_dir``, as the engine resolved it)."""
+        naming.register_use(
+            self.cache_dir, self.request.project_root, self.project_state_dir, stop=self.stop
         )
 
     def _restore_row(

@@ -11,14 +11,14 @@ failed (``Engine.expansion_keys``, ``Engine.expansion_failure``).
 
 ``explain`` decides as ``pivot status`` decides, through the walk of the plan that refuses nothing
 (``status.walk_decisions``), in a worker thread while run starts and expansions wait
-(``Engine.reading_registry``) and holding the lock a run's settles fingerprint under
-(``Engine.fingerprinting``), on a copy of the registry that other readers never see
-(``compose.Pipeline.expansion_copy``). It names each template and instance, expanded or not,
-what ``pivot.api.stage_decisions`` names it, never from the latest run's expansion or its
-record: it explains an expanded template by its instances, or names it cannot run while the
-walk's expansion refuses it, or waits for what that expansion says it waits for, or refuses an
-instance that expansion does not add as ``stage_decisions`` refuses it. An expanded template's
-summary of its instances carries no outcome of its own.
+(``Engine.reading_registry``), holding the lock a run's settles fingerprint under
+(``Engine.fingerprinting``) around each fingerprint alone, on a copy of the registry that other
+readers never see (``compose.Pipeline.expansion_copy``). It names each template and instance,
+expanded or not, what ``pivot.api.stage_decisions`` names it, never from the latest run's
+expansion or its record: it explains an expanded template by its instances, or names it cannot
+run while the walk's expansion refuses it, or waits for what that expansion says it waits for,
+or refuses an instance that expansion does not add as ``stage_decisions`` refuses it. An
+expanded template's summary of its instances carries no outcome of its own.
 """
 
 from __future__ import annotations
@@ -118,18 +118,24 @@ def _decided_explanation(
     """``stage``'s explanation from the walk of ``pipeline``, a copy no other reader sees, with
     ``remote``'s rows: a stage's or an instance's, as decided; an expanded template's, by its
     instances; else the outcome and reason ``status.template_decision`` gives ``template``. The
-    walk holds ``fingerprinting`` (``Engine.fingerprinting``): the copy shares each stage's entry
-    with the registry whose stages a run's settles fingerprint.
+    walk holds ``fingerprinting`` (``Engine.fingerprinting``) around each fingerprint: the copy
+    shares each stage's entry with the registry whose stages a run's settles fingerprint. It
+    holds it no longer, so a settle never waits on the walk's hashing or row reads.
     """
     # The walk's module imports the remote clients, which the engine's own import never needs:
     # a project module that shadows one of their imports fails only the command that reads one
     from pivot import status as status_mod
 
     try:
-        with fingerprinting:
-            _, walked = status_mod.walk_decisions(
-                pipeline, [stage], [stage], remote, single_stage=False, force=False
-            )
+        _, walked = status_mod.walk_decisions(
+            pipeline,
+            [stage],
+            [stage],
+            remote,
+            single_stage=False,
+            force=False,
+            fingerprinting=fingerprinting,
+        )
     except exceptions.StageNotFoundError as unknown:
         raise ValueError(unknown.format_user_message()) from None
     if template is not None and template not in walked.mapped["expanded"]:

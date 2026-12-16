@@ -325,7 +325,9 @@ def _validate_stages_required(stages_list: list[str] | None) -> list[str]:
     return stages_list
 
 
-@cli_decorators.pivot_command(allow_all=True, fail_on_partial_discovery=True)
+@cli_decorators.pivot_command(
+    allow_all=True, fail_on_partial_discovery=True, refuse_unusable_state_dir=True
+)
 @click.argument("stages", nargs=-1, shell_complete=completion.complete_stages)
 @click.option(
     "--force",

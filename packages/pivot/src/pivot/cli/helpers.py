@@ -310,6 +310,7 @@ def predicted_start(  # noqa: PLR0913 - the run's options, each as the run takes
 
     Raises:
         PivotError: The run's refusal before any stage.
+        OSError: The state-directory check's refusal (``state_dir.start_refusal``).
     """
     from pivot import config
     from pivot.engine import start
@@ -336,7 +337,9 @@ def predicted_start(  # noqa: PLR0913 - the run's options, each as the run takes
         )
     except start.StartInvalid as invalid:
         shown = invalid.__cause__
-        assert isinstance(shown, exceptions.PivotError), "a session's start check chains its error"
+        assert isinstance(shown, exceptions.PivotError | OSError), (
+            "a session's start check chains its error"
+        )
         raise shown from None
 
 
@@ -345,13 +348,12 @@ def run_removing_stages(targets: list[str] | None) -> list[str]:
     them, by the plan that run starts with (``predicted_start``) and that plan's walk
     (``status.walk_plan``), both made silently on a copy of the pipeline, so the instances the
     command's own walk added stay; none where that run refuses before any stage. A file that
-    cannot be read (``OSError``) counts as such a refusal where the start raises it, and where
-    the walk's expansion of a mapped stage raises it: the run raises it when it expands that
-    stage and ends there, though it may have removed the orphans of a mapped stage it expanded
-    first. An instance whose lock cannot be read raises nothing there: the run adds it, fails it
-    alone and still removes the orphans. ``pivot status`` asks only this, so it promises no
-    removal of an orphan the run never reaches, and it names each stage's outcome whatever the
-    run refuses."""
+    cannot be read (``OSError``) counts as such a refusal where the start raises it. The walk's
+    expansion of a mapped stage fails that stage with such an error, as the run's does
+    (``expansion.plan_reached``), so the stage loses no orphan. An instance whose lock cannot be
+    read raises nothing there: the run adds it, fails it alone and still removes the orphans.
+    ``pivot status`` asks only this, so it promises no removal of an orphan the run never
+    reaches, and it names each stage's outcome whatever the run refuses."""
     from pivot import compose
     from pivot import status as status_mod
     from pivot.types import OnError
@@ -383,10 +385,7 @@ def run_removing_stages(targets: list[str] | None) -> list[str]:
         )
     except (exceptions.PivotError, OSError):
         return []
-    try:
-        walked = status_mod.walk_plan(copy, started, None, force=False, writes=False, warn=False)
-    except OSError:
-        return []
+    walked = status_mod.walk_plan(copy, started, None, force=False, writes=False, warn=False)
     return removing_stages(walked.mapped, started.execution_order)
 
 

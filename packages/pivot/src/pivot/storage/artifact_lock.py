@@ -78,12 +78,14 @@ def lock_path(lock_dir: pathlib.Path, key: str) -> pathlib.Path:
 
 
 def acquire_problem(lock_dir: pathlib.Path, requests: list[LockRequest]) -> OSError | None:
-    """The error ``LocalFlockLockService(lock_dir).acquire_many(requests)`` meets, as reads tell,
+    """The error taking the artifact locks of ``requests`` in ``lock_dir`` meets, as reads tell,
     or None: making ``lock_dir`` (``config.make_dirs``), then opening each lock file in the order
-    it takes them, to read and write, made where none is, symlinks followed. A prediction takes
-    no lock: it raises this where its run would take them, so both end with the same error. A
-    FIFO opened to read and write does not wait; what only the attempt tells (a full disk, an I/O
-    error, a change between the read and the open) is the run's alone."""
+    it takes them, to read and write, made where none is, symlinks followed. The run's
+    ``LocalFlockLockService.acquire_many`` raises it before it makes or opens anything, and a
+    prediction, which takes no lock, raises it where its run would take them, so both end with
+    the same error from this one check. A FIFO opened to read and write does not wait; what only
+    the attempt tells (a full disk, an I/O error, a change between the read and the open) is the
+    run's alone."""
     if not os.path.isdir(lock_dir):
         if os.path.lexists(lock_dir):
             return _error(errno.EEXIST, lock_dir)
@@ -116,7 +118,12 @@ def _open_problem(path: pathlib.Path) -> OSError | None:
         return _error(errno.EISDIR, path)
     if stat.S_ISSOCK(mode):
         return _error(errno.ENXIO, path)
-    if state_dir_mod.on_read_only(path):
+    try:
+        read_only = state_dir_mod.on_read_only(path)
+    except OSError:
+        # A filesystem that gives no statfs: no read tells a read-only mount there
+        read_only = False
+    if read_only:
         return _error(errno.EROFS, path)
     return None if os.access(path, os.R_OK | os.W_OK) else _error(errno.EACCES, path)
 
@@ -163,7 +170,6 @@ class LocalFlockLockService:
     __slots__ = ("_lock_dir",)
 
     def __init__(self, lock_dir: pathlib.Path) -> None:
-        config.make_dirs(lock_dir)
         self._lock_dir = lock_dir
 
     def acquire_many(
@@ -174,10 +180,15 @@ class LocalFlockLockService:
     ) -> LockHandle:
         """Acquire locks for *requests*, returning a `LockHandle`.
 
-        Requests are normalized to the strongest mode per key (WRITE > READ)
-        and acquired in sorted key order to avoid deadlocks. A wait for a lock that is not free
-        ends with ``exceptions.RunStopped`` once ``stop`` is set, every lock taken let go.
+        First ``acquire_problem``'s error is raised, with no directory made and no lock file
+        opened. Requests are normalized to the strongest mode per key (WRITE > READ) and
+        acquired in sorted key order to avoid deadlocks. A wait for a lock that is not free ends
+        with ``exceptions.RunStopped`` once ``stop`` is set, every lock taken let go.
         """
+        problem = acquire_problem(self._lock_dir, requests)
+        if problem is not None:
+            raise problem
+        config.make_dirs(self._lock_dir)
         # Normalize: strongest mode per key
         key_to_mode = dict[str, LockMode]()
         for req in requests:

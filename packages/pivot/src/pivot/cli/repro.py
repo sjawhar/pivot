@@ -149,16 +149,27 @@ def _get_explanations(  # noqa: PLR0913 - the run's options, each shown as the r
 
     Raises:
         click.UsageError: ``allow_missing`` in leave-out mode, which would show a stage the run
-            leaves out as one that runs.
+            leaves out as one that runs: before the start, as any usage error comes before the
+            run's refusals, by the rule the start takes the mode by
+            (``engine.graph.is_leave_out_mode``).
     """
     from pivot.cli import status as status_cli
+    from pivot.engine import graph as engine_graph
 
+    all_pipelines = cli_decorators.get_all_pipelines_from_context()
+    if allow_missing and engine_graph.is_leave_out_mode(
+        all_pipelines=all_pipelines, on_error=on_error, watching=watching
+    ):
+        raise click.UsageError(
+            "--allow-missing cannot be used with --all --keep-going, which leaves out each stage "
+            + "with a missing input"
+        )
     started = cli_helpers.predicted_start(
         stages_list,
         single_stage=False,
         force=force,
         on_error=on_error,
-        all_pipelines=cli_decorators.get_all_pipelines_from_context(),
+        all_pipelines=all_pipelines,
         allow_uncached_incremental=allow_uncached_incremental,
         checkout_missing=checkout_missing,
         resource_capacity=resource_capacity,
@@ -166,11 +177,6 @@ def _get_explanations(  # noqa: PLR0913 - the run's options, each shown as the r
         allow_missing=allow_missing,
         no_commit=no_commit,
     )
-    if allow_missing and started.leave_out:
-        raise click.UsageError(
-            "--allow-missing cannot be used with --all --keep-going, which leaves out each stage "
-            + "with a missing input"
-        )
     return status_cli.explained(
         started, stages_list, force=force, allow_missing=allow_missing, remote=remote
     )
@@ -1007,7 +1013,9 @@ def _run_oneshot_mode(
     return results
 
 
-@cli_decorators.pivot_command(allow_all=True, fail_on_partial_discovery=True)
+@cli_decorators.pivot_command(
+    allow_all=True, fail_on_partial_discovery=True, refuse_unusable_state_dir=True
+)
 @click.argument("stages", nargs=-1, shell_complete=completion.complete_stages)
 @click.option("--dry-run", "-n", is_flag=True, help="Show what would run without executing")
 @click.option(

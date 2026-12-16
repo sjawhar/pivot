@@ -7,6 +7,7 @@ stages with --no-commit or making manual edits.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import logging
 import os
@@ -28,12 +29,14 @@ from pivot import (
 )
 from pivot import fingerprint as fingerprint_mod
 from pivot import state_dir as state_dir_mod
+from pivot.engine import start as start_mod
 from pivot.storage import cache, listing, lock, naming, stage_files
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import ArtifactTag, DeferredWrites, HashInfo, LockData
 
 if TYPE_CHECKING:
+    import threading
     from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
@@ -46,6 +49,7 @@ def commit_stages(
     *,
     stale_only: bool = False,
     warn_left_out_symlinks: bool = True,
+    fingerprinting: threading.Lock | None = None,
 ) -> tuple[list[str], list[str]]:
     """Commit current workspace state for stages.
 
@@ -64,6 +68,8 @@ def commit_stages(
             (``Pipeline.map``) this way once their producers are committed.
         warn_left_out_symlinks: Log the warning naming symlinks a directory output leaves
             out. A quiet command turns it off.
+        fingerprinting: Held around each stage's fingerprint alone, where given
+            (``engine.Engine.fingerprinting``).
 
     Returns:
         Tuple of (committed, failed) stage name lists.
@@ -72,7 +78,8 @@ def commit_stages(
     the pipeline resolved when it loaded (``state_dir.entry_invocation``), so its locks, its
     database writes and its fingerprints use the directory its stages' locks are in. Where a run
     refuses before any stage on that state directory, the commit refuses with the same error
-    before it records any stage (``state_dir.start_refusal``).
+    before it records any stage (``state_dir.start_refusal``), and so where this user cannot
+    write the state database there (``engine.start.open_state_database``).
     """
     with state_dir_mod.entry_invocation(pipeline.resolved_state_dirs):
         return _commit_stages(
@@ -81,6 +88,7 @@ def commit_stages(
             force,
             stale_only=stale_only or stage_names is None,
             warn_left_out_symlinks=warn_left_out_symlinks,
+            fingerprinting=fingerprinting,
         )
 
 
@@ -91,8 +99,11 @@ def _commit_stages(
     *,
     stale_only: bool,
     warn_left_out_symlinks: bool,
+    fingerprinting: threading.Lock | None,
 ) -> tuple[list[str], list[str]]:
     state_dir_mod.require_usable_state_dir(project.get_project_root())
+    default_state_dir = config.locate_state_dir()
+    start_mod.open_state_database(default_state_dir, writes=True)
     all_stage_names = pipeline.list_stages()
 
     # Resolve target stages
@@ -105,7 +116,6 @@ def _commit_stages(
     else:
         targets = all_stage_names
 
-    default_state_dir = config.locate_state_dir()
     project_root = project.get_project_root()
     store = store_mod.WorkspaceStore(
         project_root=project_root,
@@ -132,6 +142,7 @@ def _commit_stages(
                 state_dir=stage_state_dir,
                 project_root=project_root,
                 force=force,
+                writes=True,
             )
             checked = step.run(
                 functools.partial(
@@ -142,6 +153,7 @@ def _commit_stages(
                     overrides=overrides,
                     open_db=state_dbs.get,
                     stale_only=stale_only,
+                    fingerprinting=fingerprinting,
                 ),
                 _refused,
             )
@@ -581,6 +593,7 @@ def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
     overrides: parameters.ParamsOverrides,
     open_db: Callable[[pathlib.Path], state_mod.StateDB | None],
     stale_only: bool,
+    fingerprinting: threading.Lock | None,
 ) -> _Checked | str | None:
     """The stage the commit records, through its step (``decision_inputs.Step``): the reason it
     refuses it, for a failed stage; or None for a stage it leaves as it is.
@@ -590,10 +603,12 @@ def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
     and leaves a stage the decision skips or restores, unless a ``--no-commit`` run's record is
     left for it, which only the outputs' hashes can settle. A commit of named stages asks no
     decision: it refuses only what it cannot record (params that do not validate, a missing or
-    unreadable dependency)."""
-    prepared = decision_inputs.prepare(
-        pipeline, stage_info, overrides=overrides, project_root=step.project_root
-    )
+    unreadable dependency). ``fingerprinting``, where given, is held around the stage's
+    fingerprint alone (``commit_stages``)."""
+    with fingerprinting or contextlib.nullcontext():
+        prepared = decision_inputs.prepare(
+            pipeline, stage_info, overrides=overrides, project_root=step.project_root
+        )
     stage_db = open_db(step.state_dir)
     assert stage_db is not None, "a commit opens each state database to write"
     hashed_dirs = dict[str, listing.HashedDirectory]()
@@ -604,7 +619,7 @@ def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
     if stale_only:
         decided = step.decide(
             prepared.stage,
-            stage_db,
+            functools.partial(open_db, step.state_dir),
             known={types.identity_from_key(key): info for key, info in dep_hashes.items()},
         )
         decision = decided.decision

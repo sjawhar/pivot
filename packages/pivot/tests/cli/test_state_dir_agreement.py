@@ -23,6 +23,7 @@ import anyio
 import pytest
 
 from pivot import config, exceptions
+from pivot.cli import helpers as cli_helpers
 from pivot.engine import start
 from pivot.types import OnError
 from tests import helpers
@@ -97,6 +98,12 @@ def _without_lock_directory(root: pathlib.Path) -> None:
 
 def _empty_value(root: pathlib.Path) -> None:
     _config(root, "core:\n  state_dir: ''\n")
+
+
+def _without_database(root: pathlib.Path) -> None:
+    """`.pivot` holds no state database, and none can be made there: it cannot be written."""
+    shutil.rmtree(root / ".pivot" / "state.lmdb", ignore_errors=True)
+    (root / ".pivot").chmod(0o555)
 
 
 def _unreadable_config(root: pathlib.Path) -> None:
@@ -184,35 +191,63 @@ def test_each_surface_refuses_with_the_run_s_line_where_the_run_refuses(
     } == dict.fromkeys(_STAGES, refused), rpc
 
 
+@pytest.mark.parametrize(
+    ("state", "cause"),
+    [
+        pytest.param(_file_in_place, exceptions.StateDirTargetError, id="file-in-place"),
+        pytest.param(_without_database, PermissionError, id="without-database", marks=_AS_ROOT),
+    ],
+)
 def test_a_watch_session_waits_for_an_edit_where_the_run_refuses(
-    tmp_path: pathlib.Path, seeds: agreement._Seeds
+    tmp_path: pathlib.Path,
+    seeds: agreement._Seeds,
+    state: Callable[[pathlib.Path], None],
+    cause: type[Exception],
 ) -> None:
     """A watch or serve session's start meets the run's refusal as the invalid pipeline it
-    answers by waiting for an edit (``start.StartInvalid``), with the run's words."""
+    answers by waiting for an edit (``start.StartInvalid``), with the run's words, and the
+    prediction of that session's first run (``repro --watch --dry-run`` and ``--explain``,
+    ``cli.helpers.predicted_start``) refuses with the run's error, a ``PivotError`` or an
+    ``OSError``."""
     root, _ = seeds.copy(tmp_path, "chain")
-    _file_in_place(root)
+    state(root)
     (error,) = _errors(_refused_by_the_run(root))
 
-    with agreement._loaded(root) as pipeline, pytest.raises(start.StartInvalid) as invalid:
-        start.plan(
-            pipeline,
-            None,
-            single_stage=False,
-            force=False,
-            on_error=OnError.FAIL,
-            all_pipelines=False,
-            allow_uncached_incremental=False,
-            checkout_missing=False,
-            resource_capacity={},
-            cpu_capacity=1,
-            cache_dir=config.locate_cache_dir(),
-            writes=True,
-            watching=True,
-        )
+    with agreement._loaded(root) as pipeline:
+        with pytest.raises(start.StartInvalid) as invalid:
+            start.plan(
+                pipeline,
+                None,
+                single_stage=False,
+                force=False,
+                on_error=OnError.FAIL,
+                all_pipelines=False,
+                allow_uncached_incremental=False,
+                checkout_missing=False,
+                resource_capacity={},
+                cpu_capacity=1,
+                cache_dir=config.locate_cache_dir(),
+                writes=True,
+                watching=True,
+            )
+        with pytest.raises(cause) as predicted:
+            cli_helpers.predicted_start(
+                None,
+                single_stage=False,
+                force=False,
+                on_error=OnError.FAIL,
+                all_pipelines=False,
+                allow_uncached_incremental=False,
+                checkout_missing=False,
+                resource_capacity={},
+                watching=True,
+                pipeline=pipeline,
+            )
 
     assert f"Error: {invalid.value.message}" == error
-    assert isinstance(invalid.value.__cause__, exceptions.StateDirTargetError)
+    assert isinstance(invalid.value.__cause__, cause)
     assert invalid.value.dep_errors is None
+    assert f"Error: {exceptions.describe_error(predicted.value)}" == error
 
 
 def test_a_library_load_warns_with_the_run_s_refusal(
@@ -267,17 +302,23 @@ def test_each_surface_fails_with_the_run_s_line_where_the_config_cannot_be_read(
     tmp_path: pathlib.Path, seeds: agreement._Seeds
 ) -> None:
     """`.pivot/config.yaml` cannot be read: the run fails before any stage in one error line,
-    every command fails with that line, and `stage_decisions`' caller gets the same error where
-    it loads the pipeline."""
+    every command fails with that line, and `stage_decisions` names every stage cannot_run with
+    it and no run key."""
     root, _ = seeds.copy(tmp_path, "chain")
     _unreadable_config(root)
 
     (error,) = _errors(_refused_by_the_run(root))
 
     _assert_each_command_refuses(root, error)
-    with pytest.raises(exceptions.PivotError) as raised:
-        agreement._api_rows(root)
-    assert f"Error: {exceptions.describe_error(raised.value)}" == error
+    refused = ("cannot_run", None, list[str](), error.removeprefix("Error: "))
+    try:
+        rows = agreement._api_rows(root)
+    except exceptions.PivotError as raised:
+        pytest.fail(f"stage_decisions raised where the run refuses each stage: {raised}")
+    assert [row["stage"] for row in rows] == _STAGES, rows
+    assert [(row["outcome"], row["run_key"], row["waits_on"], row["reason"]) for row in rows] == [
+        refused
+    ] * len(_STAGES), rows
 
 
 def _older_locks_notice(stderr: str, root: pathlib.Path) -> list[str]:

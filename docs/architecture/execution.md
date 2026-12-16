@@ -1012,7 +1012,7 @@ Without locking, two processes could both read a stage's lock file, both decide 
 
 ### Artifact Locks
 
-Each artifact has a lock file under the stage state directory's `locks/`, taken with `flock` (`storage/artifact_lock.py`): READ is `LOCK_SH`, WRITE is `LOCK_EX`. `expand_lock_requests` turns a stage's deps and outs into requests, one per artifact at the strongest mode asked for, and `acquire_many` takes them in sorted key order (no lock-order deadlocks), retrying a non-blocking `flock` until it succeeds.
+Each artifact has a lock file under the stage state directory's `locks/`, taken with `flock` (`storage/artifact_lock.py`): READ is `LOCK_SH`, WRITE is `LOCK_EX`. `expand_lock_requests` turns a stage's deps and outs into requests, one per artifact at the strongest mode asked for, and `acquire_many` takes them in sorted key order (no lock-order deadlocks), retrying a non-blocking `flock` until it succeeds. Before it makes the `locks/` directory or opens any lock file, `acquire_many` runs the check each prediction runs in its place (`acquire_problem`): a lock directory or lock file it cannot make or open fails the acquisition with that check's error, before it takes or waits for any lock.
 
 | Who | Deps | Outs | Held |
 |-----|------|------|------|

@@ -54,7 +54,7 @@ def _report(committed: list[str], failed: list[str]) -> None:
         click.echo("Nothing to commit")
 
 
-@cli_decorators.pivot_command("commit", allow_all=True)
+@cli_decorators.pivot_command("commit", allow_all=True, refuse_unusable_state_dir=True)
 @click.argument("stages", nargs=-1)
 @click.pass_context
 def commit_command(ctx: click.Context, stages: tuple[str, ...]) -> None:

@@ -506,7 +506,7 @@ def parse_yaml(stream: str | bytes | TextIO, source: object, *, as_dict: bool) -
 def _opened(path: pathlib.Path) -> Generator[TextIO | None]:
     """The config file at ``path`` open for reading as UTF-8, whatever the locale's codec; None
     only if opening it raises FileNotFoundError or NotADirectoryError. Any other OSError from
-    opening it, or any OSError in the block, is a ConfigError naming ``path``.
+    opening it, or any OSError in the block, is a ``ConfigReadError`` naming ``path``.
     UnicodeDecodeError passes through."""
     try:
         try:
@@ -517,9 +517,9 @@ def _opened(path: pathlib.Path) -> Generator[TextIO | None]:
         with f:
             yield f
     except PermissionError:
-        raise exceptions.ConfigError(f"Permission denied reading {path}") from None
+        raise exceptions.ConfigReadError(f"Permission denied reading {path}") from None
     except OSError as e:
-        raise exceptions.ConfigError(f"Error reading {path}: {e}") from e
+        raise exceptions.ConfigReadError(f"Error reading {path}: {e}") from e
 
 
 def load_yaml(path: pathlib.Path, *, as_dict: bool) -> Any:

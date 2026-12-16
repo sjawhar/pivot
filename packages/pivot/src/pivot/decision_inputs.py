@@ -612,7 +612,7 @@ class Producers:
 
 
 class Decided(NamedTuple):
-    """One decision of a stage, with the lock it was made on."""
+    """One decision of a stage, with the lock and the state database it was made on."""
 
     decision: skip.Decision
     lock_data: LockData | None
@@ -621,6 +621,7 @@ class Decided(NamedTuple):
     # Each directory dependency the decision hashed from the disk, by hash, with its listing,
     # which the lock a run-cache restore writes puts beside it
     hashed_dirs: dict[str, listing.HashedDirectory]
+    state_db: state.StateDB | None  # the database the decision read, None where there was none
 
 
 def failed_reason(error: Exception) -> str:
@@ -721,7 +722,7 @@ class Step:
     errors the run's settle meets at its writes around the decision (``decide``).
     The worker still hashes the disk for its lock, which must record the bytes the stage read."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - where the stage's step reads beside how it decides
         self,
         name: str,
         *,
@@ -729,20 +730,20 @@ class Step:
         state_dir: pathlib.Path,
         project_root: pathlib.Path,
         force: bool,
+        writes: bool,
     ) -> None:
         self.name: str = name
         self.store: store_mod.WorkspaceStore = store
         self.state_dir: pathlib.Path = state_dir
         self.project_root: pathlib.Path = project_root
         self.force: bool = force
+        self.writes: bool = writes
+        """Whether the step writes: the run's settle and ``pivot commit`` do; a prediction does
+        not, and foresees the errors of the settle's writes instead (``decide``)."""
         self.decision: skip.Decision | None = None
         """The decision the step made last, None before one returns."""
         self.file_hash_entries: list[FileHashEntry] = []
         """The file-hash entry of each file every decision of the step read."""
-        self.writes: bool | None = None
-        """Whether the step writes, as ``make_state_dir`` was told; None before it is (``pivot
-        commit``'s step, and a prediction's of a stage that waits on producers, which its run
-        settles once they are current)."""
 
     def run[T](self, body: Callable[[], T], failed: Callable[[skip.Decision, Exception], T]) -> T:
         """``body``'s result; for an ``Exception`` inside it, ``failed``'s for the stage's
@@ -764,21 +765,20 @@ class Step:
         stage_lock = lock.StageLock(self.name, lock.get_stages_dir(self.state_dir))
         return stage_lock, stage_lock.read(cache_dir=self.store.cache_dir)
 
-    def make_state_dir(self, *, writes: bool) -> None:
+    def make_state_dir(self) -> None:
         """Make the stage's state directory, where its lock and records go
         (``state_dir.make_state_dir``); without ``writes``, raise the error making it meets, as
-        reads tell (``state_dir.make_problem``). The step's ``writes`` from now on."""
-        self.writes = writes
-        if writes:
+        reads tell (``state_dir.make_problem``)."""
+        if self.writes:
             state_dir_mod.make_state_dir(self.state_dir)
         elif (problem := state_dir_mod.make_problem(self.state_dir)) is not None:
             raise problem
 
     def _foresee_locks(self, stage: skip.DecisionStage) -> None:
         """Raise what taking the artifact locks the run's settle takes before it decides meets
-        (READ on the stage's dependencies and outputs, in ``state_dir``'s ``locks``), as reads
-        tell (``artifact_lock.acquire_problem``); none where the settle refuses the params first
-        (``skip.effective_params``), taking no lock."""
+        (READ on the stage's dependencies and outputs, in ``state_dir``'s ``locks``): the check
+        the settle's acquisition makes first (``artifact_lock.acquire_problem``); none where the
+        settle refuses the params first (``skip.effective_params``), taking no lock."""
         if isinstance(skip.effective_params(stage, force=self.force), skip.Decision):
             return
         requests = artifact_lock.expand_lock_requests(
@@ -849,7 +849,7 @@ class Step:
     def decide(  # noqa: PLR0913 - the observer's sources beside the decision's own inputs
         self,
         stage: skip.DecisionStage,
-        state_db: state.StateDB | None,
+        open_db: Callable[[], state.StateDB | None],
         *,
         waits_on: Sequence[str] = (),
         known: Mapping[ArtifactIdentity, HashInfo] | None = None,
@@ -862,20 +862,26 @@ class Step:
         remote: RemoteRead | None = None,
         no_commit: bool = False,
     ) -> Decided:
-        """Read the stage's lock (``read_lock``), observe the workspace through ``state_db`` and
-        decide the stage on them (``skip.decide``), dependencies taking ``known``'s hashes before
-        the disk's. A stage that waits on producers decides with no lock where its lock cannot
-        be read: a run reads that lock when it settles the stage, once those producers are
-        current. The step keeps None as its decision first and the decision once it returns.
+        """Open the stage's state database (``open_db``, after the artifact locks, as the settle
+        opens it once it holds them), read the stage's lock (``read_lock``), observe the
+        workspace through that database and decide the stage on them (``skip.decide``),
+        dependencies taking ``known``'s hashes before the disk's. A stage that waits on
+        producers decides with no lock where its lock cannot be read: a run reads that lock when
+        it settles the stage, once those producers are current. The step keeps None as its
+        decision first and the decision once it returns.
 
-        Without writes (``make_state_dir``), the step takes the run's settle's path with its
-        writes off: before the lock it meets what the settle's artifact locks meet
-        (``_foresee_locks``), and after the decision what its apply meets before writing
-        (``_foresee_apply``; ``no_commit``, the run's ``--no-commit``, writes no lock), each as
-        reads tell, so an error there is the stage's as the settle's is."""
+        Without writes, the step takes the run's settle's path with its writes off: before the
+        lock it meets what the settle's artifact locks meet (``_foresee_locks``), and after the
+        decision what its apply meets before writing (``_foresee_apply``; ``no_commit``, the
+        run's ``--no-commit``, writes no lock), each as reads tell, so an error there is the
+        stage's as the settle's is."""
         self.tell(None)
-        if self.writes is False:
+        # The run settles a stage that waits on producers only once they are current, so its
+        # prediction meets none of that settle's writes yet
+        foresees = not self.writes and not waits_on
+        if foresees:
             self._foresee_locks(stage)
+        state_db = open_db()
         try:
             stage_lock, lock_data = self.read_lock()
         except Exception:  # noqa: BLE001 - any error reading the lock, which the run meets later
@@ -906,8 +912,8 @@ class Step:
         finally:
             self.file_hash_entries.extend(entries)
         self.tell(decision)
-        if self.writes is False:
+        if foresees:
             self._foresee_apply(
                 stage, decision, lock_data, stage_lock, state_db, no_commit=no_commit
             )
-        return Decided(decision, lock_data, stage_lock, entries, hashed_dirs)
+        return Decided(decision, lock_data, stage_lock, entries, hashed_dirs, state_db)

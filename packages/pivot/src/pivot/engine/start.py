@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import errno
 import logging
@@ -29,6 +30,7 @@ from pivot.types import OnError
 
 if TYPE_CHECKING:
     import pathlib
+    import threading
     from collections.abc import Callable, Iterable, Mapping
 
     from networkx import DiGraph
@@ -92,6 +94,9 @@ class Start(NamedTuple):
     which refuses on the first; a decision plan's (``decision_plan``) names each cannot_run.
     Where the state-directory check refuses (step 1), every stage of the order, with that
     refusal, as the run refuses with it before any stage."""
+    refusal: exceptions.ConfigError | OSError | None
+    """A decision plan's state-directory refusal (step 1), which refuses every stage of the order
+    before it reads anything (``refused``); None in a run's plan, which raises it."""
 
 
 class StartInvalid(Exception):  # noqa: N818 - a watch session's signal, not an error it shows
@@ -247,6 +252,7 @@ def decision_plan(
     single_stage: bool,
     force: bool,
     allow_missing: bool = False,
+    fingerprinting: threading.Lock | None = None,
 ) -> Start:
     """The plan ``pivot status``, ``pivot.api.stage_decisions``, the RPC ``explain`` and
     ``pivot verify`` decide with: the steps of ``plan`` (``STEPS``) with their refusals off
@@ -262,7 +268,8 @@ def decision_plan(
     ``.pvt``, ``params.yaml`` or fingerprint. A template adds the instances the targets name
     and fails on a key no file has, and refuses nothing else
     (``expansion.InstanceChecks.refuses``). No tracked file, missing input, incremental output
-    or resource is checked, and nothing is written or warned about."""
+    or resource is checked, and nothing is written or warned about. ``fingerprinting``, where
+    given, is held around the fingerprints alone (``engine.Engine.fingerprinting``)."""
     planning = _Planning(
         pipeline=pipeline,
         stages=stages,
@@ -285,6 +292,7 @@ def decision_plan(
         allow_missing=allow_missing,
         no_commit=False,
         warn=False,
+        fingerprinting=fingerprinting,
     )
     _take_steps(planning)
     return planning.planned()
@@ -322,6 +330,8 @@ class _Planning:
     allow_missing: bool
     no_commit: bool
     warn: bool
+    fingerprinting: threading.Lock | None = None
+    """Held around step 12's fingerprints alone, where given (``decision_plan``)."""
     all_stages: dict[str, RegistryStageInfo] = dataclasses.field(init=False)
     templates: dict[str, registry.MapTemplate] = dataclasses.field(init=False)
     targets: list[str] = dataclasses.field(init=False)
@@ -352,9 +362,7 @@ class _Planning:
     refused: dict[str, exceptions.PivotError | OSError] = dataclasses.field(
         init=False, default_factory=dict
     )
-    refusal: exceptions.StateDirTargetError | OSError | None = dataclasses.field(
-        init=False, default=None
-    )
+    refusal: exceptions.ConfigError | OSError | None = dataclasses.field(init=False, default=None)
     """A decision plan's state-directory refusal (step 1), which the run raises."""
     ended: bool = dataclasses.field(init=False, default=False)
     """A step ended the start: the run runs nothing."""
@@ -401,6 +409,7 @@ class _Planning:
             no_commit=self.no_commit,
             tracked=self.tracked,
             refused=self.refused,
+            refusal=self.refusal,
         )
 
 
@@ -687,7 +696,8 @@ def _fingerprints(planning: _Planning) -> None:
             planning.stage_order, refusal
         )
         return
-    errors = fingerprint_errors(planning.pipeline, planning.stage_order)
+    with planning.fingerprinting or contextlib.nullcontext():
+        errors = fingerprint_errors(planning.pipeline, planning.stage_order)
     planning.refused = dict(errors)
     if not (planning.refuses and errors):
         return
