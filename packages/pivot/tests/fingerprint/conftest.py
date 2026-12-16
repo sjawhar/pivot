@@ -168,8 +168,9 @@ def _helper_walk_text_misses(member_refs: set[str], build: relation_checks.Build
     """Each walk text an exact graph's rendering (`texts`) writes otherwise than the walk wrote
     it: a node's key, each entry key it wrote from a reference (`_NodeRelations.entry_texts`), as
     `texts.entry` and as its own record write it, a holder site's path or a reach's path,
-    rendered from the trees the walk's values formed; each such path, and each reference's, with
-    a member step `texts.resolve` leaves unresolved (`_helper_unresolved`); and each entry key a
+    rendered from the trees the walk's values formed; each such path, each reference's and each
+    `Annotated` metadata item's, with a member step `texts.resolve` leaves unresolved
+    (`_helper_unresolved`); and each entry key a
     node wrote with no record of how it was written, from a reference `_binding_text` wrote from
     a path with a member step (`member_refs`)."""
     if build.blind:
@@ -211,6 +212,11 @@ def _helper_walk_text_misses(member_refs: set[str], build: relation_checks.Build
                 for path, target in relation.relation_reaches
             ),
             *(("ref", ref.node, ref.path, ref.target) for ref in refs if ref.node is not None),
+            *(
+                ("metadata", node, (*prefix, *route), None)
+                for prefix, owner, kind in relation.metadata
+                for route, _ in fingerprint._metadata_items(owner, kind)
+            ),
         ]
         for kind, start, path, target in paths:
             unresolved = _helper_unresolved(texts, start, path, target)

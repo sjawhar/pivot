@@ -70,6 +70,11 @@ class RelationRecorder:
     misses: list[object] = dataclasses.field(default_factory=list)
     pending: list[Build] = dataclasses.field(default_factory=list)
 
+    @property
+    def __signature__(self) -> inspect.Signature:
+        """`build`'s, so a recorder over another recorder binds its arguments by name too."""
+        return inspect.signature(self.build)
+
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         graph = self.build(*args, **kwargs)
         # By name, so a renamed or reordered parameter fails here instead of hiding the checks.

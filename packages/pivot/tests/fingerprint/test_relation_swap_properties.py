@@ -88,6 +88,8 @@ _KINDS: dict[str, tuple[str, ...]] = {
     "intenum": ("Number.ONE", "Number.TWO", "Number.THREE", "Number.FOUR"),
     "strenum": ("Word.ONE", "Word.TWO", "Word.THREE", "Word.FOUR"),
     "library": ("math.floor", "math.ceil", "math.trunc", "math.fabs"),
+    # A user class, a user function and a module, each recording an absence, beside a value.
+    "code": ("Pair", "_leaf", "math", "1"),
     "absence": ("absent", "present"),
 }
 
@@ -177,7 +179,15 @@ _UNHASHABLE_PRODUCERS = ("model-config",)
 # The producers whose copy holds the value inside the observation, a partial's arguments or a
 # model's config, so no route that needs a string copy takes it.
 _WRAPPING_PRODUCERS = ("partial", "model-config")
-_UNHASHED_PLACEMENTS = ("dict-value", "name-key", "instance", "slots", "nested-set")
+_UNHASHED_PLACEMENTS = (
+    "dict-value",
+    "name-key",
+    "instance",
+    "slots",
+    "nested-set",
+    "sourceless-class",
+    "sourceless-instance",
+)
 # The kinds `order` writes on its own, for a `held` holder: neither enum, as those are the
 # pipeline's classes.
 _HELD_KINDS = (
@@ -213,7 +223,8 @@ _JSON_KINDS = (
     "digits16",
 )
 # The kinds each producer takes: a cache's size is an int, a model's title a string, a schema's
-# default one that its JSON schema writes, and only a function's default is moved at run time.
+# default one that its JSON schema writes, code only a function's default, and only a function's
+# default is moved at run time.
 _PRODUCER_KINDS: dict[str, tuple[str, ...]] = {
     **dict.fromkeys(_HELD_PRODUCERS, _HELD_KINDS),
     "cache-parameters": ("int",),
@@ -224,12 +235,12 @@ _PRODUCER_KINDS: dict[str, tuple[str, ...]] = {
     # A cell or a loader's class attribute that holds an enum member is a capture Pivot refuses,
     # and a loader reads a library function or None in its class as no value of its own.
     "cell": tuple(
-        kind for kind in _KINDS if kind not in (*_PARTIAL_KINDS, *_ENUM_KINDS, "absence")
+        kind for kind in _KINDS if kind not in (*_PARTIAL_KINDS, *_ENUM_KINDS, "absence", "code")
     ),
     "loader": tuple(
         kind
         for kind in _KINDS
-        if kind not in (*_PARTIAL_KINDS, *_ENUM_KINDS, "absence", "library", "none")
+        if kind not in (*_PARTIAL_KINDS, *_ENUM_KINDS, "absence", "library", "none", "code")
     ),
     "partial": (*_HELD_KINDS, "complex", "nested-tuple"),
     "default-element": ("int",),
@@ -264,6 +275,14 @@ _PLACEMENTS: dict[str, str] = {
     "nested-set": "frozenset(frozenset((h, {item})) for h, name in zip(_HS, NAMES))",
     "instance": "frozenset(Pair(_copy(h), {item}, h) for h, name in zip(_HS, NAMES))",
     "slots": "frozenset(SlotPair(_copy(h), {item}, h) for h, name in zip(_HS, NAMES))",
+    # Classes, and instances of a class, with no source of their own, whose namespaces and
+    # identities hold the holders.
+    "sourceless-class": (
+        "frozenset(type('Entry', (), {{'parts': (_copy(h), {item}, h)}}) for h, name in zip(_HS, NAMES))"
+    ),
+    "sourceless-instance": (
+        "frozenset(SourcelessPair(_copy(h), {item}, h) for h, name in zip(_HS, NAMES))"
+    ),
 }
 _MAPPINGS = ("dict-key", "one-tuple-key", "crossed", "dict-value", "name-key")
 # The placements whose dict keys hold copies, which equal copies would collapse into one key.
@@ -378,6 +397,9 @@ class SlotPair:
 
     def __init__(self, *parts):
         self.parts = parts
+
+
+SourcelessPair = type("SourcelessPair", (), {{"__init__": Pair.__init__}})
 
 
 class DictSub(dict):
@@ -589,9 +611,18 @@ def _shapes(draw: st.DrawFn) -> _Shape:
 
     first = values()
     hypothesis.assume(len(set(first)) > 1)
+    # Every code value records an absence, so only a plain value beside one makes the key eligible.
+    hypothesis.assume(kind != "code" or "1" in first)
     two_keys = producer == "default" and kind != "absence" and draw(st.booleans())
     second = values() if two_keys else None
-    names = kind != "absence" and producer not in _HELD_PRODUCERS and draw(st.booleans())
+    # Different code under the second key, no plain value beside it, is not eligible and tells the
+    # holders apart, so a move of both keys together is a named limit
+    # (dispatch://BET-2642/comment/c5125885-202d-42ca-8868-81cb1c1edd9f).
+    hypothesis.assume(kind != "code" or second is None or "1" in second or len(set(second)) == 1)
+    # The module constants that name the values come before the functions code values name.
+    names = (
+        kind not in ("absence", "code") and producer not in _HELD_PRODUCERS and draw(st.booleans())
+    )
     placements = _UNHASHED_PLACEMENTS if producer in _UNHASHABLE_PRODUCERS else _PLACEMENTS
     placement = draw(st.sampled_from(sorted(placements)))
     wrapper = draw(st.sampled_from(_MAPPING_WRAPPERS if placement in _MAPPINGS else _SET_WRAPPERS))
@@ -817,16 +848,21 @@ def _helper_moves_keep_the_value_blind_graph(
             for key in before.observations.keys() | after.observations.keys()
             if before.observations.get(key) != after.observations.get(key)
         ]
-        if not changed:
+        permuted = sorted(zip(moved, moved_second or moved, strict=True)) == sorted(
+            zip(shape.values, shape.second or shape.values, strict=True)
+        )
+        # Every code value records an absence, so a move that changes which code the holders hold
+        # keeps the observations, and is no move along a symmetry: the exact graph reaches the
+        # new code instead.
+        if not changed and (permuted or shape.kind != "code"):
             assert after.blind == before.blind, f"P1: the value-blind graph followed {moved}"
+        elif not changed:
+            assert after.exact != before.exact, f"P1: the exact graph missed the code of {moved}"
         for key in changed:
             entry = f"values:{key}"
             assert before.entries.get(entry) != after.entries.get(entry), (
                 f"P1: {moved} changed the observations of {key}, but not its values: entry"
             )
-        permuted = sorted(zip(moved, moved_second or moved, strict=True)) == sorted(
-            zip(shape.values, shape.second or shape.values, strict=True)
-        )
         if permuted and (before.fallback or after.fallback):
             assert after.exact == before.exact, f"P2: a needless fallback for {moved}"
         assert after.visits <= visits, f"P3: {after.visits} values visited, bound {visits}"
@@ -857,11 +893,25 @@ def _helper_shape(kind: str, values: _Values, moved: _Values, **axes: typing.Any
 
 # One shape of each class the value-blind graph can follow, run on every run so a sample that
 # draws none of them still checks it: entries ordered by their copies inside a form the graph
-# labels as text; holders reached through sibling sets that tie; and copies of an enum member or a
-# library function, whose observation text is no form's text.
+# labels as text; holders reached through sibling sets that tie; holders in a class with no source
+# and in its instance, in metadata too, where a report with no form of its own names that class
+# before the report that labels it; copies of an enum member or a library function, whose
+# observation text is no form's text; and code values: a class beside copies of it, also in a
+# class with no source and in metadata, and a function in a container a wide one reaches again
+# through `_BOX`.
 _CLASSES = (
     _helper_shape("bool", ("True", "False"), ("False", "True"), route="metadata", item="name"),
     _helper_shape("int", ("1", "1", "2"), ("1", "2", "1"), placement="nested-set"),
+    _helper_shape("str", ("'a'", "'b'"), ("'b'", "'a'"), placement="sourceless-class"),
+    _helper_shape("str", ("'a'", "'b'"), ("'b'", "'a'"), placement="sourceless-instance"),
+    _helper_shape(
+        "int",
+        ("1", "2"),
+        ("2", "1"),
+        placement="sourceless-instance",
+        item="_BOX",
+        route="metadata",
+    ),
     _helper_shape("intenum", ("Number.ONE", "Number.TWO"), ("Number.TWO", "Number.ONE")),
     _helper_shape(
         "strenum",
@@ -877,6 +927,19 @@ _CLASSES = (
         placement="dict-value",
         item="name",
     ),
+    _helper_shape("code", ("Pair", "1"), ("1", "Pair"), placement="set-member"),
+    _helper_shape(
+        "code", ("1", "_leaf"), ("_leaf", "1"), placement="dict-value", item="name", wide=200
+    ),
+    _helper_shape("code", ("Pair", "1"), ("1", "Pair"), placement="sourceless-class"),
+    _helper_shape(
+        "code",
+        ("Pair", "1"),
+        ("1", "Pair"),
+        placement="sourceless-instance",
+        item="Box()",
+        route="metadata",
+    ),
 )
 
 
@@ -887,6 +950,13 @@ _CLASSES = (
 @hypothesis.example(shape=_CLASSES[2])
 @hypothesis.example(shape=_CLASSES[3])
 @hypothesis.example(shape=_CLASSES[4])
+@hypothesis.example(shape=_CLASSES[5])
+@hypothesis.example(shape=_CLASSES[6])
+@hypothesis.example(shape=_CLASSES[7])
+@hypothesis.example(shape=_CLASSES[8])
+@hypothesis.example(shape=_CLASSES[9])
+@hypothesis.example(shape=_CLASSES[10])
+@hypothesis.example(shape=_CLASSES[11])
 def test_a_move_of_eligible_values_keeps_the_value_blind_graph_and_fires_no_needless_fallback(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -181,8 +181,8 @@ nothing to the stage's source evidence, so it writes no ordinary entry such as
 evaluated, as that runs user code.
 
 An unreadable part of a metadata or existing identity form gets the label `_form` already writes
-for it, its kind and type (`["opaque", <type>]`, `["hooked", <class>]`, `["mark", <type>]`, or
-the too-deep marker), so two unread parts of one type look alike and the check below decides
+for it, its kind and type (`["opaque", <type>]`, `["hooked", <class>]` or `["mark", <type>]`),
+so two unread parts of one type look alike and the check below decides
 whether their holders need the fallback; no unread part gets a label of its own, and no new stage
 refusal is added. Readable metadata and identity forms remain portable. A slot descriptor or a
 pydantic private attribute is labelled by the state its existing reader reads. A Pivot loader
@@ -202,9 +202,12 @@ name, an index set from a value (`slots[h.VALUE] = h`) and a set built from a va
 (`frozenset({1, h.VALUE})`). So is a copy of a part of an observation that is not the whole of
 it, such as one field of a model's `model_config`, one field of an `lru_cache` holder's
 `cache_parameters()` or one element of a tuple default: only load-time code can take such a part
-out of the value, so Pivot masks a copy of a whole observation and leaves a part unmasked. Tests
-record each of them: a stage reads only what it declares, and state the walk does not read is not
-such a read.
+out of the value, so Pivot masks a copy of a whole observation and leaves a part unmasked. So,
+last, is a swap that takes code telling the holders apart along with a value: a user class,
+function or module records an absence, so a key whose holders hold different code is not
+eligible, and a source edit that swaps that code and an eligible value together between holders
+changes only which unread state goes with what Pivot reads. Tests record each of them: a stage
+reads only what it declares, and state the walk does not read is not such a read.
 
 A swap of eligible values between holders that only unread state tells apart leaves the exact
 relation graph isomorphic, so its digest would not change. The relation digest therefore also
@@ -230,8 +233,12 @@ an observation is labelled as a copy, so a name set from a holder's value at loa
 values equal their positions would otherwise rerun every time). The value-blind graph also leaves
 out every recorded value in holder records, of every key, as another key's value can hash a form
 that holds an eligible one; the code digest of a class with no source, which hashes the class's
-namespace; and every edge below an eligible binding's path, as everything there is that binding's
-value. A holder's own code digest is written without the source expression that writes each of
+namespace; every edge below an eligible binding's path, as everything there is that binding's
+value; and every reach under an owner it writes as a label, but the owner's own, and under a
+copy, as an identity formed inside a container holds what only the owner's state holds, and a
+copy moves with its value. An eligible binding's value that writes no text of its own, a user
+class, function or module, which records an absence, is still formed as a tree for the copy mask.
+A holder's own code digest is written without the source expression that writes each of
 its eligible observations (a parameter default, a class statement's assignment, an `lru_cache`
 decorator's arguments), as a source edit moves a value with its expression, while body constants,
 other source and every other node's code stay whole. The copy mask follows label texts
@@ -240,12 +247,7 @@ set as it was, so a copy that moves with its value, also one that copies another
 is masked before and after it. Pivot cannot tell a literal from a copy, so a literal label equal
 to any eligible observation is masked too: where that leaves the holders symmetric, the stage
 takes the fallback, as `{1: h1.read, 2: h2.read}` with values 1 and 2 does, and `None`,
-booleans, 0 and 1 collide most often. The relation digest forms values, parses holders' sources
-and writes texts again, deeper in the stack than the walk, and parses a source whose digest the walk
-read from its cache: where any of that refuses for depth, metadata too deep to write as text
-included, the stage takes the per-object fallback, with a warning that names the stage and the
-refusal, as no label can stand for what was not formed. Both only add reruns.
-A label stays unmasked only if it cannot change when only
+booleans, 0 and 1 collide most often. A label stays unmasked only if it cannot change when only
 eligible values change, at run time or by a source edit of a holder's own value-writing
 expression: a copy left unmasked would make the value-blind graph less symmetric than the swap,
 and the swap would stay stale. When an automorphism of the value-blind graph maps a holder onto a
@@ -286,6 +288,13 @@ readers in a set that `sum(reader() for reader in readers)` adds up, and same-co
 dict keys or set ranks that copy their values. Holders that a body constant or two string dict keys
 tell apart take no fallback. The value-blind graph, the holders' code digests without their
 expressions and the orbit search run only for an eligible projection.
+
+The relation digest forms values, parses holders' sources and writes texts again, deeper in the
+stack than the walk, and parses a source whose digest the walk read from its cache. Where any of
+that refuses for depth, metadata too deep to write as text included, the stage takes the
+per-object fallback, with a warning that names the stage and the refusal, as no label can stand
+for what was not formed. With the literal labels above, this is the second place where the
+fallback can fire although the exact graph tells the holders apart; both only add reruns.
 
 Classes named only in metadata receive relation labels, not a new ordinary code walk.
 

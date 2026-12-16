@@ -1294,7 +1294,7 @@ _TAGGED_OUTPUTS = {(1, 2): "5", (2, 1): "4"}
 _TENFOLD_OUTPUTS = {(1, 2): "90", (2, 1): "60"}
 
 
-def _helper_moved_manifests[Values: tuple[int, ...]](
+def _helper_moved_manifests[Values: tuple[object, ...]](
     root: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -1683,6 +1683,65 @@ def test_copies_of_holder_values_inside_metadata_rerun_on_a_swap(
     )
     assert (manifests[1] == manifests[0]) is (fallbacks == 0), (
         "Only the fallback reruns an unchanged stage"
+    )
+    assert manifests[0] != manifests[2], "A moved value must change the manifest"
+
+
+# In the metadata, one class with no source of its own per holder, holding the holder and a copy
+# of its value as entries; `_STRING_COLLECT` writes each holder's value by its weight.
+_ENTRY_CLASSES_PLACEMENT = (
+    "META = frozenset(type('Entry', (), {'V': h.__defaults__[0], 'H': h}) for h in _HS)"
+)
+_STRING_COLLECT = (
+    "    return ','.join(f'{h.weight}:{h()}' for h in sorted(holders, key=lambda h: h.weight))"
+)
+
+
+def _helper_string_copies_source(values: tuple[str, ...]) -> str:
+    holders = "".join(
+        _METADATA_COPIES_HOLDER.format(value=repr(value), weight=10**index)
+        for index, value in enumerate(values)
+    )
+    tail = _METADATA_COPIES_TAIL.format(
+        prelude=_ENTRY_CLASSES_PLACEMENT,
+        collect=_STRING_COLLECT,
+        bound="frozenset(_HS)",
+        metadata="META",
+    )
+    return _METADATA_COPIES_HEAD + holders + tail
+
+
+@pytest.mark.parametrize(
+    ("before_values", "after_values"),
+    [
+        pytest.param(("a", "b"), ("b", "a"), id="strings"),
+        pytest.param(("<too deep>", "b"), ("b", "<too deep>"), id="placeholder-forward"),
+        pytest.param(("b", "<too deep>"), ("<too deep>", "b"), id="placeholder-reverse"),
+    ],
+)
+def test_holders_in_classes_with_no_source_beside_copies_take_the_fallback_on_a_swap(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    before_values: tuple[str, str],
+    after_values: tuple[str, str],
+) -> None:
+    """Each holder in a class with no source of its own, beside a copy of its value: the
+    holder's identity there holds its code digest, which holds its value-writing expression, so
+    the value-blind graph masks the holder as it masks one in any other form, and the copy as
+    any copy, also a copy that is the text Pivot writes for a part too deep to write. The
+    holders tie, and a source swap of the values takes the fallback."""
+    manifests = _helper_moved_manifests(
+        same_stat_project,
+        monkeypatch,
+        caplog,
+        _helper_string_copies_source,
+        "source",
+        [
+            (values, ",".join(f"{10**index}:{value}" for index, value in enumerate(values)), 1)
+            for values in (before_values, before_values, after_values)
+        ],
+        shared.DEFAULT_VALUE_KEY,
     )
     assert manifests[0] != manifests[2], "A moved value must change the manifest"
 
@@ -2887,10 +2946,7 @@ def test_opaque_enum_value_takes_a_per_object_fallback(
     )
 
 
-@pytest.mark.parametrize(
-    _FALLBACK_SWAP_NAMES,
-    [pytest.param(*swap.values[:-1], 1, id=swap.id) for swap in _FALLBACK_SWAPS],
-)
+@pytest.mark.parametrize(_SWAP_NAMES, _SWAPS)
 def test_metadata_only_class_too_deep_to_identify_takes_a_per_object_fallback(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2900,7 +2956,6 @@ def test_metadata_only_class_too_deep_to_identify_takes_a_per_object_fallback(
     after_values: tuple[int, int],
     expected_before: str,
     expected_after: str,
-    fallbacks: int,
 ) -> None:
     """Only the relation digest forms metadata, and a class in it too deep to identify refuses
     the relation digest: no label stands for what it could not form, so every container takes
@@ -2924,7 +2979,7 @@ def test_metadata_only_class_too_deep_to_identify_takes_a_per_object_fallback(
         monkeypatch,
         caplog,
         (container, before_values, after_values, expected_before, expected_after),
-        fallbacks=fallbacks,
+        fallbacks=1,
     )
 
 

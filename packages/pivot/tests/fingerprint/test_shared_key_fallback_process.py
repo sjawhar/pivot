@@ -17,7 +17,7 @@ from tests import helpers
 from tests.fingerprint import relation_checks, source_races
 from tests.fingerprint import shared_key_routes as shared
 
-from pivot import api, fingerprint, loaded_source
+from pivot import api, exceptions, fingerprint, loaded_source
 
 if typing.TYPE_CHECKING:
     from pytest_mock import MockerFixture
@@ -796,7 +796,7 @@ def test_a_large_value_beside_holders_is_formed_a_bounded_number_of_times(
     """The relation digest forms each value the graphs label once, as a tree
     (`_RelationBuilder`), and draws both graphs from that tree, though they read `_TABLE` as a
     key, an entry and a member of its dict: so `_TABLE` enters a tree builder once per
-    fingerprint, each structured default at most twice, once inside its holder's identity and
+    fingerprint, each structured default exactly twice, once inside its holder's identity and
     once as its observation root, and the number of `_form` calls in a fingerprint does not grow
     with the table's size. The test spies on private functions because how often a
     value is formed is the cost it bounds, and only `_form`, `_FormBuilder.enter`, which every part
@@ -845,7 +845,7 @@ def test_a_large_value_beside_holders_is_formed_a_bounded_number_of_times(
         )
     assert calls[1] == calls[0], f"_form calls by size 20 and 2,000: {calls}"
     assert trees == [1, 1], f"Tree builders the table entered per fingerprint: {trees}"
-    assert all(count <= 2 for counts in defaults_formed for count in counts), (
+    assert all(count == 2 for counts in defaults_formed for count in counts), (
         f"Times each structured default was formed per fingerprint: {defaults_formed}"
     )
 
@@ -997,6 +997,107 @@ def test_a_default_that_holds_its_own_holder_takes_the_fallback_on_a_swap(
         info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
         assert info["func"]() == output
         shared.metadata_manifest(info, caplog, 1, shared.DEFAULT_VALUE_KEY)
+
+
+# Two holders of one key, told apart only by a tag no walk reads, in `{container}`: one holder's
+# default is `{left}` and the other's `{right}`, where `Kind` is a user class and `other` a user
+# function. `{beside}` adds what the partial binds after them.
+_CODE_DEFAULT_TEMPLATE = """import functools
+
+from pivot import Pipeline, stage
+
+
+class Kind:
+    pass
+
+
+def other():
+    return 0
+
+
+def _helper(x={left}):
+    return x
+
+
+_helper.tag = "left"
+_LEFT = _helper
+
+
+def _helper(x={right}):
+    return x
+
+
+_helper.tag = "right"
+
+
+def _helper_collect(helpers, *beside):
+    return sorted((helper.tag, getattr(helper(), "__name__", helper())) for helper in helpers)
+
+
+_HELD = {container}((_LEFT, _helper))
+_BOUND = functools.partial(_helper_collect, _HELD{beside})
+
+
+@stage
+def result() -> str:
+    return str(_BOUND())
+
+
+with Pipeline("probe") as pipeline:
+    result()
+"""
+
+
+# What the partial binds beside the holders: nothing; each holder beside a copy of its value; and
+# the holders' container again, which the relation digest's builder meets as a repeated subtree.
+_CODE_DEFAULT_BESIDE = {
+    "alone": "",
+    "copies": (
+        ", {container}(((_LEFT.__defaults__[0], _LEFT), (_helper.__defaults__[0], _helper)))"
+    ),
+    "again": ", (_HELD,)",
+}
+
+
+@pytest.mark.parametrize("beside", list(_CODE_DEFAULT_BESIDE))
+@pytest.mark.parametrize("container", ["frozenset", "tuple"])
+@pytest.mark.parametrize("code", ["Kind", "other"])
+def test_a_class_or_function_default_swapped_with_a_value_reruns_the_stage(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    code: str,
+    container: str,
+    beside: str,
+) -> None:
+    """One holder's default is a user class or function, which records an absence, and the
+    other's is 1; a source edit swaps them. What moves with the value is left out of the
+    value-blind graph: the class or function a masked holder's identity reaches inside the
+    container, at each place the builder meets the container, and a copy of the value with what
+    the copy reaches. So the set's symmetric holders take the fallback in both fingerprints, and
+    the tuple's manifest changes."""
+    caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    fallbacks = 1 if container == "frozenset" else 0
+    outputs = list[str]()
+    manifests = list[dict[str, str]]()
+    for left, right in ((code, "1"), ("1", code)):
+        source = _CODE_DEFAULT_TEMPLATE.format(
+            left=left,
+            right=right,
+            container=container,
+            beside=_CODE_DEFAULT_BESIDE[beside].format(container=container),
+        )
+        route.write(source.encode())
+        module = route.load(monkeypatch)
+        info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
+        outputs.append(info["func"]())
+        manifests.append(
+            shared.metadata_manifest(info, caplog, fallbacks, shared.DEFAULT_VALUE_KEY)
+        )
+    assert outputs[0] != outputs[1]
+    if not fallbacks:
+        assert manifests[0] != manifests[1], "A source swap of the values must rerun the stage"
 
 
 # Two holders of one key, which `read` calls by their names, at the bottom of a nest `{depth}`
@@ -1512,79 +1613,24 @@ with Pipeline("probe") as pipeline:
 # frames past the current depth that `_helper_shallow_holder_code` leaves to the mask.
 _DEEP_BODY = " + 0" * 200
 _MASK_FRAMES = 60
-# Two definitions of `_helper` told apart by an unread tag, one holding the class `Kind` as its
-# default and the other an int: the class's node is the one whose identity forms are refused.
-_CLASS_DEFAULT_TEMPLATE = """import functools
 
-from pivot import Pipeline, stage
-
-
-class Kind:
-    pass
-
-
-def _helper_collect(holders):
-    return sorted((holder.tag, repr(holder())) for holder in holders)
-
-
-def _helper(x={left}):
-    return x
-
-
-_helper.tag = "left"
-_LEFT = _helper
-
-
-def _helper(x={right}):
-    return x
-
-
-_helper.tag = "right"
-_BOUND = functools.partial(_helper_collect, {container}((_LEFT, _helper)))
-
-
-@stage
-def result() -> str:
-    return str(_BOUND())
-
-
-with Pipeline("probe") as pipeline:
-    result()
-"""
-
-
-def _helper_shallow_holder_code(
-    refusals: list[str],
-    code: typing.Callable[[object, frozenset[str] | None], str],
-    obj: object,
-    steps: frozenset[str] | None,
-) -> str:
-    """`code` under a recursion limit `_MASK_FRAMES` past the current depth, keeping the tag of
-    each holder whose source it refuses."""
+def _helper_shallow(
+    refusals: list[str], call: typing.Callable[..., object], obj: object, *args: object
+) -> object:
+    """`call(obj, *args)` under a recursion limit `_MASK_FRAMES` past the current depth, keeping
+    the tag of each holder whose source it refuses."""
     depth, frame = 0, sys._getframe()
     while frame is not None:
         depth, frame = depth + 1, frame.f_back
     limit = sys.getrecursionlimit()
     sys.setrecursionlimit(depth + _MASK_FRAMES)
     try:
-        return code(obj, steps)
+        return call(obj, *args)
     except fingerprint._DeepInputRefusal:
         refusals.append(getattr(obj, "tag", ""))
         raise
     finally:
         sys.setrecursionlimit(limit)
-
-
-def _helper_refused_identity(
-    refusals: list[str], key: typing.Callable[..., str], cls: type, **kwargs: typing.Any
-) -> str:
-    """`fingerprint._class_key` (`key`), refusing `Kind` for depth where
-    `fingerprint._relation_identity_forms` asks, as a relation digest's identity forms refuse a
-    class whose identity is too deep for the stack left there."""
-    if cls.__qualname__ == "Kind" and sys._getframe(1).f_code.co_name == "_relation_identity_forms":
-        refusals.append(cls.__qualname__)
-        raise fingerprint._DeepInputRefusal("Class 'Kind' is nested too deep to fingerprint")
-    return key(cls, **kwargs)
 
 
 def _helper_walk_hashes(
@@ -1611,28 +1657,28 @@ def _helper_refused_fallbacks(caplog: pytest.LogCaptureFixture, refusal: str) ->
     return count
 
 
-def _helper_assert_refusal_reruns(
-    manifests: list[dict[str, str]], fallbacks: list[int], refusals: list[str], refused: str
-) -> None:
-    assert refusals, "The relation digest must refuse the fixture's one holder"
+def _helper_assert_refusal_reruns(fallbacks: list[int], refusals: list[str], refused: str) -> None:
+    """Only the fixture's one holder was refused, and each fingerprint, before and after the
+    source swap, took the fallback with a warning that names the stage and the refusal, so the
+    swap reruns the stage."""
     assert set(refusals) == {refused}, f"Refusals, by holder: {refusals}"
-    assert all(count == 1 for count in fallbacks), (
-        f"Each fingerprint whose relation digest refuses must warn of the fallback: {fallbacks}"
-    )
-    assert manifests[1] == manifests[0] or fallbacks[1] > 0, (
-        "An unchanged fingerprint must write the same manifest or take the fallback with its warning"
-    )
-    assert manifests[2] != manifests[1] or fallbacks[2] > 0, (
-        "A source swap of the holders' values must rerun the stage"
-    )
+    assert fallbacks == [1, 1, 1], f"Fallback warnings per fingerprint: {fallbacks}"
 
 
-@pytest.mark.parametrize("cached", [False, True], ids=["walk-parses", "walk-cached"])
-@pytest.mark.parametrize("container", ["tuple", "frozenset"])
+@pytest.mark.parametrize("cached", [False, True], ids=["walk_parses", "walk_cached"])
+@pytest.mark.parametrize(
+    ("site", "container"),
+    [
+        pytest.param("_relation_holder_code", "tuple", id="holder_codes-tuple"),
+        pytest.param("_relation_holder_code", "frozenset", id="holder_codes-frozenset"),
+        pytest.param("_relation_masked_label", "frozenset", id="masked_label-frozenset"),
+    ],
+)
 def test_a_holder_too_deep_to_mask_takes_the_fallback(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    site: str,
     container: str,
     cached: bool,
 ) -> None:
@@ -1640,22 +1686,20 @@ def test_a_holder_too_deep_to_mask_takes_the_fallback(
     mask can parse its source first, with less stack left than the walk had. Where the mask
     refuses one holder's source, the stage takes the per-object fallback, with a warning that
     names the stage and the refusal, before and after a source swap of the holders' values: no
-    label stands for the code the mask could not write. Each fingerprint runs either where the
-    walk parses the holders or, once their digests are hashed at full depth, where it reads them
-    from its cache."""
+    label stands for the code the mask could not write. The limit is lowered around one site of
+    the mask, the holders' code digests or the labels of holders the graph masks as owners (the
+    frozenset). Each fingerprint runs either where the walk parses the holders or, once their
+    digests are hashed at full depth, where it reads them from its cache."""
     caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
     refusals = list[str]()
     hashed = list[str]()
-    shallow = functools.partial(
-        _helper_shallow_holder_code, refusals, fingerprint._relation_holder_code
-    )
+    shallow = functools.partial(_helper_shallow, refusals, getattr(fingerprint, site))
     monkeypatch.setattr(
         fingerprint,
         "_compute_function_hash",
         functools.partial(_helper_walk_hashes, hashed, fingerprint._compute_function_hash),
     )
     route = source_races.Route(same_stat_project, "pipeline", "project")
-    manifests = list[dict[str, str]]()
     fallbacks = list[int]()
     for left, right in (("1", "2"), ("1", "2"), ("2", "1")):
         route.write(
@@ -1670,46 +1714,68 @@ def test_a_holder_too_deep_to_mask_takes_the_fallback(
                 fingerprint.hash_function_ast(holder)
         hashed.clear()
         with monkeypatch.context() as patched:
-            patched.setattr(fingerprint, "_relation_holder_code", shallow)
-            manifests.append(
-                api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
-            )
+            patched.setattr(fingerprint, site, shallow)
+            api.stage_fingerprint("probe/result", info, use_manifest_cache=False)
         fallbacks.append(_helper_refused_fallbacks(caplog, "Source of '_helper'"))
         assert ("_helper" in hashed) is not cached, f"Functions the walk hashed: {hashed}"
-    _helper_assert_refusal_reruns(manifests, fallbacks, refusals, "left")
+    _helper_assert_refusal_reruns(fallbacks, refusals, "left")
 
 
-@pytest.mark.parametrize("container", ["tuple", "frozenset"])
-def test_a_class_whose_identity_forms_are_refused_takes_the_fallback(
+def _helper_deep_default_manifest(
+    route: source_races.Route,
+    monkeypatch: pytest.MonkeyPatch,
+    left: str,
+    right: str,
+) -> tuple[str, dict[str, str]]:
+    """The stage's output and a fingerprint's manifest for holders whose defaults `left` and
+    `right` write, each holder's digest hashed first, so the fingerprint reads it from the
+    cache."""
+    route.write(
+        _DEEP_HOLDER_TEMPLATE.format(
+            left=left, right=right, container="frozenset", body=""
+        ).encode()
+    )
+    module = route.load(monkeypatch)
+    for holder in (module._LEFT, module._helper):
+        fingerprint.hash_function_ast(holder)
+    info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
+    output = typing.cast("str", info["func"]())
+    return output, api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+
+
+def test_a_default_expression_as_deep_as_the_walk_accepts_is_masked_without_a_refusal(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
     caplog: pytest.LogCaptureFixture,
-    container: str,
 ) -> None:
-    """A relation digest forms a walked class's identity again, deeper in the stack than the
-    walk. Where it refuses the identity of the class one holder holds, the stage takes the
-    per-object fallback, with a warning that names the stage and the refusal, before and after
-    a source swap of the holders' values: no vertex stands for the identity it could not form.
-    The refusal is injected for `Kind` alone, where the identity forms ask for its key, as no
-    real depth is known to make it one-sided."""
+    """One holder's default expression is as deep as the walk accepts, and the fingerprint reads
+    the holders' digests from the cache, so the mask parses their sources first, deeper in the
+    stack than the walk did. The mask replaces each value-writing expression before any step
+    that recurses, so it refuses nothing, and a source swap of the expressions between holders
+    only an unread tag tells apart still reruns the stage."""
     caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
-    refusals = list[str]()
-    monkeypatch.setattr(
-        fingerprint,
-        "_class_key",
-        functools.partial(_helper_refused_identity, refusals, fingerprint._class_key),
-    )
     route = source_races.Route(same_stat_project, "pipeline", "project")
-    manifests = list[dict[str, str]]()
-    fallbacks = list[int]()
-    for left, right in (("Kind", "1"), ("Kind", "1"), ("1", "Kind")):
-        route.write(
-            _CLASS_DEFAULT_TEMPLATE.format(left=left, right=right, container=container).encode()
-        )
-        module = route.load(monkeypatch)
-        info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
-        manifests.append(
-            api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
-        )
-        fallbacks.append(_helper_refused_fallbacks(caplog, "Class 'Kind'"))
-    _helper_assert_refusal_reruns(manifests, fallbacks, refusals, "Kind")
+    low, high = 1, 4000
+    while low < high:
+        terms = (low + high + 1) // 2
+        try:
+            _helper_deep_default_manifest(route, monkeypatch, "1" + " + 0" * terms, "2")
+        except exceptions.PivotError:
+            high = terms - 1
+        else:
+            low = terms
+    assert low < 4000, "The walk must refuse a deep enough default expression"
+    deep = "1" + " + 0" * low
+    caplog.clear()
+    refused = mocker.spy(fingerprint, "_relation_refused_digest")
+    runs = [
+        _helper_deep_default_manifest(route, monkeypatch, left, right)
+        for left, right in ((deep, "2"), (deep, "2"), ("2", deep))
+    ]
+    assert refused.call_count == 0, "The mask must not refuse a masked expression"
+    assert [output for output, _ in runs] == ["5", "5", "4"]
+    fallbacks = shared.fallback_count(caplog)
+    assert runs[2][1] != runs[1][1] or fallbacks > 0, (
+        "A source swap of the expressions must rerun the stage"
+    )
