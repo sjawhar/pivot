@@ -469,6 +469,35 @@ def test_flock_takes_a_lock_whose_filesystem_gives_no_statfs(
         assert not _helper_free_at_once(lock_dir, "first"), "the run took no lock"
 
 
+def _helper_lexists_after_mkdir(
+    real: Any, made: pathlib.Path, path: os.PathLike[str] | str
+) -> bool:
+    """``os.path.lexists``, which first makes ``made`` when asked about it, as another settle of
+    the same run makes the lock directory between the check's two reads."""
+    if os.fspath(path) == os.fspath(made):
+        made.mkdir(exist_ok=True)
+    return real(path)
+
+
+def test_flock_takes_its_locks_when_another_settle_makes_their_directory_meanwhile(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The lock directory appears between the check's read that finds no directory and its read
+    of what stands there: the check finds nothing and the run takes the lock, as concurrent
+    settles of one run do."""
+    lock_dir = tmp_path / "locks"
+    requests = [_helper_make_request("first", _FlockLockMode.WRITE)]
+    monkeypatch.setattr(
+        os.path,
+        "lexists",
+        functools.partial(_helper_lexists_after_mkdir, os.path.lexists, lock_dir),
+    )
+
+    assert _flock_mod.acquire_problem(lock_dir, requests) is None
+    with _FlockLockService(lock_dir).acquire_many(requests):
+        assert not _helper_free_at_once(lock_dir, "first"), "the run took no lock"
+
+
 def test_flock_crash_recovery_fd_close(tmp_path: pathlib.Path) -> None:
     svc = _FlockLockService(tmp_path / "locks")
     key = "crash/test"

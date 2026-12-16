@@ -88,9 +88,10 @@ def acquire_problem(lock_dir: pathlib.Path, requests: list[LockRequest]) -> OSEr
     run's alone."""
     if not os.path.isdir(lock_dir):
         if os.path.lexists(lock_dir):
-            return _error(errno.EEXIST, lock_dir)
-        number = state_dir_mod.creation_errno(lock_dir)
-        if number is not None:
+            # Another settle of the run can make the directory between the two reads
+            if not os.path.isdir(lock_dir):
+                return _error(errno.EEXIST, lock_dir)
+        elif (number := state_dir_mod.creation_errno(lock_dir)) is not None:
             return _error(number, lock_dir)
     for key in sorted({request["key"] for request in requests}):
         problem = _open_problem(lock_path(lock_dir, key))
