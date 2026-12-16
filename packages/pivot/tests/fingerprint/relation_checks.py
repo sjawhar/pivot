@@ -197,12 +197,12 @@ def _schema_hash(model: Any, schema: object, defaults: list[str]) -> str | None:
     return fingerprint._observation_digest(payload)
 
 
-def characters(written: Any, rendered: Any) -> int:
-    """The characters `json.dumps` (`written`, spied) and the renderings
+def characters(written: list[str], rendered: Any) -> int:
+    """The characters `json.dumps` wrote (`written`, its texts) and the renderings
     (`fingerprint._RelationRendering.render`, spied) wrote: a rendering's text for each part
     once, as a part's text met again is the one it kept."""
     texts = {
         (id(call.args[0]), id(call.args[1])): text
         for call, text in zip(rendered.call_args_list, rendered.spy_return_list, strict=True)
     }
-    return sum(map(len, written.spy_return_list)) + sum(map(len, texts.values()))
+    return sum(map(len, written)) + sum(map(len, texts.values()))

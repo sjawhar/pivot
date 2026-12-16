@@ -1205,7 +1205,7 @@ def _helper_fingerprint(
         sorted(certificates[False]),
         any(found is not None for found in orbits.spy_return_list),
         tally.visits,
-        relation_checks.characters(types.SimpleNamespace(spy_return_list=tally.texts), rendered),
+        relation_checks.characters(tally.texts, rendered),
         {key: value for key, value in manifest.items() if key.startswith("values:")},
         observations,
         text,

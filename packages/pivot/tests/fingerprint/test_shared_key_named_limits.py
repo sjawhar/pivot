@@ -235,6 +235,51 @@ def _helper_joint_project(
     return {"pipeline.py": pipeline + _STAGE_TAIL.format(output="_BOUND()")}
 
 
+# Two classes `C` in a set, each read through a closure told apart only by a `tag` no walk reads.
+# In a class body `f_locals` is the namespace itself, so `_set` binds `SCALE` in its caller's.
+_FRAME_PIPELINE = """import functools
+import sys
+
+from pivot import Pipeline, stage
+
+
+def _set(name, value):
+    sys._getframe(1).f_locals[name] = value
+
+
+def make(cls):
+    def _helper():
+        return cls.SCALE
+
+    _helper.__qualname__ = "_helper"
+    return _helper
+
+
+class C:
+    _set("SCALE", {left})
+
+
+_LEFT = make(C)
+_LEFT.tag = "left"
+
+
+class C:
+    _set("SCALE", {right})
+
+
+_RIGHT = make(C)
+_RIGHT.tag = "right"
+del C
+
+
+def collect(fs):
+    return sorted((f.tag, f()) for f in fs)
+
+
+_BOUND = functools.partial(collect, frozenset((_LEFT, _RIGHT)))
+"""
+
+
 def _helper_classes_project(pipeline: str, values: tuple[int, int]) -> dict[str, str]:
     """A one-file project whose `pipeline` builds its first class (tag `left`) from the first of
     `values` and its second (tag `right`) from the second."""
@@ -446,5 +491,20 @@ def test_a_swap_of_the_bases_of_two_pydantic_models_reruns_the_stage(
         (2, 1): "[('left', False), ('right', True)]",
     }
     project = functools.partial(_helper_classes_project, _BASED_PIPELINE)
+    cached, forced = _helper_cached_and_forced(tmp_path, project, _SWAP, outputs)
+    assert cached == forced, "The swap must rerun the stage: the cached output is the old one"
+
+
+def test_a_swap_of_values_written_through_the_callers_frame_reruns_the_stage(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Two classes `C` in a set, each read through a closure told apart only by a tag no walk
+    reads, bind `SCALE` by calling `_set("SCALE", v)` in their bodies with their own literals,
+    where `_set` is a module-level function that writes its caller's frame; a source edit swaps
+    the literals. The value-blind graph hides each class statement whole, so the holders are
+    symmetric, the stage takes the fallback, and `pivot repro` writes what `pivot repro --force`
+    writes."""
+    outputs = {(1, 2): "[('left', 1), ('right', 2)]", (2, 1): "[('left', 2), ('right', 1)]"}
+    project = functools.partial(_helper_classes_project, _FRAME_PIPELINE)
     cached, forced = _helper_cached_and_forced(tmp_path, project, _SWAP, outputs)
     assert cached == forced, "The swap must rerun the stage: the cached output is the old one"

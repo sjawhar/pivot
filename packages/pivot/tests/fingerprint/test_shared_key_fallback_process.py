@@ -1194,6 +1194,11 @@ class UnitB:
     pass
 
 
+class Number(enum.IntEnum):
+    ONE = 1
+    TWO = 2
+
+
 def from_hint(func):
     func.__defaults__ = (typing.get_args(func.__annotations__["x"])[1],)
     return func
@@ -1443,7 +1448,8 @@ with Pipeline("probe") as pipeline:
     result()
 """
 # How `make` reaches the holders' values from the object it is given, by reader: the attribute
-# `SCALE` of a class, or that enum member's value; that of a class inside `Outer` or of the class
+# `SCALE` of a class, or that enum member's value, also beside the class's method `read` held in a
+# cell of its own; that of a class inside `Outer` or of the class
 # `factory` makes, also where `factory` renames it `C`, with `Outer` or `factory` reached too;
 # the default of the method `read` of a class `K`, of a function `read`, or of the function
 # `read` that `factory` makes, with `factory` reached too; or a pydantic model's schema, the
@@ -1466,6 +1472,24 @@ _CLASS_READERS = {
         "values:const:pipeline.C.SCALE",
     ),
     "method": ("K", "held", "(inner.read(None), inner.NAME)", "values:default:pipeline.K.read.x"),
+    "method-pair": (
+        "K",
+        "held",
+        "(inner.read(None), inner.other(None), inner.NAME)",
+        "values:default:pipeline.K.other.y",
+    ),
+    "registered-factory": (
+        "factory",
+        "(lambda box: (held(box), box[0].C)[1])([])",
+        "(inner.SCALE, held.__name__)",
+        "values:const:pipeline.factory.<locals>.Outer.C.SCALE",
+    ),
+    "class-and-method": (
+        "C",
+        "held.read",
+        "(held.SCALE, inner(None))",
+        "values:const:pipeline.C.SCALE",
+    ),
     "function": ("read", "held", "inner()", "values:default:pipeline.read.x"),
     "function-factory": (
         "factory",
@@ -1767,6 +1791,46 @@ _HIDDEN_TEXT_CASES = {
     ),
     "body-read-beside-a-masked-default": _HolderCase(
         "def read(x={v}):\n    return (x, B)\n", "function", ("A", "B")
+    ),
+    "method-holder-in-class-holder": _HolderCase(
+        "class C:\n    SCALE = {v}\n\n    def read(self, x={v}):\n        return x * {v}\n",
+        "class-and-method",
+    ),
+    "method-beside-holder-body": _HolderCase(
+        "class K:\n    NAME = 'x'\n\n    def read(self, x={v}):\n        return {v}\n\n"
+        + "    def other(self, y={v}):\n        return y\n",
+        "method-pair",
+    ),
+    "factory-ends-with-a-definition": _HolderCase(
+        "def factory(box):\n    @box.append\n    class Outer:\n        class C:\n            SCALE = {v}\n",
+        "registered-factory",
+    ),
+    "enum-class-the-values-reach": _HolderCase(
+        "class E(enum.IntEnum):\n    PICK = {v}\n\n\ndef read(x=E.PICK):\n    return int(x)\n",
+        "function",
+    ),
+    "function-holder-enclosing-a-holder": _HolderCase(
+        "def read(\n    x={v},\n    f=lambda y={v}: y,\n):\n    return x, f(), {v}\n", "function"
+    ),
+    "factory-default-enum": _HolderCase(
+        "def factory():\n    def read(x=Number.{v}):\n        return x\n\n    return read\n",
+        "function-factory",
+        ("ONE", "TWO"),
+    ),
+    "factory-default-global": _HolderCase(
+        "def factory():\n    def read(x={v}):\n        return x\n\n    return read\n",
+        "function-factory",
+        ("A", "B"),
+    ),
+    "pydantic-field-default": _HolderCase(
+        "class C(pydantic.BaseModel):\n    SCALE: int = {v}\n", "schema"
+    ),
+    "pydantic-annotated-metadata": _HolderCase(
+        "class C(pydantic.BaseModel):\n    SCALE: typing.Annotated[int, pydantic.Field(gt={v})] = 5\n",
+        "schema",
+    ),
+    "pydantic-field-call-default": _HolderCase(
+        "class C(pydantic.BaseModel):\n    SCALE: int = pydantic.Field(default={v})\n", "schema"
     ),
     "pydantic-field-against-classvar": _HolderCase(
         "class C(pydantic.BaseModel):\n    SCALE: {v}\n",
@@ -2299,7 +2363,7 @@ def test_copies_inside_a_deep_value_beside_holders_write_characters_linear_in_it
             mocker.stop(written)
             mocker.stop(rendered)
         assert shared.DEFAULT_VALUE_KEY in manifest, manifest
-        characters.append(relation_checks.characters(written, rendered))
+        characters.append(relation_checks.characters(written.spy_return_list, rendered))
     assert characters[1] <= 6 * characters[0], f"Characters by depth 150 and 600: {characters}"
 
 
