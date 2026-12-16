@@ -27,6 +27,7 @@ from pivot import cli, compose, exceptions, project
 from pivot.cli import _run_common, repro, run
 from pivot.cli import helpers as cli_helpers
 from pivot.engine import agent_rpc, start
+from pivot.storage import mounts
 from tests.cli import test_shared_run_cache
 from tests.cli import test_skip_decision_agreement as agreement
 from tests.engine import test_start_writes_agree as read_faults
@@ -446,7 +447,13 @@ def _trace(runner: CliRunner, argv: list[str]) -> _Trace:
     monitoring.set_events(tool, monitoring.events.PY_START)
     result: Result | None = None
     try:
-        result = runner.invoke(cli.cli, argv)
+        with pytest.MonkeyPatch.context() as patch:
+            # Each command reads the mount table first as a new process does. A mount another
+            # process makes meanwhile (another test worker's bind mount) would otherwise make one
+            # command of the pair read it again where the other uses the process's memo.
+            patch.setattr(mounts, "_MOUNTS_MEMO", mounts._MountsMemo())
+            patch.setattr(mounts, "mount_generation", lambda: 0)
+            result = runner.invoke(cli.cli, argv)
     except _ReachedStart:
         pass
     finally:
