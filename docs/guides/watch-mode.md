@@ -85,7 +85,8 @@ Changes that trigger re-runs:
   such a run writes for it is new; `pivot verify` fails the stage
   and every stage downstream of it, and `pivot pull` recovers nothing at or below it. A downstream
   stage whose inputs are unchanged stays cached. To end the reruns, give the holders distinct
-  names, or make what tells them apart state Pivot reads
+  names, or make them differ in something Pivot reads other than their values under a shared
+  key, such as their code
   ([Shared value keys](../architecture/fingerprinting.md#shared-value-keys))
 
 Changes that do **not** trigger re-runs:
