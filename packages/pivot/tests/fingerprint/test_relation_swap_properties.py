@@ -998,7 +998,8 @@ def test_copies_of_a_part_of_an_observation_are_a_named_limit(
 
 # Each producer through `metadata`, and the `default` producer through each other route but
 # `setattr-name`, each with the first kind the producer takes, or a string where the route needs
-# one.
+# one. No producer takes a library function first, and most write one in an `ext:` entry, which
+# no other kind gives, so each producer that takes one also does so through `metadata`.
 _BUILDS = [
     *(
         (producer, "metadata", _PRODUCER_KINDS.get(producer, ("int",))[0])
@@ -1009,12 +1010,17 @@ _BUILDS = [
         for way in _ROUTES
         if way not in ("metadata", "setattr-name")
     ),
+    *(
+        (producer, "metadata", "library")
+        for producer in _PRODUCERS
+        if "library" in _PRODUCER_KINDS.get(producer, ())
+    ),
 ]
 
 
 @pytest.mark.parametrize(
     ("producer", "way", "kind"),
-    [pytest.param(*build, id=f"{build[0]}-{build[1]}") for build in _BUILDS],
+    [pytest.param(*build, id="-".join(build)) for build in _BUILDS],
 )
 def test_each_producer_and_route_builds_a_value_blind_graph(
     same_stat_project: pathlib.Path,

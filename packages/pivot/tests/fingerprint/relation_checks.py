@@ -148,8 +148,10 @@ def unproduced_writes(build: Build) -> list[object]:
 def _produced(key: str, roots: tuple[Any, ...], forms: Any, owner: Any) -> set[str]:
     """Each value a caller of `fingerprint._put_value` that writes `key`'s kind of entry writes
     for the objects of `roots`, each root's form as the relation digest formed it (`forms`),
-    whose text is the one the producer's form writes; a loader's and a model's entry also take
-    the names of `owner`'s fields."""
+    whose text is the one the producer's form writes; a model's entry also takes the names of
+    `owner`'s fields. A loader's config entry has no case: a graph's only loader node is its
+    root, so no other owner shares that entry's key, and a key one owner writes is never
+    eligible."""
     texts = [forms.root(root).text for root in roots]
     found = set[str | None]()
     match key.partition(":")[0], [obj for _, obj, _ in roots]:
@@ -166,11 +168,6 @@ def _produced(key: str, roots: tuple[Any, ...], forms: Any, owner: Any) -> set[s
             found = {fingerprint._library_name(obj)}
         case "partial", [_]:
             found = {fingerprint._observation_digest(texts[0])}
-        case "loader", _:
-            names = [field.name for field in dataclasses.fields(owner)]
-            if len(names) == len(texts):
-                joined = ",".join(f"{name}={text}" for name, text in zip(names, texts, strict=True))
-                found = {fingerprint._observation_digest(joined)}
         case "schema", [schema, *_]:
             found = {_schema_hash(owner, schema, texts[1:])}
         case _:

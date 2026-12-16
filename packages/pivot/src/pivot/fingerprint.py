@@ -289,13 +289,12 @@ os.register_at_fork(after_in_child=_reset_pending_writes_lock_after_fork)
 _active_source_map: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
     "_active_source_map", default=None
 )
-# The forms of the relation digest forming trees (`_detached_sources`), or None: a class
-# identity and a class with no source are then formed by a relation digest's builder
-# (`_RelationBuilder`), with the trees and markers its renderings read, and kept apart from the
-# walk's own identities, which carry neither; and a function identity takes each structured
-# default or cell from those forms (`_RelationForms.bound`), so it is formed once.
-_relation_trees: contextvars.ContextVar["_RelationForms | None"] = contextvars.ContextVar(
-    "_relation_trees", default=None
+# Whether a relation digest is forming trees (`_detached_sources`): a class identity and a class
+# with no source are then formed by a relation digest's builder (`_RelationBuilder`), with the
+# trees and markers its renderings read, and kept apart from the walk's own identities, which
+# carry neither.
+_relation_trees: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_relation_trees", default=False
 )
 
 type CodeContributions = dict[str, dict[str | None, set[str]]]
@@ -2716,41 +2715,16 @@ class _RelationForms:
     identities: dict[int, tuple["_Form", "_Form"]] = dataclasses.field(
         default_factory=dict[int, tuple["_Form", "_Form"]]
     )
-    # The roots being formed now, by their keys in `roots`.
-    forming: set[tuple[str, int, str]] = dataclasses.field(
-        default_factory=set[tuple[str, int, str]]
-    )
 
     def root(self, root: "_RelationRoot") -> "_Form":
         kind, value, subject = root
-        key = (kind, id(value), subject)
-        found = self.roots.get(key)
+        found = self.roots.get((kind, id(value), subject))
         if found is None:
-            self.forming.add(key)
-            try:
-                found = self.roots[key] = (value, _relation_root_form(root))
-            finally:
-                self.forming.discard(key)
+            found = self.roots[kind, id(value), subject] = (
+                value,
+                _relation_unrefused(_relation_root_form(root)),
+            )
         return found[1]
-
-    def bound(self, value: object, active: Collection[int]) -> "_Form | None":
-        """`value`, a default or cell inside a function identity, as its value root
-        (`root`), or None where it is being formed as one now, or its form reaches an object
-        on the path of the builder asking (`active`, by id): there the builder forms it in
-        place, so a cycle back to that path is written as a cycle, as `_form` writes it."""
-        root = ("value", value, _DEFAULT_SUBJECT)
-        if ("value", id(value), _DEFAULT_SUBJECT) in self.forming:
-            return None
-        form = self.root(root)
-        # A part too deep to write names the builder's subject in its refusal, which the root's
-        # builder writes otherwise.
-        if any(kind is _ReportKind.DEEP for _, kind, _ in form.reports):
-            return None
-        if any(id(getattr(obj, "obj", obj)) in active for _, _, obj in form.reports) or (
-            form.objects is not None and any(id(obj) in active for obj in form.objects.values())
-        ):
-            return None
-        return form
 
     def metadata(self, item: object) -> "_Form":
         found = self.items.get(id(item))
@@ -2800,7 +2774,9 @@ def _relation_replay(node: _Node, forms: _RelationForms) -> _NodeRelations:
                 relation.roots.append((prefix, form))
                 _relation_attach(relation, prefix, form, children, entry_targets)
             case _EnumEvent(path, value, recording):
-                form = _identity_form(_relation_form(value, recording=recording))
+                form = _identity_form(
+                    _relation_unrefused(_relation_form(value, recording=recording))
+                )
                 relation.roots.append((path, form))
                 _relation_attach(relation, path, form, {}, {})
             case _RegistrationEvent(path, child_start):
@@ -2863,21 +2839,25 @@ def _relation_root_form(root: _RelationRoot) -> "_Form":
             return builder.finish(builder.parts(builder.keyword_rows(value.keywords)))
 
 
+def _relation_unrefused(form: "_Form") -> "_Form":
+    """`form`, formed by a recording builder, or the refusal its first part too deep to write
+    holds (`_ReportKind.DEEP`), which leaves the relation digest (`_relation_digest`)."""
+    for _, kind, message in form.reports:
+        if kind is _ReportKind.DEEP:
+            raise _DeepInputRefusal(message)
+    return form
+
+
 def _relation_identity_forms(
     cls: type[Any], in_value: bool, hashed: bool
 ) -> tuple["_Digested | None", list["_Form"]]:
     """The key of class node `cls` as a relation digest keys it (`_class_key`) where it holds a
-    digest of a form (`_Digested`), else None, as where it is refused; and its identity forms,
-    and its hash's when `hashed`, as `_add_callable` keyed and hashed it: a refusal of either
-    keeps the forms found before it."""
+    digest of a form (`_Digested`), else None; and its identity forms, and its hash's when
+    `hashed`, as `_add_callable` keyed and hashed it."""
     forms = list[_Form]()
-    key: object = None
-    try:
-        key = _class_key(cls, in_value=in_value, identity_forms=forms)
-        if hashed:
-            hash_function_ast(cls, identity_forms=forms)
-    except _DeepInputRefusal:
-        pass
+    key = _class_key(cls, in_value=in_value, identity_forms=forms)
+    if hashed:
+        hash_function_ast(cls, identity_forms=forms)
     return (key if type(key) is _Digested else None), forms
 
 
@@ -2959,7 +2939,7 @@ class _RelationRendering:
     texts, and a member or entry is tied where its rank or key text is another's. A form's text
     kept inside another (`_EmbeddedText`), and a digest of one (`_Digested`), are written from
     this rendering of that form. A form whose exact text is too deep to write is written as too
-    deep, as is a part written as it was formed that `json.dumps` refuses as too deep.
+    deep.
 
     Each part is marked once, and a text is written on its own only for a root, a rewritten
     set's member or mapping's entry, and a form kept inside another; any other part's text is
@@ -3114,7 +3094,8 @@ class _RelationRendering:
 
     def written(self, part: Any) -> str:
         """The text of rewritten `part`, each text under it that is written on its own already
-        written (`nested`), kept by its id."""
+        written (`nested`), kept by its id. A part whose text another render wrote is taken as
+        written, as `own_children` lists nothing under it."""
         chunks = list[str]()
         # Each item is a text to write, or a part to write in its place.
         stack: list[tuple[bool, Any]] = [(False, part)]
@@ -3122,6 +3103,10 @@ class _RelationRendering:
             literal, item = stack.pop()
             if literal:
                 chunks.append(item)
+                continue
+            found = self.texts.get(id(item))
+            if found is not None and found[0] is item:
+                chunks.append(found[1])
                 continue
             mark = self.marked(item)
             if mark is not None and mark.replaced is not None:
@@ -3312,12 +3297,12 @@ def _relation_key_text(key: Any) -> str:
 
 
 def _relation_dumps(part: Any) -> str:
-    """`part` written as it was formed, or as too deep where `json.dumps` refuses it so, as the
-    builder that formed it writes a form (`_FormBuilder.text`)."""
+    """`part` written as it was formed, or the refusal of a part too deep for `json.dumps`, which
+    leaves the relation digest (`_relation_digest`)."""
     try:
         return json.dumps(part)
     except RecursionError:
-        return _TOO_DEEP_TEXT
+        raise _DeepInputRefusal(f"{_DEFAULT_SUBJECT} is nested too deep to fingerprint") from None
 
 
 def _relation_scalar(part: Any) -> bool:
@@ -3886,11 +3871,7 @@ def _relation_masked_label(owner: object) -> Any:
         return ["masked-class", _definition_ref(cls)]
     function = _read_step(owner, "wr") if owner_type is _LRU_CACHE_TYPE else owner
     if type(function) is types.FunctionType:
-        try:
-            code = _relation_holder_code(function, None)
-        except _DeepInputRefusal:
-            code = _TOO_DEEP
-        return ["masked-function", _definition_ref(function), code]
+        return ["masked-function", _definition_ref(function), _relation_holder_code(function, None)]
     return ["masked", _definition_ref(owner_type)]
 
 
@@ -4238,12 +4219,10 @@ def _index_identity_target(
 
 def _relation_unread_label(obj: object, kind: "_ReportKind") -> object:
     """The label a relation graph gives a part whose state no row reads: its kind and class, as
-    `_form` writes the opaque, hooked, mark, proxy and too-deep rows, with a `callable` label of
+    `_form` writes the opaque, hooked, mark and proxy rows, with a `callable` label of
     its own for a callable loader. Two such parts of one class look alike, so the orbit check
     (`_relation_orbit_fallback`) decides whether their holders must take the fallback."""
     match kind:
-        case _ReportKind.DEEP:
-            return _TOO_DEEP
         case _ReportKind.HOOKED:
             return ["hooked", _definition_ref(cast("type[Any]", obj))]
         case _ReportKind.MARK:
@@ -4893,13 +4872,13 @@ def _relation_holder_ref(owner: object) -> str:
 
 
 @contextlib.contextmanager
-def _detached_sources(forms: "_RelationForms") -> Generator[None]:
-    """Read the relation graph's metadata, and form its trees into `forms` (`_relation_trees`),
-    without adding to the stage's source evidence: neither may add an ordinary entry, such as
+def _detached_sources() -> Generator[None]:
+    """Read the relation graph's metadata, and form its trees (`_relation_trees`), without adding
+    to the stage's source evidence: neither may add an ordinary entry, such as
     `unreadable-source:`."""
     evidence = _active_evidence.set(None)
     sources = _active_source_map.set(None)
-    trees = _relation_trees.set(forms)
+    trees = _relation_trees.set(True)
     try:
         yield
     finally:
@@ -4935,13 +4914,7 @@ def _relation_holder_codes(
             owned.setdefault(digest, (node, set[str]()))[1].update(found)
     codes = dict[str, str]()
     for digest, (node, found) in owned.items():
-        # A cached digest is read without parsing, so masking can be the first parse of a source
-        # too deep for the stack left here; such a holder's code is written too deep, as
-        # `_relation_masked_label` writes it.
-        try:
-            codes[digest] = _relation_holder_code(node.obj, frozenset(found))
-        except _DeepInputRefusal:
-            codes[digest] = _TOO_DEEP
+        codes[digest] = _relation_holder_code(node.obj, frozenset(found))
     return codes
 
 
@@ -4969,33 +4942,41 @@ def _relation_digest(
     process, after a watch reload, and on each call outside `Pipeline.ensure_fingerprint`'s memo,
     such as `pivot.api.stage_fingerprint`; within one loaded pipeline, status, commit and the run
     read the memo's one fingerprint. Otherwise any change to the assignment of values changes the
-    exact graph's canonical form."""
-    forms = _RelationForms()
-    with _detached_sources(forms):
-        relations = {node: _relation_replay(node, forms) for node in nodes}
-        exact = _RelationTexts(nodes, relations, _ExactLeaf())
-        records, objects = _relation_records(nodes, families, exact)
-        metadata = {
-            node: [
-                ((*prefix, *route), item)
-                for prefix, owner, kind in relations[node].metadata
-                for route, item in _metadata_items(owner, kind)
-            ]
-            for node in nodes
-        }
-        graph = _relation_reduced(
-            _relation_graph(nodes, relations, families, records, metadata, exact, forms)
-        )
-        blind = _relation_blind(nodes, relations, families, owners, eligible, forms)
-        blind_records, _ = _relation_records(nodes, families, blind)
-        value_blind = _relation_reduced(
-            _relation_graph(nodes, relations, families, blind_records, metadata, blind, forms)
-        )
-        texts = {
-            identity: json.dumps(sites, separators=(",", ":"))
-            for identity, sites in records.items()
-        }
-        symmetric = _relation_orbit_fallback(value_blind, texts)
+    exact graph's canonical form.
+
+    The relation digest forms values, parses holders' sources and writes texts again, deeper in
+    the stack than the walk, and parses a source whose digest the walk read from a cache: where
+    any of that refuses for depth, no label stands for what it could not form, so the stage
+    takes the fallback (`_relation_refused_digest`)."""
+    with _detached_sources():
+        try:
+            forms = _RelationForms()
+            relations = {node: _relation_replay(node, forms) for node in nodes}
+            exact = _RelationTexts(nodes, relations, _ExactLeaf())
+            records, objects = _relation_records(nodes, families, exact)
+            metadata = {
+                node: [
+                    ((*prefix, *route), item)
+                    for prefix, owner, kind in relations[node].metadata
+                    for route, item in _metadata_items(owner, kind)
+                ]
+                for node in nodes
+            }
+            graph = _relation_reduced(
+                _relation_graph(nodes, relations, families, records, metadata, exact, forms)
+            )
+            blind = _relation_blind(nodes, relations, families, owners, eligible, forms)
+            blind_records, _ = _relation_records(nodes, families, blind)
+            value_blind = _relation_reduced(
+                _relation_graph(nodes, relations, families, blind_records, metadata, blind, forms)
+            )
+            texts = {
+                identity: json.dumps(sites, separators=(",", ":"))
+                for identity, sites in records.items()
+            }
+            symmetric = _relation_orbit_fallback(value_blind, texts)
+        except _DeepInputRefusal as refusal:
+            return _relation_refused_digest(refusal, eligible)
     if symmetric is not None:
         token = os.urandom(8).hex()
         for order, (identity, vertex) in enumerate(graph.holders.items()):
@@ -5018,6 +4999,23 @@ def _relation_digest(
             ", ".join(f"'values:{key}'" for key in shared),
         )
     return _canonical_relation_digest(graph.local, graph.edges)
+
+
+def _relation_refused_digest(refusal: _DeepInputRefusal, eligible: frozenset[str]) -> str:
+    """The relation digest of a projection whose relation digest refused a part for depth: one
+    drawn for this fingerprint, as the fallback's, with one warning that names the stage, the
+    refusal and the shared keys, unless the stage holds a refusal of its own already."""
+    if not _capture_errors.get():
+        _logger.warning(
+            "Stage '%s': %s, so Pivot cannot compare the holders of %s without their values. "
+            + "Using non-deterministic fallback — this stage will re-run in every new process and "
+            + "after every watch reload, and pivot verify will not pass. Make that source or value "
+            + "shallower for stable fingerprinting.",
+            _current_stage_name.get() or "<unknown>",
+            refusal,
+            ", ".join(f"'values:{key}'" for key in sorted(eligible)),
+        )
+    return xxhash.xxh64(os.urandom(16)).hexdigest()
 
 
 def _project(
@@ -9506,10 +9504,7 @@ def _relation_descriptor_form(value: object) -> _Form | None:
     declared = _relation_descriptor_state(value)
     if declared is None:
         return None
-    try:
-        return _identity_form(_relation_form(declared))
-    except _DeepInputRefusal:
-        return None
+    return _identity_form(_relation_form(declared))
 
 
 def _relation_descriptor_state(value: object) -> tuple[object, object] | None:
@@ -9541,14 +9536,8 @@ def _relation_callable_form(value: object, walked_classes: set[int]) -> _Form | 
 
 
 def _metadata_form(item: object) -> _Form:
-    """Keep metadata identity reports; a depth refusal takes the object's fallback label."""
-    try:
-        return _identity_form(_relation_form(item))
-    except _DeepInputRefusal:
-        return _Form(
-            json.dumps(_TOO_DEEP),
-            (((), _ReportKind.IDENTITY, _IdentityTarget(item, unread=_ReportKind.DEEP)),),
-        )
+    """A piece of `Annotated` metadata as a form that keeps its identity reports."""
+    return _identity_form(_relation_form(item))
 
 
 # What `_form` names a value too deep to write when its caller names none.
@@ -10141,8 +10130,13 @@ class _FormBuilder:
     def binding(self, value: Any, /, *_steps: str) -> Any:
         """The form of a closure cell or default value in a function identity, reached at
         steps only a relation digest's builder writes (`_RelationBuilder`)."""
-        marker = _binding_marker(value)
-        return self.build(value) if marker is None else marker
+        from pivot import compose
+
+        if value is _EMPTY_CELL:
+            return ["empty"]
+        if _is_artifact_handles(value, compose.ArtifactHandle):
+            return ["handle"]
+        return self.build(value)
 
     # -- composite rows: their state is formed, one step per part --------------------------------
     # A row returns the value's form when it forms no part, else the generator that forms them.
@@ -10725,9 +10719,13 @@ class _RelationBuilder(_FormBuilder):
 
     @typing.override
     def report(self, kind: _ReportKind, obj: Any, *steps: str) -> None:
-        kept = _quiet_report(kind, obj) if self.quiet else (kind, obj)
-        if kept is not None:
-            self.reports.append(((*self.path, *steps), *kept))
+        if self.quiet and kind not in (_ReportKind.IDENTITY, _ReportKind.DEEP):
+            if kind in _UNREAD_KINDS:
+                obj = _IdentityTarget(obj, unread=kind)
+            elif kind not in (_ReportKind.FUNCTION, _ReportKind.CLASS, _ReportKind.LOADER):
+                return
+            kind = _ReportKind.IDENTITY
+        self.reports.append(((*self.path, *steps), kind, obj))
 
     @typing.override
     def relate(self, obj: Any, /, *steps: str) -> None:
@@ -10744,58 +10742,12 @@ class _RelationBuilder(_FormBuilder):
 
     @typing.override
     def binding(self, value: Any, /, *steps: str) -> Any:
-        """The value's form, at `steps`: a structured value the relation digest also forms as a
-        value root is taken from it (`_RelationForms.bound`, `adopt`), so it is formed once."""
         depth = len(self.path)
         self.path.extend(steps)
         try:
-            marker = _binding_marker(value)
-            if marker is not None:
-                return marker
-            forms = _relation_trees.get()
-            if (
-                forms is not None
-                and id(_type_of(value)) not in _SCALAR_TYPE_IDS
-                and (form := forms.bound(value, self.active)) is not None
-            ):
-                self.adopt(form)
-                return form.built
-            return self.build(value)
+            return super().binding(value)
         finally:
             del self.path[depth:]
-
-    def adopt(self, form: _Form) -> None:
-        """Take `form`, formed apart, as the part at the current path, as this builder would have
-        formed it here: its reports as `report` keeps them, the occurrences that keep a report,
-        and the objects its parts formed with the bounds of their reports."""
-        prefix = tuple(self.path)
-        offset = len(self.reports)
-        positions = [0]
-        for path, kind, obj in form.reports:
-            kept = _quiet_report(kind, obj) if self.quiet else (kind, obj)
-            if kept is not None:
-                self.reports.append(((*prefix, *path), *kept))
-            positions.append(len(self.reports) - offset)
-        kept_occurrences, roots = _relation_kept_occurrences(
-            form.occurrences,
-            form.roots,
-            [
-                positions[occurrence.end] > positions[occurrence.start]
-                for occurrence in form.occurrences
-            ],
-            positions,
-        )
-        occurrence_offset = len(self.occurrences)
-        self.occurrences.extend(
-            _rebased_occurrences(kept_occurrences, prefix, 0, offset.__add__, occurrence_offset)
-        )
-        self.roots.extend(root + occurrence_offset for root in roots)
-        if form.objects is not None:
-            self.objects.update(form.objects)
-        for part, bounds in (form.spans or {}).items():
-            self.spans.setdefault(part, []).extend(
-                (offset + positions[start], offset + positions[end]) for start, end in bounds
-            )
 
     @typing.override
     def enter(self, value: Any) -> Any:
@@ -11019,31 +10971,6 @@ class _RelationBuilder(_FormBuilder):
             )
         )
         self.roots.extend(child + occurrence_offset for child in form.roots)
-
-
-def _binding_marker(value: Any) -> Any:
-    """The form a function identity writes for an empty cell or an artifact handle in place of
-    the value's, or None for any other value."""
-    from pivot import compose
-
-    if value is _EMPTY_CELL:
-        return ["empty"]
-    if _is_artifact_handles(value, compose.ArtifactHandle):
-        return ["handle"]
-    return None
-
-
-def _quiet_report(kind: _ReportKind, obj: Any) -> tuple[_ReportKind, Any] | None:
-    """A report as a quiet relation digest's builder keeps it, inside a function identity: an
-    identity or a refusal as it is, a part no row reads and a function, class or loader as an
-    identity, and nothing else."""
-    if kind is _ReportKind.IDENTITY or kind is _ReportKind.DEEP:
-        return kind, obj
-    if kind in _UNREAD_KINDS:
-        return _ReportKind.IDENTITY, _IdentityTarget(obj, unread=kind)
-    if kind in (_ReportKind.FUNCTION, _ReportKind.CLASS, _ReportKind.LOADER):
-        return _ReportKind.IDENTITY, obj
-    return None
 
 
 def _proxied_mapping(proxy: Any) -> Any:
@@ -12104,7 +12031,7 @@ def _class_identity_items(cls: type[Any]) -> list[tuple[str, Any]]:
 def _identity_memo_kind(kind: str) -> str:
     """A class identity's memo kind: a relation digest's (`_relation_trees`) apart from the
     walk's, as only its forms carry trees."""
-    return f"relation-{kind}" if _relation_trees.get() is not None else kind
+    return f"relation-{kind}" if _relation_trees.get() else kind
 
 
 def _computed_class_identity(cls: type[Any]) -> str:
@@ -12113,7 +12040,7 @@ def _computed_class_identity(cls: type[Any]) -> str:
     token = _enter_identity(cls)
     try:
         subject = _class_entry_subject(cls)
-        if _relation_trees.get() is None:
+        if not _relation_trees.get():
             parts = _class_identity_parts(
                 cls,
                 lambda _index, base: _base_key(base),
@@ -12778,40 +12705,30 @@ def _compute_function_hash(
                 _logger.warning(message, getattr(func, "__qualname__", func))
             return xxhash.xxh64(str(id(func)).encode()).hexdigest()
         metrics.end("fingerprint.inspect_getsource", _t_source)
-        return _syntax_digest(func, source)
+
+        step, _t_step = "fingerprint.ast_parse", metrics.start()
+        dedented_source = textwrap.dedent(source)
+        globals_dict = cast("dict[str, Any]", getattr(func, "__globals__", {}))
+        try:
+            with gc_guard.pause_gc():
+                try:
+                    tree = ast.parse(dedented_source)
+                except SyntaxError:
+                    metrics.end(step, _t_step)
+                    # Fallback: hash dedented source (not raw source)
+                    return xxhash.xxh64(dedented_source.encode()).hexdigest()
+                metrics.end(step, _t_step)
+                step, _t_step = "fingerprint.normalize_and_dump", metrics.start()
+                _strip_stage_decorator(tree, globals_dict)
+                tree = _normalize_ast(tree)
+                ast_str = ast.dump(tree, annotate_fields=True, include_attributes=False)
+        except RecursionError:
+            metrics.end(step, _t_step)
+            raise _DeepInputRefusal(_deep_source_message(func)) from None
+        metrics.end(step, _t_step)
+        return xxhash.xxh64(ast_str.encode()).hexdigest()
     finally:
         metrics.end("fingerprint._compute_function_hash", _t)
-
-
-def _syntax_digest(
-    func: Callable[..., Any], source: str, rewrite: Callable[[ast.Module], None] | None = None
-) -> str:
-    """The digest of `func`'s source, `source`: of its normalized syntax tree, after `rewrite`
-    changes it, or of the dedented text where it does not parse. Source too deep to parse
-    refuses `func`."""
-    step, _t_step = "fingerprint.ast_parse", metrics.start()
-    dedented_source = textwrap.dedent(source)
-    globals_dict = cast("dict[str, Any]", getattr(func, "__globals__", {}))
-    try:
-        with gc_guard.pause_gc():
-            try:
-                tree = ast.parse(dedented_source)
-            except SyntaxError:
-                metrics.end(step, _t_step)
-                # Fallback: hash dedented source (not raw source)
-                return xxhash.xxh64(dedented_source.encode()).hexdigest()
-            metrics.end(step, _t_step)
-            step, _t_step = "fingerprint.normalize_and_dump", metrics.start()
-            _strip_stage_decorator(tree, globals_dict)
-            if rewrite is not None:
-                rewrite(tree)
-            tree = _normalize_ast(tree)
-            ast_str = ast.dump(tree, annotate_fields=True, include_attributes=False)
-    except RecursionError:
-        metrics.end(step, _t_step)
-        raise _DeepInputRefusal(_deep_source_message(func)) from None
-    metrics.end(step, _t_step)
-    return xxhash.xxh64(ast_str.encode()).hexdigest()
 
 
 def _relation_mask_expressions(tree: ast.Module, steps: frozenset[str] | None) -> None:
@@ -12869,10 +12786,12 @@ def _relation_mask_expressions(tree: ast.Module, steps: frozenset[str] | None) -
 
 def _relation_holder_code(obj: Any, steps: frozenset[str] | None) -> str:
     """The code digest of holder `obj` in the value-blind relation graph: the digest of its
-    source (`_syntax_digest`) with the expression that writes each of its eligible observations
-    `steps` one placeholder (`_relation_mask_expressions`), as a source edit can move a value
-    between holders with its expression. Code read other than as source, a code object or a
-    name, holds no such expression and keeps its digest."""
+    normalized syntax tree, as `_compute_function_hash` writes it, with the expression that
+    writes each of its eligible observations `steps` one placeholder
+    (`_relation_mask_expressions`), as a source edit can move a value between holders with its
+    expression. Code read other than as source, a code object or a name, holds no such
+    expression and keeps its digest. A source too deep to parse here refuses the relation
+    digest (`_relation_digest`)."""
     target = _source_object(obj)
     if target is None or (hasattr(obj, "__wrapped__") and hasattr(obj, "__code__")):
         return hash_function_ast(obj)
@@ -12880,7 +12799,17 @@ def _relation_holder_code(obj: Any, steps: frozenset[str] | None) -> str:
         source = loaded_source.getsource(target, follow_wrapped=False)
     except (OSError, TypeError):
         return hash_function_ast(obj)
-    return _syntax_digest(obj, source, functools.partial(_relation_mask_expressions, steps=steps))
+    try:
+        with gc_guard.pause_gc():
+            tree = ast.parse(textwrap.dedent(source))
+            _strip_stage_decorator(tree, cast("dict[str, Any]", getattr(obj, "__globals__", {})))
+            _relation_mask_expressions(tree, steps)
+            text = ast.dump(_normalize_ast(tree), annotate_fields=True, include_attributes=False)
+    except SyntaxError:
+        return hash_function_ast(obj)
+    except RecursionError:
+        raise _DeepInputRefusal(_deep_source_message(obj)) from None
+    return xxhash.xxh64(text.encode()).hexdigest()
 
 
 # Namespace entries pydantic generates for a model from what `_pydantic_model_parts` records
@@ -12943,7 +12872,7 @@ def _sourceless_parts(cls: type) -> _Form:
     """What defines a class with no source: its module, name and bases, then, for a pydantic
     model, `_pydantic_model_parts`, and for any other class each entry of its own namespace
     (`_sourceless_form`). A form holds no memory address, and no text in it is rewritten."""
-    builder = (_RelationBuilder if _relation_trees.get() is not None else _FormBuilder)(
+    builder = (_RelationBuilder if _relation_trees.get() else _FormBuilder)(
         subject=_class_entry_subject(cls)
     )
     builder.quiet += 1

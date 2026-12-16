@@ -2887,7 +2887,10 @@ def test_opaque_enum_value_takes_a_per_object_fallback(
     )
 
 
-@pytest.mark.parametrize(_FALLBACK_SWAP_NAMES, _FALLBACK_SWAPS)
+@pytest.mark.parametrize(
+    _FALLBACK_SWAP_NAMES,
+    [pytest.param(*swap.values[:-1], 1, id=swap.id) for swap in _FALLBACK_SWAPS],
+)
 def test_metadata_only_class_too_deep_to_identify_takes_a_per_object_fallback(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2899,6 +2902,9 @@ def test_metadata_only_class_too_deep_to_identify_takes_a_per_object_fallback(
     expected_after: str,
     fallbacks: int,
 ) -> None:
+    """Only the relation digest forms metadata, and a class in it too deep to identify refuses
+    the relation digest: no label stands for what it could not form, so every container takes
+    the fallback, the tuple included."""
     _, declaration, lookup = _METADATA_ROUTES["hint"]
     source = _METADATA_HELD_TEMPLATE.format(
         future="", declaration=declaration, lookup=lookup, test='meta.TAG == "left"'

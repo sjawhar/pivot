@@ -1005,6 +1005,27 @@ def test_a_value_change_under_a_shared_key_reruns_the_stage(
         assert not _helper_value_keys(after)
 
 
+def test_a_swap_of_changed_literal_defaults_changes_the_manifest(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run-time swap of two holders' changed-literal defaults, each recorded by the hash of its
+    form, changes the manifest. It runs in this process, where the relation checks run, unlike
+    the `row17-default-changed-literal` row's `pivot repro`."""
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    route.write(_CASES["row17-default-changed-literal"]["before"].encode())
+    module = route.load(monkeypatch)
+    info = module.pipeline.get_stage("probe/result")
+    before = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    module._FIRST.__defaults__, module._helper.__defaults__ = (
+        module._helper.__defaults__,
+        module._FIRST.__defaults__,
+    )
+    after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    key = "values:default:pipeline._helper.x"
+    assert _helper_value_keys(before) == _helper_value_keys(after) == {key}
+    assert after[key] != before[key], "Swapped defaults must change which holder holds which"
+
+
 def test_a_code_change_without_values_reruns_the_stage(tmp_path: pathlib.Path) -> None:
     # A later-sorting alias keeps the edited definition out of the ordinary code entry.
     case = _Case(
