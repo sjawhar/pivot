@@ -774,7 +774,9 @@ class _DeepInputRefusal(exceptions.StageDefinitionError):
 @dataclasses.dataclass(slots=True, eq=False)
 class _BindingMember:
     """One considered binding: its strong owner, its relative path (the render tag), the lens
-    that locates the owner on replay, and every ordered value write. The lens is `holder` when
+    that locates the owner on replay, and every ordered value write, with how to form the value
+    it observes (`observed`, each `_RelationRoot` a relation digest forms as a tree, so a copy of
+    the value is told by its form, never by its manifest text). The lens is `holder` when
     the path's last step selects its owner (`_read_step` with `binding_owner`), and
     `value-holder` when the owner is the object the path reaches."""
 
@@ -784,6 +786,9 @@ class _BindingMember:
     path: tuple[str, ...]
     lens: str
     written: list[tuple[str, str]] = dataclasses.field(default_factory=list)
+    observed: list[tuple[str, tuple["_RelationRoot", ...]]] = dataclasses.field(
+        default_factory=list
+    )
 
 
 _active_binding: contextvars.ContextVar[_BindingMember | None] = contextvars.ContextVar(
@@ -807,12 +812,9 @@ class _Node:
     `children` each edge, `refusals` what its edges refused, and `sources` the files it hashed.
     `members` keeps each considered binding's owner by identity, render tag, owner lens and
     ordered writes, including empty observations. `reaches` keeps every form-report path to a
-    child view for replay. Relation labels use only `own_entries` and `own_contributions`, so
-    callee code stays on its own vertex; `read_edges` and `relation_reaches` retain non-callable
-    reads too. `occurrences` groups the latter without changing replay paths; `form_children`
-    marks children already in `relation_reaches`, through a form report or a registration
-    occurrence (`_record_registration`). `metadata`
-    names owners whose `Annotated` metadata only a relation digest reads (`_metadata_items`)."""
+    child view for replay. `relation` logs, in walk order, what only a relation digest reads
+    (`_RelationEvent`), or is None while nothing is logged: a stage with no eligible shared key
+    reads none of it, so a node pays for a log only once something writes to it."""
 
     obj: Any  # held, so its id is not reused while the walk lives
     kind: _NodeKind
@@ -820,27 +822,14 @@ class _Node:
     # Plain constructors: calling a parameterized alias such as `list[int]` costs about ten times
     # as much, and a walk builds a node for every object it reaches.
     entries: dict[str, str] = dataclasses.field(default_factory=dict)
-    own_entries: dict[str, str] = dataclasses.field(default_factory=dict)
-    own_contributions: CodeContributions = dataclasses.field(default_factory=dict)
-    read_edges: list[tuple[tuple[str, ...], str]] = dataclasses.field(default_factory=list)
     members: list[_BindingMember] = dataclasses.field(default_factory=list)
     reads: list[tuple[tuple[str, ...], Any, str]] = dataclasses.field(default_factory=list)
     children: list[tuple[tuple[str, ...], "_Node"]] = dataclasses.field(default_factory=list)
     reaches: list[tuple[tuple[str, ...], "_Node"]] = dataclasses.field(default_factory=list)
-    relation_reaches: list[tuple[tuple[str, ...], "_Node | str | _IdentityTarget"]] = (
-        dataclasses.field(default_factory=list)
-    )
-    form_children: set[int] = dataclasses.field(default_factory=set)
-    occurrences: list["_FormOccurrence"] = dataclasses.field(default_factory=list)
-    occurrence_roots: list[int] = dataclasses.field(default_factory=list)
-    namespaces: list[object] = dataclasses.field(default_factory=list)
-    identity_forms: list["_Form"] = dataclasses.field(default_factory=list)
-    metadata: list[tuple[tuple[str, ...], Any, "_MetadataKind"]] = dataclasses.field(
-        default_factory=list
-    )
     refusals: list[_Refusal] = dataclasses.field(default_factory=list)
     sources: dict[str, str] = dataclasses.field(default_factory=dict)
     contributions: CodeContributions = dataclasses.field(default_factory=dict)
+    relation: "list[_RelationEvent] | None" = None
 
 
 @typing.final
@@ -1831,12 +1820,43 @@ def _identity_target(obj: object, form: "_Form | None" = None) -> _IdentityTarge
     return _IdentityTarget(_binding_owner(obj), form)
 
 
+# What a node's expansion logs for a relation digest (`_Node.relation`), in walk order, each a
+# tuple whose first item names its kind; `_relation_replay` reads them:
+#   ("identity", path, obj, namespace)   an identity a reader reads, at `path`
+#   ("read", path, entry)                a manifest entry read at `path`
+#   ("admit", prefix, root, matched, targets, entry_targets)
+#                                        a value root acted on (`_admit`): how to form it again,
+#                                        the children its reports made, and what each report reached
+#   ("registration", path, children)     a registration starts, with the node's child count
+#   ("registered", children)             and ends (`_record_registration`)
+#   ("own", entry, digest, covered)      the node's own code entry and its module's coverage
+#   ("contribution", key, owner, digest) the node's own code contribution
+#   ("identity-forms", cls, in_value, hashed)
+#                                        a class node's identity forms (`_class_key`, and its hash's
+#                                        when `hashed`)
+#   ("metadata", path, owner, kind)      an owner whose `Annotated` metadata is read
+#   ("enum", path, value, recording)     an enum member's value, which its text names
+type _RelationEvent = tuple[Any, ...]
+# How to form a value root again (`_relation_root_form`): `("value", value, subject)`, or a
+# partial's `("args", partial, subject)` or `("kwargs", partial, subject)`.
+type _RelationRoot = tuple[str, Any, str]
+
+
+def _relation_log(node: _Node) -> list[_RelationEvent]:
+    log = node.relation
+    if log is None:
+        log = node.relation = list[_RelationEvent]()
+    return log
+
+
 def _record_identity(obj: object, *steps: str, namespace: bool = False) -> None:
-    node = _current_node()
-    target = obj if type(obj) is _IdentityTarget else _identity_target(obj)
-    if namespace:
-        node.namespaces.append(target.obj)
-    node.relation_reaches.append(((*_walk_path.get(), *steps), target))
+    path = (*_walk_path.get(), *steps)
+    _relation_log(_current_node()).append(("identity", path, obj, namespace))
+
+
+def _record_relation_reads(path: tuple[str, ...], *entries: str) -> None:
+    if entries:
+        _relation_log(_current_node()).extend(("read", path, entry) for entry in entries)
 
 
 type _HolderObserve = tuple[str, tuple[str, ...], str]
@@ -1928,13 +1948,15 @@ def _observation_digest(text: str) -> str:
     return xxhash.xxh64(text.encode()).hexdigest()
 
 
-def _put_value(key: str, value: str) -> None:
-    """Keep the ordinary value write and its innermost binding observation."""
+def _put_value(key: str, value: str, *observed: "_RelationRoot") -> None:
+    """Keep the ordinary value write and its innermost binding observation: its text, and how to
+    form each value it observes (`observed`)."""
     member = _active_binding.get()
     if member is None:
         raise RuntimeError(f"Value write outside a binding scope: {key}")
     _current_node().entries[key] = value
     member.written.append((key, value))
+    member.observed.append((key, observed))
 
 
 def _recorded_reads_hold(func: Callable[..., Any], reads: list[object]) -> bool:
@@ -2514,6 +2536,424 @@ def _compile_holder_program(
     return programs
 
 
+@dataclasses.dataclass(slots=True, eq=False)
+class _NodeRelations:
+    """What a relation digest reads of one node, replayed from its log (`_relation_replay`):
+    its own code entries and contributions (relation labels use only these, so callee code stays
+    on its own vertex), its reads of manifest entries (`read_edges`), and every reach, a form
+    report's or an identity's, to a child, an entry or an identity (`relation_reaches`).
+    `occurrences` groups the reaches by set member, mapping entry and registration;
+    `form_children` marks the children already among `relation_reaches`. `namespaces` holds the
+    modules whose identities it reaches, `identity_forms` its class identity forms, and
+    `metadata` the owners whose `Annotated` metadata only a relation digest reads
+    (`_metadata_items`). `roots` holds each value it formed, as a tree, with its path."""
+
+    own_entries: dict[str, str] = dataclasses.field(default_factory=dict)
+    own_contributions: CodeContributions = dataclasses.field(default_factory=dict)
+    read_edges: list[tuple[tuple[str, ...], str]] = dataclasses.field(default_factory=list)
+    relation_reaches: list[tuple[tuple[str, ...], "_Node | str | _IdentityTarget"]] = (
+        dataclasses.field(default_factory=list)
+    )
+    form_children: set[int] = dataclasses.field(default_factory=set)
+    occurrences: list["_FormOccurrence"] = dataclasses.field(default_factory=list)
+    occurrence_roots: list[int] = dataclasses.field(default_factory=list)
+    namespaces: list[object] = dataclasses.field(default_factory=list)
+    identity_forms: list["_Form"] = dataclasses.field(default_factory=list)
+    metadata: list[tuple[tuple[str, ...], Any, "_MetadataKind"]] = dataclasses.field(
+        default_factory=list
+    )
+    roots: list[tuple[tuple[str, ...], "_Form"]] = dataclasses.field(default_factory=list)
+
+
+def _relation_replay(node: _Node) -> _NodeRelations:
+    """Replay `node`'s log (`_RelationEvent`) in walk order: each value root is formed again by
+    a relation digest's builder (`_relation_root_form`), and its reports attached at its path
+    (`_relation_attach`), so a registration groups everything its walk added."""
+    relation = _NodeRelations()
+    registrations = list[tuple[tuple[str, ...], int, int, int, int]]()
+    for event in node.relation or ():
+        match event[0]:
+            case "identity":
+                _, path, obj, namespace = event
+                target = obj if type(obj) is _IdentityTarget else _identity_target(obj)
+                if namespace:
+                    relation.namespaces.append(target.obj)
+                relation.relation_reaches.append((path, target))
+            case "read":
+                relation.read_edges.append((event[1], event[2]))
+            case "admit":
+                _, prefix, root, matched, targets, entry_targets = event
+                relation.form_children.update(cast("list[int]", matched))
+                children = {
+                    key: node.children[index][1]
+                    for key, index in cast("dict[tuple[_ReportKind, object], int]", targets).items()
+                }
+                form = _relation_root_form(root)
+                relation.roots.append((prefix, form))
+                _relation_attach(relation, prefix, form, children, entry_targets)
+            case "enum":
+                _, path, value, recording = event
+                form = _identity_form(_relation_form(value, recording=recording))
+                relation.roots.append((path, form))
+                _relation_attach(relation, path, form, {}, {})
+            case "registration":
+                _, path, child_start = event
+                registrations.append(
+                    (
+                        path,
+                        len(relation.relation_reaches),
+                        child_start,
+                        len(relation.read_edges),
+                        len(relation.occurrence_roots),
+                    )
+                )
+            case "registered":
+                path, start, child_start, read_start, root_start = registrations.pop()
+                for position in range(child_start, event[1]):
+                    if position not in relation.form_children:
+                        relation.relation_reaches.append(node.children[position])
+                        relation.form_children.add(position)
+                relation.relation_reaches.extend(relation.read_edges[read_start:])
+                del relation.read_edges[read_start:]
+                nested = tuple(relation.occurrence_roots[root_start:])
+                del relation.occurrence_roots[root_start:]
+                relation.occurrence_roots.append(len(relation.occurrences))
+                relation.occurrences.append(
+                    _FormOccurrence(
+                        "registration", path, (), start, len(relation.relation_reaches), nested
+                    )
+                )
+            case "own":
+                _, entry, digest, covered = event
+                relation.own_entries[entry] = digest
+                relation.own_entries.update((name, "") for name in covered)
+            case "contribution":
+                _, key, owner, digest = event
+                owners = relation.own_contributions.setdefault(key, {})
+                owners.setdefault(owner, set[str]()).add(digest)
+            case "identity-forms":
+                _, cls, in_value, hashed = event
+                relation.identity_forms.extend(_relation_identity_forms(cls, in_value, hashed))
+            case _:
+                _, path, owner, kind = event
+                relation.metadata.append((path, owner, kind))
+    return relation
+
+
+def _relation_root_form(root: _RelationRoot) -> "_Form":
+    kind, value, subject = root
+    if kind == "value":
+        return _relation_form(value, recording=True, subject=subject)
+    builder = _RelationBuilder(recording=True)
+    if kind == "args":
+        return builder.finish(builder.parts(builder.argument_rows(value.args)))
+    return builder.finish(builder.parts(builder.keyword_rows(value.keywords)))
+
+
+def _relation_identity_forms(cls: type[Any], in_value: bool, hashed: bool) -> list["_Form"]:
+    """The identity forms of class node `cls` (`_class_key`, and its hash's when `hashed`), as
+    `_add_callable` keyed and hashed it: a refusal of either keeps the forms found before it."""
+    forms = list[_Form]()
+    try:
+        _class_key(cls, in_value=in_value, identity_forms=forms)
+        if hashed:
+            hash_function_ast(cls, identity_forms=forms)
+    except _DeepInputRefusal:
+        pass
+    return forms
+
+
+def _relation_attach(
+    relation: _NodeRelations,
+    prefix: tuple[str, ...],
+    form: "_Form",
+    targets: Mapping[tuple["_ReportKind", object], _Node],
+    entry_targets: Mapping[tuple["_ReportKind", object], list[str]],
+) -> None:
+    """Attach `form`'s reports at `prefix`: an identity as itself, any other report as the child
+    it made (`targets`) and the entries it reached (`entry_targets`), with its occurrences' bounds
+    rebased onto `relation_reaches`."""
+    positions = [len(relation.relation_reaches)] if form.occurrences else None
+    for path, kind, obj in form.reports:
+        steps = (*prefix, *path)
+        if kind is _ReportKind.IDENTITY:
+            if type(obj) is _IdentityTarget:
+                target = obj
+            else:
+                target = _identity_target(obj)
+                if issubclass(type(obj), types.ModuleType):
+                    relation.namespaces.append(target.obj)
+            relation.relation_reaches.append((steps, target))
+        elif kind is not _ReportKind.DEEP:
+            key = (kind, obj if kind in (_ReportKind.MODULE, _ReportKind.EXTERNAL) else id(obj))
+            child = targets.get(key)
+            if child is not None:
+                relation.relation_reaches.append((steps, child))
+            relation.relation_reaches.extend((steps, entry) for entry in entry_targets.get(key, ()))
+        if positions is not None:
+            positions.append(len(relation.relation_reaches))
+    if positions is not None:
+        occurrence_offset = len(relation.occurrences)
+        for occurrence in form.occurrences:
+            relation.occurrences.append(
+                dataclasses.replace(
+                    occurrence,
+                    path=(*prefix, *occurrence.path),
+                    start=positions[occurrence.start],
+                    end=positions[occurrence.end],
+                    children=tuple(child + occurrence_offset for child in occurrence.children),
+                )
+            )
+        relation.occurrence_roots.extend(child + occurrence_offset for child in form.roots)
+
+
+# A leaf map (`_RelationRendering`): given a part of a formed tree and the object it formed (None
+# for a scalar), the form a rendering writes in its place, or None to write it as formed.
+type _LeafMap = Callable[[Any, object | None], Any]
+
+
+class _RelationRendering:
+    """The texts and steps of formed trees (`_Form.built`) under one leaf map (`leaf`).
+
+    With no leaf map, every part is written as it was formed, so each text and step is the exact
+    one the builder wrote. Otherwise each part is first given to the leaf map, and a part is
+    rewritten (`_RelationMark`) where the leaf map replaces it or a part under it: a part with no
+    such part under it is written as it was formed (`json.dumps`). A rewritten set's members are
+    sorted, and ranked (`_ranked`), by the texts this rendering writes, a rewritten mapping's
+    entries too unless they keep an order of their own (`_Entries`), and a key's text is the text
+    this rendering writes; so a step on a path (`_TreeStep`) is written from those ranks and key
+    texts, and a member or entry is tied where its rank or key text is another's. A form's text
+    kept inside another (`_EmbeddedText`), and a digest of one (`_Digested`), are written from
+    this rendering of that form. A form whose exact text is too deep to write is written as too
+    deep, as is a part written as it was formed that `json.dumps` refuses as too deep.
+
+    Each part is marked once, and a text is written on its own only for a root, a rewritten
+    set's member or mapping's entry, and a form kept inside another; any other part's text is
+    written once, into the text of the part that holds it. Both run on stacks of their own, so
+    a part nested past the recursion limit is rendered as any other."""
+
+    __slots__: tuple[str, ...] = ("leaf", "marks", "objects", "places", "texts")
+
+    def __init__(self, leaf: _LeafMap | None) -> None:
+        self.leaf: _LeafMap | None = leaf
+        self.objects: dict[int, object] = {}
+        self.marks: dict[int, _RelationMark] = {}
+        # Each text written on its own, by its part's id, with the part, which keeps the id.
+        self.texts: dict[int, tuple[Any, str]] = {}
+        # Each rewritten container's step and tie for each of its members or entries, and each
+        # entry's value text, by its id.
+        self.places: dict[int, tuple[list[str], list[bool], list[str]]] = {}
+
+    def text(self, form: "_Form") -> str:
+        if self.leaf is None or form.built is None or form.text == _TOO_DEEP_TEXT:
+            return form.text
+        if form.objects is not None:
+            self.objects.update(form.objects)
+        return self.render(form.built)
+
+    def step(self, step: str) -> str:
+        if self.leaf is None or type(step) is not _TreeStep:
+            return step
+        found = self.container(step)
+        if found is None:
+            return step
+        steps = found[0]
+        if step.startswith("k:"):
+            return f"k:{steps[step.place][3:]}"
+        return steps[step.place]
+
+    def path(self, path: Sequence[str]) -> tuple[str, ...]:
+        if self.leaf is None:
+            return tuple(path)
+        return tuple(map(self.step, path))
+
+    def tied(self, occurrence: "_FormOccurrence") -> bool:
+        if self.leaf is None or occurrence.ref is None:
+            return occurrence.tied
+        found = self.container(occurrence.ref)
+        return occurrence.tied if found is None else found[1][occurrence.ref.place]
+
+    def labels(self, occurrence: "_FormOccurrence") -> tuple[str, ...]:
+        """The texts an occurrence vertex is labelled by: none for a member, an entry's key text,
+        and its value's text where it is tied."""
+        ref = occurrence.ref
+        if self.leaf is None or ref is None or occurrence.kind != "entry":
+            return occurrence.texts
+        found = self.container(ref)
+        if found is None:
+            return occurrence.texts
+        steps, tied, values = found
+        key = steps[ref.place][3:]
+        return (key, values[ref.place]) if tied[ref.place] else (key,)
+
+    def container(self, step: "_TreeStep") -> tuple[list[str], list[bool], list[str]] | None:
+        """The steps, ties and value texts of `step`'s container as rewritten, or None where
+        nothing under it is rewritten, so its exact steps and ties stand."""
+        container = step.container
+        found = self.places.get(id(container))
+        if found is None:
+            self.objects.update(step.objects)
+            if not self.mark(container).rewritten:
+                return None
+            self.render(container)
+            found = self.places[id(container)]
+        return found
+
+    def mark(self, root: Any) -> "_RelationMark":
+        """`root`'s mark, and each mark under it: whether the leaf map replaces it, and whether
+        it is rewritten."""
+        leaf = self.leaf
+        stack = [(root, False)]
+        while stack:
+            part, ready = stack.pop()
+            found = self.marks.get(id(part))
+            if found is not None and found.part is part:
+                continue
+            part_type: type[Any] = type(part)  # pyright: ignore[reportUnknownVariableType] - any part
+            if not ready:
+                obj = self.objects.get(id(part)) if part_type in _CONTAINER_TYPES else None
+                replaced = None if leaf is None else leaf(part, obj)
+                if replaced is not None:
+                    self.marks[id(part)] = _RelationMark(part, replaced, True)
+                    continue
+                inner = _relation_inner(part)
+                if inner is not None:
+                    if inner.objects is not None:
+                        self.objects.update(inner.objects)
+                    if inner.text == _TOO_DEEP_TEXT:
+                        self.marks[id(part)] = _RelationMark(part, None, False)
+                        continue
+                    stack.append((part, True))
+                    stack.append((inner.built, False))
+                    continue
+                if part_type not in _CONTAINER_TYPES:
+                    self.marks[id(part)] = _RelationMark(part, None, False)
+                    continue
+                stack.append((part, True))
+                stack.extend((child, False) for child in reversed(_relation_children(part)))
+                continue
+            inner = _relation_inner(part)
+            if inner is not None:
+                below = self.marks[id(inner.built)]
+                self.marks[id(part)] = _RelationMark(part, None, below.rewritten)
+                continue
+            rewritten = any(self.marks[id(child)].rewritten for child in _relation_children(part))
+            self.marks[id(part)] = _RelationMark(part, None, rewritten)
+        return self.marks[id(root)]
+
+    def render(self, root: Any) -> str:
+        """The text of `root`, a part of a formed tree, written on its own."""
+        found = self.texts.get(id(root))
+        if found is not None and found[0] is root:
+            return found[1]
+        if not self.mark(root).rewritten:
+            text = _relation_dumps(root)
+        else:
+            chunks = list[str]()
+            # Each item is a text to write, or a part to write in its place.
+            stack: list[tuple[bool, Any]] = [(False, root)]
+            while stack:
+                literal, item = stack.pop()
+                if literal:
+                    chunks.append(item)
+                    continue
+                mark = self.marks[id(item)]
+                if mark.replaced is not None:
+                    stack.append((True, self.render(mark.replaced)))
+                elif not mark.rewritten:
+                    chunks.append(_relation_dumps(item))
+                else:
+                    stack.extend(reversed(self.pieces(item)))
+            text = "".join(chunks)
+        self.texts[id(root)] = (root, text)
+        return text
+
+    def pieces(self, part: Any) -> list[tuple[bool, Any]]:
+        """What a rewritten `part` is written as, in order: texts, and the parts written between
+        them."""
+        part_type: type[Any] = type(part)  # pyright: ignore[reportUnknownVariableType] - any part
+        inner = _relation_inner(part)
+        if inner is not None:
+            text = self.render(inner.built)
+            if part_type is _EmbeddedText:
+                return [(True, json.dumps(text))]
+            width = cast("_Digested", part).width
+            digest = xxhash.xxh64(text.encode()).hexdigest()[:width]
+            return [(True, json.dumps(f"{part[: len(part) - width]}{digest}"))]
+        if part_type is dict:
+            items = list[tuple[bool, Any]]()
+            for position, (key, value) in enumerate(cast("dict[Any, Any]", part).items()):
+                opening = "{" if position == 0 else ", "
+                items.append((True, f"{opening}{json.dumps({key: None})[1:-7]}: "))
+                items.append((False, value))
+            return [*items, (True, "}")] if items else [(True, "{}")]
+        children = cast("Sequence[Any]", part)
+        if part_type is _Members:
+            texts = [self.render(child) for child in children]
+            order, ranks = _ranked(texts)
+            counts = collections.Counter(ranks)
+            self.places[id(part)] = (
+                [f"s:{rank}" for rank in ranks],
+                [counts[rank] > 1 for rank in ranks],
+                [],
+            )
+            return [(True, "[" + ", ".join(texts[index] for index in order) + "]")]
+        if part_type is _Entries:
+            pairs = [cast("list[Any]", entry) for entry in children]
+            keys = [self.render(pair[0]) for pair in pairs]
+            values = [self.render(pair[1]) for pair in pairs]
+            texts = [f"[{key}, {value}]" for key, value in zip(keys, values, strict=True)]
+            order = range(len(texts)) if cast("_Entries", part).ordered else _ranked(texts)[0]
+            counts = collections.Counter(keys)
+            self.places[id(part)] = (
+                [f"kk:{key}" for key in keys],
+                [counts[key] > 1 for key in keys],
+                values,
+            )
+            return [(True, "[" + ", ".join(texts[index] for index in order) + "]")]
+        items = list[tuple[bool, Any]]()
+        for position, child in enumerate(children):
+            items.append((True, "[" if position == 0 else ", "))
+            items.append((False, child))
+        return [*items, (True, "]")] if items else [(True, "[]")]
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _RelationMark:
+    """What a rendering found of one part (`_RelationRendering.mark`): the part, kept so its id
+    is not reused, what the leaf map replaces it with (`replaced`) or None, and whether it is
+    rewritten (`rewritten`: replaced, or a part under it is)."""
+
+    part: Any
+    replaced: Any
+    rewritten: bool
+
+
+def _relation_dumps(part: Any) -> str:
+    """`part` written as it was formed, or as too deep where `json.dumps` refuses it so, as the
+    builder that formed it writes a form (`_FormBuilder.text`)."""
+    try:
+        return json.dumps(part)
+    except RecursionError:
+        return _TOO_DEEP_TEXT
+
+
+def _relation_inner(part: Any) -> "_Form | None":
+    """The form a part keeps inside (`_EmbeddedText`) or a digest of (`_Digested`), or None."""
+    part_type: type[Any] = type(part)  # pyright: ignore[reportUnknownVariableType] - any part
+    if part_type is _EmbeddedText:
+        return cast("_EmbeddedText", part).form
+    if part_type is _Digested:
+        return cast("_Digested", part).identity
+    return None
+
+
+def _relation_children(part: Any) -> Sequence[Any]:
+    if type(part) is dict:
+        return list(cast("dict[Any, Any]", part).values())
+    return cast("Sequence[Any]", part)
+
+
 # A site where a binding member wrote one key of its family: the view of its node, its binding
 # kind, its lens and path, the key, and the values it wrote, sorted, or None for none.
 type _RelationSite = tuple[str, str, str, tuple[str, ...], str, list[str] | None]
@@ -2522,17 +2962,18 @@ type _RelationSite = tuple[str, str, str, tuple[str, ...], str, list[str] | None
 def _relation_records(
     nodes: Sequence[_Node],
     families: Mapping[str, set[str]],
-    blind: "_RelationBlind | None" = None,
+    blind: "_RelationTexts | None" = None,
 ) -> tuple[dict[int, list[_RelationSite]], dict[int, object]]:
     """Each holder's complete record, by its owner's id: one site per member and key, so the
     count of writes, a key one site writes and another does not, and which site wrote which
     value all stay apart. Also each owner by its id. With `blind`, each site's path and key are
-    their twins (`_RelationTwins`, `_relation_twin_keys`)."""
+    rendered value-blind (`_RelationTexts.steps`, `_RelationTexts.entry`) and its values left
+    out, as the value-blind graph labels a holder."""
     records = dict[int, list[_RelationSite]]()
     owners = dict[int, object]()
     for node in nodes:
         for member in node.members:
-            path = member.path if blind is None else blind.twins.steps(node, member.path)
+            path = member.path if blind is None else blind.steps(node, member.path, member.owner)
             for key in sorted(families[member.binding_ref]):
                 values = sorted(value for written, value in member.written if written == key)
                 records.setdefault(id(member.owner), []).append(
@@ -2541,8 +2982,8 @@ def _relation_records(
                         member.kind,
                         member.lens,
                         path,
-                        key if blind is None else blind.key(key),
-                        values or None,
+                        key if blind is None else blind.entry(key),
+                        None if blind is not None or not values else values,
                     )
                 )
                 owners[id(member.owner)] = member.owner
@@ -2551,613 +2992,341 @@ def _relation_records(
     return records, owners
 
 
-@dataclasses.dataclass(slots=True)
-class _RelationRenames:
-    """Key texts rewritten by `renames` in one pass, longest name first, so a rewritten name is
-    not rewritten again, and a name is rewritten only where it stands whole, not as the start of
-    a longer one."""
-
-    renames: dict[str, str]
-    pattern: re.Pattern[str] | None = dataclasses.field(init=False, default=None)
-
-    def __post_init__(self) -> None:
-        if self.renames:
-            names = "|".join(map(re.escape, sorted(self.renames, key=len, reverse=True)))
-            self.pattern = re.compile(rf"(?<![\w.@])(?:{names})(?![\w@])")
-
-    def __call__(self, key: str) -> str:
-        if self.pattern is None:
-            return key
-        return self.pattern.sub(lambda match: self.renames[match[0]], key)
-
-
-# What the value-blind relation graph writes for a label, or a part of a form, that equals an
-# observation it masks (`_RelationTwins`).
+# What the value-blind relation graph writes for a part, or a step's label, that copies an
+# observation of an eligible key (`_RelationTexts`).
 _RELATION_COPY = ["copy"]
 _RELATION_COPY_TEXT = json.dumps(_RELATION_COPY)
-# The width of an observation's digest (`_observation_digest`), read from the writer itself.
-_OBSERVATION_DIGEST_WIDTH = len(_observation_digest(""))
 
 
-def _relation_structured(copies: frozenset[str]) -> bool:
-    """Whether an observation in `copies` can equal a part that is not a scalar: the text of a
-    list or dict form, as an exact tuple or frozenset of scalars records, or a digest
-    (`_observation_digest`). A scalar's manifest text, its `repr`, is neither, so where every
-    observation is a scalar no such part is searched for or compared."""
-    return any(
-        copy[:1] in "[{"
-        or (
-            len(copy) == _OBSERVATION_DIGEST_WIDTH
-            and all(char in "0123456789abcdef" for char in copy)
-        )
-        for copy in copies
-    )
+class _RelationDigests:
+    """Each part's digest of its exact text (`_Form.built`), by the part's id: two parts' digests
+    are equal exactly when their exact texts are, so a part is told a copy of an observation by
+    its text, its scalars by their types and values (`True`, `1` and `1.0` stay apart), with no
+    text written for any part but a scalar. Each part is read once, on a stack of its own."""
 
+    __slots__: tuple[str, ...] = ("found",)
 
-def _relation_copy_hits(
-    form: object, wanted: Mapping[int, object], copies: frozenset[str], hits: dict[int, bool]
-) -> None:
-    """Whether the text of `form`, and of each list or dict in it whose id `wanted` holds, is a
-    copy in `copies` (`_relation_copied_parts`), kept in `hits` by that id. Each text is the one
-    `json.dumps` writes, joined from its parts' texts on a stack of its own, so the form is
-    written once however deep it nests, and no text but the one being joined is kept."""
-    done = list[str]()
-    pending: list[tuple[object, bool]] = [(form, False)]
-    while pending:
-        part, joined = pending.pop()
-        part_type = type(part)
-        # A scalar, or a dict with a key that is no string, which `json.dumps` writes as a string.
-        if (part_type is not list and part_type is not tuple and part_type is not dict) or (
-            part_type is dict
-            and not all(type(name) is str for name in cast("dict[object, object]", part))
-        ):
-            text = json.dumps(part)
-        else:
-            mapping = cast("dict[str, object]", part) if part_type is dict else None
-            values = cast("list[object]", part) if mapping is None else list(mapping.values())
-            if not joined:
-                pending.append((part, True))
-                pending.extend((value, False) for value in reversed(values))
+    def __init__(self) -> None:
+        # Each part's digest by its id, with the part, which keeps the id from being reused.
+        self.found: dict[int, tuple[Any, bytes]] = {}
+
+    def of(self, root: Any) -> bytes:
+        stack = [(root, False)]
+        while stack:
+            part, ready = stack.pop()
+            known = self.found.get(id(part))
+            if known is not None and known[0] is part:
                 continue
-            children = done[len(done) - len(values) :]
-            del done[len(done) - len(values) :]
-            if mapping is None:
-                text = "[" + ", ".join(children) + "]"
-            else:
-                written = zip(map(json.dumps, mapping), children, strict=True)
-                text = "{" + ", ".join(f"{name}: {child}" for name, child in written) + "}"
-        if id(part) in wanted:
-            hits[id(part)] = text in copies or _observation_digest(text) in copies
-        done.append(text)
-
-
-def _relation_copied_parts(
-    value: object, copies: frozenset[str], mask: frozenset[int]
-) -> list[object]:
-    """The forms, as `json.loads` reads them and written with the owners in `mask` masked, of
-    `value` and of each part nested in it through exact tuples and frozensets that is not a
-    scalar and whose observation text is in `copies`: its form text, as an exact tuple or
-    frozenset of scalars records (`_immutable_value_text`), or that text's digest, as any other
-    value records. Each part is read by its exact type, so no user code runs, and formed by one
-    builder for its exact text and one for its masked form, so a part formed inside another is
-    not formed again (`_FormBuilder.memo`). Its text is found inside the text of the part that
-    holds it (`_relation_copy_hits`), not written again on its own, so a part nested deep in
-    others costs no more than one text of the outermost."""
-    exact = _FormBuilder()
-    masked = _FormBuilder(mask=mask)
-    forms = dict[int, tuple[object, object]]()
-    pending = [value]
-    while pending:
-        part = pending.pop()
-        if id(type(part)) in _EXACT_SCALAR_TYPE_IDS or id(part) in forms:
-            continue
-        forms[id(part)] = (part, exact.build(part))
-        if type(part) is tuple or type(part) is frozenset:
-            pending.extend(cast("tuple[object, ...] | frozenset[object]", part))
-    wanted = {id(form): form for _, form in forms.values()}
-    hits = dict[int, bool]()
-    for _, form in forms.values():
-        if id(form) not in hits:
-            _relation_copy_hits(form, wanted, copies, hits)
-    found = list[object]()
-    seen = set[int]()
-    pending = [value]
-    while pending:
-        part = pending.pop()
-        if id(type(part)) in _EXACT_SCALAR_TYPE_IDS or id(part) in seen:
-            continue
-        seen.add(id(part))
-        if hits[id(forms[id(part)][1])]:
-            found.append(json.loads(masked.text(masked.build(part))))
-        elif type(part) is tuple or type(part) is frozenset:
-            pending.extend(cast("tuple[object, ...] | frozenset[object]", part))
-    return found
-
-
-def _relation_masked_copies(
-    form: object, copies: frozenset[str], parts: list[object], *, structured: bool
-) -> str:
-    """The text of `form` (as `json.loads` reads a form's text) with each part, at any depth,
-    written as `_RELATION_COPY` where it equals one of `parts` (`_relation_copied_parts`), where
-    its text (written as a form's text is) or that text's digest is in `copies`, which only a
-    `structured` set of copies can hold (`_relation_structured`), or, for a scalar, where its
-    manifest text (`repr`, as `_immutable_value_text` writes a scalar) is. A `bytes` scalar is a
-    form of its own, `["bytes", <repr>]`, so it is matched by that `repr`. Each part's text is
-    joined from its parts' texts as `json.dumps` writes them, on a stack of its own, so a form
-    deeper than the recursion limit is masked as any other."""
-    # Each part's text as written (where `structured`) and as masked, in order, until its
-    # container joins them.
-    done = list[tuple[str, str]]()
-    pending: list[tuple[object, bool]] = [(form, False)]
-    while pending:
-        part, joined = pending.pop()
-        part_type = type(part)
-        if part_type is not list and part_type is not dict:
-            text = json.dumps(part)
-            copy = repr(part) in copies or any(part == found for found in parts)
-            done.append((text, _RELATION_COPY_TEXT if copy else text))
-            continue
-        mapping = cast("dict[str, object]", part) if part_type is dict else None
-        values = cast("list[object]", part) if mapping is None else list(mapping.values())
-        if not joined:
-            pending.append((part, True))
-            pending.extend((value, False) for value in reversed(values))
-            continue
-        texts = done[len(done) - len(values) :]
-        del done[len(done) - len(values) :]
-        heads = (
-            [""] * len(values) if mapping is None else [f"{json.dumps(name)}: " for name in mapping]
-        )
-        opening, closing = ("[", "]") if mapping is None else ("{", "}")
-        written = zip(heads, texts, strict=True)
-        masked = opening + ", ".join(head + text for head, (_, text) in written) + closing
-        text = ""
-        if structured:
-            written = zip(heads, texts, strict=True)
-            text = opening + ", ".join(head + exact for head, (exact, _) in written) + closing
-        copy = (
-            any(part == found for found in parts)
-            or (structured and (text in copies or _observation_digest(text) in copies))
-            or (
-                mapping is None
-                and len(values) == 2
-                and values[0] == "bytes"
-                and type(values[1]) is str
-                and values[1] in copies
+            part_type: type[Any] = type(part)  # pyright: ignore[reportUnknownVariableType] - any part
+            if part_type not in _CONTAINER_TYPES:
+                self.found[id(part)] = (part, _relation_scalar_digest(part))
+                continue
+            children = (
+                list(cast("dict[Any, Any]", part).items())
+                if part_type is dict
+                else cast("list[Any]", part)
             )
-        )
-        done.append((text, _RELATION_COPY_TEXT if copy else masked))
-    return done[0][1]
-
-
-# A JSON string token, which `_relation_scalar_copies` takes whole, so no copy is looked for in
-# its text.
-_JSON_STRING = r'"(?:[^"\\]|\\.)*"'
-# The `repr` of each float that no Python literal writes, and its JSON token.
-_FLOAT_TOKENS = {"nan": "NaN", "inf": "Infinity", "-inf": "-Infinity"}
-
-
-@functools.lru_cache(maxsize=64)
-def _relation_scalar_copies(copies: frozenset[str]) -> re.Pattern[str]:
-    """The parts of a form's text that `_relation_masked_copies` masks where no observation in
-    `copies` is structured (`_relation_structured`), found in the text without decoding it: a
-    value token whose scalar's `repr` is a copy, written as `json.dumps` writes a form, and a
-    `["bytes", <copy>]` list. A copy that is no scalar's `repr` can equal no scalar part. Each
-    JSON string is matched whole, so a copy's text inside a string, or a dict key, which a key
-    follows, is not a part."""
-    tokens = list[str]()
-    for copy in copies:
-        tokens.append(json.dumps(["bytes", copy]))
-        token = _FLOAT_TOKENS.get(copy)
-        if token is None:
-            try:
-                value: object = ast.literal_eval(copy)
-            except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+            if part_type is dict:
+                items = cast("list[tuple[Any, Any]]", children)
+                if not ready:
+                    stack.append((part, True))
+                    stack.extend((value, False) for _, value in reversed(items))
+                    continue
+                joined = b"".join(
+                    json.dumps({key: None}).encode() + self.found[id(value)][1]
+                    for key, value in items
+                )
+                self.found[id(part)] = (part, xxhash.xxh3_128_digest(b"{" + joined))
                 continue
-            if id(type(value)) not in _SCALAR_TYPE_IDS or repr(value) != copy:
+            if not ready:
+                stack.append((part, True))
+                stack.extend((child, False) for child in reversed(children))
                 continue
-            token = json.dumps(value)
-        tokens.append(token)
-    found = "|".join(map(re.escape, sorted(tokens, key=len, reverse=True)))
-    return re.compile(rf"(?P<copy>(?:(?<=[\[ ])|^)(?:{found})(?=[,\]}}]|$))|{_JSON_STRING}")
+            joined = b"".join(self.found[id(child)][1] for child in children)
+            self.found[id(part)] = (part, xxhash.xxh3_128_digest(b"[" + joined))
+        return self.found[id(root)][1]
 
 
-def _relation_copy_match(match: re.Match[str]) -> str:
-    return _RELATION_COPY_TEXT if match.lastgroup == "copy" else match.group()
-
-
-def _relation_masked_text(
-    text: str, copies: frozenset[str], parts: list[object], *, structured: bool
-) -> str:
-    """A form's `text` with its copies masked (`_relation_masked_copies`). Where no observation is
-    structured, no part but a scalar or a `bytes` form can be a copy, and those are found in the
-    text itself (`_relation_scalar_copies`), which a wide or deep form is too costly to decode
-    and walk for. Otherwise a form too deep for the JSON decoder is `_TOO_DEEP`, which only adds
-    symmetry to the value-blind graph."""
-    if not structured:
-        return _relation_scalar_copies(copies).sub(_relation_copy_match, text)
-    try:
-        form = json.loads(text)
-    except RecursionError:
-        return json.dumps(_TOO_DEEP)
-    return _relation_masked_copies(form, copies, parts, structured=structured)
-
-
-class _RelationTally(typing.NamedTuple):
-    """A set's members' or a mapping's keys' twin texts (`_RelationTwins.twin`), counted, and for
-    a set each member's rank among them (`_ranked`) and each member's place, by its id."""
-
-    counts: collections.Counter[str]
-    ranks: list[int]
-    places: dict[int, int]
+def _relation_scalar_digest(part: object) -> bytes:
+    return xxhash.xxh3_128_digest(b"=" + json.dumps(part).encode())
 
 
 @dataclasses.dataclass(slots=True)
-class _RelationTwins:
-    """The twin of each step on a path (`steps_from`), a node's walk path (`steps`) or a path in
-    a form the value-blind graph writes. A member step's twin is read again from the path's start
-    (`_relation_read_step`), through what the walk or form built at each member and entry step
-    (`formed_of`): a set member's rank among the members' twin texts (`_ranked`, so equal texts
-    share one rank), and a dict key's twin text. A twin text is the member's or key's form with
-    each owner in `mask` written without its state (`_FormBuilder.masked`), and with each part of
-    it, at any depth, that equals an eligible observation (`copies`) written as `_RELATION_COPY`
-    (`_relation_masked_copies`). Any other step whose label, a name or an attribute, equals one
-    has the label `_RELATION_COPY` (`named`). The mask follows label texts and the set of
-    observations alone, whichever holder a label reaches: a swap leaves that set as it was, so a
-    copy that moves with its value is masked before and after it, and a literal equal to an
-    observation looks the same as a copy. A step that cannot be read again, and each member step
-    after it, is `*`, which only adds symmetry. A `masked` path is one a form built with the
-    owners masked wrote, whose ranks and key texts were taken from masked forms."""
+class _RelationTexts:
+    """The texts a relation graph writes, each from the trees the walk's values formed: each
+    form's, each step of a walk's path, each node's key and each entry's key. The exact graph's
+    (`_relation_texts`) writes each as the walk wrote it, from the place in a tree each member
+    step on a walk's path resolves to (`resolve`). The value-blind graph's (`blind`,
+    `_relation_blind`) writes each value-blind, as follows.
 
-    mask: frozenset[int]
-    copies: frozenset[str] = dataclasses.field(default_factory=frozenset[str])
-    structured: bool = dataclasses.field(init=False)
-    parts: dict[int, tuple[object, list[Any]]] = dataclasses.field(
-        default_factory=dict[int, tuple[object, list[Any]]]
-    )
-    exact: dict[tuple[int, bool], tuple[dict[str, int], dict[int, list[int]]]] = dataclasses.field(
-        default_factory=dict[tuple[int, bool], tuple[dict[str, int], dict[int, list[int]]]]
-    )
-    tallies: dict[int, _RelationTally] = dataclasses.field(
-        default_factory=dict[int, _RelationTally]
-    )
-    formed: dict[int, tuple[object, dict[tuple[str, ...], list[Any]]]] = dataclasses.field(
-        default_factory=dict[int, tuple[object, dict[tuple[str, ...], list[Any]]]]
-    )
-    # Each value's twin, and its form with the owners masked, by its id, with the value, which
-    # keeps the id from being reused: a value is often twinned again as a member, a key and an
-    # occurrence's text, and its exact text is read too (`exact_text`).
-    memo: dict[int, tuple[object, str]] = dataclasses.field(
-        default_factory=dict[int, tuple[object, str]]
-    )
-    forms: dict[int, tuple[object, str | None, bool]] = dataclasses.field(
-        default_factory=dict[int, tuple[object, str | None, bool]]
+    `rendering` writes each form with the leaf map `leaf`: an owner of an eligible key (`owners`)
+    as a label without its state (`_relation_masked_label`), and any other part whose exact
+    text is an observation's (`observed`, the digests of the trees each eligible observation's
+    value forms: `_BindingMember.observed`) as `_RELATION_COPY`, so a copy that moves with its
+    value is masked before and after a swap, and a literal equal to an observation looks the
+    same as a copy. A report under a masked owner (`masked`) reaches what only the owner's state
+    holds, so it is left out (`dropped`). A step on a walk's path (`steps`) is resolved to its
+    place in the tree of the value it passes through (`resolve`) and written as the rendering
+    writes it there; a member step with no place is `*`, and a name or attribute step whose label
+    is an observation is labelled as a copy. A node's key (`key_of`) is its first reach's
+    parent's key and the steps of its first reach, written so, from its first member step or
+    copied label on, wherever in the key those steps end (`_relation_tail_end`); a key that
+    holds no copy of them is named by its definition and written as the walk wrote it; a key
+    with a digest of a class (`<name>@<digest>`) takes its digest from this rendering of the
+    class's form.
+    A node an eligible value reaches (`values`, decided by object) is `<name>@*`, as which of
+    two same-named values its module holds by name moves with the value. An entry's key is its
+    prefix, the rendered key of the node it names, and the rest (`entry`). `codes` gives each
+    holder's code digest by the digest with the expressions that write its eligible observations
+    left out (`_relation_holder_code`)."""
+
+    nodes: list[_Node]
+    relations: Mapping[_Node, _NodeRelations]
+    blind: bool
+    keys: frozenset[str] = frozenset()
+    owners: frozenset[int] = frozenset()
+    codes: dict[str, str] = dataclasses.field(default_factory=dict[str, str])
+    observed: frozenset[bytes] = frozenset()
+    values: frozenset[_Node] = frozenset()
+    digests: _RelationDigests = dataclasses.field(default_factory=_RelationDigests)
+    rendering: _RelationRendering = dataclasses.field(init=False)
+    masked: dict[int, object] = dataclasses.field(default_factory=dict[int, object])
+    names: dict[_Node, str] = dataclasses.field(default_factory=dict[_Node, str])
+    renamed: dict[str, str] = dataclasses.field(default_factory=dict[str, str])
+    lookups: dict[_Node, dict[tuple[str, ...], list[tuple[tuple[str, ...], object]]]] = (
+        dataclasses.field(
+            default_factory=dict[_Node, dict[tuple[str, ...], list[tuple[tuple[str, ...], object]]]]
+        )
     )
 
     def __post_init__(self) -> None:
-        self.structured = _relation_structured(self.copies)
+        self.rendering = _RelationRendering(self.leaf if self.blind else None)
+        reached = _relation_reached(self.nodes)
+        for node in self.nodes:
+            name = self.names[node] = self.first_key(node, reached.get(node))
+            if name != node.key:
+                self.renamed[node.key] = name
 
-    def masked_text(self, value: object) -> tuple[str | None, bool]:
-        """`value`'s form text with the owners masked, or None where it refused, and whether the
-        mask changed it (`_masked_form`)."""
-        found = self.forms.get(id(value))
-        if found is None or found[0] is not value:
-            try:
-                form, hit = _masked_form(value, self.mask)
-                found = (value, form.text, hit)
-            except (_DeepInputRefusal, RecursionError):
-                found = (value, None, True)
-            self.forms[id(value)] = found
-        return found[1], found[2]
-
-    def exact_text(self, value: object, *, masked: bool) -> str:
-        """A member's or key's form text as a path's step was written from it: with the owners
-        masked where the path is `masked`, else unmasked, which is the masked text where the mask
-        changed nothing."""
-        text, hit = self.masked_text(value)
-        if text is not None and (masked or not hit):
-            return text
-        return _form(value, mask=self.mask if masked else None).text
-
-    def twin(self, value: object) -> str:
-        """`value`'s form with the owners masked and each copy of an observation masked. Where the
-        mask changed nothing in `value`, its masked form is its exact form, so masking each part
-        whose own text is a copy finds every copied part, and no part is formed again; where it
-        changed a part, that part's copies are found by its exact text
-        (`_relation_copied_parts`), which only a `structured` set of copies can hold. A scalar
-        is its own form, a copy exactly where its `repr` is one, and a form too deep to write is
-        `_TOO_DEEP`, with no part to search."""
-        if id(type(value)) in _SCALAR_TYPE_IDS:
-            return _RELATION_COPY_TEXT if repr(value) in self.copies else json.dumps(value)
-        found = self.memo.get(id(value))
-        if found is not None and found[0] is value:
-            return found[1]
-        text, hit = self.masked_text(value)
-        if text is None:
-            text, hit = json.dumps(_TOO_DEEP), False
-        if self.copies:
-            parts = list[object]()
-            with gc_guard.pause_gc():
-                if hit and self.structured:
-                    try:
-                        parts = _relation_copied_parts(value, self.copies, self.mask)
-                    except (_DeepInputRefusal, RecursionError):
-                        parts = list[object]()
-                text = _relation_masked_text(text, self.copies, parts, structured=self.structured)
-        self.memo[id(value)] = (value, text)
-        return text
-
-    def formed_of(
-        self, occurrences: Sequence["_FormOccurrence"]
-    ) -> dict[tuple[str, ...], list[Any]]:
-        """What a walk or form built at each member and entry step its `occurrences` cover, by
-        the path to the step: the members at a rank, and the key and value of the entries at a
-        key text, in the order they were formed. A step resolves to them, not to a part formed on
-        its own, whose text differs where the part refers back to its container."""
-        found = self.formed.get(id(occurrences))
-        if found is None or found[0] is not occurrences:
-            index = dict[tuple[str, ...], list[Any]]()
-            for occurrence in occurrences:
-                if occurrence.kind == "entry":
-                    for kind in ("k", "kk"):
-                        step = f"{kind}:{occurrence.texts[0]}"
-                        index.setdefault((*occurrence.path, step), []).append(occurrence.values)
-                elif occurrence.kind == "member":
-                    index.setdefault(occurrence.path, []).append(occurrence.values[0])
-            found = self.formed[id(occurrences)] = (occurrences, index)
-        return found[1]
-
-    def steps(self, node: _Node, path: Sequence[str]) -> tuple[str, ...]:
-        return self.steps_from(
-            node.obj, path, masked=False, formed=self.formed_of(node.occurrences)
-        )
-
-    def steps_from(
-        self,
-        start: object,
-        path: Sequence[str],
-        *,
-        masked: bool,
-        formed: Mapping[tuple[str, ...], list[Any]],
-    ) -> tuple[str, ...]:
-        member_steps = any(map(_relation_member_step, path))
-        if not member_steps and not self.copies:
-            return tuple(path)
-        twins = list[str]()
-        current: Any = start if member_steps else _UNREAD
-        for position, step in enumerate(path):
-            kind, _, arg = step.partition(":")
-            if kind not in ("s", "k", "kk"):
-                twins.append(self.named(kind, arg) or step)
-                if current is not _UNREAD:
-                    current = _relation_read_step(current, step)
-                continue
-            twin, current = (
-                (None, _UNREAD)
-                if current is _UNREAD
-                else self.step(
-                    current,
-                    kind,
-                    arg,
-                    masked=masked,
-                    formed=formed.get(tuple(path[: position + 1])),
-                )
-            )
-            twins.append(twin or f"{kind}:*")
-        return tuple(twins)
-
-    def reached(
-        self,
-        start: object,
-        path: Sequence[str],
-        *,
-        masked: bool,
-        formed: Mapping[tuple[str, ...], list[Any]],
-    ) -> Any:
-        """What `path` reaches from `start`, read again as `steps_from` reads it, or
-        `_UNREAD`."""
-        current: Any = start
-        for position, step in enumerate(path):
-            kind, _, arg = step.partition(":")
-            if kind in ("s", "k", "kk"):
-                current = self.step(
-                    current,
-                    kind,
-                    arg,
-                    masked=masked,
-                    formed=formed.get(tuple(path[: position + 1])),
-                )[1]
-            else:
-                current = _relation_read_step(current, step)
-            if current is _UNREAD:
-                break
-        return current
-
-    def shared(
-        self,
-        start: object,
-        occurrence: "_FormOccurrence",
-        *,
-        masked: bool,
-        formed: Mapping[tuple[str, ...], list[Any]],
-    ) -> bool:
-        """Whether the member or entry of `occurrence`, on a path from `start`, has a twin text,
-        a member's form or an entry's key, that another member or key of its container shares,
-        as equal exact texts tie members for the walk; True where the container cannot be read
-        again, which only adds symmetry."""
-        kind = "k" if occurrence.kind == "entry" else "s"
-        path = occurrence.path if kind == "k" else occurrence.path[:-1]
-        container = self.reached(start, path, masked=masked, formed=formed)
-        if container is _UNREAD:
-            return True
-        try:
-            counts = self.tally(container, kind).counts
-            text = self.twin(occurrence.values[0])
-        except (*_READ_ERRORS, _DeepInputRefusal, ValueError):
-            return True
-        return counts[text] > 1
-
-    def named(self, kind: str, arg: str) -> str | None:
-        """The twin of a step that is no member step, where its label, a name or an attribute,
-        copies an observation, as a string's text (`repr`); else None. An index is never masked:
-        a tuple whose holders' values equal their positions would rerun every time."""
-        text = repr(arg)
-        if not arg or arg.isdecimal() or text not in self.copies:
+    def leaf(self, part: Any, obj: object | None) -> Any:
+        if obj is not None and id(obj) in self.owners:
+            self.masked[id(part)] = obj
+            return _relation_masked_label(obj)
+        part_type: type[Any] = type(part)  # pyright: ignore[reportUnknownVariableType] - any part
+        if part_type is _EmbeddedText or part_type is _Digested:
             return None
-        return f"{kind}:{_RELATION_COPY_TEXT}"
+        if self.digests.of(part) in self.observed:
+            return _RELATION_COPY
+        return None
 
-    def step(
-        self, container: Any, kind: str, arg: str, *, masked: bool, formed: list[Any] | None
-    ) -> tuple[str | None, Any]:
-        """The twin of one member step from `container`, and what the step reaches; or None and
-        `_UNREAD` where nothing is. It reaches what the walk or form built at the step (`formed`,
-        from `formed_of`), else the part whose text, formed on its own, the step names."""
-        try:
-            if kind == "s":
-                members = formed
-                if members is None:
-                    parts = self.parts_of(container, kind)
-                    places = self.exact_of(container, kind, masked=masked)[1][int(arg)]
-                    members = [parts[place] for place in places]
-                tally = self.tally(container, kind)
-                twin = str(min(tally.ranks[tally.places[id(member)]] for member in members))
-                return f"s:{twin}", members[0]
-            if formed is not None:
-                key, item = formed[0]
-            else:
-                place = self.exact_of(container, kind, masked=masked)[0][arg]
-                key, item = self.parts_of(container, kind)[place]
-            return f"{kind}:{self.twin(key)}", item if kind == "k" else key
-        except (*_READ_ERRORS, _DeepInputRefusal, KeyError, ValueError):
-            return None, _UNREAD
-
-    def parts_of(self, container: Any, kind: str) -> list[Any]:
-        """A set's members, or a mapping's items."""
-        found = self.parts.get(id(container))
-        if found is None:
-            parts: list[Any] = (
-                (container.items if type(container) is _Contents else list(container))
-                if kind == "s"
-                else list(_mapping_items(container))
-            )
-            found = self.parts[id(container)] = (container, parts)
-        return found[1]
-
-    def exact_of(
-        self, container: Any, kind: str, *, masked: bool
-    ) -> tuple[dict[str, int], dict[int, list[int]]]:
-        """Where a step names a part of `container` formed on its own: each member's or key's
-        text, with the owners masked where the path is `masked`, to its first place, and for a set
-        each rank those texts give (`_ranked`) to its members' places."""
-        found = self.exact.get((id(container), masked))
-        if found is None:
-            parts = self.parts_of(container, kind)
-            values = parts if kind == "s" else [key for key, _ in parts]
-            texts = [self.exact_text(value, masked=masked) for value in values]
-            first = dict[str, int]()
-            for place, text in enumerate(texts):
-                first.setdefault(text, place)
-            ranked = dict[int, list[int]]()
-            if kind == "s":
-                for place, rank in enumerate(_ranked(texts)[1]):
-                    ranked.setdefault(rank, []).append(place)
-            found = self.exact[id(container), masked] = (first, ranked)
+    def dropped(self, form: "_Form") -> set[int]:
+        """The reports of `form`, by their index, under an owner this rendering masked, but for
+        the owner's own report."""
+        found = set[int]()
+        if form.spans is None:
+            return found
+        for part, owner in self.masked.items():
+            for start, end in form.spans.get(part, ()):
+                for index in range(start, end):
+                    target = form.reports[index][2]
+                    if getattr(target, "obj", target) is not owner:
+                        found.add(index)
         return found
 
-    def tally(self, container: Any, kind: str) -> _RelationTally:
-        """`container`'s twin texts, counted once (`_RelationTally`)."""
-        found = self.tallies.get(id(container))
-        if found is None:
-            parts = self.parts_of(container, kind)
-            values = parts if kind == "s" else [key for key, _ in parts]
-            texts = [self.twin(value) for value in values]
-            found = self.tallies[id(container)] = _RelationTally(
-                collections.Counter(texts),
-                _ranked(texts)[1] if kind == "s" else list[int](),
-                {id(value): place for place, value in enumerate(values)},
+    def resolve(self, node: _Node, path: Sequence[str], target: object = None) -> tuple[str, ...]:
+        """`path`, a walk's path from `node`, with each member step it takes through a value the
+        node formed (`_NodeRelations.roots`) as that value's tree places it (`_TreeStep`): the
+        longest start of `path` some report of those values was written at, where reports tie on
+        their text the one of `target`. A path already in a tree, or with no member step, is
+        returned as it is."""
+        if not any(map(_relation_member_step, path)) or any(
+            type(step) is _TreeStep for step in path
+        ):
+            return tuple(path)
+        lookup = self.lookups.get(node)
+        if lookup is None:
+            lookup = self.lookups[node] = dict[
+                tuple[str, ...], list[tuple[tuple[str, ...], object]]
+            ]()
+            for prefix, form in self.relations[node].roots:
+                for report_path, _, obj in form.reports:
+                    full = (*prefix, *report_path)
+                    lookup.setdefault(full, []).append((full, getattr(obj, "obj", obj)))
+        for cut in range(len(path), 0, -1):
+            found = lookup.get(tuple(path[:cut]))
+            if found:
+                place = next((full for full, obj in found if obj is target), found[0][0])
+                return (*place, *path[cut:])
+        return tuple(path)
+
+    def step(self, step: str) -> str:
+        if type(step) is _TreeStep:
+            return self.rendering.step(step)
+        if not self.blind:
+            return step
+        if _relation_member_step(step):
+            return "*"
+        kind, separator, label = step.partition(":")
+        if (
+            separator
+            and label
+            and not label.isdecimal()
+            and _relation_scalar_digest(label) in self.observed
+        ):
+            return f"{kind}:{_RELATION_COPY_TEXT}"
+        return step
+
+    def steps(self, node: _Node, path: Sequence[str], target: object = None) -> tuple[str, ...]:
+        return tuple(map(self.step, self.resolve(node, path, target)))
+
+    def first_key(self, node: _Node, reached: tuple[_Node, tuple[str, ...]] | None) -> str:
+        key = node.key
+        if reached is not None:
+            parent, path = reached
+            steps = self.steps(parent, path, node.obj)
+            position = next(
+                (
+                    index
+                    for index, step in enumerate(path)
+                    if _relation_member_step(step) or steps[index] != step
+                ),
+                len(path),
             )
-        return found
+            tail = _binding_text("", path[position:])
+            end = _relation_tail_end(key, tail)
+            if end is not None:
+                head = key[: end - len(tail)]
+                parent_name = self.names[parent]
+                if parent_name != parent.key and head.startswith(parent.key):
+                    head = parent_name + head[len(parent.key) :]
+                key = head + _binding_text("", steps[position:]) + key[end:]
+        if node in self.values:
+            return f"{key.partition('@')[0]}@*"
+        if "@" in node.key and not node.key.endswith(f"@{_TOO_DEEP}"):
+            digested = _relation_class_marker(node)
+            if digested is not None:
+                rendered = cast("str", json.loads(self.rendering.render(digested)))
+                key = f"{key.partition('@')[0]}@{rendered.rpartition('@')[2]}"
+        return key
+
+    def entry(self, name: str) -> str:
+        """`name`, an entry's key, with the key of the node it names after its prefix rendered
+        (`key_of`): the longest node key it starts with where that key ends at a step."""
+        prefix, separator, rest = name.partition(":")
+        if not separator or not self.renamed:
+            return name
+        ends = [index for index, char in enumerate(rest) if char in ".:[{@"]
+        for end in (len(rest), *reversed(ends)):
+            renamed = self.renamed.get(rest[:end])
+            if renamed is not None:
+                return f"{prefix}:{renamed}{rest[end:]}"
+        return name
 
 
-def _relation_read_step(owner: Any, step: str) -> Any:
-    """What `step` reaches from `owner`, as `_read_step` reads it, and also a class's base
-    (`base:<index>`) and namespace entry (`namespace:<name>`), the steps of a class's identity
-    form (`_relation_blind_identity`); `_UNREAD` where nothing is."""
-    kind, _, arg = step.partition(":")
-    if kind not in ("base", "namespace"):
-        return _read_step(owner, step)
-    try:
-        if not issubclass(type(owner), type):
-            return _UNREAD
-        if kind == "base":
-            return _class_bases(owner)[int(arg)]
-        return dict(_class_identity_items(owner)).get(arg, _UNREAD)
-    except (*_READ_ERRORS, _DeepInputRefusal, ValueError):
-        return _UNREAD
-
-
-def _relation_twin_keys(
-    nodes: Sequence[_Node],
-    reached: Mapping[_Node, tuple[_Node, tuple[str, ...]]],
-    twins: _RelationTwins,
-) -> dict[str, str]:
-    """Each node key that changes when its path is written as its twin steps
-    (`_RelationTwins`): the parts the edge that first reached the node renders (`_binding_text`)
-    from its first member step or copied label on, after its parent's twin key where the rest of
-    the key starts with the parent's. A key whose tail that edge does not render is `*`, which
-    only adds symmetry."""
-    renames = dict[str, str]()
+def _relation_blind(
+    nodes: list[_Node],
+    relations: Mapping[_Node, _NodeRelations],
+    families: Mapping[str, set[str]],
+    owners: frozenset[int],
+    eligible: frozenset[str],
+) -> _RelationTexts:
+    """The value-blind graph's renderer (`_RelationTexts`): each eligible observation's value
+    formed as a tree, its digest an observation's, and the nodes its objects are."""
+    digests = _RelationDigests()
+    observed = set[bytes]()
+    objects = set[int]()
     for node in nodes:
-        found = reached.get(node)
-        if found is None:
-            continue
-        parent, path = found
-        steps = twins.steps(parent, path)
-        position = next(
-            (
-                index
-                for index, step in enumerate(path)
-                if _relation_member_step(step) or steps[index] != step
-            ),
-            len(path),
-        )
-        tail = _binding_text("", path[position:])
-        if not node.key.endswith(tail):
-            renames.setdefault(node.key, "*")
-            continue
-        head = node.key[: len(node.key) - len(tail)]
-        if parent.key in renames and head.startswith(parent.key):
-            head = renames[parent.key] + head[len(parent.key) :]
-        twin = head + _binding_text("", steps[position:])
-        if twin != node.key:
-            renames.setdefault(node.key, twin)
-    return renames
+        for member in node.members:
+            for key, roots in member.observed:
+                if key not in eligible:
+                    continue
+                for root in roots:
+                    form = _relation_root_form(root)
+                    observed.add(digests.of(form.built))
+                    if form.objects is not None:
+                        objects.update(id(obj) for obj in form.objects.values())
+                    objects.update(
+                        id(getattr(obj, "obj", obj))
+                        for _, kind, obj in form.reports
+                        if kind is not _ReportKind.DEEP
+                    )
+    return _RelationTexts(
+        nodes,
+        relations,
+        True,
+        eligible,
+        owners,
+        _relation_holder_codes(nodes, relations, families, eligible),
+        frozenset(observed),
+        _relation_values(nodes, relations, objects),
+        digests,
+    )
 
 
-@dataclasses.dataclass(slots=True)
-class _RelationBlind:
-    """What the value-blind relation graph masks: the eligible keys, the ids of their owners,
-    the nodes of eligible values (`_relation_values`), node keys by their masked names
-    (`renames`): each key that ends in a digest of its class's state (`<name>@<digest>`), which
-    can hold an eligible value, each value node's key and its plain `<name>`, as which of two
-    same-named values its module holds by name moves with the value, and each key with its member
-    parts written as their twins (`_relation_twin_keys`); the member steps of each walk path
-    (`twins`); and each holder's code digest by the digest with the expressions that write its
-    eligible observations left out (`codes`, `_relation_holder_code`)."""
+def _relation_reached(nodes: list[_Node]) -> dict[_Node, tuple[_Node, tuple[str, ...]]]:
+    """Each node's first reach, its parent and its path from the parent, by the walk's own rule
+    (`_project`): breadth-first from the root, `nodes[0]`, with each node's edges in the order of
+    their paths."""
+    reached = dict[_Node, tuple[_Node, tuple[str, ...]]]()
+    seen = {id(nodes[0])} if nodes else set[int]()
+    for node in nodes:
+        for steps, child in sorted(node.children, key=lambda edge: edge[0]):
+            if id(child) not in seen:
+                seen.add(id(child))
+                reached[child] = (node, steps)
+    return reached
 
-    keys: frozenset[str]
-    owners: frozenset[int]
-    values: frozenset[_Node]
-    key: _RelationRenames
-    twins: _RelationTwins
-    codes: dict[str, str]
-    identities: dict[int, "_Form"] = dataclasses.field(default_factory=dict[int, "_Form"])
 
-    def identity(self, obj: object) -> "_Form":
-        found = self.identities.get(id(obj))
-        if found is None:
-            found = self.identities[id(obj)] = _relation_blind_identity(obj, self.owners)
-        return found
+def _relation_values(
+    nodes: list[_Node], relations: Mapping[_Node, _NodeRelations], objects: set[int]
+) -> frozenset[_Node]:
+    """The nodes of eligible values, decided by object: each node whose object an eligible
+    observation's value holds (`objects`), and the nodes those reach."""
+    pending = [node for node in nodes if id(_binding_owner(node.obj)) in objects]
+    found = set[_Node]()
+    while pending:
+        node = pending.pop()
+        if node not in found:
+            found.add(node)
+            for _, target in (*node.children, *relations[node].relation_reaches):
+                if type(target) is _Node:
+                    pending.append(target)
+    return frozenset(found)
+
+
+def _relation_class_marker(node: _Node) -> "_Digested | None":
+    """The key of class node `node` as a relation digest's call keys it (`_class_key`, the
+    first of its reaches: the one its key was made at), or None."""
+    for event in node.relation or ():
+        if event[0] == "identity-forms":
+            try:
+                found = _class_key(event[1], in_value=event[2], identity_forms=[])
+            except _DeepInputRefusal:
+                return None
+            return found if type(found) is _Digested else None
+    return None
+
+
+def _relation_masked_label(owner: object) -> Any:
+    """An owner of an eligible key as the value-blind graph writes it: a function by its name and
+    its code with the expressions that write its state left out (`_relation_holder_code`), an
+    `lru_cache` wrapper by its function's, a class by its definition name, anything else by its
+    class, so the label holds none of the state a swap of eligible values changes."""
+    owner_type: type[Any] = type(owner)
+    if issubclass(owner_type, type):
+        cls = cast("type[Any]", owner)
+        if not is_user_code(cls):
+            return [_class_name(owner_type), type.__repr__(cls)]
+        if _attribute_hook(cls) is not None:
+            return ["hooked", _definition_ref(cls)]
+        return ["masked-class", _definition_ref(cls)]
+    function = _read_step(owner, "wr") if owner_type is _LRU_CACHE_TYPE else owner
+    if type(function) is types.FunctionType:
+        try:
+            code = _relation_holder_code(function, None)
+        except _DeepInputRefusal:
+            code = _TOO_DEEP
+        return ["masked-function", _definition_ref(function), code]
+    return ["masked", _definition_ref(owner_type)]
 
 
 def _relation_held(
@@ -3173,48 +3342,39 @@ def _relation_under(
     return any(other is not member and path[: len(other.path)] == other.path for other in held)
 
 
-def _relation_values(
-    nodes: list[_Node], families: Mapping[str, set[str]], keys: frozenset[str]
-) -> frozenset[_Node]:
-    """The nodes of eligible values: each node a child or reach under an eligible binding's path
-    reaches, and the nodes those reach."""
-    pending = list[_Node]()
-    for node in nodes:
-        held = _relation_held(node, families, keys)
-        if held:
-            for path, target in (*node.children, *node.relation_reaches):
-                if type(target) is _Node and _relation_under(path, held):
-                    pending.append(target)
-    found = set[_Node]()
-    while pending:
-        node = pending.pop()
-        if node not in found:
-            found.add(node)
-            for _, target in (*node.children, *node.relation_reaches):
-                if type(target) is _Node:
-                    pending.append(target)
-    return frozenset(found)
-
-
 def _relation_member_step(step: str) -> bool:
     """Whether `step` is a set member's rank or a dict key's text: either can hold an eligible
     value, as a rank orders the members' texts and a key can be such a value itself."""
     return step.startswith(("s:", "k:", "kk:"))
 
 
+def _relation_tail_end(key: str, tail: str) -> int | None:
+    """Where the last copy of `tail`, a walk path's text, ends in `key` at a step's end (the
+    key's end, or before a suffix such as `.<wrapper>` or `@<digest>`), or None where the key
+    holds no such copy: a key named by its definition, not by the path that reached it."""
+    end = len(key)
+    while (start := key.rfind(tail, 0, end)) >= 0:
+        found = start + len(tail)
+        if found == len(key) or key[found] in ".@":
+            return found
+        end = found - 1
+    return None
+
+
 @dataclasses.dataclass(slots=True)
 class _RelationEdges:
-    """Adds a relation graph's labelled edges. A `grouped` path, a walk's path in the value-blind
-    graph, is cut after each member step (`_relation_member_step`), and each prefix that ends at
-    one reaches a member vertex of its own, keyed by the prefix's twin steps (`twins`, given the
-    node the path starts from, by its index, and the node's path to the `anchor`), with which
-    every part of the path is labelled: what one set member or dict entry reaches stays together
-    (members whose twins are equal are told apart by their occurrences, `_RelationTwins.shared`),
-    which members share a vertex does not follow their values, and a copied label is masked."""
+    """Adds a relation graph's labelled edges, each step written as `texts` writes it, a walk's
+    path (`grouped`) from the node it starts at (by its index, or the `anchor`'s, with the
+    anchor's path, `_RelationTexts.resolve`). In the value-blind graph a walk's path is also
+    cut after each member step (`_relation_member_step`): each start of it that ends at one
+    reaches a member vertex of its own, keyed by its written steps, with which every part of
+    the path is labelled. So what one set member or dict entry reaches stays together, which
+    members share a vertex does not follow their values, and a copied label is masked."""
 
     local: list[str]
     edges: list[list[tuple[str, int]]]
-    twins: Callable[[int, Sequence[str]], tuple[str, ...]] | None = None
+    texts: _RelationTexts
+    nodes: list[_Node]
     members: dict[tuple[int, tuple[str, ...]], int] = dataclasses.field(
         default_factory=dict[tuple[int, tuple[str, ...]], int]
     )
@@ -3228,35 +3388,43 @@ class _RelationEdges:
         *,
         grouped: bool,
         anchor: tuple[int, tuple[str, ...]] | None = None,
+        reached: object = None,
     ) -> None:
         if grouped:
-            source, path = self.route(source, path, anchor)
-        self.edges[source].append((json.dumps((kind, path), separators=(",", ":")), target))
+            source, written = self.route(source, path, anchor, reached)
+        else:
+            written = tuple(map(self.texts.step, path))
+        self.edges[source].append((json.dumps((kind, written), separators=(",", ":")), target))
 
     def route(
         self,
         source: int,
         path: Sequence[str],
         anchor: tuple[int, tuple[str, ...]] | None = None,
-    ) -> tuple[int, Sequence[str]]:
+        reached: object = None,
+    ) -> tuple[int, tuple[str, ...]]:
+        texts = self.texts
         node, prefix = (source, ()) if anchor is None else anchor
-        twins = path if self.twins is None else self.twins(node, (*prefix, *path))[len(prefix) :]
+        full = texts.resolve(self.nodes[node], (*prefix, *path), reached)[len(prefix) :]
+        written = tuple(map(texts.step, full))
+        if not texts.blind:
+            return source, written
         vertex = source
         start = 0
-        for position, step in enumerate(path):
+        for position, step in enumerate(full):
             if not _relation_member_step(step):
                 continue
-            twin = tuple(twins[: position + 1])
+            twin = written[: position + 1]
             member = self.members.get((source, twin))
             if member is None:
                 member = self.members[source, twin] = len(self.local)
                 self.local.append('["member"]')
                 self.edges.append([])
-                label = ("member", twins[start : position + 1])
+                label = ("member", written[start : position + 1])
                 self.edges[vertex].append((json.dumps(label, separators=(",", ":")), member))
             vertex = member
             start = position + 1
-        return vertex, twins[start:]
+        return vertex, written[start:]
 
 
 @dataclasses.dataclass(slots=True)
@@ -3274,80 +3442,51 @@ class _RelationView:
 
 def _relation_view(
     node: _Node,
+    relation: _NodeRelations,
     families: Mapping[str, set[str]],
     metadata: list[tuple[tuple[str, ...], object]],
-    blind: _RelationBlind | None,
+    blind: _RelationTexts | None,
+    rendering: _RelationRendering,
 ) -> _RelationView:
-    """The node's edges, members, reaches and occurrences: the exact graph's tied occurrences
-    (`_FormOccurrence`). The value-blind graph drops each one whose path lies under an eligible
-    binding's path, as everything there is that binding's value, which a swap moves to another
-    holder; only the binding member's own edge to its holder stays. It keeps each occurrence that
-    is tied or whose twin text another member or key shares (`_RelationTwins.shared`), as which
-    exact texts are equal follows the values, and forms its entries again with the owners and the
-    copies masked."""
+    """The node's edges, members, reaches and occurrences (`_FormOccurrence`): each member or
+    entry occurrence that is tied as `rendering` writes it, and each registration. The
+    value-blind graph drops each one whose path lies under an eligible binding's path, as
+    everything there is that binding's value, which a swap moves to another holder; only the
+    binding member's own edge to its holder stays."""
+    held = [] if blind is None else _relation_held(node, families, blind.keys)
     children = [
-        edge for position, edge in enumerate(node.children) if position not in node.form_children
+        edge
+        for position, edge in enumerate(node.children)
+        if position not in relation.form_children and not _relation_under(edge[0], held)
     ]
-    if blind is None:
-        occurrences, roots = _relation_kept_occurrences(
-            node.occurrences,
-            node.occurrence_roots,
-            [occurrence.tied for occurrence in node.occurrences],
-        )
-        return _RelationView(
-            children,
-            node.read_edges,
-            node.members,
-            node.relation_reaches,
-            occurrences,
-            roots,
-            metadata,
-        )
-    held = _relation_held(node, families, blind.keys)
-
-    def under(path: tuple[str, ...], member: _BindingMember | None = None) -> bool:
-        return _relation_under(path, held, member)
-
-    formed = blind.twins.formed_of(node.occurrences)
     positions = [0]
     reaches = list[tuple[tuple[str, ...], _Node | str | _IdentityTarget]]()
-    for reach in node.relation_reaches:
-        if not under(reach[0]):
+    for reach in relation.relation_reaches:
+        if not _relation_under(reach[0], held):
             reaches.append(reach)
         positions.append(len(reaches))
     kept, roots = _relation_kept_occurrences(
-        node.occurrences,
-        node.occurrence_roots,
+        relation.occurrences,
+        relation.occurrence_roots,
         [
-            not under(occurrence.path)
-            and (
-                occurrence.tied
-                or blind.twins.shared(node.obj, occurrence, masked=False, formed=formed)
-            )
-            for occurrence in node.occurrences
+            not _relation_under(occurrence.path, held) and rendering.tied(occurrence)
+            for occurrence in relation.occurrences
         ],
     )
     occurrences = [
         dataclasses.replace(
-            occurrence,
-            texts=(
-                tuple(map(blind.twins.twin, occurrence.values))
-                if occurrence.kind == "entry"
-                else occurrence.texts
-            ),
-            start=positions[occurrence.start],
-            end=positions[occurrence.end],
+            occurrence, start=positions[occurrence.start], end=positions[occurrence.end]
         )
         for occurrence in kept
     ]
     return _RelationView(
-        [(path, child) for path, child in children if not under(path)],
-        [(path, entry) for path, entry in node.read_edges if not under(path)],
-        [member for member in node.members if not under(member.path, member)],
+        children,
+        [(path, entry) for path, entry in relation.read_edges if not _relation_under(path, held)],
+        [member for member in node.members if not _relation_under(member.path, held, member)],
         reaches,
         occurrences,
         roots,
-        [(prefix, item) for prefix, item in metadata if not under(prefix)],
+        [(prefix, item) for prefix, item in metadata if not _relation_under(prefix, held)],
     )
 
 
@@ -3356,7 +3495,7 @@ def _relation_kept_occurrences(
 ) -> tuple[list["_FormOccurrence"], list[int]]:
     """The occurrences `keep` marks, renumbered, and the roots: an occurrence left out gives its
     place among its parent's children, or the roots, to its own children. Each occurrence comes
-    after its children, as the form builder makes them (`_FormBuilder.member_rows`)."""
+    after its children, as the form builder makes them (`_RelationBuilder.member_rows`)."""
     kept = list["_FormOccurrence"]()
     places = list[list[int]]()
     for index, occurrence in enumerate(occurrences):
@@ -3367,49 +3506,6 @@ def _relation_kept_occurrences(
         else:
             places.append(children)
     return kept, [number for root in roots for number in places[root]]
-
-
-def _relation_twin_form(
-    form: "_Form",
-    start: object,
-    reaches: list[tuple[tuple[str, ...], _Node | str | _IdentityTarget]],
-    twins: _RelationTwins,
-) -> tuple[
-    list[tuple[tuple[str, ...], _Node | str | _IdentityTarget]], list["_FormOccurrence"], list[int]
-]:
-    """A metadata or identity form's reaches and occurrences as the value-blind graph writes
-    them, as `_relation_view` writes a walk's: each path as its twin steps read again from
-    `start`, the object the form's paths start from, and each occurrence kept that is tied or
-    whose twin text another member or key shares (`_RelationTwins.shared`), its entry formed
-    again with the copies masked. The form was built with the owners masked, so its ranks and key
-    texts are read again from masked forms, and each step resolves to what the form built there
-    (`_RelationTwins.formed_of`)."""
-    formed = twins.formed_of(form.occurrences)
-    kept, roots = _relation_kept_occurrences(
-        form.occurrences,
-        form.roots,
-        [
-            occurrence.tied or twins.shared(start, occurrence, masked=True, formed=formed)
-            for occurrence in form.occurrences
-        ],
-    )
-    occurrences = [
-        dataclasses.replace(
-            occurrence,
-            path=twins.steps_from(start, occurrence.path, masked=True, formed=formed),
-            texts=(
-                tuple(map(twins.twin, occurrence.values))
-                if occurrence.kind == "entry"
-                else occurrence.texts
-            ),
-        )
-        for occurrence in kept
-    ]
-    twin_reaches = [
-        (twins.steps_from(start, path, masked=True, formed=formed), target)
-        for path, target in reaches
-    ]
-    return twin_reaches, occurrences, roots
 
 
 def _relation_edges(
@@ -3430,24 +3526,11 @@ def _relation_edges(
     cursor, end = span
     base = len(prefix)
     anchor = (node, prefix)
-
-    def reach_edges(start: int, stop: int) -> None:
-        for position in range(start, stop):
-            path, target = reaches[position]
-            index = indices.get(target)
-            if index is not None:
-                kind = (
-                    "read"
-                    if isinstance(target, str)
-                    else "identity"
-                    if type(target) is _IdentityTarget
-                    else "reach"
-                )
-                adder.add(source, kind, path[base:], index, grouped=grouped, anchor=anchor)
-
     for child in children:
         occurrence = occurrences[child]
-        reach_edges(cursor, occurrence.start)
+        _relation_reach_edges(
+            reaches, (cursor, occurrence.start), base, indices, source, adder, grouped, anchor
+        )
         adder.add(
             source,
             "reach",
@@ -3457,7 +3540,31 @@ def _relation_edges(
             anchor=anchor,
         )
         cursor = occurrence.end
-    reach_edges(cursor, end)
+    _relation_reach_edges(reaches, (cursor, end), base, indices, source, adder, grouped, anchor)
+
+
+def _relation_reach_edges(
+    reaches: Sequence[tuple[tuple[str, ...], _Node | str | _IdentityTarget]],
+    span: tuple[int, int],
+    base: int,
+    indices: dict[_Node | str | _IdentityTarget, int],
+    source: int,
+    adder: _RelationEdges,
+    grouped: bool,
+    anchor: tuple[int, tuple[str, ...]],
+) -> None:
+    for position in range(*span):
+        path, target = reaches[position]
+        index = indices.get(target)
+        if index is None:
+            continue
+        if isinstance(target, str):
+            kind, reached = "read", None
+        elif type(target) is _IdentityTarget:
+            kind, reached = "identity", target.obj
+        else:
+            kind, reached = "reach", cast("_Node", target).obj
+        adder.add(source, kind, path[base:], index, grouped=grouped, anchor=anchor, reached=reached)
 
 
 def _relation_occurrences(
@@ -3471,8 +3578,9 @@ def _relation_occurrences(
 ) -> None:
     offset = len(adder.local)
     for occurrence in occurrences:
+        labels = adder.texts.rendering.labels(occurrence)
         adder.local.append(
-            json.dumps(("occurrence", occurrence.kind, occurrence.texts), separators=(",", ":"))
+            json.dumps(("occurrence", occurrence.kind, labels), separators=(",", ":"))
         )
         adder.edges.append([])
     _relation_edges(
@@ -3527,15 +3635,12 @@ def _index_identity_target(
     pending: "collections.deque[tuple[int, str, _IdentityTarget | tuple[_Form, object]]]",
     local: list[str],
     edges: list[list[tuple[str, int]]],
-    *,
-    blind: bool,
 ) -> None:
     identity = id(target.obj)
     if identity not in objects:
-        # A value-blind form writes a class's identity digest as `@*` (`_FormBuilder.label`), so
-        # the value-blind graph labels the class by its value-blind identity instead.
-        labelled = blind and target.form is not None and issubclass(type(target.obj), type)
-        if target.unread is None and not labelled:
+        # A class's identity form holds what its key's digest hashes; labelled by it, the class
+        # keeps where its namespace holds each holder, which a digest of masked holders hides.
+        if target.unread is None and target.form is None:
             return
         objects[identity] = target.obj
     index = _relation_object_index(identity, object_indices, local, edges)
@@ -3564,24 +3669,20 @@ def _relation_unread_label(obj: object, kind: "_ReportKind") -> object:
             return ["opaque", _definition_ref(_type_of(obj))]
 
 
-def _relation_target_form(
-    target: _IdentityTarget, walked_classes: set[int], blind: _RelationBlind | None
-) -> tuple["_Form", object]:
-    """The form a relation graph labels an identity target by, and the object its paths start
-    from: its identity form (value-blind in the value-blind graph), or, for a part no row reads,
-    what another reader reads of it (`_relation_callable_form`, `_relation_descriptor_form`),
-    else its kind and class."""
+def _relation_target_form(target: _IdentityTarget, walked_classes: set[int]) -> "_Form":
+    """The form a relation graph labels an identity target by: its identity form, or, for a part
+    no row reads, what another reader reads of it (`_relation_callable_form`,
+    `_relation_descriptor_form`), else its kind and class."""
     obj = target.obj
     if target.unread is None:
-        return (cast("_Form", target.form) if blind is None else blind.identity(obj)), obj
+        return cast("_Form", target.form)
     if target.unread is _ReportKind.CALLABLE:
-        form, start = _relation_callable_form(obj, walked_classes), obj
+        form = _relation_callable_form(obj, walked_classes)
     else:
-        form = _relation_descriptor_form(obj, None if blind is None else blind.owners)
-        start = _relation_descriptor_state(obj)
+        form = _relation_descriptor_form(obj)
     if form is not None:
-        return form, start
-    return _Form(json.dumps(_relation_unread_label(obj, target.unread)), ()), obj
+        return form
+    return _Form(json.dumps(_relation_unread_label(obj, target.unread)), ())
 
 
 type _RelationCertificate = tuple[
@@ -3964,16 +4065,18 @@ class _RelationGraph:
     holders: dict[int, int]
 
 
-def _relation_node_label(node: _Node, blind: _RelationBlind | None) -> str:
-    entries = sorted(node.own_entries.items())
-    serialized = _serialized_contributions(node.own_contributions)
+def _relation_node_label(
+    node: _Node, relation: _NodeRelations, blind: _RelationTexts | None
+) -> str:
+    entries = sorted(relation.own_entries.items())
+    serialized = _serialized_contributions(relation.own_contributions)
     contributions: object = serialized
     if blind is not None:
         # The code digest of a class with no source hashes its namespace (`_has_no_source`).
         sourceless = issubclass(type(node.obj), type) and _has_no_source(node.obj)
         entries = sorted(
             (
-                blind.key(key),
+                blind.entry(key),
                 "*" if sourceless or key in blind.keys else blind.codes.get(value, value),
             )
             for key, value in entries
@@ -3982,48 +4085,44 @@ def _relation_node_label(node: _Node, blind: _RelationBlind | None) -> str:
             "*"
             if sourceless
             else sorted(
-                [blind.key(key), owner, sorted(blind.codes.get(code, code) for code in codes)]
+                [blind.entry(key), owner, sorted(blind.codes.get(code, code) for code in codes)]
                 for key, owner, codes in cast("list[tuple[str, str | None, list[str]]]", serialized)
             )
         )
     return json.dumps(("node", node.kind.value, entries, contributions), separators=(",", ":"))
 
 
-def _relation_holder_label(sites: list[_RelationSite], blind: _RelationBlind | None) -> str:
-    if blind is not None:
-        # Every value goes, not only an eligible key's: another key's value can hash a form that
-        # holds an eligible value, such as a partial's arguments holding a holder. The sites'
-        # paths and keys are their twins already (`_relation_records`).
-        sites = sorted(
-            ((kind, binding, lens, path, key, None) for kind, binding, lens, path, key, _ in sites),
-            key=json.dumps,
-        )
-    return json.dumps(("holder", sites), separators=(",", ":"))
-
-
 def _relation_graph(
     nodes: list[_Node],
+    relations: Mapping[_Node, _NodeRelations],
     families: Mapping[str, set[str]],
     records: Mapping[int, list[_RelationSite]],
     metadata: Mapping[_Node, list[tuple[tuple[str, ...], object]]],
-    blind: _RelationBlind | None,
+    texts: _RelationTexts,
 ) -> _RelationGraph:
-    """The rooted relation graph of a projection's nodes, or with `blind` the value-blind one.
+    """The rooted relation graph of a projection's nodes, each text and step as `texts` writes it
+    from the trees the walk's values formed: the exact graph, or the value-blind one when
+    `texts.blind`.
 
     A label of the exact graph may stay unmasked in the value-blind graph only if it cannot
     change when only eligible runtime values change, with code and source held fixed: a label
     that changes with a holder's value and stays unmasked makes the value-blind graph less
     symmetric, which can leave a swap stale, while a mask on a label that cannot change only adds
     fallbacks."""
-    grouped = blind is not None
-    views = [_relation_view(node, families, metadata[node], blind) for node in nodes]
+    blind = texts if texts.blind else None
+    rendering = texts.rendering
+    views = [
+        _relation_view(node, relations[node], families, metadata[node], blind, rendering)
+        for node in nodes
+    ]
     indices = dict[_Node | str | _IdentityTarget, int](
         (node, index) for index, node in enumerate(nodes)
     )
     adder = _RelationEdges(
-        [_relation_node_label(node, blind) for node in nodes],
+        [_relation_node_label(node, relations[node], blind) for node in nodes],
         [],
-        None if blind is None else lambda index, path: blind.twins.steps(nodes[index], path),
+        texts,
+        nodes,
     )
     local, edges = adder.local, adder.edges
     objects = dict[int, object]()
@@ -4033,140 +4132,111 @@ def _relation_graph(
         objects[id(obj)] = obj
         for member in node.members:
             objects[id(member.owner)] = member.owner
-        for namespace in node.namespaces:
+        for namespace in relations[node].namespaces:
             objects[id(namespace)] = namespace
     for view in views:
         for reaches in (view.read_edges, view.reaches):
             for _, target in reaches:
                 if isinstance(target, str) and target not in indices:
                     indices[target] = len(local)
-                    entry = target if blind is None else blind.key(target)
+                    entry = target if blind is None else blind.entry(target)
                     local.append(json.dumps(("entry", entry), separators=(",", ":")))
                     edges.append([])
     holders = dict[int, int]()
     for identity, sites in records.items():
         holders[identity] = len(local)
-        local.append(_relation_holder_label(sites, blind))
+        local.append(json.dumps(("holder", sites), separators=(",", ":")))
         edges.append([])
     object_indices = dict[int, int]()
     for identity, index in holders.items():
         hub = _relation_object_index(identity, object_indices, local, edges)
         edges[index].append(('["holder-of"]', hub))
     pending = collections.deque[tuple[int, str, _IdentityTarget | tuple[_Form, object]]]()
-    # Held until the graph is built: `seen_forms` keys each form by its id.
-    metadata_forms = list[_Form]()
     for node, view in zip(nodes, views, strict=True):
         index = indices[node]
         for path, child in view.children:
-            adder.add(index, "reach", path, indices[child], grouped=grouped)
+            adder.add(index, "reach", path, indices[child], grouped=True, reached=child.obj)
         hub = _relation_object_index(id(_binding_owner(node.obj)), object_indices, local, edges)
         edges[index].append((json.dumps(("view", node.kind.value), separators=(",", ":")), hub))
-        if blind is None:
-            pending.extend((hub, '["metadata"]', (form, node.obj)) for form in node.identity_forms)
-        elif node.identity_forms and node not in blind.values:
+        if blind is None or node not in blind.values:
             # Whether a value node has an identity form depends on whether its module holds it
             # by name, which moves with the value; its key is masked for the same reason.
-            pending.append((hub, '["metadata"]', (blind.identity(node.obj), node.obj)))
+            pending.extend(
+                (hub, '["metadata"]', (form, node.obj)) for form in relations[node].identity_forms
+            )
         for path, entry in view.read_edges:
-            adder.add(index, "read", path, indices[entry], grouped=grouped)
+            adder.add(index, "read", path, indices[entry], grouped=True)
         for member in view.members:
             if families[member.binding_ref]:
                 holder = holders[id(member.owner)]
-                adder.add(index, member.lens, member.path, holder, grouped=grouped)
+                adder.add(
+                    index, member.lens, member.path, holder, grouped=True, reached=member.owner
+                )
         for _, target in view.reaches:
             if type(target) is _IdentityTarget:
                 _index_identity_target(
-                    target, indices, objects, object_indices, pending, local, edges, blind=grouped
+                    target, indices, objects, object_indices, pending, local, edges
                 )
         for path, item in view.metadata:
-            form = _metadata_form(item, None if blind is None else blind.owners)
-            metadata_forms.append(form)
-            source, route = adder.route(index, path) if grouped else (index, path)
+            source, route = adder.route(index, path)
             label = json.dumps(("metadata", route), separators=(",", ":"))
-            pending.append((source, label, (form, item)))
+            pending.append((source, label, (_metadata_form(item), item)))
     walked_classes = {id(node.obj) for node in nodes if node.kind is _NodeKind.CLASS}
-    unread_forms = dict[tuple[int, _ReportKind], tuple[_Form, object]]()
+    unread_forms = dict[tuple[int, _ReportKind], _Form]()
     seen_forms = set[tuple[int, str, int]]()
+    # Each form a vertex is labelled by, kept so the id `seen_forms` keys it by is not reused.
+    labelled = list[_Form]()
     while pending:
         source, label, value = pending.popleft()
         if not isinstance(value, _IdentityTarget):
-            original, start = value
+            original = value[0]
         elif value.unread is None:
-            original, start = _relation_target_form(value, walked_classes, blind)
+            original = _relation_target_form(value, walked_classes)
         else:
             found = unread_forms.get((id(value.obj), value.unread))
             if found is None:
-                found = _relation_target_form(value, walked_classes, blind)
-                unread_forms[id(value.obj), value.unread] = found
-            original, start = found
+                found = unread_forms[id(value.obj), value.unread] = _relation_target_form(
+                    value, walked_classes
+                )
+            original = found
+        labelled.append(original)
         key = (source, label, id(original))
         if key in seen_forms:
             continue
         seen_forms.add(key)
         form = _identity_form(original)
         index = len(local)
-        text = form.text
-        if blind is not None and blind.twins.copies:
-            text = _relation_masked_text(
-                text, blind.twins.copies, [], structured=blind.twins.structured
-            )
-        local.append(json.dumps(("metadata", text), separators=(",", ":")))
+        local.append(json.dumps(("metadata", rendering.text(form)), separators=(",", ":")))
         edges.append([])
         edges[source].append((label, index))
+        dropped = set[int]() if blind is None else blind.dropped(form)
+        positions = [0]
         reaches = list[tuple[tuple[str, ...], _Node | str | _IdentityTarget]]()
-        for path, _, target in form.reports:
-            identity_target = cast("_IdentityTarget", target)
-            _index_identity_target(
-                identity_target,
-                indices,
-                objects,
-                object_indices,
-                pending,
-                local,
-                edges,
-                blind=grouped,
+        for position, (path, _, target) in enumerate(form.reports):
+            if position not in dropped:
+                identity_target = cast("_IdentityTarget", target)
+                _index_identity_target(
+                    identity_target, indices, objects, object_indices, pending, local, edges
+                )
+                reaches.append((path, identity_target))
+            positions.append(len(reaches))
+        kept, roots = _relation_kept_occurrences(
+            form.occurrences,
+            form.roots,
+            [rendering.tied(occurrence) for occurrence in form.occurrences],
+        )
+        occurrences = [
+            dataclasses.replace(
+                occurrence, start=positions[occurrence.start], end=positions[occurrence.end]
             )
-            reaches.append((path, identity_target))
-        if blind is None:
-            occurrences, roots = _relation_kept_occurrences(
-                form.occurrences, form.roots, [occurrence.tied for occurrence in form.occurrences]
-            )
-        else:
-            reaches, occurrences, roots = _relation_twin_form(form, start, reaches, blind.twins)
+            for occurrence in kept
+        ]
         _relation_occurrences(reaches, occurrences, roots, index, indices, adder, grouped=False)
     for node, view in zip(nodes, views, strict=True):
         _relation_occurrences(
-            view.reaches, view.occurrences, view.roots, indices[node], indices, adder, grouped
+            view.reaches, view.occurrences, view.roots, indices[node], indices, adder, grouped=True
         )
     return _RelationGraph(local, edges, holders)
-
-
-def _relation_blind_identity(obj: object, owners: frozenset[int]) -> "_Form":
-    """The value-blind form of the identity a relation graph labels a class by: an owner of an
-    eligible key is a label alone; any other class keeps its bases and namespace, formed with
-    the owners masked, and its code digest unless it has no source, as that digest hashes its
-    namespace (`_sourceless_class_hash`)."""
-    if id(obj) in owners:
-        return _Form(json.dumps(["masked-identity"]), ())
-    try:
-        if not issubclass(type(obj), type):
-            return _identity_form(_form(obj, mask=owners))
-        cls = cast("type[Any]", obj)
-        builder = _FormBuilder(subject=_class_entry_subject(cls), mask=owners)
-        bases = list[Any]()
-        for index, base in enumerate(_class_bases(cls)):
-            builder.path.append(f"base:{index}")
-            bases.append(builder.class_label(base))
-            builder.path.pop()
-        entries = list[list[Any]]()
-        for name, value in _class_identity_items(cls):
-            builder.path.append(f"namespace:{name}")
-            entries.append([name, builder.build(value)])
-            builder.path.pop()
-        code = "*" if _has_no_source(cls) else hash_function_ast(cls)
-        return _identity_form(builder.finish([_definition_ref(cls), code, bases, entries]))
-    except _DeepInputRefusal:
-        return _Form(json.dumps(_TOO_DEEP), ())
 
 
 def _relation_orbit_fallback(
@@ -4224,7 +4294,10 @@ def _detached_sources() -> Generator[None]:
 
 
 def _relation_holder_codes(
-    nodes: Sequence[_Node], families: Mapping[str, set[str]], keys: frozenset[str]
+    nodes: Sequence[_Node],
+    relations: "Mapping[_Node, _NodeRelations]",
+    families: Mapping[str, set[str]],
+    keys: frozenset[str],
 ) -> dict[str, str]:
     """Each holder's code digest, by the digest with the expressions that write its eligible
     observations left out (`_relation_holder_code`): the digest of the function or class node
@@ -4239,7 +4312,7 @@ def _relation_holder_codes(
     for node in nodes:
         found = steps.get(id(_binding_owner(node.obj)))
         digest = (
-            node.own_entries.get(_code_entry(node.kind, node.key))
+            relations[node].own_entries.get(_code_entry(node.kind, node.key))
             if node.kind in _CODE_ENTRY_PREFIXES
             else None
         )
@@ -4257,67 +4330,44 @@ def _relation_holder_codes(
 def _relation_digest(
     nodes: list[_Node],
     families: dict[str, set[str]],
-    reached: Mapping[_Node, tuple[_Node, tuple[str, ...]]],
     owners: frozenset[int],
     eligible: frozenset[str],
 ) -> str:
-    """Hash the exact rooted relation graph. Each node's `Annotated` metadata is read here, so
-    only a projection with an eligible key reads it. A part no row reads, and no other reader
-    reads (`_relation_descriptor_form`, or the class node of a callable loader,
-    `_relation_callable_form`), is labelled by its kind and class (`_relation_unread_label`).
-    `eligible` holds the eligible keys, and `reached` each node's first-reach parent and path.
+    """Hash the exact rooted relation graph. Each node's log is replayed first
+    (`_relation_replay`), each value it formed formed again as a tree, and each node's
+    `Annotated` metadata read, so only a projection with an eligible key reads either. A part no
+    row reads, and no other reader reads (`_relation_descriptor_form`, or the class node of a
+    callable loader, `_relation_callable_form`), is labelled by its kind and class
+    (`_relation_unread_label`). `eligible` holds the eligible keys, and `owners` their owners'
+    ids.
 
     A swap of eligible values between holders that only state the graph does not hold tells
     apart leaves the exact graph isomorphic, so its digest would not change. So the value-blind
-    graph (`_relation_graph`) is built too, and when one of its automorphisms maps a holder onto
-    a holder with another complete record (`_relation_orbit_fallback`), every binding owner is
-    labelled by a token drawn for this fingerprint and its order of first visit, with one
-    warning that names the stage, the shared key and the two holders. Nothing outlives the
-    fingerprint, so the stage reruns wherever it is fingerprinted again: in a new process, after
-    a watch reload, and on each call outside `Pipeline.ensure_fingerprint`'s memo, such as
-    `pivot.api.stage_fingerprint`; within one loaded pipeline, status, commit and the run read
-    the memo's one fingerprint. Otherwise any change to the assignment of values changes the
+    graph is drawn too, from the same trees (`_RelationTexts`), and when one of its automorphisms
+    maps a holder onto a holder with another complete record (`_relation_orbit_fallback`), every
+    binding owner is labelled by a token drawn for this fingerprint and its order of first
+    visit, with one warning that names the stage, the shared key and the two holders. Nothing
+    outlives the fingerprint, so the stage reruns wherever it is fingerprinted again: in a new
+    process, after a watch reload, and on each call outside `Pipeline.ensure_fingerprint`'s memo,
+    such as `pivot.api.stage_fingerprint`; within one loaded pipeline, status, commit and the run
+    read the memo's one fingerprint. Otherwise any change to the assignment of values changes the
     exact graph's canonical form."""
     with _detached_sources():
+        relations = {node: _relation_replay(node) for node in nodes}
         records, objects = _relation_records(nodes, families)
         metadata = {
             node: [
                 ((*prefix, *route), item)
-                for prefix, owner, kind in node.metadata
+                for prefix, owner, kind in relations[node].metadata
                 for route, item in _metadata_items(owner, kind)
             ]
             for node in nodes
         }
-        graph = _relation_graph(nodes, families, records, metadata, None)
-        values = _relation_values(nodes, families, eligible)
-        twins = _RelationTwins(
-            owners,
-            copies=frozenset(
-                value
-                for node in nodes
-                for member in node.members
-                for key, value in member.written
-                if key in eligible
-            ),
-        )
-        twin_keys = _RelationRenames(_relation_twin_keys(nodes, reached, twins))
-        renames = dict(twin_keys.renames)
-        for node in nodes:
-            name = node.key.partition("@")[0]
-            if "@" in node.key:
-                renames[node.key] = f"{twin_keys(name)}@*"
-            if node in values and name:
-                renames[name] = f"{twin_keys(name)}@*"
-        blind = _RelationBlind(
-            eligible,
-            owners,
-            values,
-            _RelationRenames(renames),
-            twins,
-            _relation_holder_codes(nodes, families, eligible),
-        )
+        exact = _RelationTexts(nodes, relations, False)
+        graph = _relation_graph(nodes, relations, families, records, metadata, exact)
+        blind = _relation_blind(nodes, relations, families, owners, eligible)
         blind_records, _ = _relation_records(nodes, families, blind)
-        value_blind = _relation_graph(nodes, families, blind_records, metadata, blind)
+        value_blind = _relation_graph(nodes, relations, families, blind_records, metadata, blind)
         texts = {
             identity: json.dumps(sites, separators=(",", ":"))
             for identity, sites in records.items()
@@ -4370,7 +4420,6 @@ def _project(
     reads = list[tuple[tuple[str, ...], str]]()
     queue = collections.deque([(root, tuple[str, ...]())])
     seen = {id(root)}
-    reached = dict[_Node, tuple[_Node, tuple[str, ...]]]()
     bindings = dict[str, list[tuple[_BindingMember, _Node, tuple[str, ...]]]]()
     nodes = list[_Node]()
     edges = dict[_Node, list[tuple[tuple[str, ...], _Node]]]()
@@ -4416,7 +4465,6 @@ def _project(
         for steps, child in children:
             if id(child) not in seen:
                 seen.add(id(child))
-                reached[child] = (node, steps)
                 queue.append((child, (*path, *steps)))
     eligible = dict[str, set[tuple[str, ...]]]()
     # Each binding member has one holder, however many values it writes.
@@ -4481,7 +4529,6 @@ def _project(
         _relation_digest(
             nodes,
             families,
-            reached,
             frozenset(identity for key in eligible for identity in holders[key]),
             frozenset(eligible),
         )
@@ -5007,14 +5054,13 @@ def _add_callable(value: Any, binding_ref: str = "", *, in_value: bool = False) 
     class whose metaclass answers attribute reads with user code (`_attribute_hook`) is refused
     instead, before anything of it is read. Code too deep to key or hash is refused and still
     walked, with no entry, so the refusals of what it reaches show beside its own."""
-    identity_forms = list[_Form]()
     refusal: str | None = None
     if issubclass(type(value), type):
         if _attribute_hook(value) is not None:
             _record_refusal(_hooked_class_message(value), downgradable=True)
             return
         try:
-            key = _class_key(value, in_value=in_value, identity_forms=identity_forms)
+            key = _class_key(value, in_value=in_value)
         except _DeepInputRefusal as error:
             refusal = str(error)
             key = f"{_definition_ref(value)}@{_TOO_DEEP}"
@@ -5029,26 +5075,26 @@ def _add_callable(value: Any, binding_ref: str = "", *, in_value: bool = False) 
     digest = ""
     if refusal is None:
         try:
-            digest = hash_function_ast(value, identity_forms=identity_forms)
+            digest = hash_function_ast(value)
         except _DeepInputRefusal as error:
             refusal = str(error)
     child = _add_child(value, kind, key)
-    child.identity_forms.extend(identity_forms)
+    if kind is _NodeKind.CLASS and not key.endswith(f"@{_TOO_DEEP}"):
+        _relation_log(child).append(("identity-forms", value, in_value, True))
     if refusal is not None:
         _record_refusal(refusal, downgradable=False)
         return
     entry = _code_entry(kind, child.key)
     entries[entry] = digest
-    child.own_entries[entry] = digest
-    child.own_entries.update((name, "") for name in covered)
-    _record_code_contribution(entry, value, digest, own=child.own_contributions)
+    _relation_log(child).append(("own", entry, digest, covered))
+    _record_code_contribution(entry, value, digest, own=child)
 
 
-def _record_code_contribution(key: str, obj: Any, digest: str, *, own: CodeContributions) -> None:
+def _record_code_contribution(key: str, obj: Any, digest: str, *, own: _Node) -> None:
     witness = _note_source(obj).witness
     owner = None if witness is None or witness.loaded.digest is None else witness.loaded.module
     _current_node().contributions.setdefault(key, {}).setdefault(owner, set[str]()).add(digest)
-    own.setdefault(key, {}).setdefault(owner, set[str]()).add(digest)
+    _relation_log(own).append(("contribution", key, owner, digest))
 
 
 def _add_loader_class(loader_type: type, key: str) -> _Node:
@@ -5137,11 +5183,17 @@ def _expand_function(func: Callable[..., Any]) -> None:
                 _record_read(func, "lc")
                 settings = _read_step(func, "lc")
                 if settings is _UNREAD:
-                    _admit(_form(func, recording=True), binding, _bound_opaque_message(binding))
+                    _admit(
+                        _form(func, recording=True),
+                        binding,
+                        _bound_opaque_message(binding),
+                        ("value", func, _DEFAULT_SUBJECT),
+                    )
                     return
                 _put_value(
                     f"default:{binding}.cache_parameters",
                     _observation_digest(_form(settings).text),
+                    ("value", settings, _DEFAULT_SUBJECT),
                 )
         if wrapped is not _UNREAD:
             _record_read(func, "wr")
@@ -5153,8 +5205,9 @@ def _expand_function(func: Callable[..., Any]) -> None:
             ):
                 if _is_user_class_instance(wrapped) and _mark_decision(wrapped) is None:
                     form = _form(wrapped, recording=True)
-                    _put_value(f"default:{binding}", _observation_digest(form.text))
-                    _admit(form, binding, _bound_opaque_message(binding))
+                    root = ("value", wrapped, _DEFAULT_SUBJECT)
+                    _put_value(f"default:{binding}", _observation_digest(form.text), root)
+                    _admit(form, binding, _bound_opaque_message(binding), root)
                 else:
                     _process_captured_value(
                         "__wrapped__", binding, wrapped, func, stage_name, chain=None
@@ -5238,7 +5291,7 @@ def _expand_class(cls: type) -> None:
     is reached through `__bases__`, not by a name, so it is keyed as a class inside a value is
     (`_class_key`): two bases one factory made keep apart.
     """
-    _current_node().metadata.append((_walk_path.get(), cls, "annotations"))
+    _relation_log(_current_node()).append(("metadata", _walk_path.get(), cls, "annotations"))
     if is_user_code(cls):
         try:
             tree = _source_tree(cls)
@@ -5288,7 +5341,7 @@ def _class_edge(target: type, step: str, *, in_value: bool = False) -> None:
     `step` (`_add_callable`, keyed inside a value when `in_value`)."""
     if not is_user_code(target):
         if (entry := _mark_by_name(_reached_library_module(target), _entries())) is not None:
-            _current_node().read_edges.append(((step,), entry))
+            _record_relation_reads((step,), entry)
         return
     with _walking(step):
         _add_callable(target, in_value=in_value)
@@ -5300,31 +5353,17 @@ def _record_registration(
 ) -> Generator[None]:
     """Group, as one `registration` occurrence, the owner, implementation and registered-type
     identities with every child, read edge and nested occurrence that walking the
-    implementation adds."""
+    implementation adds (`_relation_replay`)."""
     node = _current_node()
-    start = len(node.relation_reaches)
-    child_start = len(node.children)
-    read_start = len(node.read_edges)
-    root_start = len(node.occurrence_roots)
-    path = _walk_path.get()
+    log = _relation_log(node)
+    log.append(("registration", _walk_path.get(), len(node.children)))
     _record_identity(owner, "owner")
     _record_identity(implementation, "implementation")
     _record_identity(registered_type, "registered-type")
     try:
         yield
     finally:
-        for position in range(child_start, len(node.children)):
-            if position not in node.form_children:
-                node.relation_reaches.append(node.children[position])
-                node.form_children.add(position)
-        node.relation_reaches.extend(node.read_edges[read_start:])
-        del node.read_edges[read_start:]
-        children = tuple(node.occurrence_roots[root_start:])
-        del node.occurrence_roots[root_start:]
-        node.occurrence_roots.append(len(node.occurrences))
-        node.occurrences.append(
-            _FormOccurrence("registration", path, (), start, len(node.relation_reaches), children)
-        )
+        log.append(("registered", len(node.children)))
 
 
 def _process_user_methods(cls: type) -> None:
@@ -5406,9 +5445,10 @@ def _process_dataclass_defaults(cls: type) -> None:
         with _binding_scope("dataclass-field", binding_ref, step, cls), _walking(step):
             if field.default is not dataclasses.MISSING:
                 form = _form(field.default, recording=True)
-                _put_value(f"default:{binding_ref}", _observation_digest(form.text))
+                root = ("value", field.default, _DEFAULT_SUBJECT)
+                _put_value(f"default:{binding_ref}", _observation_digest(form.text), root)
                 message = _field_opaque_message(f"{_definition_ref(cls)}.{name}")
-                _admit(form, binding_ref, message)
+                _admit(form, binding_ref, message, root)
             elif field.default_factory is not dataclasses.MISSING:
                 _process_captured_value(
                     binding_ref, binding_ref, field.default_factory, cls, stage_name, chain=None
@@ -6029,13 +6069,13 @@ def _process_body_imports(func: Callable[..., Any], tree: ast.Module) -> None:
                 _record_refusal(display.text_of(error), downgradable=False)
                 continue
             if (entry := _mark_by_name(body_import.module, entries)) is not None:
-                _current_node().read_edges.append(((f"bi:{body_import.module}",), entry))
+                _record_relation_reads((f"bi:{body_import.module}",), entry)
             continue
         covered = _mark_module_covered(body_import.module, entries)
         imported = f"bi:{body_import.module}"
         with _walking(imported):
             _record_identity(module, namespace=True)
-        _current_node().read_edges.extend(((imported,), entry) for entry in covered)
+        _record_relation_reads((imported,), *covered)
         _record_read(func, imported)
         attribute = body_import.attribute
         if attribute is not None and not _names_submodule(module, attribute):
@@ -6060,7 +6100,7 @@ def _process_body_imports(func: Callable[..., Any], tree: ast.Module) -> None:
                 _record_refusal(display.text_of(error), downgradable=False)
                 continue
             if (entry := _mark_by_name(body_import.target, entries)) is not None:
-                _current_node().read_edges.append(((f"bi:{body_import.target}",), entry))
+                _record_relation_reads((f"bi:{body_import.target}",), entry)
             continue
         step = f"bi:{body_import.target}"
         with _walking(step):
@@ -6286,15 +6326,15 @@ def _expand_loader(loader: Any, key: str) -> None:
         _add_loader_class(_type_of(loader), key)
     with _binding_scope("loader-config", f"{key}:config", None, loader):
         texts = list[str]()
-        for name, form in _loader_config_forms(loader, recording=True):
+        roots = list[_RelationRoot]()
+        for name, value, subject, form in _loader_config_forms(loader, recording=True):
             texts.append(f"{name}={form.text}")
-            if not form.reports:
-                continue
+            roots.append(("value", value, subject))
             binding = f"{key}.{name}"
             with _walking(f"cfg:{name}"):
-                _admit(form, binding, _bound_opaque_message(binding))
+                _admit(form, binding, _bound_opaque_message(binding), roots[-1])
         if texts:
-            _put_value(f"loader:{key}:config", _observation_digest(",".join(texts)))
+            _put_value(f"loader:{key}:config", _observation_digest(",".join(texts)), *roots)
 
 
 def _expand_loader_class(loader_type: type[Any], key: str) -> None:
@@ -6363,7 +6403,7 @@ def _expand_loader_class(loader_type: type[Any], key: str) -> None:
             not is_user_code(klass)
             and (entry := _mark_by_name(_reached_library_module(klass), entries)) is not None
         ):
-            node.read_edges.append(((f"mro:{index}",), entry))
+            _record_relation_reads((f"mro:{index}",), entry)
 
     # Use each method definition rather than a temporary bound method so the
     # weak AST hash cache retains the entry across loader fingerprint calls.
@@ -6400,28 +6440,27 @@ def _expand_loader_class(loader_type: type[Any], key: str) -> None:
     for method_name in _LOADER_METHODS:
         entry = f"loader:{key}:{method_name}"
         if entry in entries:
-            node.own_entries[entry] = entries[entry]
+            _relation_log(node).append(("own", entry, entries[entry], ()))
             method = _method_function(getattr(methods, method_name))
             if is_user_code(method):
-                _record_code_contribution(entry, method, entries[entry], own=node.own_contributions)
+                _record_code_contribution(entry, method, entries[entry], own=node)
 
 
-def _loader_config_forms(loader: Any, *, recording: bool = False) -> list[tuple[str, "_Form"]]:
-    """Each dataclass field of `loader`, a loader's config, with the form of its value
-    (`recording` for the loader's node, which acts on them); a value too deep to write is named by
-    its field (`_FormBuilder.text`)."""
+def _loader_config_forms(
+    loader: Any, *, recording: bool = False
+) -> list[tuple[str, Any, str, "_Form"]]:
+    """Each dataclass field of `loader`, a loader's config, with its value, the name a value too
+    deep to write in it takes (`_FormBuilder.text`), and its form (`recording` for the loader's
+    node, which acts on them)."""
     loader_name = _class_qualname(_type_of(loader))
-    return [
-        (
-            field.name,
-            _form(
-                getattr(loader, field.name),
-                recording=recording,
-                subject=f"Config field '{field.name}' of loader '{loader_name}'",
-            ),
+    found = list[tuple[str, Any, str, _Form]]()
+    for field in dataclasses.fields(loader):
+        value = getattr(loader, field.name)
+        subject = f"Config field '{field.name}' of loader '{loader_name}'"
+        found.append(
+            (field.name, value, subject, _form(value, recording=recording, subject=subject))
         )
-        for field in dataclasses.fields(loader)
-    ]
+    return found
 
 
 def merge_loader_fingerprint(
@@ -6523,7 +6562,7 @@ def loader_config_text(loader: loaders.Writer[Any] | loaders.Reader[Any]) -> str
     """
     # Cast to Any for dataclass introspection - loader is a dataclass but generic params are unknown
     forms = _loader_config_forms(cast("Any", loader))
-    return ",".join(f"{name}={form.text}" for name, form in forms)
+    return ",".join(f"{name}={form.text}" for name, _, _, form in forms)
 
 
 def _user_defined_method(cls: type, name: str) -> Callable[..., Any] | None:
@@ -6948,7 +6987,7 @@ def _process_instance_class_attributes(cls: type) -> None:
                 with _binding_scope("instance-attribute", binding_ref, step, owner), _walking(step):
                     if _is_user_enum_member(value):
                         text = _enum_member_text(value, relating=True, recording=True)
-                        _put_value(f"const:{binding_ref}", text)
+                        _put_value(f"const:{binding_ref}", text, ("value", value, _DEFAULT_SUBJECT))
                     else:
                         _process_captured_value(
                             binding_ref, binding_ref, value, body, stage_name, chain=None
@@ -6976,8 +7015,14 @@ def _process_model_config(cls: type[Any], binding_ref: str) -> None:
     _record_read(cls, "mc")
     with _binding_scope("model-config", binding_ref, "mc", owner), _walking("mc"):
         form = _form(value, recording=True)
-        _put_value(f"default:{binding_ref}", _observation_digest(form.text))
-        _admit(form, binding_ref, _bound_opaque_message(binding_ref))
+        root = ("value", value, _DEFAULT_SUBJECT)
+        _put_value(f"default:{binding_ref}", _observation_digest(form.text), root)
+        _admit(
+            form,
+            binding_ref,
+            _bound_opaque_message(binding_ref),
+            ("value", value, _DEFAULT_SUBJECT),
+        )
 
 
 def _class_attribute(cls: type[Any], name: str) -> Any:
@@ -7392,7 +7437,7 @@ def _process_captured_value(
         case _ValueKind.MODULE:
             if not is_user_code(value):
                 if (entry := _mark_by_name(value.__name__, entries)) is not None:
-                    _current_node().read_edges.append((_walk_path.get(), entry))
+                    _record_relation_reads(_walk_path.get(), entry)
                 if chain is not None:
                     _process_user_submodules(chain, value, func, stage_name)
             else:
@@ -7402,21 +7447,23 @@ def _process_captured_value(
         case _ValueKind.SCALAR:
             text = _immutable_value_text(value)
             assert text is not None
-            _put_value(f"const:{binding_ref}", text)
+            _put_value(f"const:{binding_ref}", text, ("value", value, _DEFAULT_SUBJECT))
         case _ValueKind.REFUSED:
             _check_non_scalar_capture(name, value, stage_name, parameter=parameter)
         case _ValueKind.CLASS_ABOVE_MARK:
             _refuse_class_above_mark(value)
         case _ValueKind.EXTERNAL:
             # Rebinding a library callable must change its value even though its code is not hashed.
-            _put_value(f"ext:{binding_ref}", _library_name(value))
+            _put_value(
+                f"ext:{binding_ref}", _library_name(value), ("value", value, _DEFAULT_SUBJECT)
+            )
             if (receiver := _external_receiver(value)) is not None:
                 _record_identity(receiver, "receiver")
             module_name = getattr(value, "__module__", None)
             accepted = module_name if isinstance(module_name, str) else None
             module = _library_callable_module(value, accepted)
             if (entry := _mark_by_name(module, entries)) is not None:
-                _current_node().read_edges.append((_walk_path.get(), entry))
+                _record_relation_reads(_walk_path.get(), entry)
         case _ValueKind.LOGGER:
             return
         case _ValueKind.HOOKED:
@@ -7489,7 +7536,7 @@ def _process_class_reads(chain: str, cls: type, func: Callable[..., Any], stage_
         with _binding_scope("class-read", binding_ref, step, owner), _walking(step):
             if _is_user_enum_member(value):
                 text = _enum_member_text(value, relating=True, recording=True)
-                _put_value(f"const:{binding_ref}", text)
+                _put_value(f"const:{binding_ref}", text, ("value", value, _DEFAULT_SUBJECT))
             else:
                 _process_captured_value(
                     binding_ref, binding_ref, value, func, stage_name, chain=None
@@ -7538,8 +7585,8 @@ def _enum_member_text(member: enum.Enum, *, relating: bool = False, recording: b
                 _record_refusal(message, downgradable=False)
     if relating:
         _record_identity(type(member), "enum-class")
-        with _walking("enum-value"):
-            _attach_form(_identity_form(form), {}, {})
+        path = (*_walk_path.get(), "enum-value")
+        _relation_log(_current_node()).append(("enum", path, member.value, recording))
     return f"{type(member).__qualname__}.{member.name}={form.text}"
 
 
@@ -7583,21 +7630,22 @@ def _process_default_values(func: Callable[..., Any]) -> None:
             members[binding_ref] = member
             _record_read(func, step)
             scalar = issubclass(type(value), _SCALAR_TYPES)
+            root = ("value", value, _DEFAULT_SUBJECT)
             if scalar:
-                _put_value(f"default:{binding_ref}", repr(value))
+                _put_value(f"default:{binding_ref}", repr(value), root)
             kind, expression = _classify_default(func, parameter, value, expressions, record=True)
             if kind in (_DefaultKind.FORMED, _DefaultKind.CHANGED_LITERAL):
                 with _walking(step):
                     form = _form(value, recording=True)
                     if not scalar:
-                        _put_value(f"default:{binding_ref}", _observation_digest(form.text))
-                    _admit(form, binding_ref, _bound_opaque_message(binding_ref))
+                        _put_value(f"default:{binding_ref}", _observation_digest(form.text), root)
+                    _admit(form, binding_ref, _bound_opaque_message(binding_ref), root)
                 continue
             if kind is not _DefaultKind.OTHER:
                 continue
             text = _immutable_value_text(value)
             if text is not None:
-                _put_value(f"default:{binding_ref}", text)
+                _put_value(f"default:{binding_ref}", text, root)
                 continue
             try:
                 with gc_guard.pause_gc():
@@ -7941,11 +7989,13 @@ def _process_partial_dependency(binding_ref: str, partial_obj: Any) -> None:
     if _read_step(partial_obj, "wr") is not _UNREAD:
         _add_child(partial_obj, _NodeKind.FUNCTION, f"{binding_ref}.<wrapper>")
     args_form, kwargs_form = _partial_forms(partial_obj)
-    _put_value(f"partial:{binding_ref}.args", _observation_digest(args_form.text))
-    _put_value(f"partial:{binding_ref}.kwargs", _observation_digest(kwargs_form.text))
+    args = ("args", partial_obj, _DEFAULT_SUBJECT)
+    keywords = ("kwargs", partial_obj, _DEFAULT_SUBJECT)
+    _put_value(f"partial:{binding_ref}.args", _observation_digest(args_form.text), args)
+    _put_value(f"partial:{binding_ref}.kwargs", _observation_digest(kwargs_form.text), keywords)
     message = _bound_opaque_message(binding_ref)
-    _admit(args_form, binding_ref, message)
-    _admit(kwargs_form, binding_ref, message)
+    _admit(args_form, binding_ref, message, args)
+    _admit(kwargs_form, binding_ref, message, keywords)
 
     underlying = partial_obj.func
     function_ref = f"{binding_ref}.func"
@@ -8315,7 +8365,7 @@ def _process_type_hint_dependencies(func: Callable[..., Any]) -> None:
     module of each library class in them (`_hint_parts`); a pydantic model's schema and field
     defaults are its class node's (`_process_model_schema`). A relation digest reads the hints'
     `Annotated` metadata (`_metadata_items`)."""
-    _current_node().metadata.append((_walk_path.get(), func, "hints"))
+    _relation_log(_current_node()).append(("metadata", _walk_path.get(), func, "hints"))
     try:
         parts = _hint_parts(func)
     except _DeepInputRefusal as error:
@@ -8333,7 +8383,7 @@ def _process_type_hint_dependencies(func: Callable[..., Any]) -> None:
     entries = _entries()
     for route, module_name in parts.module_paths:
         if (entry := _mark_by_name(module_name, entries)) is not None:
-            _current_node().read_edges.append((route, entry))
+            _record_relation_reads(route, entry)
 
 
 def _strip_schema_metadata(schema: dict[str, Any]) -> dict[str, Any]:
@@ -8382,7 +8432,7 @@ def _process_model_schema(model: type) -> None:
     state refuses the stage (`_admit`). A cache hit reads the schema hash again, field defaults
     included (`schema`)."""
     key = _current_node().key
-    _current_node().metadata.append((_walk_path.get(), model, "fields"))
+    _relation_log(_current_node()).append(("metadata", _walk_path.get(), model, "fields"))
     identities = list[tuple[tuple[str, ...], object]]()
     field_classes, fields_too_deep = _model_field_classes(model, identities)
     if fields_too_deep:
@@ -8402,13 +8452,15 @@ def _process_model_schema(model: type) -> None:
     # A global's module holder must not also hold the schema of the class it names.
     with _binding_scope("schema", f"{key}:schema", "schema", model):
         if schema.hash is not None:
-            _put_value(f"schema:{key}", schema.hash)
+            defaults = (("value", default, _DEFAULT_SUBJECT) for _, _, default in schema.defaults)
+            _put_value(f"schema:{key}", schema.hash, *defaults)
         for route, target in schema.identities:
             _record_identity(target, *route)
-        for name, form in schema.defaults:
+        for name, form, default in schema.defaults:
             binding = f"{key}.{name}"
+            message = _field_opaque_message(f"{_definition_ref(model)}.{name}")
             with _walking(f"sd:{name}"):
-                _admit(form, binding, _field_opaque_message(f"{_definition_ref(model)}.{name}"))
+                _admit(form, binding, message, ("value", default, _DEFAULT_SUBJECT))
 
 
 def _schema_hash(model: type[_PydanticModelProtocol]) -> str:
@@ -8416,7 +8468,7 @@ def _schema_hash(model: type[_PydanticModelProtocol]) -> str:
     schema = _schema_parts(model)
     if schema.hash is None:
         too_deep = [_deep_schema_message(model)] if schema.schema_too_deep else []
-        deep = (message for _, form in schema.defaults for message in _deep_refusals(form))
+        deep = (message for _, form, _ in schema.defaults for message in _deep_refusals(form))
         raise _DeepInputRefusal([*too_deep, *schema.refusals, *deep][0])
     return schema.hash
 
@@ -8429,7 +8481,7 @@ class _SchemaParts(typing.NamedTuple):
     """A refused schema has no hash, but retains defaults, identity leaves and refusal reasons."""
 
     hash: str | None
-    defaults: list[tuple[str, "_Form"]]
+    defaults: list[tuple[str, "_Form", Any]]
     identities: list[tuple[tuple[str, ...], object]]
     refusals: list[str]
     schema_too_deep: bool = False
@@ -8466,7 +8518,7 @@ def _compute_schema_parts(model: type[_PydanticModelProtocol]) -> _SchemaParts:
     refusals = list[str]()
     model_fields = cast("Mapping[str, Any]", getattr(model, "model_fields", {}))
     default_hashes = dict[str, str]()
-    defaults = list[tuple[str, _Form]]()
+    defaults = list[tuple[str, _Form, Any]]()
     identities = list[tuple[tuple[str, ...], object]]()
     for field_name, field_info in model_fields.items():
         default = getattr(field_info, "default", None)
@@ -8481,9 +8533,9 @@ def _compute_schema_parts(model: type[_PydanticModelProtocol]) -> _SchemaParts:
                     identities.append(((f"sf:{field_name}",), default_factory))
             continue
         form = _form(default, recording=True)
-        defaults.append((field_name, form))
+        defaults.append((field_name, form, default))
         default_hashes[field_name] = xxhash.xxh64(form.text.encode()).hexdigest()
-    if schema is None or refusals or any(_deep_refusals(form) for _, form in defaults):
+    if schema is None or refusals or any(_deep_refusals(form) for _, form, _ in defaults):
         return _SchemaParts(None, defaults, identities, refusals, schema_too_deep=schema is None)
     payload = {"schema": schema, "defaults": default_hashes}
     try:
@@ -8637,6 +8689,59 @@ _UNREAD_KINDS = (
 type _Report = tuple[tuple[str, ...], _ReportKind, Any]
 
 
+class _Members(list[Any]):
+    """A set's members as a relation digest's builder writes them (`_RelationBuilder`): their
+    forms in the order of their exact texts, which a rendering sorts again by the texts it writes
+    (`_RelationRendering`)."""
+
+    __slots__: tuple[str, ...] = ()
+
+
+class _Entries(list[Any]):
+    """A mapping's `[key form, value form]` entries as a relation digest's builder writes them
+    (`_RelationBuilder`): in the order of their exact texts unless `ordered`, an order of the
+    mapping's own, which a rendering keeps, or else sorts them again by the texts it writes."""
+
+    __slots__: tuple[str, ...] = ("ordered",)
+
+    def __init__(self, entries: list[Any], *, ordered: bool) -> None:
+        super().__init__(entries)
+        self.ordered: bool = ordered
+
+
+class _TreeStep(str):
+    """A set member's step (`s:<rank>`) or a mapping entry's (`kk:` or `k:` and its key's text)
+    on a path a relation digest's builder writes: the exact step, and the member or entry it
+    stands for, by its `container` (`_Members`, `_Entries`) and its `place` there, so a
+    rendering writes the step from the texts it writes, with the objects the container's parts
+    formed (`_RelationBuilder.objects`)."""
+
+    __slots__: tuple[str, ...] = ("container", "objects", "place")
+    container: list[Any]
+    objects: dict[int, object]
+    place: int
+
+
+class _EmbeddedText(str):
+    """A form's text kept as a string inside another form (an entry of a class identity,
+    `_computed_class_identity`), with the `form`, so a rendering writes it from its own
+    rendering of the form."""
+
+    __slots__: tuple[str, ...] = ("form",)
+    form: "_Form"
+
+
+class _Digested(str):
+    """A text that ends in a digest of a form's text: a class's key (`<ref>@<digest>`,
+    `_class_key`) or a class's code digest (`_computed_class_identity`), with the form the digest
+    hashes (`identity`) and the digest's `width`, so a rendering writes the digest from its own
+    rendering of the form."""
+
+    __slots__: tuple[str, ...] = ("identity", "width")
+    identity: "_Form"
+    width: int
+
+
 @dataclasses.dataclass(slots=True)
 class _FormOccurrence:
     """One set member or mapping entry with reports, with report bounds and explicit nested
@@ -8646,7 +8751,8 @@ class _FormOccurrence:
     (`_RelationTwins.shared`). Each keeps what the builder formed (`values`): a member itself,
     and an entry its key and value, which the value-blind relation graph forms again with its
     owners and the copies of eligible observations masked (`_relation_graph`), and resolves its
-    paths' steps to (`_RelationTwins.formed_of`)."""
+    paths' steps to (`_RelationTwins.formed_of`). A relation digest's builder keeps the member's
+    or entry's step (`ref`, a `_TreeStep`)."""
 
     kind: str
     path: tuple[str, ...]
@@ -8656,17 +8762,23 @@ class _FormOccurrence:
     children: tuple[int, ...]
     values: tuple[Any, ...] = ()
     tied: bool = True
+    ref: "_TreeStep | None" = None
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class _Form:
     """A value's JSON text, flat reports, and the hierarchy of its members and entries with
-    reports (`_FormOccurrence`)."""
+    reports (`_FormOccurrence`). A relation digest's builder (`_RelationBuilder`) also keeps the
+    form it built (`built`), whose text is `text`, and the object each part of it formed and the
+    bounds of the reports under it, each time it is met, by the part's id (`objects`, `spans`)."""
 
     text: str
     reports: tuple[_Report, ...]
     occurrences: tuple[_FormOccurrence, ...] = ()
     roots: tuple[int, ...] = ()
+    built: Any = None
+    objects: "Mapping[int, object] | None" = None
+    spans: "Mapping[int, list[tuple[int, int]]] | None" = None
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -8703,10 +8815,18 @@ def _identity_form(form: _Form) -> _Form:
             for occurrence in form.occurrences
         ),
         form.roots,
+        form.built,
+        form.objects,
+        None
+        if form.spans is None
+        else {
+            part: [(positions[start], positions[end]) for start, end in bounds]
+            for part, bounds in form.spans.items()
+        },
     )
 
 
-def _relation_descriptor_form(value: object, mask: frozenset[int] | None) -> _Form | None:
+def _relation_descriptor_form(value: object) -> _Form | None:
     """The state another reader already reads, for a descriptor `_form` writes as opaque or a
     proxy (`_relation_descriptor_state`), as a form; None for any other value, whose state no
     row reads."""
@@ -8714,7 +8834,7 @@ def _relation_descriptor_form(value: object, mask: frozenset[int] | None) -> _Fo
     if declared is None:
         return None
     try:
-        return _identity_form(_form(declared, mask=mask))
+        return _identity_form(_relation_form(declared))
     except _DeepInputRefusal:
         return None
 
@@ -8747,10 +8867,10 @@ def _relation_callable_form(value: object, walked_classes: set[int]) -> _Form | 
     return _Form(json.dumps(["callable"]), (((), _ReportKind.IDENTITY, _identity_target(cls)),))
 
 
-def _metadata_form(item: object, mask: frozenset[int] | None) -> _Form:
+def _metadata_form(item: object) -> _Form:
     """Keep metadata identity reports; a depth refusal takes the object's fallback label."""
     try:
-        return _identity_form(_form(item, mask=mask))
+        return _identity_form(_relation_form(item))
     except _DeepInputRefusal:
         return _Form(
             json.dumps(_TOO_DEEP),
@@ -8758,12 +8878,15 @@ def _metadata_form(item: object, mask: frozenset[int] | None) -> _Form:
         )
 
 
+# What `_form` names a value too deep to write when its caller names none.
+_DEFAULT_SUBJECT = "A value"
+
+
 def _form(
     value: Any,
     *,
     recording: bool = False,
-    subject: str = "A value",
-    mask: frozenset[int] | None = None,
+    subject: str = _DEFAULT_SUBJECT,
 ) -> _Form:
     """The form of `value`: JSON text that depends only on its object graph, the same in any
     process, under any hash seed and in any visit order, recording or replaying, and what in it
@@ -8781,21 +8904,22 @@ def _form(
     rewritten. `_FormBuilder` says how cycles, sets and dicts are written, and how a value nested
     deeper than the recursion limit is formed. A `recording` form, one the stage walk acts on
     (`_admit`), reports a source too deep to hash, or a value too deep to write as text (named
-    `subject`), and goes on; any other refuses it. With a `mask`, each object whose id it holds is
-    a label without its state (`_FormBuilder.masked`), as the value-blind relation graph needs."""
+    `subject`), and goes on; any other refuses it."""
     if id(_type_of(value)) in _SCALAR_TYPE_IDS:
         return _Form(json.dumps(value), ())  # the scalar row (`_FormBuilder.enter`), unbuilt
-    builder = _FormBuilder(recording=recording, subject=subject, mask=mask)
+    builder = _FormBuilder(recording=recording, subject=subject)
     return builder.finish(builder.build(value))
 
 
-def _masked_form(value: Any, mask: frozenset[int]) -> tuple[_Form, bool]:
-    """`_form(value, mask=mask)`, and whether the mask changed it: False where the form met no
-    object `mask` holds and no class identity it writes value-blind, so it is `_form(value)`."""
+def _relation_form(
+    value: Any, *, recording: bool = False, subject: str = _DEFAULT_SUBJECT
+) -> _Form:
+    """`_form(value)` as a relation digest's builder forms it (`_RelationBuilder`): the same
+    text, with the tree, the identities and the occurrences only a relation digest reads."""
     if id(_type_of(value)) in _SCALAR_TYPE_IDS:
-        return _Form(json.dumps(value), ()), False
-    builder = _FormBuilder(mask=mask)
-    return builder.finish(builder.build(value)), builder.mask_hit
+        return _Form(json.dumps(value), (), built=value)
+    builder = _RelationBuilder(recording=recording, subject=subject)
+    return builder.finish(builder.build(value))
 
 
 def _partial_forms(partial_obj: Any) -> tuple[_Form, _Form]:
@@ -8847,6 +8971,9 @@ _NO_CYCLE = sys.maxsize
 # a part too deep to write (`_FormBuilder.too_deep`), and the key of a node walked for code too
 # deep to key (`_add_callable`): the stage is refused, so nothing holding it is kept.
 _TOO_DEEP = "<too deep>"
+_TOO_DEEP_TEXT = json.dumps(_TOO_DEEP)
+# The types of a formed tree's parts that hold other parts (`_RelationRendering`).
+_CONTAINER_TYPES = frozenset((list, tuple, dict, _Members, _Entries))
 # The step a set member or a dict key takes while its form is built: its step (`s:RANK`,
 # `kk:TEXT`) depends on its form and on the others'.
 _PENDING_STEP = "?"
@@ -8885,27 +9012,28 @@ class _Frame:
         self.occurrence_mark = occurrence_mark
 
 
-@typing.final
 class _FormBuilder:
     """One `_form` call.
 
     `active` maps the id of each object on the path being formed to its depth: one met again is
     `["cycle", N]`, N steps up. `path` holds the steps from the value to the object being formed,
-    and `reports` what the form reports, each at its path. While `quiet` is set, only identity
-    relations and deep refusals are retained; ordinary admission remains the function node's
-    responsibility. A `recording` builder reports a source too deep to hash or a part too deep
-    to write (`DEEP`), gives it a placeholder and goes on, so it hides none of its siblings.
-    Any other builder raises it, so no placeholder reaches text that is kept or compared.
-    `memo` keeps, by id (the object held, so its id is not reused), the form of each subtree
-    whose cycles all point below its root, with its reports and occurrence boundaries relative
-    to it. No object in it can then be on the path where it is met again, and its text is the
-    same wherever it is met. A subtree with a cycle to its root or above is formed again where
-    it is met: an object in it may then be on the path, and a cycle there.
-    `low` is the smallest depth a cycle in the subtree points to. `labels` and `layouts` keep
-    each class's key, identity forms and layout. `codes` keeps each function's code digest
-    (`hash_function_ast`), and `identities` the identity of each function with no cell and no
-    default, which forms nothing and so is the same wherever it is met: a function met many
-    times is hashed once. `subject` names a part too deep to write, reported once (`deep`).
+    and `reports` what the form reports, each at its path. While `quiet` is set, inside a
+    function's identity (whose cells and defaults the function's own node walks: `_admit`),
+    nothing is reported but a source too deep to hash or a part too deep to write. A `recording`
+    builder reports either (`DEEP`) where it meets it, gives it a placeholder and goes on, so a
+    deep function hides none of its siblings; any other builder raises it, so no placeholder
+    reaches a text that is kept or compared. `memo` keeps, by id (the object held, so its id is
+    not reused) and whether it was formed quiet, the form of each subtree met whose cycles all
+    point below its root, with its reports relative to it: no object in it then reaches its root,
+    so none can be on the path where it is met again, and its text is the same wherever it is
+    met. A subtree with a cycle to its root or above is formed again where it is met: an object
+    in it may then be on the path, and a cycle there. `low` is the smallest depth a cycle met in
+    the subtree being formed points to. `labels` and `layouts` keep each class's key and layout.
+    `codes` keeps each function's code digest (`hash_function_ast`), and `identities` the
+    identity of each function with no cell and no default, which forms nothing and so is the
+    same wherever it is met: a function met many times is hashed once. `subject` names the value
+    in the refusal of a part too deep to write, made once (`deep`). `occurrences` and `roots`
+    stay empty but in a relation digest's builder (`_RelationBuilder`).
 
     A value is formed on an explicit stack, not by recursion (`run`): the row of a value with
     parts is a generator that yields each part's step and the part (`_Request`) and is sent the
@@ -8917,11 +9045,10 @@ class _FormBuilder:
     under `s:<rank>` (`_ranked`); a dict's entries as `[key, value]` pairs sorted by their texts,
     a value reporting under `k:<key text>` and a key under `kk:<key text>`. Insertion order is
     not recorded for a dict (main's rule); `OrderedDict`, lists, tuples and deques keep their
-    order. `mask` holds the ids of the objects a value-blind form writes without their state
-    (`masked`), or None.
+    order.
     """
 
-    __slots__ = (
+    __slots__: tuple[str, ...] = (
         "active",
         "codes",
         "deep",
@@ -8929,8 +9056,6 @@ class _FormBuilder:
         "labels",
         "layouts",
         "low",
-        "mask",
-        "mask_hit",
         "memo",
         "occurrences",
         "path",
@@ -8942,36 +9067,26 @@ class _FormBuilder:
         "subject",
     )
 
-    def __init__(
-        self,
-        *,
-        recording: bool = False,
-        subject: str = "A value",
-        mask: frozenset[int] | None = None,
-    ) -> None:
-        self.active = dict[int, int]()
-        self.path = list[str]()
-        self.reports = list[_Report]()
-        self.occurrences = list[_FormOccurrence]()
-        self.roots = list[int]()
-        self.quiet = 0
-        self.recording = recording
-        self.subject = subject
-        self.deep = False
-        self.low = _NO_CYCLE
-        self.mask = mask
-        self.mask_hit = False
-        self.memo = dict[tuple[bool, int], tuple[Any, Any, int, int, int, int, int]]()
-        self.labels = dict[int, tuple[str, tuple[_Form, ...]]]()
-        self.layouts = dict[int, _Layout]()
-        self.codes = dict[int, tuple[Any, str]]()
-        self.identities = dict[int, tuple[Any, FunctionIdentity]]()
-        self.routes = dict[int, Callable[[_FormBuilder, Any, type[Any]], Any]]()
+    def __init__(self, *, recording: bool = False, subject: str = _DEFAULT_SUBJECT) -> None:
+        self.active: dict[int, int] = {}
+        self.path: list[str] = []
+        self.reports: list[_Report] = []
+        self.occurrences: list[_FormOccurrence] = []
+        self.roots: list[int] = []
+        self.quiet: int = 0
+        self.recording: bool = recording
+        self.subject: str = subject
+        self.deep: bool = False
+        self.low: int = _NO_CYCLE
+        self.memo: dict[tuple[bool, int], tuple[Any, Any, int, int, int, int, int]] = {}
+        self.labels: dict[int, tuple[str, tuple[_Form, ...]]] = {}
+        self.layouts: dict[int, _Layout] = {}
+        self.codes: dict[int, tuple[Any, str]] = {}
+        self.identities: dict[int, tuple[Any, FunctionIdentity]] = {}
+        self.routes: dict[int, Callable[[_FormBuilder, Any, type[Any]], Any]] = {}
 
     def finish(self, built: Any) -> _Form:
-        return _Form(
-            self.text(built), tuple(self.reports), tuple(self.occurrences), tuple(self.roots)
-        )
+        return _Form(self.text(built), tuple(self.reports))
 
     def text(self, form: Any) -> str:
         """Refuse deep JSON by subject; recording builders report it once and keep walking."""
@@ -9000,31 +9115,11 @@ class _FormBuilder:
         entries[:] = [entries[index] for index in sorted(range(len(entries)), key=keys.__getitem__)]
 
     def report(self, kind: _ReportKind, obj: Any, *steps: str) -> None:
-        if self.quiet and kind not in (_ReportKind.IDENTITY, _ReportKind.DEEP):
-            if kind in _UNREAD_KINDS:
-                obj = _IdentityTarget(obj, unread=kind)
-            elif kind not in (_ReportKind.FUNCTION, _ReportKind.CLASS, _ReportKind.LOADER):
-                return
-            kind = _ReportKind.IDENTITY
-        self.reports.append(((*self.path, *steps), kind, obj))
+        if not self.quiet:
+            self.reports.append(((*self.path, *steps), kind, obj))
 
-    def include(self, form: _Form, *steps: str) -> None:
-        form = _identity_form(form)
-        prefix = (*self.path, *steps)
-        report_offset = len(self.reports)
-        occurrence_offset = len(self.occurrences)
-        self.reports.extend(((*prefix, *path), kind, obj) for path, kind, obj in form.reports)
-        self.occurrences.extend(
-            dataclasses.replace(
-                occurrence,
-                path=(*prefix, *occurrence.path),
-                start=occurrence.start + report_offset,
-                end=occurrence.end + report_offset,
-                children=tuple(child + occurrence_offset for child in occurrence.children),
-            )
-            for occurrence in form.occurrences
-        )
-        self.roots.extend(child + occurrence_offset for child in form.roots)
+    def relate(self, _obj: Any, /, *_steps: str) -> None:
+        """An identity only a relation digest reads (`_RelationBuilder`): none here."""
 
     def too_deep(self, error: _DeepInputRefusal) -> None:
         """Report `error`, a source too deep to hash or a part too deep to write, at the current
@@ -9088,8 +9183,6 @@ class _FormBuilder:
         if depth is not None:
             self.low = min(self.low, depth)
             return ["cycle", len(self.active) - depth]
-        if self.mask is not None and key in self.mask:
-            return self.masked(value)
         # The mark decision answers a callable only (`_mark_decision`), so an exact container or
         # value is never asked.
         if _marks_made and callable(value) and (marked := self.marked(value)) is not None:
@@ -9186,39 +9279,12 @@ class _FormBuilder:
             return self.external(value)
         return None
 
-    def masked(self, value: Any) -> Any:
-        """An owner of an eligible shared key in a value-blind form (`mask`): a function by its
-        name and its code with the expressions that write its state left out
-        (`_relation_holder_code`), an `lru_cache` wrapper by its function's, a class by its
-        definition name, anything else by its class, so the label holds none of the state a swap
-        of eligible values changes. Its parts are not formed."""
-        self.mask_hit = True
-        value_type: type[Any] = type(value)  # pyright: ignore[reportUnknownVariableType] - any class
-        if issubclass(value_type, type):
-            if not is_user_code(value):
-                return [_class_name(value_type), type.__repr__(value)]
-            if _attribute_hook(value) is not None:
-                return self.hooked(value)
-            self.report(_ReportKind.CLASS, value)
-            return ["masked-class", _definition_ref(value)]
-        function = _read_step(value, "wr") if value_type is _LRU_CACHE_TYPE else value
-        if type(function) is types.FunctionType:
-            if value_type is types.FunctionType and is_user_code(value):
-                self.report(_ReportKind.FUNCTION, value)
-            try:
-                code = _relation_holder_code(function, None)
-            except _DeepInputRefusal as error:
-                self.too_deep(error)
-                code = _TOO_DEEP
-            return ["masked-function", _definition_ref(function), code]
-        return ["masked", _definition_ref(value_type)]
-
     def external(self, value: Any) -> Any:
         """A library callable, by where it is defined (`_library_name`), its module reported
         (`callable_module`)."""
         self.callable_module(value)
         if (receiver := _external_receiver(value)) is not None:
-            self.report(_ReportKind.IDENTITY, receiver, "receiver")
+            self.relate(receiver, "receiver")
         return ["external", _library_name(value)]
 
     def callable_module(self, value: Any) -> None:
@@ -9249,24 +9315,16 @@ class _FormBuilder:
         return ["hooked", _definition_ref(cls)]
 
     def label(self, cls: type[Any]) -> str:
-        """Keep structured class metadata; a deep class receives a refused placeholder."""
+        """`cls`'s key inside a value (`_class_key`), or a placeholder where hashing the class
+        is too deep (`too_deep`)."""
         found = self.labels.get(id(cls))
         if found is None:
-            forms = list[_Form]()
             try:
-                text = _class_key(cls, in_value=True, identity_forms=forms)
+                text = _class_key(cls, in_value=True)
             except _DeepInputRefusal as error:
                 self.too_deep(error)
                 text = _TOO_DEEP
-                forms.clear()
-            found = self.labels[id(cls)] = (text, tuple(forms))
-        for form in found[1]:
-            self.report(_ReportKind.IDENTITY, _identity_target(cls, form), "identity")
-        if self.mask is not None and "@" in found[0]:
-            # A class identity digests its namespace, which can hold an eligible value; the
-            # identity form reported above is labelled value-blind instead (`_relation_graph`).
-            self.mask_hit = True
-            return found[0].partition("@")[0] + "@*"
+            found = self.labels[id(cls)] = (text, ())
         return found[0]
 
     def layout(self, cls: type[Any]) -> "_Layout":
@@ -9314,11 +9372,7 @@ class _FormBuilder:
         return self.opaque(value)
 
     def pattern(self, value: re.Pattern[Any]) -> Any:
-        self.path.append("re")
-        try:
-            return ["re.Pattern", self.build(value.pattern), value.flags]
-        finally:
-            self.path.pop()
+        return ["re.Pattern", self.build(value.pattern), value.flags]
 
     def class_label(self, cls: type[Any]) -> Any:
         """A class: a user class by its key (`label`), reported for its class node, or, when its
@@ -9339,7 +9393,7 @@ class _FormBuilder:
         name = _module_namespace(module).get("__name__")
         user = is_user_code(module)
         if user:
-            self.report(_ReportKind.IDENTITY, module)
+            self.relate(module)
         if type(name) is str:
             kind = _ReportKind.MODULE if user else _ReportKind.EXTERNAL
             self.report(kind, name)
@@ -9348,11 +9402,7 @@ class _FormBuilder:
     def tuplegetter(self, value: Any) -> Any:
         """A namedtuple's field accessor, by its index and doc, its C `__reduce__` arguments."""
         index, doc = value.__reduce__()[1]
-        self.path.append("tg")
-        try:
-            return ["tuplegetter", index, self.build(doc)]
-        finally:
-            self.path.pop()
+        return ["tuplegetter", index, self.build(doc)]
 
     def type_name(self, value: Any) -> Any:
         """A `TypeVar`, `ParamSpec`, `TypeVarTuple` or `type` statement alias, by its kind and its
@@ -9381,7 +9431,7 @@ class _FormBuilder:
     def identity(self, func: Any) -> FunctionIdentity:
         """`function_identity(func)`, its values formed in this call (`binding`), so a cell that
         holds what holds `func` is a cycle. A function being named already is named without its
-        code. Only identity relations are reported; the function node walks cells and defaults."""
+        code. Nothing in it is reported: the function's node walks its cells and defaults."""
         key = id(func)
         known = self.identities.get(key)
         if known is not None and known[0] is func:
@@ -9429,20 +9479,16 @@ class _FormBuilder:
             self.identities[key] = (func, identity)
         return identity
 
-    def binding(self, value: Any, *steps: str) -> Any:
-        """The form of a closure cell or default value in a function identity."""
+    def binding(self, value: Any, /, *_steps: str) -> Any:
+        """The form of a closure cell or default value in a function identity, reached at
+        steps only a relation digest's builder writes (`_RelationBuilder`)."""
         from pivot import compose
 
         if value is _EMPTY_CELL:
             return ["empty"]
         if _is_artifact_handles(value, compose.ArtifactHandle):
             return ["handle"]
-        depth = len(self.path)
-        self.path.extend(steps)
-        try:
-            return self.build(value)
-        finally:
-            del self.path[depth:]
+        return self.build(value)
 
     # -- composite rows: their state is formed, one step per part --------------------------------
     # A row returns the value's form when it forms no part, else the generator that forms them.
@@ -9477,52 +9523,22 @@ class _FormBuilder:
         """Each member's form, at `_PENDING_STEP` until all are formed, then sorted by text, its
         reports settled at `s:RANK` (`_ranked`)."""
         forms = list[Any]()
-        spans = list[tuple[int, int, int, int, tuple[int, ...]]]()
+        spans = list[tuple[int, int]]()
         for member in members:
             start = len(self.reports)
-            occurrence_start = len(self.occurrences)
-            root_start = len(self.roots)
             forms.append((yield (_PENDING_STEP, member)))
-            nested = tuple(self.roots[root_start:])
-            del self.roots[root_start:]
-            spans.append(
-                (start, len(self.reports), occurrence_start, len(self.occurrences), nested)
-            )
+            spans.append((start, len(self.reports)))
         order, ranks = _ranked(self.texts(forms))
-        counts = collections.Counter(ranks)
-        for (start, end, occurrence_start, occurrence_end, nested), rank, member in zip(
-            spans, ranks, members, strict=True
-        ):
-            step = f"s:{rank}"
-            self.settle((start, end), (occurrence_start, occurrence_end), step)
-            if end > start:
-                self.roots.append(len(self.occurrences))
-                self.occurrences.append(
-                    _FormOccurrence(
-                        "member",
-                        (*self.path, step),
-                        (),
-                        start,
-                        end,
-                        nested,
-                        (member,),
-                        tied=counts[rank] > 1,
-                    )
-                )
-            else:
-                self.roots.extend(nested)
+        for span, rank in zip(spans, ranks, strict=True):
+            self.settle(span, f"s:{rank}")
         return [name, [forms[index] for index in order]]
 
-    def settle(self, span: tuple[int, int], occurrence_span: tuple[int, int], step: str) -> None:
-        """Settle one pending selector in its reports and nested occurrence paths."""
+    def settle(self, span: tuple[int, int], step: str) -> None:
+        """Give the reports in `span` their step in place of `_PENDING_STEP`."""
         position = len(self.path)
         for index in range(*span):
             path, kind, obj = self.reports[index]
             self.reports[index] = ((*path[:position], step, *path[position + 1 :]), kind, obj)
-        for index in range(*occurrence_span):
-            occurrence = self.occurrences[index]
-            path = occurrence.path
-            occurrence.path = (*path[:position], step, *path[position + 1 :])
 
     def mapped(self, tag: str, items: list[tuple[Any, Any]], *, ordered: bool) -> Any:
         """`[tag, entries]` for a mapping's `(key, value)` items, sorted by their texts unless the
@@ -9541,49 +9557,14 @@ class _FormBuilder:
         """Each entry's `[key form, value form]`: its key's reports settled at `kk:<key text>`, its
         value formed at `k:<key text>`; sorted by their texts unless `ordered`."""
         entries = list[Any]()
-        keys = list[str]()
-        spans = list[tuple[int, int, tuple[int, ...]]]()
         for key, item in items:
             start = len(self.reports)
-            occurrence_start = len(self.occurrences)
-            root_start = len(self.roots)
             key_form = yield (_PENDING_STEP, key)
             # The key's own reports take its step; a key too deep to write is the mapping's.
             end = len(self.reports)
             key_text = self.text(key_form)
-            self.settle(
-                (start, end),
-                (occurrence_start, len(self.occurrences)),
-                f"kk:{key_text}",
-            )
+            self.settle((start, end), f"kk:{key_text}")
             entries.append([key_form, (yield (f"k:{key_text}", item))])
-            keys.append(key_text)
-            spans.append((start, len(self.reports), tuple(self.roots[root_start:])))
-            del self.roots[root_start:]
-        counts = collections.Counter(keys)
-        for entry, pair, key_text, (start, end, nested) in zip(
-            entries, items, keys, spans, strict=True
-        ):
-            if end > start:
-                tied = counts[key_text] > 1
-                self.roots.append(len(self.occurrences))
-                self.occurrences.append(
-                    _FormOccurrence(
-                        "entry",
-                        tuple(self.path),
-                        # Only a tied entry's value text labels it: the exact graph keeps
-                        # tied occurrences alone, and the value-blind graph forms its own. Its
-                        # key text names its steps (`_RelationTwins.formed_of`).
-                        (key_text, self.text(entry[1])) if tied else (key_text,),
-                        start,
-                        end,
-                        nested,
-                        pair,
-                        tied=tied,
-                    )
-                )
-            else:
-                self.roots.extend(nested)
         if not ordered and len(entries) > 1:
             self.sort_entries(entries)
         return [tag, entries]
@@ -9726,7 +9707,7 @@ class _FormBuilder:
             if (module := _library_callable_module(value, accepted)) is not None:
                 self.report(_ReportKind.EXTERNAL, module)
             if (receiver := _external_receiver(value)) is not None:
-                self.report(_ReportKind.IDENTITY, receiver, "receiver")
+                self.relate(receiver, "receiver")
             return ["external", _library_name(value)]
         self.report(_ReportKind.FUNCTION, value)
         attributes = _instance_dict(_type_of(value), value) or {}
@@ -9875,7 +9856,7 @@ class _FormBuilder:
             state["d"] = attributes
         slots = list[Any]()
         for label, item, owner in _slot_values(value_type, value):
-            self.report(_ReportKind.IDENTITY, owner, f"sl:{label}", "slot-owner")
+            self.relate(owner, f"sl:{label}", "slot-owner")
             slots.append([label, (yield (f"sl:{label}", item))])
         if slots:
             state["s"] = slots
@@ -10025,10 +10006,243 @@ class _FormBuilder:
             return self.opaque(value)
         slots = list[Any]()
         for label, item, owner in _slot_values(value_type, value):
-            self.report(_ReportKind.IDENTITY, owner, f"sl:{label}", "slot-owner")
+            self.relate(owner, f"sl:{label}", "slot-owner")
             slots.append([label, (yield (f"sl:{label}", item))])
         self.report(_ReportKind.CLASS, value_type, "cls")
         return ["np", self.label(value_type), descr, data, attributes, slots]
+
+
+@typing.final
+class _RelationBuilder(_FormBuilder):
+    """A relation digest's builder: `_FormBuilder`'s forms, the same texts and reports, and also
+    what only a relation digest reads. It reports the identities a reader reads (`relate`: a
+    user module, a library callable's receiver, a slot's owner, a class's identity forms), and
+    inside a function's identity, where `_FormBuilder` reports nothing, each function, class,
+    loader and unread part as an identity at its step from the cell or default (`binding`). Each
+    set member and mapping entry with reports is an occurrence (`_FormOccurrence`), with its
+    reports' bounds, its nested occurrences and whether its text ties with another's; `roots`
+    holds the occurrences no other holds. It keeps the object each part of its form formed
+    (`objects`), and the bounds of the reports under each part, each time it is met (`spans`), by
+    the part's id."""
+
+    __slots__: tuple[str, ...] = ("objects", "relation_labels", "spans")
+
+    def __init__(self, *, recording: bool = False, subject: str = _DEFAULT_SUBJECT) -> None:
+        super().__init__(recording=recording, subject=subject)
+        self.objects: dict[int, object] = {}
+        self.spans: dict[int, list[tuple[int, int]]] = {}
+        self.relation_labels: dict[int, tuple[str, tuple[_Form, ...]]] = {}
+
+    @typing.override
+    def finish(self, built: Any) -> _Form:
+        return _Form(
+            self.text(built),
+            tuple(self.reports),
+            tuple(self.occurrences),
+            tuple(self.roots),
+            built,
+            self.objects,
+            self.spans,
+        )
+
+    @typing.override
+    def report(self, kind: _ReportKind, obj: Any, *steps: str) -> None:
+        if self.quiet and kind not in (_ReportKind.IDENTITY, _ReportKind.DEEP):
+            if kind in _UNREAD_KINDS:
+                obj = _IdentityTarget(obj, unread=kind)
+            elif kind not in (_ReportKind.FUNCTION, _ReportKind.CLASS, _ReportKind.LOADER):
+                return
+            kind = _ReportKind.IDENTITY
+        self.reports.append(((*self.path, *steps), kind, obj))
+
+    @typing.override
+    def relate(self, obj: Any, /, *steps: str) -> None:
+        self.report(_ReportKind.IDENTITY, obj, *steps)
+
+    @typing.override
+    def binding(self, value: Any, /, *steps: str) -> Any:
+        depth = len(self.path)
+        self.path.extend(steps)
+        try:
+            return super().binding(value)
+        finally:
+            del self.path[depth:]
+
+    @typing.override
+    def enter(self, value: Any) -> Any:
+        start = len(self.reports)
+        entered = super().enter(value)
+        if type(entered) in _CONTAINER_TYPES:
+            self.objects[id(entered)] = value
+            self.spans.setdefault(id(entered), []).append((start, len(self.reports)))
+        return entered
+
+    @typing.override
+    def leave(self, frame: _Frame, built: Any) -> Any:
+        if frame.key is not None and type(built) in _CONTAINER_TYPES:
+            self.objects[id(built)] = frame.value
+            self.spans.setdefault(id(built), []).append((frame.mark, len(self.reports)))
+        return super().leave(frame, built)
+
+    @typing.override
+    def mapped_rows(self, tag: str, items: list[tuple[Any, Any]], *, ordered: bool) -> _Rows:
+        """Each entry's `[key form, value form]`: its key's reports settled at `kk:<key text>`, its
+        value formed at `k:<key text>`; sorted by their texts unless `ordered`. The entries are an
+        `_Entries`, and each entry's two steps a `_TreeStep` that stands for it there."""
+        entries = list[Any]()
+        keys = list[str]()
+        steps = list[tuple[_TreeStep, _TreeStep]]()
+        spans = list[tuple[int, int, tuple[int, ...]]]()
+        for key, item in items:
+            start = len(self.reports)
+            occurrence_start = len(self.occurrences)
+            root_start = len(self.roots)
+            key_form = yield (_PENDING_STEP, key)
+            # The key's own reports take its step; a key too deep to write is the mapping's.
+            end = len(self.reports)
+            key_text = self.text(key_form)
+            key_step, value_step = _TreeStep(f"kk:{key_text}"), _TreeStep(f"k:{key_text}")
+            self.settle_occurrences(
+                (start, end), (occurrence_start, len(self.occurrences)), key_step
+            )
+            entries.append([key_form, (yield (value_step, item))])
+            keys.append(key_text)
+            steps.append((key_step, value_step))
+            spans.append((start, len(self.reports), tuple(self.roots[root_start:])))
+            del self.roots[root_start:]
+        counts = collections.Counter(keys)
+        for entry, pair, key_text, (key_step, _), (start, end, nested) in zip(
+            entries, items, keys, steps, spans, strict=True
+        ):
+            if end > start:
+                tied = counts[key_text] > 1
+                self.roots.append(len(self.occurrences))
+                self.occurrences.append(
+                    _FormOccurrence(
+                        "entry",
+                        tuple(self.path),
+                        # Only a tied entry's value text labels it: the exact graph keeps
+                        # tied occurrences alone, and the value-blind graph forms its own. Its
+                        # key text names its steps (`_RelationTwins.formed_of`).
+                        (key_text, self.text(entry[1])) if tied else (key_text,),
+                        start,
+                        end,
+                        nested,
+                        pair,
+                        tied=tied,
+                        ref=key_step,
+                    )
+                )
+            else:
+                self.roots.extend(nested)
+        built = list(entries)
+        if not ordered and len(built) > 1:
+            self.sort_entries(built)
+        container = _Entries(built, ordered=ordered)
+        places = {id(entry): place for place, entry in enumerate(container)}
+        for entry, (key_step, value_step) in zip(entries, steps, strict=True):
+            key_step.container = value_step.container = container
+            key_step.objects = value_step.objects = self.objects
+            key_step.place = value_step.place = places[id(entry)]
+        return [tag, container]
+
+    @typing.override
+    def member_rows(self, name: str, members: list[Any]) -> _Rows:
+        """Each member's form, at `_PENDING_STEP` until all are formed, then sorted by text, its
+        reports settled at `s:RANK` (`_ranked`). The members are a `_Members`, and each member's
+        step a `_TreeStep` that stands for it there."""
+        forms = list[Any]()
+        spans = list[tuple[int, int, int, int, tuple[int, ...]]]()
+        for member in members:
+            start = len(self.reports)
+            occurrence_start = len(self.occurrences)
+            root_start = len(self.roots)
+            forms.append((yield (_PENDING_STEP, member)))
+            nested = tuple(self.roots[root_start:])
+            del self.roots[root_start:]
+            spans.append(
+                (start, len(self.reports), occurrence_start, len(self.occurrences), nested)
+            )
+        order, ranks = _ranked(self.texts(forms))
+        container = _Members(forms[index] for index in order)
+        places = [0] * len(order)
+        for place, index in enumerate(order):
+            places[index] = place
+        counts = collections.Counter(ranks)
+        for (start, end, occurrence_start, occurrence_end, nested), rank, member, place in zip(
+            spans, ranks, members, places, strict=True
+        ):
+            step = _TreeStep(f"s:{rank}")
+            step.container = container
+            step.objects = self.objects
+            step.place = place
+            self.settle_occurrences((start, end), (occurrence_start, occurrence_end), step)
+            if end > start:
+                self.roots.append(len(self.occurrences))
+                self.occurrences.append(
+                    _FormOccurrence(
+                        "member",
+                        (*self.path, step),
+                        (),
+                        start,
+                        end,
+                        nested,
+                        (member,),
+                        tied=counts[rank] > 1,
+                        ref=step,
+                    )
+                )
+            else:
+                self.roots.extend(nested)
+        return [name, container]
+
+    def settle_occurrences(
+        self, span: tuple[int, int], occurrence_span: tuple[int, int], step: str
+    ) -> None:
+        """Settle one pending selector in its reports and nested occurrence paths."""
+        position = len(self.path)
+        for index in range(*span):
+            path, kind, obj = self.reports[index]
+            self.reports[index] = ((*path[:position], step, *path[position + 1 :]), kind, obj)
+        for index in range(*occurrence_span):
+            occurrence = self.occurrences[index]
+            path = occurrence.path
+            occurrence.path = (*path[:position], step, *path[position + 1 :])
+
+    @typing.override
+    def label(self, cls: type[Any]) -> str:
+        """Keep structured class metadata; a deep class receives a refused placeholder."""
+        found = self.relation_labels.get(id(cls))
+        if found is None:
+            forms = list[_Form]()
+            try:
+                text = _class_key(cls, in_value=True, identity_forms=forms)
+            except _DeepInputRefusal as error:
+                self.too_deep(error)
+                text = _TOO_DEEP
+                forms.clear()
+            found = self.relation_labels[id(cls)] = (text, tuple(forms))
+        for form in found[1]:
+            self.report(_ReportKind.IDENTITY, _identity_target(cls, form), "identity")
+        return found[0]
+
+    def include(self, form: _Form, *steps: str) -> None:
+        form = _identity_form(form)
+        prefix = (*self.path, *steps)
+        report_offset = len(self.reports)
+        occurrence_offset = len(self.occurrences)
+        self.reports.extend(((*prefix, *path), kind, obj) for path, kind, obj in form.reports)
+        self.occurrences.extend(
+            dataclasses.replace(
+                occurrence,
+                path=(*prefix, *occurrence.path),
+                start=occurrence.start + report_offset,
+                end=occurrence.end + report_offset,
+                children=tuple(child + occurrence_offset for child in occurrence.children),
+            )
+            for occurrence in form.occurrences
+        )
+        self.roots.extend(child + occurrence_offset for child in form.roots)
 
 
 def _proxied_mapping(proxy: Any) -> Any:
@@ -10617,7 +10831,12 @@ _EXCEPTION_NONVALUE_ATTRIBUTES = frozenset(
 )
 
 
-def _admit(form: _Form, binding: str, opaque: Callable[[tuple[str, ...], Any], str]) -> None:
+def _admit(
+    form: _Form,
+    binding: str,
+    opaque: Callable[[tuple[str, ...], Any], str],
+    root: "_RelationRoot",
+) -> None:
     """Act on what `form` reports: the form of a value root (a value the node being expanded
     records by content, at the current path: a partial's arguments, a default, a field default, a
     loader's config field, an entry of a class with no source), named `binding`.
@@ -10631,17 +10850,17 @@ def _admit(form: _Form, binding: str, opaque: Callable[[tuple[str, ...], Any], s
     does a callable pivot loader, as a non-scalar capture; and a user class instance above a
     by-name mark refuses it as main refused it. Each object is acted on once, at the first of its
     paths in sorted order, so many instances of one class add one edge, and the edges and
-    messages follow no visit order. Each report retains its child view at every raw path, with
-    member and entry boundaries kept independently of ordinary admission."""
+    messages follow no visit order. Each report keeps its child at every path it is met (`reaches`,
+    for replay), and the node logs `root`, how to form the value again, with the child and the
+    entries each report reached, for a relation digest to form it as a tree (`_relation_replay`)."""
     node = _current_node()
     prefix = _walk_path.get()
-    targets = dict[tuple[_ReportKind, object], _Node]()
+    matched = list[int]()
+    targets = dict[tuple[_ReportKind, object], int]()
     entry_targets = dict[tuple[_ReportKind, object], list[str]]()
     first = dict[tuple[_ReportKind, object], _Report]()
     for report in form.reports:
         path, kind, obj = report
-        if kind is _ReportKind.IDENTITY:
-            continue
         key = (kind, obj if kind in (_ReportKind.MODULE, _ReportKind.EXTERNAL) else id(obj))
         found = first.get(key)
         if found is None or path < found[0]:
@@ -10660,14 +10879,14 @@ def _admit(form: _Form, binding: str, opaque: Callable[[tuple[str, ...], Any], s
                 case _ReportKind.CLASS:
                     _add_callable(obj, in_value=True)
                 case _ReportKind.LOADER:
-                    forms = list[_Form]()
                     try:
-                        class_key = _class_key(obj, in_value=True, identity_forms=forms)
+                        class_key = _class_key(obj, in_value=True)
                     except _DeepInputRefusal:
                         # The form refused it; its node still walks the loader's other members.
                         class_key = f"{_definition_ref(obj)}@{_TOO_DEEP}"
                     child = _add_loader_class(obj, class_key)
-                    child.identity_forms.extend(forms)
+                    if not class_key.endswith(f"@{_TOO_DEEP}"):
+                        _relation_log(child).append(("identity-forms", obj, True, False))
                 case _ReportKind.MODULE:
                     entry_targets[key] = _mark_module_covered(obj, _entries())
                 case _ReportKind.EXTERNAL:
@@ -10692,57 +10911,15 @@ def _admit(form: _Form, binding: str, opaque: Callable[[tuple[str, ...], Any], s
         for index in range(start, len(node.children)):
             steps, child = node.children[index]
             if child.obj is obj and steps == (*prefix, *path):
-                node.form_children.add(index)
-                targets[key] = child
-    _attach_form(form, targets, entry_targets)
-
-
-def _attach_form(
-    form: _Form,
-    targets: dict[tuple[_ReportKind, object], _Node],
-    entry_targets: dict[tuple[_ReportKind, object], list[str]],
-    *,
-    admitted: bool = True,
-) -> None:
-    node = _current_node()
-    prefix = _walk_path.get()
-    positions = [len(node.relation_reaches)] if form.occurrences else None
+                matched.append(index)
+                targets[key] = index
     for path, kind, obj in form.reports:
-        steps = (*prefix, *path)
-        if kind is _ReportKind.IDENTITY:
-            if type(obj) is _IdentityTarget:
-                target = obj
-            else:
-                target = _identity_target(obj)
-                if admitted and issubclass(type(obj), types.ModuleType):
-                    node.namespaces.append(target.obj)
-            node.relation_reaches.append((steps, target))
-        elif kind is _ReportKind.DEEP:
-            if not admitted:
-                with _walking(*path):
-                    _record_refusal(obj, downgradable=False)
-        else:
-            key = (kind, obj if kind in (_ReportKind.MODULE, _ReportKind.EXTERNAL) else id(obj))
-            child = targets.get(key)
-            if child is not None:
-                node.reaches.append((steps, child))
-                node.relation_reaches.append((steps, child))
-            node.relation_reaches.extend((steps, entry) for entry in entry_targets.get(key, ()))
-        if positions is not None:
-            positions.append(len(node.relation_reaches))
-    if positions is not None:
-        occurrence_offset = len(node.occurrences)
-        for occurrence in form.occurrences:
-            node.occurrences.append(
-                dataclasses.replace(
-                    occurrence,
-                    path=(*prefix, *occurrence.path),
-                    start=positions[occurrence.start],
-                    end=positions[occurrence.end],
-                    children=tuple(child + occurrence_offset for child in occurrence.children),
-                )
-            )
-        node.occurrence_roots.extend(child + occurrence_offset for child in form.roots)
+        index = targets.get(
+            (kind, obj if kind in (_ReportKind.MODULE, _ReportKind.EXTERNAL) else id(obj))
+        )
+        if index is not None:
+            node.reaches.append(((*prefix, *path), node.children[index][1]))
+    _relation_log(node).append(("admit", prefix, root, matched, targets, entry_targets))
 
 
 def _binding_text(binding: str, path: tuple[str, ...]) -> str:
@@ -10897,19 +11074,34 @@ def _class_key(
     class in a container, a base), only a class with source that its module's name holds
     (`_resolves_by_name`) keeps its name; any other (a `<locals>` class, a `type()` or namedtuple
     class, a name rebound since) is `<name>@<identity8>`, the start of its identity
-    (`_class_identity`), so two classes one factory made keep apart wherever a value holds them."""
+    (`_class_identity`), so two classes one factory made keep apart wherever a value holds them.
+
+    With `identity_forms`, a relation digest's call, it appends the forms the digest hashes and
+    returns the key as a `_Digested`, so a rendering writes the digest again."""
     ref = _definition_ref(cls)
     no_source = _has_no_source(cls)
     if not in_value:
-        return (
-            f"{ref}@{hash_function_ast(cls, identity_forms=identity_forms)}" if no_source else ref
-        )
+        if not no_source:
+            return ref
+        start = 0 if identity_forms is None else len(identity_forms)
+        digest = hash_function_ast(cls, identity_forms=identity_forms)
+        if identity_forms is None or len(identity_forms) == start:
+            return f"{ref}@{digest}"
+        return _digested(f"{ref}@{digest}", identity_forms[start], len(digest))
     if not no_source and _resolves_by_name(cls):
         return ref
     result = _class_identity_result(cls)
-    if identity_forms is not None and result.form is not None:
-        identity_forms.append(result.form)
-    return f"{ref}@{result.text[:8]}"
+    if identity_forms is None or result.form is None:
+        return f"{ref}@{result.text[:8]}"
+    identity_forms.append(result.form)
+    return _digested(f"{ref}@{result.text[:8]}", result.form, 8)
+
+
+def _digested(key: str, identity: _Form, width: int) -> _Digested:
+    marker = _Digested(key)
+    marker.identity = identity
+    marker.width = width
+    return marker
 
 
 def _resolves_by_name(cls: type[Any]) -> bool:
@@ -11061,7 +11253,7 @@ def _computed_class_identity(cls: type[Any]) -> str:
     depth = len(active)
     token = _enter_identity(cls)
     try:
-        builder = _FormBuilder(subject=_class_entry_subject(cls))
+        builder = _RelationBuilder(subject=_class_entry_subject(cls))
         bases = list[str]()
         for index, base in enumerate(_class_bases(cls)):
             forms = list[_Form]()
@@ -11080,13 +11272,17 @@ def _computed_class_identity(cls: type[Any]) -> str:
         subject = _class_entry_subject(cls)
         entries = list[list[str]]()
         for name, value in _class_identity_items(cls):
-            form = _form(value, subject=subject)
-            entries.append([name, form.text])
+            form = _relation_form(value, subject=subject)
+            embedded = _EmbeddedText(form.text)
+            embedded.form = form
+            entries.append([name, embedded])
             builder.include(form, f"namespace:{name}")
         hash_forms = list[_Form]()
         code = hash_function_ast(cls, identity_forms=hash_forms)
         for form in hash_forms:
             builder.include(form, "class-hash")
+        if hash_forms:
+            code = _digested(code, hash_forms[0], len(code))
         parts = [_definition_ref(cls), code, bases, entries]
     finally:
         low = _leave_identity(token)
@@ -11210,7 +11406,7 @@ def _process_module_dependency(
     submodule of it through which user code is reached is followed (`_process_user_submodules`).
     """
     covered = _mark_module_covered(module.__name__, _entries())
-    _current_node().read_edges.extend((_walk_path.get(), entry) for entry in covered)
+    _record_relation_reads(_walk_path.get(), *covered)
     _record_identity(module, namespace=True)
     stage_name = _current_stage_name.get() or getattr(func, "__name__", "<unknown>")
     for attribute in _attributes_read(func, chain):
@@ -11253,7 +11449,7 @@ def _process_user_submodules(
         _record_read(package, step)
         binding_ref = f"{package.__name__}.{attribute}"
         _add_submodule_read(entries, binding_ref)
-        _current_node().read_edges.append(((*_walk_path.get(), step), f"submodule:{binding_ref}"))
+        _record_relation_reads((*_walk_path.get(), step), f"submodule:{binding_ref}")
         with _walking(step):
             if is_user_code(submodule):
                 _record_identity(submodule, namespace=True)
@@ -11874,7 +12070,7 @@ def _sourceless_parts(cls: type) -> _Form:
     """What defines a class with no source: its module, name and bases, then, for a pydantic
     model, `_pydantic_model_parts`, and for any other class each entry of its own namespace
     (`_sourceless_form`). A form holds no memory address, and no text in it is rewritten."""
-    builder = _FormBuilder(subject=_class_entry_subject(cls))
+    builder = _RelationBuilder(subject=_class_entry_subject(cls))
     builder.quiet += 1
     bases = _class_bases(cls)
     parts: list[Any] = [
@@ -11922,11 +12118,9 @@ def _process_sourceless_namespace(cls: type) -> None:
         _record_read(cls, step)
         with _binding_scope("sourceless-namespace", binding, step, cls), _walking(step):
             message = _sourceless_opaque_message(_definition_ref(cls), name)
-            _admit(
-                _form(value, recording=True, subject=_class_entry_subject(cls)),
-                binding,
-                message,
-            )
+            subject = _class_entry_subject(cls)
+            form = _form(value, recording=True, subject=subject)
+            _admit(form, binding, message, ("value", value, subject))
 
 
 # The class members that hold a function for the class (`_class_member_parts`).

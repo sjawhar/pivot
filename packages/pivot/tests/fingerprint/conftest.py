@@ -69,6 +69,40 @@ def _helper_holder_pin(owner: object) -> list[object]:
     return [fingerprint._relation_holder_ref(owner), line]
 
 
+def _helper_no_leaf(_part: object, _obj: object) -> None:
+    """A leaf map that replaces no part, so a rendering writes each part as it was formed."""
+
+
+def _helper_walk_text_misses(nodes: list[Any], relations: Any, texts: Any) -> list[object]:
+    """Each walk text the exact rendering (`texts`) writes otherwise than the walk wrote it: a
+    node's key, an own entry's key, a holder site's path or a reach's path, rendered from the
+    trees the walk's values formed, and each of those trees written with no leaf replaced
+    against its form's own text."""
+    unreplaced = fingerprint._RelationRendering(_helper_no_leaf)
+    misses = list[object]()
+    for node in nodes:
+        relation = relations[node]
+        found = [("key", node.key, texts.names[node])]
+        found.extend(("entry", key, texts.entry(key)) for key in relation.own_entries)
+        found.extend(
+            ("site", member.path, texts.steps(node, member.path, member.owner))
+            for member in node.members
+        )
+        found.extend(
+            ("reach", path, texts.steps(node, path, getattr(target, "obj", target)))
+            for path, target in relation.relation_reaches
+        )
+        found.extend(("tree", form.text, unreplaced.text(form)) for _, form in relation.roots)
+        # As JSON, so a step the rendering keeps as its tree's place (`_TreeStep`) compares by
+        # the text it writes.
+        misses.extend(
+            (node.key, kind, walk, rendered)
+            for kind, walk, rendered in found
+            if json.dumps(walk) != json.dumps(rendered)
+        )
+    return misses
+
+
 @pytest.fixture(autouse=True)
 def value_blind_relations(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
@@ -82,9 +116,13 @@ def value_blind_relations(
     (`_helper_holder_pin`): a graph whose shape follows the values can stay isomorphic across a
     swap while it tells the holders apart differently, as when a swap changes which two of three
     holders share a value.
-    The certificates are computed after the test, so a test that counts the relation search's calls
-    counts only its own. It reads private `fingerprint` functions, against
-    `docs/contributing/testing.md`, because no public surface shows the value-blind graph this
+    Each exact graph's walk texts must also be the walk's own, byte for byte
+    (`_helper_walk_text_misses`): the value-blind graph's are the value-blind rendering of the
+    trees the exact ones are rendered from, so an exact one that misses would leave the
+    value-blind one rendered from a place the walk never wrote.
+    Both are checked after the test, so a test that counts the relation search's calls counts
+    only its own. It reads private `fingerprint` functions, against
+    `docs/contributing/testing.md`, because no public surface shows the relation graphs this
     check is about."""
     if (
         not request.path.name.startswith("test_shared_key_")
@@ -93,6 +131,7 @@ def value_blind_relations(
         yield
         return
     graphs = list[tuple[tuple[object, ...], list[str], list[list[tuple[str, int]]]]]()
+    misses = list[object]()
     build = fingerprint._relation_graph
     signature = inspect.signature(build)
 
@@ -100,13 +139,15 @@ def value_blind_relations(
         graph = build(*args, **kwargs)
         # By name, so a renamed or reordered parameter fails here instead of hiding the check.
         arguments = signature.bind(*args, **kwargs).arguments
-        nodes, blind = arguments["nodes"], arguments["blind"]
-        if blind is not None:
+        nodes, texts = arguments["nodes"], arguments["texts"]
+        if not texts.blind:
+            misses.extend(_helper_walk_text_misses(nodes, arguments["relations"], texts))
+        else:
             scope = (
                 fingerprint._current_stage_name.get(),
                 nodes[0].key,
-                blind.keys,
-                len(blind.owners),
+                texts.keys,
+                len(texts.owners),
             )
             edges = [list(row) for row in graph.edges]
             graphs.append(((*scope, "isomorphic"), list(graph.local), edges))
@@ -119,6 +160,7 @@ def value_blind_relations(
 
     monkeypatch.setattr(fingerprint, "_relation_graph", recorded)
     yield
+    assert not misses, f"The exact rendering wrote walk texts the walk did not: {misses[:5]}"
     certificates = dict[tuple[object, ...], set[str]]()
     for scope, local, edges in graphs:
         certificate = fingerprint._canonical_relation_digest(local, edges)

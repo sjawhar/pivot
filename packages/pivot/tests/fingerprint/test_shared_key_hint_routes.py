@@ -18,6 +18,8 @@ from pivot import api, fingerprint
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
+    from pytest_mock import MockerFixture
+
 _PIVOT_SOURCE_ISOLATION = True
 pytestmark = pytest.mark.usefixtures("isolated_record")
 
@@ -2385,9 +2387,10 @@ def test_dict_keys_equal_to_no_holder_value_take_no_fallback(
         pytest.param("default-literal", (1, 2), "90", True, id="eligible-control"),
     ],
 )
-def test_a_projection_with_no_eligible_key_builds_no_relation_graph(
+def test_a_projection_with_no_eligible_key_builds_no_tree(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
     caplog: pytest.LogCaptureFixture,
     container: str,
     kind: str,
@@ -2397,25 +2400,13 @@ def test_a_projection_with_no_eligible_key_builds_no_relation_graph(
 ) -> None:
     """Two same-code holders keyed `10` and `20`, in a dict or as frozenset pairs: closures,
     whose cells each sit under a key of their own, and `_helper` defaults that share a key but
-    observe one value, give the projection no eligible key, so it builds no relation graph and
-    no twins (`_relation_graph`, `_RelationTwins`), and such a stage pays nothing for them.
-    Defaults that observe two values under their shared key make it build both. It reads private
-    `fingerprint` names, against `docs/contributing/testing.md`, because no public surface shows
-    whether a projection builds the relation graph."""
-    calls = list[str]()
-    graph = fingerprint._relation_graph
-    twins = fingerprint._RelationTwins
-
-    def _counted_graph(*args: typing.Any) -> fingerprint._RelationGraph:
-        calls.append("graph")
-        return graph(*args)
-
-    def _counted_twins(*args: typing.Any, **kwargs: typing.Any) -> fingerprint._RelationTwins:
-        calls.append("twins")
-        return twins(*args, **kwargs)
-
-    monkeypatch.setattr(fingerprint, "_relation_graph", _counted_graph)
-    monkeypatch.setattr(fingerprint, "_RelationTwins", _counted_twins)
+    observe one value, give the projection no eligible key, so it forms no value as a tree and
+    draws no relation graph (`_relation_replay`, `_relation_graph`), and such a stage pays
+    nothing for them. Defaults that observe two values under their shared key make it do both.
+    It reads private `fingerprint` names, against `docs/contributing/testing.md`, because no
+    public surface shows whether a projection forms the trees."""
+    trees = mocker.spy(fingerprint, "_relation_replay")
+    graphs = mocker.spy(fingerprint, "_relation_graph")
     route = source_races.Route(same_stat_project, "pipeline", "project")
     route.write(_helper_holders_source(kind, values, "_helper_keyed", container).encode())
     module = route.load(monkeypatch)
@@ -2423,8 +2414,8 @@ def test_a_projection_with_no_eligible_key_builds_no_relation_graph(
     assert info["func"]() == output
     manifest = _helper_metadata_manifest(info, caplog, 0, _DEFAULT_VALUE_KEY if eligible else None)
     assert any(key.startswith("values:") for key in manifest) is eligible
-    built = {"graph", "twins"} if eligible else set[str]()
-    assert set(calls) == built, f"Relation builds: {calls}"
+    built = (trees.call_count > 0, graphs.call_count > 0)
+    assert built == (eligible, eligible), f"Trees and graphs built: {built}"
 
 
 @pytest.mark.parametrize(("before_values", "after_values"), _FORWARD_REVERSE)

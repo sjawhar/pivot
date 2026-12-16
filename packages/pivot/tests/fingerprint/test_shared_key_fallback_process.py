@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import collections
 import gc
 import json
 import logging
@@ -18,6 +17,9 @@ from tests.fingerprint import source_races
 from tests.fingerprint import test_shared_key_hint_routes as routes
 
 from pivot import api, fingerprint, loaded_source
+
+if typing.TYPE_CHECKING:
+    from pytest_mock import MockerFixture
 
 _PIVOT_SOURCE_ISOLATION = True
 pytestmark = pytest.mark.usefixtures("isolated_record")
@@ -778,37 +780,24 @@ with Pipeline("probe{size}") as pipeline:
 def test_a_large_value_beside_holders_is_formed_a_bounded_number_of_times(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
     entries: str,
     left: str,
     right: str,
     output: str,
 ) -> None:
-    """The value-blind graph forms a dict's keys and values again with the owners and the copies
-    of the holders' values masked. The owners' mask reaches nothing in `_TABLE`, so its masked
-    form is its exact form, which the graph reads for its exact text too and masks part by part,
-    forming no part on its own: the number of `_form` calls in a fingerprint does not grow with
-    the table's size, and the table is built once, though the graph reads it as a key, an entry
-    and a member of its dict. The test reads private functions because how often a value is
-    formed is the cost it bounds, and only `_form` and `_FormBuilder.build`, which every form of
-    a value takes, show it. Each size has a pipeline of its own, as its value-blind graph is
-    another stage's, not a swap of this one's."""
+    """The relation digest forms each value the graphs label once, as a tree
+    (`_RelationBuilder`), and draws both graphs from that tree, though they read `_TABLE` as a
+    key, an entry and a member of its dict: so `_TABLE` enters a tree builder once per
+    fingerprint, and the number of `_form` calls in a fingerprint does not grow with the table's
+    size. The test spies on private functions because how often a value is formed is the cost it
+    bounds, and only `_form` and `_FormBuilder.enter`, which every part of every form takes, show
+    it. Each size has a pipeline of its own, as its relation graphs are another stage's, not a
+    swap of this one's."""
+    forms = mocker.spy(fingerprint, "_form")
+    enters = mocker.spy(fingerprint._FormBuilder, "enter")
     calls = list[int]()
-    builds = list[collections.Counter[str]]()
-    table = list[object]()
-    form = fingerprint._form
-    build = fingerprint._FormBuilder.build
-
-    def counted(*args: typing.Any, **kwargs: typing.Any) -> typing.Any:
-        calls[-1] += 1
-        return form(*args, **kwargs)
-
-    def counted_build(builder: fingerprint._FormBuilder, value: object) -> typing.Any:
-        if value is table[-1]:
-            builds[-1]["masked" if builder.mask is not None else "exact"] += 1
-        return build(builder, value)
-
-    monkeypatch.setattr(fingerprint, "_form", counted)
-    monkeypatch.setattr(fingerprint._FormBuilder, "build", counted_build)
+    trees = list[int]()
     route = source_races.Route(same_stat_project, "pipeline", "project")
     for size in (20, 2000):
         source = _TABLE_ENTRIES_TEMPLATE.format(size=size, entries=entries, left=left, right=right)
@@ -817,13 +806,20 @@ def test_a_large_value_beside_holders_is_formed_a_bounded_number_of_times(
         stage = f"probe{size}/result"
         info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage(stage))
         assert info["func"]() == output
-        table.append(module._TABLE)
-        calls.append(0)
-        builds.append(collections.Counter[str]())
+        forms.reset_mock()
+        enters.reset_mock()
         manifest = api.stage_fingerprint(stage, info, use_manifest_cache=False).manifest
         assert routes._DEFAULT_VALUE_KEY in manifest, manifest
+        calls.append(forms.call_count)
+        trees.append(
+            sum(
+                type(call.args[0]) is fingerprint._RelationBuilder
+                for call in enters.call_args_list
+                if call.args[1] is module._TABLE
+            )
+        )
     assert calls[1] == calls[0], f"_form calls by size 20 and 2,000: {calls}"
-    assert builds == [{"masked": 1}] * 2, f"Builds of the table per fingerprint: {builds}"
+    assert trees == [1, 1], f"Tree builders the table entered per fingerprint: {trees}"
 
 
 # Two holders of one key, told apart by an unread tag, with frozenset defaults, each in a triple
@@ -878,54 +874,32 @@ with Pipeline("probe{depth}") as pipeline:
 
 
 def test_copies_inside_a_deep_value_beside_holders_are_found_writing_a_bounded_number_of_texts(
-    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
 ) -> None:
-    """Each triple holds a holder, so the value-blind graph looks for copies of the holders'
-    frozensets among its parts and those of `_DEEP`, each of which it reads by its exact text.
-    It finds each part's text inside the text of the triple, not by writing the part again, so
-    the number of texts written in a fingerprint does not grow with `_DEEP`'s depth, where
-    writing each level on its own would write as many texts as levels, each as long as the
-    level. The test counts `_FormBuilder.text`, which every written form takes, as how often a
-    value is written is the cost it bounds."""
-    texts = list[int]()
-    text = fingerprint._FormBuilder.text
-
-    def counted(builder: fingerprint._FormBuilder, form: object) -> str:
-        texts[-1] += 1
-        return text(builder, form)
-
-    monkeypatch.setattr(fingerprint._FormBuilder, "text", counted)
+    """Each triple holds a holder, so the value-blind graph rewrites the triples, and with them
+    the frozenset that holds them, while `_DEEP`, which holds no holder and no copy, is written
+    as it was formed, once, into the text of the triple that holds it: so the characters
+    `json.dumps` writes in a fingerprint grow linearly with `_DEEP`'s depth, where writing each
+    level on its own would write as many texts as levels, each as long as the level, and grow
+    with the depth's square. A depth four times as deep writes at most six times as many
+    characters. The test spies on `json.dumps`, which every text of a form takes, whoever writes
+    it, as how much text is written is the cost it bounds."""
+    written = mocker.spy(json, "dumps")
+    characters = list[int]()
     route = source_races.Route(same_stat_project, "pipeline", "project")
-    for depth in (20, 600):
+    for depth in (150, 600):
         route.write(_DEEP_TRIPLES_TEMPLATE.format(depth=depth).encode())
         module = route.load(monkeypatch)
         stage = f"probe{depth}/result"
         info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage(stage))
         assert info["func"]() == "5"
-        texts.append(0)
+        written.reset_mock()
         manifest = api.stage_fingerprint(stage, info, use_manifest_cache=False).manifest
         assert routes._DEFAULT_VALUE_KEY in manifest, manifest
-    assert texts[1] == texts[0], f"Texts written by depth 20 and 600: {texts}"
-
-
-class _CountedText(str):
-    """A twin text that counts how often it is compared, equal or ordered."""
-
-    comparisons: typing.ClassVar[int] = 0
-
-    @typing.override
-    def __hash__(self) -> int:
-        return str.__hash__(self)
-
-    @typing.override
-    def __eq__(self, other: object) -> bool:
-        _CountedText.comparisons += 1
-        return str.__eq__(self, other)
-
-    @typing.override
-    def __lt__(self, other: str) -> bool:
-        _CountedText.comparisons += 1
-        return str.__lt__(self, other)
+        characters.append(sum(map(len, written.spy_return_list)))
+    assert characters[1] <= 6 * characters[0], f"Characters by depth 150 and 600: {characters}"
 
 
 # `{size}` other functions in a dict or a frozenset beside two holders told apart by an unread
@@ -985,17 +959,26 @@ with Pipeline("probe") as pipeline:
 
 
 @pytest.mark.parametrize(
-    "wide",
+    ("wide", "size"),
     [
         pytest.param(
             '{**{f"k{index}": functools.partial(leaf, index) for index in range({size})}, '
             + '"h0": _LEFT, "h1": _RIGHT}',
+            2000,
             id="dict",
         ),
         pytest.param(
             "frozenset((*(functools.partial(leaf, index) for index in range({size})), _LEFT, "
             + "_RIGHT))",
+            2000,
             id="frozenset",
+        ),
+        # Equal texts, which tie and share one rank. Its members are interchangeable, which the
+        # canonical search of the relation graphs pays for at each one, so it is narrower.
+        pytest.param(
+            "frozenset((*(functools.partial(leaf, 0) for _ in range({size})), _LEFT, _RIGHT))",
+            200,
+            id="frozenset-equal",
         ),
     ],
 )
@@ -1006,35 +989,33 @@ with Pipeline("probe") as pipeline:
         pytest.param("(_LEFT, _RIGHT)", "_WIDE", id="metadata"),
     ],
 )
-def test_a_wide_container_beside_holders_compares_twin_texts_a_bounded_number_of_times(
+def test_a_wide_container_beside_holders_ranks_its_texts_a_bounded_number_of_times(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
     wide: str,
+    size: int,
     bound: str,
     metadata: str,
 ) -> None:
-    """The value-blind graph reads each member's rank and each key's tie from its container's
-    twin texts, counted and ranked once per container (`_RelationTally`), so for a container of
-    2,000 functions beside the holders, in the walk or in metadata, it compares those texts
-    fewer than 40 times per function, where comparing each member or key with every other would
-    take 2,000. The test wraps each twin text, a private value, as how often texts are compared
-    is the cost it bounds."""
-    size = 2000
-    twin = fingerprint._RelationTwins.twin
-
-    def counted(twins: fingerprint._RelationTwins, value: object) -> str:
-        return _CountedText(twin(twins, value))
-
-    monkeypatch.setattr(fingerprint._RelationTwins, "twin", counted)
+    """The value-blind graph rewrites a container that holds a holder, and orders its members or
+    entries, their ranks and their ties, by the texts it has just written for them, ranked once
+    per container (`_ranked`): so for a container of thousands of functions beside the holders,
+    in the walk or in metadata, with distinct or equal texts, it ranks fewer than four texts per
+    function, where ranking each member or key against every other would rank thousands. The
+    test spies on `_ranked`, a private function, as how often sibling texts are compared is the
+    cost it bounds, and every rank and order a rendering writes takes it."""
+    ranked = mocker.spy(fingerprint, "_ranked")
     route = source_races.Route(same_stat_project, "pipeline", "project")
     container = wide.replace("{size}", str(size))
     route.write(_WIDE_TEMPLATE.format(wide=container, bound=bound, metadata=metadata).encode())
     module = route.load(monkeypatch)
     info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
     assert info["func"]() == "5"
-    _CountedText.comparisons = 0
+    ranked.reset_mock()
     api.stage_fingerprint("probe/result", info, use_manifest_cache=False)
-    assert _CountedText.comparisons < 40 * size, _CountedText.comparisons
+    texts = sum(len(call.args[0]) for call in ranked.call_args_list)
+    assert texts < 4 * size, f"Texts ranked: {texts}"
 
 
 def test_verify_in_a_fresh_process_fails_a_fallback_stage_and_its_downstream_stage(
