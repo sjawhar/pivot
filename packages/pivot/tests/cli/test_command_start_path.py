@@ -257,24 +257,29 @@ def _refuses(code: types.CodeType, module: str) -> bool:
 
 @functools.cache
 def _start_steps() -> frozenset[types.CodeType]:
-    """The code of each function ``start.plan`` calls by name, read from ``start.py``."""
-    function = _function_tree(_PLAN)
-    assert function is not None
+    """The code of each step of the start (``start.STEPS``, the one tuple ``start.plan`` and
+    ``start.decision_plan`` take), and of each function that ``start.plan`` or one of those
+    steps calls by name, read from ``start.py``."""
     namespace = vars(start)
-    codes = set[types.CodeType]()
-    for node in _own_nodes(function):
-        if isinstance(node, ast.Call):
-            called = _resolve(node.func, namespace)
-            if isinstance(called, types.FunctionType):
-                codes.add(called.__code__)
+    steps = [step.__code__ for step in start.STEPS]
+    codes = set(steps)
+    for code in (_PLAN, *steps):
+        function = _function_tree(code)
+        assert function is not None, code.co_qualname
+        for node in _own_nodes(function):
+            if isinstance(node, ast.Call):
+                called = _resolve(node.func, namespace)
+                if isinstance(called, types.FunctionType):
+                    codes.add(called.__code__)
     return frozenset(codes)
 
 
 @functools.cache
 def _classify(code: types.CodeType, module: str) -> tuple[str, bool]:
     """The name of the function of ``code``, and whether a call of it is a step that can
-    refuse: a function ``start.plan`` calls by name, or one that raises a refusal itself
-    (``_refuses``); never one of the command's own layers or an exemption."""
+    refuse: a step of the start or a function it calls by name (``_start_steps``), or one that
+    raises a refusal itself (``_refuses``); never one of the command's own layers or an
+    exemption."""
     step = code not in _COMMAND_LAYERS and code not in _EXEMPT
     return f"{module}.{code.co_qualname}", step and (
         code in _start_steps() or _refuses(code, module)
@@ -649,22 +654,24 @@ def test_each_prediction_takes_its_runs_steps_to_the_start(
     The trace (`_trace`) records each call into the pivot package, on any thread
     (`sys.monitoring`'s start of a Python function), from the entry of the command's function
     to the entry of `start.plan`, which ends it before the start reads anything, or to the
-    command's end. A step that can refuse is a call of a function that `start.plan` calls by
-    name (read from `start.py`'s syntax tree: its checks, wherever they are called), or of a
-    function whose own body raises an exception whose class, named in its module, is a
-    `PivotError`, a `click.ClickException` other than a `click.UsageError`, an `OSError` or an
-    exit, or whose class the source does not name (a refusal made or caught elsewhere). Its
-    arguments are the values it was called with: data by value, a function or class by its
-    name, any other object by its class; those of `start.plan` all but `writes` (only the run
-    writes) and `on_inputs_met` (a callback). A step called again with the same arguments
-    counts at its first call. A call still open when `start.plan` is entered (the command, the
-    engine's run) is the way to the start, not a step taken before it. Exempt, with every call
-    they make: the `before_run` hook (`_run_common.planned_run`), the run's interactive display
-    (`validate_tui_log`, `agent_rpc.claim_socket`; the `pivot-tui` import is outside the
-    package) and the run's JSONL output (`cli_helpers.emit_jsonl`), whose failure is a failed
-    write. Usage errors (exit 2) are excluded by their class, `--fail-fast` beside
-    `--keep-going` among them: `pivot repro --explain` takes that pair (exit 0), as the way it
-    leaves leave-out mode, where the run and `--dry-run` refuse it.
+    command's end. A step that can refuse is a call of a step of the start (`start.STEPS`, the
+    tuple `start.plan` takes in order), or of a function that `start.plan` or one of those
+    steps calls by name (read from `start.py`'s syntax tree: its checks, wherever they are
+    called), so a step added to the tuple is one here; or of a function whose own body raises
+    an exception whose class, named in its module, is a `PivotError`, a `click.ClickException`
+    other than a `click.UsageError`, an `OSError` or an exit, or whose class the source does
+    not name (a refusal made or caught elsewhere). Its arguments are the values it was called
+    with: data by value, a function or class by its name, any other object by its class; those
+    of `start.plan` all but `writes` (only the run writes) and `on_inputs_met` (a callback). A
+    step called again with the same arguments counts at its first call. A call still open when
+    `start.plan` is entered (the command, the engine's run) is the way to the start, not a step
+    taken before it. Exempt, with every call they make: the `before_run` hook
+    (`_run_common.planned_run`), the run's interactive display (`validate_tui_log`,
+    `agent_rpc.claim_socket`; the `pivot-tui` import is outside the package) and the run's
+    JSONL output (`cli_helpers.emit_jsonl`), whose failure is a failed write. Usage errors
+    (exit 2) are excluded by their class, `--fail-fast` beside `--keep-going` among them:
+    `pivot repro --explain` takes that pair (exit 0), as the way it leaves leave-out mode,
+    where the run and `--dry-run` refuse it.
 
     The trace does not see a refusal raised in the body of the command or of a call open at
     the start, nor one that a call meets without a `raise` of its own (an `OSError` of an open
@@ -682,6 +689,63 @@ def test_each_prediction_takes_its_runs_steps_to_the_start(
 
         for flag in _PREDICTIONS:
             _agree(ran, _trace(runner, [*command, *mode, flag]))
+
+
+def _starts(runner: CliRunner, argv: list[str]) -> list[tuple[str, list[str]]]:
+    """Run ``pivot`` with ``argv`` in this process: each call of ``start.plan`` and of
+    ``start.decision_plan``, by name, with the name of each step of ``start.STEPS`` it took, in
+    order (``sys.monitoring``'s start of each of those functions)."""
+    monitoring = sys.monitoring
+    plans = {start.plan.__code__: "plan", start.decision_plan.__code__: "decision_plan"}
+    steps = {step.__code__: step.__name__ for step in start.STEPS}
+    taken = list[tuple[str, list[str]]]()
+
+    def started(code: types.CodeType, _offset: int) -> object:
+        if code in plans:
+            taken.append((plans[code], []))
+        else:
+            taken[-1][1].append(steps[code])
+        return None
+
+    project._project_root_cache = None
+    tool = next(tool for tool in range(6) if monitoring.get_tool(tool) is None)
+    monitoring.use_tool_id(tool, "start steps")
+    monitoring.register_callback(tool, monitoring.events.PY_START, started)
+    for code in (*plans, *steps):
+        monitoring.set_local_events(tool, code, monitoring.events.PY_START)
+    try:
+        result = runner.invoke(cli.cli, argv)
+    finally:
+        for code in (*plans, *steps):
+            monitoring.set_local_events(tool, code, monitoring.events.NO_EVENTS)
+        monitoring.register_callback(tool, monitoring.events.PY_START, None)
+        monitoring.free_tool_id(tool)
+    assert result.exit_code == 0, result.output
+    return taken
+
+
+@pytest.mark.parametrize(
+    ("command", "plans"),
+    [
+        pytest.param(("repro", "--dry-run"), {"plan"}, id="prediction"),
+        pytest.param(("status",), {"decision_plan"}, id="status"),
+    ],
+)
+def test_the_start_and_the_decision_plan_each_take_every_step_of_the_one_tuple(
+    mock_discovery: compose.Pipeline, runner: CliRunner, command: tuple[str, ...], plans: set[str]
+) -> None:
+    """The start that a prediction of `pivot repro` makes (`start.plan`) and the plan that
+    `pivot status` decides with (`start.decision_plan`) each take every step of `start.STEPS`,
+    once, in its order, on a chain that passes every check: the steps the guard above reads
+    from that tuple (`_start_steps`) are the steps of both, so a step added to the tuple is a
+    step of each."""
+    _register_chain(mock_discovery)
+
+    taken = _starts(runner, list(command))
+
+    assert {name for name, _ in taken} == plans, taken
+    every = [step.__name__ for step in start.STEPS]
+    assert [steps for _, steps in taken] == [every] * len(taken), taken
 
 
 # =============================================================================
