@@ -22,7 +22,7 @@ from pivot import config, decision_inputs, exceptions, run_history, skip
 from pivot.executor import settle, worker
 from pivot.remote import run_cache
 from pivot.storage import artifact_lock, cache, lock, naming, state
-from pivot.types import OutputMessage, StageResult, StageStatus
+from pivot.types import ArtifactIdentity, HashInfo, OutputMessage, StageResult, StageStatus
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -52,10 +52,13 @@ def _helper_ran(
     info: worker.WorkerStageInfo,
     worker_env: pathlib.Path,
     output_queue: mp.Queue[OutputMessage],
-) -> None:
-    """Run the stage in a worker and apply what it hands back, as a run does."""
+) -> str:
+    """Run the stage in a worker and apply what it hands back, as a run does: the run key the run
+    reports."""
     result = helpers.run_and_apply(info, worker_env, output_queue)
     assert result["status"] == StageStatus.RAN, result["reason"]
+    assert "run_key" in result and result["run_key"] is not None, result
+    return result["run_key"]
 
 
 def _helper_settle(
@@ -142,7 +145,7 @@ def test_settle_skips_without_a_worker_and_hands_back_the_file_hashes_it_read(
     decision read the file again and the stage is still skipped; the result hands that file's
     hash entry back, for the coordinator to save."""
     info = _helper_info(project, worker_env)
-    _helper_ran(info, worker_env, output_queue)
+    key = _helper_ran(info, worker_env, output_queue)
     raw = project / "raw.txt"
     before = raw.stat()
     os.utime(raw, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
@@ -158,7 +161,6 @@ def test_settle_skips_without_a_worker_and_hands_back_the_file_hashes_it_read(
         settled.result["reason"],
         settled.held,
     ) == ("skip", StageStatus.CACHED, "unchanged", None)
-    key = helpers.lock_run_key(project, helpers.WORKER_STAGE)
     assert _helper_decided(settled.result) == ("skip", key)
     assert settled.result["input_hash"] == run_history.local_run_cache_key(key)
     assert "deferred_writes" in settled.result, settled.result
@@ -180,7 +182,7 @@ def test_settle_restores_a_hand_edited_output_under_write_locks(
     on it, and on nothing else, and the edit stays. Once that reader lets go, the output is
     restored, the stage is cached, and nothing stays held."""
     info = _helper_info(project, worker_env)
-    _helper_ran(info, worker_env, output_queue)
+    key = _helper_ran(info, worker_env, output_queue)
     output = helpers.worker_output_path(project)
     output.unlink()  # the output links to a read-only cache object
     output.write_text("EDITED")
@@ -219,27 +221,24 @@ def test_settle_restores_a_hand_edited_output_under_write_locks(
         "restore outputs from cache",
         None,
     )
-    assert _helper_decided(only.result) == (
-        "restore",
-        helpers.lock_run_key(project, helpers.WORKER_STAGE),
-    )
+    assert _helper_decided(only.result) == ("restore", key)
     assert output.read_text() == "HELLO"
     assert _helper_output_free(project), "the settle left an artifact lock held"
 
 
 class _Seen(NamedTuple):
-    """WORKER_STAGE's output (None while there is none) and the run key its lock records."""
+    """WORKER_STAGE's output (None while there is none) and the dependency hashes its lock
+    records."""
 
     output: str | None
-    run_key: str
+    dep_hashes: dict[ArtifactIdentity, HashInfo]
 
 
 def _helper_seen(root: pathlib.Path) -> _Seen:
     output = helpers.worker_output_path(root)
-    return _Seen(
-        output.read_text() if output.exists() else None,
-        helpers.lock_run_key(root, helpers.WORKER_STAGE),
-    )
+    locked = lock.StageLock(helpers.WORKER_STAGE, lock.get_stages_dir(root / ".pivot")).read()
+    assert locked is not None, root
+    return _Seen(output.read_text() if output.exists() else None, locked["dep_hashes"])
 
 
 @contextlib.contextmanager
@@ -264,18 +263,18 @@ def _helper_revisited(
     project: pathlib.Path,
     worker_env: pathlib.Path,
     output_queue: mp.Queue[OutputMessage],
-) -> tuple[str, str]:
+) -> tuple[tuple[str, _Seen], tuple[str, _Seen]]:
     """Run the stage over raw.txt "v1", then "v2", then put "v1" back: the lock records the run
-    over "v2", and the local run cache holds a row of each. The run keys of the two runs."""
+    over "v2", and the local run cache holds a row of each. The run key each run reports, and its
+    output and lock right after it."""
     info = _helper_info(project, worker_env)
     raw = project / "raw.txt"
-    keys = list[str]()
+    runs = list[tuple[str, _Seen]]()
     for text in ("v1", "v2"):
         raw.write_text(text)
-        _helper_ran(info, worker_env, output_queue)
-        keys.append(helpers.lock_run_key(project, helpers.WORKER_STAGE))
+        runs.append((_helper_ran(info, worker_env, output_queue), _helper_seen(project)))
     raw.write_text("v1")
-    return keys[0], keys[1]
+    return runs[0], runs[1]
 
 
 def test_settle_restores_a_local_row_inside_the_naming_unit(
@@ -287,7 +286,7 @@ def test_settle_restores_a_local_row_inside_the_naming_unit(
     """raw.txt holds bytes an earlier run read again: no lock matches, and the stage's local
     run-cache row restores it, with no worker. Its output and its lock are rewritten inside one
     naming unit, where no collection can delete the objects they name."""
-    restored_key, replaced_key = _helper_revisited(project, worker_env, output_queue)
+    (restored_key, restored), (_, replaced) = _helper_revisited(project, worker_env, output_queue)
     units = list[tuple[_Seen, _Seen]]()
     mocker.patch.object(
         naming,
@@ -305,7 +304,7 @@ def test_settle_restores_a_local_row_inside_the_naming_unit(
         settled.held,
     ) == ("run_cache", StageStatus.CACHED, "local run cache", None)
     assert _helper_decided(settled.result) == ("run_cache", restored_key)
-    assert (_Seen("V2", replaced_key), _Seen("V1", restored_key)) in units, units
+    assert (replaced, restored) in units, units
     assert _helper_output_free(project), "the settle left an artifact lock held"
 
 
@@ -337,7 +336,7 @@ def test_settle_sends_a_row_a_prune_removed_to_run(
     """The local row the decision found is gone when the restore reads it again inside the
     naming unit: a prune removed it. Nothing is restored, and the stage is sent to run, its
     artifact locks held for it."""
-    _, replaced_key = _helper_revisited(project, worker_env, output_queue)
+    _, (_, replaced) = _helper_revisited(project, worker_env, output_queue)
     pruned = list[int]()
     mocker.patch.object(
         naming,
@@ -351,8 +350,7 @@ def test_settle_sends_a_row_a_prune_removed_to_run(
     with settled.held:
         assert settled.result is None, settled
         assert pruned[:1] == [2], "the prune dropped the row of each run"
-        assert helpers.worker_output_path(project).read_text() == "V2"
-        assert helpers.lock_run_key(project, helpers.WORKER_STAGE) == replaced_key
+        assert _helper_seen(project) == replaced
 
 
 def _helper_restore_nothing(
@@ -385,7 +383,7 @@ def test_settle_fails_a_stage_whose_restore_finds_nothing_twice(
     decision, with the run key of the row's run. The settle saves the hash its decisions read of
     the dependency, which no result carries. The output and the lock stay as they were, and no
     artifact lock stays held."""
-    restored_key, replaced_key = _helper_revisited(project, worker_env, output_queue)
+    (restored_key, _), (_, replaced) = _helper_revisited(project, worker_env, output_queue)
     info = _helper_info(project, worker_env)
     raw = project / "raw.txt"
     with state.StateDB(info["state_dir"], readonly=True) as state_db:
@@ -419,7 +417,7 @@ def test_settle_fails_a_stage_whose_restore_finds_nothing_twice(
     assert (len(restores), restores[0] == restores[-1]) == (2, True), restores
     with state.StateDB(info["state_dir"], readonly=True) as state_db:
         assert state_db.get(raw, raw.stat()) == cache.hash_file(raw)[0]
-    assert _helper_seen(project) == _Seen("V2", replaced_key)
+    assert _helper_seen(project) == replaced
     assert _helper_output_free(project), "the settle left an artifact lock held"
 
 

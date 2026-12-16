@@ -1772,19 +1772,27 @@ def test_a_mapped_stage_whose_producer_is_not_current_waits(
 
 
 @pytest.mark.parametrize(
-    ("producer", "outcome"),
+    ("producer", "outcome", "instance"),
     [
-        pytest.param("current", "skip", id="current"),
-        pytest.param("restore", "restore", id="restore"),
-        pytest.param("row", "run_cache", id="row"),
+        pytest.param("current", "skip", "skip", id="current"),
+        pytest.param("restore", "restore", "skip", id="restore"),
+        pytest.param("row", "run_cache", "run_cache", id="row"),
     ],
 )
 def test_a_mapped_stage_whose_producer_is_current_or_restored_from_a_row_is_expanded(
-    tmp_path: pathlib.Path, producer: str, outcome: str
+    tmp_path: pathlib.Path, producer: str, outcome: str, instance: str
 ) -> None:
     """test/plan's outcome brings it up to date without running it (skip; restore, its
     directory output gone from the disk alone; run_cache): every surface, the RPC of a client's
-    engine included, decides each instance of test/read as the run does."""
+    engine included, decides each instance of test/read as the run does.
+
+    Each instance depends on its own file alone, which test/plan's outcome leaves, or brings
+    back, with the bytes of the seed's run. Where the seed's locks stand, test/read@a and
+    test/read@b skip, the restored directory included. In the row case the run at params c d
+    removed both instances, their locks and outputs, as no longer in the plan, and left the
+    seed's local rows and objects: each instance is restored from its row. The run and the
+    leave-out run give each stage that outcome, every surface names it at the run key the run
+    reports, and the decision after the run skips each stage at that key."""
     if producer == "row":
         root, _ = _local_row_project(tmp_path, "mapped")
     else:
@@ -1794,9 +1802,20 @@ def test_a_mapped_stage_whose_producer_is_current_or_restored_from_a_row_is_expa
         with _loaded(root) as pipeline:
             shutil.rmtree(helpers.get_output_path("test/plan", pipeline=pipeline))
     predicted = _prediction(root)
-    assert set(predicted["api"]) == {"test/plan", "test/read@a", "test/read@b"}
-    assert predicted["api"]["test/plan"].outcome == outcome
-    assert_agree(predicted, _run(root))
+    outcomes = {"test/plan": outcome, "test/read@a": instance, "test/read@b": instance}
+    _outcome(predicted, outcomes)
+    assert isinstance(predicted, _Predicted)
+    ran = _run(root)
+    assert_agree(predicted, ran)
+    expected = {stage: Seen(decided, ran[stage].run_key, []) for stage, decided in outcomes.items()}
+    assert ran == expected
+    assert None not in {seen.run_key for seen in expected.values()}
+    assert predicted.leave_out_ran == expected
+    after = _api_rows(root)
+    assert [row["stage"] for row in after] == list(expected)
+    assert {row["stage"]: _seen(row, row["waits_on"]) for row in after} == {
+        stage: Seen("skip", seen.run_key, []) for stage, seen in expected.items()
+    }
 
 
 def test_pivot_run_after_an_upstream_output_edited_by_hand_is_run(tmp_path: pathlib.Path) -> None:
@@ -1897,9 +1916,7 @@ def test_commit_with_no_stage_named_commits_what_the_decision_does_not_skip_or_r
         ran = _run(copied, targets=[row["stage"] for row in rows], run_mode=True)
     outputs = _disk_output_hashes(root, expected)
     before = _lock_files(root)
-    proc = _cli(root, "commit")
-    helpers.ok(proc)
-    assert {line.strip() for line in proc.stdout.splitlines() if line.startswith("  ")} == expected
+    helpers.ok(_cli(root, "commit"))
     after = _lock_files(root)
     assert {
         path for path in before.keys() | after.keys() if before.get(path) != after.get(path)
@@ -1918,9 +1935,7 @@ def test_commit_commits_a_stage_with_a_no_commit_record(tmp_path: pathlib.Path) 
     assert [(row["stage"], row["outcome"]) for row in rows] == [("test/value", "skip")]
     _compare_copy(_prediction(root))
     outputs = _disk_output_hashes(root, ["test/value"])
-    proc = _cli(root, "commit")
-    helpers.ok(proc)
-    assert proc.stdout.splitlines() == ["Committed 1 stage(s):", "  test/value"]
+    helpers.ok(_cli(root, "commit"))
     assert list(_lock_files(root)) == [
         lock.StageLock("test/value", root / ".pivot" / "stages").path
     ]

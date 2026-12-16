@@ -58,14 +58,13 @@ from pivot import (
     parameters,
     project,
     registry,
-    run_history,
     skip,
     stage_def,
     types,
 )
 from pivot import names as stage_names
 from pivot.executor import settle, worker
-from pivot.storage import cache, listing, lock, naming, state, store, track
+from pivot.storage import cache, listing, naming, state, store, track
 from pivot.storage import mounts as mounts_module
 from tests import shell_isolation
 
@@ -914,38 +913,6 @@ def run_keys(stdout: str) -> dict[str, str]:
         if isinstance(key, str):
             keys[stage] = key
     return keys
-
-
-def lock_run_key(root: pathlib.Path, stage: str, pipeline: PipelineLike | None = None) -> str:
-    """The 64-hex run key recorded by the lock of ``stage`` in ``root``. A lock does not record
-    whether an output is a metric, which is part of the key: give the ``pipeline`` that declares
-    the stage when one of its outputs is, else each output counts as data."""
-    locked = lock.StageLock(stage, lock.get_stages_dir(root / ".pivot")).read()
-    assert locked is not None, f"{stage} has no lock in {root}"
-    if pipeline is not None:
-        info = pipeline.get_stage(stage)
-        return run_history.stage_run_key(
-            locked["code_manifest"],
-            locked["params"],
-            info["deps"].values(),
-            locked["dep_hashes"],
-            info["outs"],
-        )
-    deps, outs = [
-        [
-            types.ArtifactRef(
-                identity=identity,
-                format=loaders.Text(),
-                python_type=str,
-                tag=types.ArtifactTag.DATA,
-            )
-            for identity in identities
-        ]
-        for identities in (locked["dep_hashes"], locked["output_hashes"])
-    ]
-    return run_history.stage_run_key(
-        locked["code_manifest"], locked["params"], deps, locked["dep_hashes"], outs
-    )
 
 
 def explain_stage(  # noqa: PLR0913 - mirror the former explanation API for its test callers

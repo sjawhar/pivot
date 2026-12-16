@@ -1270,13 +1270,13 @@ def test_commit_with_no_stage_named_commits_exactly_what_stage_decisions_does_no
         } | {"demo/recorded"}
         assert result.exit_code == 0, result.output
         run_keys = {row["stage"]: row["run_key"] for row in decisions}
-        assert {stage: helpers.lock_run_key(root, stage, pipeline) for stage in committed} == {
-            stage: run_keys[stage] for stage in committed
-        }
         after = api.stage_decisions(pipeline, single_stage=True)
         assert {row["stage"]: row["outcome"] for row in after} == {
             **outcomes,
             **dict.fromkeys(committed, "skip"),
+        }, after
+        assert {row["stage"]: row["run_key"] for row in after if row["stage"] in committed} == {
+            stage: run_keys[stage] for stage in committed
         }, after
         assert {stage for stage in outcomes if f"  {stage}\n" in result.output} == committed
         assert {name: _helper_lock_bytes(root, name) for name in left} == locks_before

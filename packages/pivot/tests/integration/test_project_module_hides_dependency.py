@@ -237,11 +237,11 @@ def test_a_dry_run_beside_an_unused_calendar_predicts_its_run(
     tmp_path: pathlib.Path, command: tuple[str, ...]
 ) -> None:
     """Row 5's dry runs: the root calendar.py that row 5's run never imports leaves each dry run
-    to predict that run, the stage run with the key its lock then records."""
+    to predict that run, the stage run with the key that run reports."""
     root, home = _project(tmp_path, {"calendar.py": ""})
 
     predicted = helpers.run_pivot(root, home, *command, "--dry-run", "--json")
-    ran = helpers.run_pivot(root, home, *command)
+    ran = helpers.run_pivot(root, home, *command, "--json")
 
     assert predicted.returncode == 0, predicted.stdout + predicted.stderr
     assert ran.returncode == 0, ran.stdout + ran.stderr
@@ -250,7 +250,7 @@ def test_a_dry_run_beside_an_unused_calendar_predicts_its_run(
     assert list(rows) == [_STAGE], predicted.stdout
     assert (rows[_STAGE]["outcome"], rows[_STAGE]["run_key"]) == (
         "run",
-        helpers.lock_run_key(root, _STAGE),
+        helpers.run_keys(ran.stdout)[_STAGE],
     ), predicted.stdout
 
 
