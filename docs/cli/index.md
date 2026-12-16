@@ -518,6 +518,14 @@ expands is shown as `would fail` (`WILL FAIL`) with the run's reason, and each
 mapped stage mapped over it as `would be blocked` (`WILL BE BLOCKED`). Both
 have `would_run: true`, as `cannot_run` and a `waits` below it do.
 
+One check comes before all of these, in the run and in each surface of the
+decision (the predictions, `pivot status`, `pivot commit`, `pivot verify` and
+`pivot.api.stage_decisions`): where `core.state_dir` cannot be used and no state
+database can be made there, the run refuses before any stage in one line naming
+`core.state_dir` and the cause. Each prediction, `pivot status`, `pivot commit`
+and `pivot verify` refuse with that line, and `stage_decisions` names every
+stage `cannot_run` with it ([State and Cache Layout](../concepts/pipelines.md#state-and-cache-layout)).
+
 JSON adds `outcome` and `run_key` without removing existing fields:
 
 - `status --json` and `status --explain --json` keep a `stages` array. Each
