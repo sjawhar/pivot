@@ -18,6 +18,11 @@ The module is loaded again and the stage fingerprinted again. For every shape an
   of the stage's container and in the text the stage's own walk writes for it.
 - P4: a second fingerprint of the same source in this process, with the code hashes cached, gives
   the same certificates as the first.
+- P5: in place of P1 and P2, a class holder that binds its value other than by a top-level
+  assignment in its body, inside a block or as a loop's or a `with` statement's target
+  (`_BODY_FALLBACK_PRODUCERS`), takes the class-body fallback: no value-blind graph is drawn, as
+  the mask cannot show which binding writes the value, so each fingerprint gives exactly one
+  warning that names the class, the attribute and the key, and every move changes the manifest.
 
 Each eligible value every fingerprint writes must also be one a producer computes from the objects
 its observation names (`relation_checks.unproduced_writes`).
@@ -31,6 +36,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import json
+import logging
 import sys
 import types
 import typing
@@ -92,6 +98,10 @@ _KINDS: dict[str, tuple[str, ...]] = {
     # absence, beside a value.
     "code": ("Pair", "_leaf", "math", "functools.partial(_leaf)", "1"),
     "absence": ("absent", "present"),
+    # A model field's annotation, a builtin type or an optional model of the pipeline; every
+    # holder writes the field's default alike.
+    "annotation": ("int", "float"),
+    "model-annotation": ("UserA | None", "UserB | None"),
 }
 
 # Where each holder's value is written, as one holder's source and how `_copy` reads the value
@@ -169,6 +179,108 @@ _PRODUCERS.update(
     (name, ("\nimport held_loads\n\n_H{index} = held_loads.LOADS[{index}].read\n", copy))
     for name, (_, copy) in _HELD_PRODUCERS.items()
 )
+# The producers whose holder is a class `C` that owns `SCALE`, or a function that a class or a
+# factory defines, each reached through a closure that captures the binding's owner as `held`,
+# its first cell (`_read`, `_read_model`, `_read_inner`). Each `C` binds `SCALE` in one way: by a
+# top-level assignment of each statement kind, a decorator's argument, a metaclass's or an
+# `__init_subclass__` keyword, an enum that holds its own members, or else inside a block or as a
+# target, where the class-body fallback fires; a pydantic model writes it as a field's default,
+# annotation or `Annotated` metadata or as `model_config`, and a class or a factory holds a
+# function whose default it is.
+# Each definition's name is deleted once its holder takes it, so no module name tells one holder
+# apart. A factory's function is held through a closure named as a module's function: one that a
+# set holds directly, or through a closure of a `<locals>` name, is keyed by its rank, a placed
+# limit of spec v17 (BET-1969).
+_CLASS_BODIES: dict[str, str] = {
+    "class-top-level": "class C:\n    SCALE = {x}\n",
+    "class-annotated": "class C:\n    SCALE: object = {x}\n",
+    "class-unpacking": "class C:\n    SCALE, OTHER = {x}, 0\n",
+    "class-augmented": "class C:\n    SCALE = 0\n    SCALE += {x}\n",
+    "class-decorator": "@_setscale({x})\nclass C:\n    pass\n",
+    "class-metaclass": "class C(metaclass=_Meta, scale={x}):\n    pass\n",
+    "class-init-subclass": "class C(_Sub, scale={x}):\n    pass\n",
+    "class-enum": "class C(enum.Enum):\n    SCALE = {x}\n    OTHER = 9\n",
+    "class-if": "class C:\n    if True:\n        SCALE = {x}\n",
+    "class-for": "class C:\n    for _ in (0,):\n        SCALE = {x}\n",
+    "class-while": "class C:\n    while True:\n        SCALE = {x}\n        break\n",
+    "class-match": "class C:\n    match 0:\n        case 0:\n            SCALE = {x}\n",
+    "class-try": "class C:\n    try:\n        SCALE = {x}\n    except ValueError:\n        pass\n",
+    "class-with": "class C:\n    with contextlib.nullcontext():\n        SCALE = {x}\n",
+    "class-for-target": "class C:\n    for SCALE in ({x},):\n        pass\n",
+    "class-with-as": "class C:\n    with contextlib.nullcontext({x}) as SCALE:\n        pass\n",
+}
+_CLASS_PRODUCERS: dict[str, tuple[str, str]] = {
+    **{
+        name: (
+            f"\n\n{body}\n\n_H{{index}} = _read(C)\ndel C\n",
+            "holder.__closure__[0].cell_contents.SCALE",
+        )
+        for name, body in _CLASS_BODIES.items()
+    },
+    "class-pydantic-field": (
+        "\n\nclass C(pydantic.BaseModel):\n    SCALE: object = {x}\n\n"
+        + "    def read(self):\n        return self.SCALE\n\n\n_H{index} = _read_model(C)\ndel C\n",
+        'holder.__closure__[0].cell_contents.model_fields["SCALE"].default',
+    ),
+    "class-pydantic-annotation": (
+        "\n\nclass C(pydantic.BaseModel):\n    SCALE: {x} = 1\n\n    def read(self):\n"
+        + '        return type(self).model_fields["SCALE"].annotation.__name__\n\n\n'
+        + "_H{index} = _read_model(C)\ndel C\n",
+        'holder.__closure__[0].cell_contents.model_fields["SCALE"].default',
+    ),
+    "class-pydantic-model-annotation": (
+        "\n\nclass C(pydantic.BaseModel):\n    SCALE: {x} = None\n\n    def read(self):\n"
+        + '        return str(type(self).model_fields["SCALE"].annotation)\n\n\n'
+        + "_H{index} = _read_model(C)\ndel C\n",
+        'holder.__closure__[0].cell_contents.model_fields["SCALE"].default',
+    ),
+    "class-pydantic-metadata": (
+        "\n\nclass C(pydantic.BaseModel):\n"
+        + "    SCALE: typing.Annotated[int, annotated_types.Gt({x})] = 9\n\n    def read(self):\n"
+        + '        return type(self).model_fields["SCALE"].metadata[0].gt\n\n\n'
+        + "_H{index} = _read_model(C)\ndel C\n",
+        'holder.__closure__[0].cell_contents.model_fields["SCALE"].default',
+    ),
+    "class-pydantic-config": (
+        "\n\nclass C(pydantic.BaseModel):\n    model_config = pydantic.ConfigDict(title={x})\n\n"
+        + '    def read(self):\n        return self.model_config["title"]\n\n\n'
+        + "_H{index} = _read_model(C)\ndel C\n",
+        "holder.__closure__[0].cell_contents.model_config",
+    ),
+    "enclosing-method": (
+        "\n\nclass C:\n    def read(self, x={x}):\n        return x\n\n\n"
+        + "_H{index} = _read_inner(C.read, C)\ndel C\n",
+        "holder.__closure__[0].cell_contents.__defaults__[0]",
+    ),
+    "enclosing-factory": (
+        "\n\ndef _factory():\n    def read(x={x}):\n        return x\n\n    return read\n\n\n"
+        + "_H{index} = _read_inner(_factory(), _factory)\ndel _factory\n",
+        "holder.__closure__[0].cell_contents.__defaults__[0]",
+    ),
+}
+_PRODUCERS.update(_CLASS_PRODUCERS)
+# The class producers whose copy is the field's default, which every holder writes alike, so the
+# copies are all equal.
+_EQUAL_COPY_PRODUCERS = (
+    "class-pydantic-annotation",
+    "class-pydantic-model-annotation",
+    "class-pydantic-metadata",
+)
+# The class producers whose class binds `SCALE` other than by a top-level assignment, so the
+# relation digest takes the class-body fallback (P5); the warning's reason; and the text of every
+# warning of a relation digest that refused.
+_BODY_FALLBACK_PRODUCERS = (
+    "class-if",
+    "class-for",
+    "class-while",
+    "class-match",
+    "class-try",
+    "class-with",
+    "class-for-target",
+    "class-with-as",
+)
+_BODY_FALLBACK = "Class 'C' binds 'SCALE' outside a top-level assignment in its body"
+_REFUSED = "so Pivot cannot compare the holders of"
 # The producers whose copies the generator draws none of. A copy of a part of an observation, not
 # all of it, can only be computed from the observation at load time, so it is a named limit of
 # decision 3 (dispatch://BET-2642/comment/db80b58a-a527-415a-8121-ea2d2edf8f12, BET-1969), held as
@@ -176,10 +288,10 @@ _PRODUCERS.update(
 # `[maxsize, typed]` observation, and is never that list itself.
 _PART_PRODUCERS = ("cache-parameters", "default-element", "model-config-field")
 # The producers whose copy is a dict, which only a placement that hashes no copy can hold.
-_UNHASHABLE_PRODUCERS = ("model-config",)
-# The producers whose copy holds the value inside the observation, a partial's arguments or a
-# model's config, so no route that needs a string copy takes it.
-_WRAPPING_PRODUCERS = ("partial", "model-config")
+_UNHASHABLE_PRODUCERS = ("model-config", "class-pydantic-config")
+# The producers whose copy holds the value inside the observation, a partial's arguments, a
+# model's config or an enum's member, so no route that needs a string copy takes it.
+_WRAPPING_PRODUCERS = ("partial", "model-config", "class-pydantic-config", "class-enum")
 _UNHASHED_PLACEMENTS = (
     "dict-value",
     "name-key",
@@ -210,8 +322,10 @@ _HELD_KINDS = (
     "library",
 )
 # The kinds Pivot forms only as a partial's arguments: as a default, a global or an attribute it
-# refuses them as captures that are not scalars.
+# refuses them as captures that are not scalars; and the kinds only a model field's annotation
+# takes.
 _PARTIAL_KINDS = ("complex", "nested-tuple")
+_ANNOTATION_KINDS = ("annotation", "model-annotation")
 _ENUM_KINDS = ("intenum", "strenum")
 # The kinds a model's JSON schema writes.
 _JSON_KINDS = (
@@ -234,19 +348,44 @@ _PRODUCER_KINDS: dict[str, tuple[str, ...]] = {
     "model-config": ("str", "escaped", "punctuation"),
     "model-config-field": ("str", "escaped", "punctuation"),
     "schema": _JSON_KINDS,
-    "default": tuple(kind for kind in _KINDS if kind not in _PARTIAL_KINDS),
+    "default": tuple(kind for kind in _KINDS if kind not in (*_PARTIAL_KINDS, *_ANNOTATION_KINDS)),
     # A cell or a loader's class attribute that holds an enum member is a capture Pivot refuses,
     # and a loader reads a library function or None in its class as no value of its own.
     "cell": tuple(
-        kind for kind in _KINDS if kind not in (*_PARTIAL_KINDS, *_ENUM_KINDS, "absence", "code")
+        kind
+        for kind in _KINDS
+        if kind not in (*_PARTIAL_KINDS, *_ANNOTATION_KINDS, *_ENUM_KINDS, "absence", "code")
     ),
     "loader": tuple(
         kind
         for kind in _KINDS
-        if kind not in (*_PARTIAL_KINDS, *_ENUM_KINDS, "absence", "library", "none", "code")
+        if kind
+        not in (
+            *_PARTIAL_KINDS,
+            *_ANNOTATION_KINDS,
+            *_ENUM_KINDS,
+            "absence",
+            "library",
+            "none",
+            "code",
+        )
     ),
     "partial": (*_HELD_KINDS, "complex", "nested-tuple"),
     "default-element": ("int",),
+    **dict.fromkeys(
+        (*_CLASS_BODIES, "enclosing-method", "enclosing-factory"),
+        tuple(
+            kind
+            for kind in _KINDS
+            if kind not in (*_PARTIAL_KINDS, *_ANNOTATION_KINDS, "absence", "code")
+        ),
+    ),
+    "class-augmented": ("int", "negative", "digits16"),
+    "class-pydantic-field": _JSON_KINDS,
+    "class-pydantic-annotation": ("annotation",),
+    "class-pydantic-model-annotation": ("model-annotation",),
+    "class-pydantic-metadata": ("int", "negative", "digits16"),
+    "class-pydantic-config": ("str", "escaped", "punctuation"),
 }
 _HELD = """import dataclasses
 import functools
@@ -374,6 +513,7 @@ _ROUTES: dict[str, tuple[str, str, str]] = {
 }
 
 _HEAD = """import collections
+import contextlib
 import dataclasses
 import enum
 import functools
@@ -382,6 +522,7 @@ import sys
 import types
 import typing
 
+import annotated_types
 import pydantic
 
 from pivot import Pipeline, loaders, stage
@@ -440,6 +581,14 @@ class Word(enum.StrEnum):
     FOUR = "four"
 
 
+class UserA(pydantic.BaseModel):
+    a: int = 0
+
+
+class UserB(pydantic.BaseModel):
+    a: int = 0
+
+
 {constants}
 
 
@@ -464,6 +613,49 @@ def _make_pick(value):
             return self.X
 
     return Pick
+
+
+def _setscale(value):
+    def decorate(cls):
+        cls.SCALE = value
+        return cls
+
+    return decorate
+
+
+class _Meta(type):
+    def __new__(mcs, name, bases, namespace, scale=0):
+        namespace["SCALE"] = scale
+        return super().__new__(mcs, name, bases, namespace)
+
+
+class _Sub:
+    def __init_subclass__(cls, scale=0, **kwargs):
+        super().__init_subclass__(**kwargs)
+        cls.SCALE = scale
+
+
+def _read(held):
+    def _reader():
+        return held.SCALE
+
+    return _reader
+
+
+def _read_model(held):
+    def _reader():
+        return held().read()
+
+    return _reader
+
+
+def _read_inner(held, outer):
+    def _reader():
+        return held, outer
+
+    # Named as a module's function, so each closure shares one key, whatever `held` holds.
+    _reader.__qualname__ = "_reader"
+    return _reader
 
 
 _BOX = Box()
@@ -602,13 +794,19 @@ _ITEMS = ("name", "()", "_BOX", "Ns", "Box()", "_make(_copy(h))", "_make_pick(_c
 _DISTINCT_ITEMS = ("name", "Box()", "_make(_copy(h))", "_make_pick(_copy(h))")
 # The items that capture the copy: a closure's cell and a loader's class attribute.
 _CAPTURING_ITEMS = ("_make(_copy(h))", "_make_pick(_copy(h))")
+# The kinds whose values are none of the scalars a module-level capture may hold in a tuple
+# (`bool`, `int`, `float`, `str`, `bytes` and None).
+_NON_SCALAR_KINDS = ("tuple", "nested-tuple", "frozenset", "complex", "library")
 
 
 @st.composite
 def _shapes(draw: st.DrawFn) -> _Shape:
     producer = draw(st.sampled_from(sorted(set(_PRODUCERS) - set(_PART_PRODUCERS))))
     kinds = _PRODUCER_KINDS.get(
-        producer, tuple(kind for kind in _KINDS if kind not in ("absence", *_PARTIAL_KINDS))
+        producer,
+        tuple(
+            kind for kind in _KINDS if kind not in ("absence", *_PARTIAL_KINDS, *_ANNOTATION_KINDS)
+        ),
     )
     kind = draw(st.sampled_from(sorted(kinds)))
     literals = _KINDS[kind]
@@ -653,29 +851,28 @@ def _shapes(draw: st.DrawFn) -> _Shape:
     hypothesis.assume(route != "literal" or placement not in _MAPPINGS)
     depth = draw(st.sampled_from((0, 2, 999, 1500, 4000)))
     # A closure's cell or a loader's class attribute that holds a dict copy is a capture main
-    # (90a763ee) refuses, as the head does: `captures non-scalar variable`.
+    # (90a763ee) refuses, as the head does: `captures non-scalar variable`; so is a closure's cell
+    # that holds an enum member, a copy of an enum kind's value or of an enum holder's.
+    members = kind in _ENUM_KINDS or producer == "class-enum"
     items = [
         item
         for item in (*_ITEMS, "_DEEP" if depth else "()")
-        if producer not in _UNHASHABLE_PRODUCERS or item not in _CAPTURING_ITEMS
+        if (producer not in _UNHASHABLE_PRODUCERS or item not in _CAPTURING_ITEMS)
+        and not (members and item == "_make(_copy(h))")
     ]
     item = draw(st.sampled_from(items))
-    # main (90a763ee) refuses a loader class whose `X` holds a tuple of tuples, of frozensets or
-    # of complex numbers, as a partial's arguments copied there do, once a wide container's key
-    # holds it: `captures non-scalar variable`, the same at the head (`_check_non_scalar_capture`
-    # is main's).
+    # A partial's copy is its arguments, a tuple that holds the value, so a closure's cell or a
+    # loader's class attribute that captures it holds a value other than a tuple of scalars where
+    # the value is no scalar: a capture main (90a763ee) refuses, as the head does
+    # (`_check_non_scalar_capture`, `captures non-scalar variable`).
     hypothesis.assume(
-        not (
-            producer == "partial"
-            and item == "_make_pick(_copy(h))"
-            and wide
-            and kind in ("tuple", "nested-tuple", "complex", "frozenset")
-        )
+        not (producer == "partial" and item in _CAPTURING_ITEMS and kind in _NON_SCALAR_KINDS)
     )
     # Equal copies beside equal items would be one dict key, and equal names one attribute, so
     # which holders the stage reaches would follow the values: a change of structure, which the
     # value-blind graph must see (`conftest.rewired_relations`), not a move. Every absence's copy
-    # is taken at import, before the run-time defaults, so its copies are all equal.
+    # is taken at import, before the run-time defaults, so its copies are all equal, as are those
+    # of `_EQUAL_COPY_PRODUCERS`.
     collapsing = (
         route == "setattr-name"
         or placement == "one-tuple-key"
@@ -699,7 +896,11 @@ def _shapes(draw: st.DrawFn) -> _Shape:
             moved, moved_second = values(), values() if two_keys else None
         moves.append((moved, moved_second))
     for moved, _ in [(first, second), *moves]:
-        distinct = len(set(map(_helper_key_class, moved))) == len(moved) and kind != "absence"
+        distinct = (
+            len(set(map(_helper_key_class, moved))) == len(moved)
+            and kind != "absence"
+            and producer not in _EQUAL_COPY_PRODUCERS
+        )
         hypothesis.assume(distinct or not collapsing)
     return _Shape(
         producer,
@@ -729,6 +930,8 @@ class _Fingerprint:
     entries: dict[str, str]
     observations: dict[str, frozenset[str]]
     text: int
+    manifest: dict[str, str]
+    warnings: list[str]
 
 
 def _helper_fingerprint(
@@ -745,8 +948,8 @@ def _helper_fingerprint(
     share a name and a line; the exact graph's; whether the orbit check found a symmetry; how many
     values its form builders visited; how many characters `json.dumps` wrote, which every text of
     a form takes, whoever writes it; the manifest's `values:` entries; each eligible key's
-    observations; and the length of the text the walk writes for the partial that binds the
-    container."""
+    observations; the length of the text the walk writes for the partial that binds the
+    container; the manifest; and each warning the fingerprint logged."""
     project = route.path.parent
     (project / "order.py").write_text(shape.order(values))
     monkeypatch.delitem(sys.modules, "order", raising=False)
@@ -765,14 +968,16 @@ def _helper_fingerprint(
     pins = dict[int, int]()
     for place, (holder, value) in enumerate(zip(module._HS, values, strict=True)):
         pins[id(holder)] = place
-        # A `held` reader's holder is the name it reads in its load of `held`, and a loader's the
-        # base its class reads `X` from.
+        # A `held` reader's holder is the name it reads in its load of `held`, a loader's the
+        # base its class reads `X` from, and a class producer's the owner its reader captures.
         for name in ("Holder", "HOLDER"):
             owner = getattr(holder, "__globals__", {}).get(name)
             if owner is not None:
                 pins[id(owner)] = place
         if shape.producer == "loader":
             pins[id(type(holder).__bases__[0])] = place
+        if shape.producer in _CLASS_PRODUCERS:
+            pins[id(holder.__closure__[0].cell_contents)] = place
         if value == "present":
             holder.__defaults__ = (2,)
         if shape.runtime:
@@ -791,10 +996,11 @@ def _helper_fingerprint(
     visits = mocker.spy(fingerprint._FormBuilder, "enter")
     written = mocker.spy(json, "dumps")
     rendered = mocker.spy(fingerprint._RelationRendering, "render")
+    warned = mocker.spy(fingerprint._logger, "warning")
     try:
         manifest = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
     finally:
-        for mock in (patched, orbits, visits, written, rendered):
+        for mock in (patched, orbits, visits, written, rendered, warned):
             mocker.stop(mock)
     recorder.finish()
     assert not recorder.misses, f"Relation graph checks found: {recorder.misses[:5]}"
@@ -815,6 +1021,11 @@ def _helper_fingerprint(
         {key: value for key, value in manifest.items() if key.startswith("values:")},
         observations,
         text,
+        manifest,
+        [
+            logging.makeLogRecord({"msg": call.args[0], "args": call.args[1:]}).getMessage()
+            for call in warned.call_args_list
+        ],
     )
 
 
@@ -828,17 +1039,33 @@ def _helper_value(module: types.ModuleType, literal: str) -> object:
     return eval(literal, vars(module))  # noqa: S307 - a literal of `_KINDS`
 
 
+def _helper_assert_body_fallback(found: _Fingerprint) -> None:
+    """P5 for one fingerprint: no value-blind graph, and exactly one warning of a relation digest
+    that refused, the class-body fallback's, which names the key of each `values:` entry."""
+    assert not found.blind, "P5: a class-body fallback drew a value-blind graph"
+    refused = [message for message in found.warnings if _REFUSED in message]
+    assert len(refused) == 1, f"P5: {len(refused)} refused relation digests: {found.warnings}"
+    assert _BODY_FALLBACK in refused[0], f"P5: another refusal: {refused[0]}"
+    assert found.entries, "P5: the holders' shared key wrote no values: entry"
+    for entry in found.entries:
+        assert f"'{entry}'" in refused[0], f"P5: the warning names no {entry}: {refused[0]}"
+
+
 def _helper_moves_keep_the_value_blind_graph(
     root: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     mocker: pytest_mock.MockerFixture,
     shape: _Shape,
 ) -> None:
-    """P1 to P4 of the module docstring, for one shape and each of its moves."""
+    """P1 to P4 of the module docstring, for one shape and each of its moves, with P5 in place of
+    P1 and P2 where the shape's holders take the class-body fallback."""
     monkeypatch.syspath_prepend(str(root))
     route = source_races.Route(root, "pipeline", "project")
+    body_fallback = shape.producer in _BODY_FALLBACK_PRODUCERS
     before = _helper_fingerprint(route, monkeypatch, mocker, shape, shape.values, shape.second)
-    assert before.blind, "A stage with a shared eligible key builds a value-blind graph"
+    assert before.blind or body_fallback, (
+        "A stage with a shared eligible key builds a value-blind graph"
+    )
     again = _helper_fingerprint(route, monkeypatch, mocker, shape, shape.values, shape.second)
     assert (again.blind, again.exact) == (before.blind, before.exact), "P4: warm differs from cold"
     visits = 64 * shape.parts() + 4096
@@ -850,8 +1077,16 @@ def _helper_moves_keep_the_value_blind_graph(
     for result in (before, again):
         assert result.visits <= visits, f"P3: {result.visits} values visited, bound {visits}"
         assert result.written <= characters, f"P3: {result.written} characters, bound {characters}"
+        if body_fallback:
+            _helper_assert_body_fallback(result)
     for moved, moved_second in shape.moves:
         after = _helper_fingerprint(route, monkeypatch, mocker, shape, moved, moved_second)
+        assert after.visits <= visits, f"P3: {after.visits} values visited, bound {visits}"
+        assert after.written <= characters, f"P3: {after.written} characters, bound {characters}"
+        if body_fallback:
+            _helper_assert_body_fallback(after)
+            assert after.manifest != before.manifest, f"P5: {moved} left the manifest as it was"
+            continue
         # The manifest's `values:` entry records each eligible key's observations, so a move that
         # changes them, as True and False moved to True and 1 does, changes the manifest whatever
         # the value-blind graph does (ruling C,
@@ -878,8 +1113,6 @@ def _helper_moves_keep_the_value_blind_graph(
             )
         if permuted and (before.fallback or after.fallback):
             assert after.exact == before.exact, f"P2: a needless fallback for {moved}"
-        assert after.visits <= visits, f"P3: {after.visits} values visited, bound {visits}"
-        assert after.written <= characters, f"P3: {after.written} characters, bound {characters}"
 
 
 _PLAIN = _Shape(
@@ -991,7 +1224,141 @@ def test_a_move_of_eligible_values_keeps_the_value_blind_graph_and_fires_no_need
     mocker: pytest_mock.MockerFixture,
     shape: _Shape,
 ) -> None:
-    """P1 to P4 of the module docstring, for one generated shape and each of its moves."""
+    """P1 to P4 of the module docstring, or P5, for one generated shape and each of its moves."""
+    _helper_moves_keep_the_value_blind_graph(same_stat_project, monkeypatch, mocker, shape)
+
+
+# One shape of each class holder, run on every run with an id of its own: a top-level unpacking
+# and an augmented assignment, a method's default in its class, a function's default in its
+# factory (a scalar, an enum member and a module global), an enum that holds its own members, a
+# decorator's argument, a metaclass's and an `__init_subclass__` keyword, and a pydantic model's
+# field default, builtin and model annotation, `Annotated` metadata and `model_config`, which the
+# mask leaves out of the value-blind graph; and a binding inside an `if`, which takes the
+# class-body fallback (P5).
+_CLASS_HOLDERS = [
+    pytest.param(
+        _helper_shape(
+            "int", ("1", "2"), ("2", "1"), producer="class-unpacking", placement="set-member"
+        ),
+        id="class-unpacking",
+    ),
+    pytest.param(
+        _helper_shape("int", ("1", "2", "3"), ("3", "1", "2"), producer="class-augmented"),
+        id="class-augmented",
+    ),
+    pytest.param(
+        _helper_shape("int", ("1", "2"), ("2", "1"), producer="class-if", placement="set-member"),
+        id="class-if-fallback",
+    ),
+    pytest.param(
+        _helper_shape(
+            "int", ("1", "2"), ("2", "1"), producer="enclosing-method", placement="set-member"
+        ),
+        id="class-method-default",
+    ),
+    pytest.param(
+        _helper_shape(
+            "int", ("1", "2"), ("2", "1"), producer="enclosing-factory", route="metadata"
+        ),
+        id="factory-default-int",
+    ),
+    pytest.param(
+        _helper_shape(
+            "intenum",
+            ("Number.ONE", "Number.TWO"),
+            ("Number.TWO", "Number.ONE"),
+            producer="enclosing-factory",
+            placement="set-member",
+        ),
+        id="factory-default-enum",
+    ),
+    pytest.param(
+        _helper_shape(
+            "int",
+            ("1", "2"),
+            ("2", "1"),
+            producer="enclosing-factory",
+            placement="set-member",
+            names=True,
+        ),
+        id="factory-default-global",
+    ),
+    pytest.param(
+        _helper_shape("int", ("1", "2"), ("2", "1"), producer="class-enum", placement="set-member"),
+        id="class-enum-members",
+    ),
+    pytest.param(
+        _helper_shape("str", ("'a'", "'b'"), ("'b'", "'a'"), producer="class-decorator"),
+        id="class-decorator",
+    ),
+    pytest.param(
+        _helper_shape(
+            "int", ("1", "2"), ("2", "1"), producer="class-metaclass", placement="set-member"
+        ),
+        id="class-metaclass",
+    ),
+    pytest.param(
+        _helper_shape(
+            "int", ("1", "2"), ("2", "1"), producer="class-init-subclass", route="metadata"
+        ),
+        id="class-init-subclass",
+    ),
+    pytest.param(
+        _helper_shape("int", ("1", "2"), ("2", "1"), producer="class-pydantic-field", item="name"),
+        id="pydantic-field-default",
+    ),
+    pytest.param(
+        _helper_shape(
+            "annotation",
+            ("int", "float"),
+            ("float", "int"),
+            producer="class-pydantic-annotation",
+            placement="set-member",
+        ),
+        id="pydantic-annotation-builtin",
+    ),
+    pytest.param(
+        _helper_shape(
+            "model-annotation",
+            ("UserA | None", "UserB | None"),
+            ("UserB | None", "UserA | None"),
+            producer="class-pydantic-model-annotation",
+            placement="set-member",
+        ),
+        id="pydantic-annotation-model",
+    ),
+    pytest.param(
+        _helper_shape(
+            "int",
+            ("0", "5"),
+            ("5", "0"),
+            producer="class-pydantic-metadata",
+            placement="set-member",
+        ),
+        id="pydantic-annotated-metadata",
+    ),
+    pytest.param(
+        _helper_shape(
+            "str",
+            ("'a'", "'b'"),
+            ("'b'", "'a'"),
+            producer="class-pydantic-config",
+            placement="dict-value",
+        ),
+        id="pydantic-config",
+    ),
+]
+
+
+@pytest.mark.parametrize("shape", _CLASS_HOLDERS)
+def test_a_move_of_eligible_values_in_a_class_holder_keeps_the_value_blind_graph_or_falls_back(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+    shape: _Shape,
+) -> None:
+    """P1 to P4 of the module docstring, or P5 for a class-body fallback, for one class holder's
+    shape and its move."""
     _helper_moves_keep_the_value_blind_graph(same_stat_project, monkeypatch, mocker, shape)
 
 
@@ -1049,7 +1416,7 @@ def test_equal_observations_write_no_values_entry_and_take_no_fallback(
 ) -> None:
     """Holders that all observe one value under their shared key, in every generated shape, leave
     the key ineligible: the stage writes no `values:` entry, draws no value-blind graph and takes
-    no fallback, as a stage with no shared key would."""
+    no fallback, the class-body one included, as a stage with no shared key would."""
     equal = dataclasses.replace(
         shape,
         values=(shape.values[0],) * len(shape.values),
@@ -1061,6 +1428,8 @@ def test_equal_observations_write_no_values_entry_and_take_no_fallback(
     found = _helper_fingerprint(route, monkeypatch, mocker, equal, equal.values, equal.second)
     assert not found.entries, f"Equal observations wrote {sorted(found.entries)}"
     assert not (found.blind or found.fallback), "Equal observations drew a value-blind graph"
+    refused = [message for message in found.warnings if _REFUSED in message]
+    assert not refused, f"Equal observations refused the relation digest: {refused}"
 
 
 # A copy of a part of an observation of each kind: a field of `cache_parameters()`, a field of a
@@ -1094,14 +1463,16 @@ def test_copies_of_a_part_of_an_observation_are_a_named_limit(
         _helper_moves_keep_the_value_blind_graph(same_stat_project, monkeypatch, mocker, shape)
 
 
-# Each producer through `metadata`, and the `default` producer through each other route but
-# `setattr-name`, each with the first kind the producer takes, or a string where the route needs
-# one. No producer takes a library function first, and most write one in an `ext:` entry, which
-# no other kind gives, so each producer that takes one also does so through `metadata`.
+# Each producer through `metadata`, but those whose holders take the class-body fallback, and the
+# `default` producer through each other route but `setattr-name`, each with the first kind the
+# producer takes, or a string where the route needs one. No producer takes a library function
+# first, and most write one in an `ext:` entry, which no other kind gives, so each producer that
+# takes one also does so through `metadata`.
+_BLIND_PRODUCERS = [producer for producer in _PRODUCERS if producer not in _BODY_FALLBACK_PRODUCERS]
 _BUILDS = [
     *(
         (producer, "metadata", _PRODUCER_KINDS.get(producer, ("int",))[0])
-        for producer in _PRODUCERS
+        for producer in _BLIND_PRODUCERS
     ),
     *(
         ("default", way, "str" if way in _STRING_ROUTES else _PRODUCER_KINDS["default"][0])
@@ -1110,7 +1481,7 @@ _BUILDS = [
     ),
     *(
         (producer, "metadata", "library")
-        for producer in _PRODUCERS
+        for producer in _BLIND_PRODUCERS
         if "library" in _PRODUCER_KINDS.get(producer, ())
     ),
 ]
@@ -1138,3 +1509,24 @@ def test_each_producer_and_route_builds_a_value_blind_graph(
     )
     found = _helper_fingerprint(route, monkeypatch, mocker, shape, values, None)
     assert found.blind, f"{producer} through {way} builds no value-blind graph"
+
+
+@pytest.mark.parametrize("producer", _BODY_FALLBACK_PRODUCERS)
+def test_each_class_body_binding_outside_a_top_level_assignment_takes_the_fallback(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+    producer: str,
+) -> None:
+    """Each producer whose class binds its value inside a block or as a target gives its holders
+    a shared eligible key and takes the class-body fallback (P5), so every such statement kind is
+    checked on every run, as a sample draws few of them."""
+    monkeypatch.syspath_prepend(str(same_stat_project))
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    values = _KINDS["int"][:2]
+    shape = _helper_shape(
+        "int", values, values[::-1], producer=producer, route="metadata", placement="dict-value"
+    )
+    _helper_assert_body_fallback(
+        _helper_fingerprint(route, monkeypatch, mocker, shape, values, None)
+    )

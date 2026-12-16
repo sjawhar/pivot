@@ -148,6 +148,103 @@ _JOINT_ROWS = {
     "second-key-eligible": {1: ("_leaf", "3"), 2: ("1", "4")},
     "second-key-code-only": {1: ("_leaf", "_leaf"), 2: ("1", "Pair")},
 }
+# Two pydantic models `M` in a set with alike bodies, each read through a closure told apart only
+# by a `tag` no walk reads; pydantic writes each base's config into its model's `model_config`.
+_BASED_PIPELINE = """import functools
+
+import pydantic
+
+from pivot import Pipeline, stage
+
+
+class Base1(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(frozen=True)
+
+
+class Base2(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(frozen=False)
+
+
+def make(cls):
+    def _helper():
+        return cls().show()
+
+    _helper.__qualname__ = "_helper"
+    return _helper
+
+
+class M(Base{left}):
+    x: int = 0
+
+    def show(self):
+        return self.model_config.get("frozen")
+
+
+_LEFT = make(M)
+_LEFT.tag = "left"
+
+
+class M(Base{right}):
+    x: int = 0
+
+    def show(self):
+        return self.model_config.get("frozen")
+
+
+_RIGHT = make(M)
+_RIGHT.tag = "right"
+del M
+
+
+def collect(fs):
+    return sorted((f.tag, f()) for f in fs)
+
+
+_BOUND = functools.partial(collect, frozenset((_LEFT, _RIGHT)))
+"""
+# Two classes `C` in a set, each read through a closure told apart only by a `tag` no walk reads.
+# In a class body `f_locals` is the namespace itself, so `_set` binds `SCALE` in its caller's.
+_FRAME_PIPELINE = """import functools
+import sys
+
+from pivot import Pipeline, stage
+
+
+def _set(name, value):
+    sys._getframe(1).f_locals[name] = value
+
+
+def make(cls):
+    def _helper():
+        return cls.SCALE
+
+    _helper.__qualname__ = "_helper"
+    return _helper
+
+
+class C:
+    _set("SCALE", {left})
+
+
+_LEFT = make(C)
+_LEFT.tag = "left"
+
+
+class C:
+    _set("SCALE", {right})
+
+
+_RIGHT = make(C)
+_RIGHT.tag = "right"
+del C
+
+
+def collect(fs):
+    return sorted((f.tag, f()) for f in fs)
+
+
+_BOUND = functools.partial(collect, frozenset((_LEFT, _RIGHT)))
+"""
 _SWAP = ((1, 2), (2, 1))
 _LIMIT = "Named limit placed on BET-1969: the swap leaves the stage cached with the old output"
 
@@ -178,6 +275,14 @@ def _helper_joint_project(
     `values` names, and the second (tag `right`) the row the second names."""
     left, right = (rows[value] for value in values)
     pipeline = _JOINT_PIPELINE.format(left=left, right=right)
+    return {"pipeline.py": pipeline + _STAGE_TAIL.format(output="_BOUND()")}
+
+
+def _helper_classes_project(pipeline: str, values: tuple[int, int]) -> dict[str, str]:
+    """A one-file project whose `pipeline` builds its first class (tag `left`) from the first of
+    `values` and its second (tag `right`) from the second."""
+    left, right = values
+    pipeline = pipeline.format(left=left, right=right)
     return {"pipeline.py": pipeline + _STAGE_TAIL.format(output="_BOUND()")}
 
 
@@ -361,5 +466,52 @@ def test_a_value_swapped_together_with_a_second_keys_values_reruns_the_stage(
         (2, 1): "[('left', 1), ('right', '_leaf')]",
     }
     project = functools.partial(_helper_joint_project, rows)
+    cached, forced = _helper_cached_and_forced(tmp_path, project, _SWAP, outputs)
+    assert cached == forced, "The swap must rerun the stage: the cached output is the old one"
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_LIMIT)
+def test_a_swap_of_the_bases_of_two_pydantic_models_reruns_the_stage(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Two pydantic models `M` in a set with alike bodies, each read through a closure told apart
+    only by a tag no walk reads, name the bases `Base1` and `Base2`, whose configs pydantic writes
+    into each model's `model_config`; a source edit swaps the bases. Each base is state Pivot
+    reads, the walk's edge from `M` to the base, whose code holds its config, so it tells the
+    holders apart in the value-blind graph, and after the swap the model naming `Base1` still
+    holds `Base1`'s config: only which unread tag goes with that pair changed. A named limit
+    placed on BET-1969 (dispatch://BET-2642/comment/2680e558-28a5-4b42-b70a-87e5bfc8a389), the
+    class of dispatch://BET-1969/comment/80f37248-bcc2-4574-8018-9075c07f6dad, where
+    `pivot repro` keeps the old output while `pivot repro --force` writes the new one, so the
+    last assertion fails until BET-1969 sees the read."""
+    outputs = {
+        (1, 2): "[('left', True), ('right', False)]",
+        (2, 1): "[('left', False), ('right', True)]",
+    }
+    project = functools.partial(_helper_classes_project, _BASED_PIPELINE)
+    cached, forced = _helper_cached_and_forced(tmp_path, project, _SWAP, outputs)
+    assert cached == forced, "The swap must rerun the stage: the cached output is the old one"
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="Named limit for spec v18: the swap leaves the stage cached with the old output",
+)
+def test_a_swap_of_values_written_through_the_callers_frame_reruns_the_stage(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Two classes `C` in a set, each read through a closure told apart only by a tag no walk
+    reads, bind `SCALE` by calling `_set("SCALE", v)` in their bodies with their own literals,
+    where `_set` is a module-level function that writes its caller's frame; a source edit swaps
+    the literals. The mask cannot see that write, and the callee is neither a name the class body
+    binds nor `vars`, `locals`, `exec` or `eval`, so no class-body fallback runs: each literal
+    stays in its class's code and tells the holders apart, and the swap changes only which unread
+    tag goes with each value. A named limit for spec v18
+    (dispatch://BET-2642/comment/08b54dba-0123-49e6-816e-ea5e83645e76), where `pivot repro` keeps
+    the old output while `pivot repro --force` writes the new one, so the last assertion fails
+    while Pivot does not see the write."""
+    outputs = {(1, 2): "[('left', 1), ('right', 2)]", (2, 1): "[('left', 2), ('right', 1)]"}
+    project = functools.partial(_helper_classes_project, _FRAME_PIPELINE)
     cached, forced = _helper_cached_and_forced(tmp_path, project, _SWAP, outputs)
     assert cached == forced, "The swap must rerun the stage: the cached output is the old one"

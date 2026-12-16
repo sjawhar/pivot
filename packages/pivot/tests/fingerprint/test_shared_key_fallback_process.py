@@ -3,13 +3,13 @@ from __future__ import annotations
 import functools
 import gc
 import importlib
+import itertools
 import json
 import logging
 import os
 import pathlib
 import subprocess
 import sys
-import traceback
 import types
 import typing
 import weakref
@@ -1159,11 +1159,14 @@ def test_a_class_or_function_default_swapped_with_a_value_reruns_the_stage(
     assert manifests[0] != manifests[1] or fallbacks, "A source swap of the values must rerun"
 
 
-# Two class holders `C`, which closures made by `make` read as `cls.SCALE`, told apart only by a
-# tag on each closure that no walk reads; `{left}` and `{right}` define each `C`, with what
-# follows it. Neither class stays bound to the module's name, which would tell them apart.
+# Two holders of one key in `{container}`, which closures made by `make` reach from the object
+# `{holder}` names, told apart only by a tag on each closure that no walk reads; `{left}` and
+# `{right}` define each holder, with what follows it, and `{inner}` and `{read}` are how `make`
+# reaches its value. Neither holder stays bound to the module's name, which would tell them apart.
 _CLASS_BODY_TEMPLATE = """import contextlib
+import enum
 import functools
+import sys
 
 from pivot import Pipeline, stage
 
@@ -1176,29 +1179,50 @@ def setscale(value):
     return decorate
 
 
+def renew(value):
+    def decorate(cls):
+        namespace = {{"SCALE": value, "__module__": cls.__module__}}
+        namespace["__qualname__"] = cls.__qualname__
+        return type(cls.__name__, (cls,), namespace)
+
+    return decorate
+
+
 class Meta(type):
     def __new__(mcs, name, bases, namespace, scale=0):
         namespace["SCALE"] = scale
         return super().__new__(mcs, name, bases, namespace)
 
 
-def make(cls):
+class Sub:
+    def __init_subclass__(cls, scale=0, **kwargs):
+        super().__init_subclass__(**kwargs)
+        cls.SCALE = scale
+
+
+class Base:
+    pass
+
+
+def make(held):
+    inner = {inner}
+
     def _helper():
-        return cls.SCALE
+        return {read}
 
     _helper.__qualname__ = "_helper"
     return _helper
 
 
 {left}
-_LEFT = make(C)
+_LEFT = make({holder})
 _LEFT.tag = "left"
 
 
 {right}
-_RIGHT = make(C)
+_RIGHT = make({holder})
 _RIGHT.tag = "right"
-del C
+del {holder}
 
 
 def _helper_collect(helpers):
@@ -1216,100 +1240,465 @@ def result() -> str:
 with Pipeline("probe") as pipeline:
     result()
 """
-# Each place a class body binds `SCALE` from an expression, which the value-blind mask replaces.
-_CLASS_BODY_BINDINGS = {
-    "top-level": "class C:\n    SCALE = {v}\n",
-    "annotated": "class C:\n    SCALE: int = {v}\n",
-    "augmented": "class C:\n    SCALE = 0\n    SCALE += {v}\n",
-    "unpacking": "class C:\n    SCALE, OTHER = {v}, 0\n",
-    "if": "class C:\n    if True:\n        SCALE = {v}\n",
-    "try": "class C:\n    try:\n        SCALE = {v}\n    except Exception:\n        pass\n",
-    "with": "class C:\n    with contextlib.nullcontext():\n        SCALE = {v}\n",
-    "with-as": "class C:\n    with contextlib.nullcontext({v}) as SCALE:\n        pass\n",
-    "for": "class C:\n    for _ in (0,):\n        SCALE = {v}\n",
-    "for-target": "class C:\n    for SCALE in ({v},):\n        pass\n",
-    "while": "class C:\n    while True:\n        SCALE = {v}\n        break\n",
-    "match-case": "class C:\n    match 0:\n        case _:\n            SCALE = {v}\n",
-    "match-capture": "class C:\n    match {v}:\n        case SCALE:\n            pass\n",
-    "assignment-expression": "class C:\n    (SCALE := {v})\n",
-}
-# Each write of `SCALE` the mask cannot replace, with the refusal its warning names: no binding
-# of it in the body, or a replaced expression that names something else the body binds, whose
-# code stays whole.
-_UNBOUND_SCALE = "Class 'C' writes 'SCALE' outside a binding in its body"
-_CLASS_BODY_ESCAPES = {
-    "vars": ("class C:\n    vars()['SCALE'] = {v}\n", _UNBOUND_SCALE),
-    "exec": ("class C:\n    exec('SCALE = {v}')\n", _UNBOUND_SCALE),
-    "decorator": ("@setscale({v})\nclass C:\n    pass\n", _UNBOUND_SCALE),
-    "metaclass": ("class C(metaclass=Meta, scale={v}):\n    pass\n", _UNBOUND_SCALE),
-    "nested-namespace": (
-        "class C:\n    def _init(namespace):\n        namespace['SCALE'] = {v}\n\n    _init(vars())\n",
-        _UNBOUND_SCALE,
+# How `make` reaches the holders' values from the object it is given, by reader: the attribute
+# `SCALE` of a class; that of a class inside `Outer` or of the class `factory` makes, with
+# `Outer` or `factory` reached too; or the default of the method `read` of a class `K`. Each
+# with the name of that object and the shared key its holders write.
+_CLASS_READERS = {
+    "class": ("C", "held", "inner.SCALE", "values:const:pipeline.C.SCALE"),
+    "outer": ("Outer", "held.C", "(inner.SCALE, held.NAME)", "values:const:pipeline.Outer.C.SCALE"),
+    "factory": (
+        "factory",
+        "held()",
+        "(inner.SCALE, held.__name__)",
+        "values:const:pipeline.factory.<locals>.C.SCALE",
     ),
+    "method": ("K", "held", "(inner.read(None), inner.NAME)", "values:default:pipeline.K.read.x"),
+}
+# Each place the value-blind mask replaces what writes the value, with the reader that reaches
+# it: the value of a top-level assignment in the class body, of any form; a decorator's
+# arguments, also over a body binding or a bare annotation; a class keyword, which a metaclass
+# or `__init_subclass__` writes; an enum's member, whose class the value reaches; and the code
+# of an enclosing class or function, which holds the holder's.
+_CLASS_BODY_BINDINGS = {
+    "top-level": ("class", "class C:\n    SCALE = {v}\n"),
+    "annotated": ("class", "class C:\n    SCALE: int = {v}\n"),
+    "unpacking": ("class", "class C:\n    SCALE, OTHER = {v}, 0\n"),
+    "chained": ("class", "class C:\n    OTHER = SCALE = {v}\n"),
+    "augmented": ("class", "class C:\n    SCALE = 0\n    SCALE += {v}\n"),
+    "decorator": ("class", "@setscale({v})\nclass C:\n    pass\n"),
+    "metaclass": ("class", "class C(metaclass=Meta, scale={v}):\n    pass\n"),
+    "init-subclass": ("class", "class C(Sub, scale={v}):\n    pass\n"),
+    "renew-subclass": ("class", "@renew({v})\nclass C:\n    SCALE = 0\n"),
+    "decorator-override": ("class", "@setscale({v})\nclass C:\n    SCALE = 0\n"),
+    "metaclass-override": ("class", "class C(metaclass=Meta, scale={v}):\n    SCALE = 0\n"),
+    "annotation-decorator": ("class", "@setscale({v})\nclass C:\n    SCALE: int\n"),
+    "enum-members": ("class", "class C(enum.Enum):\n    SCALE = {v}\n    OTHER = 9\n"),
+    "method-default": (
+        "method",
+        "class K:\n    NAME = 'x'\n\n    def read(self, x={v}):\n        return x\n",
+    ),
+    "outer-class": ("outer", "class Outer:\n    NAME = 'x'\n\n    class C:\n        SCALE = {v}\n"),
+    "factory-class": (
+        "factory",
+        "def factory():\n    class C:\n        SCALE = {v}\n\n    return C\n",
+    ),
+}
+_SYMMETRIC_FALLBACK = "no state Pivot reads tells"
+# Each class body that writes `SCALE` where the mask leaves the source that moves it whole, with
+# the reason its warning names: a binding of `SCALE` in a block or as a target, where control
+# flow can choose the value; a call that can write the namespace; or a replaced value that reads
+# a function the body defines.
+_BOUND_IN_A_BLOCK = "Class 'C' binds 'SCALE' outside a top-level assignment in its body"
+_WRITTEN_BY_A_CALL = "Class 'C' can write 'SCALE' through a call in its body"
+_CLASS_BODY_ESCAPES = {
+    "if": ("class C:\n    if True:\n        SCALE = {v}\n", _BOUND_IN_A_BLOCK),
+    "try": (
+        "class C:\n    try:\n        SCALE = {v}\n    except Exception:\n        pass\n",
+        _BOUND_IN_A_BLOCK,
+    ),
+    "with": (
+        "class C:\n    with contextlib.nullcontext():\n        SCALE = {v}\n",
+        _BOUND_IN_A_BLOCK,
+    ),
+    "with-as": (
+        "class C:\n    with contextlib.nullcontext({v}) as SCALE:\n        pass\n",
+        _BOUND_IN_A_BLOCK,
+    ),
+    "for": ("class C:\n    for _ in (0,):\n        SCALE = {v}\n", _BOUND_IN_A_BLOCK),
+    "for-target": ("class C:\n    for SCALE in ({v},):\n        pass\n", _BOUND_IN_A_BLOCK),
+    "while": ("class C:\n    while True:\n        SCALE = {v}\n        break\n", _BOUND_IN_A_BLOCK),
+    "match-case": (
+        "class C:\n    match 0:\n        case _:\n            SCALE = {v}\n",
+        _BOUND_IN_A_BLOCK,
+    ),
+    "match-capture": (
+        "class C:\n    match {v}:\n        case SCALE:\n            pass\n",
+        _BOUND_IN_A_BLOCK,
+    ),
+    "assignment-expression": ("class C:\n    (SCALE := {v})\n", _BOUND_IN_A_BLOCK),
+    "vars": ("class C:\n    vars()['SCALE'] = {v}\n", _WRITTEN_BY_A_CALL),
+    "exec": ("class C:\n    exec('SCALE = {v}')\n", _WRITTEN_BY_A_CALL),
+    "nested-namespace": (
+        "class C:\n    def _init(namespace):\n        namespace['SCALE'] = {v}\n\n"
+        + "    _init(vars())\n",
+        _WRITTEN_BY_A_CALL,
+    ),
+    "nested-frame": (
+        "class C:\n    def _init():\n        sys._getframe(1).f_locals['SCALE'] = {v}\n\n"
+        + "    _init()\n",
+        _WRITTEN_BY_A_CALL,
+    ),
+    "vars-override": ("class C:\n    SCALE = 0\n    vars()['SCALE'] = {v}\n", _WRITTEN_BY_A_CALL),
+    "exec-override": ("class C:\n    SCALE = 0\n    exec('SCALE = {v}')\n", _WRITTEN_BY_A_CALL),
+    "annotation-vars": (
+        "class C:\n    SCALE: int\n    vars()['SCALE'] = {v}\n",
+        _WRITTEN_BY_A_CALL,
+    ),
+    "annotation-exec": ("class C:\n    SCALE: int\n    exec('SCALE = {v}')\n", _WRITTEN_BY_A_CALL),
     "nested-call": (
         "class C:\n    def _make():\n        return {v}\n\n    SCALE = _make()\n",
         "Class 'C' computes 'SCALE' from '_make' of its body",
     ),
+    "unpacking-nested-call": (
+        "class C:\n    def _m():\n        return 0\n\n    SCALE, OTHER = {v}, _m()\n",
+        "Class 'C' computes 'SCALE' from '_m' of its body",
+    ),
 }
+# Each class whose body the class-body rule does not refuse: `SCALE` set after the class
+# statement, which the body does not bind, also with a base; and a replaced value whose
+# comprehension variable or lambda parameter shadows a name the body binds. `{told}` is where an
+# extra method tells the right holder apart.
+_CLASS_BODY_UNREFUSED = {
+    "assigned-after": "class C:\n{told}    pass\n\n\nC.SCALE = {v}\n",
+    "assigned-after-with-base": "class C(Base):\n{told}    pass\n\n\nC.SCALE = {v}\n",
+    "comprehension-shadow": "class C:\n{told}    i = 0\n    SCALE = [i for i in ({v},)][0]\n",
+    "lambda-parameter-shadow": "class C:\n{told}    x = 0\n    SCALE = (lambda x: x)({v})\n",
+}
+_TOLD_APART = "    def extra(self):\n        return 0\n\n"
+# The names of the closures whose holders' code digests are hashed before each fingerprint, the
+# closures' own where they are the holders: none, so the walk parses the holders, or both, so it
+# reads their digests from its cache.
+_CLASS_HOLDER_HASHES = [
+    pytest.param((), id="walk_parses"),
+    pytest.param(("_LEFT", "_RIGHT"), id="walk_cached"),
+]
+# The pairs of fingerprints, by their places in `_helper_class_runs`, whose manifests are equal:
+# a source's fresh and cache-enabled ones where no fallback is taken, so only the swap changes
+# the manifest, and none where each fingerprint draws a label of its own.
+_EACH_SOURCE_AGREES = frozenset({(0, 1), (2, 3)})
+_NONE_AGREE = frozenset[tuple[int, int]]()
 
 
-@pytest.mark.parametrize("cached", [False, True], ids=["walk_parses", "walk_cached"])
+def _helper_class_holders(
+    route: source_races.Route,
+    monkeypatch: pytest.MonkeyPatch,
+    case: tuple[str, str],
+    container: str,
+    told: str,
+    hashed: tuple[str, ...],
+    values: tuple[str, str],
+) -> api.RegistryStageInfo:
+    """The stage of `_CLASS_BODY_TEMPLATE` in `container`, whose two holders take the reader and
+    the form of `case`, the left holder's with the first of `values` and the right's with the
+    second and `told`, after the code digest of each object that the closures `hashed` names
+    hold is hashed."""
+    reader, form = case
+    holder, inner, read, _ = _CLASS_READERS[reader]
+    left, right = values
+    route.write(
+        _CLASS_BODY_TEMPLATE.format(
+            holder=holder,
+            inner=inner,
+            read=read,
+            left=form.format(v=left, told=""),
+            right=form.format(v=right, told=told),
+            container=container,
+        ).encode()
+    )
+    module = route.load(monkeypatch)
+    for name in hashed:
+        for cell in getattr(module, name).__closure__:
+            fingerprint.hash_function_ast(cell.cell_contents)
+    return typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
+
+
+def _helper_fingerprint_twice(
+    info: api.RegistryStageInfo, caplog: pytest.LogCaptureFixture, phrase: str, key: str
+) -> tuple[list[tuple[int, int]], list[dict[str, str]]]:
+    """For a fresh and then a cache-enabled fingerprint of the stage: its fallback warnings and
+    those of them that name the stage, `phrase` and the shared key `key`
+    (`_helper_refused_fallbacks`), and its manifest, which must hold `key`."""
+    warnings = list[tuple[int, int]]()
+    manifests = list[dict[str, str]]()
+    for cache in (False, True):
+        manifest = api.stage_fingerprint("probe/result", info, use_manifest_cache=cache).manifest
+        assert key in manifest, "Both holders must have eligible observations"
+        warnings.append(_helper_refused_fallbacks(caplog, phrase, key))
+        manifests.append(manifest)
+    return warnings, manifests
+
+
+def _helper_class_runs(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    case: tuple[str, str],
+    container: str,
+    told: str,
+    hashed: tuple[str, ...],
+    phrase: str,
+) -> tuple[list[str], list[tuple[int, int]], list[dict[str, str]]]:
+    """Before and after a source edit that swaps the values 1 and 2 of `_helper_class_holders`'
+    holders: the stage's output, and `_helper_fingerprint_twice` with `phrase` and the reader's
+    shared key for each source."""
+    caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    key = _CLASS_READERS[case[0]][3]
+    outputs = list[str]()
+    warnings = list[tuple[int, int]]()
+    manifests = list[dict[str, str]]()
+    for values in (("1", "2"), ("2", "1")):
+        info = _helper_class_holders(route, monkeypatch, case, container, told, hashed, values)
+        outputs.append(info["func"]())
+        fingerprinted = _helper_fingerprint_twice(info, caplog, phrase, key)
+        warnings.extend(fingerprinted[0])
+        manifests.extend(fingerprinted[1])
+    return outputs, warnings, manifests
+
+
+def _helper_equal_pairs(manifests: list[dict[str, str]]) -> set[tuple[int, int]]:
+    """The pairs of places, the lower first, of the equal manifests in `manifests`."""
+    return {
+        (first, second)
+        for (first, left), (second, right) in itertools.combinations(enumerate(manifests), 2)
+        if left == right
+    }
+
+
+@pytest.mark.parametrize("hashed", _CLASS_HOLDER_HASHES)
 @pytest.mark.parametrize(
-    ("form", "container", "fallbacks", "refusal"),
+    ("case", "container", "fallbacks", "equal"),
     [
-        *(
-            pytest.param(form, container, fallbacks, None, id=f"{name}-{container}")
-            for name, form in _CLASS_BODY_BINDINGS.items()
-            for container, fallbacks in (("frozenset", 1), ("tuple", 0))
-        ),
-        *(
-            pytest.param(form, container, 1, refusal, id=f"{name}-{container}")
-            for name, (form, refusal) in _CLASS_BODY_ESCAPES.items()
-            for container in ("frozenset", "tuple")
-        ),
+        pytest.param(case, container, fallbacks, equal, id=f"{name}-{container}")
+        for name, case in _CLASS_BODY_BINDINGS.items()
+        for container, fallbacks, equal in (
+            ("frozenset", 1, _NONE_AGREE),
+            ("tuple", 0, _EACH_SOURCE_AGREES),
+        )
     ],
 )
 def test_a_class_attribute_swapped_between_class_holders_reruns_the_stage(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
-    form: str,
+    case: tuple[str, str],
     container: str,
     fallbacks: int,
-    refusal: str | None,
-    cached: bool,
+    equal: frozenset[tuple[int, int]],
+    hashed: tuple[str, ...],
 ) -> None:
-    """Two class holders write `SCALE` with one statement form, and a source edit swaps the
-    values. The value-blind graph writes each holder's code with the expression that binds
-    `SCALE` replaced, wherever the body binds it, and its identity form with that masked code, so
-    the set's holders take the fallback and the tuple's manifest changes. Where the body writes
-    `SCALE` with no binding the mask replaces, or binds it from something else the body binds,
-    the stage takes the fallback in either container, with a warning that names the stage, the
-    class, the attribute and the key. Each fingerprint runs either where the walk parses the
-    classes or, once their digests are hashed, where it reads them from its cache."""
+    """Two holders write the value from source that the value-blind graph writes masked: a
+    top-level assignment of `SCALE` in a class body, of any form; a decorator's arguments, also
+    over a body binding or a bare annotation; a class keyword that a metaclass or
+    `__init_subclass__` writes; a decorator that returns a subclass of the same qualified name;
+    an enum member; a method default, or a class body, inside an enclosing class or a factory
+    function, whose code holds the holder's. A source edit swaps the values. In a set, each
+    fingerprint, the fresh and the cache-enabled one of each source, takes the symmetric
+    fallback with one warning that names the stage and the shared key, so the swap reruns; in a
+    tuple, whose positions tell the holders apart, the swap changes the manifest with no warning
+    and a cache-enabled fingerprint equals the fresh one. Each fingerprint runs either where the
+    walk parses the holders or, once their digests are hashed, where it reads them from its
+    cache."""
+    outputs, warnings, manifests = _helper_class_runs(
+        same_stat_project, monkeypatch, caplog, case, container, "", hashed, _SYMMETRIC_FALLBACK
+    )
+    assert outputs[0] != outputs[1], f"The swap must change the stage's output: {outputs}"
+    assert warnings == [(fallbacks, fallbacks)] * 4, (
+        f"Fallback warnings, and those of the symmetry under the key, by fingerprint: {warnings}"
+    )
+    agree = _helper_equal_pairs(manifests)
+    assert agree == equal, f"Fingerprints, by place, whose manifests agree: {agree}"
+
+
+@pytest.mark.parametrize("hashed", _CLASS_HOLDER_HASHES)
+@pytest.mark.parametrize(
+    ("case", "container", "refusal"),
+    [
+        pytest.param(("class", form), container, refusal, id=f"{name}-{container}")
+        for name, (form, refusal) in _CLASS_BODY_ESCAPES.items()
+        for container in ("frozenset", "tuple")
+    ],
+)
+def test_a_class_attribute_that_escapes_the_mask_takes_the_fallback_on_every_fingerprint(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    case: tuple[str, str],
+    container: str,
+    refusal: str,
+    hashed: tuple[str, ...],
+) -> None:
+    """Two class holders write `SCALE` where the mask leaves the source that moves the value
+    whole: a binding in an `if`, `try`, `with`, `for`, `while` or `match` block, or as a `with
+    ... as`, `for` or `case` target or an assignment expression, where control flow can choose
+    the value; a call that can write the namespace (`vars()`, `exec`, a function the body defines
+    and calls), also after `SCALE = 0` or a bare annotation; or a replaced value that reads a
+    function the body defines, which the warning names with the attribute observed, also as an
+    unpacking target. In a set or a tuple, each fingerprint, the fresh and the cache-enabled one
+    of each source, before and after a source edit that swaps the values, takes the fallback and
+    draws a label of its own, with one warning that names the stage, the class, the attribute,
+    the reason and the shared key, so an unchanged stage and the swap both rerun. Each
+    fingerprint runs either where the walk parses the classes or, once their digests are hashed,
+    where it reads them from its cache."""
+    outputs, warnings, manifests = _helper_class_runs(
+        same_stat_project, monkeypatch, caplog, case, container, "", hashed, refusal
+    )
+    assert outputs[0] != outputs[1], f"The swap must change the stage's output: {outputs}"
+    assert warnings == [(1, 1)] * 4, (
+        f"Fallback warnings, and those naming the refusal and the key, by fingerprint: {warnings}"
+    )
+    agree = _helper_equal_pairs(manifests)
+    assert agree == _NONE_AGREE, f"Each fingerprint must draw a label of its own: {agree} agree"
+
+
+@pytest.mark.parametrize("hashed", _CLASS_HOLDER_HASHES)
+@pytest.mark.parametrize(
+    ("case", "container", "told"),
+    [
+        pytest.param(("class", form), container, told, id=f"{name}-{container}")
+        for name, form in _CLASS_BODY_UNREFUSED.items()
+        for container, told in (("frozenset", _TOLD_APART), ("tuple", ""))
+    ],
+)
+def test_a_class_holder_the_class_body_rule_lets_through_reruns_without_a_fallback(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    case: tuple[str, str],
+    container: str,
+    told: str,
+    hashed: tuple[str, ...],
+) -> None:
+    """Two class holders whose bodies the class-body rule does not refuse: `SCALE` set on the
+    class after its statement, also on a class with a base, so the body does not bind it; and a
+    replaced value whose comprehension variable or lambda parameter shadows a name the body
+    binds, as that name is read in a scope of its own. A source edit swaps the values. In a
+    tuple, and in a set where an extra method of the right holder tells the holders apart, the
+    swap changes the manifest with no warning and a cache-enabled fingerprint equals the fresh
+    one. Each fingerprint runs either where the walk parses the classes or, once their digests
+    are hashed, where it reads them from its cache."""
+    outputs, warnings, manifests = _helper_class_runs(
+        same_stat_project, monkeypatch, caplog, case, container, told, hashed, shared.FALLBACK
+    )
+    assert outputs[0] != outputs[1], f"The swap must change the stage's output: {outputs}"
+    assert warnings == [(0, 0)] * 4, f"Fallback warnings, by fingerprint: {warnings}"
+    agree = _helper_equal_pairs(manifests)
+    assert agree == _EACH_SOURCE_AGREES, f"Fingerprints, by place, whose manifests agree: {agree}"
+
+
+# Two `_helper` holders of one default key, `x`, with the defaults `{left}` and `{right}`, in
+# `{container}`, told apart only by an unread tag and by the function each closure binds as `y`:
+# the left's is the function `other`, which one holder's default is on each side of a swap, and
+# the right's `other2`, the default of a holder of another key, `_g`'s `z`.
+_COPY_BINDING_TEMPLATE = """import functools
+
+from pivot import Pipeline, stage
+
+
+def other():
+    return 0
+
+
+def other2():
+    return 1
+
+
+def _make(y):
+    def _helper(x={left}):
+        return (x, y)
+
+    _helper.__qualname__ = "_helper"
+    return _helper
+
+
+_LEFT = _make(other)
+_LEFT.tag = "left"
+
+
+def _make(y):
+    def _helper(x={right}):
+        return (x, y)
+
+    _helper.__qualname__ = "_helper"
+    return _helper
+
+
+_RIGHT = _make(other2)
+_RIGHT.tag = "right"
+
+
+def _g(z=other2):
+    return z
+
+
+_g.tag = "g1"
+_G1 = _g
+
+
+def _g(z=2):
+    return z
+
+
+_g.tag = "g2"
+_G2 = _g
+
+
+def _helper_name(value):
+    return getattr(value, "__name__", value)
+
+
+def _helper_collect(helpers):
+    return sorted((helper.tag, [_helper_name(part) for part in helper()]) for helper in helpers)
+
+
+def _helper_defaults(readers):
+    return [_helper_name(reader()) for reader in readers]
+
+
+_BOUND = functools.partial(_helper_collect, {container}((_LEFT, _RIGHT)))
+_OTHER = functools.partial(_helper_defaults, (_G1, _G2))
+
+
+@stage
+def result() -> str:
+    return str((_BOUND(), _OTHER()))
+
+
+with Pipeline("probe") as pipeline:
+    result()
+"""
+
+
+@pytest.mark.parametrize("hashed", _CLASS_HOLDER_HASHES)
+@pytest.mark.parametrize("container", ["frozenset", "tuple"])
+def test_a_holders_own_binding_of_a_copied_code_value_tells_the_holders_apart(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    container: str,
+    hashed: tuple[str, ...],
+) -> None:
+    """Each holder's closure binds a function whose object is an eligible binding's code value:
+    the left's that of a holder of the same key, the right's that of another key's holder. A
+    holder's own such binding stays in the value-blind graph, so it tells the holders apart: in
+    a set or a tuple, before and after a source edit that swaps the holders' defaults, `other`
+    and 1, the swap changes the manifest with no warning and a cache-enabled fingerprint equals
+    the fresh one. Each fingerprint runs either where the walk parses the holders or, once their
+    digests are hashed, where it reads them from its cache."""
     caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
     route = source_races.Route(same_stat_project, "pipeline", "project")
     outputs = list[str]()
+    warnings = list[tuple[int, int]]()
     manifests = list[dict[str, str]]()
-    for left, right in (("1", "2"), ("2", "1")):
-        source = _CLASS_BODY_TEMPLATE.format(
-            left=form.format(v=left), right=form.format(v=right), container=container
+    for left, right in (("other", "1"), ("1", "other")):
+        route.write(
+            _COPY_BINDING_TEMPLATE.format(left=left, right=right, container=container).encode()
         )
-        route.write(source.encode())
         module = route.load(monkeypatch)
-        if cached:
-            for helper in (module._LEFT, module._RIGHT):
-                fingerprint.hash_function_ast(helper.__closure__[0].cell_contents)
+        for name in hashed:
+            fingerprint.hash_function_ast(getattr(module, name))
         info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
         outputs.append(info["func"]())
-        manifests.append(
-            shared.metadata_manifest(info, caplog, fallbacks, "values:const:pipeline.C.SCALE")
+        fingerprinted = _helper_fingerprint_twice(
+            info, caplog, shared.FALLBACK, shared.DEFAULT_VALUE_KEY
         )
-        if refusal is not None:
-            api.stage_fingerprint("probe/result", info, use_manifest_cache=False)
-            assert _helper_refused_fallbacks(caplog, refusal) == 1
-    assert outputs == ["[('left', 1), ('right', 2)]", "[('left', 2), ('right', 1)]"]
-    assert manifests[0] != manifests[1] or fallbacks, "A source swap of the values must rerun"
+        warnings.extend(fingerprinted[0])
+        manifests.extend(fingerprinted[1])
+    assert outputs[0] != outputs[1], f"The swap must change the stage's output: {outputs}"
+    assert warnings == [(0, 0)] * 4, f"Fallback warnings, by fingerprint: {warnings}"
+    agree = _helper_equal_pairs(manifests)
+    assert agree == _EACH_SOURCE_AGREES, f"Fingerprints, by place, whose manifests agree: {agree}"
 
 
 # Two holders of one key, which `read` calls by their names, at the bottom of a nest `{depth}`
@@ -1821,9 +2210,11 @@ def result() -> str:
 with Pipeline("probe") as pipeline:
     result()
 """
-# A body whose syntax tree takes more frames to normalize than `_MASK_FRAMES` leaves, and the
-# frames past the current depth that `_helper_shallow` leaves to the mask.
+# A body too deep to parse in the `_MASK_FRAMES` frames past the current depth that
+# `_helper_shallow` leaves to the mask, and a body shallow enough, which still gives the first
+# holder code of its own, so that the set's holders do not tie.
 _DEEP_BODY = " + 0" * 200
+_SHALLOW_BODY = " + 0"
 _MASK_FRAMES = 60
 
 
@@ -1837,9 +2228,7 @@ def _helper_shallow(
 ) -> object:
     """`call(obj, *args)`, the mask's holder-code parse, under a recursion limit `_MASK_FRAMES`
     past the current depth where the function `caller` names calls it (counted in `lowered`),
-    keeping the tag of each holder whose source it refuses; at full depth for any other caller.
-    A refusal is kept by its tag only where `_normalize_ast` ran out of stack, and as what
-    refused otherwise."""
+    keeping the tag of each holder whose source it refuses; at full depth for any other caller."""
     if sys._getframe(1).f_code.co_name != caller:
         return call(obj, *args)
     lowered.append(getattr(obj, "tag", ""))
@@ -1850,12 +2239,8 @@ def _helper_shallow(
     sys.setrecursionlimit(depth + _MASK_FRAMES)
     try:
         return call(obj, *args)
-    except fingerprint._DeepInputRefusal as refusal:
-        context = refusal.__context__
-        names = set[str]()
-        if context is not None:
-            names.update(frame.name for frame in traceback.extract_tb(context.__traceback__))
-        refusals.append(getattr(obj, "tag", "") if "_normalize_ast" in names else repr(names))
+    except fingerprint._DeepInputRefusal:
+        refusals.append(getattr(obj, "tag", ""))
         raise
     finally:
         sys.setrecursionlimit(limit)
@@ -1873,24 +2258,82 @@ def _helper_walk_hashes(
     return compute(func, **kwargs)
 
 
-def _helper_refused_fallbacks(caplog: pytest.LogCaptureFixture, refusal: str) -> int:
-    """How many fallback warnings name the stage and `refusal`; clears the captured records."""
-    count = sum(
-        shared.FALLBACK in record.getMessage()
-        and "Stage 'probe/result'" in record.getMessage()
-        and refusal in record.getMessage()
-        for record in caplog.records
-    )
+def _helper_refused_fallbacks(
+    caplog: pytest.LogCaptureFixture, refusal: str, key: str
+) -> tuple[int, int]:
+    """How many fallback warnings were captured, and how many of them name the stage, `refusal`
+    and the shared key `key`; clears the captured records."""
+    messages = [record.getMessage() for record in caplog.records]
     caplog.clear()
-    return count
+    fallbacks = [message for message in messages if shared.FALLBACK in message]
+    named = [
+        message
+        for message in fallbacks
+        if "Stage 'probe/result'" in message and refusal in message and f"'{key}'" in message
+    ]
+    return len(fallbacks), len(named)
 
 
-def _helper_assert_refusal_reruns(fallbacks: list[int], refusals: list[str], refused: str) -> None:
+def _helper_masked_fingerprints(
+    route: source_races.Route,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    caller: str,
+    container: str,
+    cached: bool,
+    body: str,
+) -> tuple[list[tuple[int, int]], list[str], list[str]]:
+    """Fingerprints of `_DEEP_HOLDER_TEMPLATE`'s holders with `body`, before, again and after a
+    source swap of their values, each with the mask's parse at `caller` under the lowered limit
+    (`_helper_shallow`): by fingerprint, its fallback warnings and those of them that name the
+    stage, the refusal and the shared key; the tags of the holders whose source the mask refused;
+    and the tags of those it parsed under the lowered limit. Checks that the walk hashed the
+    holders unless `cached` had their digests hashed first."""
+    refusals = list[str]()
+    lowered = list[str]()
+    hashed = list[str]()
+    shallow = functools.partial(
+        _helper_shallow, refusals, lowered, caller, fingerprint._relation_holder_code
+    )
+    fallbacks = list[tuple[int, int]]()
+    with monkeypatch.context() as walked:
+        walked.setattr(
+            fingerprint,
+            "_compute_function_hash",
+            functools.partial(_helper_walk_hashes, hashed, fingerprint._compute_function_hash),
+        )
+        for left, right in (("1", "2"), ("1", "2"), ("2", "1")):
+            route.write(
+                _DEEP_HOLDER_TEMPLATE.format(
+                    left=left, right=right, container=container, body=body
+                ).encode()
+            )
+            module = route.load(monkeypatch)
+            info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
+            if cached:
+                for holder in (module._LEFT, module._helper):
+                    fingerprint.hash_function_ast(holder)
+            hashed.clear()
+            with monkeypatch.context() as masked:
+                masked.setattr(fingerprint, "_relation_holder_code", shallow)
+                api.stage_fingerprint("probe/result", info, use_manifest_cache=False)
+            fallbacks.append(
+                _helper_refused_fallbacks(caplog, "Source of '_helper'", shared.DEFAULT_VALUE_KEY)
+            )
+            assert ("_helper" in hashed) is not cached, f"Functions the walk hashed: {hashed}"
+    return fallbacks, refusals, lowered
+
+
+def _helper_assert_refusal_reruns(
+    fallbacks: list[tuple[int, int]], refusals: list[str], refused: str
+) -> None:
     """Only the fixture's one holder was refused, and each fingerprint, before and after the
-    source swap, took the fallback with a warning that names the stage and the refusal, so the
-    swap reruns the stage."""
+    source swap, took the fallback with one warning, which names the stage, the refusal and the
+    shared key, so the swap reruns the stage."""
     assert set(refusals) == {refused}, f"Refusals, by holder: {refusals}"
-    assert fallbacks == [1, 1, 1], f"Fallback warnings per fingerprint: {fallbacks}"
+    assert fallbacks == [(1, 1)] * 3, (
+        f"Fallback warnings, and those naming the refusal and the key, by fingerprint: {fallbacks}"
+    )
 
 
 @pytest.mark.parametrize("cached", [False, True], ids=["walk_parses", "walk_cached"])
@@ -1912,49 +2355,33 @@ def test_a_holder_too_deep_to_mask_takes_the_fallback(
 ) -> None:
     """The walk reads a holder's cached code digest without parsing, so the value-blind graph's
     mask can parse its source first, with less stack left than the walk had. Where the mask
-    refuses one holder's source, the stage takes the per-object fallback, with a warning that
-    names the stage and the refusal, before and after a source swap of the holders' values: no
-    label stands for the code the mask could not write. The limit is lowered for the mask's parse
-    at one site, where the holders' code digests ask for it or where the labels of holders the
-    graph masks as owners do (the frozenset), so each site alone refuses. Each fingerprint runs
-    either where the walk parses the holders or, once their digests are hashed at full depth,
-    where it reads them from its cache."""
+    refuses one holder's source, the stage takes the per-object fallback, with one warning that
+    names the stage, the refusal and the shared key, before and after a source swap of the
+    holders' values: no label stands for the code the mask could not write. At the same lowered
+    limit, the same holders with a shallow body take no refusal and no fallback, so the depth of
+    the source is what the mask refuses. The limit is lowered for the mask's parse at one site,
+    where the holders' code digests ask for it or where the labels of holders the graph masks as
+    owners do (the frozenset), so each site alone refuses. Each fingerprint runs either where the
+    walk parses the holders or, once their digests are hashed at full depth, where it reads them
+    from its cache."""
     # The mask's decorator strip imports it on first use; under the lowered limit that import
     # would refuse with nothing deep.
     importlib.import_module("pivot.compose")
     caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
-    refusals = list[str]()
-    lowered = list[str]()
-    hashed = list[str]()
-    shallow = functools.partial(
-        _helper_shallow, refusals, lowered, caller, fingerprint._relation_holder_code
-    )
-    monkeypatch.setattr(
-        fingerprint,
-        "_compute_function_hash",
-        functools.partial(_helper_walk_hashes, hashed, fingerprint._compute_function_hash),
-    )
     route = source_races.Route(same_stat_project, "pipeline", "project")
-    fallbacks = list[int]()
-    for left, right in (("1", "2"), ("1", "2"), ("2", "1")):
-        route.write(
-            _DEEP_HOLDER_TEMPLATE.format(
-                left=left, right=right, container=container, body=_DEEP_BODY
-            ).encode()
-        )
-        module = route.load(monkeypatch)
-        info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
-        if cached:
-            for holder in (module._LEFT, module._helper):
-                fingerprint.hash_function_ast(holder)
-        hashed.clear()
-        with monkeypatch.context() as patched:
-            patched.setattr(fingerprint, "_relation_holder_code", shallow)
-            api.stage_fingerprint("probe/result", info, use_manifest_cache=False)
-        fallbacks.append(_helper_refused_fallbacks(caplog, "Source of '_helper'"))
-        assert ("_helper" in hashed) is not cached, f"Functions the walk hashed: {hashed}"
+    fallbacks, refusals, lowered = _helper_masked_fingerprints(
+        route, monkeypatch, caplog, caller, container, cached, _DEEP_BODY
+    )
     assert "left" in lowered, f"The limit must be lowered at {caller}: {lowered}"
     _helper_assert_refusal_reruns(fallbacks, refusals, "left")
+    fallbacks, refusals, lowered = _helper_masked_fingerprints(
+        route, monkeypatch, caplog, caller, container, cached, _SHALLOW_BODY
+    )
+    assert "left" in lowered, f"The limit must be lowered at {caller} for the control: {lowered}"
+    assert (fallbacks, refusals) == ([(0, 0)] * 3, []), (
+        f"At the same limit, a shallow holder must take no refusal and no fallback: {fallbacks}, "
+        + f"{refusals}"
+    )
 
 
 def _helper_deep_default_manifest(

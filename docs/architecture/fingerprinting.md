@@ -239,14 +239,25 @@ copy, as an identity formed inside a container holds what only the owner's state
 copy moves with its value. An eligible binding's value that writes no text of its own, a user
 class, function or module or a partial, which records an absence, is still formed as a tree for
 the copy mask, and so is such a value in the namespace of a class with no source; a binding whose
-own value is such a value, and that binds no eligible key, is left out with its sites and its edge
-to its owner, as all of it moves with the value. A holder's own code digest is written without the
-source expression that writes each of its eligible observations, wherever a form holds that digest:
-a parameter default, an `lru_cache` decorator's arguments, and in a class body each expression
-that binds a wanted name, through `if`, `try`, `with`, `for`, `while` and `match` blocks but not
-into nested definitions, also as an unpacking, annotated, augmented, `for` or `with ... as`
-target. A source edit moves a value with its expression, while body constants, other source and
-every other node's code stay whole. The copy mask follows label texts
+own value is such a value, of an owner that holds no eligible key, is left out with its sites and
+its edge to its owner, as all of it moves with the value (a holder's own such binding stays: it
+tells the holder apart, and where it moves with a value it writes an observation of its own). In
+every code digest the value-blind graph writes, wherever a form holds it, a holder's source is
+written without the expressions that write its eligible observations: in the holder's own digest,
+and in that of each definition that holds its source, an enclosing class or factory, or a class
+a decorator makes of the same name. Those are a parameter default, the arguments of each of the
+holder's decorators, a class statement's keyword values, each top-level plain, annotated,
+unpacking, chained or augmented assignment of a wanted attribute in a class body, and for a
+pydantic model's schema each field's top-level annotation and default (pydantic keeps no field
+default in the class namespace, so the fields are read from `__pydantic_fields__`). A source edit
+moves a value with its expression, while body constants, other source and every other node's code
+stay whole. The code that evaluates a replaced expression reads the names it names, so the
+value-blind graph also leaves out that node's walked reads of those names (`g:`, `n:`, `np:`),
+and every other read of them by that node, which only adds reruns. A model's eligible schema
+holds each field's annotation and the metadata its annotation and `FieldInfo` carry, so those
+are masked as copies wherever a form holds them, as in the model's `__annotations__`, and the
+value-blind graph leaves out the model's field metadata and the classes its annotations name
+(`field:`, `fc:`). The copy mask follows label texts
 and the set of eligible observations alone, whichever holder a label reaches: a swap leaves that
 set as it was, so a copy that moves with its value, also one that copies another holder's value,
 is masked before and after it. Pivot cannot tell a literal from a copy, so a literal label equal
@@ -301,24 +312,39 @@ per-object fallback, as no label can stand for what was not formed, with a warni
 stage, the refusal and the shared keys and says how to end it: "Make that source or value
 shallower".
 
-A class body can also write a wanted name where the mask cannot see it: `vars()['SCALE'] = v`,
-`exec`, a decorator or a metaclass that sets it, or a nested function the body calls. So the stage
-takes the per-object fallback where the mask replaced no binding of a wanted name in a class
-holder's body, and where a replaced expression names anything the class body itself binds, other
-than a wanted name whose own binding the mask replaced, as `SCALE = _make()` with a nested
-`_make` that returns the literal. Its warning names the stage, the class and the attribute, the
-shared keys, and says how to end it: "Write that attribute as an assignment of its own value in
-the class body". An attribute set after the class statement, or inherited, already takes the
-fallback where the holders are otherwise alike, as the class that writes it is the holder.
+A class body can also choose or compute a wanted attribute where no mask can follow it. So a
+class holder whose own namespace holds a wanted attribute takes the per-object fallback in three
+cases: where its body binds that attribute other than by a top-level assignment (inside an `if`,
+`for`, `while`, `match`, `try` or `with`, or by a `for` or `with ... as` target, a `match`
+pattern, an assignment expression, an `except ... as`, an import or a definition), as control
+flow can choose its value; where a call in its body, outside a replaced expression and a nested
+definition, can write the namespace, one to `vars`, `locals`, `exec` or `eval` or to a name the
+body binds, also inside another call's arguments; and where a replaced expression names
+anything the class body itself binds, other than a wanted attribute whose own binding was
+replaced, as `SCALE = _make()` with a nested `_make` that returns the literal. Its warning names
+the stage, the class and the attribute, the shared keys, and says how to end it: "Write that
+attribute as an assignment of its own value in the class body". A decorator, a base, a metaclass
+or a class keyword is no trigger by being there: decorator arguments and keyword values are
+masked, and a value a decorator, base or metaclass writes from its own code is in no source of
+the holder. A name the class lacks, an attribute set after the class statement and an inherited
+attribute take no such fallback either. Ordinary calls (`field(default_factory=list)`,
+`logging.getLogger(__name__)`) are no trigger. Two shapes stay out of the fallback as named
+limits. A module-level function that writes the class namespace through its caller's frame
+(`sys._getframe`) from arguments the body passes it can leave a swap stale, as the mask cannot
+see that write. Holders told apart by state Pivot reads, code under a non-eligible key or a base
+the class names (pydantic writes a base's `model_config` into each subclass), moved by a source
+edit together with an eligible value, can leave a swap stale, as only which unread tag goes with
+that state changes.
 
 Two masked-label places can make the value-blind graph symmetric although the exact graph tells
 the holders apart: a literal label equal to an eligible observation, above, and a class that the
 eligible values reach, whose key the value-blind graph writes as `<name>@*` and whose identity
-forms it drops, and for a class with no source its code digest too, on both sides of a swap
-alike. That class can be one with no source, or one with source whose key ends in an identity
-digest (`<name>@<digest>`), as a factory-made class's does. Besides the symmetry case, three
-triggers take the fallback: a depth refusal, a wanted name the mask replaced no binding of, and a
-replaced expression that names a name the class body binds. Each only adds reruns.
+forms it drops, also where a value's form reaches the class back, as an enum member reaches the
+enum class that holds it, and for a class with no source its code digest too, on both sides of a
+swap alike. That class can be one with no source, or one with source whose key ends in an
+identity digest (`<name>@<digest>`), as a factory-made class's does. Besides the symmetry case,
+four triggers take the fallback: a depth refusal and the three class-body cases above. Each only
+adds reruns.
 
 Classes named only in metadata receive relation labels, not a new ordinary code walk.
 
