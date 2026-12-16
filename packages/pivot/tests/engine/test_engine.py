@@ -5227,6 +5227,123 @@ async def test_a_cancel_after_a_full_start_pass_lets_an_unsubmitted_stage_lock_g
     assert _helper_write_free(tmp_path, first_key), "first's lock stayed held after the next run"
 
 
+@final
+class _HelperManager:
+    """Stands for the pool's output-queue manager: an in-process queue, and a shutdown that has
+    nothing to stop."""
+
+    def Queue(self) -> queue.Queue[object]:  # noqa: N802 - the name of SyncManager's own method
+        return queue.Queue()
+
+    def shutdown(self) -> None:
+        pass
+
+
+_HELPER_SPAWN_S = 3.0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "cancel",
+    [
+        pytest.param(_helper_cancel_the_task, id="task-cancelled"),
+        pytest.param(_helper_request_a_cancel, id="cancel-requested"),
+    ],
+)
+async def test_a_run_cancelled_while_the_pool_spawns_its_output_manager_ends_after_the_spawn(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel: Callable[[Engine, anyio.CancelScope], Awaitable[None]],
+) -> None:
+    """first's settle sends it to run holding WRITE on its output, other's sends it to run
+    holding nothing. The first dispatch starts the worker pool: its check of the workers' imports,
+    then one worker's start (``executor_core.start_one_worker``), then the output-queue manager's
+    spawn (``executor_core.create_manager``), which takes 3 s here, as a slow spawn does, on a
+    worker thread, so the event loop goes on and the cancel lands during the spawn. The run ends
+    within 2 s of the spawn's end, no stage reaches a worker, neither stage runs, and first's lock
+    is let go."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
+    first_key = _helper_out_key(pipeline, _HELPER_FIRST)
+    monkeypatch.setattr(
+        settle,
+        "settle_stage",
+        _HelperSettles(
+            {
+                _HELPER_FIRST: functools.partial(
+                    _helper_settled_holding, tmp_path, first_key, _HELPER_FIRST
+                ),
+                _HELPER_OTHER: functools.partial(_helper_settled_run, _HELPER_OTHER),
+            }
+        ),
+    )
+    order = list[str]()
+    spawning = threading.Event()
+    spawned_at = list[float]()
+    submitted = list[object]()
+
+    def _check(*_args: object) -> None:
+        order.append("check")
+
+    def _one_worker(*_args: object) -> concurrent.futures.Future[None]:
+        order.append("worker")
+        started = concurrent.futures.Future[None]()
+        started.set_result(None)
+        return started
+
+    def _slow_spawn() -> _HelperManager:
+        order.append("manager")
+        spawning.set()
+        time.sleep(_HELPER_SPAWN_S)
+        spawned_at.append(time.monotonic())
+        return _HelperManager()
+
+    def _submit(*args: object, **_kwargs: object) -> concurrent.futures.Future[None]:
+        submitted.append(args)
+        raise AssertionError("a stage reached a worker after its run was cancelled")
+
+    monkeypatch.setattr(admission, "refuse_hidden_dependencies", _check)
+    monkeypatch.setattr(executor_core, "start_one_worker", _one_worker)
+    monkeypatch.setattr(executor_core, "create_manager", _slow_spawn)
+    monkeypatch.setattr(executor_core, "submit", _submit)
+    results = dict[str, executor_core.ExecutionSummary]()
+    cancelled_at = list[float]()
+    ended_at = list[float]()
+    async with Engine(pipeline=pipeline) as engine:
+        engine._run_state = engine_mod._RunState.RUNNING
+        events = _HelperEvents(engine)
+        run = anyio.CancelScope()
+
+        async def _cancel_during_the_spawn() -> None:
+            assert await anyio.to_thread.run_sync(spawning.wait, 30), "the manager's spawn began"
+            cancelled_at.append(time.monotonic())
+            await cancel(engine, run)
+
+        with anyio.fail_after(60):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                tg.start_soon(_cancel_during_the_spawn)
+                with run:
+                    results = await _helper_orchestrate(engine, tmp_path)
+                ended_at.append(time.monotonic())
+                await events.close()
+
+    assert order == ["check", "worker", "manager"], order
+    assert cancelled_at[0] < spawned_at[0], "the cancel waited for the spawn: it held the loop"
+    assert ended_at[0] - spawned_at[0] < 2, (
+        f"the run ended {ended_at[0] - spawned_at[0]:.1f} s after the spawn did"
+    )
+    assert submitted == [], submitted
+    assert not any(status == StageStatus.RAN for _, status in events.completed()), (
+        events.completed()
+    )
+    for name in (_HELPER_FIRST, _HELPER_OTHER):
+        assert name not in results or _helper_statuses(results)[name] == (
+            StageStatus.CANCELLED,
+            "cancelled",
+        ), results
+    assert _helper_write_free(tmp_path, first_key), "an artifact lock on first's output is held"
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("at_start", "ended"),
