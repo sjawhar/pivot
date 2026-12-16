@@ -280,6 +280,69 @@ _BOUND = functools.partial(collect, frozenset((_LEFT, _RIGHT)))
 """
 
 
+# Two functions `factory` in a set's readers, each told apart only by a `tag` no walk reads and
+# each reached, that make their holder at run time: a class with `type()`, or a
+# `functools.partial` of `_ident`, holding the factory's own literal.
+_MADE_PIPELINE = """import functools
+
+from pivot import Pipeline, stage
+
+
+def _ident(value):
+    return value
+
+
+def make(factory):
+    made = factory()
+
+    def _helper():
+        return ({read}, factory.__name__)
+
+    _helper.__qualname__ = "_helper"
+    return _helper
+
+
+def factory():
+    return {made}
+
+
+_LEFT = make(factory)
+_LEFT.tag = "left"
+
+
+def factory():
+    return {made}
+
+
+_RIGHT = make(factory)
+_RIGHT.tag = "right"
+del factory
+
+
+def collect(fs):
+    return sorted((f.tag, f()) for f in fs)
+
+
+_BOUND = functools.partial(collect, frozenset((_LEFT, _RIGHT)))
+"""
+# What each `factory` of `_MADE_PIPELINE` makes, with `{v}` where its literal goes, and how
+# `_helper` reads it.
+_MADE_HOLDERS = {
+    "type-class": ('type("C", (), {{"SCALE": {v}}})', "made.SCALE"),
+    "partial": ("functools.partial(_ident, {v})", "made()"),
+}
+
+
+def _helper_made_project(made: str, values: tuple[int, int]) -> dict[str, str]:
+    """A one-file project whose first `factory` (tag `left`) makes `_MADE_HOLDERS[made]`'s holder
+    from the first of `values` and the second (tag `right`) from the second."""
+    holder, read = _MADE_HOLDERS[made]
+    left, right = (holder.format(v=value) for value in values)
+    pipeline = _MADE_PIPELINE.replace("{read}", read)
+    pipeline = pipeline.replace("{made}", left, 1).replace("{made}", right, 1)
+    return {"pipeline.py": pipeline + _STAGE_TAIL.format(output="_BOUND()")}
+
+
 def _helper_classes_project(pipeline: str, values: tuple[int, int]) -> dict[str, str]:
     """A one-file project whose `pipeline` builds its first class (tag `left`) from the first of
     `values` and its second (tag `right`) from the second."""
@@ -506,5 +569,28 @@ def test_a_swap_of_values_written_through_the_callers_frame_reruns_the_stage(
     writes."""
     outputs = {(1, 2): "[('left', 1), ('right', 2)]", (2, 1): "[('left', 2), ('right', 1)]"}
     project = functools.partial(_helper_classes_project, _FRAME_PIPELINE)
+    cached, forced = _helper_cached_and_forced(tmp_path, project, _SWAP, outputs)
+    assert cached == forced, "The swap must rerun the stage: the cached output is the old one"
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_LIMIT)
+@pytest.mark.parametrize("made", list(_MADE_HOLDERS))
+def test_a_swap_of_values_in_holders_a_reached_function_makes_reruns_the_stage(
+    tmp_path: pathlib.Path, made: str
+) -> None:
+    """Two functions `factory` in a set's readers, each told apart only by a tag no walk reads and
+    each reached, make their holder at run time from their own literal: a class with `type()`, or
+    a `functools.partial`; a source edit swaps the literals. No definition encloses such a
+    holder, so the value-blind graph keeps each factory's code, and after the swap the factory
+    whose text holds 1 still makes the holder whose value is 1: only which unread tag goes with
+    that pair changed. The second named limit, kept reached code moved with the value
+    (dispatch://BET-2642/comment/effb5418-a2aa-4c9d-9768-d1d7f6880405), placed on BET-1969, where
+    `pivot repro` keeps the old output while `pivot repro --force` writes the new one, so the
+    last assertion fails until BET-1969 sees the read."""
+    outputs = {
+        (1, 2): "[('left', (1, 'factory')), ('right', (2, 'factory'))]",
+        (2, 1): "[('left', (2, 'factory')), ('right', (1, 'factory'))]",
+    }
+    project = functools.partial(_helper_made_project, made)
     cached, forced = _helper_cached_and_forced(tmp_path, project, _SWAP, outputs)
     assert cached == forced, "The swap must rerun the stage: the cached output is the old one"

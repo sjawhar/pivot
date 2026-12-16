@@ -1242,6 +1242,44 @@ def renew(value):
     return decorate
 
 
+def made_holder(cls):
+    namespace = {{"SCALE": cls.read(None), "__module__": cls.__module__}}
+    namespace["__qualname__"] = cls.__qualname__
+    return type(cls.__name__, (cls,), namespace)
+
+
+def from_type_parameter(func):
+    parameter = func.__type_params__[0]
+    if parameter.has_default():
+        hint = parameter.__default__
+    else:
+        hint = parameter.__bound__ or parameter.__constraints__[0]
+    func.__defaults__ = (typing.get_args(hint)[0],)
+    return func
+
+
+def wraps_cell(value):
+    def decorate(func):
+        @functools.wraps(func)
+        def wrapper(*args):
+            return func(*args) + value
+
+        return wrapper
+
+    return decorate
+
+
+def wraps_default(value):
+    def decorate(func):
+        @functools.wraps(func)
+        def wrapper(x=value):
+            return func(x)
+
+        return wrapper
+
+    return decorate
+
+
 def curried(value):
     def outer():
         return setscale(value)
@@ -1491,6 +1529,24 @@ _CLASS_READERS = {
         "values:const:pipeline.C.SCALE",
     ),
     "function": ("read", "held", "inner()", "values:default:pipeline.read.x"),
+    "wrapper-cell": (
+        "read",
+        "held",
+        "inner()",
+        "values:const:pipeline._helper.inner.<wrapper>.value",
+    ),
+    "wrapper-default": (
+        "read",
+        "held",
+        "inner()",
+        "values:default:pipeline._helper.inner.<wrapper>.x",
+    ),
+    "cache-factory": (
+        "factory",
+        "held()",
+        "(inner(), held.__name__)",
+        "values:default:pipeline.factory.<locals>.read.cache_parameters",
+    ),
     "function-factory": (
         "factory",
         "held()",
@@ -1808,6 +1864,32 @@ _HIDDEN_TEXT_CASES = {
     "enum-class-the-values-reach": _HolderCase(
         "class E(enum.IntEnum):\n    PICK = {v}\n\n\ndef read(x=E.PICK):\n    return int(x)\n",
         "function",
+    ),
+    "decorator-made-class": _HolderCase(
+        "@made_holder\nclass C:\n    def read(self):\n        return {v}\n", "class-and-method"
+    ),
+    "type-parameter-default": _HolderCase(
+        "@from_type_parameter\ndef read[T = typing.Literal[{v}]](x=0):\n    return x\n",
+        "function",
+    ),
+    "type-parameter-bound": _HolderCase(
+        "@from_type_parameter\ndef read[T: typing.Literal[{v}]](x=0):\n    return x\n",
+        "function",
+    ),
+    "type-parameter-constraints": _HolderCase(
+        "@from_type_parameter\ndef read[T: (typing.Literal[{v}], str)](x=0):\n    return x\n",
+        "function",
+    ),
+    "wrapped-definition-cell": _HolderCase(
+        "@wraps_cell({v})\ndef read(x=0):\n    return x\n", "wrapper-cell"
+    ),
+    "wrapped-definition-default": _HolderCase(
+        "@wraps_default({v})\ndef read(x):\n    return x\n", "wrapper-default"
+    ),
+    "factory-cached-function": _HolderCase(
+        "def factory():\n    @functools.lru_cache(maxsize={v})\n    def read(x=0):\n"
+        + "        return read.cache_parameters()['maxsize']\n\n    return read\n",
+        "cache-factory",
     ),
     "function-holder-enclosing-a-holder": _HolderCase(
         "def read(\n    x={v},\n    f=lambda y={v}: y,\n):\n    return x, f(), {v}\n", "function"

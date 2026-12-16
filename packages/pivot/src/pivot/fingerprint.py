@@ -5094,8 +5094,8 @@ def _relation_holder_codes(
     whose source lies in such a definition's, but a function holder that is the only holder
     there, found by source position (`_relation_start`), as that text runs when a holder is
     created; and that of every other function holder, a function node that owns a member
-    binding an eligible key, with the parts of its text that run when it is created replaced.
-    Two nodes with one digest are hidden alike."""
+    binding an eligible key or lies on such an owner's `__wrapped__` chain, with the parts of its
+    text that run when it is created replaced. Two nodes with one digest are hidden alike."""
     owners = dict[int, object]()
     for node in nodes:
         for member in _relation_held(node, families, keys):
@@ -5106,7 +5106,17 @@ def _relation_holder_codes(
         obj = node.obj
         if isinstance(obj, type) and any(id(base) in classes for base in obj.__mro__[1:]):
             classes.setdefault(id(obj), obj)
-    places = [place for place in map(_relation_start, owners.values()) if place is not None]
+    # The decorator line of a definition a holder wraps runs when the holder is created, so each
+    # function on a holder's `__wrapped__` chain is placed and masked as a function holder.
+    holders = dict(owners)
+    for owner in owners.values():
+        current = owner
+        while type(current) in _WRAPPING_FUNCTIONS:
+            current = _read_step(current, "wr")
+            if type(current) not in _WRAPPING_FUNCTIONS or id(current) in holders:
+                break
+            holders[id(current)] = current
+    places = [place for place in map(_relation_start, holders.values()) if place is not None]
     hidden_objects = set(classes)
     class_spans = list[tuple[str, int, int]]()
     for cls in classes.values():
@@ -5140,7 +5150,7 @@ def _relation_holder_codes(
         if not digest:
             continue
         start = _relation_start(node.obj)
-        holder = id(_binding_owner(node.obj)) in owners
+        holder = id(_binding_owner(node.obj)) in holders
         if (
             id(node.obj) in hidden_objects
             or _relation_within(start, class_spans)
@@ -5164,35 +5174,48 @@ def _relation_within(start: tuple[str, int] | None, spans: list[tuple[str, int, 
     )
 
 
-def _relation_start(obj: object) -> tuple[str, int] | None:
-    """The module of a function or class, and the line its source starts on (its code's first
-    line, or a class's `__firstlineno__`, which a class `type` makes takes from its base, as
-    `inspect.getsource` does), of a static or class method by its function; None for any other
+def _relation_source(obj: object) -> types.FunctionType | type[Any] | None:
+    """The function or class whose source text holds `obj`'s: a function itself, a static or class
+    method's function, and for a class the first class of its MRO with a `__firstlineno__` (a
+    class `type` makes takes it from its base, as `inspect.getsource` does); None for any other
     object."""
     if type(obj) is staticmethod or type(obj) is classmethod:
         obj = cast("staticmethod[..., Any] | classmethod[Any, ..., Any]", obj).__func__
     if type(obj) is types.FunctionType:
-        return obj.__module__, obj.__code__.co_firstlineno
+        return obj
     if isinstance(obj, type):
-        module = _class_namespace(obj).get("__module__")
-        for cls in obj.__mro__:
-            line = _class_namespace(cls).get("__firstlineno__")
-            if type(line) is int:
-                return (module, line) if type(module) is str else None
+        for cls in cast("type[Any]", obj).__mro__:
+            if type(_class_namespace(cls).get("__firstlineno__")) is int:
+                return cls
     return None
 
 
+def _relation_start(obj: object) -> tuple[str, int] | None:
+    """The module of a function or class, and the line its source starts on (`_relation_source`):
+    its code's first line, or the `__firstlineno__` of the class that holds its source; None for
+    any other object."""
+    source = _relation_source(obj)
+    if type(source) is types.FunctionType:
+        return source.__module__, source.__code__.co_firstlineno
+    if source is None:
+        return None
+    module = _class_namespace(cast("type[Any]", obj)).get("__module__")
+    line = cast("int", _class_namespace(source)["__firstlineno__"])
+    return (module, line) if type(module) is str else None
+
+
 def _relation_end(obj: object, first: int) -> int:
-    """The last line of the source text of a function or class that starts on line `first`, as
-    `inspect.getsource` reads it; `first` where none is read."""
-    target = _source_object(obj)
-    if target is None:
+    """The last line of the source text (`_relation_source`) of a function or class that starts
+    on line `first`, as `inspect.getsource` reads it, not following `__wrapped__`; `first` where
+    none is read."""
+    source = _relation_source(obj)
+    if source is None or _source_object(source) is None:
         return first
     try:
-        source = loaded_source.getsource(target, follow_wrapped=False)
+        text = loaded_source.getsource(source, follow_wrapped=False)
     except (OSError, TypeError, RecursionError):
         return first
-    return first + source.count("\n") - 1
+    return first + text.count("\n") - 1
 
 
 def _relation_digest(
@@ -11319,6 +11342,9 @@ def _lru_cache_settings(function: Any) -> list[Any] | None:
 
 
 _LRU_CACHE_TYPE: type[Any] = functools._lru_cache_wrapper  # pyright: ignore[reportPrivateUsage] - the C cache wrapper has no public type name
+# The wrappers whose `__wrapped__` `_read_step` reads from their own `__dict__`, so the read
+# runs no user code.
+_WRAPPING_FUNCTIONS = (types.FunctionType, _LRU_CACHE_TYPE)
 
 # The code of the `cache_parameters` functions `functools.lru_cache` gives a wrapper: one where it
 # wraps a function at once (`lru_cache(f)`), one where its decorator does (`lru_cache()(f)`).
@@ -13052,8 +13078,8 @@ def _relation_mask_function(
 ) -> None:
     """Replace, in function or lambda `definition`, each part of its text that runs when it is
     created by one placeholder: each decorator as a whole expression, each default and keyword
-    default, and each parameter's and the return's annotation. Its body stays, as it runs only
-    when called."""
+    default, each parameter's and the return's annotation, and each type parameter's bound,
+    constraints and default. Its body stays, as it runs only when called."""
 
     def hidden() -> ast.Name:
         return ast.Name(id="*", ctx=ast.Load())
@@ -13078,6 +13104,14 @@ def _relation_mask_function(
             parameter.annotation = hidden()
     if definition.returns is not None:
         definition.returns = hidden()
+    for type_parameter in definition.type_params:
+        if isinstance(type_parameter, ast.TypeVar) and type_parameter.bound is not None:
+            type_parameter.bound = hidden()
+        if (
+            isinstance(type_parameter, ast.TypeVar | ast.ParamSpec | ast.TypeVarTuple)
+            and type_parameter.default_value is not None
+        ):
+            type_parameter.default_value = hidden()
 
 
 def _relation_holder_code(obj: Any) -> str:
