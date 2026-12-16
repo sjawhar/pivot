@@ -526,16 +526,17 @@ def own_member_skip(
     cache_dir: pathlib.Path,
     *,
     attribute_listing_errors: bool = False,
-    claim_unreadable: bool = False,
+    refuse_unreadable_lock: bool = False,
 ) -> track.PvtSkip:
     """The skip that leaves a stage's own ``*.pvt`` member out of what this command discovers
     (``member_skip.own_member_skip``): the loaded pipeline's stages (none without a pipeline)
     decide their outputs, and every other stage's recorded lock or ``--no-commit`` record
     decides its own. ``cache_dir`` is the cache object root. ``attribute_listing_errors``
     (checkout's) raises ``ownership.ListingLookupError`` for an output whose listing lookup
-    fails (``ownership.members_reader``). ``claim_unreadable`` (``pivot status``'s) takes each
-    ``*.pvt`` in an output of a loaded stage whose lock raises ``OSError`` for that stage's, as
-    the run does; the commands that act on the data keep the default and refuse."""
+    fails (``ownership.members_reader``). Each ``*.pvt`` in an output of a loaded stage whose
+    lock raises ``OSError`` is that stage's, as the run and ``pivot status`` take it;
+    ``refuse_unreadable_lock`` (checkout's and verify's, which act on the files) raises that
+    error instead."""
     from pivot import config
     from pivot.storage import member_skip
 
@@ -546,7 +547,7 @@ def own_member_skip(
         config.locate_state_dir(),
         cache_dir,
         attribute_listing_errors=attribute_listing_errors,
-        claim_unreadable=claim_unreadable,
+        refuse_unreadable_lock=refuse_unreadable_lock,
     )
 
 
@@ -582,13 +583,15 @@ def restorable_tracked_files(
     every other path is still restored. ``listing_errors``, which only checkout passes,
     receives each directory whose listing lookup raised an ``OSError``, left out here too;
     without it that ``OSError`` propagates."""
-    from pivot import types
+    from pivot import config, types
     from pivot.executor import tracked_restore
     from pivot.storage import cache as cache_mod
     from pivot.storage import naming
     from pivot.storage import track as track_mod
 
-    links_refused = naming.register_refuses_links(cache_dir.parent)
+    links_refused = naming.register_refuses_links(
+        cache_dir.parent, project.get_project_root(), config.locate_state_dir()
+    )
     files = dict[str, track_mod.PvtData]()
     linked = set[str]()
     for path, data in tracked.items():
