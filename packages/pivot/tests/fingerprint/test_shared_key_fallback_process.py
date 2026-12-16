@@ -694,8 +694,8 @@ def test_a_member_nested_past_the_recursion_limit_beside_the_holders_takes_the_f
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The value-blind graph re-forms each member of the holders' frozenset with the copies of
-    their values masked. A member nested past the recursion limit is written as too deep there,
-    so the stage takes the fallback as it does beside a shallow member, with no error."""
+    their values masked. A member nested past the recursion limit is masked as any other, so the
+    stage takes the fallback as it does beside a shallow member, with no error."""
     assert sys.getrecursionlimit() < _DEEP_DEPTH, "The member must nest past the limit"
     caplog.set_level(logging.WARNING, logger="pivot.fingerprint")
     source = _helper_replaced(
@@ -711,8 +711,9 @@ def test_a_member_nested_past_the_recursion_limit_beside_the_holders_takes_the_f
     routes._helper_metadata_manifest(info, caplog, 1, routes._DEFAULT_VALUE_KEY)
 
 
-# Two holders of one key, told apart by an unread tag, in a dict beside `_TABLE`, a tuple of
-# `{size}` pairs, which `{entries}` places as a value or as a key.
+# Two holders of one key, told apart by an unread tag, with the defaults `{left}` and `{right}`,
+# in a dict beside `_TABLE`, a tuple of `{size}` pairs, which `{entries}` places as a value or as
+# a key.
 _TABLE_ENTRIES_TEMPLATE = """import functools
 
 from pivot import Pipeline, stage
@@ -720,7 +721,7 @@ from pivot import Pipeline, stage
 _TABLE = tuple((i, (i * 2, str(i))) for i in range({size}))
 
 
-def _helper(x=1):
+def _helper(x={left}):
     return x
 
 
@@ -728,7 +729,7 @@ _helper.tag = "left"
 _LEFT = _helper
 
 
-def _helper(x=2):
+def _helper(x={right}):
     return x
 
 
@@ -738,7 +739,7 @@ _RIGHT = _helper
 
 def _helper_collect(entries):
     return sum(
-        part() * (1 if part.tag == "left" else 2)
+        len(repr(part())) * (1 if part.tag == "left" else 2)
         for entry in entries.items()
         for part in entry
         if callable(part)
@@ -759,6 +760,15 @@ with Pipeline("probe{size}") as pipeline:
 
 
 @pytest.mark.parametrize(
+    ("left", "right", "output"),
+    [
+        pytest.param("1", "2", "3", id="scalars"),
+        # A frozenset of scalars records its form's text, which a part that is not a scalar can
+        # equal, so the value-blind graph looks for copies in parts, not only in scalars.
+        pytest.param("frozenset({1})", "frozenset({2})", "42", id="structured"),
+    ],
+)
+@pytest.mark.parametrize(
     "entries",
     [
         pytest.param("{_LEFT: _TABLE, _RIGHT: 0}", id="value"),
@@ -766,16 +776,22 @@ with Pipeline("probe{size}") as pipeline:
     ],
 )
 def test_a_large_value_beside_holders_is_formed_a_bounded_number_of_times(
-    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, entries: str
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entries: str,
+    left: str,
+    right: str,
+    output: str,
 ) -> None:
     """The value-blind graph forms a dict's keys and values again with the owners and the copies
-    of the holders' values masked. Where every observation is a scalar, no part of `_TABLE` can
-    be such a copy, so no part is formed on its own: the number of `_form` calls in a fingerprint
-    does not grow with the table's size. And the table is built once per fingerprint, with the
-    owners masked, though the graph reads a key's twin as a key, an entry and a member of its
-    dict and a key's exact text too: the mask reaches nothing in the table, so its masked form is
-    its exact form. Each size has a pipeline of its own, as its value-blind graph is another
-    stage's, not a swap of this one's."""
+    of the holders' values masked. The owners' mask reaches nothing in `_TABLE`, so its masked
+    form is its exact form, which the graph reads for its exact text too and masks part by part,
+    forming no part on its own: the number of `_form` calls in a fingerprint does not grow with
+    the table's size, and the table is built once, though the graph reads it as a key, an entry
+    and a member of its dict. The test reads private functions because how often a value is
+    formed is the cost it bounds, and only `_form` and `_FormBuilder.build`, which every form of
+    a value takes, show it. Each size has a pipeline of its own, as its value-blind graph is
+    another stage's, not a swap of this one's."""
     calls = list[int]()
     builds = list[collections.Counter[str]]()
     table = list[object]()
@@ -795,11 +811,12 @@ def test_a_large_value_beside_holders_is_formed_a_bounded_number_of_times(
     monkeypatch.setattr(fingerprint._FormBuilder, "build", counted_build)
     route = source_races.Route(same_stat_project, "pipeline", "project")
     for size in (20, 2000):
-        route.write(_TABLE_ENTRIES_TEMPLATE.format(size=size, entries=entries).encode())
+        source = _TABLE_ENTRIES_TEMPLATE.format(size=size, entries=entries, left=left, right=right)
+        route.write(source.encode())
         module = route.load(monkeypatch)
         stage = f"probe{size}/result"
         info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage(stage))
-        assert info["func"]() == "5"
+        assert info["func"]() == output
         table.append(module._TABLE)
         calls.append(0)
         builds.append(collections.Counter[str]())
@@ -807,6 +824,217 @@ def test_a_large_value_beside_holders_is_formed_a_bounded_number_of_times(
         assert routes._DEFAULT_VALUE_KEY in manifest, manifest
     assert calls[1] == calls[0], f"_form calls by size 20 and 2,000: {calls}"
     assert builds == [{"masked": 1}] * 2, f"Builds of the table per fingerprint: {builds}"
+
+
+# Two holders of one key, told apart by an unread tag, with frozenset defaults, each in a triple
+# with its default and `_DEEP`, a tuple nested `{depth}` deep, in the `Annotated` metadata of
+# `read`'s return hint.
+_DEEP_TRIPLES_TEMPLATE = """import functools
+import typing
+
+from pivot import Pipeline, stage
+
+_DEEP = 0
+for _ in range({depth}):
+    _DEEP = (_DEEP, 1)
+
+
+def _helper(x=frozenset({{1}})):
+    return x
+
+
+_helper.tag = "left"
+_LEFT = _helper
+
+
+def _helper(x=frozenset({{2}})):
+    return x
+
+
+_helper.tag = "right"
+_RIGHT = _helper
+_HOLDERS = (_LEFT, _RIGHT)
+
+
+def _helper_collect(holders):
+    return sum(min(holder()) * (1 if holder.tag == "left" else 2) for holder in holders)
+
+
+_BOUND = functools.partial(_helper_collect, _HOLDERS)
+
+
+def read() -> typing.Annotated[int, frozenset((h.__defaults__[0], h, _DEEP) for h in _HOLDERS)]:
+    return _BOUND()
+
+
+@stage
+def result() -> str:
+    return str(read())
+
+
+with Pipeline("probe{depth}") as pipeline:
+    result()
+"""
+
+
+def test_copies_inside_a_deep_value_beside_holders_are_found_writing_a_bounded_number_of_texts(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each triple holds a holder, so the value-blind graph looks for copies of the holders'
+    frozensets among its parts and those of `_DEEP`, each of which it reads by its exact text.
+    It finds each part's text inside the text of the triple, not by writing the part again, so
+    the number of texts written in a fingerprint does not grow with `_DEEP`'s depth, where
+    writing each level on its own would write as many texts as levels, each as long as the
+    level. The test counts `_FormBuilder.text`, which every written form takes, as how often a
+    value is written is the cost it bounds."""
+    texts = list[int]()
+    text = fingerprint._FormBuilder.text
+
+    def counted(builder: fingerprint._FormBuilder, form: object) -> str:
+        texts[-1] += 1
+        return text(builder, form)
+
+    monkeypatch.setattr(fingerprint._FormBuilder, "text", counted)
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    for depth in (20, 600):
+        route.write(_DEEP_TRIPLES_TEMPLATE.format(depth=depth).encode())
+        module = route.load(monkeypatch)
+        stage = f"probe{depth}/result"
+        info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage(stage))
+        assert info["func"]() == "5"
+        texts.append(0)
+        manifest = api.stage_fingerprint(stage, info, use_manifest_cache=False).manifest
+        assert routes._DEFAULT_VALUE_KEY in manifest, manifest
+    assert texts[1] == texts[0], f"Texts written by depth 20 and 600: {texts}"
+
+
+class _CountedText(str):
+    """A twin text that counts how often it is compared, equal or ordered."""
+
+    comparisons: typing.ClassVar[int] = 0
+
+    @typing.override
+    def __hash__(self) -> int:
+        return str.__hash__(self)
+
+    @typing.override
+    def __eq__(self, other: object) -> bool:
+        _CountedText.comparisons += 1
+        return str.__eq__(self, other)
+
+    @typing.override
+    def __lt__(self, other: str) -> bool:
+        _CountedText.comparisons += 1
+        return str.__lt__(self, other)
+
+
+# `{size}` other functions in a dict or a frozenset beside two holders told apart by an unread
+# tag, which `{bound}` and `{metadata}` place in the walk or in the `Annotated` metadata of
+# `read`'s return hint.
+_WIDE_TEMPLATE = """import functools
+import typing
+
+from pivot import Pipeline, stage
+
+
+def leaf(index):
+    return index
+
+
+def _helper(x=1):
+    return x
+
+
+_helper.tag = "left"
+_LEFT = _helper
+
+
+def _helper(x=2):
+    return x
+
+
+_helper.tag = "right"
+_RIGHT = _helper
+_WIDE = {wide}
+
+
+def _helper_collect(container):
+    holders = container.values() if type(container) is dict else container
+    return sum(
+        holder() * (1 if holder.tag == "left" else 2)
+        for holder in holders
+        if hasattr(holder, "tag")
+    )
+
+
+_BOUND = functools.partial(_helper_collect, {bound})
+
+
+def read() -> typing.Annotated[int, {metadata}]:
+    return _BOUND()
+
+
+@stage
+def result() -> str:
+    return str(read())
+
+
+with Pipeline("probe") as pipeline:
+    result()
+"""
+
+
+@pytest.mark.parametrize(
+    "wide",
+    [
+        pytest.param(
+            '{**{f"k{index}": functools.partial(leaf, index) for index in range({size})}, '
+            + '"h0": _LEFT, "h1": _RIGHT}',
+            id="dict",
+        ),
+        pytest.param(
+            "frozenset((*(functools.partial(leaf, index) for index in range({size})), _LEFT, "
+            + "_RIGHT))",
+            id="frozenset",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("bound", "metadata"),
+    [
+        pytest.param("_WIDE", "None", id="walk"),
+        pytest.param("(_LEFT, _RIGHT)", "_WIDE", id="metadata"),
+    ],
+)
+def test_a_wide_container_beside_holders_compares_twin_texts_a_bounded_number_of_times(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    wide: str,
+    bound: str,
+    metadata: str,
+) -> None:
+    """The value-blind graph reads each member's rank and each key's tie from its container's
+    twin texts, counted and ranked once per container (`_RelationTally`), so for a container of
+    2,000 functions beside the holders, in the walk or in metadata, it compares those texts
+    fewer than 40 times per function, where comparing each member or key with every other would
+    take 2,000. The test wraps each twin text, a private value, as how often texts are compared
+    is the cost it bounds."""
+    size = 2000
+    twin = fingerprint._RelationTwins.twin
+
+    def counted(twins: fingerprint._RelationTwins, value: object) -> str:
+        return _CountedText(twin(twins, value))
+
+    monkeypatch.setattr(fingerprint._RelationTwins, "twin", counted)
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    container = wide.replace("{size}", str(size))
+    route.write(_WIDE_TEMPLATE.format(wide=container, bound=bound, metadata=metadata).encode())
+    module = route.load(monkeypatch)
+    info = typing.cast("api.RegistryStageInfo", module.pipeline.get_stage("probe/result"))
+    assert info["func"]() == "5"
+    _CountedText.comparisons = 0
+    api.stage_fingerprint("probe/result", info, use_manifest_cache=False)
+    assert _CountedText.comparisons < 40 * size, _CountedText.comparisons
 
 
 def test_verify_in_a_fresh_process_fails_a_fallback_stage_and_its_downstream_stage(

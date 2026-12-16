@@ -211,12 +211,13 @@ expression that writes each of its eligible observations (a parameter default, a
 statement's assignment, an `lru_cache` decorator's arguments), as a source edit moves a value with
 its expression, while body constants, other source and every other node's code stay whole; the
 set ranks and dict key texts of a walk path, and of each path inside a metadata or identity form
-the graph writes, and the keys they render, each written as its twin:
-the rank among the members' texts, and the key's text, with each owner of an eligible key written
-as a label without its state and each part, at any depth and scalar or not, whose text equals any
-eligible observation masked as a copy, so a key copied from a holder's value, whole or inside a
-tuple, is masked and a literal key that equals no observation stays, and a form too deep to write
-again is written as too deep; members and entries grouped by their twins, as the walk groups
+the graph writes, and the keys they render, each written as its twin of the member or key the
+walk or the form built at that step, also where it refers back to its container: the rank among
+the members' texts, and the key's text, with each owner of an eligible key written as a label
+without its state and each part, at any depth and scalar or not, whose text equals any eligible
+observation masked as a copy, so a key copied from a holder's value, whole or inside a tuple, is
+masked and a literal key that equals no observation stays, and only a form too deep to write as
+JSON is written as too deep; members and entries grouped by their twins, as the walk groups
 those whose exact texts are equal, which follows the values, with each path's twin prefix reaching
 a member vertex of its own, so what one member reaches stays together and which members share a
 vertex does not move with a value; every name or attribute step label whose text equals any

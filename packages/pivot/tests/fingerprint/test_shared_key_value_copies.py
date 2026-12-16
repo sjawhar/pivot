@@ -328,6 +328,13 @@ def _helper_steps(
     [
         pytest.param("{H0.VALUE: H0.read, H1.VALUE: H1.read}", 1, id="dict-keys"),
         pytest.param("{(H0.VALUE,): H0.read, (H1.VALUE,): H1.read}", 1, id="tuple-keys"),
+        # A tuple key whose first item is "bytes" is written as `["bytes", [...]]`, as a
+        # `bytes` scalar's form is, with a list where a scalar's repr would be.
+        pytest.param(
+            '{("bytes", (H0.VALUE,)): H0.read, ("bytes", (H1.VALUE,)): H1.read}',
+            1,
+            id="bytes-tag-keys",
+        ),
         pytest.param(
             "frozenset(((H0.VALUE, H0.read), (H1.VALUE, H1.read)))", 1, id="frozenset-pairs"
         ),
@@ -346,7 +353,8 @@ def test_module_scalars_copied_into_keys_or_members_rerun_with_the_fallback(
     outputs: tuple[str, str],
 ) -> None:
     """A dict key, a tuple key or a set member that copies the module scalar of the holder its
-    entry reaches moves with the value, so it cannot tell the two namespaces apart: a source edit
+    entry reaches moves with the value, also in a tuple whose first item is "bytes", which its
+    form writes as a `bytes` scalar's is, so it cannot tell the two namespaces apart: a source edit
     of `order` that moves the values takes the fallback, which reruns the stage on every
     re-import. In a tuple each holder keeps its position, so the move changes the manifest
     with no fallback, and an unchanged re-import keeps it."""

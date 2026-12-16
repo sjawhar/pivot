@@ -1887,6 +1887,121 @@ def test_copies_of_holder_values_inside_metadata_rerun_on_a_swap(
     assert manifests[0] != manifests[2], "A moved value must change the manifest"
 
 
+# Holders of one key in `_HS`, as `_METADATA_COPIES_HEAD` writes them, each labelled by a name in
+# `LABELLED`, as a dict key or in a set member, beside `_BOX`, whose `ref` is `LABELLED`, or
+# `_DEEP`, a tuple nested past the recursion limit; `{bound}` and `{metadata}` place `LABELLED`
+# in the walk or in the `Annotated` metadata of `read`'s return hint. A holder's value is a
+# number or a frozenset of one number, which `_number` reads.
+_LABELLED_HOLDERS_TAIL = """
+
+class Box:
+    pass
+
+
+_BOX = Box()
+_DEEP = 0
+for _ in range(1500):
+    _DEEP = (_DEEP,)
+LABELLED = {labelled}
+_BOX.ref = LABELLED
+
+
+def _number(value):
+    return value if type(value) is int else min(value)
+
+
+def _helper_collect(labelled):
+    holders = (
+        labelled.values()
+        if type(labelled) is dict
+        else [member if callable(member) else member[2] for member in labelled]
+    )
+    return sum(_number(holder()) * holder.weight for holder in holders)
+
+
+_BOUND = functools.partial(_helper_collect, {bound})
+
+
+def read() -> typing.Annotated[int, {metadata}]:
+    return _BOUND()
+
+
+@stage
+def result() -> str:
+    return str(read())
+
+
+with Pipeline("probe") as pipeline:
+    result()
+"""
+_LABELLED_CONTAINERS = {
+    "cyclic-keys": "{(_BOX, name): h for name, h in zip('ABC', _HS)}",
+    "cyclic-members": "frozenset((_BOX, name, h) for name, h in zip('ABC', _HS))",
+    "deep-keys": "{(_DEEP, name): h for name, h in zip('ABC', _HS)}",
+    "deep-members": "frozenset((_DEEP, name, h) for name, h in zip('ABC', _HS))",
+}
+_LABELLED_PLACEMENTS = {"walk": ("LABELLED", "None"), "metadata": ("frozenset(_HS)", "LABELLED")}
+# A holder's value as a scalar, or as a frozenset, whose observation, its form's text, a part
+# that is not a scalar can equal, so the value-blind graph decodes each form to mask its copies.
+_LABELLED_VALUES = {"scalar": "{value}", "structured": "frozenset({{{value}}})"}
+
+
+def _helper_labelled_source(
+    values: tuple[int, ...], placement: str, labelled: str, observation: str
+) -> str:
+    holders = "".join(
+        _METADATA_COPIES_HOLDER.format(
+            value=_LABELLED_VALUES[observation].format(value=value), weight=10**index
+        )
+        for index, value in enumerate(values)
+    )
+    bound, metadata = _LABELLED_PLACEMENTS[placement]
+    tail = _LABELLED_HOLDERS_TAIL.format(
+        labelled=_LABELLED_CONTAINERS[labelled], bound=bound, metadata=metadata
+    )
+    return _METADATA_COPIES_HEAD + holders + tail
+
+
+@pytest.mark.parametrize("observation", list(_LABELLED_VALUES))
+@pytest.mark.parametrize("labelled", list(_LABELLED_CONTAINERS))
+@pytest.mark.parametrize("placement", list(_LABELLED_PLACEMENTS))
+@pytest.mark.parametrize(
+    ("before_values", "after_values"),
+    [pytest.param((1, 2), (2, 1), id="two"), pytest.param((1, 1, 2), (1, 2, 1), id="three")],
+)
+def test_holders_labelled_beside_a_cycle_or_a_deep_part_take_no_fallback(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    placement: str,
+    labelled: str,
+    observation: str,
+    before_values: tuple[int, ...],
+    after_values: tuple[int, ...],
+) -> None:
+    """Holders labelled by names, as dict keys or in set members, beside a part that refers back
+    to their container or nests past the recursion limit, in the walk or in metadata: the
+    value-blind graph resolves each key and member step to what the walk or the form built there,
+    not to the part formed on its own, whose text differs where it refers back, and masks a form
+    of any depth, whether the holders' values are scalars or frozensets, so the names tell the
+    holders apart. A swap of the values changes the manifest with no fallback, and an unchanged
+    stage keeps it."""
+    manifests = _helper_moved_manifests(
+        same_stat_project,
+        monkeypatch,
+        caplog,
+        lambda values: _helper_labelled_source(values, placement, labelled, observation),
+        "source",
+        [
+            (values, _WEIGHTED_OUTPUTS[values], 0)
+            for values in (before_values, before_values, after_values)
+        ],
+        _DEFAULT_VALUE_KEY,
+    )
+    assert manifests[1] == manifests[0], "An unchanged stage must keep its manifest"
+    assert manifests[0] != manifests[2], "A moved value must change the manifest"
+
+
 @pytest.mark.parametrize("kind", ["lambda-literal", "lambda-name"])
 @pytest.mark.parametrize(
     "container",
