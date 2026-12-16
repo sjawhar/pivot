@@ -312,12 +312,13 @@ the class body". An attribute set after the class statement, or inherited, alrea
 fallback where the holders are otherwise alike, as the class that writes it is the holder.
 
 Two masked-label places can make the value-blind graph symmetric although the exact graph tells
-the holders apart: a literal label equal to an eligible observation, above, and a class with no
-source that the eligible values reach, whose key the value-blind graph writes as `<name>@*` with
-neither its identity forms nor its code digest, on both sides of a swap alike. Besides the
-symmetry case, three triggers take the fallback: a depth refusal, a wanted name the mask
-replaced no binding of, and a replaced expression that names a name the class body binds. Each
-only adds reruns.
+the holders apart: a literal label equal to an eligible observation, above, and a class that the
+eligible values reach, whose key the value-blind graph writes as `<name>@*` and whose identity
+forms it drops, and for a class with no source its code digest too, on both sides of a swap
+alike. That class can be one with no source, or one with source whose key ends in an identity
+digest (`<name>@<digest>`), as a factory-made class's does. Besides the symmetry case, three
+triggers take the fallback: a depth refusal, a wanted name the mask replaced no binding of, and a
+replaced expression that names a name the class body binds. Each only adds reruns.
 
 Classes named only in metadata receive relation labels, not a new ordinary code walk.
 

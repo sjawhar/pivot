@@ -568,27 +568,54 @@ def test_a_move_along_the_symmetry_reruns_in_a_fresh_process(tmp_path: pathlib.P
     assert (status, warnings) == ("ran", 1)
 
 
-# Two enum classes of one name with no source of their own and other members: the holders'
-# values reach them, so the value-blind graph writes each as `Mode@*`, with neither its identity
-# forms nor its code digest.
-_SOURCELESS_ENUMS = (
-    'import enum\n\nModeL = enum.IntEnum("Mode", "A B")\nModeR = enum.IntEnum("Mode", "A B C")\n'
-)
+# Two enum classes of one name and other members, `ModeL` and `ModeR`, which the holders' values
+# reach, so the value-blind graph writes each class's key as `<name>@*`, with no identity forms,
+# and with no code digest where the class has no source: classes with no source of their own, and
+# classes with source that factories make, whose keys end in an identity digest, as the module
+# holds neither by its name.
+_VALUE_CLASSES = {
+    "no-source": (
+        'import enum\n\nModeL = enum.IntEnum("Mode", "A B")\nModeR = enum.IntEnum("Mode", "A B C")\n'
+    ),
+    "identity-digest": """import enum
 
 
-def test_classes_with_no_source_that_the_values_reach_rerun_with_the_fallback(
-    tmp_path: pathlib.Path,
+def _left_mode():
+    class Mode(enum.IntEnum):
+        A = 1
+        B = 2
+
+    return Mode
+
+
+def _right_mode():
+    class Mode(enum.IntEnum):
+        A = 1
+        B = 2
+        C = 3
+
+    return Mode
+
+
+ModeL = _left_mode()
+ModeR = _right_mode()
+""",
+}
+
+
+@pytest.mark.parametrize("classes", list(_VALUE_CLASSES))
+def test_classes_the_values_reach_rerun_with_the_fallback(
+    tmp_path: pathlib.Path, classes: str
 ) -> None:
     """`pivot repro`, `pivot repro` again with nothing changed, a source edit that swaps the
-    holders' values, members of two classes with no source of their own, and `pivot repro`, each
-    in a new process. The value-blind graph leaves out what tells the classes apart, as it does
-    on both sides of a swap, so each run takes the fallback with its warning, and the swap
-    writes the new output."""
-    root, home = _helper_cli_project(
-        tmp_path, _helper_definitions("ModeL.A", "ModeR.B", _SOURCELESS_ENUMS)
-    )
+    holders' values, members of two classes the value-blind graph writes as `<name>@*`, and
+    `pivot repro`, each in a new process. The value-blind graph leaves out what tells the classes
+    apart, as it does on both sides of a swap, so each run takes the fallback with its warning,
+    and the swap writes the new output."""
+    prelude = _VALUE_CLASSES[classes]
+    root, home = _helper_cli_project(tmp_path, _helper_definitions("ModeL.A", "ModeR.B", prelude))
     runs = [_helper_repro(root, home), _helper_repro(root, home)]
-    (root / "pipeline.py").write_bytes(_helper_definitions("ModeR.B", "ModeL.A", _SOURCELESS_ENUMS))
+    (root / "pipeline.py").write_bytes(_helper_definitions("ModeR.B", "ModeL.A", prelude))
     runs.append(_helper_repro(root, home))
     assert runs == [("ran", "5", 1), ("ran", "5", 1), ("ran", "4", 1)]
 
