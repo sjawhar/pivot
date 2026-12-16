@@ -375,15 +375,17 @@ def test_every_record_of_a_single_file_holds_its_bit(
     root = made.a
     (root / _TOOL).chmod(0o755)
     notes = _write_notes(root, 0o755)
-    helpers.ok(helpers.run_pivot(root, made.home, "repro", "p/size", extra_env=on.env))
+    first = helpers.run_pivot(root, made.home, "repro", "--jsonl", "p/size", extra_env=on.env)
+    helpers.ok(first)
+    run_keys = helpers.run_keys(first.stdout)
     helpers.ok(
         helpers.run_pivot(root, made.home, "repro", "--no-commit", "p/read", extra_env=on.env)
     )
     helpers.ok(helpers.run_pivot(root, made.home, "track", str(_NOTES)))
     shared._push(root, made, on.env, "--remote-run-cache")
-    local_keys = {stage: shared._local_run_key(root, stage) for stage in ("p/make", "p/size")}
+    local_keys = {stage: run_keys[stage][:16] for stage in ("p/make", "p/size")}
     remote_keys = {
-        stage: keys.run_cache_key(shared._PREFIX, stage, helpers.lock_run_key(root, stage))
+        stage: keys.run_cache_key(shared._PREFIX, stage, run_keys[stage])
         for stage in ("p/make", "p/size")
     }
 
@@ -413,12 +415,12 @@ def test_every_record_of_a_single_file_holds_its_bit(
     }
 
     (root / _TOOL).chmod(0o644)
-    helpers.ok(helpers.run_pivot(root, made.home, "repro", "p/make", extra_env=on.env))
+    flipped = helpers.run_pivot(root, made.home, "repro", "--jsonl", "p/make", extra_env=on.env)
+    helpers.ok(flipped)
+    flipped_key = helpers.run_keys(flipped.stdout)["p/make"]
     shared._push(root, made, on.env, "--remote-run-cache", "p/make")
-    flipped_local = shared._local_run_key(root, "p/make")
-    flipped_remote = keys.run_cache_key(
-        shared._PREFIX, "p/make", helpers.lock_run_key(root, "p/make")
-    )
+    flipped_local = flipped_key[:16]
+    flipped_remote = keys.run_cache_key(shared._PREFIX, "p/make", flipped_key)
 
     assert flipped_local != local_keys["p/make"], "the local key does not hold the input's bit"
     assert flipped_remote != remote_keys["p/make"], "the remote key does not hold the input's bit"
@@ -503,7 +505,7 @@ def test_an_unchanged_owner_bit_keeps_the_stage_cached_and_restores_the_row(
     made = _made(tmp_path, remote)
     with helpers.umask(0o002):
         (made.a / _TOOL).chmod(0o674)
-        shared._run_and_push(made, remote)
+        a_keys = shared._run_and_push(made, remote)
         again = shared._repro(made.a, made, remote)
     with helpers.umask(0o022):
         (made.b / _TOOL).chmod(0o641)
@@ -517,13 +519,7 @@ def test_an_unchanged_owner_bit_keeps_the_stage_cached_and_restores_the_row(
         restored.stdout
     )
     assert collections.Counter(shared._ran(made.log)) == collections.Counter(_STAGES)
-    assert {
-        stage: (shared._local_run_key(made.b, stage), helpers.lock_run_key(made.b, stage))
-        for stage in _STAGES
-    } == {
-        stage: (shared._local_run_key(made.a, stage), helpers.lock_run_key(made.a, stage))
-        for stage in _STAGES
-    }
+    assert helpers.run_keys(restored.stdout) == a_keys, restored.stdout
 
 
 def test_a_symlinked_input_takes_its_targets_bit(tmp_path: pathlib.Path) -> None:
@@ -556,15 +552,16 @@ def test_group_or_other_execute_bits_change_nothing(tmp_path: pathlib.Path) -> N
     root, home, log = _local_project(tmp_path)
     notes = _write_notes(root, 0o644)
     helpers.ok(helpers.run_pivot(root, home, "track", str(_NOTES)))
-    helpers.ok(helpers.run_pivot(root, home, "repro"))
-    run_keys = {stage: helpers.lock_run_key(root, stage) for stage in _STAGES}
+    first = helpers.run_pivot(root, home, "repro", "--jsonl")
+    helpers.ok(first)
     for path in (root / _TOOL, root / _SCRIPT, notes):
         path.chmod(stat.S_IMODE(path.stat().st_mode) ^ _GROUP_AND_OTHER_EXECUTE)
 
     status = _status(root, home)
     ran = helpers.run_pivot(root, home, "repro", "--jsonl")
     helpers.ok(ran)
-    helpers.ok(helpers.run_pivot(root, home, "repro", "--force"))
+    forced = helpers.run_pivot(root, home, "repro", "--force", "--jsonl")
+    helpers.ok(forced)
 
     assert {stage: row[0] for stage, row in _stage_rows(status).items()} == dict.fromkeys(
         _STAGES, "cached"
@@ -574,7 +571,7 @@ def test_group_or_other_execute_bits_change_nothing(tmp_path: pathlib.Path) -> N
     ]
     assert helpers.stage_statuses(ran.stdout) == dict.fromkeys(_STAGES, "cached"), ran.stdout
     assert collections.Counter(shared._ran(log)) == collections.Counter(dict.fromkeys(_STAGES, 2))
-    assert {stage: helpers.lock_run_key(root, stage) for stage in _STAGES} == run_keys
+    assert helpers.run_keys(forced.stdout) == helpers.run_keys(first.stdout), forced.stdout
 
 
 # =============================================================================
@@ -1353,7 +1350,7 @@ def test_a_leave_out_dry_run_predicts_the_restore_that_gives_the_file_its_bit(
     run_out = ran.stdout + ran.stderr
     assert dry_run.returncode == 0, dry_out
     assert json.loads(dry_run.stdout) == {
-        "stages": {"t/run": helpers.run_row(case.root, "t/run")}
+        "stages": {"t/run": helpers.run_row(helpers.run_keys(ran.stdout)["t/run"])}
     }, dry_out
     assert ran.returncode == 0, run_out
     assert helpers.stage_statuses(ran.stdout) == {"t/run": "ran"}, run_out
@@ -1381,7 +1378,7 @@ def test_a_leave_out_dry_run_predicts_the_restore_that_links_the_whole_tree(
     run_out = ran.stdout + ran.stderr
     assert dry_run.returncode == 0, dry_out
     assert json.loads(dry_run.stdout) == {
-        "stages": {"t/run": helpers.run_row(case.root, "t/run")}
+        "stages": {"t/run": helpers.run_row(helpers.run_keys(ran.stdout)["t/run"])}
     }, dry_out
     assert ran.returncode == 0, run_out
     assert helpers.stage_statuses(ran.stdout) == {"t/run": "ran"}, run_out

@@ -1014,7 +1014,7 @@ def test_checkout_missing_checkout_expands_a_mapped_stage_whose_producer_reads_a
     before any stage reads them, so its expansion explains p/plan, which reads data/raw/dir/, as
     if dir held the tracked f.txt that it restores (``cli_helpers.restorable_tracked_files``):
     p/plan is current, p/cut expands, and checkout restores the output of each instance. The dry
-    run after it finds each stage and instance current, with the key its lock records."""
+    run after it finds each stage and instance current, with the key the run after it reports."""
     root, home = _project(initialized, tmp_path / "project")
     tracked = _read_directory_project(_Project(root, home), _MAPPED_OVER_A_READ_DIRECTORY_CODE)
     outputs = [root / "data" / "p" / f"cut@{key}.txt" for key in ("f", "present")]
@@ -1027,8 +1027,11 @@ def test_checkout_missing_checkout_expands_a_mapped_stage_whose_producer_reads_a
     assert tracked.is_file(), checked_out.stderr
     assert [output.is_file() for output in outputs] == [True, True], checked_out.stderr
     document, _ = helpers.dry_run_keep_going(root, home)
+    ran, _ = helpers.run_keep_going(root, home)
+    helpers.ok(ran)
+    run_keys = helpers.run_keys(ran.stdout)
     assert document["stages"] == {
-        name: helpers.unchanged_row(helpers.lock_run_key(root, name))
+        name: helpers.unchanged_row(run_keys[name])
         for name in ("alpha/stage_a", "p/plan", "p/cut@f", "p/cut@present")
     }
 

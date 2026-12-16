@@ -605,7 +605,9 @@ def test_repro_all_tracked_keep_going_and_its_dry_run_leave_out_a_producer_readi
         )
         assert dry_run.exit_code == 1, dry_run.output
         assert json.loads(dry_run.stdout) == {
-            "stages": {"alpha/stage_a": helpers.run_row(cwd, "alpha/stage_a")}
+            "stages": {
+                "alpha/stage_a": helpers.run_row(helpers.run_keys(ran.stdout)["alpha/stage_a"])
+            }
         }, dry_run.output
         assert ran.exit_code == 1, ran.output
         assert helpers.stage_statuses(ran.stdout) == {"alpha/stage_a": "ran"}, ran.output
@@ -665,7 +667,7 @@ def _helper_assert_only_alpha_runs(dry_run: Result, ran: Result, skipped: list[s
     runs alpha/stage_a alone, and each gives exactly the `Skipping:` lines ``skipped``."""
     assert dry_run.exit_code == 0, dry_run.output
     assert json.loads(dry_run.stdout) == {
-        "stages": {"alpha/stage_a": helpers.run_row(pathlib.Path.cwd(), "alpha/stage_a")}
+        "stages": {"alpha/stage_a": helpers.run_row(helpers.run_keys(ran.stdout)["alpha/stage_a"])}
     }, dry_run.output
     assert helpers.skipping_lines(dry_run.stderr) == skipped, dry_run.output
     assert ran.exit_code == 0, ran.output
@@ -1055,7 +1057,9 @@ def test_tracked_keep_going_and_dry_run_keep_going_read_a_symlink_tree_as_the_re
         assert dry_run.exit_code == 0, dry_run.output
         assert json.loads(dry_run.stdout) == {
             "stages": {
-                "alpha/stage_a": helpers.unchanged_row(helpers.lock_run_key(cwd, "alpha/stage_a"))
+                "alpha/stage_a": helpers.unchanged_row(
+                    helpers.run_keys(ran.stdout)["alpha/stage_a"]
+                )
             }
         }, dry_run.output
         assert helpers.skipping_lines(dry_run.stderr) == _IMAGES_SKIPPED, dry_run.output
@@ -1346,11 +1350,12 @@ def test_tracked_keep_going_and_dry_run_keep_going_restore_an_empty_listing_from
             runner, cwd, monkeypatch, _helper_empty_listing, modes
         )
 
+        run_keys = helpers.run_keys(ran.stdout)
         assert dry_run.exit_code == 0, dry_run.output
         assert json.loads(dry_run.stdout) == {
             "stages": {
-                "alpha/stage_a": helpers.run_row(cwd, "alpha/stage_a"),
-                "dirs/scan": helpers.run_row(cwd, "dirs/scan"),
+                "alpha/stage_a": helpers.run_row(run_keys["alpha/stage_a"]),
+                "dirs/scan": helpers.run_row(run_keys["dirs/scan"]),
             }
         }, dry_run.output
         assert ran.exit_code == 0, ran.output
@@ -1764,11 +1769,14 @@ def test_repro_all_dry_run_keep_going_checkout_missing_counts_a_cached_file_as_p
         without = runner.invoke(cli.cli, helpers.DRY_RUN_KEEP_GOING)
         dry_run, ran = _helper_checkout_missing_dry_run_and_run(runner)
 
+        run_keys = helpers.run_keys(ran.stdout)
         assert dry_run.exit_code == 0, dry_run.output
         assert json.loads(dry_run.stdout) == {
             "stages": {
-                "alpha/stage_a": helpers.unchanged_row(helpers.lock_run_key(cwd, "alpha/stage_a")),
-                "kept/read_0": helpers.run_row(cwd, "kept/read_0", "Input dependencies changed"),
+                "alpha/stage_a": helpers.unchanged_row(run_keys["alpha/stage_a"]),
+                "kept/read_0": helpers.run_row(
+                    run_keys["kept/read_0"], "Input dependencies changed"
+                ),
             }
         }, dry_run.output
         assert helpers.skipping_lines(dry_run.stderr) == [_READER_SKIPPED], dry_run.output
@@ -1806,11 +1814,12 @@ def test_repro_all_dry_run_keep_going_checkout_missing_counts_a_file_reached_thr
 
         dry_run, ran = _helper_checkout_missing_dry_run_and_run(runner)
 
+        run_keys = helpers.run_keys(ran.stdout)
         assert dry_run.exit_code == 0, dry_run.output
         assert json.loads(dry_run.stdout) == {
             "stages": {
-                "alpha/stage_a": helpers.run_row(cwd, "alpha/stage_a"),
-                "kept/read_0": helpers.run_row(cwd, "kept/read_0"),
+                "alpha/stage_a": helpers.run_row(run_keys["alpha/stage_a"]),
+                "kept/read_0": helpers.run_row(run_keys["kept/read_0"]),
             }
         }, dry_run.output
         assert helpers.skipping_lines(dry_run.stderr) == [], dry_run.output
@@ -1851,11 +1860,12 @@ def test_repro_all_dry_run_keep_going_checkout_missing_follows_the_restored_dire
             "Skipping: Stage 'cat/read_0' depends on input 'images/cat.png' "
             + "(path data/raw/images/cat.png), which does not exist"
         ]
+        run_keys = helpers.run_keys(ran.stdout)
         assert dry_run.exit_code == 0, dry_run.output
         assert json.loads(dry_run.stdout) == {
             "stages": {
-                "alpha/stage_a": helpers.run_row(cwd, "alpha/stage_a"),
-                "dirs/scan": helpers.run_row(cwd, "dirs/scan"),
+                "alpha/stage_a": helpers.run_row(run_keys["alpha/stage_a"]),
+                "dirs/scan": helpers.run_row(run_keys["dirs/scan"]),
             }
         }, dry_run.output
         assert helpers.skipping_lines(dry_run.stderr) == skipped, dry_run.output
@@ -1926,7 +1936,9 @@ def test_repro_all_dry_run_keep_going_target_naming_no_stage_lists_what_the_run_
 
         assert dry_run.exit_code == 0, dry_run.output
         assert json.loads(dry_run.stdout) == {
-            "stages": {"alpha/stage_a": helpers.run_row(cwd, "alpha/stage_a")}
+            "stages": {
+                "alpha/stage_a": helpers.run_row(helpers.run_keys(ran.stdout)["alpha/stage_a"])
+            }
         }, dry_run.output
         assert helpers.skipping_lines(dry_run.stderr) == [_READER_SKIPPED], dry_run.output
         assert ran.exit_code == 0, ran.output
@@ -2038,9 +2050,9 @@ def test_repro_all_dry_run_keep_going_left_out_target_fails_after_the_output(
     document: list[str] | None,
 ) -> None:
     """R4 in the dry run: the document for the targets left is printed on stdout (an empty one
-    when none is left), then the command exits 1 naming the left-out target and the missing
-    file, as the run does; under --quiet without --jsonl, which prints nothing, it still exits
-    1."""
+    when none is left), each stage with the key the run after it reports, then the command exits
+    1 naming the left-out target and the missing file, as the run does; under --quiet without
+    --jsonl, which prints nothing, it still exits 1."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         _helper_reader_project(cwd)
         command = ["repro", "--all", "--keep-going", "--dry-run", *targets]
@@ -2053,13 +2065,15 @@ def test_repro_all_dry_run_keep_going_left_out_target_fails_after_the_output(
         if document is None:
             assert result.stdout == "", result.output
         else:
+            ran = runner.invoke(cli.cli, ["repro", "--all", "--keep-going", "--jsonl", *targets])
+            run_keys = helpers.run_keys(ran.stdout)
             assert json.loads(result.stdout) == {
                 "stages": {
                     name: {
                         "would_run": True,
                         "reason": "No previous run",
                         "outcome": "run",
-                        "run_key": helpers.workspace_run_key(cwd, name),
+                        "run_key": run_keys[name],
                     }
                     for name in document
                 }

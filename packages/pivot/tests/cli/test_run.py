@@ -150,7 +150,7 @@ def _run_as_predicted(
 ) -> None:
     """Check that the prediction ran nothing, then run `_DECIDED_TARGETS` with `pivot run
     --json`, and check that each stage whose ``predicted`` outcome is not `waits` completes with
-    that outcome and run key, and leaves a lock that records that key."""
+    that outcome and run key, and that the same `pivot run` again skips it with that key."""
     assert _output(pipeline, "restored").read_text() == "EDITED", "the prediction restored"
     assert _output(pipeline, "changed").read_text() == "CHANGED", "the prediction ran a stage"
     ran = runner.invoke(cli.cli, ["run", "--json", *_DECIDED_TARGETS])
@@ -161,8 +161,11 @@ def _run_as_predicted(
     assert {
         name: (completed[name]["outcome"], completed[name]["run_key"]) for name in decided
     } == decided
-    assert {name: helpers.lock_run_key(pipeline.root, name) for name in decided} == {
-        name: key for name, (_, key) in decided.items()
+    again = runner.invoke(cli.cli, ["run", "--json", *_DECIDED_TARGETS])
+    assert again.exit_code == 0, again.output
+    repeated = helpers.completed_stages(again.stdout)
+    assert {name: (repeated[name]["outcome"], repeated[name]["run_key"]) for name in decided} == {
+        name: ("skip", key) for name, (_, key) in decided.items()
     }
 
 

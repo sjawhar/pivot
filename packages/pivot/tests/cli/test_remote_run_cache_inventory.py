@@ -154,7 +154,8 @@ def test_a_v0_11_3_lock_reads_the_same(tmp_path: pathlib.Path) -> None:
     fmt/count's file output, which reads with ``isexec: None`` (v0.11.3 records no executable
     bit). `pivot checkout` restores v0.11.3's outputs, and `pivot status` then calls fmt/plan,
     whose lock records only a directory, cached, and fmt/count stale, with the reason that names
-    a lock written before Pivot recorded executable bits.
+    a lock written before Pivot recorded executable bits, each with the run key of the `pivot
+    repro` after it.
 
     The expected LockData and listing were printed at fdafb05c with::
 
@@ -191,8 +192,12 @@ def test_a_v0_11_3_lock_reads_the_same(tmp_path: pathlib.Path) -> None:
 
     helpers.ok(helpers.run_pivot(root, home, "checkout"))
     status = helpers.run_pivot(root, home, "status", "--json")
+    outputs = _helper_outputs(root)
+    ran = helpers.run_pivot(root, home, "repro", "--jsonl")
+    helpers.ok(ran)
+    run_keys = helpers.run_keys(ran.stdout)
 
-    assert _helper_outputs(root) == _V0_11_3_OUTPUTS
+    assert outputs == _V0_11_3_OUTPUTS
     assert status.returncode == 0, status.stdout + status.stderr
     assert json.loads(status.stdout)["stages"] == [
         {
@@ -201,7 +206,7 @@ def test_a_v0_11_3_lock_reads_the_same(tmp_path: pathlib.Path) -> None:
             "reason": "unchanged",
             "upstream_stale": [],
             "outcome": "skip",
-            "run_key": helpers.lock_run_key(root, "fmt/plan"),
+            "run_key": run_keys["fmt/plan"],
         },
         {
             "name": "fmt/count",
@@ -209,7 +214,7 @@ def test_a_v0_11_3_lock_reads_the_same(tmp_path: pathlib.Path) -> None:
             "reason": "Lock written before Pivot recorded executable bits",
             "upstream_stale": [],
             "outcome": "run",
-            "run_key": helpers.lock_run_key(root, "fmt/count"),
+            "run_key": run_keys["fmt/count"],
         },
     ]
 
@@ -427,12 +432,13 @@ def _place_rows(
     key, the bytes a push sends. Returns each row's object key and bytes."""
     placed = dict[str, bytes]()
     with _clone(runner, tmp_path, bucket) as root:
-        _ok(runner.invoke(cli.cli, ["repro"]))
+        ran = _ok(runner.invoke(cli.cli, ["repro", "--jsonl"]))
         _ok(runner.invoke(cli.cli, ["push"]))
         with state.StateDB(root / ".pivot", readonly=True) as db:
             local = dict(db.list_run_cache_rows())
+        run_keys = helpers.run_keys(ran.stdout)
         for stage in shared._CHAIN:
-            run_key = helpers.lock_run_key(root, stage)
+            run_key = run_keys[stage]
             placed[keys.run_cache_key(shared._PREFIX, stage, run_key)] = local[
                 f"{stage}:{run_key[:16]}"
             ]

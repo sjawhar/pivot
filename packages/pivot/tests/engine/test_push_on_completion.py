@@ -48,9 +48,16 @@ def _ok(result: click.testing.Result) -> click.testing.Result:
     return result
 
 
-def _row_key(root: pathlib.Path, remote: _Remote, stage: str) -> str:
-    """The name of ``stage``'s row on ``remote`` at the run key of its lock in ``root``."""
-    return f"{remote.prefix}ac/{stage}/{helpers.lock_run_key(root, stage)}.json"
+def _row_key(remote: _Remote, stage: str, run_key: str) -> str:
+    """The name of ``stage``'s row on ``remote`` at ``run_key``."""
+    return f"{remote.prefix}ac/{stage}/{run_key}.json"
+
+
+def _reported_keys(runner: click.testing.CliRunner, *targets: str) -> dict[str, str]:
+    """The run key each stage reports in `pivot repro --jsonl` of ``targets`` (every stage, with
+    none). A text-mode run names no key; this run, after it, skips each stage that run finished,
+    at that run's key."""
+    return helpers.run_keys(_ok(runner.invoke(cli.cli, ["repro", "--jsonl", *targets])).stdout)
 
 
 def _failure(stage: str, detail: str) -> str:
@@ -105,7 +112,7 @@ def test_repro_push_pushes_no_blocked_stage(
         (root / "pipeline.py").write_text(failing)
         result = runner.invoke(cli.cli, ["repro", "--push"])
         assert result.exit_code == 1, result.output
-        first_row = _row_key(root, remote, "p/first")
+        first_row = _row_key(remote, "p/first", _reported_keys(runner, "p/first")["p/first"])
 
     assert shared._ran(log) == ["p/first", "p/second"]
     assert result.stdout.splitlines()[-1] == shared.pushed_line(_REMOTE, created=1)
@@ -141,8 +148,9 @@ def test_a_failed_repro_push_is_named_and_exits_non_zero(
         restores._chain_project(root, log, remote.url)
         result = runner.invoke(cli.cli, ["repro", "--push", *flags])
         assert result.exit_code == 1, result.output
-        key = helpers.lock_run_key(root, "p/first")
-        later_rows = sorted(_row_key(root, remote, stage) for stage in _CHAIN[1:])
+        run_keys = _reported_keys(runner)
+        key = run_keys["p/first"]
+        later_rows = sorted(_row_key(remote, stage, run_keys[stage]) for stage in _CHAIN[1:])
 
     assert shared._ran(log) == list(_CHAIN)
     assert result.stdout.splitlines()[-1] == shared.pushed_line(_REMOTE, created=2, failed=1)
@@ -236,9 +244,9 @@ def test_no_commit_push_sends_only_committed_stages(
     log = tmp_path / "stage-runs.log"
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
         restores._chain_project(root, log, remote.url)
-        _ok(runner.invoke(cli.cli, ["repro", "p/first"]))
+        ran_first = _ok(runner.invoke(cli.cli, ["repro", "--jsonl", "p/first"]))
         result = _ok(runner.invoke(cli.cli, ["repro", "--push", "--no-commit"]))
-        first_row = _row_key(root, remote, "p/first")
+        first_row = _row_key(remote, "p/first", helpers.run_keys(ran_first.stdout)["p/first"])
         objects = shared._output_hashes(root, "p/first")
 
     assert shared._ran(log) == list(_CHAIN)

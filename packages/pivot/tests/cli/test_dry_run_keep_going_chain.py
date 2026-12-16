@@ -230,15 +230,16 @@ def _waiting_row(producer: str) -> dict[str, object]:
     }
 
 
-def _lost_plan_rows(root: pathlib.Path) -> dict[str, dict[str, object]]:
+def _lost_plan_rows(run_key: str) -> dict[str, dict[str, object]]:
     """The dry run's rows of p/plan, whose outputs are on neither the disk nor the cache, which
-    the run runs though a pull would restore them, and of p/cut, which waits for it."""
+    the run runs with ``run_key`` though a pull would restore them, and of p/cut, which waits for
+    it."""
     return {
         "p/plan": {
             "would_run": True,
             "reason": "Outputs missing from cache",
             "outcome": "run",
-            "run_key": helpers.lock_run_key(root, "p/plan"),
+            "run_key": run_key,
         },
         "p/cut": {
             "would_run": True,
@@ -334,7 +335,7 @@ def test_dry_run_keep_going_refuses_a_mapped_stage_over_a_missing_tracked_file(
     assert "data/p/cut@a.txt: it is output 'data/p/cut@a.txt' of stage 'p/cut@a'" in reason
     assert document == {
         "stages": {
-            "p/plan": helpers.unchanged_row(helpers.lock_run_key(root, "p/plan")),
+            "p/plan": helpers.unchanged_row(helpers.run_keys(ran.stdout)["p/plan"]),
             "p/cut": helpers.refused_row(reason),
             **_BLOCKED_BY_CUT,
         }
@@ -381,6 +382,7 @@ def test_mapped_refusal_keeps_authored_layout_and_escapes_only_the_outside_filen
     explained = helpers.ok(
         helpers.run_pivot(root, home, "repro", "--all", "--keep-going", "--explain")
     )
+    ran, _ = helpers.run_keep_going(root, home)
 
     reason = (
         "cannot expand over the files of 'p/plan': The following tracked files are missing:\n"
@@ -390,7 +392,7 @@ def test_mapped_refusal_keeps_authored_layout_and_escapes_only_the_outside_filen
     )
     assert document == {
         "stages": {
-            "p/plan": helpers.unchanged_row(helpers.lock_run_key(root, "p/plan")),
+            "p/plan": helpers.unchanged_row(helpers.run_keys(ran.stdout)["p/plan"]),
             "p/cut": helpers.refused_row(reason),
             **_BLOCKED_BY_CUT,
         }
@@ -436,7 +438,7 @@ def test_dry_run_keep_going_shows_a_mapped_stage_the_run_fails_for_any_refusal(
     }, ran.stdout
     assert document == {
         "stages": {
-            "p/plan": helpers.unchanged_row(helpers.lock_run_key(root, "p/plan")),
+            "p/plan": helpers.unchanged_row(helpers.run_keys(ran.stdout)["p/plan"]),
             "p/cut": helpers.refused_row(reason),
             **_BLOCKED_BY_CUT,
         }
@@ -444,7 +446,7 @@ def test_dry_run_keep_going_shows_a_mapped_stage_the_run_fails_for_any_refusal(
     helpers.ok(outside)
     assert json.loads(outside.stdout) == {
         "stages": {
-            "p/plan": helpers.unchanged_row(helpers.lock_run_key(root, "p/plan")),
+            "p/plan": helpers.unchanged_row(helpers.run_keys(ran.stdout)["p/plan"]),
             "p/cut": helpers.refused_row(reason),
             **_BLOCKED_BY_CUT,
         }
@@ -511,7 +513,9 @@ def test_dry_run_keep_going_leaves_a_mapped_stage_not_expanded_over_a_producer_o
     document, stderr = helpers.dry_run_keep_going(root, home, *options, *targets)
     ran, _ = helpers.run_keep_going(root, home, *options, *targets)
 
-    assert document == {"stages": {**_lost_plan_rows(root), **chained}}, stderr
+    assert document == {
+        "stages": {**_lost_plan_rows(helpers.run_keys(ran.stdout)["p/plan"]), **chained}
+    }, stderr
     assert ran.returncode == 0, ran.stdout + ran.stderr
     statuses = helpers.stage_statuses(ran.stdout)
     assert statuses == {"p/plan": "ran", **dict.fromkeys(added, "cached")}, ran.stdout
@@ -581,7 +585,9 @@ def test_dry_run_keep_going_lists_the_stages_the_run_fails_over_a_pullable_produ
     assert isinstance(reason, str)
     assert reason.startswith(f"cannot expand over the files of 'p/plan': {refused}"), reason
     assert named in reason, reason
-    assert document == {"stages": {**_lost_plan_rows(root), **_CHAINED_ROWS}}, stderr
+    assert document == {
+        "stages": {**_lost_plan_rows(helpers.run_keys(ran.stdout)["p/plan"]), **_CHAINED_ROWS}
+    }, stderr
 
 
 def test_dry_run_keep_going_lists_the_instances_a_failing_mapped_target_is_mapped_over(
@@ -609,11 +615,12 @@ def test_dry_run_keep_going_lists_the_instances_a_failing_mapped_target_is_mappe
     assert isinstance(reason, str)
     assert reason.startswith(_BUILD_REFUSED), reason
     assert _BUILD_OUTPUT_NAMED in reason, reason
+    run_keys = helpers.run_keys(ran.stdout)
     assert document == {
         "stages": {
-            "p/plan": helpers.unchanged_row(helpers.lock_run_key(root, "p/plan")),
-            "p/cut@a": helpers.unchanged_row(helpers.lock_run_key(root, "p/cut@a")),
-            "p/cut@b": helpers.unchanged_row(helpers.lock_run_key(root, "p/cut@b")),
+            "p/plan": helpers.unchanged_row(run_keys["p/plan"]),
+            "p/cut@a": helpers.unchanged_row(run_keys["p/cut@a"]),
+            "p/cut@b": helpers.unchanged_row(run_keys["p/cut@b"]),
             "p/build": helpers.refused_row(reason),
         }
     }, stderr
@@ -646,10 +653,11 @@ def test_dry_run_keep_going_lists_the_instances_of_a_chain_another_pipeline_reac
     ]
     statuses = helpers.stage_statuses(ran.stdout)
     assert statuses == {"prep/plan": "cached", **dict.fromkeys(instances, "ran")}, ran.stdout
+    run_keys = helpers.run_keys(ran.stdout)
     assert document == {
         "stages": {
-            "prep/plan": helpers.unchanged_row(helpers.lock_run_key(root, "prep/plan")),
-            **{f"prep/cut@{key}": helpers.run_row(root, f"prep/cut@{key}") for key in "ab"},
+            "prep/plan": helpers.unchanged_row(run_keys["prep/plan"]),
+            **{f"prep/cut@{key}": helpers.run_row(run_keys[f"prep/cut@{key}"]) for key in "ab"},
             **{
                 f"{template}@{key}": _waiting_row(f"{over}@{key}")
                 for template, over in (("prep/build", "prep/cut"), ("report/final", "prep/build"))
@@ -685,10 +693,11 @@ def test_dry_run_keep_going_lists_the_instances_a_re_entered_pipeline_lists_out_
     ]
     statuses = helpers.stage_statuses(ran.stdout)
     assert statuses == {"alpha/plan": "cached", **dict.fromkeys(instances, "ran")}, ran.stdout
+    run_keys = helpers.run_keys(ran.stdout)
     assert document == {
         "stages": {
-            "alpha/plan": helpers.unchanged_row(helpers.lock_run_key(root, "alpha/plan")),
-            **{f"alpha/cut@{key}": helpers.run_row(root, f"alpha/cut@{key}") for key in "ab"},
+            "alpha/plan": helpers.unchanged_row(run_keys["alpha/plan"]),
+            **{f"alpha/cut@{key}": helpers.run_row(run_keys[f"alpha/cut@{key}"]) for key in "ab"},
             **{
                 f"{template}@{key}": _waiting_row(f"{over}@{key}")
                 for template, over in (("beta/build", "alpha/cut"), ("alpha/final", "beta/build"))
@@ -739,12 +748,15 @@ def test_dry_run_keep_going_lists_the_instance_a_blocked_instance_target_is_mapp
     assert reason.startswith(_BUILD_REFUSED), reason
     assert _BUILD_OUTPUT_NAMED in reason, reason
     if producer == "only_pullable":
-        assert document == {"stages": {**_lost_plan_rows(root), **_CHAINED_ROWS}}, stderr
+        assert document == {
+            "stages": {**_lost_plan_rows(helpers.run_keys(ran.stdout)["p/plan"]), **_CHAINED_ROWS}
+        }, stderr
         return
+    run_keys = helpers.run_keys(ran.stdout)
     assert document == {
         "stages": {
-            "p/plan": helpers.unchanged_row(helpers.lock_run_key(root, "p/plan")),
-            "p/cut@a": helpers.unchanged_row(helpers.lock_run_key(root, "p/cut@a")),
+            "p/plan": helpers.unchanged_row(run_keys["p/plan"]),
+            "p/cut@a": helpers.unchanged_row(run_keys["p/cut@a"]),
             "p/build": helpers.refused_row(reason),
             "p/final": helpers.blocked_row("p/build", ["p/build"]),
         }
@@ -777,6 +789,7 @@ def test_dry_run_keep_going_lists_the_stages_upstream_of_a_mapped_target_not_exp
 
     document, stderr = helpers.dry_run_keep_going(root, home, *targets)
     ran, _ = helpers.run_keep_going(root, home, *targets)
+    run_keys = helpers.run_keys(ran.stdout)
 
     assert document == {
         "stages": {
@@ -784,9 +797,9 @@ def test_dry_run_keep_going_lists_the_stages_upstream_of_a_mapped_target_not_exp
                 "would_run": True,
                 "reason": "Code changed",
                 "outcome": "run",
-                "run_key": helpers.lock_run_key(root, "p/plan"),
+                "run_key": run_keys["p/plan"],
             },
-            "p/shared": helpers.unchanged_row(helpers.lock_run_key(root, "p/shared")),
+            "p/shared": helpers.unchanged_row(run_keys["p/shared"]),
             "p/cut": {
                 "would_run": True,
                 "reason": "Not yet expanded: waits for 'p/plan': Code changed",
@@ -824,7 +837,7 @@ def test_dry_run_keep_going_limit_a_mapped_stage_its_producer_must_run_for(
                 "would_run": True,
                 "reason": "Code changed",
                 "outcome": "run",
-                "run_key": helpers.lock_run_key(root, "p/plan"),
+                "run_key": helpers.run_keys(ran.stdout)["p/plan"],
             },
             "p/cut": {
                 "would_run": True,
@@ -870,22 +883,20 @@ def test_dry_run_keep_going_reads_the_keys_a_no_commit_run_reads(
 
     document, stderr = helpers.dry_run_keep_going(root, home, "--no-commit")
     ran, _ = helpers.run_keep_going(root, home, "--no-commit")
+    run_keys = helpers.run_keys(ran.stdout)
 
     assert document == {
         "stages": {
             # The skip restores data/p/plan/ to its lock's record, without c.txt
-            "p/plan": helpers.unchanged_row(helpers.lock_run_key(root, "p/plan"))
+            "p/plan": helpers.unchanged_row(run_keys["p/plan"])
             if tree == "listing_lost"
             else {
                 "would_run": False,
                 "reason": "restore outputs from cache",
                 "outcome": "restore",
-                "run_key": helpers.lock_run_key(root, "p/plan"),
+                "run_key": run_keys["p/plan"],
             },
-            **{
-                name: helpers.unchanged_row(helpers.lock_run_key(root, name))
-                for name in _CHAIN_INSTANCES
-            },
+            **{name: helpers.unchanged_row(run_keys[name]) for name in _CHAIN_INSTANCES},
         }
     }, stderr
     assert ran.returncode == 0, ran.stdout + ran.stderr

@@ -511,7 +511,9 @@ def test_a_missing_tracked_input_is_judged_by_its_pvt_without_ignored_files(
     (tracked / "grade.py").write_text("print('grade')\n")
     (tracked / "__pycache__" / "grade.cpython-312.pyc").write_bytes(b"\x00bytecode")
     _ok(helpers.run_pivot(root, home, "track", "data/raw/server"))
-    assert _ran(root, home) == {"p/lane": "ran"}
+    ran = helpers.run_pivot(root, home, "repro", "--jsonl")
+    _ok(ran)
+    assert helpers.stage_statuses(ran.stdout) == {"p/lane": "ran"}, ran.stdout
 
     shutil.rmtree(tracked)
     result = helpers.run_pivot(root, home, "repro", "--dry-run", "--allow-missing", "--json")
@@ -519,5 +521,5 @@ def test_a_missing_tracked_input_is_judged_by_its_pvt_without_ignored_files(
     assert result.returncode == 0, result.stdout + result.stderr
     plan = json.loads(result.stdout[result.stdout.index("{") :])
     assert plan["stages"] == {
-        "p/lane": helpers.unchanged_row(helpers.lock_run_key(root, "p/lane"))
+        "p/lane": helpers.unchanged_row(helpers.run_keys(ran.stdout)["p/lane"])
     }, plan
