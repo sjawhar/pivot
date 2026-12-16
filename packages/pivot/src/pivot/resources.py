@@ -1,10 +1,3 @@
-"""What each stage requests of the scheduler, against the capacity of each resource.
-
-A run's start (``engine.start.plan``) resolves the requests of the stages and mapped stages it
-holds before any stage starts, and refuses the run when one requests more of a resource than its
-capacity; each prediction of the run takes the same start, so it refuses alike.
-"""
-
 from __future__ import annotations
 
 from typing import TYPE_CHECKING

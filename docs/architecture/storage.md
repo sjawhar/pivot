@@ -27,8 +27,8 @@ Each kind of entry has a prefix constant at the top of `state.py`:
 
 A file-hash key costs no system call to build; the stat in its value decides whether the cached
 hash still applies, so a link re-pointed at another file no longer matches.
-Output and dependency generation state, its readers and its writers have been removed.
-An old lock's `dep_generations` key is ignored, with no migration; run-cache keys are unchanged.
+StateDB holds no output or dependency generation state. An old lock's `dep_generations` key is
+ignored, with no migration; run-cache keys do not depend on it.
 
 A `nocommit:` record holds a `--no-commit` run's code manifest, the inputs it read (dependency
 hashes and params), its output hashes and paths, each single file's executable bit among its

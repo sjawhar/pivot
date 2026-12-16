@@ -999,8 +999,8 @@ StateDB is an LMDB-backed key-value store for all pipeline state. Its key prefix
   member to the stage's `nocommit:` record in its own transaction, so a crash
   never leaves the member unrecorded. Coordinator restores use the same
   ownership rule.
-- StateDB contains no output or dependency generation state. Stat-validated
-  file hashes remain the fast path for unchanged files.
+- StateDB holds no output or dependency generation state. Stat-validated file
+  hashes are the fast path for unchanged files.
 
 ## Concurrency Safety
 

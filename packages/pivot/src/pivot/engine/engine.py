@@ -2275,7 +2275,8 @@ class Engine:
             inputs_met = True
 
         async def _end_the_wait_for_inputs() -> None:
-            # Missing inputs no longer prevent this run; keep-going may still skip broken stages
+            # The inputs the waiting run lacked are there: it runs; keep-going may still skip
+            # broken stages
             if inputs_met and self._missing_dependency_run is not None:
                 self._missing_dependency_run = None
                 self._pipeline_error = None

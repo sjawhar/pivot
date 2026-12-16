@@ -9,11 +9,11 @@ symptoms: ["duplicate cache entries", "symlink path confusion", "slow warm hash 
 
 ## Correction — 2026-12-11
 
-Output and dependency generation state has been removed. Its artifact-identity
-keys are no longer a StateDB pattern to implement. Skip decisions now use
+StateDB holds no output or dependency generation state, so its artifact-identity
+keys are no StateDB pattern to implement. Skip decisions use
 `pivot.skip.decide`: lock comparison, an eligible local row, then a requested
 remote row only when no local row is filed. The file-hash path and inode-index
-lessons below still apply.
+lessons below apply.
 
 ## Problem
 

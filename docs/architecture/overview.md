@@ -184,7 +184,7 @@ Lock files use relative paths for portability across machines.
 `skip`, `restore`, `run_cache`, `run`, `cannot_run` or `waits`. The coordinator
 settles under artifact locks; a worker only executes an already-decided run.
 Local rows are always considered when eligible, remote rows only when opted in.
-There is no generation-based skip state. See
+No skip state is kept apart from the lock and the run cache. See
 [The skip decision](../concepts/caching.md#the-skip-decision).
 
 ## Key Design Decisions

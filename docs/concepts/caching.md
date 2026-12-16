@@ -491,16 +491,16 @@ stale ancestor. It is empty for other outcomes.
 
 Incremental stages, unsafe fingerprints, outputs the run cache does not restore
 (such as metrics), and source-trust rerun marks make rows ineligible. Force
-also bypasses row reads. There is no generation-based skip state or check.
-An older lock's `dep_generations` key is ignored; no migration is needed.
+also bypasses row reads. No skip state is kept apart from the lock and the run
+cache; an older lock's `dep_generations` key is ignored, with no migration.
 
 ### Run-cache keys and restores
 
 The run key combines the code fingerprint, effective parameters, dependency
 hashes (each single file's with its executable bit) and output specs. The local
 StateDB key is `runcache:<stage>:<input_hash>`, where `input_hash` is the first
-16 characters of the full run key. This cutover does not change the key format;
-the earlier executable-bit format change is described under
+16 characters of the full run key. The executable-bit format change of these
+keys is described under
 [Records written before Pivot recorded executable bits](#records-written-before-pivot-recorded-executable-bits).
 
 After a parameter changes and changes back, the local row can restore the
