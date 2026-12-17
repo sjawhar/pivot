@@ -102,7 +102,56 @@ def start_resource_trackers() -> None:
 
 def _noop() -> None:
     """Module-level for pickling."""
-    pass
+    _diag_mark("noop")
+
+
+_DIAG_DIR = os.environ.get("PIVOT_DIAG_WORKER")
+_diag_state: dict[str, object] = {"tasks": 0, "profile": None}
+
+
+def _diag_mark(what: str, **extra: object) -> None:
+    if _DIAG_DIR is None:
+        return
+    import json
+    import resource
+    import time
+
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    record = {
+        "what": what,
+        "pid": os.getpid(),
+        "ppid": os.getppid(),
+        "t": time.time(),
+        "cpu": usage.ru_utime + usage.ru_stime,
+        "minflt": usage.ru_minflt,
+        "majflt": usage.ru_majflt,
+        "nvcsw": usage.ru_nvcsw,
+        "nivcsw": usage.ru_nivcsw,
+        **extra,
+    }
+    with open(f"{_DIAG_DIR}/{os.getpid()}.jsonl", "a") as out:
+        out.write(json.dumps(record) + "\n")
+
+
+def _diag_profile_start() -> None:
+    if _DIAG_DIR is None:
+        return
+    import cProfile
+
+    import time
+
+    profile = cProfile.Profile(time.process_time)
+    _diag_state["profile"] = profile
+    profile.enable()
+
+
+def _diag_profile_stop() -> None:
+    profile = _diag_state["profile"]
+    if profile is None:
+        return
+    _diag_state["profile"] = None
+    profile.disable()  # type: ignore[attr-defined]
+    profile.dump_stats(f"{_DIAG_DIR}/{os.getpid()}.prof")  # type: ignore[attr-defined]
 
 
 def _exit_when_parent_dies(parent_pid: int) -> None:
@@ -2727,8 +2776,15 @@ def execute_stage_as_job(
     """What a worker runs for each stage, which the engine submits as a ``StageCall`` that loads as
     this function there: ``worker.execute_stage``, run as a job of the worker whose sent stage info
     is ``stage_info`` (``_job_scope``)."""
-    with _job_scope(stage_info):
-        return worker.execute_stage(stage_name, stage_info, cache_dir, output_queue)
+    _diag_mark("task_begin", stage=stage_name)
+    try:
+        with _job_scope(stage_info):
+            return worker.execute_stage(stage_name, stage_info, cache_dir, output_queue)
+    finally:
+        _diag_mark("task_end", stage=stage_name)
+        _diag_state["tasks"] = int(_diag_state["tasks"]) + 1  # type: ignore[arg-type]
+        if _diag_state["tasks"] == 1:
+            _diag_profile_stop()
 
 
 @final
@@ -3740,6 +3796,7 @@ def _init_worker(
     which a stage's pools pickle, sends a function or a class only by reference, so it cannot send
     them. What the override sends by value, and how, is in ``_forking_reducer_override``.
     """
+    _diag_mark("init_begin")
     mp.set_start_method("spawn", force=True)
     _install_forking_override()
     worker.unwind_when_stopped(parent_pid)
@@ -3748,6 +3805,8 @@ def _init_worker(
     loaded_source.record_unseen_modules()
     if user_code_root is not None:
         discovery.install_user_code_loader(user_code_root)
+    _diag_mark("init_end")
+    _diag_profile_start()
 
 
 def create_manager() -> managers.SyncManager:
