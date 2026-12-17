@@ -211,13 +211,15 @@ def foresee_stage(  # noqa: PLR0913 - the walk's sources beside the stage's step
     """The run's settle of ``step``'s stage (``settle_stage``) as a prediction of the run takes
     it: the same sequence, each write foreseen (``StepWrites``), so the stage fails where and as
     the run's settle fails it, writing nothing; each error the settle fails it with is raised, for
-    the step's error rule to name the stage's (``decision_inputs.Step.run``). Its dependencies
-    take the hashes of ``producers``' decided results, of the ``selected`` producers alone where
-    given, a listing of one a row resolves read through ``resolved`` (``open_step``); its
-    decisions read ``state_dbs``, count tracked files as ``tracked`` does, and, under WRITE, read
-    the remote's rows through ``lookup``, which downloads nothing. ``no_commit`` is the run's
-    ``--no-commit``, under which no lock is written. Returns the last decision, and what it read
-    (None where the params refused the stage before any lock, as the run refuses them)."""
+    the step's error rule to name the stage's (``decision_inputs.Step.run``). It decides once,
+    under its foreseen READ, where the run decides again under WRITE for what another process
+    wrote between the two; a prediction takes and lets go of no lock. Its dependencies take the
+    hashes of ``producers``' decided results, of the ``selected`` producers alone where given, a
+    listing of one a row resolves read through ``resolved`` (``open_step``); its decision reads
+    ``state_dbs``, counts tracked files as ``tracked`` does, and reads the remote's rows through
+    ``lookup``, which downloads nothing. ``no_commit`` is the run's ``--no-commit``, under which no
+    lock is written. Returns the decision, and what it read (None where the params refused the
+    stage before any lock, as the run refuses them)."""
     one = _Settle(
         step=step,
         writes=StepWrites(None),
@@ -676,8 +678,13 @@ class _Settle:
             return self._settled(
                 opened.params, self._result(opened.params, StageStatus.FAILED, DeferredWrites())
             )
+        # The run decides again under WRITE, since another process can write between its READ
+        # and its WRITE. A prediction holds neither lock, so its decision under READ stands for
+        # both, reading the remote's rows the run reads under WRITE: it reads the stage's lock
+        # once, and names each warning of that read once.
+        foresee = self.writes.run is None
         with self._locked(artifact_lock.LockMode.READ):
-            decided = self._decide(self._state_db, read_remote=False)
+            decided = self._decide(self._state_db, read_remote=foresee)
             if decided.decision.outcome in ("skip", "cannot_run"):
                 result = self._apply(decided)
                 assert result is not None, "a skip or a refusal always applies"
@@ -688,8 +695,9 @@ class _Settle:
             held = self._locked(artifact_lock.LockMode.WRITE)
             # The first decision under WRITE, and one more when what the first found to apply was
             # gone when it applied it (a row a prune removed, a remote row the restore cannot use)
-            for _ in range(2):
-                decided = self._decide(functools.partial(self._reader, known), read_remote=True)
+            for attempt in range(2):
+                if attempt or not foresee:
+                    decided = self._decide(functools.partial(self._reader, known), read_remote=True)
                 to_worker = skip.runs_in_a_worker(decided.decision.outcome)
                 result = None if to_worker else self._apply(decided)
                 if result is not None:
