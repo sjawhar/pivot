@@ -319,6 +319,18 @@ def main(argv: list[str] | None = None) -> int:
     out_dir: pathlib.Path = args.out_dir
     if len({name for name, _ in variants}) != len(variants):
         parser.error("variant names must be unique")
+    instrument = pathlib.Path(__file__).absolute().parent / "instrument.py"
+    wrapped = list[tuple[str, pathlib.Path]]()
+    for name, pivot in variants:
+        wrapper = work / "bin" / f"pivot-inst-{name}"
+        wrapper.parent.mkdir(parents=True, exist_ok=True)
+        diag = out_dir.absolute() / "diag" / name / project
+        wrapper.write_text(
+            f'#!/bin/sh\nPIVOT_DIAG_OUT={diag} exec {pivot.parent / "python"} {instrument} "$@"\n'
+        )
+        wrapper.chmod(0o755)
+        wrapped.append((name, wrapper))
+    variants = wrapped
 
     roots = {name: work / name / project for name, _ in variants}
     # Every variant's project has the same scopes: a Scope holds paths relative to its root.
