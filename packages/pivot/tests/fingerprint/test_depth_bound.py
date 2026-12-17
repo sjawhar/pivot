@@ -8,6 +8,8 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
+import ruamel.yaml.composer
+import ruamel.yaml.constructor
 from tests import helpers
 
 from pivot import depth_bound, fingerprint, import_origin, loaded_source, project
@@ -81,7 +83,8 @@ setattr(_HelperMarkedByProperty, fingerprint._BY_NAME_MARK, property(_helper_rea
 def _helper_finder(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, calls: list[str], name: str
 ) -> pathlib.Path:
-    """Put a `_HelperBoundFinder` of module ``name`` first on ``sys.meta_path``; the file it finds."""
+    """Put a `_HelperBoundFinder` of module ``name`` first on ``sys.meta_path``; the file it
+    finds."""
     path = tmp_path / f"{name}.py"
     path.write_text("VALUE = 1\n")
     monkeypatch.setattr(sys, "meta_path", [_HelperBoundFinder(name, path, calls), *sys.meta_path])
@@ -140,14 +143,52 @@ def _helper_project(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(project, "_project_root_cache", tmp_path)
 
 
+def _helper_unsafe_config(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    calls: list[str],
+    owner: object,
+    name: str,
+) -> _Arranged:
+    """`core.unsafe_fingerprinting`, set in the project's configuration, read with ``owner.name``,
+    a call of that read, reaching a recursion bound on its first call."""
+    _helper_project(tmp_path, monkeypatch)
+    (tmp_path / ".pivot" / "config.yaml").write_text("core:\n  unsafe_fingerprinting: true\n")
+    _helper_bound_once(monkeypatch, owner, name, calls)
+    return fingerprint._is_unsafe_fingerprinting_enabled, True
+
+
 def _arrange_unsafe_config(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, calls: list[str]
 ) -> _Arranged:
-    """`core.unsafe_fingerprinting`, set in the project's configuration."""
-    _helper_project(tmp_path, monkeypatch)
-    (tmp_path / ".pivot" / "config.yaml").write_text("core:\n  unsafe_fingerprinting: true\n")
-    _helper_bound_once(monkeypatch, config_io, "get_merged_config", calls)
-    return fingerprint._is_unsafe_fingerprinting_enabled, True
+    """The setting, where reading the merged configuration reaches the bound."""
+    return _helper_unsafe_config(tmp_path, monkeypatch, calls, config_io, "get_merged_config")
+
+
+def _arrange_config_composition(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, calls: list[str]
+) -> _Arranged:
+    """The setting, where composing the project's config file reaches the bound, inside the
+    handler of `config_files._ConfigComposer.compose_document`."""
+    composer = ruamel.yaml.composer.Composer
+    return _helper_unsafe_config(tmp_path, monkeypatch, calls, composer, "compose_document")
+
+
+def _arrange_config_construction(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, calls: list[str]
+) -> _Arranged:
+    """The setting, where building the project's config file reaches the bound, inside the
+    handler of `config_files._ConfigConstructor.construct_object`."""
+    constructor = ruamel.yaml.constructor.RoundTripConstructor
+    return _helper_unsafe_config(tmp_path, monkeypatch, calls, constructor, "construct_object")
+
+
+def _arrange_config_merge(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, calls: list[str]
+) -> _Arranged:
+    """The setting, where merging the config files reaches the bound, inside
+    `config_files.refusing_too_deep`, which names a file there."""
+    return _helper_unsafe_config(tmp_path, monkeypatch, calls, config_io, "_merged")
 
 
 def _arrange_by_name_mark(
@@ -222,6 +263,9 @@ def _helper_assert_met_again_at_a_fixed_depth(arranged: _Arranged, calls: list[s
         pytest.param(_arrange_held_suspects, id="held_suspects"),
         pytest.param(_arrange_module_spec, id="module_spec_without_import"),
         pytest.param(_arrange_unsafe_config, id="unsafe_fingerprinting_config"),
+        pytest.param(_arrange_config_composition, id="config_compose_document"),
+        pytest.param(_arrange_config_construction, id="config_construct_object"),
+        pytest.param(_arrange_config_merge, id="config_refusing_too_deep"),
         pytest.param(_arrange_by_name_mark, id="fingerprinted_by_name"),
         pytest.param(_arrange_producing_state_dir, id="producing_state_dir"),
     ],

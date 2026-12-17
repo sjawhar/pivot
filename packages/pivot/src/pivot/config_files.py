@@ -1,11 +1,3 @@
-"""Reading one config file: the YAML parser, its comment lines, dotted keys, and the global config
-path.
-
-A leaf outside the ``pivot.config`` package: it imports nothing from pivot but ``exceptions`` and
-``display``, so ``pivot.state_dir`` reads config files without loading ``pivot.config``, and the
-merged config in ``pivot.config.io`` imports ``pivot.state_dir`` without an import cycle.
-"""
-
 import contextlib
 import io
 import itertools
@@ -22,7 +14,10 @@ import ruamel.yaml.error
 import ruamel.yaml.events
 import ruamel.yaml.nodes
 
-from pivot import display, exceptions, gc_guard
+# A leaf outside the `pivot.config` package: of pivot it imports only modules that import no config
+# module, so `pivot.state_dir` reads config files without loading `pivot.config`, and the merged
+# config in `pivot.config.io` imports `pivot.state_dir` without an import cycle.
+from pivot import depth_bound, display, exceptions, gc_guard
 
 NOT_FOUND: object = object()
 
@@ -104,6 +99,7 @@ class _ConfigComposer(ruamel.yaml.composer.Composer):
             with gc_guard.pause_gc():
                 return super().compose_document()
         except RecursionError:
+            depth_bound.reached()
             raise _BuildError(self.parser.last_event.start_mark.line + 1) from None
 
     @override
@@ -192,7 +188,8 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
     def construct_object(self, node: ruamel.yaml.nodes.Node, deep: bool = False) -> Any:
         try:
             return super().construct_object(node, deep=deep)
-        except Exception:
+        except Exception as error:
+            depth_bound.reached_if(error)
             raise self._refusal_of(_BuildError(node.start_mark.line + 1)) from None
 
     @override
@@ -555,6 +552,7 @@ def refusing_too_deep(file: pathlib.Path | None, line: int) -> Generator[None]:
         with gc_guard.pause_gc():
             yield
     except RecursionError:
+        depth_bound.reached()
         if file is None:
             raise
         raise exceptions.ConfigError(f"Invalid YAML in {file}: {_BuildError(line)}") from None
