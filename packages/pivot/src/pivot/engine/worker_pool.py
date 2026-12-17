@@ -102,6 +102,7 @@ class WorkerPool:
         max_workers: int,
         loader_modules: Collection[str],
         idle_timeout_s: float | None = None,
+        warm_workers: int = 1,
     ) -> None:
         """Start a run without shrinking workers warmed by earlier runs.
 
@@ -141,7 +142,9 @@ class WorkerPool:
         self._executor = executor
         self._sources_token = loaded_source.token()
         self._idle_timeout_s = idle_timeout_s
-        executor_core.start_one_worker(executor, self._max_workers)
+        executor_core.submit(
+            executor, self._max_workers, executor_core._noop, prestart_target=max(1, warm_workers)
+        )
         self._output_queue = typing.cast(
             "mp.Queue[OutputMessage]", await anyio.to_thread.run_sync(self._new_output_queue)
         )

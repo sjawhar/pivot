@@ -2829,6 +2829,7 @@ class Engine:
                         max_workers=self._effective_max_workers,
                         loader_modules=registry.loader_modules(self._require_pipeline()),
                         idle_timeout_s=self._worker_idle_timeout_s,
+                        warm_workers=self._first_submission_workers,
                     )
                 except exceptions.HiddenDependencyError as refusal:
                     self._pool_refusal = refusal
