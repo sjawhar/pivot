@@ -1033,3 +1033,44 @@ def test_each_prediction_refuses_a_hidden_dependency_where_its_run_starts_worker
         assert _error(predicted) == ran[run_args], (args, predicted.stdout + predicted.stderr)
         if refuses:
             assert "test/value" not in predicted.stdout, (args, predicted.stdout)
+
+
+# Each --tui prediction, beside the --tui run it predicts
+_TUI_PREDICTED_RUNS: dict[tuple[str, ...], tuple[str, ...]] = {
+    ("repro", "--tui", "--dry-run"): ("repro", "--tui"),
+    ("repro", "--tui", "--explain"): ("repro", "--tui"),
+    ("run", "test/value", "--tui", "--dry-run"): ("run", "test/value", "--tui"),
+    ("run", "test/value", "--tui", "--explain"): ("run", "test/value", "--tui"),
+}
+
+
+@pytest.mark.parametrize(
+    "cached",
+    [
+        pytest.param(True, id="every-stage-cached"),
+        pytest.param(False, id="a-stage-to-run"),
+    ],
+)
+def test_each_tui_prediction_refuses_a_hidden_dependency_before_its_start(
+    tmp_path: pathlib.Path, cached: bool
+) -> None:
+    """A `--tui` run checks before its start, whatever its stages' outcomes, that no project file
+    hides a module its resource trackers' children import, so with `selectors.py` in the root it
+    refuses before any stage even where every stage is cached; each `--tui` prediction refuses
+    alike. Each run refuses before its terminal interface starts."""
+    root = agreement._project(tmp_path)
+    if cached:
+        agreement._seed(root)
+    # `multiprocessing` imports `selectors` (through `socket`) in the trackers' children; whether
+    # they import `json` depends on what the environment's startup imports
+    (root / "selectors.py").write_text("")
+
+    ran = {args: _error(agreement._cli(root, *args)) for args in set(_TUI_PREDICTED_RUNS.values())}
+
+    for args, refused in ran.items():
+        assert refused[0] == 1, (args, refused)
+        assert "selectors.py" in refused[1], (args, refused)
+    for args, run_args in _TUI_PREDICTED_RUNS.items():
+        predicted = agreement._cli(root, *args)
+        assert _error(predicted) == ran[run_args], (args, predicted.stdout + predicted.stderr)
+        assert "test/value" not in predicted.stdout, (args, predicted.stdout)

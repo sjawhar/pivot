@@ -343,6 +343,24 @@ def predicted_start(  # noqa: PLR0913 - the run's options, each as the run takes
         raise shown from None
 
 
+def refuse_as_the_tui_starts(*, tui: bool) -> None:
+    """Refuse as a ``--tui`` run refuses before its start, whatever its stages' outcomes: it
+    checks that no project file hides a module its resource trackers' children import
+    (``executor.admission.refuse_hidden_dependencies`` over ``executor.core.TRACKER_CHILDREN``)
+    and raises that check's refusal. The ``--tui`` run (``_run_common.run_tui_with_engine``) and
+    each prediction of one, before its start (``predicted_start``), make this one check; without
+    ``tui`` there is none. A run's pool makes its own check later (``refuse_as_the_pool_start``)."""
+    if not tui:
+        return
+    from pivot import discovery
+    from pivot.executor import admission
+    from pivot.executor import core as executor_core
+
+    admission.refuse_hidden_dependencies(
+        discovery.import_session_root(), (), executor_core.TRACKER_CHILDREN
+    )
+
+
 def refuse_as_the_pool_start(pipeline: PipelineLike, walked: WalkResult) -> None:
     """Refuse a prediction of a one-shot run as that run refuses where it would start its
     workers: once a stage its walk decided goes to a worker (``skip.runs_in_a_worker``), the

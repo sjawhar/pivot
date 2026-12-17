@@ -438,8 +438,10 @@ def run(
         from pivot.cli import console as tui_console_mod
         from pivot.cli import status as status_cli
 
-        # The run's start, read-only: each refusal before any stage, as the run gives it, and
-        # each tracked file its restore brings back, decided as present
+        # The run's start, read-only, after a --tui run's check before it: each refusal before
+        # any stage, as the run gives it, and each tracked file its restore brings back, decided
+        # as present
+        cli_helpers.refuse_as_the_tui_starts(tui=tui_flag)
         started = cli_helpers.predicted_start(
             stages_list,
             single_stage=True,

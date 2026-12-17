@@ -35,7 +35,6 @@ from pivot.cli import _own_emit
 from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
 from pivot.engine import engine, sinks
-from pivot.executor import admission
 from pivot.executor import core as executor_core
 from pivot.types import (
     DecisionOutcome,
@@ -946,9 +945,7 @@ def run_tui_with_engine(
     from pivot_tui.event_poller import EventPoller
     from pivot_tui.rpc_client_impl import RpcPivotClient
 
-    admission.refuse_hidden_dependencies(
-        discovery.import_session_root(), (), executor_core.TRACKER_CHILDREN
-    )
+    cli_helpers.refuse_as_the_tui_starts(tui=True)
     executor_core.start_resource_trackers()
     socket_ready = threading.Event()
     poller_stop = threading.Event()

@@ -134,13 +134,15 @@ def _get_explanations(  # noqa: PLR0913 - the run's options, each shown as the r
     resource_capacity: Mapping[str, int],
     on_error: OnError,
     watching: bool,
+    tui: bool,
     checkout_missing: bool = False,
     remote: RemoteRef | None = None,
 ) -> Explained:
     """What the run would do (``status_cli.explained``), shared by --explain and --dry-run: from
     the run's start, read-only (``cli_helpers.predicted_start``), which raises each refusal of
     the run before any stage, before anything is read or shown, exactly when and as the run
-    raises it; under ``watching`` (``--watch``), the start of the session's first run.
+    raises it; under ``watching`` (``--watch``), the start of the session's first run. A ``--tui``
+    run's check before its start comes first (``cli_helpers.refuse_as_the_tui_starts``).
     ``allow_missing``, which only a prediction takes, skips the start's checks of the tracked
     files and the missing inputs. In leave-out mode (``repro --all --keep-going`` outside a
     session) the start leaves out each stage with a missing input and each target whose stage it
@@ -164,6 +166,7 @@ def _get_explanations(  # noqa: PLR0913 - the run's options, each shown as the r
             "--allow-missing cannot be used with --all --keep-going, which leaves out each stage "
             + "with a missing input"
         )
+    cli_helpers.refuse_as_the_tui_starts(tui=tui)
     started = cli_helpers.predicted_start(
         stages_list,
         single_stage=False,
@@ -197,6 +200,7 @@ def _output_explain(  # noqa: PLR0913 - the run's options, each shown as the run
     resource_capacity: Mapping[str, int],
     on_error: OnError,
     watching: bool,
+    tui: bool,
     checkout_missing: bool = False,
     remote: RemoteRef | None = None,
 ) -> None:
@@ -220,6 +224,7 @@ def _output_explain(  # noqa: PLR0913 - the run's options, each shown as the run
         resource_capacity=resource_capacity,
         on_error=on_error,
         watching=watching,
+        tui=tui,
         checkout_missing=checkout_missing,
         remote=remote,
     )
@@ -250,6 +255,7 @@ def _dry_run(  # noqa: PLR0913 - the run's options, each shown as the run takes 
     resource_capacity: Mapping[str, int],
     on_error: OnError,
     watching: bool,
+    tui: bool,
     checkout_missing: bool = False,
     remote: RemoteRef | None = None,
 ) -> None:
@@ -276,6 +282,7 @@ def _dry_run(  # noqa: PLR0913 - the run's options, each shown as the run takes 
         resource_capacity=resource_capacity,
         on_error=on_error,
         watching=watching,
+        tui=tui,
         checkout_missing=checkout_missing,
         remote=remote,
     )
@@ -1332,6 +1339,7 @@ def repro(
             resource_capacity=resource_capacity,
             on_error=predicted_on_error,
             watching=watch,
+            tui=tui_flag,
             checkout_missing=checkout_missing,
             remote=run_cache_remote,
         )
@@ -1352,6 +1360,7 @@ def repro(
             resource_capacity=resource_capacity,
             on_error=on_error,
             watching=watch,
+            tui=tui_flag,
             checkout_missing=checkout_missing,
             remote=run_cache_remote,
         )
