@@ -1318,6 +1318,15 @@ def made_no_base(cls):
     return type(cls.__name__, (), namespace)
 
 
+def copy_into_made(name, scale):
+    def decorate(cls):
+        namespace = {{"SCALE": scale(cls), name: vars(cls)[name], "__module__": cls.__module__}}
+        namespace["__qualname__"] = cls.__qualname__
+        return type(cls.__name__, (), namespace)
+
+    return decorate
+
+
 def swap_class(cls):
     class Made:
         SCALE = cls.read(None)
@@ -1550,7 +1559,9 @@ with Pipeline("probe") as pipeline:
 # `factory` registers in a box, with `Outer` or `factory` reached too; the default of the method
 # `read` of a class `K`, also beside its method `other`'s, of a function `read`, of the function
 # `read` that `factory` makes, with `factory` reached too, or of a `functools.wraps` wrapper of
-# `read`; the cell of such a wrapper, also of one that wraps a class `F`; the `cache_parameters` of the `lru_cache` function `read`
+# `read`; the cell of such a wrapper, also of one that wraps a class `F`; the property `read` of
+# an instance of a class, or the method `read` of an instance of its nested class `Inner`; the
+# `cache_parameters` of the `lru_cache` function `read`
 # that `factory` makes; or a pydantic model's schema, the annotation of its field `SCALE`, or its
 # `model_config` as a method reads it. Each with the name of that object and the shared key its
 # holders write.
@@ -1587,6 +1598,18 @@ _CLASS_READERS = {
         "C",
         "held.read",
         "(held.SCALE, inner(None))",
+        "values:const:pipeline.C.SCALE",
+    ),
+    "class-and-property": (
+        "C",
+        "held",
+        "(inner.SCALE, inner().read)",
+        "values:const:pipeline.C.SCALE",
+    ),
+    "class-and-inner": (
+        "C",
+        "held",
+        "(inner.SCALE, inner.Inner().read())",
         "values:const:pipeline.C.SCALE",
     ),
     "made-elsewhere": (
@@ -1656,16 +1679,16 @@ class _HolderCase(typing.NamedTuple):
     after: str = ""
 
 
-# Each holder whose value moves with text the value-blind graph hides: a class holder's
-# statement whole, with its decorators, bases, keywords, body and every definition in it, as is
-# that of a class at the end of a holder's `__wrapped__` chain, of a class whose MRO holds a class
-# holder and of a decorated statement a class is made from, and every function in a class
+# Each holder whose value moves with text the value-blind graph hides: a class holder's statement
+# whole, with its decorators, bases, keywords, body and every definition in it, as is that of a
+# class at the end of a holder's `__wrapped__` chain, of a class whose MRO holds a class holder and
+# of a decorated statement a class is made from, and everything the walk reaches through a class
 # holder's namespace; a class's key's digest tail; a function holder's decorators, defaults,
-# annotations and type parameters, as are those of each function on its `__wrapped__` chain;
-# every definition around a holder, with every other definition in it, also one with no source;
-# and the reads that hidden text makes, decided over both holders. One case is the other place
-# where a value's text is masked: an enum class the values reach. One is a precision case: the
-# string values `'0'` and `'1'`, which the tuple's positions equal, mask no position.
+# annotations and type parameters, as are those of each function on its `__wrapped__` chain; every
+# definition around a holder, with every other definition in it, also one with no source; and the
+# reads that hidden text makes, decided over both holders. One case is the other place where a
+# value's text is masked: an enum class the values reach. One is a precision case: the string values
+# `'0'` and `'1'`, which the tuple's positions equal, mask no position.
 _HIDDEN_TEXT_CASES = {
     "top-level": _HolderCase("class C:\n    SCALE = {v}\n"),
     "annotated": _HolderCase("class C:\n    SCALE: int = {v}\n"),
@@ -1955,6 +1978,21 @@ _HIDDEN_TEXT_CASES = {
     ),
     "decorator-swapped-class": _HolderCase(
         "@swap_class\nclass C:\n    def read(self):\n        return {v}\n", "class-and-method"
+    ),
+    "decorator-made-class-property": _HolderCase(
+        "@copy_into_made('read', lambda cls: cls.read.fget(None))\nclass C:\n    @property\n"
+        + "    def read(self):\n        return {v}\n",
+        "class-and-property",
+    ),
+    "decorator-made-class-cached-property": _HolderCase(
+        "@copy_into_made('read', lambda cls: vars(cls)['read'].func(None))\nclass C:\n"
+        + "    @functools.cached_property\n    def read(self):\n        return {v}\n",
+        "class-and-property",
+    ),
+    "decorator-made-class-nested-class": _HolderCase(
+        "@copy_into_made('Inner', lambda cls: cls.Inner().read())\nclass C:\n    class Inner:\n"
+        + "        def read(self):\n            return {v}\n",
+        "class-and-inner",
     ),
     "decorator-made-dataclass": _HolderCase(
         "@to_dataclass\nclass C:\n    def read(self):\n        return {v}\n", "class-and-method"

@@ -5089,7 +5089,8 @@ def _relation_holder_codes(
     """Each code digest the value-blind graph writes, by the digest (`_relation_holder_code`):
     `*` for the code of a class holder, of a class at the end of a holder's `__wrapped__` chain,
     of a class whose MRO holds one of those (its bases, keywords and body can make or write the
-    holder's value), of every function in such a class's own namespace, of every node whose
+    holder's value), of every node the walk reaches through such a class's own namespace
+    (`_NAMESPACE_STEPS`), and through each of those nodes' own namespace, of every node whose
     source lies in one of theirs and of every definition whose source holds a holder's, and for
     that of every other node whose source lies in such a definition's, but a function holder that
     is the only holder there, found by source position (`_relation_start`), as that text runs
@@ -5126,14 +5127,21 @@ def _relation_holder_codes(
             classes.setdefault(id(obj), obj)
     places = [place for place in map(_relation_start, holders.values()) if place is not None]
     hidden_objects = set(classes)
-    # A class made at run time can hold functions its statement does not place, such as those a
-    # decorator or a metaclass copies from the statement it makes the class from.
-    for cls in classes.values():
-        for value in _class_namespace(cls).values():
-            if type(value) is staticmethod or type(value) is classmethod:
-                value = cast("staticmethod[..., Any] | classmethod[Any, ..., Any]", value).__func__
-            if type(value) is types.FunctionType:
-                hidden_objects.add(id(value))
+    # Every node the walk reaches through a hidden class's own namespace is part of it, and so is
+    # what it reaches through its own: a class made at run time can hold code its statement does
+    # not place, such as a method, a property's function or a nested class a decorator or a
+    # metaclass copies from the statement it makes the class from.
+    pending = [node for node in nodes if id(node.obj) in classes]
+    while pending:
+        node = pending.pop()
+        for path, child in (*node.children, *node.reaches):
+            if (
+                path
+                and path[0].partition(":")[0] in _NAMESPACE_STEPS
+                and id(child.obj) not in hidden_objects
+            ):
+                hidden_objects.add(id(child.obj))
+                pending.append(child)
     # Each source whose definitions are hidden, with whether a holder defined in it is hidden
     # too: a class holder's statement and a definition that holds two or more holders' sources,
     # where every holder is another definition inside it, hide all of them; a definition that
@@ -5179,6 +5187,11 @@ def _relation_holder_codes(
     for digest, node in owned.items():
         codes.setdefault(digest, _relation_holder_code(node.obj))
     return codes
+
+
+# The kinds of step from a class to what its own namespace holds: a callable member, an
+# attribute a method reads, an entry of a namespace with no source, a loader's method.
+_NAMESPACE_STEPS = frozenset({"m", "ca", "ns", "lm"})
 
 
 def _relation_source(obj: object) -> types.FunctionType | type[Any] | None:

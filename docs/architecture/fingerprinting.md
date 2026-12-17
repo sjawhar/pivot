@@ -248,76 +248,78 @@ class holder, whose whole statement runs when it is created, of a class at the e
 `__wrapped__` chain (`@wraps_value(1) class F`, whose decorator line runs when the holder is
 created), and of a class whose MRO holds one of those, directly or through another base, whose
 bases, keywords and body can make or write the holder's value (`class C(_with_scale(1))`, where
-`_with_scale` returns a class that holds `SCALE`); the code of every function in such a class's own
-namespace, also one its statement does not place, as where a decorator or a metaclass makes the
-class with `type()` from another statement and copies that statement's functions; the code of every
-definition whose source holds a holder's (a factory, an enclosing class, ending at its code's last
-line where it has no source, as one `exec` compiles); and the code of every other definition inside
-any of those, found by source position (a class that `type()` makes from a decorated statement is
-placed by that statement, the source its `__firstlineno__` comes from, and a function on a holder's
-`__wrapped__` chain, whose decorator line runs when the holder is created, is placed as a holder
-is), wherever a vertex holds it: the code entry, a code contribution, an identity form (which it
-drops) and a key's digest tail, which it writes as `@*`. A function holder, and each function on its
-`__wrapped__` chain, keeps its body, which runs only when it is called, unless a class holder's
-statement, or the statement of a class whose MRO holds a class holder, defines it, it encloses
-another holder, or it shares an enclosing definition with another holder, where its whole code is
-`*`; its digest replaces each decorator as a whole expression, each default and keyword default,
-each parameter's and the return's annotation, and each type parameter's bound, constraints and
-default by one placeholder, as a decorator runs with the function in hand and can set its defaults.
-The value-blind graph keeps nothing the walk reads from hidden text: at a node whose code is `*`,
-every read its text makes (globals, class-statement names and the bases they name, body imports, and
-what is read from type hints, field annotations and their metadata: `g:`, `n:`, `np:`, `ob:`, `bi:`,
-`hc:`, `fc:`, `hm:`, `an:`, `dataclass-field:`, `field:`); at a function holder, what its type hints
-read, as the walk makes no other read from a function's defaults, decorators or annotations, which
-are not in its code. What the walk reaches through the object itself stays: its attributes, bases,
-cells and defaults. A pydantic model holder is hidden whole, and what is read through it as an owner
-is left out, so its fields' annotations and metadata reach no vertex. The copy mask follows label
-texts and the set of eligible observations alone, whichever holder a label reaches: a swap leaves
-that set as it was, so a copy that moves with its value, also one that copies another holder's
-value, is masked before and after it. Pivot cannot tell a literal from a copy, so a literal label
-equal to any eligible observation is masked too: where that leaves the holders symmetric, the stage
-takes the fallback, as `{1: h1.read, 2: h2.read}` with values 1 and 2 does, and `None`, booleans, 0
-and 1 collide most often. A label stays unmasked only if it cannot change when only eligible values
-change, at run time or by a source edit of a holder's own value-writing expression: a copy left
-unmasked would make the value-blind graph less symmetric than the swap, and the swap would stay
-stale. When an automorphism of the value-blind graph maps a holder onto a holder with another
-complete record, the stage takes the per-object fallback, with one warning per fingerprint that
-names the stage, the shared key and the two holders the check found: every binding owner the
-projection reaches is labelled by a token drawn from `os.urandom` for this fingerprint and by its
-order of first visit in the walk. Nothing outlives the fingerprint, so no label can pass to another
-object after a re-import, and Pivot keeps no reference to a labelled holder. The stage reruns
-wherever it is fingerprinted again: in each fresh process, after each watch reload, and on each call
-of a path outside `Pipeline.ensure_fingerprint`'s memo, which are `pivot.api.stage_fingerprint` and
-direct calls of `fingerprint.get_stage_fingerprint` and `get_stage_fingerprint_cached`. Status,
-commit, the run, the engine's reload, the stage queries and the executor read the memo, so within
-one loaded pipeline they read one label and a second run is cached. A `Pipeline.map` instance is the
-exception: each run removes the instances and expands them afresh
-(`StageRegistry.reset_expansions`), so a mapped instance that takes the fallback is fingerprinted,
-and reruns, on every run. A fallback stage's manifest holds a `values:` entry, so the manifest cache
-never stores or replays it (`_has_values_entries`). `pivot verify` fingerprints in a fresh process,
-so it fails the fallback stage and every stage downstream of it ("Upstream stale"): a CI step that
-runs `pivot verify` fails on every run, and running `pivot repro` and committing the locks does not
-help. The fallback stage's run in each fresh process and after each watch reload also writes its
-lock with new bytes, so a committed lock changes with each such run; a downstream stage whose inputs
-are unchanged stays cached. The run-cache key hashes the code manifest
-(`run_history.stage_input_hash`), whose `values:` entry changes with each drawn token, so no
-run-cache row from an earlier process or from before a watch reload restores the fallback stage, and
-each row such a run writes for it is new; within one loaded pipeline the memo keeps the label, so a
-row written there for the same inputs can restore it. `pivot pull` recovers nothing at or below the
-fallback stage: a stage that must run has no recovery, and neither has a stage downstream of it
-(`status._compute_explanations_with_upstream`). To end these costs, give the holders distinct names,
-or make them differ in something the fingerprint keeps other than their values under a shared key,
-such as a function holder's body or an attribute Pivot reads (text that runs when a holder is
-created does not count). A scalar of their own under a shared key does not end it: the value-blind
-graph masks it as it masks every eligible value. Only holders of one refined colour can share an
-orbit, and two of them do exactly when the graph's canonical certificate with one of them
-individualized equals that with the other, which also finds a rotation that no swap of two holders
-shows. The check stops at the first such pair. A stage whose holders share a key and differ only in
-their values therefore reruns at every new fingerprint, even where its output cannot depend on which
-holder holds which value: same-code readers in a set that `sum(reader() for reader in readers)` adds
-up, and same-code readers under dict keys or set ranks that copy their values. Function holders that
-a body constant tells apart, and holders that two string dict keys tell apart, take no fallback. The
-value-blind graph, the hidden code digests and the orbit search run only for an eligible projection.
+`_with_scale` returns a class that holds `SCALE`); the code of everything the walk reaches through
+such a class's own namespace, and through that code's own (a method, a property's or a cached
+property's function, a nested class and what it holds), also where the class's statement does not
+place it, as where a decorator or a metaclass makes the class with `type()` from another statement
+and copies that statement's code; the code of every definition whose source holds a holder's (a
+factory, an enclosing class, ending at its code's last line where it has no source, as one `exec`
+compiles); and the code of every other definition inside any of those, found by source position (a
+class that `type()` makes from a decorated statement is placed by that statement, the source its
+`__firstlineno__` comes from, and a function on a holder's `__wrapped__` chain, whose decorator line
+runs when the holder is created, is placed as a holder is), wherever a vertex holds it: the code
+entry, a code contribution, an identity form (which it drops) and a key's digest tail, which it
+writes as `@*`. A function holder, and each function on its `__wrapped__` chain, keeps its body,
+which runs only when it is called, unless a class holder's statement, or the statement of a class
+whose MRO holds a class holder, defines it, it encloses another holder, or it shares an enclosing
+definition with another holder, where its whole code is `*`; its digest replaces each decorator as a
+whole expression, each default and keyword default, each parameter's and the return's annotation,
+and each type parameter's bound, constraints and default by one placeholder, as a decorator runs
+with the function in hand and can set its defaults. The value-blind graph keeps nothing the walk
+reads from hidden text: at a node whose code is `*`, every read its text makes (globals,
+class-statement names and the bases they name, body imports, and what is read from type hints, field
+annotations and their metadata: `g:`, `n:`, `np:`, `ob:`, `bi:`, `hc:`, `fc:`, `hm:`, `an:`,
+`dataclass-field:`, `field:`); at a function holder, what its type hints read, as the walk makes no
+other read from a function's defaults, decorators or annotations, which are not in its code. What
+the walk reaches through the object itself stays: its attributes, bases, cells and defaults. A
+pydantic model holder is hidden whole, and what is read through it as an owner is left out, so its
+fields' annotations and metadata reach no vertex. The copy mask follows label texts and the set of
+eligible observations alone, whichever holder a label reaches: a swap leaves that set as it was, so
+a copy that moves with its value, also one that copies another holder's value, is masked before and
+after it. Pivot cannot tell a literal from a copy, so a literal label equal to any eligible
+observation is masked too: where that leaves the holders symmetric, the stage takes the fallback, as
+`{1: h1.read, 2: h2.read}` with values 1 and 2 does, and `None`, booleans, 0 and 1 collide most
+often. A label stays unmasked only if it cannot change when only eligible values change, at run time
+or by a source edit of a holder's own value-writing expression: a copy left unmasked would make the
+value-blind graph less symmetric than the swap, and the swap would stay stale. When an automorphism
+of the value-blind graph maps a holder onto a holder with another complete record, the stage takes
+the per-object fallback, with one warning per fingerprint that names the stage, the shared key and
+the two holders the check found: every binding owner the projection reaches is labelled by a token
+drawn from `os.urandom` for this fingerprint and by its order of first visit in the walk. Nothing
+outlives the fingerprint, so no label can pass to another object after a re-import, and Pivot keeps
+no reference to a labelled holder. The stage reruns wherever it is fingerprinted again: in each
+fresh process, after each watch reload, and on each call of a path outside
+`Pipeline.ensure_fingerprint`'s memo, which are `pivot.api.stage_fingerprint` and direct calls of
+`fingerprint.get_stage_fingerprint` and `get_stage_fingerprint_cached`. Status, commit, the run, the
+engine's reload, the stage queries and the executor read the memo, so within one loaded pipeline
+they read one label and a second run is cached. A `Pipeline.map` instance is the exception: each run
+removes the instances and expands them afresh (`StageRegistry.reset_expansions`), so a mapped
+instance that takes the fallback is fingerprinted, and reruns, on every run. A fallback stage's
+manifest holds a `values:` entry, so the manifest cache never stores or replays it
+(`_has_values_entries`). `pivot verify` fingerprints in a fresh process, so it fails the fallback
+stage and every stage downstream of it ("Upstream stale"): a CI step that runs `pivot verify` fails
+on every run, and running `pivot repro` and committing the locks does not help. The fallback stage's
+run in each fresh process and after each watch reload also writes its lock with new bytes, so a
+committed lock changes with each such run; a downstream stage whose inputs are unchanged stays
+cached. The run-cache key hashes the code manifest (`run_history.stage_input_hash`), whose `values:`
+entry changes with each drawn token, so no run-cache row from an earlier process or from before a
+watch reload restores the fallback stage, and each row such a run writes for it is new; within one
+loaded pipeline the memo keeps the label, so a row written there for the same inputs can restore it.
+`pivot pull` recovers nothing at or below the fallback stage: a stage that must run has no recovery,
+and neither has a stage downstream of it (`status._compute_explanations_with_upstream`). To end
+these costs, give the holders distinct names, or make them differ in something the fingerprint keeps
+other than their values under a shared key, such as a function holder's body or an attribute Pivot
+reads (text that runs when a holder is created does not count). A scalar of their own under a shared
+key does not end it: the value-blind graph masks it as it masks every eligible value. Only holders
+of one refined colour can share an orbit, and two of them do exactly when the graph's canonical
+certificate with one of them individualized equals that with the other, which also finds a rotation
+that no swap of two holders shows. The check stops at the first such pair. A stage whose holders
+share a key and differ only in their values therefore reruns at every new fingerprint, even where
+its output cannot depend on which holder holds which value: same-code readers in a set that
+`sum(reader() for reader in readers)` adds up, and same-code readers under dict keys or set ranks
+that copy their values. Function holders that a body constant tells apart, and holders that two
+string dict keys tell apart, take no fallback. The value-blind graph, the hidden code digests and
+the orbit search run only for an eligible projection.
 
 The relation digest forms values, parses holders' sources and writes texts again, deeper in the
 stack than the walk, and parses a source whose digest the walk read from its cache. Where any of
