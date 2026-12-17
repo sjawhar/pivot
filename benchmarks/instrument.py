@@ -47,8 +47,9 @@ def _read_cpu(pid: int) -> float | None:
 def _poll_once() -> None:
     for pid, entry in list(_children.items()):
         cpu = _read_cpu(pid)
-        if cpu is not None:
+        if cpu is not None and cpu != entry[3]:
             entry[3] = cpu
+            entry[4].append((round(time.perf_counter() - _t0, 4), cpu))
 
 
 def _poll_forever() -> None:
@@ -62,7 +63,7 @@ def _track(pid: int | None, kind: str, label: str) -> None:
     if pid is None:
         return
     with _lock:
-        _children[pid] = [kind, label[:200], time.perf_counter() - _t0, 0.0]
+        _children[pid] = [kind, label[:200], time.perf_counter() - _t0, 0.0, []]
         if _poller is None:
             _poller = threading.Thread(target=_poll_forever, name="diag poller", daemon=True)
             _poller.start()
@@ -458,7 +459,7 @@ def _dump() -> None:
         "marks": _marks,
         "cpu_marks": _cpu_marks,
         "children": [
-            {"pid": pid, "kind": e[0], "label": e[1], "start_s": e[2], "cpu_s": e[3]}
+            {"pid": pid, "kind": e[0], "label": e[1], "start_s": e[2], "cpu_s": e[3], "samples": e[4]}
             for pid, e in _children.items()
         ],
         "events": _events,
