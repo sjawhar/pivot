@@ -834,12 +834,16 @@ def _failed_upstream(
 
 @contextlib.asynccontextmanager
 async def _run_task_group() -> AsyncGenerator[TaskGroup]:
-    """The run's task group. A lone error its body or one of its tasks raises leaves it as
+    """The run's task group, inside one fingerprint pass (``fingerprint.fingerprint_pass``): each
+    settle of the run copies this context, so the run's stages share that pass's memo, and the
+    next run, a watch session's rerun after an edit included, starts a pass of its own, which
+    reads each source again. A lone error its body or one of its tasks raises leaves it as
     itself, not in an ``ExceptionGroup``, as an error raised before any task started would: a
     caller catches a fingerprint's ``PivotError`` or a ``HiddenDependencyError`` by its type."""
     try:
-        async with anyio.create_task_group() as tasks:
-            yield tasks
+        with fingerprint.fingerprint_pass():
+            async with anyio.create_task_group() as tasks:
+                yield tasks
     except BaseExceptionGroup as group:
         if len(group.exceptions) == 1:
             raise group.exceptions[0] from None
