@@ -1,8 +1,8 @@
-"""The restore of a missing tracked path from the local cache, and the dry run's prediction of it.
+"""The restore of a missing tracked path from the local cache, and a prediction's check of it.
 
 The pre-flight's ``--checkout-missing`` restore (``executor.core.verify_tracked_files``) restores
-through ``restore_tracked``. The dry run in leave-out mode (``executor.core.verify_tracked_files``
-without ``writes``) asks ``check_tracked``, which writes nothing. Both
+through ``restore_tracked``. Each prediction (``executor.core.verify_tracked_files`` without
+``writes``) asks ``check_tracked``, which writes nothing. Both
 find an entry at the path that the restore in leave-out mode does not replace through one check,
 ``_occupied``, and what the restore links through one read, ``_source``. ``check_tracked``
 predicts the rest of the restore (how it checks each cache object out, which objects it reads,

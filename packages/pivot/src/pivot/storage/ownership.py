@@ -1032,10 +1032,10 @@ def stage_output_paths(
 class MissingTracked(NamedTuple):
     """The tracked files a run start leaves missing, which only leave-out mode does (any other
     run stops on one), with what its restore did: what a refusal of a stage whose output
-    overlaps one of them names (``tracked_output_refusal``). The run start
-    (``executor.core.verify_tracked_files``) gives it, the dry run predicts it
-    (``executor.core.find_missing_tracked_files``), and the checks of a mapped stage's instances
-    take it (``expansion.InstanceChecks``)."""
+    overlaps one of them names (``tracked_output_refusal``). The run start gives it
+    (``executor.core.verify_tracked_files``), each prediction gets it from that function with its
+    writes off, and the checks of a mapped stage's instances take it
+    (``expansion.InstanceChecks``)."""
 
     paths: list[str]
     """Each missing tracked path, absolute and normalized as ``track.discover_pvt_files``

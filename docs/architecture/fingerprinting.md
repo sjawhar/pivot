@@ -432,6 +432,8 @@ The call checks the pipeline's root source files and the load-time digest of
 each source record used by each decided stage's fingerprint. That includes the
 stage's own function and transitive user helpers outside the project root.
 Declared-file fingerprints also contribute their recorded file digests.
+A stage whose fingerprint fails is held to each file the failed attempt read and
+to the file of the module that defines its function, from the same records.
 The baseline is the bytes compiled at load, not a later read of the edited file.
 If a tracked file changed, disappeared or cannot be read, the call raises
 `PipelineConfigError` naming it before returning any decisions. Load the

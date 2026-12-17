@@ -24,6 +24,8 @@ Test: `uv run pytest packages/pivot/tests/storage -n auto`.
 ## File-hash write-back
 - A command that reads or writes workspace files saves each file's hash: pass `pending=` to
   `cache.hash_file`/`hash_directory`, then `state.save_file_hashes` or `state.FileHashBatch`.
+  A run's predictions (`--dry-run`, `--explain`) are the exception: they take the run's own path
+  with its writes off (`writes=False`), and a hash save is one of those writes.
 - Hash-cache saves are best-effort (`state.save_best_effort`, `StateDB.save_many_best_effort`):
   a failed save never fails the command.
 

@@ -102,21 +102,6 @@ def empty_expansion() -> Expansion:
     return Expansion(expanded={}, listed={}, not_expanded={}, listings={}, refused=set[str]())
 
 
-def without_templates(result: Expansion, names: Collection[str]) -> Expansion:
-    """``result`` with every record of the templates ``names`` dropped, from each field."""
-    return Expansion(
-        expanded={name: found for name, found in result["expanded"].items() if name not in names},
-        listed={name: found for name, found in result["listed"].items() if name not in names},
-        not_expanded={
-            name: why for name, why in result["not_expanded"].items() if name not in names
-        },
-        listings={
-            name: missing for name, missing in result["listings"].items() if name not in names
-        },
-        refused={name for name in result["refused"] if name not in names},
-    )
-
-
 class InstanceChecks(NamedTuple):
     """What a run checks a template's instances against before it adds them
     (``plan_instances``). The run (``engine``) builds one from its targets and its start, each

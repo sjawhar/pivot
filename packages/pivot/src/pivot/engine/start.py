@@ -135,7 +135,7 @@ def plan(  # noqa: PLR0913 - the run's options
     --dry-run`` and ``--explain``, ``pivot run --dry-run`` and ``--explain``, and the dry run and
     ``--explain`` of ``pivot repro --all --keep-going``). Each check refuses with the run's own
     error, so each prediction refuses or fails exactly when, and as, its run does, and walks the
-    execution order this returns (``status.walk_run_cache``). ``pivot status`` and
+    execution order this returns (``status.walk_plan``). ``pivot status`` and
     ``pivot.api.stage_decisions`` take none of these refusals (``decision_plan``, the same steps
     with their refusals off).
 
