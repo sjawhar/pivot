@@ -14,6 +14,7 @@ import os
 import pathlib
 import shutil
 import sys
+import tempfile
 import textwrap
 import types
 from typing import IO, TYPE_CHECKING, NamedTuple, cast, override
@@ -24,10 +25,10 @@ import yaml
 
 import pivot
 from conftest import isolated_pivot_dir, restore_owner_access
-from pivot import cli, compose, exceptions, project
+from pivot import cli, compose, exceptions, project, state_dir
 from pivot.cli import _run_common, repro, run
 from pivot.cli import helpers as cli_helpers
-from pivot.engine import agent_rpc, start
+from pivot.engine import agent_rpc, engine, start
 from pivot.storage import mounts
 from tests.cli import test_shared_run_cache
 from tests.cli import test_skip_decision_agreement as agreement
@@ -152,6 +153,9 @@ class _Trace(NamedTuple):
     """The command entered ``start.plan``."""
     refusal: tuple[int, str]
     """How the command ended when it did not reach ``start.plan`` (``_refusal``)."""
+    snapshots: list[str]
+    """Each stage whose fingerprint a watch or serve session's startup snapshot checked
+    (``start.snapshot_error``) before ``start.plan``, in order."""
 
 
 class _ReachedStart(BaseException):  # noqa: N818 - a signal that ends the trace, not an error
@@ -160,6 +164,7 @@ class _ReachedStart(BaseException):  # noqa: N818 - a signal that ends the trace
 
 
 _PLAN = start.plan.__code__
+_SNAPSHOT = start.snapshot_error.__code__
 # What the run passes that a prediction cannot: its writes, its replay callback and its engine's
 # fingerprint lock
 _PLAN_IGNORED = frozenset({"writes", "on_inputs_met", "fingerprinting"})
@@ -181,14 +186,35 @@ def _layers(command: click.Command) -> list[types.CodeType]:
 _ENTRIES = frozenset(_layers(command)[0] for command in (repro.repro, run.run))
 _FUNCTIONS = frozenset(_layers(command)[-1] for command in (repro.repro, run.run))
 _COMMAND_LAYERS = frozenset(code for command in (repro.repro, run.run) for code in _layers(command))
-# The exemptions: the before_run hook, the run's interactive display, and the run's own output,
-# whose failure is a failed write
+# The exemptions: the before_run hook; the claim of the agent socket that the run's interactive
+# display and a serve session make (the session's claim of its control socket is not a step on
+# the run's path to its stages); a watch or serve session's startup snapshot, with the check of
+# each stage it runs in a worker thread, outside its own frames (it refuses nothing: a stage
+# that fails leaves the session logging and waiting for a reload, and each prediction takes the
+# same snapshot as `start.plan`'s first step, which `_snapshots` checks); and the run's own
+# output, whose failure is a failed write
 _EXEMPT = frozenset(
     {
         _run_common.planned_run.__code__,
         _run_common.validate_tui_log.__code__,
         inspect.unwrap(agent_rpc.claim_socket).__code__,
+        inspect.unwrap(engine.Engine._fingerprint_watched_stages).__code__,
+        _SNAPSHOT,
         cli_helpers.emit_jsonl.__code__,
+    }
+)
+# Each (caller, callee) whose calls are exempt where that caller makes them: the serve session's
+# RPC source's check of the socket path as it adopts the command's claim, the same claim of the
+# session's control socket, not a step on the run's path to its stages; and the state directory
+# a serve session makes for its socket before its first run's start, a write that comes after
+# the state-directory check every surface makes first
+_EXEMPT_CALLS = frozenset(
+    {
+        (
+            inspect.unwrap(agent_rpc.AgentRpcSource.run).__code__,
+            inspect.unwrap(agent_rpc._check_path).__code__,
+        ),
+        (repro._run_serve_mode.__code__, state_dir.ensure_state_dir.__code__),
     }
 )
 _REFUSALS = (
@@ -331,12 +357,24 @@ def _arguments(
     return tuple((name, _value(info.locals[name])) for name in names if name not in ignored)
 
 
-def _within(frame: types.FrameType, stop: types.FrameType) -> bool:
-    """Whether ``frame`` runs inside an exempt call, or for the standard ``logging`` machinery
-    (a log record's handlers and formatters), below ``stop`` (the command's entry)."""
+def _exempt(frame: types.FrameType) -> bool:
+    """Whether ``frame`` is an exempt call (``_EXEMPT``, or ``_EXEMPT_CALLS`` where its caller
+    is the one named there) or a call of the standard ``logging`` machinery (a log record's
+    handlers and formatters)."""
     caller = frame.f_back
+    return (
+        frame.f_code in _EXEMPT
+        or (caller is not None and (caller.f_code, frame.f_code) in _EXEMPT_CALLS)
+        or frame.f_globals.get("__name__") == "logging"
+    )
+
+
+def _within(frame: types.FrameType, stop: types.FrameType) -> bool:
+    """Whether ``frame`` is, or runs inside, an exempt call (``_exempt``) below ``stop`` (the
+    command's entry): a call ``_EXEMPT_CALLS`` names is exempt itself."""
+    caller: types.FrameType | None = frame
     while caller is not None and caller is not stop:
-        if caller.f_code in _EXEMPT or caller.f_globals.get("__name__") == "logging":
+        if _exempt(caller):
             return True
         caller = caller.f_back
     return False
@@ -344,9 +382,9 @@ def _within(frame: types.FrameType, stop: types.FrameType) -> bool:
 
 def _on_the_way(frame: types.FrameType | None, entry: types.FrameType) -> bool:
     """Whether ``frame`` runs below ``entry`` (the command's entry) on its thread, outside an
-    exempt call and the standard ``logging`` machinery."""
+    exempt call (``_exempt``)."""
     while frame is not None and frame is not entry:
-        if frame.f_code in _EXEMPT or frame.f_globals.get("__name__") == "logging":
+        if _exempt(frame):
             return False
         frame = frame.f_back
     return frame is entry
@@ -432,6 +470,7 @@ def _trace(runner: CliRunner, argv: list[str], tables: _MountTables) -> _Trace:
     entry = list[types.FrameType]()
     inside = list[bool]()
     path = set[int]()
+    snapshots = list[str]()
 
     def started(code: types.CodeType, _offset: int) -> object:
         if not code.co_filename.startswith(_PIVOT_SOURCE):
@@ -445,6 +484,8 @@ def _trace(runner: CliRunner, argv: list[str], tables: _MountTables) -> _Trace:
             if code in _ENTRIES:
                 entry.append(frame)
             return None
+        if code is _SNAPSHOT:
+            snapshots.append(str(frame.f_locals["stage_name"]))
         if code is _PLAN:
             calls.append("pivot.engine.start.plan")
             steps.append(
@@ -500,9 +541,9 @@ def _trace(runner: CliRunner, argv: list[str], tables: _MountTables) -> _Trace:
         seen.add(step)
         first.append((index, step))
     if reached:
-        return _Trace(calls, first, reached=True, refusal=(0, ""))
+        return _Trace(calls, first, reached=True, refusal=(0, ""), snapshots=snapshots)
     assert result is not None
-    return _Trace(calls, first, reached=False, refusal=_refusal(result))
+    return _Trace(calls, first, reached=False, refusal=_refusal(result), snapshots=snapshots)
 
 
 def _outcome(
@@ -608,6 +649,30 @@ def _agree(ran: _Trace, predicted: _Trace) -> None:
     )
 
 
+def _snapshots(runner: CliRunner, argv: list[str]) -> list[str]:
+    """Run ``pivot`` with ``argv`` in this process, to its end: each stage whose fingerprint it
+    checked as a watch or serve session's snapshot does (``start.snapshot_error``), in order."""
+    monitoring = sys.monitoring
+    checked = list[str]()
+
+    def started(code: types.CodeType, _offset: int) -> object:
+        checked.append(str(sys._getframe(1).f_locals["stage_name"]))
+        return None
+
+    project._project_root_cache = None
+    tool = next(tool for tool in range(6) if monitoring.get_tool(tool) is None)
+    monitoring.use_tool_id(tool, "snapshot")
+    monitoring.register_callback(tool, monitoring.events.PY_START, started)
+    monitoring.set_local_events(tool, _SNAPSHOT, monitoring.events.PY_START)
+    try:
+        runner.invoke(cli.cli, argv)
+    finally:
+        monitoring.set_local_events(tool, _SNAPSHOT, monitoring.events.NO_EVENTS)
+        monitoring.register_callback(tool, monitoring.events.PY_START, None)
+        monitoring.free_tool_id(tool)
+    return checked
+
+
 # =============================================================================
 # Guard: the run and each prediction take the same steps to the start
 # =============================================================================
@@ -658,6 +723,8 @@ _CASES = [
     pytest.param(
         (*_LEAVE_OUT, "--checkout-missing"), _CHAIN_PIPELINE, {}, id="leave-out-checkout-missing"
     ),
+    pytest.param(("repro", "--watch"), _CHAIN_PIPELINE, {}, id="watch"),
+    pytest.param(("repro", "--watch", "--serve"), _CHAIN_PIPELINE, {}, id="serve"),
 ]
 
 
@@ -685,10 +752,12 @@ def test_each_prediction_takes_its_runs_steps_to_the_start(
     """`pivot repro` and `pivot run`, in text and JSON mode, untargeted and targeted (a stage, a
     mapped stage, an instance of one, an output path, a name nothing resolves), in leave-out
     mode (`--all --keep-going`), with `remote.run_cache` or `remote.push_on_repro` on and the
-    project's one remote usable, and with `--checkout-missing`, take each step that can refuse,
-    with the arguments it decides by, in the order and with the outcome that each prediction of
-    them (`--dry-run`, `--explain`) takes it, up to the run's start (`engine.start.plan`); and
-    after the run leaves its prediction's path, it takes no such step before that start.
+    project's one remote usable, with `--checkout-missing`, and the first run of a watch
+    session (`--watch`) and of a serve session (`--watch --serve`), take each step that can
+    refuse, with the arguments it decides by, in the order and with the outcome that each
+    prediction of them (`--dry-run`, `--explain`) takes it, up to the run's start
+    (`engine.start.plan`); and after the run leaves its prediction's path, it takes no such step
+    before that start.
 
     The trace (`_trace`) records each call into the pivot package, on any thread
     (`sys.monitoring`'s start of a Python function), from the entry of the command's function
@@ -701,32 +770,45 @@ def test_each_prediction_takes_its_runs_steps_to_the_start(
     other than a `click.UsageError`, an `OSError` or an exit, or whose class the source does
     not name (a refusal made or caught elsewhere). Its arguments are the values it was called
     with: data by value, a function or class by its name, any other object by its class; those
-    of `start.plan` all but `writes` (only the run writes) and `on_inputs_met` (a callback). A
-    step called again with the same arguments counts at its first call. A call still open when
-    `start.plan` is entered (the command, the engine's run) is the way to the start, not a step
-    taken before it. Exempt, with every call they make: the `before_run` hook
-    (`_run_common.planned_run`), the run's interactive display (`validate_tui_log`,
-    `agent_rpc.claim_socket`; the `pivot-tui` import is outside the package) and the run's
+    of `start.plan` all but `writes` (only the run writes), `on_inputs_met` (a callback) and
+    `fingerprinting` (the engine's fingerprint lock). A step called again with the same
+    arguments counts at its first call. A call still open when `start.plan` is entered (the
+    command, the engine's run) is the way to the start, not a step taken before it. Exempt,
+    with every call they make: the `before_run` hook (`_run_common.planned_run`); the claim of
+    the agent socket that the run's interactive display and a serve session make
+    (`validate_tui_log`, `agent_rpc.claim_socket`; the `pivot-tui` import is outside the
+    package), and the serve session's RPC source's check of the socket path as it adopts that
+    claim (`agent_rpc._check_path`, where `agent_rpc.AgentRpcSource.run` calls it): the
+    session's claim of its control socket is not a step on the run's path to its stages; the
+    state directory a serve session makes for that socket (`state_dir.ensure_state_dir`, where
+    `repro._run_serve_mode` calls it), which it writes after the state-directory check that
+    every surface makes first; a watch or serve session's startup snapshot
+    (`engine.Engine._fingerprint_watched_stages`, with `start.snapshot_error`, which it runs for
+    each stage in a worker thread), which refuses nothing: a stage that fails leaves the session
+    logging and waiting for a reload. A prediction takes that snapshot as `start.plan`'s first
+    step, and the test checks that it checks each stage the session fingerprinted before its
+    start (`_snapshots`), so the exemption hides no dropped snapshot. Also exempt is the run's
     JSONL output (`cli_helpers.emit_jsonl`), whose failure is a failed write. Usage errors
     (exit 2) are excluded by their class, `--fail-fast` beside `--keep-going` among them:
-    `pivot repro --explain` takes that pair (exit 0), as the way it leaves leave-out mode,
-    where the run and `--dry-run` refuse it.
+    `pivot repro --explain` takes that pair (exit 0), as the way it leaves leave-out mode, where
+    the run and `--dry-run` refuse it.
 
     The trace does not see a refusal raised in the body of the command or of a call open at
     the start, nor one that a call meets without a `raise` of its own (an `OSError` of an open
     or a stat, an error of the state database's open). The outcomes compared here catch such a
     refusal only in the states these cases set up (a chain, a mapped stage not yet expanded, no
-    stage, the settings above); the read faults of
+    stage, a watch and a serve session, the settings above); the read faults of
     `test_each_prediction_ends_as_its_run_under_each_read_fault_on_the_way_to_the_start` catch
     one at each path a command reads on its way to the start."""
     with isolated_pivot_dir(runner, tmp_path) as root:
         _write_project(root, pipeline, {"remotes": {"origin": remote}, "remote": settings})
         # This process keeps what its first discovery loaded: a command run first meets the
         # state each later one meets
-        runner.invoke(cli.cli, [*command, *mode, "--dry-run"])
+        checked = _snapshots(runner, [*command, *mode, "--dry-run"])
         tables = _copy_mount_tables(tmp_path / "mount-tables")
         ran = _trace(runner, [*command, *mode], tables)
 
+        assert checked == ran.snapshots, "the prediction checks each stage the session checks"
         for flag in _PREDICTIONS:
             _agree(ran, _trace(runner, [*command, *mode, flag], tables))
 
@@ -1028,6 +1110,14 @@ _PREDICTED_RUNS: dict[tuple[str, ...], tuple[str, ...]] = {
 }
 
 
+def _start_copy(root: pathlib.Path) -> pathlib.Path:
+    """A copy of the project at ``root`` as it is now, in a directory of its own beside it, for
+    one command to start from."""
+    copied = pathlib.Path(tempfile.mkdtemp(dir=root.parent)) / root.name
+    shutil.copytree(root, copied, symlinks=True)
+    return copied
+
+
 @pytest.mark.parametrize(
     ("hiding", "cached"),
     [
@@ -1043,21 +1133,25 @@ def test_each_prediction_refuses_a_hidden_dependency_where_its_run_starts_worker
     run once a stage goes to a worker, whose pool checks what its workers would import before it
     starts them; each prediction of that run refuses alike, before any stage. A run whose every
     stage is cached starts no worker, so neither it nor a prediction refuses, and without such a
-    file nothing refuses."""
+    file nothing refuses. Each command starts from a copy of its own of the project as set up
+    here (``_start_copy``), so each prediction meets the tree its run starts from."""
     root = agreement._project(tmp_path)
     if cached:
         agreement._seed(root)
     if hiding:
         (root / "json.py").write_text("")
 
-    ran = {args: _error(agreement._cli(root, *args)) for args in set(_PREDICTED_RUNS.values())}
+    ran = {
+        args: _error(agreement._cli(_start_copy(root), *args))
+        for args in set(_PREDICTED_RUNS.values())
+    }
 
     refuses = hiding and not cached
     for args, refused in ran.items():
         assert refused[0] == int(refuses), (args, refused)
         assert ("json.py" in refused[1]) == refuses, (args, refused)
     for args, run_args in _PREDICTED_RUNS.items():
-        predicted = agreement._cli(root, *args)
+        predicted = agreement._cli(_start_copy(root), *args)
         assert _error(predicted) == ran[run_args], (args, predicted.stdout + predicted.stderr)
         if refuses:
             assert "test/value" not in predicted.stdout, (args, predicted.stdout)
@@ -1085,7 +1179,8 @@ def test_each_tui_prediction_refuses_a_hidden_dependency_before_its_start(
     """A `--tui` run checks before its start, whatever its stages' outcomes, that no project file
     hides a module its resource trackers' children import, so with `selectors.py` in the root it
     refuses before any stage even where every stage is cached; each `--tui` prediction refuses
-    alike. Each run refuses before its terminal interface starts."""
+    alike. Each run refuses before its terminal interface starts. Each command starts from a
+    copy of its own of the project as set up here (``_start_copy``)."""
     root = agreement._project(tmp_path)
     if cached:
         agreement._seed(root)
@@ -1093,12 +1188,15 @@ def test_each_tui_prediction_refuses_a_hidden_dependency_before_its_start(
     # they import `json` depends on what the environment's startup imports
     (root / "selectors.py").write_text("")
 
-    ran = {args: _error(agreement._cli(root, *args)) for args in set(_TUI_PREDICTED_RUNS.values())}
+    ran = {
+        args: _error(agreement._cli(_start_copy(root), *args))
+        for args in set(_TUI_PREDICTED_RUNS.values())
+    }
 
     for args, refused in ran.items():
         assert refused[0] == 1, (args, refused)
         assert "selectors.py" in refused[1], (args, refused)
     for args, run_args in _TUI_PREDICTED_RUNS.items():
-        predicted = agreement._cli(root, *args)
+        predicted = agreement._cli(_start_copy(root), *args)
         assert _error(predicted) == ran[run_args], (args, predicted.stdout + predicted.stderr)
         assert "test/value" not in predicted.stdout, (args, predicted.stdout)

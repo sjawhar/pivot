@@ -21,7 +21,7 @@ among them, or the same plan (``_Outcome``). The prediction writes nothing, and 
 same paths in the same order (``_Recorder.reads``), outside the steps at which the run reads
 only to decide its writes and the prediction reads to check them (``_REGIONS``): the making of
 the state directory and the cache's (``state_dir.ensure_state_dir``, ``config.get_cache_dir``),
-the open of the state database and its check (``start.open_state_database``), the registration
+the open of the state database and its check (``state.open_state_database``), the registration
 in the cache and its foresight (``naming.register_use``, ``naming.check_use``,
 ``naming.register_refuses_links``),
 the walk memo's root, open and write (``track._memo_root``, ``track._open_memo``,
@@ -211,7 +211,7 @@ class _Blocked(Exception):  # noqa: N818 - a mode's end, not an error it gives
 _REGIONS = (
     (state_dir_mod, "ensure_state_dir"),
     (config, "get_cache_dir"),
-    (start, "open_state_database"),
+    (state_mod, "open_state_database"),
     (naming, "register_use"),
     (naming, "check_use"),
     (naming, "register_refuses_links"),

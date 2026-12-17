@@ -17,7 +17,6 @@ import urllib.parse
 from typing import TYPE_CHECKING, Annotated, Any, NamedTuple, TypedDict, cast, override
 
 import anyio
-import boto3
 import pydantic
 import pytest
 import yaml
@@ -299,15 +298,18 @@ def _params(root: pathlib.Path, values: dict[str, dict[str, object]]) -> None:
     (root / "params.yaml").write_text(yaml.safe_dump(values))
 
 
-def _seed_project(base: pathlib.Path, name: str) -> tuple[pathlib.Path, dict[str, str]]:
+def _seed_project(
+    base: pathlib.Path, name: str, *, seeded: bool, beside: bool
+) -> tuple[pathlib.Path, dict[str, str]]:
     """The project ``name`` names, built under ``base``: ``_commit_project``'s for ``commit``,
-    else ``_project``'s pipeline of that name run once (``_seed``); and the run key of each stage
-    that run reported (none for ``commit``)."""
+    else ``_project``'s pipeline of that name (with ``beside``), run once (``_seed``) where
+    ``seeded``; and the run key of each stage that run reported (none for ``commit``, nor for a
+    project not seeded)."""
     base.mkdir()
     if name == "commit":
         return _commit_project(base), {}
-    root = _project(base, name)
-    return root, _seed(root)
+    root = _project(base, name, beside=beside)
+    return root, _seed(root) if seeded else {}
 
 
 class _Seeds:
@@ -315,20 +317,27 @@ class _Seeds:
     first time a test asks for it, and copied for each test."""
 
     _base: pathlib.Path
-    _seeded: dict[str, tuple[pathlib.Path, dict[str, str]]]
+    _seeded: dict[tuple[str, bool, bool], tuple[pathlib.Path, dict[str, str]]]
 
     def __init__(self, base: pathlib.Path) -> None:
         self._base = base
-        self._seeded = dict[str, tuple[pathlib.Path, dict[str, str]]]()
+        self._seeded = dict[tuple[str, bool, bool], tuple[pathlib.Path, dict[str, str]]]()
 
     def copy(
-        self, directory: pathlib.Path, name: str = "value"
+        self,
+        directory: pathlib.Path,
+        name: str = "value",
+        *,
+        seeded: bool = True,
+        beside: bool = False,
     ) -> tuple[pathlib.Path, dict[str, str]]:
-        """A copy, made as ``directory``'s project, of the project ``name`` names, and the run
-        key of each stage its seed reported."""
-        if name not in self._seeded:
-            self._seeded[name] = _seed_project(self._base / name, name)
-        source, run_keys = self._seeded[name]
+        """A copy, made as ``directory``'s project, of the project ``name``, ``seeded`` and
+        ``beside`` name (``_seed_project``), and the run key of each stage its seed reported."""
+        key = (name, seeded, beside)
+        if key not in self._seeded:
+            built = self._base / "-".join([name, *(["seeded"] * seeded), *(["beside"] * beside)])
+            self._seeded[key] = _seed_project(built, name, seeded=seeded, beside=beside)
+        source, run_keys = self._seeded[key]
         directory.mkdir(parents=True, exist_ok=True)
         root = directory / source.name
         shutil.copytree(source, root, symlinks=True)
@@ -831,16 +840,29 @@ def test_dry_run_allow_missing_with_an_output_on_neither_disk_nor_cache_is_run(
     assert_agree(predicted, _run(root))
 
 
-@pytest.mark.parametrize("damage", ["changed", "missing"])
+def _helper_other_bytes(output: pathlib.Path) -> None:
+    output.write_text("other")
+
+
+def _helper_left_missing(output: pathlib.Path) -> None:
+    """Leave ``output``, which the test removed, missing."""
+
+
+@pytest.mark.parametrize(
+    ("damage", "make"),
+    [
+        pytest.param("changed", _helper_other_bytes, id="changed"),
+        pytest.param("missing", _helper_left_missing, id="missing"),
+    ],
+)
 def test_a_changed_or_missing_metric_output_is_run(
-    tmp_path: pathlib.Path, seeds: _Seeds, damage: str
+    tmp_path: pathlib.Path, seeds: _Seeds, damage: str, make: Callable[[pathlib.Path], None]
 ) -> None:
     root, _ = seeds.copy(tmp_path, "metric")
     with _loaded(root) as pipeline:
         output = helpers.get_output_path("test/value", pipeline=pipeline)
     output.unlink()
-    if damage == "changed":
-        output.write_text("other")
+    make(output)
     predicted = _prediction(root)
     _outcome(predicted, {"test/value": "run"})
     _reason(predicted, "test/value", f"Metric output {damage}: test/value")
@@ -859,15 +881,38 @@ def test_params_a_b_a_is_run_cache_from_the_local_row(
     assert_agree(predicted, _run(root))
 
 
+def _helper_no_remote(
+    root: pathlib.Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Configure no remote for the project at ``root``."""
+
+
+def _helper_remote_holds_row(
+    root: pathlib.Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Give the project at ``root`` a remote, with its run cache on, and push its rows and
+    objects there."""
+    remote = shared._remote_for(request, "s3")
+    for name, value in remote.env.items():
+        monkeypatch.setenv(name, value)
+    helpers.ok(_cli(root, "config", "set", "remotes.origin", remote.url))
+    helpers.ok(_cli(root, "config", "set", "remote.run_cache", "true"))
+    helpers.ok(_cli(root, "push", "--remote-run-cache"))
+
+
 @pytest.mark.parametrize(
-    "remote_enabled", [False, True], ids=["local-only", "remote-also-holds-row"]
+    "arrange",
+    [
+        pytest.param(_helper_no_remote, id="local-only"),
+        pytest.param(_helper_remote_holds_row, id="remote-also-holds-row"),
+    ],
 )
 def test_params_a_b_a_with_an_output_the_cache_lacks_is_run(
     tmp_path: pathlib.Path,
     seeds: _Seeds,
     request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
-    remote_enabled: bool,
+    arrange: Callable[[pathlib.Path, pytest.FixtureRequest, pytest.MonkeyPatch], None],
 ) -> None:
     """Params a, b, then a again: the local row of a names two outputs, and the cache lacks
     the object of one. No surface and no run restores from that row: the stage runs, at a's
@@ -875,13 +920,7 @@ def test_params_a_b_a_with_an_output_the_cache_lacks_is_run(
     no local row may read the remote."""
     root, run_keys = seeds.copy(tmp_path, "pair")
     key = run_keys["test/value"]
-    if remote_enabled:
-        remote = shared._remote_for(request, "s3")
-        for name, value in remote.env.items():
-            monkeypatch.setenv(name, value)
-        helpers.ok(_cli(root, "config", "set", "remotes.origin", remote.url))
-        helpers.ok(_cli(root, "config", "set", "remote.run_cache", "true"))
-        helpers.ok(_cli(root, "push", "--remote-run-cache"))
+    arrange(root, request, monkeypatch)
     _params(root, {"test/value": {"value": "b"}})
     _seed(root)
     _params(root, {"test/value": {"value": "a"}})
@@ -900,15 +939,23 @@ def test_params_a_b_a_with_an_output_the_cache_lacks_is_run(
     assert_agree(predicted, _run(root))
 
 
+def _helper_keep_local_rows(root: pathlib.Path) -> None:
+    """Keep the local run-cache rows of the project at ``root``."""
+
+
 @pytest.mark.parametrize(
-    ("local_row", "outcome", "reason"),
+    ("rows", "outcome", "reason"),
     [
-        pytest.param(True, "run_cache", "local run cache", id="local-row"),
-        pytest.param(False, "run", "Params changed", id="no-row"),
+        pytest.param(_helper_keep_local_rows, "run_cache", "local run cache", id="local-row"),
+        pytest.param(_drop_local_rows, "run", "Params changed", id="no-row"),
     ],
 )
 def test_a_locked_param_too_deep_to_compare_is_changed(
-    tmp_path: pathlib.Path, seeds: _Seeds, local_row: bool, outcome: str, reason: str
+    tmp_path: pathlib.Path,
+    seeds: _Seeds,
+    rows: Callable[[pathlib.Path], None],
+    outcome: str,
+    reason: str,
 ) -> None:
     """A locked param nested past the C JSON encoder's depth cannot equal the current params, so
     the lock does not match: the seed's local row at the current key restores the stage, and with
@@ -916,8 +963,7 @@ def test_a_locked_param_too_deep_to_compare_is_changed(
     stage and the key."""
     root, run_keys = seeds.copy(tmp_path)
     key = run_keys["test/value"]
-    if not local_row:
-        _drop_local_rows(root)
+    rows(root)
     _deep_lock_param(root, "test/value", "value", _TOO_DEEP_TO_COMPARE)
     predicted = _prediction(
         root, unshown="Parameter 'value' of stage 'test/value' is nested too deep to "
@@ -950,30 +996,14 @@ def test_a_deepest_param_changed_only_at_its_innermost_level_runs_and_back_is_ru
     assert_agree(back, _run(root))
 
 
-def _remote_project(
-    tmp_path: pathlib.Path,
-    request: pytest.FixtureRequest,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    asked: bool = True,
-    length: int = 3,
-) -> tuple[shared._Clones, shared._Bucket, dict[str, str]]:
-    remote = shared._remote_for(request, "s3")
-    for name, value in remote.env.items():
-        monkeypatch.setenv(name, value)
-    client = cast(
-        "shared._S3Client",
-        boto3.client(
-            "s3",
-            endpoint_url=remote.env["AWS_ENDPOINT_URL"],
-            region_name="us-east-1",
-            aws_access_key_id="x",
-            aws_secret_access_key="x",
-        ),
-    )
-    bucket = shared._Bucket(remote, client, urllib.parse.urlsplit(remote.url).netloc)
-    source = tmp_path / "source"
-    source.mkdir()
+def _chain_project(base: pathlib.Path, endpoint: str, length: int) -> _Chain:
+    """The chain of the first ``length`` of p/first, p/second and p/third, committed and cloned
+    twice under ``base`` (``shared._clones``) with a fresh bucket on the moto server at
+    ``endpoint`` as its remote; clone A ran it and pushed its objects and rows there
+    (``shared._run_and_push``)."""
+    bucket = shared._s3_bucket(endpoint)
+    source = base / "source"
+    source.mkdir(parents=True)
     stages = [_helper_read, _helper_tail, _helper_last][:length]
     path = helpers.create_pipeline_py(
         stages,
@@ -986,8 +1016,139 @@ def _remote_project(
         },
     )
     code = path.read_text().replace('Pipeline("test")', 'Pipeline("p")')
-    made = shared._clones(tmp_path, remote, code, {"data/raw/in.txt": "hello\n"})
-    run_keys = shared._run_and_push(made, remote)
+    made = shared._clones(base, bucket.remote, code, {"data/raw/in.txt": "hello\n"})
+    run_keys = shared._run_and_push(made, bucket.remote)
+    objects = {key: shared._bucket_read(bucket, key) for key in shared._bucket_keys(bucket, "")}
+    return _Chain(base, made, bucket, run_keys, objects)
+
+
+def _missing_read_project(base: pathlib.Path, endpoint: str) -> tuple[pathlib.Path, shared._Remote]:
+    """The ``hash`` pipeline, whose test/read reads by hash the object of a tracked file, run
+    under ``base`` with a fresh bucket on the moto server at ``endpoint`` as its remote, pushed
+    there, and committed with that tracked file deleted; and a fresh clone of that commit,
+    holding test/read's output alone, with the remote."""
+    base.mkdir()
+    root = _project(base, "hash")
+    remote = shared._s3_bucket(endpoint).remote
+    helpers.ok(_cli(root, "config", "set", "remotes.origin", remote.url))
+    helpers.ok(_cli(root, "config", "set", "default_remote", "origin"))
+    snapshot = root / "snapshot.txt"
+    snapshot.write_text("snapshot")
+    helpers.ok(_cli(root, "track", "snapshot.txt"))
+    tracked = yaml.safe_load((root / "snapshot.txt.pvt").read_text())
+    (root / "data/raw/pin.txt").write_text(tracked["hash"])
+    _seed(root)
+    helpers.ok(helpers.run_pivot(root, _home(root), "push", extra_env=remote.env))
+    snapshot.unlink()
+    (root / "snapshot.txt.pvt").unlink()
+    (root / ".gitignore").write_text("/data/test/\n__pycache__/\n")
+    helpers.ok(helpers.run_cli(root, _home(root), "git", "add", "-A"))
+    helpers.ok(helpers.run_cli(root, _home(root), "git", "commit", "-qm", "run"))
+    cold = base / "fresh"
+    helpers.ok(helpers.run_cli(base, _home(root), "git", "clone", "-q", str(root), str(cold)))
+    output = cold / "data/test/read.txt"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(root / "data/test/read.txt", output)
+    return cold, remote
+
+
+class _Chain(NamedTuple):
+    """A chain project as ``_chain_project`` built it under ``base``: its clones, their bucket,
+    the run key of each stage clone A ran, and the bucket's objects after its push, by key."""
+
+    base: pathlib.Path
+    made: shared._Clones
+    bucket: shared._Bucket
+    run_keys: dict[str, str]
+    objects: dict[str, bytes]
+
+
+class _RemoteSeeds:
+    """The projects this module's remote tests start from, each built once, the first time a
+    test asks for it, with a bucket of its own on the moto server at ``endpoint``, and copied
+    for each test."""
+
+    _base: pathlib.Path
+    _endpoint: str
+    _chains: dict[int, _Chain]
+    _missing_read: tuple[pathlib.Path, shared._Remote] | None
+
+    def __init__(self, base: pathlib.Path, endpoint: str) -> None:
+        self._base = base
+        self._endpoint = endpoint
+        self._chains = dict[int, _Chain]()
+        self._missing_read = None
+
+    def chain(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, length: int
+    ) -> tuple[shared._Clones, shared._Bucket, dict[str, str]]:
+        """A copy in ``tmp_path`` of the chain of ``length`` stages (``_chain_project``), whose
+        bucket holds again what clone A's push left there, which this process's environment
+        reaches; and the run key of each stage clone A ran."""
+        if length not in self._chains:
+            self._chains[length] = _chain_project(
+                self._base / f"chain-{length}", self._endpoint, length
+            )
+        built = self._chains[length]
+        client, name = built.bucket.client, built.bucket.name
+        for key in shared._bucket_keys(built.bucket, ""):
+            client.delete_object(Bucket=name, Key=key)
+        for key, body in built.objects.items():
+            client.put_object(Bucket=name, Key=key, Body=body)
+        for variable, value in built.bucket.remote.env.items():
+            monkeypatch.setenv(variable, value)
+        shutil.copytree(built.base, tmp_path, symlinks=True, dirs_exist_ok=True)
+        made = built.made
+        copied = shared._Clones(
+            tmp_path / made.home.relative_to(built.base),
+            tmp_path / made.a.relative_to(built.base),
+            tmp_path / made.b.relative_to(built.base),
+            made.log,
+        )
+        return copied, built.bucket, dict(built.run_keys)
+
+    def missing_read(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, index: str
+    ) -> tuple[pathlib.Path, shared._Remote]:
+        """A copy in ``tmp_path`` of the fresh clone ``_missing_read_project`` makes, whose
+        remote this process's environment reaches, and that remote. ``index``: the clone's
+        remote index records the object test/read reads for the remote's URL ("indexed"), for
+        another URL ("other_url"), or holds nothing ("absent")."""
+        if self._missing_read is None:
+            self._missing_read = _missing_read_project(self._base / "missing-read", self._endpoint)
+        cold, remote = self._missing_read
+        for variable, value in remote.env.items():
+            monkeypatch.setenv(variable, value)
+        copied = tmp_path / "fresh"
+        shutil.copytree(cold, copied, symlinks=True)
+        if index != "absent":
+            pin = (copied / "data/raw/pin.txt").read_text()
+            with state.StateDB(copied / ".pivot") as db:
+                db.remote_set_url(
+                    "origin", remote.url if index == "indexed" else remote.url + "-other"
+                )
+                db.remote_hashes_add("origin", [pin])
+        return copied, remote
+
+
+@pytest.fixture(scope="module")
+def remote_seeds(
+    tmp_path_factory: pytest.TempPathFactory, moto_services: dict[str, str]
+) -> _RemoteSeeds:
+    return _RemoteSeeds(tmp_path_factory.mktemp("remote-seeds"), moto_services["s3"])
+
+
+def _remote_project(
+    tmp_path: pathlib.Path,
+    remote_seeds: _RemoteSeeds,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    asked: bool = True,
+    length: int = 3,
+) -> tuple[shared._Clones, shared._Bucket, dict[str, str]]:
+    """The chain of ``length`` stages that clone A ran and pushed (``_RemoteSeeds.chain``),
+    with the remote run cache on in clone B where ``asked``."""
+    made, bucket, run_keys = remote_seeds.chain(tmp_path, monkeypatch, length)
     if asked:
         helpers.ok(_cli(made.b, "config", "set", "remote.run_cache", "true"))
     return made, bucket, run_keys
@@ -1035,12 +1196,12 @@ def _assert_rpc_runs_as_the_session(
 
 
 def test_a_remote_row_is_run_cache_from_the_remote(
-    tmp_path: pathlib.Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+    tmp_path: pathlib.Path, remote_seeds: _RemoteSeeds, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """One-shot `pivot repro` restores each stage from the remote's row, as every surface but
     the RPC predicts; the RPC predicts the run of the session that serves it, which reads no
     remote row (``_assert_rpc_runs_as_the_session``)."""
-    made, _, run_keys = _remote_project(tmp_path, request, monkeypatch)
+    made, _, run_keys = _remote_project(tmp_path, remote_seeds, monkeypatch)
     predicted = _prediction(made.b)
     _assert_rpc_runs_as_the_session(predicted, made, run_keys)
     _outcome(predicted, dict.fromkeys(shared._CHAIN, "run_cache"))
@@ -1054,9 +1215,9 @@ def test_a_remote_row_is_run_cache_from_the_remote(
 
 
 def test_a_remote_row_without_the_remote_tier_is_run(
-    tmp_path: pathlib.Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+    tmp_path: pathlib.Path, remote_seeds: _RemoteSeeds, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    made, _, _ = _remote_project(tmp_path, request, monkeypatch, asked=False)
+    made, _, _ = _remote_project(tmp_path, remote_seeds, monkeypatch, asked=False)
     predicted = _prediction(made.b)
     _outcome(predicted, {"p/first": "run", "p/second": "waits", "p/third": "waits"})
     assert_agree(predicted, _run(made.b))
@@ -1064,10 +1225,10 @@ def test_a_remote_row_without_the_remote_tier_is_run(
 
 def test_a_remote_object_whose_bytes_fail_their_hash_is_the_one_difference(
     tmp_path: pathlib.Path,
-    request: pytest.FixtureRequest,
+    remote_seeds: _RemoteSeeds,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    made, bucket, run_keys = _remote_project(tmp_path, request, monkeypatch)
+    made, bucket, run_keys = _remote_project(tmp_path, remote_seeds, monkeypatch)
     (content_hash,) = shared._output_hashes(made.a, "p/first")
     bucket.client.put_object(
         Bucket=bucket.name, Key=keys.hash_to_key(shared._PREFIX, content_hash), Body=b"corrupt"
@@ -1192,44 +1353,112 @@ def _serving[S: http.server.ThreadingHTTPServer](server: S) -> Iterator[S]:
         assert thread.is_alive() is False
 
 
+# How a test spoils p/first's row read: given clone A and B, their bucket, p/first's run key, the
+# test's exit stack and its monkeypatch, it returns the cause each surface names for the miss
+type _RowMiss = Callable[
+    [shared._Clones, shared._Bucket, str, contextlib.ExitStack, pytest.MonkeyPatch], str
+]
+
+
+def _helper_put_row(bucket: shared._Bucket, key: str, body: bytes) -> None:
+    """Put ``body`` on the remote as p/first's row at run key ``key``."""
+    row_key = keys.run_cache_key(shared._PREFIX, "p/first", key)
+    bucket.client.put_object(Bucket=bucket.name, Key=row_key, Body=body)
+
+
+def _helper_row_not_json(
+    made: shared._Clones,
+    bucket: shared._Bucket,
+    key: str,
+    stack: contextlib.ExitStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> str:
+    _helper_put_row(bucket, key, b"not json")
+    return "the row cannot be read: Expecting value: line 1 column 1 (char 0)"
+
+
+def _helper_row_of_other_outputs(
+    made: shared._Clones,
+    bucket: shared._Bucket,
+    key: str,
+    stack: contextlib.ExitStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> str:
+    entry = json.loads(shared._local_row(made.a, "p/first"))
+    (output,) = entry["output_hashes"]
+    entry["output_hashes"] = [{**output, "path": "p/other"}]
+    _helper_put_row(bucket, key, json.dumps(entry).encode())
+    return "the row names the outputs p/other, and the stage declares p/first"
+
+
+def _helper_row_object_missing(
+    made: shared._Clones,
+    bucket: shared._Bucket,
+    key: str,
+    stack: contextlib.ExitStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> str:
+    (content_hash,) = shared._output_hashes(made.a, "p/first")
+    bucket.client.delete_object(
+        Bucket=bucket.name, Key=keys.hash_to_key(shared._PREFIX, content_hash)
+    )
+    return f"the remote lacks the object {content_hash} that the row names"
+
+
+def _helper_fault_endpoint(
+    stack: contextlib.ExitStack, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    """Serve, until ``stack`` closes, an endpoint that answers each read with ``fault``
+    (``_FaultServer``), and point this process's environment at it."""
+    server = stack.enter_context(_serving(_FaultServer(fault)))
+    monkeypatch.setenv("AWS_ENDPOINT_URL", f"http://127.0.0.1:{server.server_port}")
+
+
+def _helper_row_read_refused(
+    made: shared._Clones,
+    bucket: shared._Bucket,
+    key: str,
+    stack: contextlib.ExitStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> str:
+    _helper_fault_endpoint(stack, monkeypatch, "refused")
+    return f"Access denied to read {bucket.remote.url}/ac/p/first/{key}.json. Check AWS credentials"
+
+
+def _helper_row_read_error(
+    made: shared._Clones,
+    bucket: shared._Bucket,
+    key: str,
+    stack: contextlib.ExitStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> str:
+    _helper_fault_endpoint(stack, monkeypatch, "error")
+    return (
+        f"S3 read error for {bucket.remote.url}/ac/p/first/{key}.json: An error occurred "
+        "(InvalidRequest) when calling the GetObject operation: row read refused"
+    )
+
+
 @pytest.mark.parametrize(
-    "kind", ["unreadable", "other_outputs", "object_missing", "refused", "error"]
+    "spoil",
+    [
+        pytest.param(_helper_row_not_json, id="unreadable"),
+        pytest.param(_helper_row_of_other_outputs, id="other_outputs"),
+        pytest.param(_helper_row_object_missing, id="object_missing"),
+        pytest.param(_helper_row_read_refused, id="refused"),
+        pytest.param(_helper_row_read_error, id="error"),
+    ],
 )
 def test_a_remote_row_miss_is_run_and_named_once(
     tmp_path: pathlib.Path,
-    request: pytest.FixtureRequest,
+    remote_seeds: _RemoteSeeds,
     monkeypatch: pytest.MonkeyPatch,
-    kind: str,
+    spoil: _RowMiss,
 ) -> None:
-    made, bucket, run_keys = _remote_project(tmp_path, request, monkeypatch)
+    made, bucket, run_keys = _remote_project(tmp_path, remote_seeds, monkeypatch)
     key = run_keys["p/first"]
-    row_key = keys.run_cache_key(shared._PREFIX, "p/first", key)
-    entry = json.loads(shared._local_row(made.a, "p/first"))
-    if kind == "unreadable":
-        bucket.client.put_object(Bucket=bucket.name, Key=row_key, Body=b"not json")
-        cause = "the row cannot be read: Expecting value: line 1 column 1 (char 0)"
-    elif kind == "other_outputs":
-        (output,) = entry["output_hashes"]
-        entry["output_hashes"] = [{**output, "path": "p/other"}]
-        bucket.client.put_object(Bucket=bucket.name, Key=row_key, Body=json.dumps(entry).encode())
-        cause = "the row names the outputs p/other, and the stage declares p/first"
-    elif kind == "object_missing":
-        (content_hash,) = shared._output_hashes(made.a, "p/first")
-        bucket.client.delete_object(
-            Bucket=bucket.name, Key=keys.hash_to_key(shared._PREFIX, content_hash)
-        )
-        cause = f"the remote lacks the object {content_hash} that the row names"
-    elif kind == "refused":
-        cause = f"Access denied to read {bucket.remote.url}/ac/p/first/{key}.json. Check AWS credentials"
-    else:
-        cause = (
-            f"S3 read error for {bucket.remote.url}/ac/p/first/{key}.json: An error occurred "
-            "(InvalidRequest) when calling the GetObject operation: row read refused"
-        )
     with contextlib.ExitStack() as stack:
-        if kind in ("refused", "error"):
-            server = stack.enter_context(_serving(_FaultServer(kind)))
-            monkeypatch.setenv("AWS_ENDPOINT_URL", f"http://127.0.0.1:{server.server_port}")
+        cause = spoil(made, bucket, key, stack, monkeypatch)
         helpers.ok(_cli(made.b, "config", "set", "remote.retries", "0"))
         predicted = _prediction(made.b)
         assert predicted["api"]["p/first"].outcome == "run"
@@ -1253,9 +1482,9 @@ def test_a_remote_row_miss_is_run_and_named_once(
 
 
 def test_an_unreachable_remote_is_run_and_named_once(
-    tmp_path: pathlib.Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+    tmp_path: pathlib.Path, remote_seeds: _RemoteSeeds, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    made, bucket, run_keys = _remote_project(tmp_path, request, monkeypatch)
+    made, bucket, run_keys = _remote_project(tmp_path, remote_seeds, monkeypatch)
     helpers.ok(_cli(made.b, "config", "set", "remote.retries", "0"))
     with restores._resetting_server() as (endpoint, requests):
         monkeypatch.setenv("AWS_ENDPOINT_URL", endpoint)
@@ -1318,13 +1547,21 @@ def test_a_lock_with_a_rerun_mark_is_run_and_reads_no_row(
     assert_agree(predicted, _run(root))
 
 
-@pytest.mark.parametrize("kind", ["incremental", "metric", "unsafe"])
+@pytest.mark.parametrize(
+    ("kind", "stage"),
+    [
+        pytest.param("incremental", "test/grow", id="incremental"),
+        pytest.param("metric", "test/value", id="metric"),
+        pytest.param("unsafe", "test/value", id="unsafe"),
+    ],
+)
 def test_an_incremental_metric_or_unsafe_stage_with_no_matching_lock_reads_no_row(
     tmp_path: pathlib.Path,
     seeds: _Seeds,
     request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
     kind: str,
+    stage: str,
 ) -> None:
     """A row an ordinary run filed, locally and on the remote, at the key of a stage whose
     decision reads no row, and the stage's output on disk with the bytes the row records, so the
@@ -1334,8 +1571,7 @@ def test_an_incremental_metric_or_unsafe_stage_with_no_matching_lock_reads_no_ro
     with state.StateDB(ordinary / ".pivot", readonly=True) as db:
         ((_, body),) = db.list_run_cache_rows()
     entry = run_history.deserialize_run_cache_entry(body)
-    root = _project(tmp_path, kind)
-    stage = "test/grow" if kind == "incremental" else "test/value"
+    root, _ = seeds.copy(tmp_path, kind, seeded=False)
     (decision,) = _api_rows(root)
     key = decision["run_key"]
     (old_output,) = entry["output_hashes"]
@@ -1437,9 +1673,9 @@ def _assert_first_runs(predicted: dict[str, dict[str, Seen]], stage: str) -> Non
 
 
 def test_a_missing_dependency_is_cannot_run_and_refused_before_any_stage(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, seeds: _Seeds
 ) -> None:
-    root = _project(tmp_path, "input", beside=True)
+    root, _ = seeds.copy(tmp_path, "input", seeded=False, beside=True)
     (root / "data/raw/input.txt").unlink()
     predicted = _prediction(root, refused=True)
     _assert_first_runs(predicted, "test/read")
@@ -1460,15 +1696,29 @@ def test_a_missing_dependency_is_cannot_run_and_refused_before_any_stage(
     )
 
 
+def _helper_tracked_back(root: pathlib.Path, back: str) -> None:
+    """Write ``back`` to data/raw/input.txt and track it, so its ``.pvt`` records ``back``."""
+    (root / "data/raw/input.txt").write_text(back)
+    helpers.ok(_cli(root, "track", "data/raw/input.txt"))
+
+
+def _helper_untracked(root: pathlib.Path, back: str) -> None:
+    """Leave data/raw/input.txt untracked: only test/read's lock records its bytes."""
+
+
 @pytest.mark.parametrize(
     ("record", "back", "outcome"),
     [
-        pytest.param("pvt", "b", "run", id="pvt"),
-        pytest.param("lock", "a", "skip", id="lock"),
+        pytest.param(_helper_tracked_back, "b", "run", id="pvt"),
+        pytest.param(_helper_untracked, "a", "skip", id="lock"),
     ],
 )
 def test_dry_run_allow_missing_decides_a_missing_dependency_as_if_it_were_back(
-    tmp_path: pathlib.Path, seeds: _Seeds, record: str, back: str, outcome: str
+    tmp_path: pathlib.Path,
+    seeds: _Seeds,
+    record: Callable[[pathlib.Path, str], None],
+    back: str,
+    outcome: str,
 ) -> None:
     """With ``--allow-missing``, a missing input is decided as if the bytes ``back`` were on
     disk: the ones its ``.pvt`` records, which differ from the ones the lock records, so the
@@ -1476,9 +1726,7 @@ def test_dry_run_allow_missing_decides_a_missing_dependency_as_if_it_were_back(
     agrees."""
     root, _ = seeds.copy(tmp_path, "input")
     raw = root / "data/raw/input.txt"
-    if record == "pvt":
-        raw.write_text(back)
-        helpers.ok(_cli(root, "track", "data/raw/input.txt"))
+    record(root, back)
     expected = _prediction(root)
     _outcome(expected, {"test/read": outcome})
     raw.unlink()
@@ -1521,12 +1769,12 @@ def _helper_tracked_and_unreadable(root: pathlib.Path) -> None:
     ],
 )
 def test_an_unreadable_dependency_is_cannot_run(
-    tmp_path: pathlib.Path, make: Callable[[pathlib.Path], None], reason: str
+    tmp_path: pathlib.Path, seeds: _Seeds, make: Callable[[pathlib.Path], None], reason: str
 ) -> None:
     """A dependency this user cannot read, a tracked file among them, makes its stage
     ``cannot_run`` on every surface: the run starts no stage and fails it, each prediction and
     `pivot status` name it so, and no surface refuses the run for the tracked file's read."""
-    root = _project(tmp_path, "input")
+    root, _ = seeds.copy(tmp_path, "input", seeded=False)
     make(root)
     predicted = _prediction(root)
     _outcome(predicted, {"test/read": "cannot_run"})
@@ -1539,8 +1787,8 @@ def test_an_unreadable_dependency_is_cannot_run(
     assert [event for event in ran.events if event["type"] == "stage_start"] == []
 
 
-def test_params_that_do_not_validate_are_cannot_run(tmp_path: pathlib.Path) -> None:
-    root = _project(tmp_path)
+def test_params_that_do_not_validate_are_cannot_run(tmp_path: pathlib.Path, seeds: _Seeds) -> None:
+    root, _ = seeds.copy(tmp_path, seeded=False)
     _params(root, {"test/value": {"value": {}}})
     predicted = _prediction(root)
     _outcome(predicted, {"test/value": "cannot_run"})
@@ -1561,13 +1809,13 @@ def test_params_that_do_not_validate_are_cannot_run(tmp_path: pathlib.Path) -> N
 
 
 def test_params_too_deep_to_serialize_are_refused_before_any_write(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, seeds: _Seeds
 ) -> None:
     """Params nested past pydantic's serialization depth: every surface names the stage
     cannot_run with no run key, for the one refusal, and the run refuses it before it starts the
     stage or writes a project file, its artifact locks' flock files included."""
     refusal = "Parameters for stage 'test/value' are nested too deep to serialize"
-    root = _project(tmp_path, "deep")
+    root, _ = seeds.copy(tmp_path, "deep", seeded=False)
     predicted = _prediction(root)
     _outcome(predicted, {"test/value": "cannot_run"})
     for rows in predicted.values():
@@ -1590,9 +1838,10 @@ def test_params_too_deep_to_serialize_are_refused_before_any_write(
 
 def test_a_restart_proof_is_cannot_run_and_refused_before_any_stage(
     tmp_path: pathlib.Path,
+    seeds: _Seeds,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    root = _project(tmp_path, "incremental", beside=True)
+    root, _ = seeds.copy(tmp_path, "incremental", seeded=False, beside=True)
     _seed(root, "test/grow")
     path = root / ".pivot/stages/test/grow.lock"
     body = yaml.safe_load(path.read_text())
@@ -1613,47 +1862,10 @@ def test_a_restart_proof_is_cannot_run_and_refused_before_any_stage(
     _assert_refused(predicted, "test/grow", reason)
 
 
-def _missing_read(
-    tmp_path: pathlib.Path,
-    request: pytest.FixtureRequest,
-    monkeypatch: pytest.MonkeyPatch,
-    index: str = "absent",
-) -> tuple[pathlib.Path, shared._Remote]:
-    root = _project(tmp_path, "hash")
-    remote = shared._remote_for(request, "s3")
-    for name, value in remote.env.items():
-        monkeypatch.setenv(name, value)
-    helpers.ok(_cli(root, "config", "set", "remotes.origin", remote.url))
-    helpers.ok(_cli(root, "config", "set", "default_remote", "origin"))
-    snapshot = root / "snapshot.txt"
-    snapshot.write_text("snapshot")
-    helpers.ok(_cli(root, "track", "snapshot.txt"))
-    tracked = yaml.safe_load((root / "snapshot.txt.pvt").read_text())
-    content_hash = tracked["hash"]
-    (root / "data/raw/pin.txt").write_text(content_hash)
-    _seed(root)
-    helpers.ok(_cli(root, "push"))
-    snapshot.unlink()
-    (root / "snapshot.txt.pvt").unlink()
-    (root / ".gitignore").write_text("/data/test/\n__pycache__/\n")
-    helpers.ok(helpers.run_cli(root, _home(root), "git", "add", "-A"))
-    helpers.ok(helpers.run_cli(root, _home(root), "git", "commit", "-qm", "run"))
-    cold = tmp_path / "fresh"
-    helpers.ok(helpers.run_cli(tmp_path, _home(root), "git", "clone", "-q", str(root), str(cold)))
-    output = cold / "data/test/read.txt"
-    output.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(root / "data/test/read.txt", output)
-    if index != "absent":
-        with state.StateDB(cold / ".pivot") as db:
-            db.remote_set_url("origin", remote.url if index == "indexed" else remote.url + "-other")
-            db.remote_hashes_add("origin", [content_hash])
-    return cold, remote
-
-
 @pytest.mark.parametrize("index_state", ["absent", "other_url"])
 def test_absent_objects_read_by_hash_are_run(
     tmp_path: pathlib.Path,
-    request: pytest.FixtureRequest,
+    remote_seeds: _RemoteSeeds,
     monkeypatch: pytest.MonkeyPatch,
     index_state: str,
 ) -> None:
@@ -1661,7 +1873,7 @@ def test_absent_objects_read_by_hash_are_run(
     records it for the remote's URL: every surface runs the stage, and each that shows a recovery
     names `pivot pull`. That check asks the remote nothing: while every surface predicts, the
     remote sees one request, the leave-out run's read of the object, which the run makes too."""
-    root, remote = _missing_read(tmp_path, request, monkeypatch, index=index_state)
+    root, remote = remote_seeds.missing_read(tmp_path, monkeypatch, index_state)
     pin = (root / "data/raw/pin.txt").read_text()
     bucket = urllib.parse.urlsplit(remote.url).netloc
     read = f"GET /{bucket}/{keys.hash_to_key(shared._PREFIX, pin)} HTTP/1.1"
@@ -1680,9 +1892,9 @@ def test_absent_objects_read_by_hash_are_run(
 
 
 def test_dry_run_allow_missing_with_absent_objects_read_by_hash_is_run(
-    tmp_path: pathlib.Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+    tmp_path: pathlib.Path, remote_seeds: _RemoteSeeds, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    root, _ = _missing_read(tmp_path, request, monkeypatch)
+    root, _ = remote_seeds.missing_read(tmp_path, monkeypatch, "absent")
     predicted = _prediction(root, extra=("--allow-missing",))
     _outcome(predicted, {"test/read": "run"})
     assert_agree(predicted, _run(root))
@@ -1690,10 +1902,10 @@ def test_dry_run_allow_missing_with_absent_objects_read_by_hash_is_run(
 
 def test_read_objects_known_on_the_current_remote_are_skip(
     tmp_path: pathlib.Path,
-    request: pytest.FixtureRequest,
+    remote_seeds: _RemoteSeeds,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    root, _ = _missing_read(tmp_path, request, monkeypatch, index="indexed")
+    root, _ = remote_seeds.missing_read(tmp_path, monkeypatch, "indexed")
     # A read of the object through the resetting endpoint fails at its first reset, not after
     # retries that outlast the command's timeout
     helpers.ok(_cli(root, "config", "set", "remote.retries", "0"))
@@ -1767,18 +1979,62 @@ def _lost_directory(root: pathlib.Path, stage: str) -> None:
     shutil.rmtree(root / ".pivot/cache/files")
 
 
-@pytest.mark.parametrize("producer", ["params_changed", "output_lost", "output_lost_on_remote"])
+def _helper_plan_params_changed(
+    root: pathlib.Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _params(root, {"test/plan": {"value": "a c"}})
+
+
+def _helper_plan_output_lost(
+    root: pathlib.Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _lost_directory(root, "test/plan")
+
+
+def _helper_plan_output_lost_on_remote(
+    root: pathlib.Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _helper_remote_holds_row(root, request, monkeypatch)
+    _lost_directory(root, "test/plan")
+
+
+@pytest.mark.parametrize(
+    ("producer", "recovery", "instances"),
+    [
+        pytest.param(
+            _helper_plan_params_changed,
+            None,
+            {"test/read@a": "skip", "test/read@c": "run"},
+            id="params_changed",
+        ),
+        pytest.param(
+            _helper_plan_output_lost,
+            "pull_outputs",
+            {"test/read@a": "skip", "test/read@b": "skip"},
+            id="output_lost",
+        ),
+        pytest.param(
+            _helper_plan_output_lost_on_remote,
+            "pull_outputs",
+            {"test/read@a": "skip", "test/read@b": "skip"},
+            id="output_lost_on_remote",
+        ),
+    ],
+)
 def test_a_mapped_stage_whose_producer_is_not_current_waits(
     tmp_path: pathlib.Path,
     seeds: _Seeds,
     request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
-    producer: str,
+    producer: Callable[[pathlib.Path, pytest.FixtureRequest, pytest.MonkeyPatch], None],
+    recovery: str | None,
+    instances: dict[str, str],
 ) -> None:
     """The skip decision runs test/plan: its params changed, or its directory output is gone
     from the disk and the cache, also where a remote holds that output and its run-cache row,
     so a pull would restore it. A run never pulls: it runs test/plan, then expands test/read. So
-    every surface gives test/read `waits` on test/plan and lists none of its instances.
+    every surface gives test/read `waits` on test/plan and lists none of its instances, and
+    `pivot status` names the pull as test/plan's recovery where a pull would restore it.
 
     Each instance depends on its own file alone: test/read@a, whose file test/plan writes again
     with the bytes test/read@a's lock records, skips, as does test/read@b where test/plan's params
@@ -1786,31 +2042,17 @@ def test_a_mapped_stage_whose_producer_is_not_current_waits(
     stage that outcome, the leave-out run gives each the same outcome at the run key the run
     reports, and the decision after the run skips each stage at that key."""
     root, _ = seeds.copy(tmp_path, "mapped")
-    if producer == "params_changed":
-        _params(root, {"test/plan": {"value": "a c"}})
-    else:
-        if producer == "output_lost_on_remote":
-            remote = shared._remote_for(request, "s3")
-            for name, value in remote.env.items():
-                monkeypatch.setenv(name, value)
-            helpers.ok(_cli(root, "config", "set", "remotes.origin", remote.url))
-            helpers.ok(_cli(root, "config", "set", "remote.run_cache", "true"))
-            helpers.ok(_cli(root, "push", "--remote-run-cache"))
-        _lost_directory(root, "test/plan")
+    producer(root, request, monkeypatch)
     predicted = _prediction(root)
     _outcome(predicted, {"test/plan": "run", "test/read": "waits"})
     for rows in predicted.values():
         assert rows["test/read"] == Seen("waits", None, ["test/plan"])
     assert isinstance(predicted, _Predicted)
     assert predicted.rows["status"]["test/read"]["status"] == "not_expanded"
-    if producer != "params_changed":
-        assert predicted.rows["status"]["test/plan"]["recovery"] == "pull_outputs"
+    plan = predicted.rows["status"]["test/plan"]
+    assert (plan["recovery"] if "recovery" in plan else None) == recovery
     ran = _run(root)
     assert_agree(predicted, ran)
-    if producer == "params_changed":
-        instances = {"test/read@a": "skip", "test/read@c": "run"}
-    else:
-        instances = {"test/read@a": "skip", "test/read@b": "skip"}
     expected = {
         stage: Seen(outcome, ran[stage].run_key, [])
         for stage, outcome in {"test/plan": "run", **instances}.items()
@@ -1824,16 +2066,38 @@ def test_a_mapped_stage_whose_producer_is_not_current_waits(
     }
 
 
+def _helper_mapped_current(seeds: _Seeds, tmp_path: pathlib.Path) -> pathlib.Path:
+    root, _ = seeds.copy(tmp_path, "mapped")
+    return root
+
+
+def _helper_mapped_directory_gone(seeds: _Seeds, tmp_path: pathlib.Path) -> pathlib.Path:
+    """The mapped project, test/plan's directory output gone from the disk alone."""
+    root, _ = seeds.copy(tmp_path, "mapped")
+    with _loaded(root) as pipeline:
+        shutil.rmtree(helpers.get_output_path("test/plan", pipeline=pipeline))
+    return root
+
+
+def _helper_mapped_local_row(seeds: _Seeds, tmp_path: pathlib.Path) -> pathlib.Path:
+    root, _ = _local_row_project(seeds, tmp_path, "mapped")
+    return root
+
+
 @pytest.mark.parametrize(
     ("producer", "outcome", "instance"),
     [
-        pytest.param("current", "skip", "skip", id="current"),
-        pytest.param("restore", "restore", "skip", id="restore"),
-        pytest.param("row", "run_cache", "run_cache", id="row"),
+        pytest.param(_helper_mapped_current, "skip", "skip", id="current"),
+        pytest.param(_helper_mapped_directory_gone, "restore", "skip", id="restore"),
+        pytest.param(_helper_mapped_local_row, "run_cache", "run_cache", id="row"),
     ],
 )
 def test_a_mapped_stage_whose_producer_is_current_or_restored_from_a_row_is_expanded(
-    tmp_path: pathlib.Path, seeds: _Seeds, producer: str, outcome: str, instance: str
+    tmp_path: pathlib.Path,
+    seeds: _Seeds,
+    producer: Callable[[_Seeds, pathlib.Path], pathlib.Path],
+    outcome: str,
+    instance: str,
 ) -> None:
     """test/plan's outcome brings it up to date without running it (skip; restore, its
     directory output gone from the disk alone; run_cache): every surface, the RPC of a client's
@@ -1846,13 +2110,7 @@ def test_a_mapped_stage_whose_producer_is_current_or_restored_from_a_row_is_expa
     seed's local rows and objects: each instance is restored from its row. The run and the
     leave-out run give each stage that outcome, every surface names it at the run key the run
     reports, and the decision after the run skips each stage at that key."""
-    if producer == "row":
-        root, _ = _local_row_project(seeds, tmp_path, "mapped")
-    else:
-        root, _ = seeds.copy(tmp_path, "mapped")
-    if producer == "restore":
-        with _loaded(root) as pipeline:
-            shutil.rmtree(helpers.get_output_path("test/plan", pipeline=pipeline))
+    root = producer(seeds, tmp_path)
     predicted = _prediction(root)
     outcomes = {"test/plan": outcome, "test/read@a": instance, "test/read@b": instance}
     _outcome(predicted, outcomes)
@@ -2025,9 +2283,9 @@ def test_verify_passes_only_skip_and_restore(tmp_path: pathlib.Path, seeds: _See
 
 
 def test_verify_allow_missing_passes_outputs_only_on_the_remote(
-    tmp_path: pathlib.Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+    tmp_path: pathlib.Path, remote_seeds: _RemoteSeeds, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    made, bucket, _ = _remote_project(tmp_path, request, monkeypatch, asked=False, length=2)
+    made, bucket, _ = _remote_project(tmp_path, remote_seeds, monkeypatch, asked=False, length=2)
     # Commit locks and listings, but not ignored data or the local object store.
     helpers.ok(helpers.run_cli(made.a, made.home, "git", "add", ".pivot/stages"))
     helpers.ok(
