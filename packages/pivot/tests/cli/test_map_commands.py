@@ -939,7 +939,9 @@ def test_untargeted_fetch_gets_the_instances_when_a_producer_cannot_be_fingerpri
     """In a clone whose producer p/plan now reads a module-level dict, which fingerprinting
     refuses, no mapped stage can be expanded. `pivot fetch` with no targets reads the committed
     locks, not the pipeline, so it still fetches every instance's output, and `pivot status
-    --remote` counts the same files; checkout and a run still report the error."""
+    --remote` counts the same files; checkout and a run still report the error. A checkout that
+    names p/cut, the mapped stage over p/plan, fails it with that error too, and crashes on
+    nothing."""
     root, home = _project(tmp_path, {"a": 1, "b": 2})
     env = _s3_remote(root, home, moto_services["s3"])
     _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
@@ -958,8 +960,15 @@ def test_untargeted_fetch_gets_the_instances_when_a_producer_cannot_be_fingerpri
     fetched = _ok(helpers.run_pivot(clone, home, "fetch", extra_env=env))
     checkout = helpers.run_pivot(clone, home, "checkout", extra_env=env)
     refused = checkout.stdout + checkout.stderr
+    named = helpers.run_pivot(clone, home, "checkout", "p/cut", extra_env=env)
+    named_out = named.stdout + named.stderr
 
     assert checkout.returncode != 0 and "SCALE" in refused, refused
+    assert named.returncode == 1, named_out
+    assert "Stage 'p/cut' not restored: Stage 'p/plan': fingerprinting failed" in named_out, (
+        named_out
+    )
+    assert "SCALE" in named_out and "Traceback" not in named_out, named_out
     # p/plan's two files and p/cut's and p/build's two outputs each; the listing is committed
     assert status["remote"]["pull_count"] == 6, status
     assert "6 transferred, 1 skipped, 0 failed" in fetched, fetched
