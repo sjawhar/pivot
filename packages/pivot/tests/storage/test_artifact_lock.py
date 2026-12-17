@@ -11,12 +11,11 @@ import os
 import pathlib
 import threading
 import time
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import Any, Protocol, cast
+
+import pytest
 
 from pivot import exceptions, loaders, types
-
-if TYPE_CHECKING:
-    import pytest
 
 
 class _LockMode(enum.IntEnum):
@@ -434,6 +433,29 @@ def test_flock_meets_the_check_its_predictions_make_before_any_lock(tmp_path: pa
     assert isinstance(predicted, IsADirectoryError), predicted
     assert (type(raised), str(raised)) == (type(predicted), str(predicted)), raised
     assert waited == [], "the run waited for a lock before the check its predictions make"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root creates directories whatever the mode")
+def test_flock_names_a_lock_directory_it_cannot_make_as_its_predictions_do(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The lock directory and its parent are missing below a directory this user cannot write in:
+    the make fails at that parent, and the run's acquisition raises the error its predictions
+    foresee (``acquire_problem``), which names the lock directory, not the parent."""
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    lock_dir = locked / "state" / "locks"
+    requests = [_helper_make_request("first", _FlockLockMode.WRITE)]
+    locked.chmod(0o555)
+    try:
+        with pytest.raises(OSError) as raised:
+            _FlockLockService(lock_dir).acquire_many(requests)
+        predicted = _flock_mod.acquire_problem(lock_dir, requests)
+    finally:
+        locked.chmod(0o755)
+
+    assert isinstance(predicted, PermissionError), predicted
+    assert (type(raised.value), str(raised.value)) == (type(predicted), str(predicted)), raised
 
 
 def _helper_statvfs_refusing(
