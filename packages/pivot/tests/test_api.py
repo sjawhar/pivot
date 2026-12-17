@@ -1426,10 +1426,9 @@ def test_a_stage_whose_fingerprint_raises_leaves_every_other_stage_held_to_its_s
     pipeline_text: str,
     info_of: collections.abc.Callable[[api.PipelineLike, str], registry.RegistryStageInfo],
 ) -> None:
-    """A decided stage whose fingerprinting raises holds no file to check, and every other
-    decided stage still does: `held/value`'s module, edited after the load, is refused, naming
-    its file, beside the stage `held/cut` whose fingerprint raises, a mapped stage or a plain
-    one."""
+    """A decided stage whose fingerprinting raises does not keep any other decided stage from its
+    check: `held/value`'s module, edited after the load, is refused, naming its file, beside the
+    stage `held/cut` whose fingerprint raises, a mapped stage or a plain one."""
     root, changed = _first_call_project(
         tmp_path, "external", "beside_broken", _VALUE_STAGE, _IMPORTS_VALUE
     )
@@ -1443,6 +1442,59 @@ def test_a_stage_whose_fingerprint_raises_leaves_every_other_stage_held_to_its_s
         with pytest.raises(pivot_exceptions.PipelineConfigError) as refused:
             _decisions(pipeline)
     _assert_reload_refusal(str(refused.value), changed)
+
+
+_REFUSED_STAGE = (
+    "from pivot import stage\n\nTABLE = dict(v='old')\n\n"
+    + "@stage\ndef value() -> str:\n    return TABLE['v']\n"
+)
+_REFUSED_CALLS_HELPER = (
+    "import {module}\nfrom pivot import stage\n\nTABLE = dict(v=1)\n\n"
+    + "@stage\ndef value() -> str:\n    return {module}.helper() + str(TABLE)\n"
+)
+_REFUSED_MODULES = [
+    pytest.param("refused_external", _REFUSED_STAGE, _IMPORTS_VALUE, id="external_stage"),
+    pytest.param("refused_helper", _VALUE_HELPER, _REFUSED_CALLS_HELPER, id="external_helper"),
+]
+"""A stage whose fingerprint Pivot refuses, because it reads a module-level dict: the stage's
+module lies outside the project, or the stage, in `pipeline.py`, calls a helper of a module outside
+it."""
+
+
+@pytest.mark.parametrize(("module", "text", "reach"), _REFUSED_MODULES)
+def test_an_external_source_of_a_stage_whose_fingerprint_raises_edited_after_a_decision_is_refused(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, module: str, text: str, reach: str
+) -> None:
+    """The module outside the project that the refused stage's fingerprint read, edited after
+    the stage was decided `cannot_run`: the next ``stage_decisions`` call refuses, naming its
+    file."""
+    root, changed = _first_call_project(tmp_path, "external", module, text, reach)
+    _importable(monkeypatch, changed)
+    with api.project_scope(root):
+        pipeline = _load_decision_pipeline(root)
+        assert [(row["stage"], row["outcome"]) for row in _decisions(pipeline)] == [
+            ("held/value", "cannot_run")
+        ]
+        changed.write_text(text.replace("'old'", "'new body'"))
+        with pytest.raises(pivot_exceptions.PipelineConfigError) as refused:
+            _decisions(pipeline)
+    _assert_reload_refusal(str(refused.value), changed)
+
+
+@pytest.mark.parametrize(("module", "text", "reach"), _REFUSED_MODULES)
+def test_unchanged_external_sources_of_a_stage_whose_fingerprint_raises_are_decided_again(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, module: str, text: str, reach: str
+) -> None:
+    """With no source file changed, a second ``stage_decisions`` call decides the refused stage
+    `cannot_run` again and raises nothing."""
+    root, changed = _first_call_project(tmp_path, "external", module, text, reach)
+    _importable(monkeypatch, changed)
+    with api.project_scope(root):
+        pipeline = _load_decision_pipeline(root)
+        first = _decisions(pipeline)
+        second = _decisions(pipeline)
+    assert [(row["stage"], row["outcome"]) for row in first] == [("held/value", "cannot_run")]
+    assert second == first
 
 
 _BROKEN_BETWEEN = """\

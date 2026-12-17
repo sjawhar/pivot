@@ -8,6 +8,7 @@ import importlib
 import importlib.abc
 import importlib.machinery
 import importlib.util
+import inspect
 import itertools
 import logging
 import os
@@ -859,8 +860,9 @@ def require_decided_sources_on_disk(
     bytes it was loaded from: the files of the modules the pipeline's own load ran
     (``source_files``); for each stage the file of each module its manifest names, read from
     ``loaded`` (``loaded_sources``) before this process's later records; and each file its
-    fingerprint's source evidence read. A stage whose fingerprinting raises has no such files;
-    every other stage is still checked."""
+    fingerprint's source evidence read. A stage whose fingerprinting raises has no manifest: it
+    is held to the file of the module that defines its function, from the same records, and to
+    each file the failed attempt read."""
     from pivot.compose import Pipeline
 
     files = set(pipeline.source_files) if isinstance(pipeline, Pipeline) else set[tuple[str, str]]()
@@ -868,18 +870,24 @@ def require_decided_sources_on_disk(
     known = set(loaded) | set(current)
     templates = pipeline.list_templates()
     for name in stages:
-        try:
-            if name in templates:
-                info = pipeline.get_template(name)["info"]
-                computed, evidence = fingerprint_with_evidence(name, info)
-                manifest = computed.manifest
-            else:
-                info = pipeline.get_stage(name)
-                manifest = pipeline.ensure_fingerprint(name)
-                evidence = info["source_evidence"] if "source_evidence" in info else None
-        except exceptions.PivotError:
-            # The error is that stage's alone: it must not keep the others' code from a check
-            continue
+        info = (
+            pipeline.get_template(name)["info"] if name in templates else pipeline.get_stage(name)
+        )
+        with fingerprint.failed_attempt_reads() as failed:
+            try:
+                if name in templates:
+                    computed, evidence = fingerprint_with_evidence(name, info)
+                    manifest = computed.manifest
+                else:
+                    manifest = pipeline.ensure_fingerprint(name)
+                    evidence = info["source_evidence"] if "source_evidence" in info else None
+            except exceptions.PivotError:
+                # The error is that stage's alone: it must not keep the others' code from a check.
+                files.update(failed)
+                module = inspect.unwrap(info["func"]).__module__
+                if (source := loaded.get(module, current.get(module))) is not None:
+                    files.add(source)
+                continue
         for module in loaded_source.manifest_modules(
             manifest, [types.identity_key(out.identity) for out in info["outs"]], known
         ):
@@ -887,17 +895,10 @@ def require_decided_sources_on_disk(
             if source is not None:
                 files.add(source)
         if evidence is not None:
-            # The bytes each code record the fingerprint used was compiled from: the stage's
-            # own function among them, which its manifest names by no module (`self:<name>`).
-            # Two baselines for one file both stay: the disk can match at most one of them.
-            files.update(
-                (witness.loaded.filename, witness.loaded.digest)
-                for witness in evidence.records.values()
-                if witness.loaded.digest is not None
-            )
-            files.update(
-                (filename, digest) for filename, digest in evidence.files.items() if digest
-            )
+            # Each file the fingerprint read, the stage's own file among them, which its manifest
+            # names by no module (`self:<name>`). Two baselines for one file both stay: the disk
+            # can match at most one of them.
+            files.update(evidence.read_files())
     if changed := loaded_source.changed_on_disk(files):
         raise exceptions.PipelineConfigError(
             f"Pipeline '{pipeline.name}' holds code from an older load of {', '.join(changed)}. "

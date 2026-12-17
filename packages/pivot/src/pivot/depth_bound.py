@@ -1,7 +1,3 @@
-"""A computation whose parts Python's recursion limit bounds, made so that every caller meets each
-bound at the same place: first at the caller's depth, and again at a fixed depth when it reached a
-bound (`first_at_caller_depth`)."""
-
 import contextvars
 import sys
 import threading

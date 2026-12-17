@@ -426,6 +426,17 @@ class SourceEvidence:
             and self.current()
         )
 
+    def read_files(self) -> Iterator[tuple[str, str]]:
+        """The filename and digest of each source file the attempt read: the bytes each code
+        record it used was compiled from, and each file it hashed. A file it found missing or
+        unreadable has no digest and is left out."""
+        for witness in self.records.values():
+            if witness.loaded.digest is not None:
+                yield witness.loaded.filename, witness.loaded.digest
+        for filename, digest in self.files.items():
+            if digest:
+                yield filename, digest
+
 
 # The evidence of the innermost active attempt (`source_evidence`), None outside every attempt.
 # `_active_source_map` stays separate: its node-local lifetime differs from the attempt's.
@@ -434,6 +445,11 @@ _active_evidence: contextvars.ContextVar[SourceEvidence | None] = contextvars.Co
 )
 _retrying: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "fingerprint_retrying", default=False
+)
+# What each attempt that raised inside `failed_attempt_reads` read (`SourceEvidence.read_files`),
+# None outside it: a raising attempt merges nothing into the one that encloses it.
+_failed_reads: contextvars.ContextVar[set[tuple[str, str]] | None] = contextvars.ContextVar(
+    "fingerprint_failed_reads", default=None
 )
 
 
@@ -620,6 +636,10 @@ def source_evidence(*, merge: bool = True, prefix: str = "") -> Iterator[SourceE
     )
     try:
         yield evidence
+    except BaseException:
+        if (failed := _failed_reads.get()) is not None:
+            failed.update(evidence.read_files())
+        raise
     finally:
         _active_evidence.reset(evidence_token)
         _active_source_map.reset(sources_token)
@@ -677,6 +697,18 @@ def until_current[T](compute: Callable[[], T], *, prefix: str = "") -> tuple[T, 
                 return result, evidence
     finally:
         _retrying.reset(token)
+
+
+@contextlib.contextmanager
+def failed_attempt_reads() -> Iterator[set[tuple[str, str]]]:
+    """The source files, as `SourceEvidence.read_files` gives them, that each attempt
+    (`source_evidence`) that raised inside the block read, nested attempts included."""
+    reads = set[tuple[str, str]]()
+    token = _failed_reads.set(reads)
+    try:
+        yield reads
+    finally:
+        _failed_reads.reset(token)
 
 
 def source_file_record(path: str) -> str | None:
@@ -941,7 +973,8 @@ def _producing_state_dir() -> pathlib.Path | None:
 
     try:
         return state_dir.locate_state_dir(project.get_project_root())
-    except Exception:
+    except Exception as error:
+        depth_bound.reached_if(error)
         # ConfigError (unusable value), ProjectNotInitializedError, UnicodeDecodeError, etc.
         return None
 
@@ -1003,12 +1036,14 @@ def _get_state_db() -> "StateDB | None":
         return None  # Already tried and failed, or no directory to read
     if not state.has_database(state_dir):
         return None
-    _state_db_init_attempted = True
     try:
         _state_db = state.StateDB(state_dir, readonly=True)
         return _state_db
-    except Exception:
-        # OSError (filesystem), lmdb.Error, etc.
+    except Exception as error:
+        # OSError (filesystem), lmdb.Error, etc. A recursion bound is not recorded as a failed
+        # open: the attempt at a fixed depth opens the database again.
+        depth_bound.reached_if(error)
+        _state_db_init_attempted = True
         return None
 
 
@@ -1280,7 +1315,8 @@ def _read_manifest_cache(stage_name: str, func: Callable[..., Any]) -> dict[str,
         return None
     try:
         raw = db.get_raw(key)
-    except Exception:
+    except Exception as error:
+        depth_bound.reached_if(error)
         return None
     if raw is None:
         return None
@@ -3259,7 +3295,8 @@ def _module_spec_without_import(name: str) -> importlib.machinery.ModuleSpec | N
                 spec = importlib.machinery.PathFinder.find_spec(part, path)
                 if spec is None and index == 0:
                     spec = importlib.util.find_spec(part)
-            except Exception:  # noqa: BLE001 - any finder error means "not found"
+            except Exception as error:  # noqa: BLE001 - any finder error means "not found"
+                depth_bound.reached_if(error)
                 spec = None
             if spec is None:
                 return None
@@ -4532,7 +4569,8 @@ def _is_unsafe_fingerprinting_enabled() -> bool:
     except (ImportError, FileNotFoundError, AttributeError):
         # Config not available yet (early in pipeline lifecycle)
         return False
-    except Exception:
+    except Exception as error:
+        depth_bound.reached_if(error)
         _logger.debug("Failed to read unsafe_fingerprinting config", exc_info=True)
         return False
 
@@ -8259,9 +8297,9 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
                                 func, persistent_cached, admission, revision=revision
                             )
                             return persistent_cached
-                    except Exception:
+                    except Exception as error:
                         # LMDB errors shouldn't break fingerprinting
-                        pass
+                        depth_bound.reached_if(error)
 
         # 3. Compute hash. It refuses only a source too deep for `ast.dump`
         # (`_DeepInputRefusal`), which escapes before either cache below stores anything; a class
@@ -8789,7 +8827,8 @@ def fingerprinted_by_name(obj: Any) -> bool:
         return True
     try:
         mark = object.__getattribute__(obj, _BY_NAME_MARK)
-    except Exception:
+    except Exception as error:
+        depth_bound.reached_if(error)
         return False
     return mark is obj
 

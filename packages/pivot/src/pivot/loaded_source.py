@@ -1477,7 +1477,8 @@ def _held_suspects(
             for name in names:
                 if (held := _suspect_origin(name, held_modules, by_value)) is not None:
                     suspects[name] = held
-        except Exception:  # noqa: BLE001 - a module's own attributes can raise; see above
+        except Exception as error:  # noqa: BLE001 - a module's own attributes can raise; see above
+            depth_bound.reached_if(error)
             logger.debug("Cannot predict held module %s", top, exc_info=True)
     return suspects
 
@@ -1520,6 +1521,7 @@ def worker_spec(name: str) -> WorkerSpec:
     try:
         spec = import_origin.find_spec(name, worker_path())
     except Exception as exc:  # noqa: BLE001 - a finder's error leaves the origin unknown
+        depth_bound.reached_if(exc)
         found = WorkerSpec(("unknown", f"{type(exc).__name__}: {exc}"), None)
     else:
         if spec is not None:
