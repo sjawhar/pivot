@@ -11,7 +11,7 @@ from typing import Any, NotRequired, TypedDict, cast
 import pytest
 import yaml
 from tests import conftest, helpers
-from tests.fingerprint import relation_checks, shared_key_corpus, source_races
+from tests.fingerprint import relation_checks, shared_key_corpus, shared_key_routes, source_races
 
 from pivot import api, fingerprint, loaded_source, skip, source_compilation
 from pivot.storage import state
@@ -1003,6 +1003,17 @@ def test_a_value_change_under_a_shared_key_reruns_the_stage(
     if "assert_no_values" in case:
         assert not _helper_value_keys(before)
         assert not _helper_value_keys(after)
+    lock = root / ".pivot/stages/probe/result.lock"
+    written = lock.read_bytes()
+    # A needless per-object fallback would rerun the stage in this fresh process and redraw its
+    # manifest, so an unchanged run must stay cached with the lock untouched and no warning.
+    unchanged = helpers.run_pivot(
+        root, tmp_path / "home", "repro", "--json", extra_env=_helper_env(tmp_path, case)
+    )
+    helpers.ok(unchanged)
+    assert helpers.stage_statuses(unchanged.stdout) == {"probe/result": "cached"}, unchanged.stdout
+    assert shared_key_routes.FALLBACK not in unchanged.stderr, unchanged.stderr
+    assert lock.read_bytes() == written
 
 
 def test_a_swap_of_changed_literal_defaults_changes_the_manifest(
