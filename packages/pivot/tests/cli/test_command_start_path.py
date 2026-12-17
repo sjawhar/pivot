@@ -4,6 +4,7 @@ import _io
 import ast
 import builtins
 import collections.abc
+import contextlib
 import dataclasses
 import enum
 import functools
@@ -397,12 +398,34 @@ class _WayRecorder(read_faults._Recorder):
 _PIVOT_SOURCE = str(pathlib.Path(pivot.__file__).parent) + os.sep
 
 
-def _trace(runner: CliRunner, argv: list[str]) -> _Trace:
+class _MountTables(NamedTuple):
+    """Copies of this process's two mount tables, ``mounts._MOUNTINFO`` and
+    ``mounts._MOUNTS_TABLE``; a table that could not be read has no copy at its path."""
+
+    mountinfo: pathlib.Path
+    mounts: pathlib.Path
+
+
+def _copy_mount_tables(directory: pathlib.Path) -> _MountTables:
+    """Copy this process's mount tables into ``directory``, for the commands of one pair to
+    read in their place."""
+    directory.mkdir()
+    copies = _MountTables(directory / "mountinfo", directory / "mounts")
+    for table, copy in (
+        (mounts._MOUNTINFO, copies.mountinfo),
+        (mounts._MOUNTS_TABLE, copies.mounts),
+    ):
+        with contextlib.suppress(OSError):
+            copy.write_bytes(table.read_bytes())
+    return copies
+
+
+def _trace(runner: CliRunner, argv: list[str], tables: _MountTables) -> _Trace:
     """Run ``pivot`` with ``argv`` in this process, tracing each call into the pivot package
     (``sys.monitoring``'s start of a Python function, on any thread) to ``start.plan``'s, or to
     the command's end: its steps from the command's entry, its discovery included, and its calls
     from the start of the command's own function, where a prediction can first leave the run's
-    path."""
+    path. The command reads the mount tables from ``tables``."""
     monitoring = sys.monitoring
     calls = list[str]()
     steps = list[tuple[int, _Step, types.FrameType]]()
@@ -450,9 +473,13 @@ def _trace(runner: CliRunner, argv: list[str]) -> _Trace:
     result: Result | None = None
     try:
         with pytest.MonkeyPatch.context() as patch:
-            # Each command reads the mount table first as a new process does. A mount another
-            # process makes meanwhile (another test worker's bind mount) would otherwise make one
-            # command of the pair read it again where the other uses the process's memo.
+            # Each command reads the mount tables first as a new process does, from the copies
+            # its pair shares. Parsing a table calls into the package once per mount, so a mount
+            # another process makes or removes between the two commands (another test worker's
+            # bind mount) would otherwise give them different calls, as would a second read of
+            # the table after the process's watch reports that mount.
+            patch.setattr(mounts, "_MOUNTINFO", tables.mountinfo)
+            patch.setattr(mounts, "_MOUNTS_TABLE", tables.mounts)
             patch.setattr(mounts, "_MOUNTS_MEMO", mounts._MountsMemo())
             patch.setattr(mounts, "mount_generation", lambda: 0)
             result = runner.invoke(cli.cli, argv)
@@ -697,10 +724,11 @@ def test_each_prediction_takes_its_runs_steps_to_the_start(
         # This process keeps what its first discovery loaded: a command run first meets the
         # state each later one meets
         runner.invoke(cli.cli, [*command, *mode, "--dry-run"])
-        ran = _trace(runner, [*command, *mode])
+        tables = _copy_mount_tables(tmp_path / "mount-tables")
+        ran = _trace(runner, [*command, *mode], tables)
 
         for flag in _PREDICTIONS:
-            _agree(ran, _trace(runner, [*command, *mode, flag]))
+            _agree(ran, _trace(runner, [*command, *mode, flag], tables))
 
 
 def _starts(runner: CliRunner, argv: list[str]) -> list[tuple[str, list[str]]]:
