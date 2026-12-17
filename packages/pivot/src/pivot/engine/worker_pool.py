@@ -108,9 +108,8 @@ class WorkerPool:
         The check of what the workers import (``refuse_hidden_dependencies``), which can wait for
         probe interpreters, runs on a worker thread, so the caller's event loop goes on. The
         executor is acquired after it on the caller's thread: loky 3.7 keeps one per thread.
-        Then one worker starts (``executor_core.start_one_worker``) while the run's output-queue
-        manager spawns on a worker thread, so the two process starts overlap and the caller's
-        other stages go on settling; a stop that lands meanwhile waits for that spawn.
+        Then the run's output-queue manager spawns on a worker thread, so the caller's other
+        stages go on settling; a stop that lands meanwhile waits for that spawn.
         """
         if self._in_run:
             return
@@ -141,7 +140,6 @@ class WorkerPool:
         self._executor = executor
         self._sources_token = loaded_source.token()
         self._idle_timeout_s = idle_timeout_s
-        executor_core.start_one_worker(executor, self._max_workers)
         self._output_queue = typing.cast(
             "mp.Queue[OutputMessage]", await anyio.to_thread.run_sync(self._new_output_queue)
         )

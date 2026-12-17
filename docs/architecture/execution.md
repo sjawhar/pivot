@@ -640,9 +640,7 @@ This wait has four limits:
 `get_width()` gives the Engine an upper bound from the run's stage graph, capped by
 `core.max_workers`. It limits admission and the workers that the run's first submission starts.
 
-The worker pool starts processes when the run submits work. Its start, when a run first sends a
-stage to run, begins one worker with a no-op (`core.start_one_worker`) before the run's
-output-queue manager spawns, so the two process starts overlap. The run's first submission starts
+The worker pool starts processes when the run submits work. The run's first submission starts
 the run's resource width: the most of its stages that one replayed schedule runs at once,
 within resource capacities (`Scheduler.resource_width`). The width counts every stage of the
 run, including stages that are cached or skipped later. A `local_grade: 2` limit therefore
@@ -658,9 +656,8 @@ blocking it on the parent. When the parent resolves, pings stop and those worker
 ordinary idle workers. A run whose stages all skip in the coordinator starts no workers.
 
 A submission sizes the pool from the stage work loky still holds: every record of its
-`_pending_work_items` except those of keep-alive pings and of the no-op that starts a worker,
-which `core.submit` tells apart by their callable (`_WorkItem.fn is core.keepalive_ping` or
-`core._noop`), never by its name or by a count the pool keeps.
+`_pending_work_items` except those of keep-alive pings, which `core.submit` tells apart by their
+callable (`_WorkItem.fn is core.keepalive_ping`), never by its name or by a count the pool keeps.
 A ping's record counts zero for as long as loky holds it, also once the pool has dropped the
 ping's future: at a consumer release, when the pool stops every ping at a run's end, and in the
 next run. A cancelled stage record still counts until loky removes it. A loky upgrade must

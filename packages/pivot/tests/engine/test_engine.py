@@ -5257,11 +5257,10 @@ async def test_a_run_cancelled_while_the_pool_spawns_its_output_manager_ends_aft
 ) -> None:
     """first's settle sends it to run holding WRITE on its output, other's sends it to run
     holding nothing. The first dispatch starts the worker pool: its check of the workers' imports,
-    then one worker's start (``executor_core.start_one_worker``), then the output-queue manager's
-    spawn (``executor_core.create_manager``), which takes 3 s here, as a slow spawn does, on a
-    worker thread, so the event loop goes on and the cancel lands during the spawn. The run ends
-    within 2 s of the spawn's end, no stage reaches a worker, neither stage runs, and first's lock
-    is let go."""
+    then the output-queue manager's spawn (``executor_core.create_manager``), which takes 3 s here,
+    as a slow spawn does, on a worker thread, so the event loop goes on and the cancel lands
+    during the spawn. The run ends within 2 s of the spawn's end, no stage reaches a worker,
+    neither stage runs, and first's lock is let go."""
     pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
     first_key = _helper_out_key(pipeline, _HELPER_FIRST)
     monkeypatch.setattr(
@@ -5284,12 +5283,6 @@ async def test_a_run_cancelled_while_the_pool_spawns_its_output_manager_ends_aft
     def _check(*_args: object) -> None:
         order.append("check")
 
-    def _one_worker(*_args: object) -> concurrent.futures.Future[None]:
-        order.append("worker")
-        started = concurrent.futures.Future[None]()
-        started.set_result(None)
-        return started
-
     def _slow_spawn() -> _HelperManager:
         order.append("manager")
         spawning.set()
@@ -5302,7 +5295,6 @@ async def test_a_run_cancelled_while_the_pool_spawns_its_output_manager_ends_aft
         raise AssertionError("a stage reached a worker after its run was cancelled")
 
     monkeypatch.setattr(admission, "refuse_hidden_dependencies", _check)
-    monkeypatch.setattr(executor_core, "start_one_worker", _one_worker)
     monkeypatch.setattr(executor_core, "create_manager", _slow_spawn)
     monkeypatch.setattr(executor_core, "submit", _submit)
     results = dict[str, executor_core.ExecutionSummary]()
@@ -5327,7 +5319,7 @@ async def test_a_run_cancelled_while_the_pool_spawns_its_output_manager_ends_aft
                 ended_at.append(time.monotonic())
                 await events.close()
 
-    assert order == ["check", "worker", "manager"], order
+    assert order == ["check", "manager"], order
     assert cancelled_at[0] < spawned_at[0], "the cancel waited for the spawn: it held the loop"
     assert ended_at[0] - spawned_at[0] < 2, (
         f"the run ended {ended_at[0] - spawned_at[0]:.1f} s after the spawn did"

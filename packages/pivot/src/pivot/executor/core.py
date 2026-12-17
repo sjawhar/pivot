@@ -3651,20 +3651,16 @@ def submit[T](
     A worker starts when every live worker already has work, or to reach ``prestart_target``.
     ``prestart_target`` is the run's resource width at its first submission. Later, it counts
     the direct consumers that the scheduler predicts will become resource-admissible when this
-    stage completes. Pending stage work is every record loky still holds whose callable is
-    neither ``keepalive_ping`` nor the no-op a worker's start runs (``_noop``,
-    ``start_one_worker``), compared by identity, so a worker still starting holds no stage's
-    place. A ping's record counts zero while loky holds it, whether or not the pool still holds
-    the ping's future: a consumer release or a bulk stop drops that future, and loky can still
-    hold the record in a later run.
+    stage completes. Pending stage work is every record loky still holds whose callable is not
+    ``keepalive_ping``, compared by identity. A ping's record counts zero while loky holds it,
+    whether or not the pool still holds the ping's future: a consumer release or a bulk stop
+    drops that future, and loky can still hold the record in a later run.
     """
     # loky internals: ``_pending_work_items``, with each record's ``fn``, by which this leaves
-    # ``keepalive_ping`` and ``_noop`` records out of the pending stage count, and
-    # ``_max_workers``. Check them in a new loky release before widening ``loky>=3.5.6,<3.8``.
+    # ``keepalive_ping`` records out of the pending stage count, and ``_max_workers``. Check them
+    # in a new loky release before widening ``loky>=3.5.6,<3.8``.
     records = worker._snapshot(pool._pending_work_items.values)  # pyright: ignore[reportPrivateUsage] - worker owns the retrying dictionary snapshot
-    pending = sum(
-        1 for record in records if record.fn is not keepalive_ping and record.fn is not _noop
-    )
+    pending = sum(1 for record in records if record.fn is not keepalive_ping)
     target_workers = max(pending + 1, prestart_target)
     pool._max_workers = min(max_workers, target_workers)
     return pool.submit(fn, *args, **kwargs)
@@ -3759,15 +3755,6 @@ def create_manager() -> managers.SyncManager:
     manager = managers.SyncManager(ctx=mp.get_context("spawn"))
     manager.start(initializer=_init_manager, initargs=(os.getpid(),))
     return manager
-
-
-def start_one_worker(
-    pool: loky.ProcessPoolExecutor, max_workers: int
-) -> concurrent.futures.Future[None]:
-    """Begin one worker's start on ``pool`` with a no-op, so that its process start and imports
-    overlap what the caller does before its first submission; where a live worker is idle, it
-    takes the no-op and none starts."""
-    return submit(pool, max_workers, _noop, prestart_target=1)
 
 
 def restart_workers(
