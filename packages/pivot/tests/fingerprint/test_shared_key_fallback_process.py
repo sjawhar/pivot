@@ -1612,6 +1612,12 @@ _CLASS_READERS = {
         "(inner.SCALE, inner.Inner().read())",
         "values:const:pipeline.C.SCALE",
     ),
+    "class-and-kept": (
+        "C",
+        "held.get()",
+        "(held.SCALE, inner(1))",
+        "values:const:pipeline.C.SCALE",
+    ),
     "made-elsewhere": (
         "C",
         "held.read",
@@ -1978,6 +1984,11 @@ _HIDDEN_TEXT_CASES = {
     ),
     "decorator-swapped-class": _HolderCase(
         "@swap_class\nclass C:\n    def read(self):\n        return {v}\n", "class-and-method"
+    ),
+    "class-statement-function-out-of-namespace": _HolderCase(
+        "class C:\n    SCALE = {v}\n\n    def read(x={v}):\n        return x * {v}\n\n"
+        + "    @classmethod\n    def get(cls, kept=read):\n        return kept\n\n    del read\n",
+        "class-and-kept",
     ),
     "decorator-made-class-property": _HolderCase(
         "@copy_into_made('read', lambda cls: cls.read.fget(None))\nclass C:\n    @property\n"
