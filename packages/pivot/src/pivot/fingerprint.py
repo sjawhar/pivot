@@ -780,7 +780,9 @@ class _DeepInputRefusal(exceptions.StageDefinitionError):
     """
 
 
-@dataclasses.dataclass(slots=True, eq=False)
+# The relation dataclasses generate no `__repr__`, and no `__eq__` where nothing compares them:
+# every pivot process, each worker included, pays for generated methods at import.
+@dataclasses.dataclass(slots=True, eq=False, repr=False)
 class _BindingMember:
     """One considered binding: its strong owner, its relative path (the render tag), the lens
     that locates the owner on replay, and every ordered value write, with how to form the value
@@ -808,7 +810,7 @@ _active_binding: contextvars.ContextVar[_BindingMember | None] = contextvars.Con
 )
 
 
-@dataclasses.dataclass(frozen=True, slots=True, eq=False)
+@dataclasses.dataclass(frozen=True, slots=True, eq=False, repr=False)
 class _IdentityTarget:
     obj: object
     form: "_Form | None" = None
@@ -2040,7 +2042,40 @@ def _walking(*steps: str) -> Generator[None]:
         _walk_path.reset(token)
 
 
-@contextlib.contextmanager
+@typing.final
+class _BindingScope:
+    """Record one binding's observations, or reactivate its member without appending it twice. A
+    class rather than a `contextlib` generator: every stage opens one per binding it walks."""
+
+    __slots__ = ("_fresh", "_member", "_node", "_outer")
+
+    def __init__(
+        self,
+        kind: str,
+        binding_ref: str,
+        step: str | None,
+        owner: object,
+        member: _BindingMember | None,
+    ) -> None:
+        self._node = _current_node()
+        self._fresh = member is None
+        if member is None:
+            path = _walk_path.get() if step is None else (*_walk_path.get(), step)
+            lens = "value-holder" if step is None else "holder"
+            member = _BindingMember(kind, binding_ref, _binding_owner(owner), path, lens)
+        self._member = member
+        self._outer = _active_binding.get()
+
+    def __enter__(self) -> _BindingMember:
+        _active_binding.set(self._member)
+        return self._member
+
+    def __exit__(self, *_: object) -> None:
+        _active_binding.set(self._outer)
+        if self._fresh:
+            self._node.members.append(self._member)
+
+
 def _binding_scope(
     kind: str,
     binding_ref: str,
@@ -2048,21 +2083,8 @@ def _binding_scope(
     owner: object,
     *,
     member: _BindingMember | None = None,
-) -> Generator[_BindingMember]:
-    """Record one binding's observations, or reactivate its member without appending it twice."""
-    node = _current_node()
-    fresh = member is None
-    if member is None:
-        path = _walk_path.get() if step is None else (*_walk_path.get(), step)
-        lens = "value-holder" if step is None else "holder"
-        member = _BindingMember(kind, binding_ref, _binding_owner(owner), path, lens)
-    token = _active_binding.set(member)
-    try:
-        yield member
-    finally:
-        _active_binding.reset(token)
-        if fresh:
-            node.members.append(member)
+) -> _BindingScope:
+    return _BindingScope(kind, binding_ref, step, owner, member)
 
 
 def _observation_digest(text: str) -> str:
@@ -2674,7 +2696,7 @@ def _compile_holder_program(
     return programs
 
 
-@dataclasses.dataclass(slots=True, eq=False)
+@dataclasses.dataclass(slots=True, eq=False, repr=False)
 class _NodeRelations:
     """What a relation digest reads of one node, replayed from its log (`_relation_replay`):
     its own code entries and contributions (relation labels use only these, so callee code stays
@@ -2714,7 +2736,7 @@ class _NodeRelations:
     entry_texts: list[tuple[str, str, _RefText, str]] = dataclasses.field(default_factory=list)
 
 
-@dataclasses.dataclass(slots=True)
+@dataclasses.dataclass(slots=True, eq=False, repr=False)
 class _RelationForms:
     """The forms one relation digest forms, each once, kept with what formed them so no id is
     reused: each value root (`root`), each piece of `Annotated` metadata (`metadata`), each
@@ -3457,7 +3479,7 @@ def _relation_scalar_digest(part: object) -> bytes:
     return xxhash.xxh3_128_digest(b"=" + json.dumps(part).encode())
 
 
-@dataclasses.dataclass(slots=True)
+@dataclasses.dataclass(slots=True, eq=False, repr=False)
 class _ExactLeaf:
     """The exact relation graph's leaf map: it replaces no part (`part`, None, so a rendering
     writes each part as it was formed: `_RelationRendering`), and writes each step, code digest,
@@ -3498,7 +3520,7 @@ class _ExactLeaf:
         return set()
 
 
-@dataclasses.dataclass(slots=True)
+@dataclasses.dataclass(slots=True, eq=False, repr=False)
 class _ValueBlindLeaf:
     """The value-blind relation graph's leaf map, from the eligible keys (`keys`) and the ids of
     their owners (`owners`). A part (`part`) that is an owner is written as a label without its
@@ -3658,7 +3680,7 @@ class _ValueBlindLeaf:
         return found
 
 
-@dataclasses.dataclass(slots=True)
+@dataclasses.dataclass(slots=True, eq=False, repr=False)
 class _PathPlace:
     """A place on the paths the reports of a node's formed values were written at
     (`_relation_path_places`): where each step from it goes, by the step's text, with the step as
@@ -3700,7 +3722,7 @@ def _relation_same_place(one: str, two: str) -> bool:
     return type(one) is not _TreeStep and type(two) is not _TreeStep
 
 
-@dataclasses.dataclass(slots=True)
+@dataclasses.dataclass(slots=True, eq=False, repr=False)
 class _RelationTexts:
     """The texts a relation graph writes, each from the trees the walk's values formed, under one
     leaf map (`leaf`, `_ExactLeaf` or `_ValueBlindLeaf`): each form's (`rendering`), each step of
@@ -4010,7 +4032,7 @@ def _relation_held(
     return [member for member in node.members if families[member.binding_ref] & keys]
 
 
-@dataclasses.dataclass(slots=True)
+@dataclasses.dataclass(slots=True, eq=False, repr=False)
 class _HeldPlace:
     """A place on the paths of a node's held members (`_RelationHeld`): where each step from it
     goes, and the members whose path ends here."""
@@ -4103,7 +4125,7 @@ def _relation_member_end(path: Sequence[str]) -> int:
 _RELATION_PATH_LIMIT = 1024
 
 
-@dataclasses.dataclass(slots=True)
+@dataclasses.dataclass(slots=True, eq=False, repr=False)
 class _RelationEdges:
     """Adds a relation graph's labelled edges, each step written as `texts` writes it, a walk's
     path (`walked`) resolved from the node it starts at (by its index, or the `anchor`'s, with
@@ -4144,7 +4166,7 @@ class _MetadataItem(typing.NamedTuple):
     owner: object
 
 
-@dataclasses.dataclass(slots=True)
+@dataclasses.dataclass(slots=True, eq=False, repr=False)
 class _RelationView:
     """What one relation graph takes of a node (`_relation_view`)."""
 
@@ -4432,7 +4454,7 @@ class _RelationLeaf(typing.NamedTuple):
     order: tuple[int, ...]
 
 
-@dataclasses.dataclass(slots=True)
+@dataclasses.dataclass(slots=True, eq=False, repr=False)
 class _RelationSearchFrame:
     colours: list[int]
     cell: tuple[int, ...]
@@ -4791,7 +4813,7 @@ def _canonical_relation_digest(
     ).hexdigest()
 
 
-@dataclasses.dataclass(slots=True)
+@dataclasses.dataclass(slots=True, eq=False, repr=False)
 class _RelationGraph:
     """One relation graph: each vertex's label and labelled out-edges, and each holder's vertex
     by its owner's id."""
@@ -9757,7 +9779,7 @@ class _Digested(str):
     width: int
 
 
-@dataclasses.dataclass(slots=True)
+@dataclasses.dataclass(slots=True, eq=False, repr=False)
 class _FormOccurrence:
     """One set member, mapping entry or registration with reports, with report bounds and explicit
     nested occurrence indices. It is `tied` where the walk's path cannot tell it from another
@@ -9791,7 +9813,7 @@ class _Form:
     spans: "Mapping[int, list[tuple[int, int]]] | None" = None
 
 
-@dataclasses.dataclass(frozen=True, slots=True)
+@dataclasses.dataclass(frozen=True, slots=True, repr=False)
 class _IdentityResult:
     text: str
     form: _Form | None = None
