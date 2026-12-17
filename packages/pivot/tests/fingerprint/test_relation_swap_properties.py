@@ -323,7 +323,7 @@ _EQUAL_COPY_PRODUCERS = (
 _REFUSED = "so Pivot cannot compare the holders of"
 # The producers whose copies the generator draws none of. A copy of a part of an observation, not
 # all of it, can only be computed from the observation at load time, so it is a named limit of
-# decision 3 (BET-1969), held as
+# BET-36's decision 3 (BET-1969), held as
 # expected failures below: `cache_parameters()` holds the fields of an `lru_cache` holder's
 # `[maxsize, typed]` observation, and is never that list itself.
 _PART_PRODUCERS = ("cache-parameters", "default-element", "model-config-field")
@@ -517,7 +517,7 @@ _SET_WRAPPERS = ("plain", "set", "frozenset-subclass", "set-subclass")
 # arguments; in a pydantic field's `json_schema_extra` or a dataclass field's metadata; in the
 # namespace of a class from source or of one with no source; or each holder as the attribute its
 # value names, which only a `str` value can. A name computed from a value but not equal to it,
-# such as `repr(v)` or `str(1)`, is a named limit of decision 3
+# such as `repr(v)` or `str(1)`, is a named limit of BET-36's decision 3
 # (`test_shared_key_named_limits.py`), held as an expected failure below.
 _ANNOTATED = "typing.Annotated[int, LABELLED]"
 _ROUTES: dict[str, tuple[str, str, str]] = {

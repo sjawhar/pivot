@@ -403,7 +403,7 @@ repeating equivalent branches. Sharing and equal-content copies can therefore ha
 manifests when `values:` is present. Projections without an eligible `values:` key perform
 neither refinement nor search and retain their existing manifests.
 
-For the measured equal-member-set family of size N, search leaves stay constant,
+For the equal-member-set family of size N, search leaves stay constant,
 verification work grows as O(N²), and refinement's sorting makes the total cost O(N² log N).
 Only projections with a `values:` entry pay for relation encoding; shared-value collection
 and manifest-cache replay have the separate costs described below.

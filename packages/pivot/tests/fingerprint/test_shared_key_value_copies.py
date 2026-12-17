@@ -275,7 +275,7 @@ def _helper_reimport(root: pathlib.Path, loads: int) -> types.ModuleType:
         del sys.modules[route.name]
     loaded_source.prune()
     # This cache keeps the old stage function, and through its globals the old modules, alive
-    # after a re-import, a retention outside the fallback's labels.
+    # after a re-import, a retention outside the fallback's labels that BET-36 files.
     fingerprint._getclosurevars_cache.clear()
     gc.collect()
     _helper_import(order)

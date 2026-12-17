@@ -422,12 +422,12 @@ def test_a_swap_of_values_under_dict_keys_computed_from_them_reruns_the_stage(
     project: Callable[[tuple[int, int]], dict[str, str]],
     outputs: dict[tuple[int, int], str],
 ) -> None:
-    """A named limit, decision 3, placed on BET-1969: a dict key computed from the value of the holder it
-    reaches, `{h.VALUE * 10: h.read}` for two loads of one module or `{_H0() * 10: _H0}` for two
-    `_helper` defaults, equals no observation, so the value-blind graph does not mask it as a copy,
-    and it moves with the value. A source swap of the values leaves the manifest as it was, so
-    `pivot repro` keeps the old output while `pivot repro --force` writes the new one: the last
-    assertion fails until BET-1969 sees the read."""
+    """A named limit, BET-36's decision 3, placed on BET-1969: a dict key computed from the value of
+    the holder it reaches, `{h.VALUE * 10: h.read}` for two loads of one module or
+    `{_H0() * 10: _H0}` for two `_helper` defaults, equals no observation, so the value-blind graph
+    does not mask it as a copy, and it moves with the value. A source swap of the values leaves the
+    manifest as it was, so `pivot repro` keeps the old output while `pivot repro --force` writes the
+    new one: the last assertion fails until BET-1969 sees the read."""
     cached, forced = _helper_cached_and_forced(tmp_path, project, _SWAP, outputs)
     assert cached == forced, "The swap must rerun the stage: the cached output is the old one"
 
@@ -436,11 +436,11 @@ def test_a_swap_of_values_under_dict_keys_computed_from_them_reruns_the_stage(
 def test_a_swap_of_values_under_crossed_dict_keys_computed_from_them_reruns_the_stage(
     tmp_path: pathlib.Path,
 ) -> None:
-    """A named limit, decision 3, placed on BET-1969: a dict key computed from the other holder's value,
-    `{_H1() * 10: _H0, _H0() * 10: _H1}` for two `_helper` defaults, equals no observation, so the
-    value-blind graph does not mask it as a copy. A source swap of the defaults leaves the
-    manifest as it was, so `pivot repro` keeps the old output while `pivot repro --force` writes
-    the new one: the last assertion fails until BET-1969 sees the read."""
+    """A named limit, BET-36's decision 3, placed on BET-1969: a dict key computed from the other
+    holder's value, `{_H1() * 10: _H0, _H0() * 10: _H1}` for two `_helper` defaults, equals no
+    observation, so the value-blind graph does not mask it as a copy. A source swap of the defaults
+    leaves the manifest as it was, so `pivot repro` keeps the old output while `pivot repro --force`
+    writes the new one: the last assertion fails until BET-1969 sees the read."""
     project = functools.partial(
         _helper_holders_project, "_helper_valued", "{_H1() * 10: _H0, _H0() * 10: _H1}"
     )
@@ -452,12 +452,12 @@ def test_a_swap_of_values_under_crossed_dict_keys_computed_from_them_reruns_the_
 def test_a_swap_of_values_under_attribute_names_computed_from_them_reruns_the_stage(
     tmp_path: pathlib.Path,
 ) -> None:
-    """A named limit, decision 3, placed on BET-1969: a class attribute named from the value of the holder
-    it holds, `setattr(Registry, f"h{h.VALUE * 10}", h.read)` read as `Registry.h10`, equals no
-    observation, so the value-blind graph does not mask it as a copy, and it moves with the value.
-    A source swap of the values leaves the manifest as it was, so `pivot repro` keeps the old
-    output while `pivot repro --force` writes the new one: the last assertion fails until
-    BET-1969 sees the read."""
+    """A named limit, BET-36's decision 3, placed on BET-1969: a class attribute named from the
+    value of the holder it holds, `setattr(Registry, f"h{h.VALUE * 10}", h.read)` read as
+    `Registry.h10`, equals no observation, so the value-blind graph does not mask it as a copy, and
+    it moves with the value. A source swap of the values leaves the manifest as it was, so
+    `pivot repro` keeps the old output while `pivot repro --force` writes the new one: the last
+    assertion fails until BET-1969 sees the read."""
     project = functools.partial(_helper_loads_project, _COMPUTED_NAME_PIPELINE)
     cached, forced = _helper_cached_and_forced(
         tmp_path, project, _SWAP, {(1, 2): "41", (2, 1): "22"}
@@ -469,12 +469,12 @@ def test_a_swap_of_values_under_attribute_names_computed_from_them_reruns_the_st
 def test_a_swap_of_values_under_indexes_set_from_them_reruns_the_stage(
     tmp_path: pathlib.Path,
 ) -> None:
-    """A named limit, decision 3, placed on BET-1969: an index set from the value of the holder it holds,
-    `slots[h.VALUE] = h.read` read as `slots[1]`, is never masked, because masking an index equal
-    to its holder's value would rerun every tuple of holders whose values equal their positions.
-    The index moves with the value, and a source swap of the values leaves the manifest as it was,
-    so `pivot repro` keeps the old output while `pivot repro --force` writes the new one: the last
-    assertion fails until BET-1969 sees the read."""
+    """A named limit, BET-36's decision 3, placed on BET-1969: an index set from the value of the
+    holder it holds, `slots[h.VALUE] = h.read` read as `slots[1]`, is never masked, because masking
+    an index equal to its holder's value would rerun every tuple of holders whose values equal their
+    positions. The index moves with the value, and a source swap of the values leaves the manifest
+    as it was, so `pivot repro` keeps the old output while `pivot repro --force` writes the new one:
+    the last assertion fails until BET-1969 sees the read."""
     project = functools.partial(_helper_loads_project, _INDEX_PIPELINE)
     cached, forced = _helper_cached_and_forced(
         tmp_path, project, _SWAP, {(1, 2): "41", (2, 1): "22"}
@@ -486,12 +486,12 @@ def test_a_swap_of_values_under_indexes_set_from_them_reruns_the_stage(
 def test_a_swap_of_values_in_sets_built_from_them_reruns_the_stage(
     tmp_path: pathlib.Path,
 ) -> None:
-    """A named limit, decision 3, placed on BET-1969: two holders with the values 1 and 2, each held with
-    its own `frozenset({1, h.VALUE})`. The set built at load time has one member where the value
-    is 1, so its size tells the holders apart even once every scalar in it is masked, and it moves
-    with the value. A source swap of the values leaves the manifest as it was, so `pivot repro`
-    keeps the old output while `pivot repro --force` writes the new one: the last assertion fails
-    until BET-1969 sees the read."""
+    """A named limit, BET-36's decision 3, placed on BET-1969: two holders with the values 1 and 2,
+    each held with its own `frozenset({1, h.VALUE})`. The set built at load time has one member
+    where the value is 1, so its size tells the holders apart even once every scalar in it is
+    masked, and it moves with the value. A source swap of the values leaves the manifest as it was,
+    so `pivot repro` keeps the old output while `pivot repro --force` writes the new one: the last
+    assertion fails until BET-1969 sees the read."""
     project = functools.partial(_helper_loads_project, _SET_PIPELINE)
     cached, forced = _helper_cached_and_forced(tmp_path, project, _SWAP, {(1, 2): "5", (2, 1): "4"})
     assert cached == forced, "The swap must rerun the stage: the cached output is the old one"
