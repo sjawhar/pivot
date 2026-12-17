@@ -12,7 +12,6 @@ from pivot import gc_guard
 from pivot.storage import cache
 from pivot.types import (
     ArtifactTag,
-    DepEntry,
     DirHash,
     FileHash,
     HashInfo,
@@ -77,11 +76,11 @@ class OutputHashEntry(TypedDict):
     isexec: NotRequired[bool]
 
 
-# Part of every run-cache key this pivot files under (compute_run_key). An older pivot reads a
+# Part of every run-cache key this pivot files under (stage_run_key). An older pivot reads a
 # run-cache output that lists no files inline as one file, so it would restore a directory's
 # listing in the directory's place; keyed apart, it never finds an entry this pivot wrote.
 _DIRECTORY_RECORD = "listing"
-# Part of every run-cache key this pivot files under (compute_run_key), beside each file
+# Part of every run-cache key this pivot files under (stage_run_key), beside each file
 # dependency's executable bit. An older pivot keyed a run by its file dependencies' bytes alone,
 # so its key of a run on a file without the bit is its key of a run on the same bytes with it;
 # keyed apart, no entry it filed, local or remote, is ever read.
@@ -250,60 +249,6 @@ def is_remote_row(entry: RunCacheEntry) -> bool:
     return entry["run_id"] == REMOTE_RUN_ID
 
 
-def compute_run_key(
-    code_manifest: dict[str, str],
-    params: dict[str, object],
-    deps: list[DepEntry],
-    out_specs: list[tuple[str, bool]],
-) -> str:
-    """Compute the run key: the SHA-256, 64 lower-case hex characters, of a stage's inputs.
-
-    The key is computed from code manifest, params, dependency hashes, and output specs.
-    Output specs include both path and cache flag to ensure cache invalidation when
-    an output's cache property changes (e.g., Out -> Metric). Each dependency holds its
-    executable bit (``isexec``; None for a directory, whose listing records its files' bits,
-    and for a file recorded before Pivot recorded the bit), and the key holds
-    ``_DIRECTORY_RECORD`` and ``_FILE_RECORD``.
-    The remote names a run-cache row by the whole key; the local run cache by its first 16
-    characters (``local_run_cache_key``).
-    """
-    return _run_key(
-        code_manifest,
-        params,
-        [
-            (d["producer"], d["key"], d["hash"], d["isexec"] if "isexec" in d else None)
-            for d in deps
-        ],
-        out_specs,
-    )
-
-
-# One dependency of a run key: its producer, its key, its hash and its executable bit (None for
-# a directory, and for a file recorded before Pivot recorded the bit)
-type _DepRecord = tuple[str, str | None, str, bool | None]
-
-
-def _run_key(
-    code_manifest: dict[str, str],
-    params: dict[str, object],
-    deps: list[_DepRecord],
-    out_specs: list[tuple[str, bool]],
-) -> str:
-    """The one encoder ``compute_run_key`` and ``stage_run_key`` share, so their keys of the same
-    inputs agree. ``deps`` is the caller's fresh list, which this sorts in place."""
-    deps.sort()
-    data: dict[str, object] = {
-        "code_manifest": code_manifest,
-        "params": params,
-        "deps": deps,
-        "out_specs": sorted(out_specs),
-        "directories": _DIRECTORY_RECORD,
-        "files": _FILE_RECORD,
-    }
-    content = json.dumps(data, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(content.encode()).hexdigest()
-
-
 def run_cache_restores(outs: Iterable[ArtifactRef]) -> bool:
     """Whether a run-cache row may restore a stage with the outputs ``outs``: never one with a
     metric output, from the local run cache or the remote's (a push sends no row for it)."""
@@ -311,7 +256,7 @@ def run_cache_restores(outs: Iterable[ArtifactRef]) -> bool:
 
 
 def local_run_cache_key(run_key: str) -> str:
-    """The local run cache's key for a run key (``compute_run_key``): its first 16 characters.
+    """The local run cache's key for a run key (``stage_run_key``): its first 16 characters.
     The remote names a row by the whole run key."""
     return run_key[:16]
 
@@ -323,19 +268,38 @@ def stage_run_key(
     dep_hashes: Mapping[ArtifactIdentity, HashInfo],
     outs: Iterable[ArtifactRef],
 ) -> str:
-    """Compute a stage's run key from its registered deps and outs (``compute_run_key``).
+    """Compute a stage's run key from its registered deps and outs: the SHA-256, 64 lower-case
+    hex characters, of its code manifest, params, dependencies and outputs.
 
-    One entry per distinct dependency artifact, so a stage that reads one artifact through
-    several parameters gets the same key from every caller (worker, coordinator, commit).
+    Each distinct dependency artifact gives one record, its producer, key, hash and executable
+    bit (None for a directory, whose listing records its files' bits, and for a file recorded
+    before Pivot recorded the bit), so a stage that reads one artifact through several parameters
+    gets the same key from every caller (worker, coordinator, commit). Each output gives its name
+    and its cache flag (False for a metric), so a change of an output's cache property (e.g.,
+    Out -> Metric) changes the key. The key also holds ``_DIRECTORY_RECORD`` and
+    ``_FILE_RECORD``. The remote names a run-cache row by the whole key; the local run cache by
+    its first 16 characters (``local_run_cache_key``).
     """
-    dep_records = list[_DepRecord]()
+    dep_records = list[tuple[str, str | None, str, bool | None]]()
     for identity in {ref.identity for ref in deps}:
         hash_info = dep_hashes[identity]
         dep_records.append(
             (identity.producer, identity.key, hash_info["hash"], recorded_bit(hash_info))
         )
-    out_specs = [(identity_key(ref.identity), ref.tag is not ArtifactTag.METRIC) for ref in outs]
-    return _run_key(code_manifest, params, dep_records, out_specs)
+    dep_records.sort()
+    out_specs = sorted(
+        (identity_key(ref.identity), ref.tag is not ArtifactTag.METRIC) for ref in outs
+    )
+    data: dict[str, object] = {
+        "code_manifest": code_manifest,
+        "params": params,
+        "deps": dep_records,
+        "out_specs": out_specs,
+        "directories": _DIRECTORY_RECORD,
+        "files": _FILE_RECORD,
+    }
+    content = json.dumps(data, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(content.encode()).hexdigest()
 
 
 def stage_input_hash(

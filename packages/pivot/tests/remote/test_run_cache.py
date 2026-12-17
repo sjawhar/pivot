@@ -123,7 +123,7 @@ def test_stage_row_deep_lock_params_reports_named_failure(tmp_path: pathlib.Path
 
 def test_stage_row_stack_allowed_lock_params_keeps_row(tmp_path: pathlib.Path) -> None:
     # CPython 3.13 C_RECURSION_LIMIT is 10000; measured base ceiling under pytest (32 frames) is
-    # 9983 for json.dumps (9981 inside compute_run_key's 2-level dict). Subtract stack + 20.
+    # 9983 for json.dumps (9981 inside stage_run_key's 2-level dict). Subtract stack + 20.
     depth = 10000 - recursion_gc_support._helper_stack_depth() - 20
     stage_lock = _helper_stage(tmp_path)
     stage_lock.path.write_text(

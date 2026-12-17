@@ -34,9 +34,10 @@ import hypothesis
 import pydantic
 import pytest
 from hypothesis import strategies as st
+from tests import helpers
 
 from pivot import discovery, fingerprint, loaded_source, loaders, parameters, run_history, stage_def
-from pivot.types import DepEntry
+from pivot.types import FileHash
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -264,8 +265,9 @@ class _TrainParams(stage_def.StageParams):
 _STAGE = "demo/train"
 _OTHER_STAGE = "demo/evaluate"
 _MANIFEST = {"self:stage": "0123456789abcdef"}
-_DEPS = [DepEntry(producer="demo/raw", key=None, hash="fedcba9876543210")]
-_OUT_SPECS = [("demo/train", True)]
+_DEP = helpers.artifact_ref("demo/raw")
+_DEP_HASHES = {_DEP.identity: FileHash(hash="fedcba9876543210", isexec=False)}
+_OUTS = [helpers.artifact_ref("demo/train")]
 
 _overrides = st.fixed_dictionaries(
     {},
@@ -283,13 +285,13 @@ def _effective(stage_name: str, overrides: parameters.ParamsOverrides) -> dict[s
 
 
 def _run_cache_key(stage_name: str, overrides: parameters.ParamsOverrides) -> str:
-    return run_history.compute_run_key(
-        _MANIFEST, _effective(stage_name, overrides), _DEPS, _OUT_SPECS
+    return run_history.stage_run_key(
+        _MANIFEST, _effective(stage_name, overrides), [_DEP], _DEP_HASHES, _OUTS
     )
 
 
 def _canonical(params: dict[str, object]) -> str:
-    """Params as the run-cache key serializes them (run_history.compute_run_key)."""
+    """Params as the run-cache key serializes them (run_history.stage_run_key)."""
     return json.dumps(params, sort_keys=True, separators=(",", ":"))
 
 

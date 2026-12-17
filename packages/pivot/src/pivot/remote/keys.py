@@ -68,7 +68,7 @@ def key_to_hash(prefix: str, key: str) -> str | None:
 
 def validate_run_key(run_key: str) -> None:
     """Refuse ``run_key`` with ValueError unless it is 64 lowercase hex characters, the whole
-    SHA-256 a run key is (``run_history.compute_run_key``)."""
+    SHA-256 a run key is (``run_history.stage_run_key``)."""
     if not _RUN_KEY_PATTERN.fullmatch(run_key):
         raise ValueError(f"Invalid run key {run_key!r}: expected 64 lowercase hex characters")
 

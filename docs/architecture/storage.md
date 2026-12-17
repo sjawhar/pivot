@@ -166,7 +166,7 @@ docstring says its order of forms and questions.
   wrote: `lock.SCHEMA_VERSION` stays 3, the entry reads as `isexec: None`, and `skip.check_stage`
   calls the stage changed with the reason `Lock written before Pivot recorded executable bits`
   when no other reason applies. A `.pvt` with no `isexec` reads as `false`. Every run key holds
-  each file dependency's bit and a marker of this key format (`run_history.compute_run_key`), so
+  each file dependency's bit and a marker of this key format (`run_history.stage_run_key`), so
   no local entry or remote row an older Pivot wrote is read.
 - A lock whose `schema_version` is below `lock.SCHEMA_VERSION` is read as it is, with one warning
   per process; a newer pivot's lock reads as missing.

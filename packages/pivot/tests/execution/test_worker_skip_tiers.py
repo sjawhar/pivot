@@ -9,7 +9,7 @@ from pivot import decision_inputs, run_history, skip, types
 from pivot.executor import worker
 from pivot.storage import cache, listing, lock, ownership, stage_files, state
 from pivot.storage import store as store_mod
-from pivot.types import DepEntry, DirHash, FileHash, LockData
+from pivot.types import DirHash, FileHash, LockData
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -496,7 +496,8 @@ def test_hash_dependencies_records_stat_write_backs_for_each_file_it_read(
 def test_run_cache_key_marks_metric_outputs_uncacheable(
     project: pathlib.Path, worker_env: pathlib.Path
 ) -> None:
-    """The coordinator's run key marks metric outputs as not cache-restorable."""
+    """The coordinator's run key is ``stage_run_key`` of the stage's code, params, dependency
+    hash and outputs, which marks its metric output as not cache-restorable."""
     data_out = helpers.artifact_ref(helpers.WORKER_STAGE, "table")
     metric_out = helpers.artifact_ref(helpers.WORKER_STAGE, "score", tag=types.ArtifactTag.METRIC)
     info = helpers.worker_stage_info(
@@ -529,16 +530,13 @@ def test_run_cache_key_marks_metric_outputs_uncacheable(
         ),
         force=False,
     )
-    assert decision.run_key is not None
-    input_hash = run_history.local_run_cache_key(decision.run_key)
 
-    assert input_hash == run_history.local_run_cache_key(
-        run_history.compute_run_key(
-            dict(helpers.WORKER_FINGERPRINT),
-            {},
-            [DepEntry(producer="raw", key=None, hash="0123456789abcdef", isexec=False)],
-            [(f"{helpers.WORKER_STAGE}:table", True), (f"{helpers.WORKER_STAGE}:score", False)],
-        )
+    assert decision.run_key == run_history.stage_run_key(
+        dict(helpers.WORKER_FINGERPRINT),
+        {},
+        [helpers.artifact_ref("raw", tag=types.ArtifactTag.INPUT)],
+        {types.ArtifactIdentity("raw", None): FileHash(hash="0123456789abcdef", isexec=False)},
+        [data_out, metric_out],
     )
 
 
