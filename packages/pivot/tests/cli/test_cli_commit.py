@@ -17,7 +17,7 @@ import pytest
 import yaml
 
 from conftest import isolated_pivot_dir
-from pivot import api, cli, compose, discovery, executor, types
+from pivot import api, cli, compose, discovery, executor, run_history, types
 from pivot.engine import agent_rpc
 from pivot.engine import engine as engine_mod
 from pivot.storage import cache, lock, state
@@ -1234,6 +1234,25 @@ def _helper_one_stage_per_decision(runner: click.testing.CliRunner, root: pathli
     metric_output.write_text('{"chars": 0}\n')
 
 
+def _helper_inputs_key(
+    pipeline: api.PipelineLike, root: pathlib.Path, stage: str, params: dict[str, object]
+) -> str:
+    """The run key of the inputs of ``stage``, a stage of `_DECISIONS_PIPELINE`, each taken where
+    it is now and not from a decision: the fingerprint of its code, ``params``, the bytes on disk
+    of its one input file, data/raw/<function>.txt, and its declared outputs, keyed as
+    ``run_history.stage_run_key`` keys them (tests/test_run_history.py pins that encoding)."""
+    info = pipeline.get_stage(stage)
+    (dep,) = info["deps"].values()
+    raw = root / "data" / "raw" / f"{stage.rpartition('/')[2]}.txt"
+    return run_history.stage_run_key(
+        pipeline.ensure_fingerprint(stage),
+        params,
+        [dep],
+        {dep.identity: cache.hash_file_record(raw)},
+        info["outs"],
+    )
+
+
 def test_commit_with_no_stage_named_commits_exactly_what_stage_decisions_does_not_skip_or_restore(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
@@ -1241,8 +1260,9 @@ def test_commit_with_no_stage_named_commits_exactly_what_stage_decisions_does_no
     `single_stage` (every stage decided alone, as `pivot run` decides it) neither skips nor
     restores, a stage whose metric output was edited by hand under its matching lock included,
     and the stage whose lock matches while it holds a `--no-commit` record. Each lock it writes
-    records the run key `stage_decisions` gave that stage, which `stage_decisions` then skips. The
-    stages it skips or restores, and their locks, it leaves as they are, an output edited by hand
+    records the run key of the stage's inputs on disk (``_helper_inputs_key``), which
+    `stage_decisions` gave the stage before and gives it as it skips it after. The stages it
+    skips or restores, and their locks, it leaves as they are, an output edited by hand
     included."""
     with isolated_pivot_dir(runner, tmp_path) as root:
         _helper_one_stage_per_decision(runner, root)
@@ -1269,15 +1289,23 @@ def test_commit_with_no_stage_named_commits_exactly_what_stage_decisions_does_no
             stage for stage, outcome in outcomes.items() if outcome not in ("skip", "restore")
         } | {"demo/recorded"}
         assert result.exit_code == 0, result.output
-        run_keys = {row["stage"]: row["run_key"] for row in decisions}
+        keys = {
+            "demo/changed": _helper_inputs_key(pipeline, root, "demo/changed", {}),
+            "demo/revisited": _helper_inputs_key(pipeline, root, "demo/revisited", {}),
+            "demo/recorded": _helper_inputs_key(pipeline, root, "demo/recorded", {"note": ""}),
+            "demo/scored": _helper_inputs_key(pipeline, root, "demo/scored", {}),
+        }
+        assert {row["stage"]: row["run_key"] for row in decisions if row["stage"] in committed} == (
+            keys
+        ), decisions
         after = api.stage_decisions(pipeline, single_stage=True)
         assert {row["stage"]: row["outcome"] for row in after} == {
             **outcomes,
             **dict.fromkeys(committed, "skip"),
         }, after
-        assert {row["stage"]: row["run_key"] for row in after if row["stage"] in committed} == {
-            stage: run_keys[stage] for stage in committed
-        }, after
+        assert {row["stage"]: row["run_key"] for row in after if row["stage"] in committed} == (
+            keys
+        ), after
         assert {stage for stage in outcomes if f"  {stage}\n" in result.output} == committed
         assert {name: _helper_lock_bytes(root, name) for name in left} == locks_before
         assert (root / "data" / "demo" / "edited.txt").read_text() == "HAND EDITED"

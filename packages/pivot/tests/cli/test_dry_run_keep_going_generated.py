@@ -19,6 +19,7 @@ instead, and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` seeds A to B-1, for a long run.
 
 from __future__ import annotations
 
+import functools
 import os
 import pathlib
 import shutil
@@ -519,7 +520,9 @@ def test_dry_run_keep_going_agrees_with_the_run_on_generated_projects(
 ) -> None:
     """R5 on a generated project: the leave-out dry run of a changed tree gives each stage the
     outcome and run key the run on a copy of the same tree gives it, and lists the stages that
-    run runs, skips, fails or blocks, as ``keep_going_agreement.disagreements`` reads them."""
+    run runs, skips, fails or blocks, as ``keep_going_agreement.disagreements`` reads them; and
+    each stage whose row waits after stages upstream gets from the run what its replay from the
+    same tree gives it (``keep_going_agreement.replay_disagreements``)."""
     case = keep_going_cases.generate(seed, locked_out=os.geteuid() != 0)
     initialized, home = initialized_project
     base = tmp_path / "base"
@@ -535,7 +538,17 @@ def test_dry_run_keep_going_agrees_with_the_run_on_generated_projects(
     ran, _ = helpers.run_keep_going(roots[1], home, *case.options, *case.targets)
 
     mapped = {item.name for item in case.project.stages if item.kind in ("mapped", "chained")}
-    found = keep_going_agreement.disagreements(dry, ran, roots=roots, mapped=mapped)
+    found = [
+        *keep_going_agreement.disagreements(dry, ran, roots=roots, mapped=mapped),
+        *keep_going_agreement.replay_disagreements(
+            dry,
+            ran,
+            prepare=functools.partial(_prepare, case, base),
+            home=home,
+            options=case.options,
+            scratch=tmp_path,
+        ),
+    ]
     assert not found, _report(case, roots[0], found, dry, ran)
 
 

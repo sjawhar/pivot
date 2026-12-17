@@ -4,9 +4,9 @@ that combines them.
 A run's start (``engine.start.plan``) makes, in its order, every check that refuses the run
 before its first stage, and each of the run's five predictions makes the same checks read-only.
 A cause (``Cause``) is one kind of refusal (``KINDS``) set up on one subject. Each kind names
-what refuses it (``Kind.reaches``): a step of ``plan``, an expansion refusal of ``expansion.py``,
-the pipeline's load, or the command's resolution of its targets, both before the start. A case
-(``Case``) is one cause, or two, a target mode and the flags of its commands.
+what refuses it (``Kind.reaches``): a step of ``plan`` (``Kind.steps``), an expansion refusal of
+``expansion.py``, the pipeline's load, or the command's resolution of its targets, both before
+the start. A case (``Case``) is one cause, or two, a target mode and the flags of its commands.
 
 ``full`` generates each cause alone on each of its subjects, each pair of causes of two kinds
 that change different things, each pair of one kind on two subjects, each in the target modes
@@ -21,8 +21,13 @@ from __future__ import annotations
 import itertools
 from typing import TYPE_CHECKING, Literal, NamedTuple, override
 
+from pivot.engine import start
+
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
+
+type Step = Callable[..., None]
+"""A step of ``engine.start.plan``: a function of ``engine.start.STEPS``."""
 
 type Flag = Literal[
     "checkout-missing",
@@ -68,8 +73,8 @@ class Kind(NamedTuple):
     """A kind of refusal."""
 
     reaches: str
-    """What refuses it: a step of ``engine.start.plan`` (its docstring numbers them), an
-    expansion refusal, the pipeline's load, or the command's resolution of its targets."""
+    """What refuses it, in words: a step of ``engine.start.plan`` (``steps``), an expansion
+    refusal, the pipeline's load, or the command's resolution of its targets."""
     subjects: tuple[str, ...]
     """What it can be set up on, the first its default: each is the target a run given targets
     names to reach it, the stage, mapped stage or instance it changes, or, where no stage holds
@@ -98,6 +103,9 @@ class Kind(NamedTuple):
     run raises, and what its message names: the path, stage, key or option the cause changes,
     with ``{subject}``, ``{stage}``, ``{tracked}`` (the subject's tracked path) and ``{input}``
     (the input of the subject's stage) filled in, each copy's root read as ``<root>``."""
+    steps: tuple[Step, ...] = ()
+    """The steps of ``engine.start.STEPS`` that refuse it; none for a refusal that no step of
+    ``engine.start.plan`` makes."""
 
 
 _PLAIN = ("p/copy", "p/other", "p/make", "p/score", "p/cut", "p/cut@a")
@@ -118,15 +126,16 @@ KINDS: Mapping[str, Kind] = {
     # its pipeline. `stage_decisions` refuses a pipeline whose state directory moved since its
     # load (its docstring); `pivot status` loads its own
     "state_dir_moved": Kind(
-        "step 1: the state directory the pipeline loaded with",
+        "the state directory the pipeline loaded with",
         ("p/copy",),
         ("config:core.state_dir",),
         ("repro", "start"),
         decisions_refuse=True,
         refusal=(_CONFIG_ERROR, "<root>/.state"),
+        steps=(start._loaded_state,),
     ),
     # Each command refuses it as it loads the pipeline (discovery), before the start, so the
-    # start's own check of it (step 1), for a pipeline loaded earlier, meets none
+    # start's own check of it (``start._loaded_state``), for a pipeline loaded earlier, meets none
     "cache_overlap": Kind(
         "the pipeline's load: a cache in the project that holds a workspace path",
         ("p/copy",),
@@ -137,98 +146,110 @@ KINDS: Mapping[str, Kind] = {
         refusal=(_CONFIG_ERROR, "<root>/data"),
     ),
     "own_mount_store": Kind(
-        "step 2: a cache whose object store is a mount of its own",
+        "a cache whose object store is a mount of its own",
         ("p/copy",),
         ("mount:store",),
         ("repro", "start"),
         refusal=(_CACHE_ERROR, "<root>/.pivot/cache/files"),
+        steps=(start._registration,),
     ),
     "missing_tracked_unread": Kind(
-        "step 4: a missing tracked file no stage reads",
+        "a missing tracked file no stage reads",
         ("p/copy",),
         ("tracked:ghost",),
         ("repro", "start"),
         flags=("checkout-missing",),
         refusal=(_TRACKED_MISSING, "<root>/data/raw/ghost.txt"),
+        steps=(start._tracked_files,),
     ),
     "missing_tracked_output": Kind(
-        "step 4: a missing tracked file at a stage's output",
+        "a missing tracked file at a stage's output",
         ("p/copy",),
         ("tracked:output:{subject}",),
         ("repro", "start"),
         flags=("checkout-missing",),
         refusal=(_TRACKED_MISSING, "<root>/data/{stage}.txt"),
+        steps=(start._tracked_files,),
     ),
     "missing_tracked_read": Kind(
-        "step 4 (no targets), step 6 (targets): a missing tracked file a stage reads",
+        "a missing tracked file a stage reads, at the tracked files with no targets and at the "
+        + "missing inputs with targets",
         _TRACKED_READERS,
         ("tracked:{subject}",),
         ("repro", "start"),
         flags=("checkout-missing",),
         refusal=(_TRACKED_MISSING, "{tracked}"),
+        steps=(start._tracked_files, start._missing_inputs),
     ),
     # The mapped stage, named itself or through an instance, loses its producer's input, so a
     # run in leave-out mode with targets leaves it out through ``registry.run_target``
     "missing_input": Kind(
-        "step 6: a missing input; in leave-out mode with targets, expansion.keep_targets",
+        "a missing input; in leave-out mode with targets, expansion.keep_targets",
         ("p/other", "p/cut@a", "p/cut"),
         ("input:{stage}",),
         ("repro", "start"),
         flags=("keep-going",),
         refusal=("pivot.exceptions.DependencyNotFoundError", "{input}"),
+        steps=(start._missing_inputs,),
     ),
     "uncached": Kind(
-        "step 9: an incremental output the cache does not hold",
+        "an incremental output the cache does not hold",
         ("p/grow", "p/grow2"),
         ("lock:{subject}",),
         ("repro", "start"),
         flags=("allow-uncached",),
         refusal=("pivot.exceptions.UncachedIncrementalOutputError", "{subject}"),
+        steps=(start._incremental_outputs,),
     ),
     "restart_proof": Kind(
-        "step 9: an incremental lock an older pivot rewrote beside a restart proof",
+        "an incremental lock an older pivot rewrote beside a restart proof",
         ("p/grow", "p/grow2"),
         ("lock:{subject}",),
         ("repro", "start"),
         flags=("force",),
         refusal=("pivot.exceptions.RestartedIncrementalOutputError", "{subject}"),
+        steps=(start._incremental_outputs,),
     ),
     "resource_over": Kind(
-        "step 10: a request over its resource's capacity",
+        "a request over its resource's capacity",
         _PLAIN,
         ("pipeline:{stage}",),
         ("repro", "start"),
         flags=("resources-lift",),
         refusal=(_INVALID, "{stage}"),
+        steps=(start._resources,),
     ),
     "resource_lowered": Kind(
-        "step 10: a request over the capacity --resources lowers",
+        "a request over the capacity --resources lowers",
         ("p/other", "p/copy"),
         ("pipeline:{stage}",),
         ("repro", "start"),
         needs=("resources-lower",),
         refusal=(_INVALID, "{stage}"),
+        steps=(start._resources,),
     ),
     # `pivot status` and `stage_decisions` read params.yaml as the run does, and refuse a key no
     # stage or field has as it does
     # (`test_a_structural_error_on_an_instance_key_still_refuses_every_surface`)
     "params_unknown_key": Kind(
-        "step 11: a params.yaml key no stage has",
+        "a params.yaml key no stage has",
         ("p/copy",),
         ("params:p/nosuchstage",),
         ("repro", "start"),
         status_refuses=True,
         decisions_refuse=True,
         refusal=(_CONFIG_ERROR, "p/nosuchstage"),
+        steps=(start._params,),
     ),
     "params_unknown_field": Kind(
-        "step 11: a params.yaml field an instance's params class lacks",
+        "a params.yaml field an instance's params class lacks",
         ("p/cut@a",),
         ("params:{subject}",),
         ("repro", "start"),
         status_refuses=True,
         decisions_refuse=True,
         refusal=(_CONFIG_ERROR, "{subject}"),
+        steps=(start._params,),
     ),
     # On the mapped stage, a restart proof beside each instance's lock, the mapped stage named
     "instance_restart_proof": Kind(
@@ -267,52 +288,59 @@ KINDS: Mapping[str, Kind] = {
         ("repro", "decision"),
         flags=("keep-going",),
     ),
-    # The restore of --checkout-missing (step 4), planned by tracked_restore.check_tracked
+    # The restore of --checkout-missing (``start._tracked_files``), planned by
+    # tracked_restore.check_tracked
     "fifo": Kind(
-        "step 4: a FIFO in a tracked file's place",
+        "a FIFO in a tracked file's place",
         _TRACKED_READERS,
         ("tracked:{subject}",),
         ("repro", "restored"),
         needs=("checkout-missing",),
+        steps=(start._tracked_files,),
     ),
     "socket": Kind(
-        "step 4: a socket in a tracked file's place",
+        "a socket in a tracked file's place",
         _TRACKED_READERS,
         ("tracked:{subject}",),
         ("repro", "restored"),
         needs=("checkout-missing",),
+        steps=(start._tracked_files,),
     ),
     "symlink_to_fifo": Kind(
-        "step 4: a symlink to a FIFO in a tracked file's place",
+        "a symlink to a FIFO in a tracked file's place",
         _TRACKED_READERS,
         ("tracked:{subject}",),
         ("repro", "restored"),
         needs=("checkout-missing",),
+        steps=(start._tracked_files,),
     ),
     "object_missing": Kind(
-        "step 4: a tracked file's object missing from the cache",
+        "a tracked file's object missing from the cache",
         _TRACKED_READERS,
         ("tracked:{subject}",),
         ("repro", "start"),
         needs=("checkout-missing",),
         refusal=(_TRACKED_MISSING, "{tracked}"),
+        steps=(start._tracked_files,),
     ),
     "object_unreadable": Kind(
-        "step 4: a tracked file's object this user cannot read",
+        "a tracked file's object this user cannot read",
         _TRACKED_READERS,
         ("tracked:{subject}",),
         ("repro", "start"),
         needs=("checkout-missing",),
         not_root=True,
         refusal=("builtins.PermissionError", "<root>/.pivot/cache/files/"),
+        steps=(start._tracked_files,),
     ),
     "listing_unavailable": Kind(
-        "step 4: a tracked directory whose listing is stale with no cached copy",
+        "a tracked directory whose listing is stale with no cached copy",
         ("p/scan",),
         ("tracked:{subject}",),
         ("repro", "start"),
         needs=("checkout-missing",),
         refusal=("pivot.exceptions.ListingUnavailableError", "{tracked}.pvt.listing"),
+        steps=(start._tracked_files,),
     ),
     # Of ``state_dir.nearest_entry_problem``'s branches a tracked restore reaches only an
     # existing directory it cannot write in: the `.pvt` beside a tracked path
@@ -320,28 +348,31 @@ KINDS: Mapping[str, Kind] = {
     # parent a directory, so "must be a directory" and a missing parent below an unwritable
     # directory have no case
     "restore_target_read_only": Kind(
-        "step 4: a tracked file or directory whose directory this user cannot write in",
+        "a tracked file or directory whose directory this user cannot write in",
         (*_TRACKED_READERS, "p/scan"),
         ("tracked:{subject}",),
         ("repro", "start"),
         needs=("checkout-missing",),
         not_root=True,
         refusal=(_CACHE_ERROR, "{tracked}"),
+        steps=(start._tracked_files,),
     ),
     "register_read_only_copy": Kind(
-        "step 4: a cache register on a read-only mount, COPY among the checkout modes",
+        "a cache register on a read-only mount, COPY among the checkout modes",
         _TRACKED_READERS,
         ("tracked:{subject}", "register", "config:cache.checkout_mode"),
         ("repro", "copied"),
         needs=("checkout-missing",),
+        steps=(start._tracked_files,),
     ),
     "register_read_only_no_copy": Kind(
-        "step 4: a cache register on a read-only mount, no COPY among the checkout modes",
+        "a cache register on a read-only mount, no COPY among the checkout modes",
         _TRACKED_READERS,
         ("tracked:{subject}", "register", "config:cache.checkout_mode"),
         ("repro", "start"),
         needs=("checkout-missing",),
         refusal=(_CACHE_ERROR, "{tracked}"),
+        steps=(start._tracked_files,),
     ),
     # Refused as the command resolves its targets, before the run's start
     "unknown_target": Kind(
@@ -373,20 +404,20 @@ KINDS: Mapping[str, Kind] = {
     ),
 }
 
-NOT_REACHED: Mapping[str, str] = {
-    "step 0": "it checks only in a watch or serve session, which no group of this grid starts; "
-    + "tests/cli/test_definition_error.py holds a watch session's refusal there",
-    "step 3": "its refusals are the state database's read checks, which guard (a) "
+NOT_REACHED: Mapping[Step, str] = {
+    start._snapshot: "it checks only in a watch or serve session, which no group of this grid "
+    + "starts; tests/cli/test_definition_error.py holds a watch session's refusal there",
+    start._mapped_targets: "its refusals are the state database's read checks, which guard (a) "
     + "(tests/engine/test_start_writes_agree.py) injects at each path; it reads an instance "
     + "target as its mapped stage, which the cases with an instance target (p/cut@a, p/cut@b) "
     + "reach",
-    "step 5": "it warns and never refuses",
-    "step 7": "each command resolves its targets before the start, and refuses an unknown one "
-    + "or a mapped one under pivot run there, so the start's own check meets none from the "
-    + "command line; the target-resolution causes stand for it",
-    "step 8": "it refuses nothing: an empty execution order runs nothing",
+    start._saved_input_warnings: "it warns and never refuses",
+    start._target_stages: "each command resolves its targets before the start, and refuses an "
+    + "unknown one or a mapped one under pivot run there, so the start's own check meets none "
+    + "from the command line; the target-resolution causes stand for it",
+    start._execution_order: "it refuses nothing: an empty execution order runs nothing",
 }
-"""Each step of ``engine.start.plan`` that no cause reaches from the command line, and why."""
+"""Each step of ``engine.start.STEPS`` that no cause reaches from the command line, and why."""
 
 EXPANSION_KINDS = frozenset(
     name for name, kind in KINDS.items() if kind.alone[1] in ("expansion", "decision")

@@ -1338,7 +1338,10 @@ def test_workspace_observer_local_row_keeps_the_restored_lock_and_file_hash_entr
         unsafe_fingerprint=False,
         instance_of="test/mapped",
     )
-    run_key = run_history.stage_run_key(stage.fingerprint, {}, [], {}, stage.outs)
+    # The SHA-256 of test/s's inputs as a run key encodes them (``run_history.stage_run_key``):
+    # {"code_manifest":{"self:s":"abc123"},"deps":[],"directories":"listing","files":"isexec",
+    # "out_specs":[["test/s:table",true]],"params":{}}
+    run_key = "51a8e337fb8ae11968fca23dfba6a9f96fbe4945c18d4055e58f92bf711ca318"
     entry = run_history.RunCacheEntry(
         run_id="20260101_000000_0000000a",
         output_hashes=[

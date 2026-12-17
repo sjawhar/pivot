@@ -1251,9 +1251,9 @@ def _refused_alone(
     """What `pivot status --json` and ``stage_decisions`` refuse each cause of ``case`` with
     that status or ``stage_decisions`` refuses (``Kind.status_refuses``,
     ``Kind.decisions_refuse``), set up alone in a copy of ``base`` under ``scratch``, with the
-    case's targets; and the root of each copy. The causes set in params.yaml (step 11) are set
-    up together: every reader loads the file whole and refuses it with one error naming each
-    problem."""
+    case's targets; and the root of each copy. The causes set in params.yaml, which
+    ``engine.start``'s params step refuses (``start._params``), are set up together: every reader
+    loads the file whole and refuses it with one error naming each problem."""
     targets = case.target_names()
     kinds = start_agreement_cases.KINDS
     refusing = [
@@ -1261,7 +1261,7 @@ def _refused_alone(
         for cause in case.causes
         if kinds[cause.kind].status_refuses or kinds[cause.kind].decisions_refuse
     ]
-    params = tuple(c for c in refusing if kinds[c.kind].reaches.startswith("step 11"))
+    params = tuple(c for c in refusing if start._params in kinds[c.kind].steps)
     groups = [(c,) for c in refusing if c not in params] + ([params] if params else [])
     found = dict[start_agreement_cases.Cause, tuple[_Refusal | None, _Refusal | None]]()
     roots = list[pathlib.Path]()
@@ -1382,8 +1382,8 @@ def test_start_agreement_fixed_cases_cover_every_cause_pair_kind_and_mode() -> N
     (``start_agreement_cases.expected_coverage``), and the full grid holds
     ``start_agreement_cases.full_coverage``, each for a user who is not root: as root, the kinds
     that need one drop out, and this fails. Each case run as processes runs each of the five
-    predictions, two as text and three as JSON, and the three runs. Each step
-    ``engine.start.plan`` numbers is reached by a kind or named as reached by none, with why."""
+    predictions, two as text and three as JSON, and the three runs. Each step of
+    ``engine.start.STEPS`` is reached by a kind or named as reached by none, with why."""
     processes = start_agreement_cases.processes()
     fixed = [*start_agreement_cases.fixed(locked_out=_LOCKED_OUT), *processes]
     full = set(_FULL)
@@ -1402,15 +1402,6 @@ def test_start_agreement_fixed_cases_cover_every_cause_pair_kind_and_mode() -> N
     assert sorted(expected - start_agreement_cases.covered(fixed)) == []
     planned = start_agreement_cases.full_coverage(locked_out=True)
     assert sorted(planned - start_agreement_cases.covered(_FULL)) == []
-    reached = {
-        step
-        for kind in start_agreement_cases.KINDS.values()
-        for step in re.findall(r"step \d+", kind.reaches)
-    }
-    numbered = {
-        f"step {number}"
-        for number in re.findall(r"^\s*(\d+)\. ", start.plan.__doc__ or "", re.MULTILINE)
-    }
-    assert numbered, "engine.start.plan numbers its steps"
+    reached = {step for kind in start_agreement_cases.KINDS.values() for step in kind.steps}
     assert reached.isdisjoint(start_agreement_cases.NOT_REACHED)
-    assert reached | set(start_agreement_cases.NOT_REACHED) == numbered
+    assert reached | set(start_agreement_cases.NOT_REACHED) == set(start.STEPS)

@@ -308,6 +308,9 @@ async def test_an_unreachable_remote_is_named_once_while_the_run_sends_stages(
                 param_changes=[],
                 dep_changes=[],
                 upstream_stale=[],
+                outcome="run",
+                run_key=None,
+                waits_on=[],
             )
         ),
         result=None,

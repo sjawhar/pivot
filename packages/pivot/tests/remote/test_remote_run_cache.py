@@ -2255,10 +2255,24 @@ def test_each_project_scope_reads_rows_with_its_own_remote_retries(
     assert set(requests) == {row}, requests
 
 
+class _Silent(NamedTuple):
+    """A server that accepts each connection and never answers (``_silent_server``)."""
+
+    url: str
+    hang_up: Callable[[], None]
+    """Closes each connection it accepted, as a server that goes away does."""
+
+
+def _helper_close_each(connections: list[socket.socket]) -> None:
+    for connection in connections:
+        connection.close()
+
+
 @contextlib.contextmanager
-def _silent_server() -> Iterator[str]:
-    """A local server that accepts each connection and never answers, as a hung server or a
-    proxy whose upstream is gone does. Yields its URL."""
+def _silent_server(on_request: Callable[[], None] | None = None) -> Iterator[_Silent]:
+    """A local server that accepts each connection, reads the head of its request and never
+    answers, as a hung server or a proxy whose upstream is gone does. ``on_request`` is called
+    once the head of each request has arrived."""
     server = socket.socket()
     server.bind(("127.0.0.1", 0))
     server.listen(64)
@@ -2273,16 +2287,25 @@ def _silent_server() -> Iterator[str]:
             except TimeoutError:
                 continue
             held.append(connection)
+            connection.settimeout(5)
+            head = b""
+            with contextlib.suppress(OSError):
+                while b"\r\n\r\n" not in head and (chunk := connection.recv(65536)):
+                    head += chunk
+            if b"\r\n\r\n" in head and on_request is not None:
+                on_request()
 
     thread = threading.Thread(target=accept, daemon=True)
     thread.start()
     try:
-        yield f"http://127.0.0.1:{server.getsockname()[1]}"
+        yield _Silent(
+            f"http://127.0.0.1:{server.getsockname()[1]}",
+            functools.partial(_helper_close_each, held),
+        )
     finally:
         stop.set()
         thread.join()
-        for connection in held:
-            connection.close()
+        _helper_close_each(held)
         server.close()
 
 
@@ -2302,7 +2325,8 @@ def test_a_remote_that_never_answers_a_row_read_is_unreachable(
     mocker.patch.object(config, "get_remote_retries", return_value=0)
     clone = _clone(tmp_path / "project")
     outs = _info(clone)["outs"]
-    with _silent_server() as url:
+    with _silent_server() as silent:
+        url = silent.url
         remote: _Remote
         if kind == "s3":
             for name, value in {"AWS_ENDPOINT_URL": url, **_AWS_KEYS}.items():
@@ -2338,40 +2362,39 @@ def _helper_locks_free(info: worker.WorkerStageInfo) -> bool:
     return True
 
 
+# A read timeout no run of this test waits out: only the stop flag can end the settle's read
+_NEVER_ANSWERED = 3600
+
+
 def test_a_stopped_run_ends_a_settles_row_read_the_remote_never_answers(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
 ) -> None:
     """A remote that accepts each connection and never answers, whose row read times out only
-    after 30 s: a settle reading the stage's row there ends with ``RunStopped`` once its run's
-    stop flag is set, 1 s in, long before that timeout, and holds no artifact lock."""
-    monkeypatch.setattr(storage, "STREAM_READ_TIMEOUT", 30)
+    after an hour: a settle reading the stage's row there ends with ``RunStopped`` once its
+    run's stop flag is set, which the remote sets once the read's request reaches it, and holds
+    no artifact lock. A settle that the flag does not end waits out that hour, so
+    ``helpers.call_without_waiting`` hangs up the remote's connections and fails the test."""
+    monkeypatch.setattr(storage, "STREAM_READ_TIMEOUT", _NEVER_ANSWERED)
     mocker.patch.object(config, "get_remote_retries", return_value=0)
     clone = _clone(tmp_path / "project")
     info = _info(clone)
     stop = threading.Event()
-    stopper = threading.Timer(1, stop.set)
-    with _silent_server() as url:
-        for name, value in {"AWS_ENDPOINT_URL": url, **_AWS_KEYS}.items():
+    with _silent_server(on_request=stop.set) as silent:
+        for name, value in {"AWS_ENDPOINT_URL": silent.url, **_AWS_KEYS}.items():
             monkeypatch.setenv(name, value)
         remote = run_cache.RemoteRef(_REMOTE, storage.S3Remote("s3://silent-bucket/cache/").url)
-        started = time.monotonic()
-        stopper.start()
-        try:
-            with pytest.raises(exceptions.RunStopped):
-                settle.settle_stage(
-                    _STAGE,
-                    helpers.settle_request(info, _STAGE),
-                    clone.cache,
-                    remote=remote,
-                    remote_unreachable=threading.Event(),
-                    stop=stop,
-                )
-            took = time.monotonic() - started
-        finally:
-            stopper.cancel()
-            stopper.join()
+        settling = functools.partial(
+            settle.settle_stage,
+            _STAGE,
+            helpers.settle_request(info, _STAGE),
+            clone.cache,
+            remote=remote,
+            remote_unreachable=threading.Event(),
+            stop=stop,
+        )
+        with pytest.raises(exceptions.RunStopped):
+            helpers.call_without_waiting(settling, silent.hang_up)
 
-    assert took < 10, f"the settle read the row for {took:.1f} s"
     assert _helper_locks_free(info), "the stopped settle left an artifact lock held"
 
 
