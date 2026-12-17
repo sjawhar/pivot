@@ -777,8 +777,8 @@ class Step:
     def _foresee_locks(self, stage: skip.DecisionStage) -> None:
         """Raise what taking the artifact locks the run's settle takes before it decides meets
         (READ on the stage's dependencies and outputs, in ``state_dir``'s ``locks``): the check
-        the settle's acquisition makes first (``artifact_lock.acquire_problem``); none where the
-        settle refuses the params first (``skip.effective_params``), taking no lock."""
+        that names the settle's acquisition error (``artifact_lock.acquire_problem``); none where
+        the settle refuses the params first (``skip.effective_params``), taking no lock."""
         if isinstance(skip.effective_params(stage, force=self.force), skip.Decision):
             return
         requests = artifact_lock.expand_lock_requests(

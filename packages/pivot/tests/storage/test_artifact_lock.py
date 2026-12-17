@@ -403,9 +403,9 @@ def test_flock_stop_flag_takes_a_free_lock(tmp_path: pathlib.Path) -> None:
 
 def test_flock_meets_the_check_its_predictions_make_before_any_lock(tmp_path: pathlib.Path) -> None:
     """The run's acquisition raises the error its predictions foresee (``acquire_problem``)
-    before it opens or waits for any lock: with the first key's lock held and the second key's
-    lock file a directory, it raises that check's error at once, where taking the locks in turn
-    would wait for the first key's (and here, with its stop flag set, end in ``RunStopped``)."""
+    before it waits for any lock: with the first key's lock held and the second key's lock file
+    a directory, it raises that check's error at once, where taking the locks in turn would wait
+    for the first key's (and here, with its stop flag set, end in ``RunStopped``)."""
     lock_dir = tmp_path / "locks"
     holder = _FlockLockService(lock_dir).acquire_many(
         [_helper_make_request("first", _FlockLockMode.WRITE)]

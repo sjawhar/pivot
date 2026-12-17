@@ -81,8 +81,8 @@ def acquire_problem(lock_dir: pathlib.Path, requests: list[LockRequest]) -> OSEr
     """The error taking the artifact locks of ``requests`` in ``lock_dir`` meets, as reads tell,
     or None: making ``lock_dir`` (``config.make_dirs``), then opening each lock file in the order
     it takes them, to read and write, made where none is, symlinks followed. The run's
-    ``LocalFlockLockService.acquire_many`` raises it before it makes or opens anything, and a
-    prediction, which takes no lock, raises it where its run would take them, so both end with
+    ``LocalFlockLockService.acquire_many`` raises it where its make or one of its opens fails, and
+    a prediction, which takes no lock, raises it where its run would take them, so both end with
     the same error from this one check. A FIFO opened to read and write does not wait; what only
     the attempt tells (a full disk, an I/O error, a change between the read and the open) is the
     run's alone."""
@@ -105,7 +105,7 @@ def _error(number: int, path: pathlib.Path) -> OSError:
 
 
 def _open_problem(path: pathlib.Path) -> OSError | None:
-    """The error ``LocalFlockLockService._acquire_one``'s open of ``path`` meets, as reads tell,
+    """The error ``LocalFlockLockService.acquire_many``'s open of ``path`` meets, as reads tell,
     in the kernel's order: the walk to it, then a directory or a socket there, then a read-only
     filesystem, then this user's access; a new file needs its directory's."""
     try:
@@ -181,16 +181,17 @@ class LocalFlockLockService:
     ) -> LockHandle:
         """Acquire locks for *requests*, returning a `LockHandle`.
 
-        First ``acquire_problem``'s error is raised, with no directory made and no lock file
-        opened. Requests are normalized to the strongest mode per key (WRITE > READ) and
-        acquired in sorted key order to avoid deadlocks. A wait for a lock that is not free ends
-        with ``exceptions.RunStopped`` once ``stop`` is set, every lock taken let go.
+        The lock directory is made and every lock file opened, made where none is, before any lock
+        is taken, so a lock file that cannot be opened ends the acquisition before it waits for
+        another key's lock. An ``OSError`` there closes what was opened and is raised as
+        ``acquire_problem`` names it, the error the run's predictions foresee, else as it is; the
+        lock directory and the lock files opened before it stay, empty, for later runs. The run
+        refuses where an open fails, so a process whose real and effective user differ can see
+        ``acquire_problem``'s access read and the open disagree. Requests are normalized to the
+        strongest mode per key (WRITE > READ) and acquired in sorted key order to avoid deadlocks.
+        A wait for a lock that is not free ends with ``exceptions.RunStopped`` once ``stop`` is
+        set, every lock taken let go.
         """
-        problem = acquire_problem(self._lock_dir, requests)
-        if problem is not None:
-            raise problem
-        config.make_dirs(self._lock_dir)
-        # Normalize: strongest mode per key
         key_to_mode = dict[str, LockMode]()
         for req in requests:
             key = req["key"]
@@ -200,47 +201,54 @@ class LocalFlockLockService:
 
         fds = list[tuple[int, str]]()
         try:
+            config.make_dirs(self._lock_dir)
             for key in sorted(key_to_mode):
-                mode = key_to_mode[key]
-                fd = self._acquire_one(key, mode, on_status, stop)
+                fd = os.open(lock_path(self._lock_dir, key), os.O_CREAT | os.O_RDWR, 0o644)
                 fds.append((fd, key))
+        except OSError:
+            for fd, _key in fds:
+                os.close(fd)
+            problem = acquire_problem(self._lock_dir, requests)
+            if problem is None:
+                raise
+            raise problem from None
+
+        taken = 0
+        try:
+            for fd, key in fds:
+                self._lock_one(fd, key, key_to_mode[key], on_status, stop)
+                taken += 1
         except BaseException:
-            # Release already-acquired locks on failure
-            for fd, _key in reversed(fds):
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                finally:
+            try:
+                LockHandle(fds[:taken]).release()
+            finally:
+                for fd, _key in fds[taken:]:
                     os.close(fd)
             raise
 
         return LockHandle(fds)
 
-    def _acquire_one(
+    def _lock_one(
         self,
+        fd: int,
         key: str,
         mode: LockMode,
         on_status: StatusCallback | None,
         stop: threading.Event | None,
-    ) -> int:
-        fd = os.open(lock_path(self._lock_dir, key), os.O_CREAT | os.O_RDWR, 0o644)
-
+    ) -> None:
         op = fcntl.LOCK_SH if mode is LockMode.READ else fcntl.LOCK_EX
         start = time.monotonic()
-        try:
-            while True:
-                try:
-                    fcntl.flock(fd, op | fcntl.LOCK_NB)
-                    return fd
-                except BlockingIOError:
-                    elapsed = time.monotonic() - start
-                    if on_status is not None:
-                        on_status(key, mode, elapsed)
-                    if stop is None:
-                        time.sleep(_RETRY_INTERVAL)
-                    elif stop.wait(_RETRY_INTERVAL):
-                        raise exceptions.RunStopped(
-                            f"stopped while waiting for the artifact lock of {key}"
-                        ) from None
-        except BaseException:
-            os.close(fd)
-            raise
+        while True:
+            try:
+                fcntl.flock(fd, op | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                elapsed = time.monotonic() - start
+                if on_status is not None:
+                    on_status(key, mode, elapsed)
+                if stop is None:
+                    time.sleep(_RETRY_INTERVAL)
+                elif stop.wait(_RETRY_INTERVAL):
+                    raise exceptions.RunStopped(
+                        f"stopped while waiting for the artifact lock of {key}"
+                    ) from None
