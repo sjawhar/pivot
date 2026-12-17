@@ -2078,7 +2078,9 @@ def _recorded_reads_hold(func: Callable[..., Any], reads: list[object]) -> bool:
             return False
         names = cast("list[str]", steps)
         if names == ["holder-program"]:
-            if program_seen or not _holder_program_holds(func, token):
+            # A stage whose walk observes no holder records the empty program, and most stages'
+            # cache hits check it, so it is matched as text before any decoding.
+            if program_seen or (token != "[]" and not _holder_program_holds(func, token)):
                 return False
             program_seen = True
             continue
@@ -5513,10 +5515,10 @@ def _project(
             if id(child) not in seen:
                 seen.add(id(child))
                 queue.append((child, (*path, *steps)))
-    eligible = dict[str, set[tuple[str, ...]]]()
     # Each binding member has one holder, however many values it writes.
     if not recording and sum(map(len, bindings.values())) < 2:
         return reads
+    eligible = dict[str, set[tuple[str, ...]]]()
     holders = dict[str, dict[int, tuple[list[_BindingSite], set[str]]]]()
     representatives = dict[str, str]()
     families = {
