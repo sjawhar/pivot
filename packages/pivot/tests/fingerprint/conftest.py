@@ -211,7 +211,11 @@ def _helper_walk_text_misses(member_refs: set[str], build: relation_checks.Build
                 ("reach", node, path, getattr(target, "obj", target))
                 for path, target in relation.relation_reaches
             ),
-            *(("ref", ref.node, ref.path, ref.target) for ref in refs if ref.node is not None),
+            *(
+                ("ref", ref_node, ref_path, ref_target)
+                for _, _, ref_node, ref_path, ref_target in refs
+                if ref_node is not None
+            ),
             *(
                 ("metadata", node, (*prefix, *route), None)
                 for prefix, owner, kind in relation.metadata
