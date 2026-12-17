@@ -759,51 +759,46 @@ def walk_run_cache(  # noqa: PLR0913 - the walk's options
 ) -> WalkResult:
     """``walk_plan``'s walk of ``order``, stages only, for the commands that list or move stages
     (``expand_current``) and the stages with no lock that ``pivot pull`` reads rows for, with
-    ``params.yaml`` and the fingerprints read here. ``known``, what an earlier walk of the same
-    command settled (``WalkResult.settled``), keeps those decisions. ``restorable`` holds the
-    missing tracked files a restore brings back, which count as present (``walk_plan``), of which
-    it links those of ``linked`` as the cache's whole tree. ``writes`` saves the file hashes
-    the walk read.
-
-    Raises:
-        PivotError: The first stage of ``order`` whose fingerprint cannot be computed, with that
-            error: these commands refuse it, where the run fails that stage alone.
+    ``params.yaml`` read here and the stages sharing one fingerprint pass. A stage whose
+    fingerprint cannot be computed is ``cannot_run`` with that error, as the run fails it alone.
+    ``known``, what an earlier walk of the same command settled (``WalkResult.settled``), keeps
+    those decisions. ``restorable`` holds the missing tracked files a restore brings back, which
+    count as present (``walk_plan``), of which it links those of ``linked`` as the cache's whole
+    tree. ``writes`` saves the file hashes the walk read.
     """
     _t = metrics.start()
     try:
         with fingerprint.fingerprint_pass():
-            for name in order:
-                pipeline.ensure_fingerprint(name)
-        return _walk(
-            pipeline,
-            order,
-            _WalkInputs(
-                stages=all_stages,
-                templates=set[str](),
-                graph=engine_graph.build_graph({}),
-                stage_dag=stage_dag,
-                # A value a stage's params class rejects, a mapped stage's or one instance's
-                # included, makes each stage that reads it cannot_run (``skip.decide``), not the
-                # whole walk an error
-                overrides=parameters.load_params_yaml(pipeline, validate_values=False),
-                checks=None,
-                no_commit=False,
-                tracked=None,
-                restorable=restorable,
-                linked=linked,
-                refusal=None,
-            ),
-            remote,
-            force=force,
-            allow_missing=False,
-            known=known,
-            jobs=jobs,
-            single_stage=False,
-            targets=None,
-            pull_current=False,
-            writes=writes,
-            warn=True,
-        )
+            return _walk(
+                pipeline,
+                order,
+                _WalkInputs(
+                    stages=all_stages,
+                    templates=set[str](),
+                    graph=engine_graph.build_graph({}),
+                    stage_dag=stage_dag,
+                    # A value a stage's params class rejects, a mapped stage's or one instance's
+                    # included, makes each stage that reads it cannot_run (``skip.decide``), not
+                    # the whole walk an error
+                    overrides=parameters.load_params_yaml(pipeline, validate_values=False),
+                    checks=None,
+                    no_commit=False,
+                    tracked=None,
+                    restorable=restorable,
+                    linked=linked,
+                    refusal=None,
+                ),
+                remote,
+                force=force,
+                allow_missing=False,
+                known=known,
+                jobs=jobs,
+                single_stage=False,
+                targets=None,
+                pull_current=False,
+                writes=writes,
+                warn=True,
+            )
     finally:
         metrics.end("status.walk_run_cache", _t)
 
@@ -947,6 +942,12 @@ def expand_current(  # noqa: PLR0913 - the expansion's options and the walk's re
                 for exp in enriched
                 if exp["stage_name"] not in current
             }
+            unfingerprinted = {
+                exp["stage_name"]: reason
+                for exp in enriched
+                if exp["stage_name"] in producers
+                and (reason := _fingerprint_refusal(pipeline, exp)) is not None
+            }
             locks = {
                 name: walked.restored_locks.get(name, walked.locks.get(name))
                 for name in sorted(producers & current)
@@ -960,10 +961,26 @@ def expand_current(  # noqa: PLR0913 - the expansion's options and the walk's re
                 fetched=fetched,
                 resolved=walked.resolved_listing,
                 listing_errors=listing_errors,
+                unfingerprinted=unfingerprinted,
             )
             return result, walked
     finally:
         metrics.end("status.expand_current", _t)
+
+
+def _fingerprint_refusal(
+    pipeline: registry.PipelineLike, explanation: StageExplanation
+) -> str | None:
+    """The reason of a stage the walk decided ``cannot_run`` because its fingerprint cannot be
+    computed (``decision_inputs.failed_reason``), the error a run fails it with; None for any
+    other stage."""
+    if "outcome" not in explanation or explanation["outcome"] != "cannot_run":
+        return None
+    try:
+        pipeline.ensure_fingerprint(explanation["stage_name"])
+    except exceptions.PivotError as error:
+        return decision_inputs.failed_reason(error)
+    return None
 
 
 def decision_targets(

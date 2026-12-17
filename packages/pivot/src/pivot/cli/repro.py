@@ -1225,6 +1225,7 @@ def repro(
         resolved = set(mapped)
         unresolved = list[str]()
         not_expanded = list[str]()
+        refused_templates = dict[str, str]()
 
         if not all(s in registered for s in others):
             # A mapped stage's declared output path names no stage: each instance writes its own
@@ -1243,7 +1244,14 @@ def repro(
             # The run expands its templates afresh
             cli_helpers.get_pipeline().reset_expansions()
             resolved |= found
-            not_expanded = list(result["not_expanded"])
+            not_expanded = [
+                name for name in result["not_expanded"] if name not in result["refused"]
+            ]
+            refused_templates = {
+                name: why
+                for name, why in result["not_expanded"].items()
+                if name in result["refused"]
+            }
         else:
             # All remaining targets are registered stages - no resolution needed
             resolved |= set(others)
@@ -1287,6 +1295,14 @@ def repro(
                     + " output path names it once its producer is current)",
                     msg=msg,
                     names=", ".join(not_expanded),
+                )
+            for name, why in refused_templates.items():
+                msg = display.compose(
+                    "{msg}\n  Mapped stage '{name}' cannot expand, so no output path names its"
+                    + " instances: {why}",
+                    msg=msg,
+                    name=name,
+                    why=why,
                 )
             msg = display.compose("{msg}\n  Run 'pivot list' to see all stages.", msg=msg)
             raise click.ClickException(msg)
