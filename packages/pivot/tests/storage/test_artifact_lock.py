@@ -456,6 +456,62 @@ def test_flock_names_a_lock_directory_it_cannot_make_as_its_predictions_do(
 
     assert isinstance(predicted, PermissionError), predicted
     assert (type(raised.value), str(raised.value)) == (type(predicted), str(predicted)), raised
+    assert raised.value.filename == str(lock_dir), raised
+
+
+def _helper_open_interrupted_at_second(
+    real: Any,
+    lock_dir: pathlib.Path,
+    opened: list[int],
+    path: os.PathLike[str] | str,
+    flags: int,
+    mode: int = 0o777,
+) -> int:
+    """``os.open``, which raises ``KeyboardInterrupt`` at the second lock file opened in
+    ``lock_dir``, as a Ctrl-C between two opens; ``opened`` gets each descriptor it gave out."""
+    if pathlib.Path(path).parent != lock_dir:
+        return real(path, flags, mode)
+    if opened:
+        raise KeyboardInterrupt
+    fd = real(path, flags, mode)
+    opened.append(fd)
+    return fd
+
+
+def _helper_close_if_open_on(fd: int, path: pathlib.Path) -> bool:
+    """Whether ``fd`` is still open on ``path``'s file, closing it if so."""
+    try:
+        held = os.fstat(fd)
+    except OSError:
+        return False
+    if not os.path.samestat(held, os.stat(path)):
+        return False
+    os.close(fd)
+    return True
+
+
+def test_flock_closes_its_lock_files_when_interrupted_between_opens(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An interrupt at the second lock file's open, which is no ``OSError``, leaves the first lock
+    file's descriptor closed."""
+    lock_dir = tmp_path / "locks"
+    opened = list[int]()
+    monkeypatch.setattr(
+        os, "open", functools.partial(_helper_open_interrupted_at_second, os.open, lock_dir, opened)
+    )
+    with pytest.raises(KeyboardInterrupt):
+        _FlockLockService(lock_dir).acquire_many(
+            [
+                _helper_make_request("first", _FlockLockMode.WRITE),
+                _helper_make_request("second", _FlockLockMode.WRITE),
+            ]
+        )
+    monkeypatch.undo()
+
+    assert len(opened) == 1, opened
+    first = lock_dir / hashlib.sha256(b"first").hexdigest()
+    assert not _helper_close_if_open_on(opened[0], first), "the first lock file stayed open"
 
 
 def _helper_statvfs_refusing(

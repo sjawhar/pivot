@@ -37,6 +37,7 @@ from pivot.types import (
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    import threading
     from collections.abc import Callable, Generator, Iterable
 
     from pivot.storage import state as state_mod
@@ -49,6 +50,9 @@ _RESTORE_TEMP_PREFIX = ".pivot_restore_"
 _BACKUP_TEMP_PREFIX = ".pivot_backup_"
 _RESTORE_LOCK_PREFIX = ".pivot_restore_lock_"
 _RESTORE_TEMP_MAX_AGE = 3600  # 1 hour
+# How often a wait for a restore lock that a stop flag can end tries the lock again: another
+# thread's flag cannot end a blocking flock.
+_RESTORE_LOCK_POLL_SECONDS = 0.1
 
 
 def _restore_target_token(target_path: pathlib.Path) -> str:
@@ -91,11 +95,14 @@ def _get_lock_path(
 
 
 @contextlib.contextmanager
-def restore_lock(path: pathlib.Path, state_dir: pathlib.Path | None) -> Generator[str | None]:
+def restore_lock(
+    path: pathlib.Path, state_dir: pathlib.Path | None, *, stop: threading.Event | None = None
+) -> Generator[str | None]:
     """Hold the exclusive restore lock for path and yield its target token.
 
     No lock is taken when state_dir is None. The lock file is never deleted. Unlinking it
-    would let a new restorer lock a fresh file while a waiter still holds the old one.
+    would let a new restorer lock a fresh file while a waiter still holds the old one. Once
+    ``stop`` is set, a wait for the lock ends with ``exceptions.RunStopped``.
     """
     if state_dir is None:
         yield None
@@ -103,11 +110,28 @@ def restore_lock(path: pathlib.Path, state_dir: pathlib.Path | None) -> Generato
     token = _restore_target_token(path)
     lock_fd = os.open(_get_lock_path(path, state_dir, token=token), os.O_CREAT | os.O_RDWR, 0o644)
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        _take_restore_lock(lock_fd, path, stop)
         yield token
     finally:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         os.close(lock_fd)
+
+
+def _take_restore_lock(fd: int, path: pathlib.Path, stop: threading.Event | None) -> None:
+    """Take ``fd``'s flock exclusive, the restore lock of ``path``, waiting while another
+    restore holds it; once ``stop`` is set, the wait ends with ``exceptions.RunStopped``."""
+    if stop is None:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if stop.wait(_RESTORE_LOCK_POLL_SECONDS):
+                raise exceptions.RunStopped(
+                    f"stopped while waiting for the restore lock of {path}"
+                ) from None
 
 
 def atomic_write_file(
@@ -2724,6 +2748,7 @@ def restore_from_cache(
     members: listing.DirListing | None = None,
     before_swap: Callable[[pathlib.Path], None] | None = None,
     recorded: list[tuple[pathlib.Path, os.stat_result, str]] | None = None,
+    stop: threading.Event | None = None,
 ) -> bool:
     """Restore file or directory from cache. Returns True if successful.
 
@@ -2749,6 +2774,7 @@ def restore_from_cache(
         recorded: Receives ``(path, stat, hash)`` for each file restored, for the caller to
             record in a StateDB. Each stat is taken before the file is renamed into place (the
             same inode), so a write after the restore does not match it.
+        stop: Once set, a wait for ``path``'s restore lock ends with ``exceptions.RunStopped``.
     """
     effective_modes = _resolve_checkout_modes(checkout_mode, checkout_modes)
     if lock_token is not None and state_dir is None:
@@ -2769,6 +2795,7 @@ def restore_from_cache(
             lock_token=lock_token,
             before_swap=before_swap,
             recorded=recorded,
+            stop=stop,
         )
     return _restore_file_from_cache(
         path,
@@ -2779,6 +2806,7 @@ def restore_from_cache(
         lock_token=lock_token,
         before_swap=before_swap,
         recorded=recorded,
+        stop=stop,
     )
 
 
@@ -2792,12 +2820,14 @@ def _restore_file_from_cache(
     lock_token: str | None = None,
     before_swap: Callable[[pathlib.Path], None] | None = None,
     recorded: list[tuple[pathlib.Path, os.stat_result, str]] | None = None,
+    stop: threading.Event | None = None,
 ) -> bool:
     """Restore single file from cache, with the executable bit ``output_hash`` records; a record
     written before Pivot recorded the bit (``isexec`` None) restores non-executable.
 
-    With a state_dir, holds path's restore lock and stages the file under one name
-    tagged with path's token, so the next restore removes what a killed one left.
+    With a state_dir, holds path's restore lock (a wait for it ends with
+    ``exceptions.RunStopped`` once ``stop`` is set) and stages the file under one name tagged
+    with path's token, so the next restore removes what a killed one left.
     """
     cache_path = resolve_cache_object_path(cache_dir, output_hash["hash"])
     if cache_path is None:
@@ -2814,7 +2844,7 @@ def _restore_file_from_cache(
         return True
 
     if lock_token is None:
-        with restore_lock(path, state_dir) as held_token:
+        with restore_lock(path, state_dir, stop=stop) as held_token:
             return _restore_file_from_cache(
                 path,
                 output_hash,
@@ -2902,9 +2932,11 @@ def _restore_directory_from_cache(
     lock_token: str | None = None,
     before_swap: Callable[[pathlib.Path], None] | None = None,
     recorded: list[tuple[pathlib.Path, os.stat_result, str]] | None = None,
+    stop: threading.Event | None = None,
 ) -> bool:
-    """Restore a directory atomically. ``recorded`` is as ``restore_from_cache`` says: each
-    file's stat is taken in the tree or staging directory, before the swap puts it in place."""
+    """Restore a directory atomically. ``recorded`` and ``stop`` are as ``restore_from_cache``
+    says: each file's stat is taken in the tree or staging directory, before the swap puts it in
+    place."""
     cache_dir_path = restore_tree(output_hash, cache_dir, checkout_modes)
     if cache_dir_path is None:
         for entry in members["files"]:
@@ -2915,7 +2947,7 @@ def _restore_directory_from_cache(
     _cleanup_stale_restore_temps(path.parent)
 
     if state_dir is not None and lock_token is None:
-        with restore_lock(path, state_dir) as held_token:
+        with restore_lock(path, state_dir, stop=stop) as held_token:
             return _restore_directory_from_cache(
                 path,
                 output_hash,

@@ -13,8 +13,7 @@ import errno
 import functools
 import os
 import threading
-import time
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, final, override
 
 import pytest
 
@@ -568,7 +567,7 @@ def _helper_wait_into(
     raised: list[BaseException],
     info: worker.WorkerStageInfo,
     cache_dir: pathlib.Path,
-    on_lock_status: artifact_lock.StatusCallback,
+    on_lock_status: artifact_lock.StatusCallback | None,
     stop: threading.Event,
 ) -> None:
     """``_helper_settle`` with ``stop``, noting in ``raised`` what it raises."""
@@ -582,8 +581,8 @@ def test_a_stopped_run_ends_its_settles_wait_for_an_artifact_lock(
     project: pathlib.Path, worker_env: pathlib.Path
 ) -> None:
     """Another process holds WRITE on the stage's output, so the settle waits for READ on it.
-    Once the run's stop flag is set, the settle raises ``RunStopped`` long before that process
-    lets go, and holds no artifact lock."""
+    Once the run's stop flag is set, the settle raises ``RunStopped`` while that process still
+    holds the lock, and holds no artifact lock."""
     info = _helper_info(project, worker_env)
     holder = artifact_lock.LocalFlockLockService(project / ".pivot" / "locks").acquire_many(
         [artifact_lock.LockRequest(key=helpers.WORKER_STAGE, mode=artifact_lock.LockMode.WRITE)]
@@ -606,15 +605,144 @@ def test_a_stopped_run_ends_its_settles_wait_for_an_artifact_lock(
     with holder:
         settling.start()
         assert waiting.wait(timeout=30), "the settle never waited for the held lock"
-        stopped_at = time.monotonic()
         stop.set()
-        settling.join(timeout=10)
-        stopped_in = time.monotonic() - stopped_at
+        settling.join(timeout=30)
+        ended_while_held = not settling.is_alive()
     settling.join(timeout=30)
 
-    assert stopped_in < 5, f"the settle waited {stopped_in:.1f} s after its run stopped"
+    assert ended_while_held, "the settle went on waiting after its run stopped"
     assert [type(exc) for exc in raised] == [exceptions.RunStopped], raised
     assert set(waits) == {(helpers.WORKER_STAGE, artifact_lock.LockMode.READ)}
+    assert _helper_output_free(project), "the settle left an artifact lock held"
+
+
+@final
+class _HelperStop(threading.Event):
+    """A run's stop flag that sets ``waited`` at each wait on it: a wait for a lock that the flag
+    ends found that lock held."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.waited: threading.Event = threading.Event()
+
+    @override
+    def wait(self, timeout: float | None = None) -> bool:
+        self.waited.set()
+        return super().wait(timeout)
+
+
+def _helper_hand_edited(
+    project: pathlib.Path, worker_env: pathlib.Path, output_queue: mp.Queue[OutputMessage]
+) -> _Seen:
+    """Run the stage, then edit its output by hand: the next settle restores the output its lock
+    records. What the output and the lock hold then."""
+    _helper_ran(_helper_info(project, worker_env), worker_env, output_queue)
+    output = helpers.worker_output_path(project)
+    output.unlink()  # the output links to a read-only cache object
+    output.write_text("EDITED")
+    return _helper_seen(project)
+
+
+def _helper_row_to_restore(
+    project: pathlib.Path, worker_env: pathlib.Path, output_queue: mp.Queue[OutputMessage]
+) -> _Seen:
+    """raw.txt holds bytes an earlier run read again (``_helper_revisited``): the next settle
+    restores that run's local row. What the output and the lock hold then."""
+    _, (_, replaced) = _helper_revisited(project, worker_env, output_queue)
+    return replaced
+
+
+@pytest.mark.parametrize(
+    ("prepare", "outcome"),
+    [
+        pytest.param(_helper_hand_edited, "restore", id="restore"),
+        pytest.param(_helper_row_to_restore, "run_cache", id="run_cache"),
+    ],
+)
+def test_a_stopped_run_ends_its_settles_wait_for_an_outputs_restore_lock(
+    project: pathlib.Path,
+    worker_env: pathlib.Path,
+    output_queue: mp.Queue[OutputMessage],
+    mocker: MockerFixture,
+    prepare: Callable[[pathlib.Path, pathlib.Path, mp.Queue[OutputMessage]], _Seen],
+    outcome: str,
+) -> None:
+    """Another process holds the restore lock of the stage's output, as a restore of that output
+    does, when the settle's restore reaches it: a restore of the outputs the lock records, or of a
+    local run-cache row. Once the run's stop flag is set, the settle raises ``RunStopped`` while
+    that lock is still held; the output and the lock stay as they were, and no artifact lock stays
+    held."""
+    before = prepare(project, worker_env, output_queue)
+    decided = _helper_decisions(mocker)
+    stop = _HelperStop()
+    raised = list[BaseException]()
+    settling = threading.Thread(
+        target=functools.partial(
+            _helper_wait_into, raised, _helper_info(project, worker_env), worker_env, None, stop
+        ),
+        daemon=True,
+    )
+    with cache.restore_lock(helpers.worker_output_path(project), project / ".pivot"):
+        settling.start()
+        assert stop.waited.wait(timeout=30), "the settle never waited for a lock its stop ends"
+        stop.set()
+        settling.join(timeout=30)
+        ended_while_held = not settling.is_alive()
+    settling.join(timeout=30)
+
+    assert ended_while_held, "the settle went on waiting after its run stopped"
+    assert [type(exc) for exc in raised] == [exceptions.RunStopped], raised
+    assert {told.outcome for told in decided} == {outcome}, decided
+    assert _helper_seen(project) == before
+    assert _helper_output_free(project), "the settle left an artifact lock held"
+
+
+def test_a_stopped_settle_saves_the_hashes_its_decision_read(
+    project: pathlib.Path, worker_env: pathlib.Path, output_queue: mp.Queue[OutputMessage]
+) -> None:
+    """The output was edited by hand, and raw.txt's stat changed while its bytes did not, so the
+    decision under READ reads raw.txt again and restores the output. Another process reads the
+    output, so the settle waits for WRITE on it. Once the run's stop flag is set, the settle
+    raises ``RunStopped``, and the hash it read of raw.txt is saved, as a settle that ends saves
+    or hands back each hash its decisions read."""
+    _helper_hand_edited(project, worker_env, output_queue)
+    info = _helper_info(project, worker_env)
+    raw = project / "raw.txt"
+    before = raw.stat()
+    os.utime(raw, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
+    with state.StateDB(info["state_dir"], readonly=True) as state_db:
+        assert state_db.get(raw, raw.stat()) is None, "no run saved raw.txt's hash at its stat"
+    reader = artifact_lock.LocalFlockLockService(project / ".pivot" / "locks").acquire_many(
+        [artifact_lock.LockRequest(key=helpers.WORKER_STAGE, mode=artifact_lock.LockMode.READ)]
+    )
+    waits = list[tuple[str, artifact_lock.LockMode]]()
+    waiting = threading.Event()
+    stop = threading.Event()
+    raised = list[BaseException]()
+    settling = threading.Thread(
+        target=functools.partial(
+            _helper_wait_into,
+            raised,
+            info,
+            worker_env,
+            functools.partial(_helper_note_wait, waits, waiting),
+            stop,
+        ),
+        daemon=True,
+    )
+    with reader:
+        settling.start()
+        assert waiting.wait(timeout=30), "the settle never waited for WRITE on the output"
+        stop.set()
+        settling.join(timeout=30)
+        ended_while_held = not settling.is_alive()
+    settling.join(timeout=30)
+
+    assert ended_while_held, "the settle went on waiting after its run stopped"
+    assert [type(exc) for exc in raised] == [exceptions.RunStopped], raised
+    assert set(waits) == {(helpers.WORKER_STAGE, artifact_lock.LockMode.WRITE)}
+    with state.StateDB(info["state_dir"], readonly=True) as state_db:
+        assert state_db.get(raw, raw.stat()) == cache.hash_file(raw)[0]
     assert _helper_output_free(project), "the settle left an artifact lock held"
 
 

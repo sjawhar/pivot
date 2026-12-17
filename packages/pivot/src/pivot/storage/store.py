@@ -10,6 +10,7 @@ from pivot.storage import cache, listing, ownership
 from pivot.storage import state as state_mod
 
 if TYPE_CHECKING:
+    import threading
     from collections.abc import Callable, Iterable, Mapping
 
 
@@ -390,6 +391,7 @@ class WorkspaceStore:
         members: listing.DirListing | None = None,
         claims: ownership.StageClaims | None = None,
         recorded: list[tuple[pathlib.Path, os.stat_result, str]] | None = None,
+        stop: threading.Event | None = None,
     ) -> bool:
         """Restore ``ref`` from the cache, refusing a user file at the initial and swap checks.
 
@@ -398,7 +400,7 @@ class WorkspaceStore:
         listing, read once here for the checks and the restore. The checks before any write are
         ``restore_problem``'s, which a prediction makes alone. ``ownership.record_restored``
         records the ones ``output_hash`` writes that the stage's lock does not list before the
-        restore writes them. ``recorded`` is as ``cache.restore_from_cache`` says.
+        restore writes them. ``recorded`` and ``stop`` are as ``cache.restore_from_cache`` says.
         """
         checked = self._restore_target(ref, output_hash, members, claims)
         if checked is None:
@@ -422,6 +424,7 @@ class WorkspaceStore:
             members=members,
             before_swap=before_swap,
             recorded=recorded,
+            stop=stop,
         )
 
     def restore_problem(

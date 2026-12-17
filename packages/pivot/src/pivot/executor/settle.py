@@ -128,7 +128,8 @@ def settle_stage(  # noqa: PLR0913 - the run's shared state each settle reads be
     apply, fails the stage with that error as its reason, cannot_run with no run key where no
     decision had returned, else with the outcome and run key of the last one; the file hashes
     its decisions read are saved, every artifact lock let go, and one line names the stage and
-    why. Cancellation is no ``Exception``, and passes.
+    why. Cancellation is no ``Exception``, and passes; a stop (``exceptions.RunStopped``) saves
+    the file hashes its decisions read first, as that rule does.
 
     ``cache_dir`` is the cache root the engine resolved (the directory holding ``files/``),
     whose naming lock a restore takes. ``remote`` is the run's remote whose run-cache rows the
@@ -139,8 +140,8 @@ def settle_stage(  # noqa: PLR0913 - the run's shared state each settle reads be
     reads the remote after that. ``on_lock_status`` is told each time an artifact lock is not
     free yet (``artifact_lock.LocalFlockLockService.acquire_many``). ``read_dbs`` holds the run's
     state databases, shared by its settles; without it, the settle opens its own for its
-    decisions. Once ``stop`` is set, a wait for an artifact lock or the naming lock and a read of
-    the remote's row end with ``exceptions.RunStopped``.
+    decisions. Once ``stop`` is set, a wait for an artifact lock, the naming lock or an output's
+    restore lock, and a read of the remote's row, end with ``exceptions.RunStopped``.
     """
     own_dbs = read_dbs is None
     dbs = decision_inputs.StateDBs() if read_dbs is None else read_dbs
@@ -165,7 +166,11 @@ def settle_stage(  # noqa: PLR0913 - the run's shared state each settle reads be
             read_dbs=dbs,
             stop=stop,
         )
-        return one.step.run(functools.partial(one.settle, on_lock_status), one.failed)
+        try:
+            return one.step.run(functools.partial(one.settle, on_lock_status), one.failed)
+        except exceptions.RunStopped:
+            one.save_read_hashes()
+            raise
     finally:
         if own_dbs:
             dbs.close()
@@ -340,12 +345,18 @@ class _Settle:
 
     def failed(self, decision: skip.Decision, error: Exception) -> Settled:
         """The settle of a stage its step's error rule fails: the file hashes every decision read
-        saved, as no result carries them, and its failure reported (``report_failure``)."""
+        saved, as no result carries them (``save_read_hashes``), and its failure reported
+        (``report_failure``)."""
+        self.save_read_hashes()
+        report_failure(self.step.name, decision, error)
+        return self._settled(decision, decision_inputs.failed_result(decision))
+
+    def save_read_hashes(self) -> None:
+        """Save the file hashes every decision of the settle read, for a settle that hands back
+        no result to carry them."""
         state.save_file_hashes(
             self.state_dir, self._kept([], self.step.file_hash_entries), create=False
         )
-        report_failure(self.step.name, decision, error)
-        return self._settled(decision, decision_inputs.failed_result(decision))
 
     def _kept(
         self, known: list[FileHashEntry], entries: list[FileHashEntry]
@@ -433,6 +444,7 @@ class _Settle:
             file_hash_entries=entries,
             claims=self._claims(decided, state_db),
             register=self._register,
+            stop=self.stop,
         )
         if not restored:
             return None
@@ -482,6 +494,7 @@ class _Settle:
                 state_db,
                 state_dir=self.project_state_dir,
                 claims=claims,
+                stop=self.stop,
             )
             if restored is None:
                 if row.source == "remote" and self.rows is not None:

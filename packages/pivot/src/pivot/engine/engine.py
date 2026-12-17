@@ -119,6 +119,9 @@ _SINK_HANDLE_TIMEOUT_S = 5.0
 _SINK_BACKOFF_BASE_S = 1.0
 _SINK_BACKOFF_MAX_S = 1800.0
 _SINK_SHUTDOWN_GRACE_S = 0.05
+# The longest one pass of the run's main loop waits for a worker's result or a settle's progress
+# (``Engine._wait_for_progress``)
+_PROGRESS_POLL_S = 0.1
 
 
 class _RunState(Enum):
@@ -558,7 +561,11 @@ def _split_project_writes(
 
 
 def _read_map_keys(
-    source: types.ArtifactIdentity, map_run: _MapRun, decided: decision_inputs.Producers
+    source: types.ArtifactIdentity,
+    map_run: _MapRun,
+    decided: decision_inputs.Producers,
+    *,
+    stop: threading.Event | None = None,
 ) -> list[tuple[str, str]]:
     """The (key, file key) of each file of directory output ``source``, whose producer has
     finished in this run, through the key reader the prediction walk takes too
@@ -570,7 +577,9 @@ def _read_map_keys(
     A ``--no-commit`` run writes no lock, listing or cache object, so a producer that ran gives
     the directory it left in the workspace, hashed as recording a listing hashes it
     (``expansion.workspace_keys``). The read holds READ on the directory, the lock every stage
-    reading it as a dependency takes, so another pivot run cannot rewrite it mid-walk.
+    reading it as a dependency takes, so another pivot run cannot rewrite it mid-walk. Once
+    ``stop``, the run's, is set, a wait for that lock ends with ``exceptions.RunStopped``, as a
+    settle's waits for its artifact locks end.
 
     Raises:
         ListingMissingError: The lock records no listing that the committed file or the cache
@@ -578,6 +587,7 @@ def _read_map_keys(
         CorruptListingError: That listing cannot be used.
         PipelineConfigError: A file's key cannot name a stage, or two files share a key.
         OSError: The producer's lock, or the cache's listing object, cannot be looked up.
+        RunStopped: ``stop`` was set while the read waited for READ on the directory.
     """
     producer = map_run.all_stages[source.producer]
     files_dir = map_run.cache_dir / "files"
@@ -592,7 +602,9 @@ def _read_map_keys(
             requests = artifact_lock.expand_lock_requests(
                 {"source": output}, [], map_run.project_root
             )
-            held.enter_context(artifact_lock.LocalFlockLockService(lock_dir).acquire_many(requests))
+            held.enter_context(
+                artifact_lock.LocalFlockLockService(lock_dir).acquire_many(requests, stop=stop)
+            )
         found = expansion.source_keys(
             source,
             producer,
@@ -617,6 +629,7 @@ def _remove_orphan(
     project_root: pathlib.Path,
     files_dir: pathlib.Path,
     default_state_dir: pathlib.Path,
+    stop: threading.Event | None = None,
 ) -> bool:
     """Remove ``instance``, an instance of ``info``'s stage, that no plan holds: one whose key
     left the plan of a mapped stage (``info`` the template's), or one a stage that is no longer
@@ -635,7 +648,8 @@ def _remove_orphan(
     listing written since the scan goes with them. An output holding a user's file
     (``WorkspaceStore.remove_outputs`` refuses before it removes anything), a legacy record with
     no paths, or a file that cannot be removed keeps the instance, with a warning; returns
-    whether it went.
+    whether it went. Once ``stop``, the run's, is set, the wait for WRITE ends with
+    ``exceptions.RunStopped``, which passes, and the instance stays.
     """
     of = info["name"]
     state_dir = registry.get_stage_state_dir(info, default_state_dir)
@@ -652,7 +666,7 @@ def _remove_orphan(
             for identity in outputs
         ]
         service = artifact_lock.LocalFlockLockService(state_dir / "locks")
-        with service.acquire_many(requests):
+        with service.acquire_many(requests, stop=stop):
             found = expansion.instance_records(stage_lock, record_dirs, cache_dir=files_dir)
             lock_data, records = found.lock_data, found.records
             if found.membership != of:
@@ -709,7 +723,11 @@ def _remove_orphan(
 
 
 def _remove_orphans(
-    template: registry.MapTemplate, keys: list[tuple[str, str]], map_run: _MapRun
+    template: registry.MapTemplate,
+    keys: list[tuple[str, str]],
+    map_run: _MapRun,
+    *,
+    stop: threading.Event | None = None,
 ) -> list[str]:
     """Remove each instance of ``template`` whose key is neither among ``keys``, the listing
     this run expanded it from, nor in its producer's listing as it stands now
@@ -719,7 +737,9 @@ def _remove_orphans(
     it holds, and kept until every removal ends: another run that wrote the producer since this
     one read it may have brought a key back, and none can while the lock is held. A lock or
     listing that cannot be read then removes nothing, with a warning: this read decides removal
-    alone, after the template has expanded.
+    alone, after the template has expanded. Once ``stop``, the run's, is set, a wait for that
+    lock or for one removal's ends the removals (``exceptions.RunStopped``): those made before
+    it are returned, and the rest stay for a later run.
     """
     name = template["info"]["name"]
     default_state_dir = map_run.default_state_dir
@@ -736,7 +756,12 @@ def _remove_orphans(
         registry.get_stage_state_dir(producer, default_state_dir) / "locks"
     )
     requests = artifact_lock.expand_lock_requests({"source": output}, [], map_run.project_root)
-    with service.acquire_many(requests):
+    try:
+        held = service.acquire_many(requests, stop=stop)
+    except exceptions.RunStopped:
+        return []
+    removed = list[str]()
+    with held:
         try:
             current = expansion.read_keys(
                 source,
@@ -760,21 +785,25 @@ def _remove_orphans(
             )
             return []
         keep = planned | {f"{name}@{key}" for key, _ in current}
-        return [
-            instance
-            for instance in expansion.orphaned_instances(
-                template, keep, default_state_dir=default_state_dir, cache_dir=files_dir
-            )
-            if _remove_orphan(
-                template["info"],
-                instance,
-                "whose key left the plan",
-                store=map_run.store,
-                project_root=map_run.project_root,
-                files_dir=files_dir,
-                default_state_dir=default_state_dir,
-            )
-        ]
+        for instance in expansion.orphaned_instances(
+            template, keep, default_state_dir=default_state_dir, cache_dir=files_dir
+        ):
+            try:
+                gone = _remove_orphan(
+                    template["info"],
+                    instance,
+                    "whose key left the plan",
+                    store=map_run.store,
+                    project_root=map_run.project_root,
+                    files_dir=files_dir,
+                    default_state_dir=default_state_dir,
+                    stop=stop,
+                )
+            except exceptions.RunStopped:
+                break
+            if gone:
+                removed.append(instance)
+    return removed
 
 
 def _remove_old_instances(
@@ -785,21 +814,29 @@ def _remove_old_instances(
     project_root: pathlib.Path,
     files_dir: pathlib.Path,
     default_state_dir: pathlib.Path,
+    stop: threading.Event | None = None,
 ) -> dict[str, list[str]]:
     """Remove each instance of ``old`` (``start.Start.old_instances``: each instance a stage of
     the run keeps from when it was mapped, with that stage of ``stages``; ``_remove_orphan``);
-    return those removed by stage, each sorted."""
+    return those removed by stage, each sorted. Once ``stop``, the run's, is set, a removal's
+    wait for its lock ends the removals (``exceptions.RunStopped``): those made before it are
+    returned, and the rest stay for a later run."""
     removed = dict[str, list[str]]()
     for instance, stage in old.items():
-        if _remove_orphan(
-            stages[stage],
-            instance,
-            f"an instance of '{stage}', which is no longer mapped",
-            store=store,
-            project_root=project_root,
-            files_dir=files_dir,
-            default_state_dir=default_state_dir,
-        ):
+        try:
+            gone = _remove_orphan(
+                stages[stage],
+                instance,
+                f"an instance of '{stage}', which is no longer mapped",
+                store=store,
+                project_root=project_root,
+                files_dir=files_dir,
+                default_state_dir=default_state_dir,
+                stop=stop,
+            )
+        except exceptions.RunStopped:
+            break
+        if gone:
             removed.setdefault(stage, []).append(instance)
     return removed
 
@@ -917,8 +954,9 @@ class Engine:
     _start_again: bool
     # Set once a settle of the running run finds its remote unreachable: no settle reads it after
     _remote_unreachable: threading.Event
-    # Set once the running run is cancelled, or ends: a settle's wait for an artifact lock and
-    # its read of a remote row end (``exceptions.RunStopped``), so the run never waits on them
+    # Set once the running run is cancelled, or ends: a settle's waits for its locks, its read of
+    # a remote row, and the waits for an artifact lock of a template's expansion and of a removal
+    # of instances no plan holds end (``exceptions.RunStopped``), so the run never waits on them
     _settle_stop: threading.Event
     # What the running run's start passes, settle tasks and result path share
     _run_scope: _RunScope | None
@@ -2478,27 +2516,9 @@ class Engine:
         )
 
         try:
-            # The instances a stage of the run keeps from when it was mapped go before any stage
-            # starts, unless the run commits nothing: a --no-commit run commits no lock, so it
-            # removes none, as it removes no orphan of a mapped stage
-            if not no_commit:
-                removed = await anyio.to_thread.run_sync(
-                    lambda: _remove_old_instances(
-                        started.old_instances,
-                        all_stages,
-                        store=store,
-                        project_root=project_root,
-                        files_dir=cache_dir / "files",
-                        default_state_dir=default_state_dir,
-                    )
-                )
-                for stage, instances in removed.items():
-                    await self.emit(
-                        InstancesRemoved(type="instances_removed", stage=stage, removed=instances)
-                    )
-
             # The run's task group holds every settle task and the workers' output drain. The
-            # main loop runs while a stage settles, runs, or a start pass is under way.
+            # main loop runs while a stage settles, runs, or a start pass is under way. A
+            # cancellation of the group sets the run's stop flag (``_stop_when_cancelled``).
             async with _run_task_group() as tasks:
                 scope = _RunScope(
                     tasks=tasks,
@@ -2520,7 +2540,30 @@ class Engine:
                     read_dbs=read_dbs,
                 )
                 self._run_scope = scope
+                run_over = anyio.Event()
+                tasks.start_soon(self._stop_when_cancelled, run_over)
                 try:
+                    # The instances a stage of the run keeps from when it was mapped go before any
+                    # stage starts, unless the run commits nothing: a --no-commit run commits no
+                    # lock, so it removes none, as it removes no orphan of a mapped stage
+                    if not no_commit:
+                        removed = await anyio.to_thread.run_sync(
+                            lambda: _remove_old_instances(
+                                started.old_instances,
+                                all_stages,
+                                store=store,
+                                project_root=project_root,
+                                files_dir=cache_dir / "files",
+                                default_state_dir=default_state_dir,
+                                stop=self._settle_stop,
+                            )
+                        )
+                        for stage, instances in removed.items():
+                            await self.emit(
+                                InstancesRemoved(
+                                    type="instances_removed", stage=stage, removed=instances
+                                )
+                            )
                     await self._start_ready_stages(scope)
                     while self._futures or self._settling or self._start_lock.locked():
                         if (
@@ -2570,6 +2613,7 @@ class Engine:
                     # for an artifact lock or a remote row with no end: a run that ends cancelled
                     # or on an error stops it first. A run that ends otherwise has no settle left.
                     self._settle_stop.set()
+                    run_over.set()
                     # The shutdown event and the sentinel tell the output drain to stop once the
                     # queue is idle; the sentinel wakes a waiting read. Cancellation abandons only
                     # its blocking read.
@@ -2941,6 +2985,18 @@ class Engine:
             scope.tasks.start_soon(self._settle_and_dispatch, stage_name, request, scope)
         return started
 
+    async def _stop_when_cancelled(self, done: anyio.Event) -> None:
+        """Set the run's stop flag (``_settle_stop``) when this task, in the run's task group, is
+        cancelled before ``done`` is set. The cancellation reaches this task while the main loop
+        still waits for a thread no cancellation ends, such as a removal of instances no plan
+        holds (``_remove_old_instances``, ``_remove_orphans``) or a template's expansion
+        (``_expand_template``) waiting for an artifact lock, and the flag ends that wait."""
+        try:
+            await done.wait()
+        except anyio.get_cancelled_exc_class():
+            self._settle_stop.set()
+            raise
+
     def _lock_waiter(self, stage_name: str) -> artifact_lock.StatusCallback:
         """The status callback of ``stage_name``'s settle, which runs on a worker thread: the
         first time an artifact lock is not free, the stage is moved to WAITING_ON_LOCK."""
@@ -3207,14 +3263,14 @@ class Engine:
             wake.set_result(None)
 
     async def _wait_for_progress(self) -> set[concurrent.futures.Future[StageResult]]:
-        """One pass's wait, at most 0.1 s. A stage's future is collected only once the stage has
-        stopped settling (``_settling``), so its start is announced before its result is taken.
-        With such futures, a worker thread waits on them and on this wait's own wake-up
-        (``_wake``), which a settle task resolves once it has announced a stage it dispatched and
-        once it ends (``_notify_progress``); the pass then reads the current futures, so a stage
-        dispatched meanwhile is collected now or waited on by the next pass. With none, it waits
-        on the event loop for that notification (``_settled``). Returns the collectible futures
-        done: none after a wake-up with no result ready."""
+        """One pass's wait, at most ``_PROGRESS_POLL_S``. A stage's future is collected only once
+        the stage has stopped settling (``_settling``), so its start is announced before its
+        result is taken. With such futures, a worker thread waits on them and on this wait's own
+        wake-up (``_wake``), which a settle task resolves once it has announced a stage it
+        dispatched and once it ends (``_notify_progress``); the pass then reads the current
+        futures, so a stage dispatched meanwhile is collected now or waited on by the next pass.
+        With none, it waits on the event loop for that notification (``_settled``). Returns the
+        collectible futures done: none after a wake-up with no result ready."""
         if self._futures:
             wake = concurrent.futures.Future[None]()
             self._wake = wake
@@ -3227,7 +3283,9 @@ class Engine:
                 if collectible:
                     # The thread waits on a copy: the event loop changes _futures meanwhile
                     await anyio.to_thread.run_sync(
-                        lambda: self._wait_for_futures_snapshot([*collectible, wake], timeout=0.1)
+                        lambda: self._wait_for_futures_snapshot(
+                            [*collectible, wake], timeout=_PROGRESS_POLL_S
+                        )
                     )
                     return {
                         future
@@ -3238,7 +3296,7 @@ class Engine:
                 if self._wake is wake:
                     self._wake = None
         settled = self._settled
-        with anyio.move_on_after(0.1):
+        with anyio.move_on_after(_PROGRESS_POLL_S):
             await settled.wait()
         if settled.is_set():
             self._settled = anyio.Event()
@@ -3379,7 +3437,9 @@ class Engine:
         next. A refusal (a listing that cannot be read, or a lock of the producer or a listing
         lookup that raises ``OSError``, a file whose key cannot name a stage, a refusal of
         ``expansion.plan_instances``, an instance whose name or output path another stage holds)
-        fails the template with the reason and adds none of its instances. When the expansion
+        fails the template with the reason and adds none of its instances. A read the run's stop
+        ended (``exceptions.RunStopped``, ``_read_map_keys``) ends the template cancelled, with
+        none of its instances, as a settle the stop ends ends its stage. When the expansion
         succeeds, each instance whose key left the producer's listing is removed
         (``_remove_orphans``) before the new instances are scheduled, unless
         the run commits nothing; a refused expansion removes nothing.
@@ -3390,15 +3450,23 @@ class Engine:
         await self._set_stage_state(name, StageExecutionState.PREPARING)
         reason: str | None = None
         added = list[str]()
-        reached = await anyio.to_thread.run_sync(
-            functools.partial(
-                expansion.plan_reached,
-                template,
-                functools.partial(_read_map_keys, source, map_run, decided),
-                keys_by_source=map_run.keys,
-                checks=map_run.checks,
+        read = functools.partial(_read_map_keys, source, map_run, decided, stop=self._settle_stop)
+        try:
+            reached = await anyio.to_thread.run_sync(
+                functools.partial(
+                    expansion.plan_reached,
+                    template,
+                    read,
+                    keys_by_source=map_run.keys,
+                    checks=map_run.checks,
+                )
             )
-        )
+        except exceptions.RunStopped:
+            await self._set_stage_state(name, StageExecutionState.COMPLETED)
+            await self._emit_terminal_stage(
+                name, StageStatus.CANCELLED, "cancelled", results, run_id=run_id
+            )
+            return
         if isinstance(reached.planned, str):
             reason = reached.planned
         else:
@@ -3422,7 +3490,13 @@ class Engine:
         removed = list[str]()
         if not map_run.no_commit:
             removed = await anyio.to_thread.run_sync(
-                _remove_orphans, template, map_run.keys[source], map_run
+                functools.partial(
+                    _remove_orphans,
+                    template,
+                    map_run.keys[source],
+                    map_run,
+                    stop=self._settle_stop,
+                )
             )
 
         infos = {stage: pipeline.get_stage(stage) for stage in added}

@@ -331,6 +331,8 @@ a worker never pays to import the collector.
 - A run's settle passes the run's stop flag to its naming unit (`naming.register_use`,
   `naming.naming_unit`): a wait for the naming lock while a collection holds it then ends with
   `exceptions.RunStopped` once the run stops, every lock taken let go.
+- A run's settle passes the run's stop flag to each output's restore lock (`cache.restore_lock`):
+  a wait for it ends with `exceptions.RunStopped` once the run stops.
 - A collection reads the register with `gc.read_register` and checks every other cache a project
   lists with `gc._other_caches_reason`. It removes nothing through a path: `gc.store_snapshot`
   holds each store directory open, and `gc.execute_plan` removes through descriptors that

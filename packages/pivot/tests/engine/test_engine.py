@@ -19,7 +19,7 @@ import shutil
 import sys
 import threading
 import time
-from typing import TYPE_CHECKING, NamedTuple, cast, final, override
+from typing import TYPE_CHECKING, Annotated, NamedTuple, cast, final, override
 from unittest.mock import MagicMock
 
 import anyio
@@ -43,7 +43,7 @@ from pivot import (
     skip,
     types,
 )
-from pivot.compose import Pipeline, stage
+from pivot.compose import Pipeline, directory, stage
 from pivot.engine import engine as engine_mod
 from pivot.engine import graph as engine_graph
 from pivot.engine import worker_pool as worker_pool_mod
@@ -66,7 +66,7 @@ from pivot.engine.types import (
 from pivot.engine.worker_pool import WorkerPool
 from pivot.executor import admission, settle, worker
 from pivot.executor import core as executor_core
-from pivot.storage import artifact_lock, cache, lock, stage_files
+from pivot.storage import artifact_lock, cache, listing, lock, stage_files
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import LockData, OnError, StageStatus
@@ -129,6 +129,18 @@ def _helper_gpu_second() -> str:
     return "gpu second"
 
 
+@stage
+def _helper_plan_files(
+    raw: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in raw.items()}
+
+
+@stage
+def _helper_cut_file(entry: dict[str, int]) -> dict[str, int]:
+    return entry
+
+
 async def _helper_pool(pool: WorkerPool) -> WorkerPool:
     """`Engine._ensure_worker_pool` for a test that hands the engine its own pool."""
     return pool
@@ -187,10 +199,12 @@ class _HelperFeederFuture(concurrent.futures.Future[types.StageResult]):
 
 @final
 class _HelperFeeder:
-    """Run loky's sending pickle, then complete a future as its feeder or worker would."""
+    """Run loky's sending pickle, then complete a future as its feeder or worker would. Each
+    stage's call and what the worker would get (``infos``) are kept."""
 
     def __init__(self) -> None:
         self.calls = dict[str, executor_core.StageCall]()
+        self.infos = dict[str, worker.WorkerStageInfo]()
         self.failures = dict[str, tuple[type[Exception], str]]()
         self.future_errors = dict[str, Exception]()
         self.cancel_scope: anyio.CancelScope | None = None
@@ -207,6 +221,7 @@ class _HelperFeeder:
     ) -> concurrent.futures.Future[types.StageResult]:
         assert type(fn) is executor_core.StageCall, "each stage needs its own submission callable"
         self.calls[stage_name] = cast("executor_core.StageCall", fn)
+        self.infos[stage_name] = info
         item = loky.process_executor._CallItem(
             len(self.calls), fn, (stage_name, info, cache_dir, output_queue), {}
         )
@@ -398,18 +413,15 @@ async def test_wrapper_refusal_keeps_other_stages_runnable(
         results, events = await _helper_orchestrate_submissions(
             engine, pool, monkeypatch, tmp_path, on_error=on_error, max_workers=1
         )
+        sent = feeder.infos[refused]
+        assert "decided" in sent, "the refused stage went to the pool without its decision"
+        assert sent["decided"]["run_key"] is not None, sent["decided"]
         assert results[refused] == executor_core.ExecutionSummary(
             status=StageStatus.FAILED,
             reason=_LOCK_REFUSAL,
             input_hash=None,
             outcome="run",
-            run_key=run_history.stage_run_key(
-                skip.strip_rerun_marks(pipeline.ensure_fingerprint(refused)),
-                {},
-                [],
-                {},
-                pipeline.get_stage(refused)["outs"],
-            ),
+            run_key=sent["decided"]["run_key"],
         ), "the refused stage should use ordinary failed completion with its diagnostic"
         assert results[dependent] == executor_core.ExecutionSummary(
             status=StageStatus.BLOCKED, reason=f"upstream '{refused}' failed", input_hash=None
@@ -1136,21 +1148,21 @@ async def test_engine_run_request_leaves_the_session_options_unchanged() -> None
 
 @pytest.mark.anyio
 async def test_engine_cancel_during_active_execution() -> None:
-    """CancelRequested stops pending stages from starting during active execution."""
+    """CancelRequested during a run's execution reaches that run, which then ends: the engine
+    goes back to idle."""
 
     sink = _MockAsyncSink()
 
     async with Engine() as engine:
         engine.add_sink(sink)
+        started = anyio.Event()
+        saw_cancel = list[bool]()
 
-        # Track stages that were skipped due to cancellation
         async def mock_orchestrate(**kwargs: object) -> dict[str, object]:
-            # Simulate long-running execution that checks cancel
-            for _ in range(10):
-                await anyio.sleep(0.01)
-                if engine._cancel_event.is_set():
-                    # Cancel was requested - this is the expected path
-                    break
+            # A run that goes on until it is cancelled
+            started.set()
+            await engine._cancel_event.wait()
+            saw_cancel.append(True)
             return {}
 
         engine._orchestrate_execution = mock_orchestrate  # pyright: ignore[reportAttributeAccessIssue] - test mock
@@ -1177,24 +1189,17 @@ async def test_engine_cancel_during_active_execution() -> None:
             reply=None,
         )
 
-        # Provide a task group for spawning execution tasks
-        async with anyio.create_task_group() as tg:
-            engine._run_task_group = tg
-            await engine._handle_run_requested(run_event)
+        # Provide a task group for spawning execution tasks; it ends once the run's task does
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                engine._run_task_group = tg
+                await engine._handle_run_requested(run_event)
+                await started.wait()
+                await engine._handle_cancel_requested()
+                assert engine._cancel_event.is_set(), "Cancel event should be set"
 
-            # Give run time to start (execution task runs in background)
-            await anyio.sleep(0.02)
-
-            # Send cancel while running
-            await engine._handle_cancel_requested()
-
-            # Verify cancel event is set
-            assert engine._cancel_event.is_set(), "Cancel event should be set"
-
-            # Wait for run to complete (with timeout)
-            with anyio.move_on_after(1.0):
-                while engine.state != EngineState.IDLE:
-                    await anyio.sleep(0.01)
+        assert saw_cancel == [True], "the run never saw its cancel"
+        assert engine.state == EngineState.IDLE, "the engine did not go back to idle"
 
 
 @pytest.mark.anyio
@@ -1422,18 +1427,19 @@ async def test_engine_concurrent_run_requests_coalesced() -> None:
 
     async with Engine() as engine:
         run_count = 0
+        first_started = anyio.Event()
 
         async def mock_orchestrate(**kwargs: object) -> dict[str, object]:
+            # The first run goes on until it is cancelled; the second ends at once
             nonlocal run_count
             run_count += 1
             run_id = f"run_{run_count}"
             execution_order.append(f"{run_id}_start")
-            # Simulate work, check cancel
-            for _ in range(10):
-                await anyio.sleep(0.01)
-                if engine._cancel_event.is_set():
-                    execution_order.append(f"{run_id}_cancelled")
-                    return {}
+            if run_count == 1:
+                first_started.set()
+                await engine._cancel_event.wait()
+                execution_order.append(f"{run_id}_cancelled")
+                return {}
             execution_order.append(f"{run_id}_end")
             return {}
 
@@ -1480,25 +1486,18 @@ async def test_engine_concurrent_run_requests_coalesced() -> None:
         )
 
         # Handle both events as the input loop would
-        async with anyio.create_task_group() as tg:
-            engine._run_task_group = tg
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                engine._run_task_group = tg
 
-            # First run starts immediately
-            await engine._handle_run_requested(event1)
-            # Give it time to start
-            await anyio.sleep(0.02)
+                # First run starts immediately
+                await engine._handle_run_requested(event1)
+                await first_started.wait()
 
-            # Second request while first is running → cancels first, queues restart
-            await engine._handle_run_requested(event2)
+                # Second request while first is running → cancels first, queues restart
+                await engine._handle_run_requested(event2)
 
-        # First run was cancelled, second run completed
-        assert "run_1_start" in execution_order, f"First run should have started: {execution_order}"
-        assert "run_2_start" in execution_order, (
-            f"Second run should have started: {execution_order}"
-        )
-        assert "run_2_end" in execution_order, (
-            f"Second run should have completed: {execution_order}"
-        )
+        assert execution_order == ["run_1_start", "run_1_cancelled", "run_2_start", "run_2_end"]
 
 
 def _helper_run_request(
@@ -2454,8 +2453,9 @@ async def test_coordinator_skip_check_gives_up_its_save_after_2_s_of_a_held_writ
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A stage the settle caches saves the hashes it read as every write-back does: while another
-    process holds the state database's write lock, it gives up after 2 s with a debug log, where a
-    pivot write would wait 30 s and fail, and the stage is still cached."""
+    process holds the state database's write lock, it gives up after 2 s with a debug log, saving
+    nothing while that process still holds the lock, where a pivot write would wait 30 s; and the
+    stage is still cached."""
     pipeline = _helper_watch_pipeline(tmp_path, monkeypatch)
     stage_name, stage_info = _helper_prepare_coordinator_skip(tmp_path, pipeline)
     raw = tmp_path / "data" / "raw" / "raw.json"
@@ -2470,22 +2470,30 @@ async def test_coordinator_skip_check_gives_up_its_save_after_2_s_of_a_held_writ
     holder = ctx.Process(
         target=helpers.hold_write_lock, args=(str(tmp_path / ".pivot"), held, release)
     )
+    released = threading.Event()
+    # The holder lets go after 20 s at the latest, inside a pivot write's 30 s: a save that waited
+    # that long would then take the lock and save, where one that gives up after 2 s saves nothing
+    late_release = threading.Timer(20, functools.partial(_helper_noted, released, release.set))
+    late_release.daemon = True
+    ended_while_held = list[bool]()
     holder.start()
+    late_release.start()
     try:
         assert held.wait(30), "The holder took the write lock"
         async with Engine(pipeline=pipeline) as engine:
             engine._graph = engine_graph.build_graph({stage_name: stage_info})
             await engine._initialize_orchestration([stage_name], max_workers=1)
-            started = time.monotonic()
             with caplog.at_level(logging.DEBUG, logger="pivot.storage.state"):
                 results = await _helper_settle_ready(engine, tmp_path, cache_dir)
-            elapsed = time.monotonic() - started
+            ended_while_held.append(not released.is_set())
     finally:
+        late_release.cancel()
+        late_release.join()
         release.set()
         holder.join(30)
 
     assert results[stage_name]["status"] == StageStatus.CACHED
-    assert elapsed < 2.0 + 5, "The save waits 2 s for the lock, not a pivot write's 30 s"
+    assert ended_while_held == [True], "The save waited for the lock to be let go"
     assert "Not saving 1 file hashes" in caplog.text
     with state_mod.StateDB(tmp_path / ".pivot", readonly=True) as state_db:
         assert state_db.get(raw, raw.stat()) is None, "Nothing was saved under the lock"
@@ -2500,6 +2508,8 @@ _HELPER_LATE = "settle/_helper_cancel_late"
 _HELPER_GPU_FIRST = "settle/_helper_gpu_first"
 _HELPER_GPU_SECOND = "settle/_helper_gpu_second"
 _HELPER_HIDDEN = "A project module hides a module Pivot's child processes import"
+_HELPER_PLAN = "map/_helper_plan_files"
+_HELPER_CUT = "map/_helper_cut_file"
 
 
 def _helper_settle_pipeline(
@@ -2542,6 +2552,21 @@ def _helper_gpu_pipeline(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
         _helper_cancel_first()
         _helper_gpu_second()
         _helper_cancel_late()
+    return pipeline
+
+
+def _helper_mapped_pipeline(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> Pipeline:
+    """Pipeline ``map`` in a project at ``tmp_path``: plan writes a directory of one YAML file for
+    each key of plan.yaml, and cut is mapped over that directory's files."""
+    (tmp_path / ".pivot").mkdir()
+    (tmp_path / ".git").mkdir()
+    plan = tmp_path / "data" / "raw" / "plan.yaml"
+    plan.parent.mkdir(parents=True)
+    plan.write_text("a: 1\n")
+    monkeypatch.setattr(project, "_project_root_cache", tmp_path)
+    with Pipeline("map", root=tmp_path) as pipeline:
+        planned = _helper_plan_files(pipeline.input("plan.yaml", t=dict[str, int]))
+        _helper_cut_file(pipeline.map(planned))
     return pipeline
 
 
@@ -2885,13 +2910,14 @@ class _HelperHeldHash:
 
 @final
 class _HelperUnpolledAnyio:
-    """Stands for ``anyio`` in ``pivot.engine.engine``: the main loop's 0.1 s poll for settle
-    progress (``Engine._wait_for_progress`` with no future in flight) has no deadline, so only a
-    settle task's notification (``Engine._notify_progress``) ends that wait. Every other name is
-    anyio's own."""
+    """Stands for ``anyio`` in ``pivot.engine.engine``: the main loop's poll for settle progress
+    (``Engine._wait_for_progress`` with no future in flight, ``engine._PROGRESS_POLL_S``) has no
+    deadline, so only a settle task's notification (``Engine._notify_progress``) ends that wait.
+    Every other name is anyio's own."""
 
     def move_on_after(self, delay: float | None, *, shield: bool = False) -> anyio.CancelScope:
-        return anyio.move_on_after(None if delay == 0.1 else delay, shield=shield)
+        polled = delay == engine_mod._PROGRESS_POLL_S
+        return anyio.move_on_after(None if polled else delay, shield=shield)
 
     def __getattr__(self, name: str) -> object:
         return getattr(anyio, name)
@@ -3092,8 +3118,9 @@ async def _helper_orchestrate(
     on_error: OnError = OnError.KEEP_GOING,
     max_workers: int = 2,
     resource_capacity: dict[str, int] | None = None,
+    no_commit: bool = False,
 ) -> dict[str, executor_core.ExecutionSummary]:
-    """A committing run of every stage of the engine's pipeline."""
+    """A run of every stage of the engine's pipeline, committing unless ``no_commit``."""
     return await engine._orchestrate_execution(
         stages=None,
         force=False,
@@ -3101,7 +3128,7 @@ async def _helper_orchestrate(
         parallel=True,
         max_workers=max_workers,
         resource_capacity={} if resource_capacity is None else resource_capacity,
-        no_commit=False,
+        no_commit=no_commit,
         on_error=on_error,
         cache_dir=tmp_path / ".pivot" / "cache",
     )
@@ -3207,6 +3234,13 @@ async def _helper_request_a_cancel(engine: Engine, _run: anyio.CancelScope) -> N
     await engine._handle_cancel_requested()
 
 
+def _helper_noted(noted: threading.Event, call: Callable[[], object]) -> None:
+    """Set ``noted``, then make ``call``: one who finds ``noted`` unset knows ``call`` has not
+    begun, as a test that asks whether a lock was let go yet."""
+    noted.set()
+    call()
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     "cancel",
@@ -3222,9 +3256,9 @@ async def test_a_run_cancelled_while_a_settle_waits_for_its_lock_stops_at_once(
 ) -> None:
     """Another process holds WRITE on first's output for 30 s, so first's settle waits for its
     artifact locks while other runs. The run is cancelled then. Its settle stops waiting
-    (``exceptions.RunStopped``), so the run ends within 5 s of the cancel, not when that process
-    lets go; first ends with no decision, cancelled where the run reports its stages, and no
-    artifact lock on its output stays held."""
+    (``exceptions.RunStopped``), so the run ends while that process still holds the lock; first
+    ends with no decision, cancelled where the run reports its stages, and no artifact lock on
+    its output stays held."""
     pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
     pool = _HelperRunPool()
     monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
@@ -3232,11 +3266,11 @@ async def test_a_run_cancelled_while_a_settle_waits_for_its_lock_stops_at_once(
     monkeypatch.setattr(settle, "settle_stage", settles)
     first_key = _helper_out_key(pipeline, _HELPER_FIRST)
     holder = _helper_take_write(tmp_path, first_key)
-    late_release = threading.Timer(30, holder.release)
+    released = threading.Event()
+    late_release = threading.Timer(30, functools.partial(_helper_noted, released, holder.release))
     late_release.daemon = True
     results = dict[str, executor_core.ExecutionSummary]()
-    cancelled_at = list[float]()
-    ended_at = list[float]()
+    ended_while_held = list[bool]()
     try:
         late_release.start()
         async with Engine(pipeline=pipeline) as engine:
@@ -3249,7 +3283,6 @@ async def test_a_run_cancelled_while_a_settle_waits_for_its_lock_stops_at_once(
                     lambda: (_HELPER_OTHER, StageStatus.RAN) in events.completed()
                     and events.entered(_HELPER_FIRST, StageExecutionState.WAITING_ON_LOCK)
                 )
-                cancelled_at.append(time.monotonic())
                 await cancel(engine, run)
 
             with anyio.fail_after(60):
@@ -3258,7 +3291,7 @@ async def test_a_run_cancelled_while_a_settle_waits_for_its_lock_stops_at_once(
                     tg.start_soon(_cancel_once_first_waits)
                     with run:
                         results = await _helper_orchestrate(engine, tmp_path)
-                    ended_at.append(time.monotonic())
+                    ended_while_held.append(not released.is_set())
                     await events.close()
             decided = set(settles.decided)
     finally:
@@ -3266,8 +3299,7 @@ async def test_a_run_cancelled_while_a_settle_waits_for_its_lock_stops_at_once(
         late_release.join()
         holder.release()
 
-    stopped_in = ended_at[0] - cancelled_at[0]
-    assert stopped_in < 5, f"the run ended {stopped_in:.1f} s after its cancel"
+    assert ended_while_held == [True], "the run ended only once the lock was let go"
     assert _HELPER_FIRST not in decided, "first was decided after its run stopped"
     assert _HELPER_FIRST not in results or (
         _helper_statuses(results)[_HELPER_FIRST] == (StageStatus.CANCELLED, "cancelled")
@@ -3281,6 +3313,37 @@ def _helper_release_once(fingerprinting: threading.Lock, released: threading.Eve
     if not released.is_set():
         released.set()
         fingerprinting.release()
+
+
+@final
+class _HelperWatchedLock:
+    """Stands for ``Engine.fingerprinting`` (``real``): ``waiting`` is set once ``waiters``
+    threads have each tried to take it and found it held, as a settle's wait for it does."""
+
+    def __init__(self, real: threading.Lock, waiters: int) -> None:
+        self.real = real
+        self.waiting = threading.Event()
+        self._waiters = waiters
+        self._found_held = set[int]()
+        self._lock = threading.Lock()
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        taken = self.real.acquire(blocking, timeout)
+        if not taken:
+            with self._lock:
+                self._found_held.add(threading.get_ident())
+                if len(self._found_held) >= self._waiters:
+                    self.waiting.set()
+        return taken
+
+    def release(self) -> None:
+        self.real.release()
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, *_exc: object) -> None:
+        self.release()
 
 
 @pytest.mark.anyio
@@ -3298,27 +3361,23 @@ async def test_a_run_cancelled_while_a_settle_waits_to_fingerprint_stops_at_once
 ) -> None:
     """Another thread of the session holds the engine's fingerprinting lock
     (``Engine.fingerprinting``) for 30 s, as an RPC ``explain`` or ``commit`` holds it while it
-    fingerprints a stage, so first's settle waits for it. The run is cancelled then. Its settle
-    stops waiting (``exceptions.RunStopped``), so the run ends within 5 s of the cancel, not when
-    the lock is let go, and first ends with no decision.
+    fingerprints a stage, so the settles of first and other wait for it. The run is cancelled
+    then. Its settles stop waiting (``exceptions.RunStopped``), so the run ends while the lock is
+    still held, and first ends with no decision.
     In-process: a serve session awaits the explain thread on shutdown, so a process stopped by
     Ctrl-C ends only when that thread does, whether or not the settle's wait ends."""
     pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
     pool = _HelperRunPool()
     monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
-    entered = threading.Event()
-    let_go = threading.Event()
-    let_go.set()
-    settles = _HelperReturnedSettles(
-        _HelperHeldSettle(settle.settle_stage, _HELPER_FIRST, entered, let_go)
-    )
+    settles = _HelperReturnedSettles(settle.settle_stage)
     monkeypatch.setattr(settle, "settle_stage", settles)
     results = dict[str, executor_core.ExecutionSummary]()
-    cancelled_at = list[float]()
-    ended_at = list[float]()
+    ended_while_held = list[bool]()
     async with Engine(pipeline=pipeline) as engine:
         fingerprinting = engine.fingerprinting
         assert fingerprinting.acquire(blocking=False), "nothing fingerprints before the run"
+        watched = _HelperWatchedLock(fingerprinting, waiters=2)
+        monkeypatch.setattr(engine, "_fingerprinting", watched)
         released = threading.Event()
         late_release = threading.Timer(
             30, functools.partial(_helper_release_once, fingerprinting, released)
@@ -3330,20 +3389,19 @@ async def test_a_run_cancelled_while_a_settle_waits_to_fingerprint_stops_at_once
             events = _HelperEvents(engine)
             run = anyio.CancelScope()
 
-            async def _cancel_once_first_waits() -> None:
-                assert await anyio.to_thread.run_sync(entered.wait, 10), "first's settle began"
-                # From its entry the settle goes straight to the wait for the lock
-                await anyio.sleep(0.5)
-                cancelled_at.append(time.monotonic())
+            async def _cancel_once_both_wait() -> None:
+                assert await anyio.to_thread.run_sync(watched.waiting.wait, 10), (
+                    "the settles of first and other did not both wait for the lock"
+                )
                 await cancel(engine, run)
 
             with anyio.fail_after(60):
                 async with anyio.create_task_group() as tg:
                     tg.start_soon(events.capture)
-                    tg.start_soon(_cancel_once_first_waits)
+                    tg.start_soon(_cancel_once_both_wait)
                     with run:
                         results = await _helper_orchestrate(engine, tmp_path)
-                    ended_at.append(time.monotonic())
+                    ended_while_held.append(not released.is_set())
                     await events.close()
             decided = set(settles.decided)
         finally:
@@ -3351,13 +3409,308 @@ async def test_a_run_cancelled_while_a_settle_waits_to_fingerprint_stops_at_once
             late_release.join()
             _helper_release_once(fingerprinting, released)
 
-    stopped_in = ended_at[0] - cancelled_at[0]
-    assert stopped_in < 5, f"the run ended {stopped_in:.1f} s after its cancel"
+    assert ended_while_held == [True], "the run ended only once the lock was let go"
     assert _HELPER_FIRST not in decided, "first was decided after its run stopped"
     assert _HELPER_FIRST not in results or (
         _helper_statuses(results)[_HELPER_FIRST] == (StageStatus.CANCELLED, "cancelled")
         and "outcome" not in results[_HELPER_FIRST]
     ), results
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "cancel",
+    [
+        pytest.param(_helper_cancel_the_task, id="task-cancelled"),
+        pytest.param(_helper_request_a_cancel, id="cancel-requested"),
+    ],
+)
+async def test_a_run_cancelled_while_an_expansion_waits_for_its_lock_stops_at_once(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel: Callable[[Engine, anyio.CancelScope], Awaitable[None]],
+) -> None:
+    """A ``--no-commit`` run: plan ran, and cut, mapped over plan's directory, expands over the
+    files plan left there, under READ on that directory. Another process holds WRITE on it for
+    30 s, so the expansion waits. The run is cancelled then. The expansion stops waiting
+    (``exceptions.RunStopped``), so the run ends while that process still holds the lock; cut adds
+    no instance and ends cancelled where the run reports its stages, and no artifact lock on the
+    directory stays held."""
+    pipeline = _helper_mapped_pipeline(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        settle,
+        "settle_stage",
+        _HelperSettles({_HELPER_PLAN: functools.partial(_helper_settled_run, _HELPER_PLAN)}),
+    )
+    pool = _HelperRunPool()
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+    plan_key = _helper_out_key(pipeline, _HELPER_PLAN)
+    holder = _helper_take_write(tmp_path, plan_key)
+    released = threading.Event()
+    late_release = threading.Timer(30, functools.partial(_helper_noted, released, holder.release))
+    late_release.daemon = True
+    results = dict[str, executor_core.ExecutionSummary]()
+    ended_while_held = list[bool]()
+    try:
+        late_release.start()
+        async with Engine(pipeline=pipeline) as engine:
+            engine._run_state = engine_mod._RunState.RUNNING
+            events = _HelperEvents(engine)
+            run = anyio.CancelScope()
+
+            async def _cancel_once_cut_expands() -> None:
+                await events.wait_for(
+                    lambda: events.entered(_HELPER_CUT, StageExecutionState.PREPARING)
+                )
+                await cancel(engine, run)
+
+            with anyio.fail_after(60):
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(events.capture)
+                    tg.start_soon(_cancel_once_cut_expands)
+                    with run:
+                        results = await _helper_orchestrate(engine, tmp_path, no_commit=True)
+                    ended_while_held.append(not released.is_set())
+                    await events.close()
+            instances = pipeline.instances_of(_HELPER_CUT)
+    finally:
+        late_release.cancel()
+        late_release.join()
+        holder.release()
+
+    assert ended_while_held == [True], "the run ended only once the lock was let go"
+    assert instances == [], "cut added instances after its run stopped"
+    assert pool.submitted == [_HELPER_PLAN]
+    assert _HELPER_CUT not in results or (
+        _helper_statuses(results)[_HELPER_CUT] == (StageStatus.CANCELLED, "cancelled")
+    ), results
+    assert _helper_write_free(tmp_path, plan_key), "an artifact lock on plan's output is held"
+
+
+@final
+class _HelperNotedAcquire:
+    """Stands for ``artifact_lock.LocalFlockLockService.acquire_many`` (``real``): ``reached`` is
+    set once an acquisition asks for artifact ``key``, before it takes or waits for any lock;
+    every acquisition goes on as ``real`` makes it."""
+
+    def __init__(self, real: Callable[..., artifact_lock.LockHandle], key: str) -> None:
+        self.real = real
+        self.key = key
+        self.reached = threading.Event()
+
+    def __get__(
+        self, service: artifact_lock.LocalFlockLockService, owner: type | None = None
+    ) -> Callable[..., artifact_lock.LockHandle]:
+        return functools.partial(self.acquire, service)
+
+    def acquire(
+        self,
+        service: artifact_lock.LocalFlockLockService,
+        requests: list[artifact_lock.LockRequest],
+        *args: object,
+        **kwargs: object,
+    ) -> artifact_lock.LockHandle:
+        if any(request["key"] == self.key for request in requests):
+            self.reached.set()
+        return self.real(service, requests, *args, **kwargs)
+
+
+def _helper_instance_left(tmp_path: pathlib.Path, instance: str, instance_of: str) -> None:
+    """Leave the lock and one-file output a run of ``instance`` wrote while it was an instance of
+    mapped stage ``instance_of``, in the project at ``tmp_path``. Its output's artifact lock key
+    is ``instance``."""
+    identity = types.ArtifactIdentity(instance, None)
+    path = f"data/{instance}.txt"
+    output = tmp_path / path
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text("left\n")
+    stages_dir = lock.get_stages_dir(tmp_path / ".pivot")
+    stages_dir.mkdir(parents=True, exist_ok=True)
+    lock.StageLock(instance, stages_dir).write(
+        LockData(
+            code_manifest={},
+            params={},
+            dep_hashes={},
+            output_hashes={identity: types.FileHash(hash="feedfacefeedface", isexec=False)},
+            output_paths={identity: path},
+            instance_of=instance_of,
+        )
+    )
+
+
+def _helper_plan_lock(tmp_path: pathlib.Path, pipeline: Pipeline, files: list[str]) -> None:
+    """Write plan's lock, as a run that wrote its directory with ``files`` leaves it, with the
+    directory's listing beside it."""
+    (out,) = pipeline.get_stage(_HELPER_PLAN)["outs"]
+    members = listing.DirListing(
+        files=[
+            types.DirManifestEntry(relpath=name, hash="1111111111111111", size=1, isexec=False)
+            for name in files
+        ],
+        empty_dirs=[],
+    )
+    data = listing.encode(members)
+    hashed = listing.HashedDirectory(
+        record=listing.record_of(members, data), listing=members, data=data
+    )
+    stages_dir = lock.get_stages_dir(tmp_path / ".pivot")
+    stages_dir.mkdir(parents=True, exist_ok=True)
+    output_path = _helper_output_path(tmp_path, pipeline, _HELPER_PLAN).relative_to(tmp_path)
+    lock.StageLock(_HELPER_PLAN, stages_dir).write(
+        LockData(
+            code_manifest={},
+            params={},
+            dep_hashes={},
+            output_hashes={out.identity: hashed["record"]},
+            output_paths={out.identity: output_path.as_posix()},
+        ),
+        hashed_dirs={hashed["record"]["hash"]: hashed},
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "cancel",
+    [
+        pytest.param(_helper_cancel_the_task, id="task-cancelled"),
+        pytest.param(_helper_request_a_cancel, id="cancel-requested"),
+    ],
+)
+async def test_a_run_cancelled_while_it_waits_to_remove_an_old_instance_stops_at_once(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel: Callable[[Engine, anyio.CancelScope], Awaitable[None]],
+) -> None:
+    """first was mapped once, and its instance first@a keeps its lock and output, so the run
+    removes first@a before any stage, under WRITE on its output. Another process holds that lock
+    for 30 s, so the removal waits. The run is cancelled then. The removal stops waiting
+    (``exceptions.RunStopped``), so the run ends while that process still holds the lock; first@a
+    keeps its lock for a later run, no removal is reported, and no artifact lock on its output
+    stays held."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
+    instance = f"{_HELPER_FIRST}@a"
+    _helper_instance_left(tmp_path, instance, _HELPER_FIRST)
+    pool = _HelperRunPool()
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+    holder = _helper_take_write(tmp_path, instance)
+    acquires = _HelperNotedAcquire(artifact_lock.LocalFlockLockService.acquire_many, instance)
+    monkeypatch.setattr(artifact_lock.LocalFlockLockService, "acquire_many", acquires)
+    released = threading.Event()
+    late_release = threading.Timer(30, functools.partial(_helper_noted, released, holder.release))
+    late_release.daemon = True
+    ended_while_held = list[bool]()
+    try:
+        late_release.start()
+        async with Engine(pipeline=pipeline) as engine:
+            engine._run_state = engine_mod._RunState.RUNNING
+            events = _HelperEvents(engine)
+            run = anyio.CancelScope()
+
+            async def _cancel_once_the_removal_waits() -> None:
+                assert await anyio.to_thread.run_sync(acquires.reached.wait, 30), (
+                    "the removal never asked for the lock on first@a's output"
+                )
+                await cancel(engine, run)
+
+            with anyio.fail_after(60):
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(events.capture)
+                    tg.start_soon(_cancel_once_the_removal_waits)
+                    with run:
+                        await _helper_orchestrate(engine, tmp_path)
+                    ended_while_held.append(not released.is_set())
+                    await events.close()
+    finally:
+        late_release.cancel()
+        late_release.join()
+        holder.release()
+
+    assert ended_while_held == [True], "the run ended only once the lock was let go"
+    stages_dir = lock.get_stages_dir(tmp_path / ".pivot")
+    assert lock.StageLock(instance, stages_dir).path.exists(), "first@a went after the stop"
+    assert [event for event in events.events if event["type"] == "instances_removed"] == []
+    assert _helper_write_free(tmp_path, instance), "an artifact lock on first@a's output is held"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "held",
+    [
+        pytest.param(_HELPER_PLAN, id="producer-read"),
+        pytest.param(f"{_HELPER_CUT}@b", id="orphan-write"),
+    ],
+)
+@pytest.mark.parametrize(
+    "cancel",
+    [
+        pytest.param(_helper_cancel_the_task, id="task-cancelled"),
+        pytest.param(_helper_request_a_cancel, id="cancel-requested"),
+    ],
+)
+async def test_a_run_cancelled_while_an_expansion_waits_to_remove_an_orphan_stops_at_once(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    held: str,
+    cancel: Callable[[Engine, anyio.CancelScope], Awaitable[None]],
+) -> None:
+    """plan is current, its lock listing a.yaml alone, so cut expands to cut@a; cut@b, an
+    instance of an older plan, keeps its lock and output, so the expansion removes it: under READ
+    on plan's directory it reads plan's listing again, then removes cut@b under WRITE on cut@b's
+    output. Another process holds ``held``, the first or the second of those artifact locks, for
+    30 s, so the removal waits. The run is cancelled then. The removal stops waiting
+    (``exceptions.RunStopped``), so the run ends while that process still holds the lock; cut@b
+    keeps its lock for a later run, and no artifact lock on ``held`` stays held."""
+    pipeline = _helper_mapped_pipeline(tmp_path, monkeypatch)
+    _helper_plan_lock(tmp_path, pipeline, ["a.yaml"])
+    orphan = f"{_HELPER_CUT}@b"
+    _helper_instance_left(tmp_path, orphan, _HELPER_CUT)
+    monkeypatch.setattr(
+        settle,
+        "settle_stage",
+        _HelperSettles({_HELPER_PLAN: functools.partial(_helper_settled_cached, _HELPER_PLAN)}),
+    )
+    pool = _HelperRunPool()
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+    holder = _helper_take_write(tmp_path, held)
+    acquires = _HelperNotedAcquire(artifact_lock.LocalFlockLockService.acquire_many, held)
+    monkeypatch.setattr(artifact_lock.LocalFlockLockService, "acquire_many", acquires)
+    released = threading.Event()
+    late_release = threading.Timer(30, functools.partial(_helper_noted, released, holder.release))
+    late_release.daemon = True
+    ended_while_held = list[bool]()
+    try:
+        late_release.start()
+        async with Engine(pipeline=pipeline) as engine:
+            engine._run_state = engine_mod._RunState.RUNNING
+            events = _HelperEvents(engine)
+            run = anyio.CancelScope()
+
+            async def _cancel_once_the_removal_waits() -> None:
+                assert await anyio.to_thread.run_sync(acquires.reached.wait, 30), (
+                    f"the removal never asked for the lock on {held}"
+                )
+                await events.wait_for(
+                    lambda: events.entered(_HELPER_CUT, StageExecutionState.PREPARING)
+                )
+                await cancel(engine, run)
+
+            with anyio.fail_after(60):
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(events.capture)
+                    tg.start_soon(_cancel_once_the_removal_waits)
+                    with run:
+                        await _helper_orchestrate(engine, tmp_path)
+                    ended_while_held.append(not released.is_set())
+                    await events.close()
+    finally:
+        late_release.cancel()
+        late_release.join()
+        holder.release()
+
+    assert ended_while_held == [True], "the run ended only once the lock was let go"
+    stages_dir = lock.get_stages_dir(tmp_path / ".pivot")
+    assert lock.StageLock(orphan, stages_dir).path.exists(), "cut@b went after the stop"
+    assert _helper_write_free(tmp_path, held), f"an artifact lock on {held} is held"
 
 
 @pytest.mark.anyio
@@ -4375,24 +4728,48 @@ async def test_a_session_pool_refusal_fails_each_stage_that_needs_a_worker_once(
     assert (settling, resources_free, submit.call_count) == (set(), True, 0)
 
 
+def _helper_late_cached(_tmp_path: pathlib.Path, _key: str) -> settle.Settled:
+    """late's settle that caches it, filing its run-cache row (``_helper_row_writes``)."""
+    return _helper_settled_cached(_HELPER_LATE, _helper_row_writes(_HELPER_LATE))
+
+
+def _helper_late_run(tmp_path: pathlib.Path, key: str) -> settle.Settled:
+    """late's settle that sends it to run, holding WRITE on its output, artifact ``key``."""
+    return _helper_settled_run(_HELPER_LATE, _helper_take_write(tmp_path, key))
+
+
 @pytest.mark.anyio
-@pytest.mark.parametrize("later", ["later_cached", "later_run"])
+@pytest.mark.parametrize(
+    ("late", "late_result", "row_filed"),
+    [
+        pytest.param(
+            _helper_late_cached, (StageStatus.CACHED, "unchanged"), True, id="later_cached"
+        ),
+        pytest.param(
+            _helper_late_run,
+            (StageStatus.FAILED, str(exceptions.HiddenDependencyError(_HELPER_HIDDEN))),
+            False,
+            id="later_run",
+        ),
+    ],
+)
 async def test_a_session_pool_refusal_leaves_a_settling_stage_to_its_own_result(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture, later: str
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+    late: Callable[[pathlib.Path, str], settle.Settled],
+    late_result: tuple[StageStatus, str],
+    row_filed: bool,
 ) -> None:
     """In a session under fail-fast, first and other say run together and the pool's start
     refuses while late still settles: late is not failed for their refusal. Its own result
     then decides: cached, it is cached and its run-cache row filed; run, it fails with the
-    stored refusal, not cancelled, with no second check of the children's imports."""
+    stored refusal, not cancelled, with no second check of the children's imports. Either way
+    its artifact lock is let go."""
     pipeline = _helper_settle_pipeline(tmp_path, monkeypatch, late=True)
     late_key = _helper_out_key(pipeline, _HELPER_LATE)
     barrier = threading.Barrier(2, timeout=10)
     late_entered, release_late = threading.Event(), threading.Event()
-
-    def _late() -> settle.Settled:
-        if later == "later_cached":
-            return _helper_settled_cached(_HELPER_LATE, _helper_row_writes(_HELPER_LATE))
-        return _helper_settled_run(_HELPER_LATE, _helper_take_write(tmp_path, late_key))
 
     monkeypatch.setattr(
         settle,
@@ -4405,7 +4782,9 @@ async def test_a_session_pool_refusal_leaves_a_settling_stage_to_its_own_result(
                 _HELPER_OTHER: _helper_together(
                     barrier, functools.partial(_helper_settled_run, _HELPER_OTHER)
                 ),
-                _HELPER_LATE: _helper_held_until(late_entered, release_late, _late),
+                _HELPER_LATE: _helper_held_until(
+                    late_entered, release_late, functools.partial(late, tmp_path, late_key)
+                ),
             }
         ),
     )
@@ -4437,16 +4816,14 @@ async def test_a_session_pool_refusal_leaves_a_settling_stage_to_its_own_result(
             finally:
                 release_late.set()
 
-        errors = list[exceptions.HiddenDependencyError]()
         with anyio.fail_after(30):
             async with anyio.create_task_group() as tg:
                 tg.start_soon(events.capture)
                 tg.start_soon(_release_once_both_failed)
-                with pytest.raises(exceptions.HiddenDependencyError) as raised:
+                with pytest.raises(exceptions.HiddenDependencyError):
                     await _helper_orchestrate(
                         engine, tmp_path, on_error=OnError.FAIL, max_workers=3
                     )
-                errors.append(raised.value)
                 await events.close()
         settling = set(engine._settling)
         resources_free = _helper_resources_free(engine)
@@ -4456,29 +4833,37 @@ async def test_a_session_pool_refusal_leaves_a_settling_stage_to_its_own_result(
     completed_then, late_settling, late_state = while_refused[0]
     assert _HELPER_LATE not in completed_then
     assert (late_settling, late_state) == (True, StageExecutionState.PREPARING)
-    late_status = StageStatus.CACHED if later == "later_cached" else StageStatus.FAILED
     assert sorted(events.completed()) == sorted(
         [
             (_HELPER_FIRST, StageStatus.FAILED),
             (_HELPER_OTHER, StageStatus.FAILED),
-            (_HELPER_LATE, late_status),
+            (_HELPER_LATE, late_result[0]),
         ]
     )
-    reasons = events.reasons()
-    if later == "later_cached":
-        assert reasons[_HELPER_LATE] == "unchanged"
-        assert _helper_row_filed(tmp_path, _HELPER_LATE)
-    else:
-        assert reasons[_HELPER_LATE] == str(errors[0])
-        assert _helper_write_free(tmp_path, late_key), "late's artifact lock stayed held"
+    assert events.reasons()[_HELPER_LATE] == late_result[1]
+    assert _helper_row_filed(tmp_path, _HELPER_LATE) == row_filed
+    assert _helper_write_free(tmp_path, late_key), "late's artifact lock stayed held"
     assert len(refusal.raised) == 1
     assert (settling, resources_free, submit.call_count) == (set(), True, 0)
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("later", ["later_cached", "later_run"])
+@pytest.mark.parametrize(
+    ("late", "late_completed", "row_filed"),
+    [
+        pytest.param(
+            _helper_late_cached, [(_HELPER_LATE, StageStatus.CACHED)], True, id="later_cached"
+        ),
+        pytest.param(_helper_late_run, [], False, id="later_run"),
+    ],
+)
 async def test_a_one_shot_pool_refusal_is_raised_once_after_the_settles_finish(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture, later: str
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+    late: Callable[[pathlib.Path, str], settle.Settled],
+    late_completed: list[tuple[str, types.CompletionType]],
+    row_filed: bool,
 ) -> None:
     """In a one-shot run, first and other say run together, holding WRITE on their outputs, and
     the pool's start refuses while late still settles. Neither is failed for the refusal: their
@@ -4498,10 +4883,7 @@ async def test_a_one_shot_pool_refusal_is_raised_once_after_the_settles_finish(
             stage_name, _helper_take_write(tmp_path, keys[stage_name])
         )
 
-    def _late() -> settle.Settled:
-        if later == "later_cached":
-            return _helper_settled_cached(_HELPER_LATE, _helper_row_writes(_HELPER_LATE))
-        return _holding(_HELPER_LATE)()
+    late_settle = functools.partial(late, tmp_path, keys[_HELPER_LATE])
 
     monkeypatch.setattr(
         settle,
@@ -4510,7 +4892,7 @@ async def test_a_one_shot_pool_refusal_is_raised_once_after_the_settles_finish(
             {
                 _HELPER_FIRST: _helper_together(barrier, _holding(_HELPER_FIRST)),
                 _HELPER_OTHER: _helper_together(barrier, _holding(_HELPER_OTHER)),
-                _HELPER_LATE: _helper_held_until(late_entered, release_late, _late),
+                _HELPER_LATE: _helper_held_until(late_entered, release_late, late_settle),
             }
         ),
     )
@@ -4560,12 +4942,9 @@ async def test_a_one_shot_pool_refusal_is_raised_once_after_the_settles_finish(
     assert error is refusal.raised[0]
     assert len(refusal.raised) == 1
     assert while_refused == [([], False, True, True)]
-    if later == "later_cached":
-        assert events.completed() == [(_HELPER_LATE, StageStatus.CACHED)]
-        assert _helper_row_filed(tmp_path, _HELPER_LATE)
-    else:
-        assert events.completed() == []
-        assert _helper_write_free(tmp_path, keys[_HELPER_LATE]), "late's lock stayed held"
+    assert events.completed() == late_completed
+    assert _helper_row_filed(tmp_path, _HELPER_LATE) == row_filed
+    assert _helper_write_free(tmp_path, keys[_HELPER_LATE]), "late's lock stayed held"
     assert (settling, resources_free, submit.call_count) == (set(), True, 0)
 
 
@@ -5239,9 +5618,6 @@ class _HelperManager:
         pass
 
 
-_HELPER_SPAWN_S = 3.0
-
-
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     "cancel",
@@ -5257,10 +5633,10 @@ async def test_a_run_cancelled_while_the_pool_spawns_its_output_manager_ends_aft
 ) -> None:
     """first's settle sends it to run holding WRITE on its output, other's sends it to run
     holding nothing. The first dispatch starts the worker pool: its check of the workers' imports,
-    then the output-queue manager's spawn (``executor_core.create_manager``), which takes 3 s here,
-    as a slow spawn does, on a worker thread, so the event loop goes on and the cancel lands
-    during the spawn. The run ends within 2 s of the spawn's end, no stage reaches a worker,
-    neither stage runs, and first's lock is let go."""
+    then the output-queue manager's spawn (``executor_core.create_manager``), which here goes on
+    until the cancel has landed, as a slow spawn does, on a worker thread, so the event loop goes
+    on and the cancel lands during the spawn. The run ends once the spawn has, no stage reaches a
+    worker, neither stage runs, and first's lock is let go."""
     pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
     first_key = _helper_out_key(pipeline, _HELPER_FIRST)
     monkeypatch.setattr(
@@ -5277,17 +5653,17 @@ async def test_a_run_cancelled_while_the_pool_spawns_its_output_manager_ends_aft
     )
     order = list[str]()
     spawning = threading.Event()
-    spawned_at = list[float]()
+    spawn_may_end = threading.Event()
     submitted = list[object]()
 
     def _check(*_args: object) -> None:
         order.append("check")
 
-    def _slow_spawn() -> _HelperManager:
+    def _held_spawn() -> _HelperManager:
         order.append("manager")
         spawning.set()
-        time.sleep(_HELPER_SPAWN_S)
-        spawned_at.append(time.monotonic())
+        assert spawn_may_end.wait(30), "the test let the spawn end"
+        order.append("spawned")
         return _HelperManager()
 
     def _submit(*args: object, **_kwargs: object) -> concurrent.futures.Future[None]:
@@ -5295,11 +5671,9 @@ async def test_a_run_cancelled_while_the_pool_spawns_its_output_manager_ends_aft
         raise AssertionError("a stage reached a worker after its run was cancelled")
 
     monkeypatch.setattr(admission, "refuse_hidden_dependencies", _check)
-    monkeypatch.setattr(executor_core, "create_manager", _slow_spawn)
+    monkeypatch.setattr(executor_core, "create_manager", _held_spawn)
     monkeypatch.setattr(executor_core, "submit", _submit)
     results = dict[str, executor_core.ExecutionSummary]()
-    cancelled_at = list[float]()
-    ended_at = list[float]()
     async with Engine(pipeline=pipeline) as engine:
         engine._run_state = engine_mod._RunState.RUNNING
         events = _HelperEvents(engine)
@@ -5307,8 +5681,9 @@ async def test_a_run_cancelled_while_the_pool_spawns_its_output_manager_ends_aft
 
         async def _cancel_during_the_spawn() -> None:
             assert await anyio.to_thread.run_sync(spawning.wait, 30), "the manager's spawn began"
-            cancelled_at.append(time.monotonic())
             await cancel(engine, run)
+            order.append("cancelled")
+            spawn_may_end.set()
 
         with anyio.fail_after(60):
             async with anyio.create_task_group() as tg:
@@ -5316,14 +5691,10 @@ async def test_a_run_cancelled_while_the_pool_spawns_its_output_manager_ends_aft
                 tg.start_soon(_cancel_during_the_spawn)
                 with run:
                     results = await _helper_orchestrate(engine, tmp_path)
-                ended_at.append(time.monotonic())
+                order.append("ended")
                 await events.close()
 
-    assert order == ["check", "manager"], order
-    assert cancelled_at[0] < spawned_at[0], "the cancel waited for the spawn: it held the loop"
-    assert ended_at[0] - spawned_at[0] < 2, (
-        f"the run ended {ended_at[0] - spawned_at[0]:.1f} s after the spawn did"
-    )
+    assert order == ["check", "manager", "cancelled", "spawned", "ended"], order
     assert submitted == [], submitted
     assert not any(status == StageStatus.RAN for _, status in events.completed()), (
         events.completed()

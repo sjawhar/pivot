@@ -10,6 +10,7 @@ from pivot.storage import cache, listing, ownership, track
 from pivot.types import FileHashEntry, HashInfo, LockData, is_dir_hash
 
 if TYPE_CHECKING:
+    import threading
     from collections.abc import Callable, Mapping
 
     from pivot.storage import lock, state
@@ -107,6 +108,7 @@ def restore_outputs_to_hashes(
     claims: ownership.StageClaims | None = None,
     register: Callable[[], None] | None = None,
     recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
+    stop: threading.Event | None = None,
 ) -> bool: ...
 
 
@@ -126,6 +128,7 @@ def restore_outputs_to_hashes(
     claims: ownership.StageClaims | None = None,
     register: Callable[[], None] | None = None,
     recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
+    stop: threading.Event | None = None,
 ) -> OutputRestoreResult: ...
 
 
@@ -144,6 +147,7 @@ def restore_outputs_to_hashes(
     claims: ownership.StageClaims | None = None,
     register: Callable[[], None] | None = None,
     recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
+    stop: threading.Event | None = None,
 ) -> bool | OutputRestoreResult:
     """Verify outputs match their recorded records and restore cacheable mismatches. A single
     file matches by its hash and its executable bit, so a file whose bit alone differs (a hand
@@ -163,7 +167,9 @@ def restore_outputs_to_hashes(
     for a run-cache row's records, a lock's or a ``.pvt``'s words by default. Reads through
     ``listing_lock`` keep a lock's words. With ``restore`` off, ``foresee`` raises what the
     restore of each output it would restore meets before it writes, as reads tell
-    (``store.WorkspaceStore.restore_problem``): a prediction of the restore ends as it ends.
+    (``store.WorkspaceStore.restore_problem``): a prediction of the restore ends as it ends. Once
+    ``stop`` is set, a restore's wait for an output's restore lock ends with
+    ``exceptions.RunStopped``.
     """
     unavailable = list[types.ArtifactRef]()
     empty_dirs_unrecorded = list[types.ArtifactRef]()
@@ -238,6 +244,7 @@ def restore_outputs_to_hashes(
                     members=members,
                     recorded=restored,
                     claims=claims,
+                    stop=stop,
                 ):
                     outputs_restored = True
                     if file_hash_entries is not None:

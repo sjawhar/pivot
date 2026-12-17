@@ -183,9 +183,9 @@ class LocalFlockLockService:
 
         The lock directory is made and every lock file opened, made where none is, before any lock
         is taken, so a lock file that cannot be opened ends the acquisition before it waits for
-        another key's lock. An ``OSError`` there closes what was opened and is raised as
-        ``acquire_problem`` names it, the error the run's predictions foresee, else as it is; the
-        lock directory and the lock files opened before it stay, empty, for later runs. The run
+        another key's lock. Any exception there closes what was opened; an ``OSError`` is raised
+        as ``acquire_problem`` names it, the error the run's predictions foresee, else as it is;
+        the lock directory and the lock files opened before it stay, empty, for later runs. The run
         refuses where an open fails, so a process whose real and effective user differ can see
         ``acquire_problem``'s access read and the open disagree. Requests are normalized to the
         strongest mode per key (WRITE > READ) and acquired in sorted key order to avoid deadlocks.
@@ -205,10 +205,12 @@ class LocalFlockLockService:
             for key in sorted(key_to_mode):
                 fd = os.open(lock_path(self._lock_dir, key), os.O_CREAT | os.O_RDWR, 0o644)
                 fds.append((fd, key))
-        except OSError:
+        except BaseException as error:
             for fd, _key in fds:
                 os.close(fd)
-            problem = acquire_problem(self._lock_dir, requests)
+            problem = (
+                acquire_problem(self._lock_dir, requests) if isinstance(error, OSError) else None
+            )
             if problem is None:
                 raise
             raise problem from None

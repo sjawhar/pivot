@@ -305,11 +305,14 @@ class ExecutionError(PivotError):
 
 
 class RunStopped(BaseException):  # noqa: N818 - names the event, as KeyboardInterrupt does
-    """A stopped run ended a wait of a stage's settle: for the engine's fingerprinting lock, for
-    an artifact lock, for the cache's naming lock or turnstile (its registration or a row
-    restore), or for the read of the stage's remote run-cache row. It is no ``Exception``, so a
-    stage's error rule passes it as it passes cancellation: the stage ends cancelled, with no
-    decision."""
+    """A stopped run ended one of its waits: a stage's settle waiting for the engine's
+    fingerprinting lock, for an artifact lock, for the cache's naming lock or turnstile (its
+    registration or a row restore), for an output's restore lock, or for the read of the stage's
+    remote run-cache row; a template's expansion waiting for an artifact lock on its producer's
+    directory; or the removal of instances no plan holds, an expansion's or the run start's,
+    waiting for an artifact lock. It is no ``Exception``, so a stage's error rule passes it as it
+    passes cancellation: a settle's stage ends cancelled, with no decision, as an expansion's
+    template does, and a removal removes no more instances."""
 
 
 class UnsendableValueError(PivotError, pickle.PicklingError):
