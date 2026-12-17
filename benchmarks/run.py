@@ -325,8 +325,11 @@ def main(argv: list[str] | None = None) -> int:
         wrapper = work / "bin" / f"pivot-inst-{name}"
         wrapper.parent.mkdir(parents=True, exist_ok=True)
         diag = out_dir.absolute() / "diag" / name / project
+        workers = out_dir.absolute() / "diagw" / name
+        workers.mkdir(parents=True, exist_ok=True)
         wrapper.write_text(
-            f'#!/bin/sh\nPIVOT_DIAG_OUT={diag} exec {pivot.parent / "python"} {instrument} "$@"\n'
+            f"#!/bin/sh\nPIVOT_DIAG_OUT={diag} PIVOT_DIAG_WORKER={workers} exec"
+            f' {pivot.parent / "python"} {instrument} "$@"\n'
         )
         wrapper.chmod(0o755)
         wrapped.append((name, wrapper))
