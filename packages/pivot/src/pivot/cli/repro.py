@@ -176,12 +176,11 @@ def _get_explanations(  # noqa: PLR0913 - the run's options, each shown as the r
     )
 
 
-def _on_error(*, explain: bool, fail_fast: bool, keep_going: bool) -> OnError:
-    """The run's ``OnError`` (``_run_common.resolve_on_error``); under ``--explain``, which takes
-    --fail-fast with --keep-going, that of the run that fails fast."""
-    if explain:
-        return OnError.KEEP_GOING if keep_going and not fail_fast else OnError.FAIL
-    return _run_common.resolve_on_error(fail_fast, keep_going)
+def _on_error(*, fail_fast: bool, keep_going: bool) -> OnError:
+    """The run's ``OnError``: keep-going with --keep-going alone, else fail-fast. --fail-fast with
+    --keep-going is a usage error outside --explain (``_usage_errors``), and --explain takes the
+    pair as the run that fails fast."""
+    return OnError.KEEP_GOING if keep_going and not fail_fast else OnError.FAIL
 
 
 def _usage_errors(  # noqa: PLR0913 - the options that make a usage error
@@ -201,9 +200,10 @@ def _usage_errors(  # noqa: PLR0913 - the options that make a usage error
 ) -> None:
     """Raise the usage error of ``pivot repro``'s options: --allow-missing outside --dry-run and
     --explain; a remote option its mode does not take (``cli_helpers.refuse_remote_options``);
-    --fail-fast with --keep-going outside --explain (``_on_error``); --allow-missing in leave-out
-    mode, by the rule the start takes the mode by (``engine.graph.is_leave_out_mode``), where a
-    prediction would show a stage the run leaves out as one that runs."""
+    --fail-fast with --keep-going outside --explain (``_run_common.resolve_on_error``);
+    --allow-missing in leave-out mode, by the rule the start takes the mode by
+    (``engine.graph.is_leave_out_mode``), where a prediction would show a stage the run leaves out
+    as one that runs."""
     if allow_missing and not dry_run and not explain:
         raise click.UsageError("--allow-missing can only be used with --dry-run or --explain")
     cli_helpers.refuse_remote_options(
@@ -215,7 +215,9 @@ def _usage_errors(  # noqa: PLR0913 - the options that make a usage error
         dry_run=dry_run,
         explain=explain,
     )
-    on_error = _on_error(explain=explain, fail_fast=fail_fast, keep_going=keep_going)
+    if not explain:
+        _run_common.resolve_on_error(fail_fast, keep_going)
+    on_error = _on_error(fail_fast=fail_fast, keep_going=keep_going)
     if allow_missing and engine_graph.is_leave_out_mode(
         all_pipelines=all_pipelines, on_error=on_error, watching=watch
     ):
@@ -1246,7 +1248,7 @@ def repro(
         raise click.ClickException("--serve requires --watch mode")
     if debounce_from_cli and not watch:
         raise click.ClickException("--debounce requires --watch mode")
-    on_error = _on_error(explain=explain, fail_fast=fail_fast, keep_going=keep_going)
+    on_error = _on_error(fail_fast=fail_fast, keep_going=keep_going)
 
     # A pipeline with no stage runs nothing: refused in text mode, while in JSON mode the run and
     # its dry run each report that empty run
