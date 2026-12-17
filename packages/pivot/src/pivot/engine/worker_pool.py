@@ -143,7 +143,7 @@ class WorkerPool:
         self._idle_timeout_s = idle_timeout_s
         executor_core.start_one_worker(executor, self._max_workers)
         self._output_queue = typing.cast(
-            "mp.Queue[OutputMessage]", await anyio.to_thread.run_sync(self._new_output_queue)
+            "mp.Queue[OutputMessage]", self._new_output_queue()
         )
         self._shutdown_event = threading.Event()
         self._accepting = True
