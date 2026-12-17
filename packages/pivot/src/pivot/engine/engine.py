@@ -275,23 +275,14 @@ class _RunScope:
     )
     start_times: dict[str, float] = field(default_factory=dict[str, float])
     durations: dict[str, float] = field(default_factory=dict[str, float])
-    # One StateDB per state directory a result writes to
-    state_dbs: dict[pathlib.Path, state_mod.StateDB] = field(
-        default_factory=dict[pathlib.Path, state_mod.StateDB]
-    )
-    # The read-only StateDB of each state directory the settles read, opened once for the run
-    read_dbs: decision_inputs.StateDBs = field(default_factory=decision_inputs.StateDBs)
+    # The state database of each state directory the settles read and the results write,
+    # opened once for the run
+    state_dbs: decision_inputs.StateDBs = field(default_factory=decision_inputs.StateDBs)
     # Each finished stage's decided result, which the settles of the stages that read its outputs
     # take their dependency hashes from (``decided_results``)
     producers: decision_inputs.Producers | None = None
     # The output queue and shutdown event of the drain the run's pool start started, if one did
     drain: tuple[mp.Queue[OutputMessage], threading.Event] | None = None
-
-    def state_db(self, stage_state_dir: pathlib.Path) -> state_mod.StateDB:
-        """The run's StateDB of ``stage_state_dir``, opened once."""
-        if stage_state_dir not in self.state_dbs:
-            self.state_dbs[stage_state_dir] = state_mod.StateDB(stage_state_dir)
-        return self.state_dbs[stage_state_dir]
 
     def decided_results(self) -> decision_inputs.Producers:
         """The run's record of each finished stage's decided result (``producers``)."""
@@ -303,39 +294,7 @@ class _RunScope:
 
     def close(self) -> None:
         """Close every StateDB the run opened."""
-        for db in self.state_dbs.values():
-            db.close()
-        self.state_dbs.clear()
-
-
-# How often a settle waiting for ``Engine.fingerprinting`` looks at its run's stop flag
-_FINGERPRINTING_POLL_SECONDS = 0.1
-
-
-def _prepare_one_at_a_time(  # noqa: PLR0913 - the lock and the stop flag beside the stage's
-    fingerprinting: threading.Lock,
-    pipeline: registry.PipelineLike,
-    stage_info: RegistryStageInfo,
-    *,
-    overrides: parameters.ParamsOverrides,
-    project_root: pathlib.Path,
-    stop: threading.Event,
-) -> decision_inputs.Prepared:
-    """``decision_inputs.prepare``, holding ``fingerprinting`` (``Engine.fingerprinting``). A
-    wait for it ends with ``exceptions.RunStopped`` once ``stop``, the run's, is set, as a
-    settle's waits for an artifact lock and the naming lock end; a free lock is taken while it
-    is set."""
-    while not fingerprinting.acquire(timeout=_FINGERPRINTING_POLL_SECONDS):
-        if stop.is_set():
-            raise exceptions.RunStopped(
-                f"stopped while waiting to fingerprint stage {stage_info['name']}"
-            )
-    try:
-        return decision_inputs.prepare(
-            pipeline, stage_info, overrides=overrides, project_root=project_root
-        )
-    finally:
-        fingerprinting.release()
+        self.state_dbs.close()
 
 
 # The states of a stage that ``Engine.active_stages`` lists as running, and as pending
@@ -1322,7 +1281,7 @@ class Engine:
     @property
     def fingerprinting(self) -> threading.Lock:
         """The lock held by each thread that fingerprints this engine's stages beside the event
-        loop: a run's settle (``_prepare_one_at_a_time``, whose wait ends when the run stops),
+        loop: a run's settle (``decision_inputs.prepare_held``, whose wait ends when the run stops),
         the watched startup snapshot (``_fingerprint_watched_stages``), and the RPC
         ``explain``'s walk and ``commit`` (``engine.stage_queries``, ``agent_rpc``) around each
         fingerprint alone, which can run at once with a run's settles.
@@ -2409,7 +2368,7 @@ class Engine:
             await _end_the_wait_for_inputs()
             raise
         await _end_the_wait_for_inputs()
-        # The start made the state directory and its database (``start.open_state_database``)
+        # The start made the state directory and its database (``state.open_state_database``)
         default_state_dir = config.locate_state_dir()
 
         self._left_out_targets = started.left_out_targets
@@ -2467,9 +2426,8 @@ class Engine:
         stage_durations: dict[str, float] = {}
         # This run's trial pickles of the modules sent with its stages (`PickleTrials`)
         pickle_trials: executor_core.PickleTrials = {}
-        # Per-stage StateDB cache: routes deferred writes to correct database
-        state_dbs = dict[pathlib.Path, state_mod.StateDB]()
-        read_dbs = decision_inputs.StateDBs()
+        # The state database of each state directory the run's settles read and its results write
+        state_dbs = decision_inputs.StateDBs()
 
         # The lock and listing files as they stand before this run, so the run names each one
         # it writes that git ignores, whatever path wrote it (a run, a run-cache restore).
@@ -2537,7 +2495,6 @@ class Engine:
                     start_times=stage_start_times,
                     durations=stage_durations,
                     state_dbs=state_dbs,
-                    read_dbs=read_dbs,
                 )
                 self._run_scope = scope
                 run_over = anyio.Event()
@@ -2648,10 +2605,7 @@ class Engine:
                 for handle in self._held_artifact_locks.values():
                     handle.release()
                 self._held_artifact_locks.clear()
-                for db in state_dbs.values():
-                    db.close()
-                state_dbs.clear()
-                read_dbs.close()
+                state_dbs.close()
 
             self._run_scope = None
             if self._worker_pool is not None and self._worker_pool.in_run:
@@ -2963,7 +2917,7 @@ class Engine:
                 state_dir = registry.get_stage_state_dir(stage_info, scope.state_dir)
                 request = settle.SettleRequest(
                     prepare=functools.partial(
-                        _prepare_one_at_a_time,
+                        decision_inputs.prepare_held,
                         self._fingerprinting,
                         pipeline,
                         stage_info,
@@ -3045,7 +2999,7 @@ class Engine:
                         remote_unreachable=self._remote_unreachable,
                         producers=scope.decided_results(),
                         on_lock_status=self._lock_waiter(stage_name),
-                        read_dbs=scope.read_dbs,
+                        read_dbs=scope.state_dbs,
                         stop=self._settle_stop,
                     ),
                     limiter=scope.settle_limiter,
@@ -3174,7 +3128,7 @@ class Engine:
             default_state_dir=scope.state_dir,
             store_spec=request.store_spec,
         )
-        executor_core.add_sent_submodules(worker_info, stage_info, scope.pickle_trials)
+        executor_core.add_sent_submodules(worker_info, settled.code, scope.pickle_trials)
         worker_info["artifact_locks_held"] = True
         worker_info["decided"] = worker.DecidedRun(reason=decision.reason, run_key=decision.run_key)
         if settled.file_hash_entries:
@@ -3330,13 +3284,7 @@ class Engine:
             if result["status"] == StageStatus.RAN and "output_hashes" in result:
                 scope.decided_results().record(
                     stage_name,
-                    decision_inputs.Produced(
-                        {
-                            types.identity_from_key(key): hash_info
-                            for key, hash_info in result["output_hashes"].items()
-                        },
-                        None,
-                    ),
+                    decision_inputs.decided_result(None, ran=result["output_hashes"]),
                     lock.get_stages_dir(
                         registry.get_stage_state_dir(self._get_stage(stage_name), scope.state_dir)
                     ),
@@ -3374,12 +3322,12 @@ class Engine:
                 writes, project_writes = _split_project_writes(
                     writes, stage_state_dir, scope.state_dir
                 )
-                scope.state_db(stage_state_dir).apply_deferred_writes(stage_name, writes)
+                scope.state_dbs.write(stage_state_dir).apply_deferred_writes(stage_name, writes)
                 if not file_hash_entries:
                     # It held the settle's hashes: a failure after it must not save them again
                     self._unsaved_file_hashes.pop(stage_name, None)
                 if project_writes is not None:
-                    scope.state_db(scope.state_dir).apply_deferred_writes(
+                    scope.state_dbs.write(scope.state_dir).apply_deferred_writes(
                         stage_name, project_writes
                     )
             if file_hash_entries:
@@ -3431,11 +3379,12 @@ class Engine:
 
         Its upstream stages have finished, its producer among them, so the producer's directory
         holds what the producer wrote or restored, and ``decided`` its decided result
-        (``_read_map_keys``). The instances are those ``expansion.plan_instances`` plans over the
-        run's checks (``_MapRun.checks``), each added to the registry, the run's graph and its
-        schedule. The template then completes, so a template mapped over its instances can expand
-        next. A refusal (a listing that cannot be read, or a lock of the producer or a listing
-        lookup that raises ``OSError``, a file whose key cannot name a stage, a refusal of
+        (``_read_map_keys``). The instances are those ``expansion.plan_reached`` plans over the
+        run's checks (``_MapRun.checks``), each added to the registry
+        (``expansion.add_instances``, the steps each prediction's walk takes too), the run's graph
+        and its schedule. The template then completes, so a template mapped over its instances can
+        expand next. A refusal (a listing that cannot be read, or a lock of the producer or a
+        listing lookup that raises ``OSError``, a file whose key cannot name a stage, a refusal of
         ``expansion.plan_instances``, an instance whose name or output path another stage holds)
         fails the template with the reason and adds none of its instances. A read the run's stop
         ended (``exceptions.RunStopped``, ``_read_map_keys``) ends the template cancelled, with
@@ -3448,8 +3397,6 @@ class Engine:
         template = pipeline.get_template(name)
         source = template["source"]
         await self._set_stage_state(name, StageExecutionState.PREPARING)
-        reason: str | None = None
-        added = list[str]()
         read = functools.partial(_read_map_keys, source, map_run, decided, stop=self._settle_stop)
         try:
             reached = await anyio.to_thread.run_sync(
@@ -3467,21 +3414,14 @@ class Engine:
                 name, StageStatus.CANCELLED, "cancelled", results, run_id=run_id
             )
             return
-        if isinstance(reached.planned, str):
-            reason = reached.planned
-        else:
-            try:
-                # Adding instances waits for a thread reading the registry, as a run start does
-                await self._wait_for_registry_readers()
-                added = pipeline.expand_template(name, reached.planned)
-            except exceptions.PivotError as exc:
-                reason = expansion.refusal_reason(source, exc)
-        if reason is not None:
-            _logger.error("Stage %s failed: %s", name, reason)
-            self._expansion_failures[name] = reason
-            await self._emit_terminal_stage(
-                name, StageStatus.FAILED, reason, results, run_id=run_id
-            )
+        if not isinstance(reached.planned, str):
+            # Adding instances waits for a thread reading the registry, as a run start does
+            await self._wait_for_registry_readers()
+        added = expansion.add_instances(pipeline, name, reached.planned)
+        if isinstance(added, str):
+            _logger.error("Stage %s failed: %s", name, added)
+            self._expansion_failures[name] = added
+            await self._emit_terminal_stage(name, StageStatus.FAILED, added, results, run_id=run_id)
             await self._complete_template(name, failed=True, results=results, run_id=run_id)
             return
 

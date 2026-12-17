@@ -545,7 +545,7 @@ def test_settle_saves_the_hashes_its_skip_read_when_applying_the_skip_fails(
     with state.StateDB(info["state_dir"], readonly=True) as state_db:
         assert state_db.get(raw, raw.stat()) is None, "no run saved raw.txt's hash at its stat"
     refused = OSError(errno.EROFS, os.strerror(errno.EROFS))
-    mocker.patch.object(worker, "record_membership", autospec=True, side_effect=refused)
+    mocker.patch.object(settle, "record_membership", autospec=True, side_effect=refused)
     decided = _helper_decisions(mocker)
 
     settled = _helper_settle(info, worker_env)

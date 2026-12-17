@@ -2,9 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import errno
 import logging
-import os
 from typing import TYPE_CHECKING, NamedTuple
 
 from pivot import (
@@ -161,10 +159,10 @@ def plan(  # noqa: PLR0913 - the run's options
        ``naming.check_use``).
     3. The mapped targets: an instance target stands for its template, which adds that instance
        alone (``expansion.mapped_targets``). Then the state database, which the run's settles
-       read and its results write (``open_state_database``): in both modes, a database there
-       that this user cannot write refuses; with ``writes``, the open, which makes the state
-       directory and the database, and a cache in the project that has no ignore file is named
-       (``config.get_cache_dir``); without, the same open read-only.
+       read and its results write (``state.open_state_database``): in both modes, a database
+       there that this user cannot write refuses; with ``writes``, the open, which makes the
+       state directory and the database, and a cache in the project that has no ignore file is
+       named (``config.get_cache_dir``); without, the same open read-only.
     4. The tracked files (``executor.core.verify_tracked_files``, which restores with
        ``checkout_missing`` and ``writes``), a missing one tolerated in leave-out mode and in a
        run given targets, whose restore keeps stopping on a failure. A tracked path that cannot
@@ -475,7 +473,7 @@ def _mapped_targets(planning: _Planning) -> None:
     if planning.tolerate_missing:
         planning.outputs = ownership.stage_output_paths(planning.project_root, planning.all_stages)
     state_dir, _ = planning.located()
-    open_state_database(state_dir, writes=planning.writes)
+    state_mod.open_state_database(state_dir, writes=planning.writes)
     if planning.writes:
         config.get_cache_dir()
 
@@ -761,30 +759,3 @@ STEPS: tuple[Callable[[_Planning], None], ...] = (
 )
 """The steps of ``plan``, in its order, one for each step its docstring numbers: the one list
 ``plan`` and ``decision_plan`` take."""
-
-
-def open_state_database(state_dir: pathlib.Path, *, writes: bool) -> None:
-    """The start's open of the state database in ``state_dir``, which step 1 found there or
-    able to be made (``state_dir.start_refusal``): in both modes, the read that tells whether
-    this user can write a database that is there; with ``writes``, the open to write, which
-    makes the state directory (``state_dir.make_state_dir``) and the database where there are
-    none. Any other failure of the open is the run's alone.
-
-    Raises:
-        PermissionError: This user cannot write the database that is there.
-    """
-    lmdb_path = state_dir / "state.lmdb"
-    data = lmdb_path / "data.mdb"
-    if os.path.lexists(data):
-        for path in (data, lmdb_path / "lock.mdb"):
-            if os.path.lexists(path) and not os.access(path, os.W_OK):
-                raise PermissionError(
-                    errno.EACCES, "this user cannot open the state database to write", str(path)
-                )
-    if writes:
-        state_mod.StateDB(state_dir).close()
-        return
-    # The same open read-only, so a database that open refuses (damaged, a FIFO in its place)
-    # stops a prediction at this step, as it stops the run
-    with state_mod.open_readonly(state_dir, create=False):
-        pass

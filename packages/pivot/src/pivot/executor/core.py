@@ -4092,7 +4092,8 @@ def prepare_worker_info(
 ) -> worker.WorkerStageInfo:
     """Prepare stage info for pickling to worker process, from the stage's registry entry and the
     code its decision compared (``decision_inputs.stage_code``), so the worker runs the stage the
-    coordinator decided.
+    coordinator decided: what its fingerprint set, ``unsafe_fingerprint`` included, comes from
+    that code, never from the registry entry, which a later fingerprint can rewrite.
 
     Uses stage's state_dir if set, otherwise falls back to default_state_dir. The worker receives
     this process's state resolution, so it reads every state file where the coordinator does.
@@ -4119,7 +4120,7 @@ def prepare_worker_info(
         state_dir=state_dir,
         state_dir_resolution=state_dir_mod.resolution_for(project_root),
         collection_params=stage_info["collection_params"],
-        unsafe_fingerprint=stage_info["unsafe_fingerprint"],
+        unsafe_fingerprint=code.unsafe_fingerprint,
         no_fingerprint=stage_info["no_fingerprint"],
         declared_code_files=code.declared_code_files,
         loaded_sources_token=code.sources_token,
@@ -4134,17 +4135,17 @@ def prepare_worker_info(
 
 
 def add_sent_submodules(
-    info: worker.WorkerStageInfo, stage_info: RegistryStageInfo, pickle_trials: PickleTrials
+    info: worker.WorkerStageInfo,
+    code: decision_inputs.StageCode,
+    pickle_trials: PickleTrials,
 ) -> None:
     """Set `info["sent_submodules"]`, when there are any: the submodules the stage reads through
-    their packages (`read_submodules`, which its fingerprint sets), sent with the stage as
+    their packages (`code.read_submodules`, which its fingerprint set), sent with the stage as
     `_sent_submodules` decides, for the worker to bind on its package before anything of the
     stage runs. Called only for a stage about to go to a worker, so a stage its settle caches
     pays no trial pickle. `pickle_trials` is the engine run's record of the modules it tried to
     pickle (`PickleTrials`)."""
-    if (names := stage_info.get("read_submodules")) and (
-        sent := _sent_submodules(names, pickle_trials)
-    ):
+    if code.read_submodules and (sent := _sent_submodules(code.read_submodules, pickle_trials)):
         info["sent_submodules"] = sent
 
 
@@ -4168,8 +4169,8 @@ class _ModuleTrialPickler(Pickler):
 def _sent_submodules(
     names: Sequence[str], pickle_trials: PickleTrials
 ) -> tuple[_stdlib_types.ModuleType | str, ...]:
-    """The submodules of `names` (`RegistryStageInfo.read_submodules`, a package before its
-    submodules) that the coordinator sends with the stage (`worker.WorkerStageInfo.
+    """The submodules of `names` (`decision_inputs.StageCode.read_submodules`, a package before
+    its submodules) that the coordinator sends with the stage (`worker.WorkerStageInfo.
     sent_submodules`), in that order, each a module its package in this process holds bound
     (`fingerprint.bound_submodule`): `sys.modules` holds it under its name, so cloudpickle never
     pickles it as a module no process could import, and it is not one an import session took out of

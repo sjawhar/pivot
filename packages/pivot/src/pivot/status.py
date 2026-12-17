@@ -6,7 +6,6 @@ status, tracked-file, remote and import reports built on it."""
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import dataclasses
 import functools
 import logging
@@ -36,6 +35,7 @@ from pivot import (
 from pivot import state_dir as state_dir_mod
 from pivot.engine import graph as engine_graph
 from pivot.engine import start
+from pivot.executor import settle
 from pivot.remote import batch, protocol, run_cache
 from pivot.remote import config as remote_config
 from pivot.remote import sync as transfer
@@ -240,6 +240,11 @@ def template_decision(
     )
 
 
+class _Unprepared(Exception):  # noqa: N818 - a walk's branch, not an error it gives
+    """The preparation of a stage that waits on producers failed (``_Walk._prepare``): the run
+    prepares that stage only once they are current, so the walk decides it ``waits``."""
+
+
 @dataclasses.dataclass(slots=True)
 class _Walk:
     """One walk's state (``walk_plan``, ``walk_run_cache``)."""
@@ -268,10 +273,7 @@ class _Walk:
     # resolves it writes (``WalkResult.restored_locks``), kept as stages resolve
     producers: decision_inputs.Producers
     force: bool
-    allow_missing: bool
-    tracked_files: dict[str, PvtData] | None
-    tracked_trie: pygtrie.Trie[str] | None
-    restored: explain.RestoredTracked | None
+    tracked: decision_inputs.TrackedFiles
     remote: run_cache.RemoteRef | None  # None once the remote could not be reached
     result: WalkResult
     not_current: set[str]
@@ -321,10 +323,9 @@ class _Walk:
                 state_dir=state_dir,
                 project_root=self.project_root,
                 force=self.force,
-                writes=False,
             )
             explanation = step.run(
-                functools.partial(self._decide, step, info, state_dir, selected, waits_on),
+                functools.partial(self._decide, step, info, selected, waits_on),
                 functools.partial(self._failed, stage_name),
             )
             self.entries.append((state_dir, step.file_hash_entries))
@@ -358,12 +359,14 @@ class _Walk:
 
     def expand(self, name: str) -> None:
         """Expand mapped stage ``name`` as the run does when it reaches it, through the run's
-        own step (``expansion.plan_reached``) over the plan's checks, once its producer is current
-        in this walk, from the producer's lock as the walk decided it: the row's lock where a row
-        restores it, else its lock; no older lock is read. Each instance it adds is decided where
-        it stands. A mapped stage over one that is not expanded, or whose producer is not
-        current, is not expanded, with why; one the step refuses fails with the run's reason, and
-        where the state-directory check refuses, every mapped stage fails with that refusal."""
+        own steps (``expansion.plan_reached``, ``expansion.add_instances``) over the plan's
+        checks, once its producer is current in this walk, from the producer's lock as the walk
+        decided it: the row's lock where a row restores it, else its lock; no older lock is read.
+        Each instance it adds is decided where it stands. A mapped stage over one that is not
+        expanded (``expansion.upstream_reason``), or whose producer is not current
+        (``expansion.waits_reason``), is not expanded, with why; one the steps refuse fails with
+        the run's reason, and where the state-directory check refuses, every mapped stage fails
+        with that refusal."""
         mapped = self.result.mapped
         if self.refusal is not None:
             mapped["not_expanded"][name] = decision_inputs.failed_reason(self.refusal)
@@ -373,22 +376,14 @@ class _Walk:
         template = self.pipeline.get_template(name)
         source = template["source"]
         producer = source.producer
-        upstream = sorted(
-            {dep for dep in template["mapped_deps"].values() if dep is not None}
-            - set(mapped["expanded"])
-        )
-        if upstream:
-            mapped["not_expanded"][name] = expansion.UPSTREAM_NOT_EXPANDED_REASON.format(
-                upstream[0]
-            )
-            return
         decided = self.result.explanations.get(producer)
-        if decided is None or not self._current(producer):
-            mapped["not_expanded"][name] = display.compose(
-                "waits for '{producer}': {why}",
-                producer=producer,
-                why="it has not run" if decided is None else decided["reason"] or "stale",
+        why = expansion.upstream_reason(template, mapped["expanded"])
+        if why is None and (decided is None or not self._current(producer)):
+            why = expansion.waits_reason(
+                producer, expansion.NOT_RUN if decided is None else decided["reason"] or "stale"
             )
+        if why is not None:
+            mapped["not_expanded"][name] = why
             return
         lock_data = self.result.restored_locks.get(producer, self.result.locks.get(producer))
         reached = expansion.plan_reached(
@@ -398,25 +393,20 @@ class _Walk:
             checks=self.checks,
         )
         self.result.unknown.extend(reached.unknown)
-        planned = reached.planned
-        if not isinstance(planned, str):
-            try:
-                added = self.pipeline.expand_template(name, planned)
-            except exceptions.PivotError as error:
-                planned = expansion.refusal_reason(source, error)
-            else:
-                assert reached.keys is not None, "an expansion read its source's keys"
-                mapped["expanded"][name] = added
-                mapped["listed"][name] = [f"{name}@{key}" for key, _ in reached.keys]
-                infos = {instance: self.pipeline.get_stage(instance) for instance in added}
-                self.stages.update(infos)
-                engine_graph.add_stages(self.graph, infos)
-                self.stage_dag = engine_graph.get_stage_dag(self.graph)
-                for instance in added:
-                    self.decide(instance)
-                return
-        mapped["not_expanded"][name] = planned
-        mapped["refused"].add(name)
+        added = expansion.add_instances(self.pipeline, name, reached.planned)
+        if isinstance(added, str):
+            mapped["not_expanded"][name] = added
+            mapped["refused"].add(name)
+            return
+        assert reached.keys is not None, "an expansion read its source's keys"
+        mapped["expanded"][name] = added
+        mapped["listed"][name] = expansion.listed_instances(name, reached.keys)
+        infos = {instance: self.pipeline.get_stage(instance) for instance in added}
+        self.stages.update(infos)
+        engine_graph.add_stages(self.graph, infos)
+        self.stage_dag = engine_graph.get_stage_dag(self.graph)
+        for instance in added:
+            self.decide(instance)
 
     def _source_keys(
         self, source: ArtifactIdentity, lock_data: LockData | None
@@ -439,73 +429,111 @@ class _Walk:
             raise found.keys
         return found.keys
 
-    def _decide(  # noqa: PLR0913 - the stage's step and where its producers stand
+    def _decide(
         self,
         step: decision_inputs.Step,
         info: RegistryStageInfo,
-        state_dir: pathlib.Path,
         selected: set[str],
         waits_on: list[str],
     ) -> StageExplanation:
-        stage_name = info["name"]
+        """The run's settle of the stage with its writes foreseen (``settle.foresee_stage``); for
+        a stage that waits on producers, which the run settles only once they are current, its
+        step opened with no state directory made and decided on the committed locks of those
+        producers (``lock_producers``), a preparation that fails deciding it ``waits``."""
         if self.refusal is not None:
             raise self.refusal
-        # A run makes the stage's state directory and prepares the stage when it settles it, once
-        # the producers it waits on are current
+        prepare = functools.partial(self._prepare, info, waiting=bool(waits_on))
         if not waits_on:
-            step.make_state_dir()
+            decision, decided = settle.foresee_stage(
+                step,
+                prepare,
+                store=self.store,
+                producers=self.producers,
+                selected=selected,
+                resolved=self.result.resolved_listing,
+                state_dbs=self.state_dbs,
+                tracked=self.tracked,
+                lookup=self._lookup if self.remote is not None else None,
+                no_commit=self.no_commit,
+            )
+            self._record(step, decision, decided)
+            return decision.explanation
         try:
-            with self.fingerprinting or contextlib.nullcontext():
-                prepared = decision_inputs.prepare(
-                    self.pipeline, info, overrides=self.overrides, project_root=self.project_root
-                )
-        except Exception:  # noqa: BLE001 - any error preparing the stage, which the run meets later
-            if not waits_on:
-                self.result.unprepared.add(stage_name)
-                raise
-            return skip.unprepared_waits(stage_name, waits_on, force=self.force).explanation
-        deps = [ref for ref in info["deps"].values() if ref.identity.producer in selected]
-        unreadable = dict[ArtifactIdentity, str]()
-        known = self.producers.hashes(deps, unreadable, resolved=self.result.resolved_listing)
-        waiting_deps = [ref for ref in deps if ref.identity.producer in waits_on]
-        lock_hashes = self.lock_producers.hashes(waiting_deps, unreadable)
+            opened = settle.open_step(
+                step,
+                None,
+                prepare,
+                self.producers,
+                selected=selected,
+                resolved=self.result.resolved_listing,
+            )
+        except _Unprepared:
+            return skip.unprepared_waits(step.name, waits_on, force=self.force).explanation
+        stage = opened.prepared.stage
+        waiting_deps = [ref for ref in stage.deps.values() if ref.identity.producer in waits_on]
+        lock_hashes = self.lock_producers.hashes(waiting_deps, opened.unreadable)
         decided = step.decide(
-            prepared.stage,
-            functools.partial(self.state_dbs.get, state_dir),
+            stage,
+            functools.partial(self.state_dbs.read, step.state_dir),
             waits_on=waits_on,
             recovering=[name for name in waits_on if "recovery" in self.result.explanations[name]],
-            known=known,
+            known=opened.known,
             lock_known={ref.identity: lock_hashes.get(ref.identity) for ref in waiting_deps},
-            unreadable_listings=unreadable,
-            allow_missing=self.allow_missing,
-            tracked_files=self.tracked_files,
-            tracked_trie=self.tracked_trie,
-            restored=self.restored,
+            unreadable_listings=opened.unreadable,
+            tracked=self.tracked,
             remote=self._lookup if self.remote is not None else None,
-            no_commit=self.no_commit,
         )
-        stages_dir = lock.get_stages_dir(state_dir)
-        self.result.locks[stage_name] = decided.lock_data
-        if decided.lock_data is not None:
-            produced = decision_inputs.Produced(
-                decided.lock_data["output_hashes"], decided.lock_data
+        self._record(step, decided.decision, decided)
+        return decided.decision.explanation
+
+    def _prepare(self, info: RegistryStageInfo, *, waiting: bool) -> decision_inputs.Prepared:
+        """The stage ``info`` registers, prepared as the run prepares it, holding
+        ``fingerprinting`` (``decision_inputs.prepare_held``). A stage whose preparation fails is
+        kept as one (``WalkResult.unprepared``), unless it is ``waiting`` on producers: the run
+        prepares that one only once they are current (``_Unprepared``)."""
+        try:
+            return decision_inputs.prepare_held(
+                self.fingerprinting,
+                self.pipeline,
+                info,
+                overrides=self.overrides,
+                project_root=self.project_root,
             )
-            self.lock_producers.record(stage_name, produced, stages_dir)
-            self.producers.record(stage_name, produced, stages_dir)
-        decision = decided.decision
+        except Exception as error:  # noqa: BLE001 - any error preparing the stage is the stage's
+            if waiting:
+                raise _Unprepared from error
+            self.result.unprepared.add(info["name"])
+            raise
+
+    def _record(
+        self,
+        step: decision_inputs.Step,
+        decision: skip.Decision,
+        decided: decision_inputs.Decided | None,
+    ) -> None:
+        """Keep what ``step``'s stage was decided on, ``decided`` (none where it was refused
+        before its lock was read): its lock, the decided result its consumers take
+        (``decision_inputs.decided_result``), the committed lock its waiting consumers take, and
+        ``decision``'s row and remote miss."""
+        stage_name = step.name
+        stages_dir = lock.get_stages_dir(step.state_dir)
+        row = decision.row
+        if decided is not None:
+            self.result.locks[stage_name] = decided.lock_data
+            committed = decision_inputs.decided_result(decided.lock_data)
+            if committed is not None:
+                self.lock_producers.record(stage_name, committed, stages_dir)
+            produced = decision_inputs.decided_result(
+                decided.lock_data, row_lock=None if row is None else row.lock_data
+            )
+            if produced is not None:
+                self.producers.record(stage_name, produced, stages_dir)
         if decision.miss is not None:
             self.result.misses[stage_name] = decision.miss
-        if decision.row is not None:
-            row = decision.row
+        if row is not None:
             self.result.restored_locks[stage_name] = row.lock_data
-            self.producers.record(
-                stage_name,
-                decision_inputs.Produced(row.lock_data["output_hashes"], row.lock_data),
-                stages_dir,
-            )
             if row.hit is not None:
                 self.result.hits[stage_name] = row.hit
-        return decision.explanation
 
     def _lookup(
         self, stage: skip.DecisionStage, run_key: str
@@ -616,14 +644,18 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
         read_listings: explain.ReadListings = {}
         lock_producers = decision_inputs.Producers(store.cache_dir, read=read_listings)
         producers = decision_inputs.Producers(store.cache_dir, read=read_listings)
-        for name, lock_data in [*result.locks.items(), *result.restored_locks.items()]:
-            if lock_data is None or name not in inputs.stages:
+        for name in dict.fromkeys([*result.locks, *result.restored_locks]):
+            if name not in inputs.stages:
                 continue
-            produced = decision_inputs.Produced(lock_data["output_hashes"], lock_data)
             stages_dir = explain.stages_dir(inputs.stages[name], default_state_dir)
-            producers.record(name, produced, stages_dir)
-            if result.locks.get(name) is lock_data:
-                lock_producers.record(name, produced, stages_dir)
+            committed = decision_inputs.decided_result(result.locks.get(name))
+            if committed is not None:
+                lock_producers.record(name, committed, stages_dir)
+            produced = decision_inputs.decided_result(
+                result.locks.get(name), row_lock=result.restored_locks.get(name)
+            )
+            if produced is not None:
+                producers.record(name, produced, stages_dir)
         state_dbs = decision_inputs.StateDBs()
         walk = _Walk(
             pipeline=pipeline,
@@ -641,13 +673,15 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
             lock_producers=lock_producers,
             producers=producers,
             force=force,
-            allow_missing=allow_missing,
-            tracked_files=tracked_files,
-            tracked_trie=None if tracked_files is None else _tracked_trie(tracked_files),
-            restored=(
-                explain.RestoredTracked.of(inputs.restorable, inputs.linked)
-                if inputs.restorable
-                else None
+            tracked=decision_inputs.TrackedFiles(
+                allow_missing=allow_missing,
+                files=tracked_files,
+                trie=None if tracked_files is None else _tracked_trie(tracked_files),
+                restored=(
+                    explain.RestoredTracked.of(inputs.restorable, inputs.linked)
+                    if inputs.restorable
+                    else None
+                ),
             ),
             # A remote an earlier walk of this command found unreachable is read no more
             remote=None
@@ -703,13 +737,14 @@ def walk_plan(  # noqa: PLR0913 - the plan beside the run's options
 ) -> WalkResult:
     """Decide what a run of ``plan`` does to each stage of its execution order, in that order,
     without running or restoring anything: ``start.plan``'s, which each prediction of the run
-    takes, or ``start.decision_plan``'s, for the surfaces that take no refusal. Each stage is
-    decided through its step (``decision_inputs.Step``), as the run's settle decides it, with
-    the plan's params overrides, reading local rows and, with ``remote``, that remote's rows;
-    each dependency takes the hash of its producer's decided result before the disk's (its lock
-    where it skips, the row's lock where a row restores it). Each mapped stage expands where the
-    walk reaches it (``_Walk.expand``), its instances joining ``plan.graph`` as the run's graph,
-    and its instances are decided where it stands.
+    takes, or ``start.decision_plan``'s, for the surfaces that take no refusal. Each stage takes
+    the run's settle's own sequence with each of its writes foreseen (``settle.foresee_stage``),
+    with the plan's params overrides, reading local rows and, with ``remote``, that remote's rows;
+    each dependency takes the hash of its producer's decided result before the disk's
+    (``decision_inputs.decided_result``: its lock where it skips, the row's lock where a row
+    restores it). Each mapped stage expands where the walk reaches it (``_Walk.expand``), its
+    instances joining ``plan.graph`` as the run's graph, and its instances are decided where it
+    stands.
 
     One readonly database serves each state directory, opened by the first stage that reads it.
     A stage whose lock cannot be read, whose state directory cannot be made, or whose fingerprint

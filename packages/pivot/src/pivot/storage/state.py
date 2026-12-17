@@ -1511,6 +1511,33 @@ def open_readonly(
         yield state_db
 
 
+def open_state_database(state_dir: pathlib.Path, *, writes: bool) -> None:
+    """The start's open of the state database in ``state_dir``, which the start's state-directory
+    check found there or able to be made (``state_dir.start_refusal``): in both modes, the read
+    that tells whether this user can write a database that is there; with ``writes``, the open to
+    write, which makes the state directory (``state_dir.make_state_dir``) and the database where
+    there are none. Any other failure of the open is the run's alone.
+
+    Raises:
+        PermissionError: This user cannot write the database that is there.
+    """
+    lmdb_path = state_dir / "state.lmdb"
+    data = lmdb_path / "data.mdb"
+    if os.path.lexists(data):
+        for path in (data, lmdb_path / "lock.mdb"):
+            if os.path.lexists(path) and not os.access(path, os.W_OK):
+                raise PermissionError(
+                    errno.EACCES, "this user cannot open the state database to write", str(path)
+                )
+    if writes:
+        StateDB(state_dir).close()
+        return
+    # The same open read-only, so a database that open refuses (damaged, a FIFO in its place)
+    # stops a prediction at this step, as it stops the run
+    with open_readonly(state_dir, create=False):
+        pass
+
+
 def record_instance_of(
     state_dir: pathlib.Path,
     stage_name: str,

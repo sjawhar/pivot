@@ -1,12 +1,15 @@
 """The steps of a run after its start, compared fault by fault with each prediction's: the
-per-stage step (``decision_inputs.Step``), which the run's settle takes with its writes and the
-prediction walk and ``pivot commit`` take without them, the expansion step that both take for a
-mapped stage (``expansion.plan_reached``), and status's silent start (``start.decision_plan``).
+per-stage step's one sequence (``settle._Settle``), which the run's settle takes with each write
+made and the prediction walk with each foreseen (``settle.StepWrites``), the step ``pivot
+commit`` opens as they do (``settle.open_step``), the expansion steps both take for a mapped
+stage (``expansion.plan_reached``, ``expansion.add_instances``), and status's silent start
+(``start.decision_plan``).
 
-Each mode runs on a copy of its own of one project (``_helper_project``): every stage committed,
-a mapped stage expanded over a producer's directory output and its instances committed, a stage
-reading that output whole, one reading a tracked directory and an untracked one, and one whose
-lock is another input's while a local run-cache row holds its current input's outputs. The modes:
+Each mode runs on a copy of its own of one project (``_helper_project``, made once for the module
+with the modes' fault-free run, ``baseline``): every stage committed, a mapped stage expanded
+over a producer's directory output and its instances committed, a stage reading that output
+whole, one reading a tracked directory and an untracked one, and one whose lock is another
+input's while a local run-cache row holds its current input's outputs. The modes:
 
 - the run (``_helper_run_mode``): ``start.plan`` with its writes, then each stage of its order
   settled as the engine settles it (``settle.settle_stage``) and completed as the engine
@@ -48,7 +51,6 @@ import dataclasses
 import errno
 import functools
 import os
-import pathlib
 import shutil
 import threading
 from typing import TYPE_CHECKING, Annotated, Any, NamedTuple, override
@@ -56,7 +58,8 @@ from typing import TYPE_CHECKING, Annotated, Any, NamedTuple, override
 import click.testing
 import pytest
 
-from pivot import cli, compose, config, decision_inputs, exceptions, expansion, loaders, registry
+from conftest import restore_owner_access
+from pivot import cli, compose, config, decision_inputs, expansion, loaders, registry
 from pivot import state_dir as state_dir_mod
 from pivot import status as status_mod
 from pivot.engine import engine as engine_mod
@@ -69,6 +72,7 @@ from pivot.types import OnError, StageStatus
 from tests.engine import test_start_writes_agree as start_faults
 
 if TYPE_CHECKING:
+    import pathlib
     from collections.abc import Callable, Generator, Iterable
 
     from pivot import skip
@@ -320,7 +324,7 @@ def _helper_failed(
 def _helper_database_step(
     recorder: _StepRecorder, step: Callable[..., None], *args: Any, **kwargs: Any
 ) -> None:
-    """``start.open_state_database``, keeping each error it refuses with."""
+    """``state.open_state_database``, keeping each error it refuses with."""
     try:
         step(*args, **kwargs)
     except BaseException as error:
@@ -344,9 +348,9 @@ def _helper_recording(recorder: _StepRecorder) -> Generator[None]:
             functools.partial(_helper_failed, recorder, decision_inputs.failed_decision),
         )
         patch.setattr(
-            start,
+            state_mod,
             "open_state_database",
-            functools.partial(_helper_database_step, recorder, start.open_state_database),
+            functools.partial(_helper_database_step, recorder, state_mod.open_state_database),
         )
         yield
 
@@ -431,7 +435,7 @@ def _helper_complete(
     name: str,
     settled: settle.Settled,
     state_dir: pathlib.Path,
-    writers: dict[pathlib.Path, state_mod.StateDB],
+    state_dbs: decision_inputs.StateDBs,
 ) -> None:
     """Complete a stage its settle cached as the engine completes it
     (``Engine._complete_stage``): its database writes, its file hashes and its written lock."""
@@ -439,19 +443,12 @@ def _helper_complete(
     assert result is not None, "a cached stage has its result"
     writes, entries = engine_mod._deferred_writes_to_apply(result, no_commit=False)
     if writes is not None:
-        if state_dir not in writers:
-            writers[state_dir] = state_mod.StateDB(state_dir)
-        writers[state_dir].apply_deferred_writes(name, writes)
+        state_dbs.write(state_dir).apply_deferred_writes(name, writes)
     entries = [*settled.file_hash_entries, *entries]
     if entries:
         state_mod.save_file_hashes(state_dir, entries, create=False)
     if "lock_written" in result and result["lock_written"]:
         lock.record_lock_written(name, state_dir)
-
-
-def _helper_close(writers: dict[pathlib.Path, state_mod.StateDB]) -> None:
-    for db in writers.values():
-        db.close()
 
 
 def _helper_expand(
@@ -463,8 +460,8 @@ def _helper_expand(
 ) -> tuple[tuple[object, ...], list[str]]:
     """Expand mapped stage ``name`` as the engine does once its producer is cached
     (``Engine._expand_template``): the expansion step over the producer's decided result
-    (``engine._read_map_keys``), the instances added, then its orphans removed. How it ended,
-    and the instances it added."""
+    (``engine._read_map_keys``), the instances added (``expansion.add_instances``), then its
+    orphans removed. How it ended, and the instances it added."""
     template = pipeline.get_template(name)
     source = template["source"]
     reached = expansion.plan_reached(
@@ -473,12 +470,9 @@ def _helper_expand(
         keys_by_source=map_run.keys,
         checks=map_run.checks,
     )
-    if isinstance(reached.planned, str):
-        return ("refused", _helper_text(reached.planned, recorder)), []
-    try:
-        added = pipeline.expand_template(name, reached.planned)
-    except exceptions.PivotError as error:
-        return ("refused", _helper_text(expansion.refusal_reason(source, error), recorder)), []
+    added = expansion.add_instances(pipeline, name, reached.planned)
+    if isinstance(added, str):
+        return ("refused", _helper_text(added, recorder)), []
     engine_mod._remove_orphans(template, map_run.keys[source], map_run)
     map_run.all_stages.update({stage: pipeline.get_stage(stage) for stage in added})
     map_run.stage_order.extend(added)
@@ -528,8 +522,7 @@ def _helper_settle_all(
     ended = dict[str, tuple[object, ...]]()
     cached = set[str]()
     order = list(started.execution_order)
-    writers = dict[pathlib.Path, state_mod.StateDB]()
-    read_dbs = decision_inputs.StateDBs()
+    state_dbs = decision_inputs.StateDBs()
     try:
         for position, name in enumerate(order):
             if name in templates:
@@ -544,7 +537,7 @@ def _helper_settle_all(
             state_dir = registry.get_stage_state_dir(info, default_state_dir)
             request = settle.SettleRequest(
                 prepare=functools.partial(
-                    engine_mod._prepare_one_at_a_time,
+                    decision_inputs.prepare_held,
                     fingerprinting,
                     pipeline,
                     info,
@@ -567,7 +560,7 @@ def _helper_settle_all(
                     remote=None,
                     remote_unreachable=threading.Event(),
                     producers=producers,
-                    read_dbs=read_dbs,
+                    read_dbs=state_dbs,
                 )
             except Exception as error:  # noqa: BLE001 - the engine fails the stage with it
                 recorder.failures[name] = error
@@ -584,7 +577,7 @@ def _helper_settle_all(
             if settled.produced is not None:
                 producers.record(name, settled.produced, lock.get_stages_dir(state_dir))
             try:
-                recorder.region(_helper_complete, name, settled, state_dir, writers)
+                recorder.region(_helper_complete, name, settled, state_dir, state_dbs)
             except Exception as error:  # noqa: BLE001 - the engine fails the stage with it
                 recorder.failures[name] = error
                 ended[name] = ("failed", *_helper_error(error, recorder))
@@ -594,8 +587,7 @@ def _helper_settle_all(
         recorder.failures[""] = error
         return ended, _helper_error(error, recorder)
     finally:
-        read_dbs.close()
-        _helper_close(writers)
+        state_dbs.close()
     return ended, None
 
 
@@ -915,6 +907,38 @@ def _helper_fault_free(project: pathlib.Path, scratch: pathlib.Path) -> _Compare
     return compared
 
 
+class _Baseline(NamedTuple):
+    """The project the faults are made in, and the modes without a fault on copies of it."""
+
+    project: pathlib.Path
+    fault_free: _Compared
+
+
+@pytest.fixture(scope="module")
+def baseline_store(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Generator[tuple[pathlib.Path, list[_Baseline]]]:
+    """The module's directory for ``baseline``, and the one baseline made there once made."""
+    root = tmp_path_factory.mktemp("step-writes")
+    yield root, list[_Baseline]()
+    restore_owner_access(root)
+
+
+@pytest.fixture
+def baseline(baseline_store: tuple[pathlib.Path, list[_Baseline]]) -> _Baseline:
+    """``_helper_project`` and the modes without a fault (``_helper_fault_free``), made once for
+    the module, by the first test that asks for them; each test makes its faults on copies of the
+    project in a directory of its own. A test's own fixtures make it, not a module-scoped one:
+    conftest records this module's rewritten source for each test
+    (``_record_assertion_rewritten_test_source``), and before that record pivot trusts none of
+    the stages defined here, so it would reuse none."""
+    root, made = baseline_store
+    if not made:
+        project = _helper_project(root / "project")
+        made.append(_Baseline(project, _helper_fault_free(project, root)))
+    return made[0]
+
+
 # =============================================================================
 # The faults a read shows
 # =============================================================================
@@ -923,14 +947,13 @@ def _helper_fault_free(project: pathlib.Path, scratch: pathlib.Path) -> _Compare
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
 @pytest.mark.parametrize("fault", list(start_faults._FAULTS))
 def test_each_step_ends_as_the_runs_under_each_read_fault(
-    tmp_path: pathlib.Path, fault: str
+    tmp_path: pathlib.Path, baseline: _Baseline, fault: str
 ) -> None:
     """Under ``fault``, made at each path a mode reads (or, for a read-only mount, touches) in its
     steps, each stage and mapped stage the run reaches ends alike in the dry run, status and,
     for a stage that reads no stage's output, ``pivot commit``'s step (the module docstring)."""
-    project = _helper_project(tmp_path / "project")
-    fault_free = _helper_fault_free(project, tmp_path)
-    cases = _helper_cases(project, fault_free, fault)
+    project = baseline.project
+    cases = _helper_cases(project, baseline.fault_free, fault)
     departures = list[str]()
     for relative in cases:
         made = functools.partial(start_faults._helper_at, start_faults._FAULTS[fault], relative)
@@ -948,13 +971,14 @@ def test_each_step_ends_as_the_runs_under_each_read_fault(
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
-def test_a_fault_only_the_write_tells_is_the_runs_own_in_its_steps(tmp_path: pathlib.Path) -> None:
+def test_a_fault_only_the_write_tells_is_the_runs_own_in_its_steps(
+    tmp_path: pathlib.Path, baseline: _Baseline
+) -> None:
     """``ENOSPC`` and ``EIO`` at each path the run writes in its steps (an artifact lock, a
     restore's output, the lock a row restore writes, the completion's database): each is the
     run's own failure, recorded in ``own``, and the dry run and status, which make no such
     write, end as they end without it."""
-    project = _helper_project(tmp_path / "project")
-    fault_free = _helper_fault_free(project, tmp_path)
+    project, fault_free = baseline
     own = dict[tuple[str, str], _Ended]()
     for relative in sorted(fault_free.run.recorder.step_writes):
         for number in sorted(start_faults._WRITE_ONLY):
@@ -1184,14 +1208,13 @@ def _helper_silent_departures(run: _Ran, status: _Ran) -> list[str]:
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
 def test_status_starts_silently_as_the_run_starts_under_each_read_fault(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, baseline: _Baseline
 ) -> None:
     """Under each fault a read shows, made at each path status's silent start
     (``start.decision_plan``) reads, and a read-only mount at each directory it touches, status
     ends as the run's start refuses it, or each stage the run reaches ends alike
     (``_helper_silent_departures``)."""
-    project = _helper_project(tmp_path / "project")
-    _helper_fault_free(project, tmp_path)
+    project = baseline.project
     silent = _helper_silent_reads(project, tmp_path / "silent")
     cases = sorted(
         (name, relative)

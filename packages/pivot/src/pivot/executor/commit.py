@@ -7,7 +7,6 @@ stages with --no-commit or making manual edits.
 
 from __future__ import annotations
 
-import contextlib
 import functools
 import logging
 import os
@@ -29,7 +28,7 @@ from pivot import (
 )
 from pivot import fingerprint as fingerprint_mod
 from pivot import state_dir as state_dir_mod
-from pivot.engine import start as start_mod
+from pivot.executor import settle
 from pivot.storage import cache, listing, lock, naming, stage_files
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
@@ -79,7 +78,7 @@ def commit_stages(
     database writes and its fingerprints use the directory its stages' locks are in. Where a run
     refuses before any stage on that state directory, the commit refuses with the same error
     before it records any stage (``state_dir.start_refusal``), and so where this user cannot
-    write the state database there (``engine.start.open_state_database``).
+    write the state database there (``state.open_state_database``).
     """
     with state_dir_mod.entry_invocation(pipeline.resolved_state_dirs):
         return _commit_stages(
@@ -103,7 +102,7 @@ def _commit_stages(
 ) -> tuple[list[str], list[str]]:
     state_dir_mod.require_usable_state_dir(project.get_project_root())
     default_state_dir = config.locate_state_dir()
-    start_mod.open_state_database(default_state_dir, writes=True)
+    state_mod.open_state_database(default_state_dir, writes=True)
     all_stage_names = pipeline.list_stages()
 
     # Resolve target stages
@@ -130,7 +129,7 @@ def _commit_stages(
     # As the run loads it: a value one stage's params class rejects fails that stage alone
     overrides = parameters.load_params_yaml(pipeline, validate_values=False)
 
-    state_dbs = decision_inputs.StateDBs(writes=True)
+    state_dbs = decision_inputs.StateDBs()
 
     try:
         for stage_name in targets:
@@ -142,7 +141,6 @@ def _commit_stages(
                 state_dir=stage_state_dir,
                 project_root=project_root,
                 force=force,
-                writes=True,
             )
             checked = step.run(
                 functools.partial(
@@ -151,7 +149,7 @@ def _commit_stages(
                     pipeline,
                     stage_info,
                     overrides=overrides,
-                    open_db=state_dbs.get,
+                    open_db=state_dbs.write,
                     stale_only=stale_only,
                     fingerprinting=fingerprinting,
                 ),
@@ -537,7 +535,7 @@ def _commit_stages(
             # rerun mark means the outputs came from code the fingerprint does not describe: never
             # file either. A carried mark also removes any entry an earlier run filed at this key.
             deferred = DeferredWrites(clear_no_commit_record=True)
-            if reusable and not stage_info["unsafe_fingerprint"]:
+            if reusable and not checked.prepared.code.unsafe_fingerprint:
                 cached_paths = {
                     types.identity_key(out.identity)
                     for out in stage_outs
@@ -591,12 +589,14 @@ def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
     stage_info: registry.RegistryStageInfo,
     *,
     overrides: parameters.ParamsOverrides,
-    open_db: Callable[[pathlib.Path], state_mod.StateDB | None],
+    open_db: Callable[[pathlib.Path], state_mod.StateDB],
     stale_only: bool,
     fingerprinting: threading.Lock | None,
 ) -> _Checked | str | None:
-    """The stage the commit records, through its step (``decision_inputs.Step``): the reason it
-    refuses it, for a failed stage; or None for a stage it leaves as it is.
+    """The stage the commit records, through its step (``decision_inputs.Step``), opened as the
+    run's settle opens it (``settle.open_step``), its state directory made by its database's open
+    (``open_db``): the reason it refuses it, for a failed stage; or None for a stage it leaves as
+    it is.
 
     A commit of the stale stages (``stale_only``) takes each refusal from the decision
     (``skip.decide``'s cannot_run, a restart proof and an output link it cannot read included),
@@ -605,12 +605,20 @@ def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
     decision: it refuses only what it cannot record (params that do not validate, a missing or
     unreadable dependency). ``fingerprinting``, where given, is held around the stage's
     fingerprint alone (``commit_stages``)."""
-    with fingerprinting or contextlib.nullcontext():
-        prepared = decision_inputs.prepare(
-            pipeline, stage_info, overrides=overrides, project_root=step.project_root
-        )
+    opened = settle.open_step(
+        step,
+        None,
+        functools.partial(
+            decision_inputs.prepare_held,
+            fingerprinting,
+            pipeline,
+            stage_info,
+            overrides=overrides,
+            project_root=step.project_root,
+        ),
+        None,
+    )
     stage_db = open_db(step.state_dir)
-    assert stage_db is not None, "a commit opens each state database to write"
     hashed_dirs = dict[str, listing.HashedDirectory]()
     dep_hashes, missing, unreadable, _ = stage_files.hash_dependencies(
         stage_info["deps"], step.store, stage_db, hashed_dirs=hashed_dirs
@@ -618,7 +626,7 @@ def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
     run_record = stage_db.get_no_commit_record(step.name)
     if stale_only:
         decided = step.decide(
-            prepared.stage,
+            opened.prepared.stage,
             functools.partial(open_db, step.state_dir),
             known={types.identity_from_key(key): info for key, info in dep_hashes.items()},
         )
@@ -635,7 +643,7 @@ def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
             return None
     else:
         stage_lock, previous_lock = step.read_lock()
-    params = skip.effective_params(prepared.stage, force=step.force)
+    params = opened.params
     if isinstance(params, skip.Decision):
         return params.reason
     if missing:
@@ -643,7 +651,7 @@ def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
     if unreadable:
         return skip.unreadable_deps_reason(unreadable)
     return _Checked(
-        prepared,
+        opened.prepared,
         params,
         stage_db,
         stage_lock,

@@ -5,12 +5,11 @@ import dataclasses
 import inspect
 import pathlib
 import threading
-from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
+from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict, overload
 
 from pivot import exceptions, explain, loaded_source, reads, registry, run_history, skip, types
-from pivot import state_dir as state_dir_mod
 from pivot.remote import run_cache
-from pivot.storage import artifact_lock, listing, lock, stage_files, state
+from pivot.storage import listing, lock, stage_files, state
 from pivot.types import (
     ArtifactIdentity,
     FileHashEntry,
@@ -46,6 +45,12 @@ class StageCode(NamedTuple):
     """Those records, where the worker's own token is another."""
     declared_code_files: tuple[str, ...]
     """A ``@no_fingerprint`` stage's declared code files, as spelled; none for any other."""
+    unsafe_fingerprint: bool = False
+    """Whether unsafe fingerprinting let a refusal of this fingerprint pass, as
+    ``worker.WorkerStageInfo.unsafe_fingerprint`` sends it."""
+    read_submodules: tuple[str, ...] = ()
+    """The submodules the stage reads through their packages, which the coordinator sends with it
+    (``executor.core.add_sent_submodules``)."""
 
 
 def stage_code(
@@ -53,12 +58,16 @@ def stage_code(
 ) -> StageCode:
     """The fingerprint of the stage ``info`` registers, from ``pipeline`` and the loaded-source
     records of its load: the one function the run's settle, the prediction walk and
-    ``pivot commit`` take a stage's code from.
+    ``pivot commit`` take a stage's code from. What the fingerprint sets in ``info`` beside the
+    manifest (``unsafe_fingerprint``, ``read_submodules``) is read at once, so the worker gets
+    what this fingerprint set, whatever a later one sets there.
 
     Raises:
         PivotError: The stage's definition cannot be fingerprinted.
     """
     manifest = pipeline.ensure_fingerprint(info["name"])
+    unsafe = info["unsafe_fingerprint"]
+    submodules = info["read_submodules"] if "read_submodules" in info else ()
     token, sources = loaded_source.stage_records(
         manifest, info["source_evidence"].records if "source_evidence" in info else None
     )
@@ -82,7 +91,7 @@ def stage_code(
         sources_token=token,
         sources=sources,
     )
-    return StageCode(manifest, effective, token, sources, declared)
+    return StageCode(manifest, effective, token, sources, declared, unsafe, submodules)
 
 
 def used_modules(
@@ -173,6 +182,39 @@ def prepare(
     )
 
 
+_FINGERPRINTING_POLL_SECONDS = 0.1
+"""How often a step waiting for the fingerprinting lock looks at its run's stop flag."""
+
+
+def prepare_held(  # noqa: PLR0913 - the lock and the stop flag beside the stage's
+    fingerprinting: threading.Lock | None,
+    pipeline: registry.PipelineLike,
+    info: registry.RegistryStageInfo,
+    *,
+    overrides: parameters.ParamsOverrides | None,
+    project_root: pathlib.Path,
+    stop: threading.Event | None = None,
+) -> Prepared:
+    """``prepare``, holding ``fingerprinting`` where given (``engine.Engine.fingerprinting``): how
+    the run's settle, the prediction walk and ``pivot commit`` prepare a stage. With ``stop``, the
+    run's, a wait for the lock ends with ``exceptions.RunStopped`` once it is set, as a settle's
+    waits for an artifact lock and the naming lock end; a free lock is taken while it is set."""
+    if fingerprinting is None:
+        return prepare(pipeline, info, overrides=overrides, project_root=project_root)
+    if stop is None:
+        fingerprinting.acquire()
+    else:
+        while not fingerprinting.acquire(timeout=_FINGERPRINTING_POLL_SECONDS):
+            if stop.is_set():
+                raise exceptions.RunStopped(
+                    f"stopped while waiting to fingerprint stage {info['name']}"
+                )
+    try:
+        return prepare(pipeline, info, overrides=overrides, project_root=project_root)
+    finally:
+        fingerprinting.release()
+
+
 type RemoteRead = Callable[
     [skip.DecisionStage, str], tuple[run_cache.RowHit | run_cache.RowMiss | None, list[str]]
 ]
@@ -232,18 +274,18 @@ def try_skip_via_run_cache(
     store: store_mod.WorkspaceStore,
     state_db: state.StateDB | None,
     *,
-    state_dir: pathlib.Path,
+    state_dir: pathlib.Path | None = None,
     claims: ownership.StageClaims | None = None,
     restore: bool = True,
     foresee: bool = False,
     stop: threading.Event | None = None,
 ) -> RunCacheSkipResult | None:
     """Restore all cached outputs from the run-cache row ``entry``: the local one
-    (``run_cache_row``) or one read from the remote (``executor.settle``). With ``restore``
-    False, only check that every output can be restored, writing nothing to the workspace or
-    cache (``stage_files.restore_outputs_to_hashes``), and with ``foresee`` raise what the
-    restore meets before it writes, as reads tell. Once ``stop`` is set, a wait for an output's
-    restore lock ends with ``exceptions.RunStopped``.
+    (``run_cache_row``) or one read from the remote (``executor.settle``), with ``state_dir``
+    the restore's (``stage_files.restore_outputs_to_hashes``). With ``restore`` False, only check
+    that every output can be restored, writing nothing to the workspace or cache, and with
+    ``foresee`` raise what the restore meets before it writes, as reads tell. Once ``stop`` is
+    set, a wait for an output's restore lock ends with ``exceptions.RunStopped``.
 
     No lock records the entry's outputs until one is written (never, under ``--no-commit``), so
     each restore records the ``*.pvt`` members it writes as the stage's (``claims``) first. An
@@ -614,6 +656,38 @@ class Producers:
         return hashes
 
 
+@overload
+def decided_result(
+    lock_data: LockData | None, *, row_lock: LockData | None = None, ran: Mapping[str, HashInfo]
+) -> Produced: ...
+
+
+@overload
+def decided_result(
+    lock_data: LockData | None, *, row_lock: LockData | None = None, ran: None = None
+) -> Produced | None: ...
+
+
+def decided_result(
+    lock_data: LockData | None,
+    *,
+    row_lock: LockData | None = None,
+    ran: Mapping[str, HashInfo] | None = None,
+) -> Produced | None:
+    """The decided result a stage gives the stages that read its outputs (``Producers.record``):
+    the one rule the run's settle, the run's completion of a stage a worker ran and the
+    prediction walk follow. Where it ran, its result's output hashes (``ran``, by output key),
+    beside no lock, as its worker wrote that lock in its own process; else, where a run-cache row
+    resolves it, the lock that row's restore writes (``row_lock``); else its lock
+    (``lock_data``), where it skips or is restored. None where it has none of them."""
+    if ran is not None:
+        return Produced(
+            {types.identity_from_key(key): hash_info for key, hash_info in ran.items()}, None
+        )
+    given = lock_data if row_lock is None else row_lock
+    return None if given is None else Produced(given["output_hashes"], given)
+
+
 class Decided(NamedTuple):
     """One decision of a stage, with the lock and the state database it was made on."""
 
@@ -677,48 +751,70 @@ def failed_result(decision: skip.Decision) -> StageResult:
 
 
 class StateDBs:
-    """The state database of each state directory a run's settles, a walk's steps or a commit
-    read, opened once and shared, each reading in transactions of its own: read-only, where a
-    directory with no database yet is opened by the first step that finds one there, or, for a
-    commit (``writes``), opened to write, made where there is none."""
+    """The state database of each state directory a run, a prediction walk or a commit reads or
+    writes, each opened once and shared: read-only (``read``), each reader in transactions of its
+    own, where a directory with no database yet is opened by the first reader that finds one
+    there; and to write (``write``), made where there is none."""
 
-    def __init__(self, *, writes: bool = False) -> None:
-        self._writes: bool = writes
+    def __init__(self) -> None:
         self._lock: threading.Lock = threading.Lock()
         self._opened: contextlib.ExitStack = contextlib.ExitStack()
-        self._dbs: dict[pathlib.Path, state.StateDB] = {}
+        self._read: dict[pathlib.Path, state.StateDB] = {}
+        self._written: dict[pathlib.Path, state.StateDB] = {}
 
-    def get(self, state_dir: pathlib.Path) -> state.StateDB | None:
-        """``state_dir``'s database; None, read-only, where there is none to read."""
+    def read(self, state_dir: pathlib.Path) -> state.StateDB | None:
+        """``state_dir``'s database to read, from any thread; None where there is none to read."""
         with self._lock:
-            if state_dir not in self._dbs:
-                db = self._opened.enter_context(
-                    state.StateDB(state_dir)
-                    if self._writes
-                    else state.open_readonly(state_dir, create=False)
-                )
+            if state_dir not in self._read:
+                db = self._opened.enter_context(state.open_readonly(state_dir, create=False))
                 if db is None:
                     return None
-                self._dbs[state_dir] = db
-            return self._dbs[state_dir]
+                self._read[state_dir] = db
+            return self._read[state_dir]
+
+    def write(self, state_dir: pathlib.Path) -> state.StateDB:
+        """``state_dir``'s database to write, made where there is none. Only one thread writes
+        (the run's event loop, the commit's own), so it takes no lock."""
+        db = self._written.get(state_dir)
+        if db is None:
+            db = self._written[state_dir] = state.StateDB(state_dir)
+        return db
 
     def close(self) -> None:
-        """Close every database this opened; every step that read one has ended."""
+        """Close every database this opened; every reader and writer of one has ended."""
         with self._lock:
-            self._dbs.clear()
+            self._read.clear()
             self._opened.close()
+        for db in self._written.values():
+            db.close()
+        self._written.clear()
+
+
+class TrackedFiles(NamedTuple):
+    """How a prediction's decisions count tracked files (``Observer``): with ``allow_missing``,
+    each of ``files`` as present with its ``.pvt``'s hash; ``trie``, their paths; ``restored``,
+    the missing ones a ``--checkout-missing`` restore brings back (``status.walk_plan``)."""
+
+    allow_missing: bool
+    files: dict[str, track.PvtData] | None
+    trie: pygtrie.Trie[str] | None
+    restored: explain.RestoredTracked | None
+
+
+UNTRACKED = TrackedFiles(allow_missing=False, files=None, trie=None, restored=None)
+"""What the run's settle and ``pivot commit`` decide with: the disk alone."""
 
 
 class Step:
     """One stage's step, which the run's settle, the prediction walk and ``pivot commit`` share:
-    it makes the stage's state directory or tells why it cannot be made (``make_state_dir``),
-    prepares the stage (``prepare``), reads its lock, builds the observer and decides it
-    (``decide``), and names any error inside it the stage's (``run``). Only what the caller does
-    with a decision differs. A step without writes (a prediction) meets, as reads tell, the
-    errors the run's settle meets at its writes around the decision (``decide``).
+    it is opened (``executor.settle.open_step``: its state directory, the stage prepared under the
+    fingerprinting lock, its producers' hashes and its params), reads the stage's lock, builds
+    the observer and decides the stage (``decide``), and names any error inside it the stage's
+    (``run``). The writes around a decision are those of the settle's one sequence
+    (``executor.settle.StepWrites``), which the run makes and a prediction foresees.
     The worker still hashes the disk for its lock, which must record the bytes the stage read."""
 
-    def __init__(  # noqa: PLR0913 - where the stage's step reads beside how it decides
+    def __init__(
         self,
         name: str,
         *,
@@ -726,16 +822,12 @@ class Step:
         state_dir: pathlib.Path,
         project_root: pathlib.Path,
         force: bool,
-        writes: bool,
     ) -> None:
         self.name: str = name
         self.store: store_mod.WorkspaceStore = store
         self.state_dir: pathlib.Path = state_dir
         self.project_root: pathlib.Path = project_root
         self.force: bool = force
-        self.writes: bool = writes
-        """Whether the step writes: the run's settle and ``pivot commit`` do; a prediction does
-        not, and foresees the errors of the settle's writes instead (``decide``)."""
         self.decision: skip.Decision | None = None
         """The decision the step made last, None before one returns."""
         self.file_hash_entries: list[FileHashEntry] = []
@@ -761,87 +853,6 @@ class Step:
         stage_lock = lock.StageLock(self.name, lock.get_stages_dir(self.state_dir))
         return stage_lock, stage_lock.read(cache_dir=self.store.cache_dir)
 
-    def make_state_dir(self) -> None:
-        """Make the stage's state directory, where its lock and records go
-        (``state_dir.make_state_dir``); without ``writes``, raise the error making it meets, as
-        reads tell (``state_dir.make_problem``)."""
-        if self.writes:
-            state_dir_mod.make_state_dir(self.state_dir)
-        elif (problem := state_dir_mod.make_problem(self.state_dir)) is not None:
-            raise problem
-
-    def _foresee_locks(self, stage: skip.DecisionStage) -> None:
-        """Raise what taking the artifact locks the run's settle takes before it decides meets
-        (READ on the stage's dependencies and outputs, in ``state_dir``'s ``locks``): the check
-        that names the settle's acquisition error (``artifact_lock.acquire_problem``); none where
-        the settle refuses the params first (``skip.effective_params``), taking no lock."""
-        if isinstance(skip.effective_params(stage, force=self.force), skip.Decision):
-            return
-        requests = artifact_lock.expand_lock_requests(
-            stage.deps, stage.outs, self.project_root, outs_mode=artifact_lock.LockMode.READ
-        )
-        problem = artifact_lock.acquire_problem(self.state_dir / "locks", requests)
-        if problem is not None:
-            raise problem
-
-    def _foresee_apply(  # noqa: PLR0913 - the decision beside the lock and database it read
-        self,
-        stage: skip.DecisionStage,
-        decision: skip.Decision,
-        lock_data: LockData | None,
-        stage_lock: lock.StageLock,
-        state_db: state.StateDB | None,
-        *,
-        no_commit: bool,
-    ) -> None:
-        """Raise what the run's settle meets applying ``decision`` before it writes, as reads
-        tell: the restore of the outputs a matching lock records, or of a run-cache row's outputs
-        (a remote row's objects reach the cache only in the run), then, committing, the write of
-        the lock the row restores (``lock.StageLock.write_problem``), each with the stage's
-        claims as the settle reads them (``stage_files.stage_claims``). It comes after the
-        decision, as the run's apply does."""
-        if decision.outcome not in ("restore", "run_cache"):
-            return
-        claims = stage_files.stage_claims(
-            self.store,
-            stage.outs,
-            lock_data,
-            None if state_db is None else state_db.get_no_commit_record(stage.name),
-            self.project_root,
-            stage_lock=stage_lock,
-        )
-        if decision.outcome == "restore":
-            assert lock_data is not None, "a restore decision has a lock"
-            stage_files.restore_outputs_to_hashes(
-                self.store,
-                decision.to_restore,
-                lock_data["output_hashes"],
-                state_db,
-                listing_lock=None if "older_format" in lock_data else stage_lock,
-                restore=False,
-                foresee=True,
-                claims=claims,
-            )
-            return
-        row = decision.row
-        assert row is not None, "a run-cache decision has its row"
-        restored = try_skip_via_run_cache(
-            row.entry,
-            stage.outs,
-            self.store,
-            state_db,
-            state_dir=self.state_dir,
-            claims=claims,
-            restore=False,
-            foresee=True,
-        )
-        # A prediction downloads no remote row's objects, which the run restores once it has
-        if no_commit or (restored is None and row.source == "local"):
-            return
-        problem = stage_lock.write_problem()
-        if problem is not None:
-            raise problem
-
     def decide(  # noqa: PLR0913 - the observer's sources beside the decision's own inputs
         self,
         stage: skip.DecisionStage,
@@ -852,33 +863,19 @@ class Step:
         known: Mapping[ArtifactIdentity, HashInfo] | None = None,
         lock_known: Mapping[ArtifactIdentity, HashInfo | None] | None = None,
         unreadable_listings: Mapping[ArtifactIdentity, str] | None = None,
-        allow_missing: bool = False,
-        tracked_files: dict[str, track.PvtData] | None = None,
-        tracked_trie: pygtrie.Trie[str] | None = None,
-        restored: explain.RestoredTracked | None = None,
+        tracked: TrackedFiles = UNTRACKED,
         remote: RemoteRead | None = None,
-        no_commit: bool = False,
     ) -> Decided:
-        """Open the stage's state database (``open_db``, after the artifact locks, as the settle
-        opens it once it holds them), read the stage's lock (``read_lock``), observe the
-        workspace through that database and decide the stage on them (``skip.decide``),
-        dependencies taking ``known``'s hashes before the disk's. A stage that waits on
-        producers decides with no lock where its lock cannot be read: a run reads that lock when
-        it settles the stage, once those producers are current; ``recovering`` names those of
-        them that come up to date without running (``skip.decide``). The step keeps None as its
-        decision first and the decision once it returns.
-
-        Without writes, the step takes the run's settle's path with its writes off: before the
-        lock it meets what the settle's artifact locks meet (``_foresee_locks``), and after the
-        decision what its apply meets before writing (``_foresee_apply``; ``no_commit``, the
-        run's ``--no-commit``, writes no lock), each as reads tell, so an error there is the
-        stage's as the settle's is."""
+        """Open the stage's state database (``open_db``, after the settle's artifact locks, as the
+        settle opens it once it holds them), read the stage's lock (``read_lock``), observe the
+        workspace through that database, tracked files as ``tracked`` counts them, and decide the
+        stage on them (``skip.decide``), dependencies taking ``known``'s hashes before the
+        disk's. A stage that waits on producers decides with no lock where its lock cannot be
+        read: a run reads that lock when it settles the stage, once those producers are current;
+        ``recovering`` names those of them that come up to date without running
+        (``skip.decide``). The step keeps None as its decision first and the decision once it
+        returns."""
         self.tell(None)
-        # The run settles a stage that waits on producers only once they are current, so its
-        # prediction meets none of that settle's writes yet
-        foresees = not self.writes and not waits_on
-        if foresees:
-            self._foresee_locks(stage)
         state_db = open_db()
         try:
             stage_lock, lock_data = self.read_lock()
@@ -896,12 +893,12 @@ class Step:
             project_root=self.project_root,
             known=known,
             lock_known=lock_known,
-            allow_missing=allow_missing,
-            tracked_files=tracked_files,
-            tracked_trie=tracked_trie,
+            allow_missing=tracked.allow_missing,
+            tracked_files=tracked.files,
+            tracked_trie=tracked.trie,
             file_hash_entries=entries,
             unreadable_listings=unreadable_listings,
-            restored=restored,
+            restored=tracked.restored,
             remote=remote,
             hashed_dirs=hashed_dirs,
         )
@@ -917,8 +914,4 @@ class Step:
         finally:
             self.file_hash_entries.extend(entries)
         self.tell(decision)
-        if foresees:
-            self._foresee_apply(
-                stage, decision, lock_data, stage_lock, state_db, no_commit=no_commit
-            )
         return Decided(decision, lock_data, stage_lock, entries, hashed_dirs, state_db)

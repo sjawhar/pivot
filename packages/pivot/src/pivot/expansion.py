@@ -147,7 +147,8 @@ def plan_reached(
     and its listing, or from the workspace under ``--no-commit``, once for a source
     (``keys_by_source``), then the instances ``plan_instances`` plans over ``checks``. A read that
     raises ``OSError`` or a ``PivotError`` fails the template with its reason
-    (``lookup_refusal_reason``, ``refusal_reason``)."""
+    (``lookup_refusal_reason``, ``refusal_reason``). The instances are added next
+    (``add_instances``)."""
     source = template["source"]
     keys = keys_by_source.get(source)
     if keys is None:
@@ -164,6 +165,29 @@ def plan_reached(
         {target for key, targets in wanted.items() if key not in present for target in targets}
     )
     return Reached(plan_instances(template, keys, checks), keys, unknown)
+
+
+def add_instances(
+    pipeline: registry.PipelineLike, name: str, planned: list[tuple[str, str]] | str
+) -> list[str] | str:
+    """The instances of template ``name`` added to ``pipeline`` for the (key, file key) of each of
+    ``planned`` (``registry.StageRegistry.expand``, all or none), or why the template fails, in
+    the words a run gives: ``planned`` itself where it is a refusal (``plan_reached``), else the
+    addition's refusal of an instance whose name or output path another stage holds
+    (``refusal_reason``). The one addition the run's engine, each walk of a prediction and
+    ``expand_current`` make."""
+    if isinstance(planned, str):
+        return planned
+    try:
+        return pipeline.expand_template(name, planned)
+    except exceptions.PivotError as error:
+        return refusal_reason(pipeline.get_template(name)["source"], error)
+
+
+def listed_instances(name: str, keys: list[tuple[str, str]]) -> list[str]:
+    """The instance of template ``name`` of each of ``keys``, the (key, file key) of each file of
+    its source (``Expansion["listed"]``)."""
+    return [f"{name}@{key}" for key, _ in keys]
 
 
 def single_stage_refusal(
@@ -238,8 +262,8 @@ def plan_instances(
     """The (key, file key) of each instance a run adds for ``template``, of the (key, file key)
     ``keys`` of each file of its source, or why the run fails the template, in the words the run
     gives. The one owner of what a run checks before it adds a template's instances: the run
-    (``engine``) calls it for each template it expands, and its dry run passes the same
-    ``checks`` to ``expand_current``, which calls it, so both fail the same templates.
+    (``engine``) and each walk of its predictions (``status.walk_plan``) call it through
+    ``plan_reached`` with the same ``checks``, so both fail the same templates.
 
     When the run's targets name instances of ``template`` (``checks.wanted``), only their keys
     are kept, and a named key no file has fails the template, as `pivot status` refuses the
@@ -474,7 +498,28 @@ def read_keys(
 
 UPSTREAM_NOT_EXPANDED_REASON = "mapped over the instances of '{}', which is not expanded"
 """Why a template mapped over the instances of another template, which ``format`` names, is not
-expanded: that one is not (``expand_current``)."""
+expanded: that one is not (``upstream_reason``)."""
+
+NOT_RUN = "it has not run"
+"""Why a producer the walk has not decided is not current (``waits_reason``)."""
+
+
+def upstream_reason(template: registry.MapTemplate, expanded: Collection[str]) -> str | None:
+    """Why ``template`` is not expanded while a template it is mapped over is not, of
+    ``expanded`` (the first in name order, ``UPSTREAM_NOT_EXPANDED_REASON``); None where each is.
+    The first gate of an expansion, before its producer's (``waits_reason``), in the prediction
+    walk and in ``expand_current``; the run's schedule holds such a template until those finish."""
+    upstream = sorted(
+        {dep for dep in template["mapped_deps"].values() if dep is not None} - set(expanded)
+    )
+    return None if not upstream else UPSTREAM_NOT_EXPANDED_REASON.format(upstream[0])
+
+
+def waits_reason(producer: str, why: str) -> str:
+    """Why a template is not expanded while its source's ``producer`` is not current, ``why``
+    saying why that one is not (its reason, ``NOT_RUN`` for one not decided): the second gate of
+    an expansion (``upstream_reason``)."""
+    return display.compose("waits for '{producer}': {why}", producer=producer, why=why)
 
 
 def expand_current(
@@ -521,21 +566,17 @@ def expand_current(
         template = pipeline.get_template(name)
         source = template["source"]
         producer = source.producer
-        upstream = sorted(
-            {dep for dep in template["mapped_deps"].values() if dep is not None}
-            - set(result["expanded"])
-        )
-        if upstream:
-            result["not_expanded"][name] = UPSTREAM_NOT_EXPANDED_REASON.format(upstream[0])
+        why = upstream_reason(template, result["expanded"])
+        if why is not None:
+            result["not_expanded"][name] = why
             continue
         if unfingerprinted is not None and producer in unfingerprinted:
             result["not_expanded"][name] = unfingerprinted[producer]
             result["refused"].add(name)
             continue
         if producer not in locks:
-            why = waiting[producer] if producer in waiting else "it has not run"
-            result["not_expanded"][name] = display.compose(
-                "waits for '{producer}': {why}", producer=producer, why=why
+            result["not_expanded"][name] = waits_reason(
+                producer, waiting[producer] if producer in waiting else NOT_RUN
             )
             continue
         read = read_by_source.get(source)
@@ -567,14 +608,13 @@ def expand_current(
             result["not_expanded"][name] = refusal_reason(source, keys)
             result["refused"].add(name)
             continue
-        try:
-            result["expanded"][name] = pipeline.expand_template(name, keys)
-            result["listed"][name] = [f"{name}@{key}" for key, _ in keys]
+        added = add_instances(pipeline, name, keys)
+        if isinstance(added, str):
+            result["not_expanded"][name] = added
+            result["refused"].add(name)
             continue
-        except exceptions.PivotError as e:
-            reason = refusal_reason(source, e)
-        result["not_expanded"][name] = reason
-        result["refused"].add(name)
+        result["expanded"][name] = added
+        result["listed"][name] = listed_instances(name, keys)
     return _in_order(result, pipeline.list_templates())
 
 
@@ -867,8 +907,8 @@ def recorded_instance_of(
     another stage of the name left: nothing proves the files an instance's, so they stay as a
     removed stage's, and ``pivot status`` reports its lock and listings. A committed run removes
     the stage's records, and a committed run that skips the stage writes the membership it gives
-    the lock into each record (``worker.record_membership``); a record can still be older than
-    the lock, so neither decides alone.
+    the lock into each record (``executor.settle.record_membership``); a record can still be older
+    than the lock, so neither decides alone.
 
     ``lock_elsewhere``, a lock read from the project's other stages directory during a
     ``core.state_dir`` move (``lock.StageLock.read_elsewhere``), is not evidence for

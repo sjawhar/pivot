@@ -1134,9 +1134,10 @@ def _helper_sent_submodules(
     (`WorkerStageInfo.sent_submodules`, None for nothing) in the engine run whose trial pickles
     `pickle_trials` records, as it sends the stage to a worker (`add_sent_submodules`)."""
     stage_info = pipeline.get_stage("p/use")
+    code = decision_inputs.stage_code(pipeline, stage_info, root)
     info = executor_core.prepare_worker_info(
         stage_info,
-        decision_inputs.stage_code(pipeline, stage_info, root),
+        code,
         overrides={},
         run_id="run",
         force=False,
@@ -1151,7 +1152,7 @@ def _helper_sent_submodules(
             checkout_modes=[],
         ),
     )
-    executor_core.add_sent_submodules(info, pipeline.get_stage("p/use"), pickle_trials)
+    executor_core.add_sent_submodules(info, code, pickle_trials)
     return info.get("sent_submodules")
 
 

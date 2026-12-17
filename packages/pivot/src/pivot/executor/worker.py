@@ -1711,37 +1711,6 @@ def effective_source_fingerprint(
     )
 
 
-def record_membership(
-    stage_lock: lock.StageLock,
-    lock_data: LockData,
-    state_dir: pathlib.Path,
-    instance_of: str | None,
-    *,
-    reader: state.StateDB | None,
-) -> None:
-    """Record the membership the pipeline gives a stage now, as a committed run skips it on
-    ``lock_data``, its lock as read under the artifact locks the skip holds: ``instance_of``, the
-    mapped stage of an instance (``Pipeline.map``), or None for every other stage, such as a
-    variant that skips on the lock an instance of its name left. Its lock
-    (``lock.StageLock.record_instance_of``) and each of its `nocommit:` records in ``state_dir``
-    and the project's other state directory (``state.record_instance_of``) get it where they
-    record another; nothing else in either changes, and no run-cache row is
-    written. So a record an earlier run left agrees with the lock again, as the rule that every
-    recorded membership must agree expects (``expansion.recorded_instance_of``).
-
-    A stage whose name holds no ``@`` is neither an instance nor a stage of an instance's name,
-    so no lock or record of it can hold the field: it is left alone, and a run of such stages
-    reads nothing and opens no database for them.
-
-    The coordinator's settle (``executor.settle``) calls it as it skips or restores a stage on its
-    lock, under the artifact locks it decided under, and never for a run that commits nothing, a
-    dry run or a command that only reads (``status``, ``verify``, ``--explain``)."""
-    if "@" not in stage_lock.stage_name:
-        return
-    stage_lock.record_instance_of(lock_data, instance_of)
-    state.record_instance_of(state_dir, stage_lock.stage_name, instance_of, reader=reader)
-
-
 def no_commit_run(
     stage_outs: list[types.ArtifactRef],
     store: store_mod.WorkspaceStore,

@@ -1018,7 +1018,7 @@ def _get_state_db() -> "StateDB | None":
     or the caches flush (graceful degradation). A directory with no database yet is a miss
     and is looked at again by the next lookup: opening a StateDB makes the directory and the
     database, a write a read-only command, such as a prediction of a run, must not make, and
-    a run makes them at its start (``engine.start.open_state_database``).
+    a run makes them at its start (``storage.state.open_state_database``).
 
     Not thread-safe: nothing guards this state, and two threads of one process can fingerprint at
     once (see the comment on `_hash_function_ast_cache`). Workers use separate memory spaces.

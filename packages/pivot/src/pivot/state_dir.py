@@ -464,7 +464,7 @@ def start_refusal(root: pathlib.Path) -> exceptions.ConfigError | OSError | None
     ``StateDirTargetError``, which names ``core.state_dir`` and why; else with that problem.
     None where a database is there, or can be made, as in a directory that lost its write
     permission but keeps a database: whether this user can write a database that is there is
-    the start's state-database step's (``engine.start.open_state_database``). Where
+    the start's state-database step's (``storage.state.open_state_database``). Where
     ``.pivot/config.yaml`` cannot be opened or read, the run fails on it before any stage, so
     this refuses with that error (``exceptions.ConfigReadError``); a config that is read but
     holds a value that cannot be used gives None, and fails each command where it reads it.
