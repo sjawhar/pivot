@@ -143,29 +143,15 @@ def _get_explanations(  # noqa: PLR0913 - the run's options, each shown as the r
     the run before any stage, before anything is read or shown, exactly when and as the run
     raises it; under ``watching`` (``--watch``), the start of the session's first run. A ``--tui``
     run's check before its start comes first (``cli_helpers.refuse_as_the_tui_starts``).
-    ``allow_missing``, which only a prediction takes, skips the start's checks of the tracked
-    files and the missing inputs. In leave-out mode (``repro --all --keep-going`` outside a
-    session) the start leaves out each stage with a missing input and each target whose stage it
-    leaves out, as that run does. With ``remote`` (``--remote-run-cache``), the walk reads its
-    rows too.
-
-    Raises:
-        click.UsageError: ``allow_missing`` in leave-out mode, which would show a stage the run
-            leaves out as one that runs: before the start, as any usage error comes before the
-            run's refusals, by the rule the start takes the mode by
-            (``engine.graph.is_leave_out_mode``).
+    ``allow_missing``, which only a prediction takes, and never in leave-out mode
+    (``_usage_errors``), skips the start's checks of the tracked files and the missing inputs. In
+    leave-out mode (``repro --all --keep-going`` outside a session) the start leaves out each
+    stage with a missing input and each target whose stage it leaves out, as that run does. With
+    ``remote`` (``--remote-run-cache``), the walk reads its rows too.
     """
     from pivot.cli import status as status_cli
-    from pivot.engine import graph as engine_graph
 
     all_pipelines = cli_decorators.get_all_pipelines_from_context()
-    if allow_missing and engine_graph.is_leave_out_mode(
-        all_pipelines=all_pipelines, on_error=on_error, watching=watching
-    ):
-        raise click.UsageError(
-            "--allow-missing cannot be used with --all --keep-going, which leaves out each stage "
-            + "with a missing input"
-        )
     cli_helpers.refuse_as_the_tui_starts(tui=tui)
     started = cli_helpers.predicted_start(
         stages_list,
@@ -190,114 +176,53 @@ def _get_explanations(  # noqa: PLR0913 - the run's options, each shown as the r
     )
 
 
-def _output_explain(  # noqa: PLR0913 - the run's options, each shown as the run takes it
-    stages_list: list[str] | None,
-    force: bool = False,
-    allow_missing: bool = False,
-    no_commit: bool = False,
-    allow_uncached_incremental: bool = False,
+def _on_error(*, explain: bool, fail_fast: bool, keep_going: bool) -> OnError:
+    """The run's ``OnError`` (``_run_common.resolve_on_error``); under ``--explain``, which takes
+    --fail-fast with --keep-going, that of the run that fails fast."""
+    if explain:
+        return OnError.KEEP_GOING if keep_going and not fail_fast else OnError.FAIL
+    return _run_common.resolve_on_error(fail_fast, keep_going)
+
+
+def _usage_errors(  # noqa: PLR0913 - the options that make a usage error
     *,
-    resource_capacity: Mapping[str, int],
-    on_error: OnError,
-    watching: bool,
-    tui: bool,
-    checkout_missing: bool = False,
-    remote: RemoteRef | None = None,
-) -> None:
-    """Output detailed stage explanations using status logic, through the run-cache walk on
-    ``remote`` when given (``_get_explanations``).
-
-    Raises:
-        TargetsLeftOutError: In leave-out mode, after the output, naming each target the run
-            would leave out, as the run does.
-    """
-    from pivot import status as status_mod
-    from pivot.cli import console as tui_console_mod
-    from pivot.cli import status as status_cli
-
-    explained = _get_explanations(
-        stages_list,
-        force,
-        allow_missing,
-        no_commit,
-        allow_uncached_incremental,
-        resource_capacity=resource_capacity,
-        on_error=on_error,
-        watching=watching,
-        tui=tui,
-        checkout_missing=checkout_missing,
-        remote=remote,
-    )
-    pipeline = cli_helpers.get_pipeline()
-    status_cli.output_explain_text(
-        explained.explanations,
-        rows=[
-            *explained.rows,
-            *(
-                tui_console_mod.ExplainRow(status_cli.ORPHANED_ROW, row["name"], row["reason"])
-                for row in status_mod.orphaned_status(pipeline, explained.orphans)
-            ),
-        ],
-    )
-    if explained.left_out_targets:
-        raise exceptions.TargetsLeftOutError(explained.left_out_targets)
-
-
-def _dry_run(  # noqa: PLR0913 - the run's options, each shown as the run takes it
-    stages_list: list[str] | None,
-    force: bool,
-    as_json: bool,
+    all_pipelines: bool,
+    dry_run: bool,
+    explain: bool,
+    watch: bool,
+    serve: bool,
+    tui_flag: bool,
+    fail_fast: bool,
+    keep_going: bool,
     allow_missing: bool,
-    quiet: bool,
-    no_commit: bool,
-    allow_uncached_incremental: bool,
-    *,
-    resource_capacity: Mapping[str, int],
-    on_error: OnError,
-    watching: bool,
-    tui: bool,
-    checkout_missing: bool = False,
-    remote: RemoteRef | None = None,
+    remote_run_cache: bool | None,
+    push: bool | None,
+    **_options: object,
 ) -> None:
-    """Show what would run without executing. A mapped stage not yet expanded would run: the
-    run expands it once its producer is current, then runs its instances. A mapped stage the run
-    refuses to expand would not run: the run fails it, and blocks each mapped stage behind it
-    (``status_cli.DRY_RUN_SHOWN`` says how each such row is listed). An instance whose key left
-    its producer's listing, or that a stage keeps from when it was mapped, would be removed
-    (``status.orphaned_instances``); nothing is. With ``remote`` (``--remote-run-cache``), the
-    run-cache walk decides each stage, and the JSON of a stage it resolves says where from
-    (``source``).
-
-    Raises:
-        TargetsLeftOutError: In leave-out mode, after the output, naming each target the run
-            would leave out, as the run does; under ``--quiet`` too, which prints nothing.
-    """
-
-    explained = _get_explanations(
-        stages_list,
-        force,
-        allow_missing,
-        no_commit,
-        allow_uncached_incremental,
-        resource_capacity=resource_capacity,
-        on_error=on_error,
-        watching=watching,
-        tui=tui,
-        checkout_missing=checkout_missing,
-        remote=remote,
+    """Raise the usage error of ``pivot repro``'s options: --allow-missing outside --dry-run and
+    --explain; a remote option its mode does not take (``cli_helpers.refuse_remote_options``);
+    --fail-fast with --keep-going outside --explain (``_on_error``); --allow-missing in leave-out
+    mode, by the rule the start takes the mode by (``engine.graph.is_leave_out_mode``), where a
+    prediction would show a stage the run leaves out as one that runs."""
+    if allow_missing and not dry_run and not explain:
+        raise click.UsageError("--allow-missing can only be used with --dry-run or --explain")
+    cli_helpers.refuse_remote_options(
+        remote_run_cache,
+        push,
+        watch=watch,
+        serve=serve,
+        tui=tui_flag,
+        dry_run=dry_run,
+        explain=explain,
     )
-    pipeline = cli_helpers.get_pipeline()
-    removals = {
-        instance: expansion.orphan_reason(pipeline, stage)
-        for instance, stage in explained.orphans.items()
-    }
-
-    if not quiet or as_json:
-        _run_common.output_dry_run(
-            explained.explanations, explained.rows, removals, as_json=as_json
+    on_error = _on_error(explain=explain, fail_fast=fail_fast, keep_going=keep_going)
+    if allow_missing and engine_graph.is_leave_out_mode(
+        all_pipelines=all_pipelines, on_error=on_error, watching=watch
+    ):
+        raise click.UsageError(
+            "--allow-missing cannot be used with --all --keep-going, which leaves out each stage "
+            + "with a missing input"
         )
-    if explained.left_out_targets:
-        raise exceptions.TargetsLeftOutError(explained.left_out_targets)
 
 
 def _refused_dependencies(targets: list[str], refused: Collection[str]) -> list[str]:
@@ -1026,7 +951,10 @@ def _run_oneshot_mode(
 
 
 @cli_decorators.pivot_command(
-    allow_all=True, fail_on_partial_discovery=True, refuse_unusable_state_dir=True
+    allow_all=True,
+    fail_on_partial_discovery=True,
+    refuse_unusable_state_dir=True,
+    check_usage=_usage_errors,
 )
 @click.argument("stages", nargs=-1, shell_complete=completion.complete_stages)
 @click.option("--dry-run", "-n", is_flag=True, help="Show what would run without executing")
@@ -1318,10 +1246,7 @@ def repro(
         raise click.ClickException("--serve requires --watch mode")
     if debounce_from_cli and not watch:
         raise click.ClickException("--debounce requires --watch mode")
-    # --explain takes --fail-fast with --keep-going, and predicts the run that fails fast
-    predicted_on_error = OnError.KEEP_GOING if keep_going and not fail_fast else OnError.FAIL
-    if allow_missing and not dry_run and not explain:
-        raise click.UsageError("--allow-missing can only be used with --dry-run or --explain")
+    on_error = _on_error(explain=explain, fail_fast=fail_fast, keep_going=keep_going)
 
     # A pipeline with no stage runs nothing: refused in text mode, while in JSON mode the run and
     # its dry run each report that empty run
@@ -1344,41 +1269,24 @@ def repro(
         explain=explain,
     )
 
-    # Handle explain mode
-    if explain:
-        _output_explain(
-            stages_list,
-            force,
-            allow_missing=allow_missing,
-            no_commit=no_commit,
-            allow_uncached_incremental=allow_uncached_incremental,
-            resource_capacity=resource_capacity,
-            on_error=predicted_on_error,
-            watching=watch,
-            tui=tui_flag,
-            checkout_missing=checkout_missing,
-            remote=run_cache_remote,
-        )
-        return
-
-    on_error = _run_common.resolve_on_error(fail_fast, keep_going)
-
-    # Handle dry-run mode
-    if dry_run:
-        _dry_run(
-            stages_list,
-            force,
-            as_json,
-            allow_missing,
-            quiet,
-            no_commit,
-            allow_uncached_incremental,
-            resource_capacity=resource_capacity,
-            on_error=on_error,
-            watching=watch,
-            tui=tui_flag,
-            checkout_missing=checkout_missing,
-            remote=run_cache_remote,
+    if explain or dry_run:
+        _run_common.output_prediction(
+            _get_explanations(
+                stages_list,
+                force,
+                allow_missing,
+                no_commit,
+                allow_uncached_incremental,
+                resource_capacity=resource_capacity,
+                on_error=on_error,
+                watching=watch,
+                tui=tui_flag,
+                checkout_missing=checkout_missing,
+                remote=run_cache_remote,
+            ),
+            explain=explain,
+            as_json=as_json,
+            quiet=quiet,
         )
         return
 

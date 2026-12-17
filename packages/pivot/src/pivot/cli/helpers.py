@@ -697,6 +697,30 @@ _REMOTE_KEYS_IN_A_SESSION = (
 )
 
 
+def refuse_remote_options(  # noqa: PLR0913 - one flag per mode that decides
+    remote_run_cache: bool | None,
+    push: bool | None,
+    *,
+    watch: bool,
+    serve: bool,
+    tui: bool,
+    dry_run: bool,
+    explain: bool,
+) -> None:
+    """Refuse (exit 2) a remote option of `pivot repro` that its mode does not take: a --watch,
+    --serve or --tui session takes neither ``--remote-run-cache`` nor ``--push``, with --dry-run
+    or --explain too; else --dry-run and --explain finish no stage, so they take no ``--push``.
+    """
+    if watch or serve or tui:
+        if remote_run_cache or push:
+            raise click.UsageError(_REMOTE_OPTIONS_IN_A_SESSION)
+        return
+    if (dry_run or explain) and push:
+        option = "--explain" if explain else "--dry-run"
+        why = "it finishes no stage" if explain else "a dry run finishes no stage"
+        raise click.UsageError(f"--push cannot be used with {option}: {why}")
+
+
 def repro_remote_refs(  # noqa: PLR0913 - one flag per mode that decides
     remote_run_cache: bool | None,
     push: bool | None,
@@ -709,33 +733,28 @@ def repro_remote_refs(  # noqa: PLR0913 - one flag per mode that decides
 ) -> tuple[RemoteRef | None, RemoteRef | None]:
     """The remotes a `pivot repro` run reads run-cache rows from (``remote_run_cache_ref``) and
     pushes each stage it finishes to (``push_ref``), from ``--remote-run-cache`` and ``--push``
-    (None: neither form given) and their config keys, each resolved once, before any stage.
+    (None: neither form given) and their config keys, each resolved once, before any stage. The
+    options are those ``refuse_remote_options`` takes, which refuses the others first.
 
-    A --watch, --serve or --tui session takes neither option, with --dry-run or --explain too:
-    either one given is refused (exit 2), and a config key that would turn one on there is named
-    once on stderr and gives no remote. Else --dry-run and --explain finish no stage: ``--push``
-    with either is refused (exit 2). Each resolves both remotes as the run does, so it refuses a
-    remote the run cannot open, ``remote.push_on_repro``'s included; that key, when it gives a
-    remote, is then named once on stderr, and nothing is pushed. They read the remote's rows
-    through the run-cache walk (``status.walk_run_cache``). Only a one-shot run, and --dry-run
-    and --explain outside those sessions, get the remote they read rows from."""
+    A --watch, --serve or --tui session, with --dry-run or --explain too, gets neither remote: a
+    config key that would turn one on there is named once on stderr. Else --dry-run and --explain
+    resolve both remotes as the run does, so they refuse a remote the run cannot open,
+    ``remote.push_on_repro``'s included; that key, when it gives a remote, is then named once on
+    stderr, and nothing is pushed. They read the remote's rows through the walk of the run's plan
+    (``status.walk_plan``). Only a one-shot run, and --dry-run and --explain outside those
+    sessions, get the remote they read rows from."""
     from pivot import config
 
     if watch or serve or tui:
-        if remote_run_cache or push:
-            raise click.UsageError(_REMOTE_OPTIONS_IN_A_SESSION)
         if (remote_run_cache is None and config.get_remote_run_cache()) or (
             push is None and config.get_remote_push_on_repro()
         ):
             click.echo(_REMOTE_KEYS_IN_A_SESSION, err=True)
         return None, None
     if dry_run or explain:
-        option = "--explain" if explain else "--dry-run"
-        if push:
-            why = "it finishes no stage" if explain else "a dry run finishes no stage"
-            raise click.UsageError(f"--push cannot be used with {option}: {why}")
         run_cache_remote = remote_run_cache_ref(remote_run_cache)
         if push_ref(push) is not None:
+            option = "--explain" if explain else "--dry-run"
             click.echo(
                 f"remote.push_on_repro does not apply to {option}: it pushes nothing", err=True
             )

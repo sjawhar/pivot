@@ -784,6 +784,78 @@ def test_repro_allow_missing_requires_dry_run_or_explain(
     assert "--allow-missing can only be used with --dry-run or --explain" in result.output
 
 
+_LEAVE_OUT_ALLOW_MISSING = "--allow-missing cannot be used with --all --keep-going"
+
+
+def _state_dir_on_a_file(root: pathlib.Path) -> None:
+    """`core.state_dir` names a regular file: the run refuses before any stage, exit 1."""
+    (root / "afile").write_text("a regular file\n")
+    (root / ".pivot" / "config.yaml").write_text("core:\n  state_dir: afile\n")
+
+
+@pytest.mark.parametrize(
+    ("args", "error"),
+    [
+        pytest.param(
+            ["--allow-missing"],
+            "--allow-missing can only be used with --dry-run or --explain",
+            id="allow-missing-in-a-run",
+        ),
+        pytest.param(
+            ["--all", "--keep-going", "--allow-missing", "--dry-run"],
+            _LEAVE_OUT_ALLOW_MISSING,
+            id="allow-missing-in-leave-out-mode",
+        ),
+        pytest.param(
+            ["--fail-fast", "--keep-going"],
+            "--fail-fast and --keep-going are mutually exclusive",
+            id="fail-fast-and-keep-going",
+        ),
+        pytest.param(
+            ["--watch", "--push"],
+            "--push and --remote-run-cache do not work with --watch, --serve or --tui",
+            id="push-in-a-session",
+        ),
+        pytest.param(
+            ["--dry-run", "--push"], "--push cannot be used with --dry-run", id="push-in-a-dry-run"
+        ),
+    ],
+)
+def test_repro_usage_error_comes_before_the_state_directory_refusal(
+    mock_discovery: compose.Pipeline,
+    runner: click.testing.CliRunner,
+    args: list[str],
+    error: str,
+) -> None:
+    """A usage error (exit 2) comes before each refusal of the run, the refusal of an unusable
+    `core.state_dir` (exit 1) included."""
+    _register_process(mock_discovery)
+    _state_dir_on_a_file(mock_discovery.root)
+
+    result = runner.invoke(cli.cli, ["repro", *args])
+
+    assert result.exit_code == 2, result.output
+    assert error in result.output, result.output
+    assert "core.state_dir" not in result.output, result.output
+
+
+@pytest.mark.parametrize("prediction", ["--dry-run", "--explain"])
+def test_repro_allow_missing_in_leave_out_mode_comes_before_the_remote_refusal(
+    mock_discovery: compose.Pipeline, runner: click.testing.CliRunner, prediction: str
+) -> None:
+    """--allow-missing in leave-out mode is a usage error (exit 2) before the run resolves its
+    remote, which refuses `--remote-run-cache` where no remote is configured (exit 1)."""
+    _register_process(mock_discovery)
+
+    result = runner.invoke(
+        cli.cli,
+        ["repro", "--all", "--keep-going", "--allow-missing", "--remote-run-cache", prediction],
+    )
+
+    assert result.exit_code == 2, result.output
+    assert _LEAVE_OUT_ALLOW_MISSING in result.output, result.output
+
+
 @pytest.mark.parametrize(
     ("args", "error"),
     [

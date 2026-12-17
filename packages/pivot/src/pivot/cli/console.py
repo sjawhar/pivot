@@ -238,12 +238,14 @@ class Console:
         )
 
     def explain_row(self, row: ExplainRow) -> None:
-        """Print ``row``: its name, its kind's status label in its kind's color, and its
-        reason."""
+        """Print ``row``: its name, its status label in its kind's color, and its reason. The
+        label is its kind's, except that a mapped stage not yet expanded whose outcome is
+        ``waits`` shows ``WAITS``, as a stage that waits does (``explain_stage``)."""
+        from pivot.cli import status as status_cli
+
         self._echo(f"\nStage: {self._color(display.escape_control(row.name), 'bold')}")
-        label = (
-            "WAITS" if row.reason.startswith("Not yet expanded: waits for '") else row.kind.label
-        )
+        waits = row.kind == status_cli.NOT_EXPANDED_ROW and row.outcome == "waits"
+        label = "WAITS" if waits else row.kind.label
         self._echo(f"  Status: {self._color(label, row.kind.color)}")
         self._echo(f"  Reason: {display.terminal_message(row.reason)}")
 

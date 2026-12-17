@@ -75,6 +75,7 @@ def pivot_command(
     allow_all: bool = False,
     fail_on_partial_discovery: bool = False,
     refuse_unusable_state_dir: bool = False,
+    check_usage: Callable[..., None] | None = None,
     **attrs: Any,
 ) -> Callable[[Callable[..., Any]], click.Command]:
     """Create a Click command with Pivot error handling and optional auto-discovery.
@@ -93,6 +94,10 @@ def pivot_command(
             directory (``state_dir.start_refusal``), in that one error line, before the load's
             warning that the path cannot be used. Set it on each command that runs the
             pipeline or predicts or decides its run, its dry runs and ``--explain`` included.
+        check_usage: Raises the command's usage errors (``click.UsageError``, exit 2) from its
+            options alone, before anything else is checked or read, the state directory and
+            discovery included. It is called with the command's options as keywords, with
+            ``all_pipelines`` among them.
         **attrs: Additional arguments passed to click.command()
 
     Returns:
@@ -113,6 +118,8 @@ def pivot_command(
 
             _t_total = metrics.start()
             try:
+                if check_usage is not None:
+                    check_usage(all_pipelines=use_all, **kwargs)
                 if refuse_unusable_state_dir:
                     _refuse_where_the_run_refuses()
                 # Check if Pipeline is already in context (e.g., when invoking subcommand)

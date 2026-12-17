@@ -402,6 +402,36 @@ def test_run_tui_log_requires_tui(
     assert "--tui-log requires --tui" in result.output
 
 
+@pytest.mark.parametrize(
+    ("args", "error"),
+    [
+        pytest.param([], "Missing argument 'STAGES...'", id="no-stage"),
+        pytest.param(
+            ["--fail-fast", "--keep-going", "test/process"],
+            "--fail-fast and --keep-going are mutually exclusive",
+            id="fail-fast-and-keep-going",
+        ),
+    ],
+)
+def test_run_usage_error_comes_before_the_state_directory_refusal(
+    mock_discovery: compose.Pipeline,
+    runner: click.testing.CliRunner,
+    args: list[str],
+    error: str,
+) -> None:
+    """A usage error (exit 2) comes before each refusal of the run, the refusal of an unusable
+    `core.state_dir` (a regular file, exit 1) included."""
+    _register_process(mock_discovery)
+    (mock_discovery.root / "afile").write_text("a regular file\n")
+    (mock_discovery.root / ".pivot" / "config.yaml").write_text("core:\n  state_dir: afile\n")
+
+    result = runner.invoke(cli.cli, ["run", *args])
+
+    assert result.exit_code == 2, result.output
+    assert error in result.output, result.output
+    assert "core.state_dir" not in result.output, result.output
+
+
 def test_run_help_includes_tui_flag(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,

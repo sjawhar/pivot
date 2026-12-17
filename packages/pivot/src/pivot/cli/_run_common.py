@@ -30,7 +30,7 @@ from typing import (
 import anyio
 import click
 
-from pivot import config, discovery, display, hooks
+from pivot import config, discovery, display, exceptions, expansion, hooks
 from pivot.cli import _own_emit
 from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
@@ -56,6 +56,7 @@ if TYPE_CHECKING:
     import networkx as nx
 
     from pivot.cli.console import ExplainRow
+    from pivot.cli.status import Explained
     from pivot.engine import sources as engine_sources
     from pivot.engine.types import OutputEvent, StageCompleted
     from pivot.executor import ExecutionSummary
@@ -662,6 +663,44 @@ def output_dry_run(
         click.echo("Would remove:")
         for name, reason in removals.items():
             click.echo(f"  {display.escape_control(name)}: {display.terminal_message(reason)}")
+
+
+def output_prediction(explained: Explained, *, explain: bool, as_json: bool, quiet: bool) -> None:
+    """Show what ``pivot run`` or ``pivot repro`` would do (``explained``). With ``explain``
+    (``--explain``), each stage's explanation, then each row, then a row for each orphaned
+    instance the run would remove. Else the dry run (``output_dry_run``), its JSON document under
+    ``as_json``, else its text, which ``quiet`` silences: each stage with what the run would do,
+    each row with its kind's words (``status_cli.DRY_RUN_SHOWN``), and each orphaned instance the
+    run would remove, with why (``expansion.orphan_reason``); nothing is removed.
+
+    Raises:
+        TargetsLeftOutError: In leave-out mode, after the output, naming each target the run
+            would leave out, as the run does; under ``quiet`` too.
+    """
+    from pivot import status as status_mod
+    from pivot.cli import console
+    from pivot.cli import status as status_cli
+
+    pipeline = cli_helpers.get_pipeline()
+    if explain:
+        status_cli.output_explain_text(
+            explained.explanations,
+            rows=[
+                *explained.rows,
+                *(
+                    console.ExplainRow(status_cli.ORPHANED_ROW, row["name"], row["reason"])
+                    for row in status_mod.orphaned_status(pipeline, explained.orphans)
+                ),
+            ],
+        )
+    elif not quiet or as_json:
+        removals = {
+            instance: expansion.orphan_reason(pipeline, stage)
+            for instance, stage in explained.orphans.items()
+        }
+        output_dry_run(explained.explanations, explained.rows, removals, as_json=as_json)
+    if explained.left_out_targets:
+        raise exceptions.TargetsLeftOutError(explained.left_out_targets)
 
 
 # ---------------------------------------------------------------------------
