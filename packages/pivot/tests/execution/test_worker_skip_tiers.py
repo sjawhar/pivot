@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     import multiprocessing as mp
     import os
     import pathlib
+    import threading
     from collections.abc import Generator
 
     from pivot.types import HashInfo, OutputMessage
@@ -52,6 +53,7 @@ class _EvictedCacheStore(store_mod.WorkspaceStore):
         members: listing.DirListing | None = None,
         claims: ownership.StageClaims | None = None,
         recorded: list[tuple[pathlib.Path, os.stat_result, str]] | None = None,
+        stop: threading.Event | None = None,
     ) -> bool:
         return False
 
