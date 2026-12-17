@@ -1670,7 +1670,7 @@ class StageLock:
         stage unmapped, then removes the files of an instance alone
         (``expansion.recorded_instance_of``). The caller holds the artifact locks it read
         ``data`` under, and writes the same membership into the stage's `nocommit:` records
-        (``worker.record_membership``).
+        (``executor.settle.record_membership``).
 
         Only membership changes. A lock in an older format waits for a full write.
         A non-instance clears membership in both layouts: restoring the previous

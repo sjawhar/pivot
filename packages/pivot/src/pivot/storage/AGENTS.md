@@ -13,7 +13,7 @@ Test: `uv run pytest packages/pivot/tests/storage -n auto`.
   transaction (`StateDB.apply_deferred_writes`). Two exceptions: a worker records a `*.pvt` member
   in `nocommit:` before it writes the file (`ownership.record_members`); if that fails, the stage
   fails. A committed skip writes the stage's membership (`instance_of`) into its `nocommit:`
-  records under the artifact locks it holds (`worker.record_membership`); if that fails, it is
+  records under the artifact locks it holds (`settle.record_membership`); if that fails, it is
   logged and the stage stays skipped.
 - Writes go through `StateDB._write_transaction`: its flock on `pivot-write.lock` only adds a
   timeout (`PivotDBWriteTimeoutError`); LMDB serializes the writers.

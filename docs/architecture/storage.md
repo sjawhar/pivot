@@ -38,7 +38,7 @@ inputs and outputs (`dep_isexec`, `output_isexec`), and its `reads`, for `pivot 
 that membership, never the name alone. Each writer replaces only its own keys, in one write
 transaction; a run replaces all of its keys, so an earlier run's `reads` or `instance_of` never
 stays beside a later run's outputs. A committed run that skips a stage gives each of its records
-the `instance_of` it gives the lock (`worker.record_membership`), changing no other key. A
+the `instance_of` it gives the lock (`settle.record_membership`), changing no other key. A
 `--no-commit` run of an older Pivot replaces only the keys it knows, so after switching versions,
 run the stage again with this Pivot before `pivot commit`; a record with no bit maps is an older
 Pivot's, and `pivot commit` refuses its stage. The reader validates each key on its
