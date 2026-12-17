@@ -502,11 +502,9 @@ def checkout(
         )
         named = cli_helpers.mapped_target_names(list(targets), result)
         source_paths = dict[types.ArtifactIdentity, pathlib.Path]()
-        failed_mapped = {
-            name
-            for name in result["not_expanded"]
-            if pipeline.get_template(name)["source"] in source_errors
-        }
+        # A template the expansion refused is not restored, and the checkout fails it with the
+        # refusal's reason, as the run fails it
+        failed_mapped = {name for name in result["not_expanded"] if name in result["refused"]}
         if source_errors:
             store = cli_helpers.require_workspace_store()
             for identity, error in source_errors.items():
@@ -514,24 +512,26 @@ def checkout(
                 ref = next(out for out in producer["outs"] if out.identity == identity)
                 source_paths[identity] = store.resolve_display_path(ref)
                 listing_errors[source_paths[identity]] = error
-            unexpanded = [
-                _checkout_restore.RestoreOutcome(
-                    "failed",
-                    name,
-                    error=display.compose("Stage '{name}' not restored: {why}", name=name, why=why),
-                )
-                for name, why in result["not_expanded"].items()
-                if name in failed_mapped and (not explicit_targets or name in named)
-            ]
+        unexpanded = [
+            _checkout_restore.RestoreOutcome(
+                "failed",
+                name,
+                error=display.compose("Stage '{name}' not restored: {why}", name=name, why=why),
+            )
+            for name, why in result["not_expanded"].items()
+            if name in failed_mapped and (not explicit_targets or name in named)
+        ]
         targets = cli_helpers.require_expanded_targets(
             tuple(name for name in named if name not in failed_mapped), result
         )
         if explicit_targets:
-            # Keep each failed selected source in the normal selection and control-path checks.
+            # Keep each selected source whose listing failed in the normal selection and
+            # control-path checks.
             targets += tuple(
-                str(source_paths[pipeline.get_template(name)["source"]])
+                str(source_paths[source])
                 for name in dict.fromkeys(named)
                 if name in failed_mapped
+                and (source := pipeline.get_template(name)["source"]) in source_paths
             )
         stage_outputs, output_state_dirs = _get_stage_output_info(cache_dir)
 

@@ -502,6 +502,7 @@ def expand_current(
     fetched: Mapping[str, listing.DirListing] | None = None,
     resolved: ResolvedListingLookup | None = None,
     listing_errors: dict[types.ArtifactIdentity, OSError] | None = None,
+    unfingerprinted: Mapping[str, str] | None = None,
 ) -> Expansion:
     """Expand afresh each template of ``pipeline`` whose source's producer is current.
 
@@ -523,8 +524,10 @@ def expand_current(
     ``listings`` for every template mapped over that source, the ones that reuse its read
     included.
     A source whose listing lookup raises ``OSError`` leaves its templates unexpanded and refused
-    (``lookup_refusal_reason``), as a run fails them, and the templates after them still expand.
-    ``listing_errors``, which only checkout passes, receives that ``OSError``, by source.
+    (``lookup_refusal_reason``), as a run fails them, and the templates after them still expand;
+    ``listing_errors``, which only checkout passes, receives that ``OSError``, by source. A
+    producer whose fingerprint cannot be computed (``unfingerprinted``: its name to its reason)
+    leaves its templates unexpanded and refused the same way, with that reason.
     """
     pipeline.reset_expansions()
     result = empty_expansion()
@@ -539,6 +542,10 @@ def expand_current(
         )
         if upstream:
             result["not_expanded"][name] = UPSTREAM_NOT_EXPANDED_REASON.format(upstream[0])
+            continue
+        if unfingerprinted is not None and producer in unfingerprinted:
+            result["not_expanded"][name] = unfingerprinted[producer]
+            result["refused"].add(name)
             continue
         if producer not in locks:
             why = waiting[producer] if producer in waiting else "it has not run"
