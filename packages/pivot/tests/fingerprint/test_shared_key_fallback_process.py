@@ -1290,6 +1290,54 @@ def wraps_default(value):
     return decorate
 
 
+def wraps_value(value):
+    def decorate(cls):
+        @functools.wraps(cls)
+        def wrapper(*args):
+            return value
+
+        return wrapper
+
+    return decorate
+
+
+class DropMeta(type):
+    def __new__(mcs, name, bases, namespace):
+        kept = {{
+            key: item
+            for key, item in namespace.items()
+            if key not in ("__firstlineno__", "__static_attributes__")
+        }}
+        kept["SCALE"] = namespace["read"](None)
+        return type(name, bases, kept)
+
+
+def made_no_base(cls):
+    namespace = {{"SCALE": cls.read(None), "read": cls.read, "__module__": cls.__module__}}
+    namespace["__qualname__"] = cls.__qualname__
+    return type(cls.__name__, (), namespace)
+
+
+def swap_class(cls):
+    class Made:
+        SCALE = cls.read(None)
+        read = cls.read
+
+    Made.__qualname__ = cls.__qualname__
+    return Made
+
+
+def to_dataclass(cls):
+    made = dataclasses.make_dataclass(
+        cls.__name__,
+        [("SCALE", int, dataclasses.field(default=cls.read(None)))],
+        namespace={{"read": cls.read}},
+        module=cls.__module__,
+    )
+    made.__qualname__ = cls.__qualname__
+    return made
+
+
 def curried(value):
     def outer():
         return setscale(value)
@@ -1502,7 +1550,7 @@ with Pipeline("probe") as pipeline:
 # `factory` registers in a box, with `Outer` or `factory` reached too; the default of the method
 # `read` of a class `K`, also beside its method `other`'s, of a function `read`, of the function
 # `read` that `factory` makes, with `factory` reached too, or of a `functools.wraps` wrapper of
-# `read`; the cell of such a wrapper; the `cache_parameters` of the `lru_cache` function `read`
+# `read`; the cell of such a wrapper, also of one that wraps a class `F`; the `cache_parameters` of the `lru_cache` function `read`
 # that `factory` makes; or a pydantic model's schema, the annotation of its field `SCALE`, or its
 # `model_config` as a method reads it. Each with the name of that object and the shared key its
 # holders write.
@@ -1548,6 +1596,12 @@ _CLASS_READERS = {
         "values:const:helpers.C.SCALE",
     ),
     "function": ("read", "held", "inner()", "values:default:pipeline.read.x"),
+    "wrapped-class": (
+        "F",
+        "held",
+        "inner()",
+        "values:const:pipeline._helper.inner.<wrapper>.value",
+    ),
     "wrapper-cell": (
         "read",
         "held",
@@ -1604,11 +1658,14 @@ class _HolderCase(typing.NamedTuple):
 
 # Each holder whose value moves with text the value-blind graph hides: a class holder's
 # statement whole, with its decorators, bases, keywords, body and every definition in it, as is
-# that of a class whose MRO holds a class holder and that of a decorated statement a class is
-# made from; a function holder's decorators, defaults, annotations and type parameters, as are
-# those of each function on its `__wrapped__` chain; every definition around a holder, with every
-# other definition in it; and the reads that hidden text makes, decided over both holders. One
-# case is the other place where a value's text is masked: an enum class the values reach.
+# that of a class at the end of a holder's `__wrapped__` chain, of a class whose MRO holds a class
+# holder and of a decorated statement a class is made from, and every function in a class
+# holder's namespace; a class's key's digest tail; a function holder's decorators, defaults,
+# annotations and type parameters, as are those of each function on its `__wrapped__` chain;
+# every definition around a holder, with every other definition in it, also one with no source;
+# and the reads that hidden text makes, decided over both holders. One case is the other place
+# where a value's text is masked: an enum class the values reach. One is a precision case: the
+# string values `'0'` and `'1'`, which the tuple's positions equal, mask no position.
 _HIDDEN_TEXT_CASES = {
     "top-level": _HolderCase("class C:\n    SCALE = {v}\n"),
     "annotated": _HolderCase("class C:\n    SCALE: int = {v}\n"),
@@ -1888,6 +1945,30 @@ _HIDDEN_TEXT_CASES = {
     ),
     "decorator-made-class": _HolderCase(
         "@made_holder\nclass C:\n    def read(self):\n        return {v}\n", "class-and-method"
+    ),
+    "metaclass-made-class": _HolderCase(
+        "class C(metaclass=DropMeta):\n    def read(self):\n        return {v}\n",
+        "class-and-method",
+    ),
+    "decorator-made-class-no-base": _HolderCase(
+        "@made_no_base\nclass C:\n    def read(self):\n        return {v}\n", "class-and-method"
+    ),
+    "decorator-swapped-class": _HolderCase(
+        "@swap_class\nclass C:\n    def read(self):\n        return {v}\n", "class-and-method"
+    ),
+    "decorator-made-dataclass": _HolderCase(
+        "@to_dataclass\nclass C:\n    def read(self):\n        return {v}\n", "class-and-method"
+    ),
+    "type-made-class-other-text": _HolderCase(
+        'C = type("C", (), {{"SCALE": {v}, "OTHER": "o{v}"}})\n'
+    ),
+    "wrapped-class": _HolderCase("@wraps_value({v})\nclass F:\n    pass\n", "wrapped-class"),
+    "exec-factory": _HolderCase(
+        'exec("def factory():\\n    def read(x={v}):\\n        return x\\n\\n    return read\\n")\n',
+        "function-factory",
+    ),
+    "values-equal-to-positions": _HolderCase(
+        "def read(x={v}):\n    return x\n", "function", ("'0'", "'1'")
     ),
     "decorator-made-class-elsewhere": _HolderCase(
         "@made_elsewhere\nclass C:\n    def read(self):\n        return {v}\n", "made-elsewhere"

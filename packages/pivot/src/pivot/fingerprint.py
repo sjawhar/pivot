@@ -3577,8 +3577,8 @@ class _ValueBlindLeaf:
     def node_key(self, node: _Node, key: str, /) -> str:
         """A node an eligible value reaches is `<name>@*`: whether its key holds a digest of its
         class depends on whether its module holds the class by name, which moves with the
-        value."""
-        if node not in self.values:
+        value. So is a node whose code is hidden, whose key's digest is of that code."""
+        if node not in self.values and id(node.obj) not in self.hidden:
             return key
         if node.kind is _NodeKind.CLASS or node.kind is _NodeKind.LOADER_CLASS:
             return f"{_definition_ref(node.obj)}@*"
@@ -5087,27 +5087,25 @@ def _relation_holder_codes(
     keys: frozenset[str],
 ) -> dict[str, str]:
     """Each code digest the value-blind graph writes, by the digest (`_relation_holder_code`):
-    `*` for the code of a class holder, of a class whose MRO holds one (its bases, keywords and
-    body can make or write the holder's value), of every node whose source lies in one of theirs
-    and of every definition whose source holds a holder's, and for that of every other node
-    whose source lies in such a definition's, but a function holder that is the only holder
-    there, found by source position (`_relation_start`), as that text runs when a holder is
-    created; and that of every other function holder, a function node that owns a member
-    binding an eligible key or lies on such an owner's `__wrapped__` chain, with the parts of its
-    text that run when it is created replaced. Two nodes with one digest are hidden alike."""
+    `*` for the code of a class holder, of a class at the end of a holder's `__wrapped__` chain,
+    of a class whose MRO holds one of those (its bases, keywords and body can make or write the
+    holder's value), of every function in such a class's own namespace, of every node whose
+    source lies in one of theirs and of every definition whose source holds a holder's, and for
+    that of every other node whose source lies in such a definition's, but a function holder that
+    is the only holder there, found by source position (`_relation_start`), as that text runs
+    when a holder is created; and that of every other function holder, a function node that owns
+    a member binding an eligible key or lies on such an owner's `__wrapped__` chain, with the
+    parts of its text that run when it is created replaced. Two nodes with one digest are hidden
+    alike."""
     owners = dict[int, object]()
     for node in nodes:
         for member in _relation_held(node, families, keys):
             if member.path:
                 owners[id(member.owner)] = member.owner
     classes = {identity: owner for identity, owner in owners.items() if isinstance(owner, type)}
-    for node in nodes:
-        obj = node.obj
-        if isinstance(obj, type) and any(id(base) in classes for base in obj.__mro__[1:]):
-            classes.setdefault(id(obj), obj)
     # The decorator line of a definition a holder wraps runs when the holder is created, so each
     # function on a holder's `__wrapped__` chain, as the walk follows it, is placed and masked as
-    # a function holder.
+    # a function holder, and a class at its end is hidden as a class holder is.
     holders = dict(owners)
     for owner in owners.values():
         if type(owner) not in _WRAPPING_FUNCTIONS:
@@ -5120,8 +5118,22 @@ def _relation_holder_codes(
         for function in chain:
             if type(function) in _WRAPPING_FUNCTIONS:
                 holders.setdefault(id(function), function)
+            elif isinstance(function, type):
+                classes.setdefault(id(function), function)
+    for node in nodes:
+        obj = node.obj
+        if isinstance(obj, type) and any(id(base) in classes for base in obj.__mro__[1:]):
+            classes.setdefault(id(obj), obj)
     places = [place for place in map(_relation_start, holders.values()) if place is not None]
     hidden_objects = set(classes)
+    # A class made at run time can hold functions its statement does not place, such as those a
+    # decorator or a metaclass copies from the statement it makes the class from.
+    for cls in classes.values():
+        for value in _class_namespace(cls).values():
+            if type(value) is staticmethod or type(value) is classmethod:
+                value = cast("staticmethod[..., Any] | classmethod[Any, ..., Any]", value).__func__
+            if type(value) is types.FunctionType:
+                hidden_objects.add(id(value))
     # Each source whose definitions are hidden, with whether a holder defined in it is hidden
     # too: a class holder's statement and a definition that holds two or more holders' sources,
     # where every holder is another definition inside it, hide all of them; a definition that
@@ -5201,18 +5213,33 @@ def _relation_start(obj: object) -> tuple[str, int] | None:
 
 def _relation_end(obj: object, first: int) -> int:
     """The last line of the source text (`_relation_source`) of a function or class that starts
-    on line `first`, as `inspect.getsource` reads it, not following `__wrapped__`; `first` where
-    none is read. A source too deep to read refuses the relation digest (`_relation_digest`)."""
+    on line `first`, as `inspect.getsource` reads it, not following `__wrapped__`; where none is
+    read, a function's code's last line (`_relation_code_end`), else `first`. A source too deep to
+    read refuses the relation digest (`_relation_digest`)."""
     source = _relation_source(obj)
     if source is None or _source_object(source) is None:
         return first
     try:
         text = loaded_source.getsource(source, follow_wrapped=False)
     except (OSError, TypeError):
+        if type(source) is types.FunctionType:
+            return max(first, _relation_code_end(source.__code__))
         return first
     except RecursionError:
         raise _DeepInputRefusal(_deep_source_message(source)) from None
     return first + text.count("\n") - 1
+
+
+def _relation_code_end(code: types.CodeType) -> int:
+    """The last line an instruction of `code`, or of a code object nested in it, runs at: the end
+    of a function's text where no source of it can be read, as for one `exec` compiles."""
+    lines = [line for _, _, line in code.co_lines() if line is not None]
+    lines.extend(
+        _relation_code_end(constant)
+        for constant in code.co_consts
+        if type(constant) is types.CodeType
+    )
+    return max(lines, default=code.co_firstlineno)
 
 
 def _relation_digest(
