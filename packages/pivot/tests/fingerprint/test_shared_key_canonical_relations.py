@@ -76,7 +76,7 @@ _SHARED_LABEL_HOLDERS = (("a", "label-x"), ("a", "label-x"), ("b", "label-z"), (
 _SHARED_LABEL_OWNERS = (0, 0, 1, 2, 2, 3)
 _SHARED_LABEL_VALUES_BEFORE = (1, 1, 2, 2, 2, 1)
 _SHARED_LABEL_VALUES_AFTER = (2, 2, 1, 1, 1, 2)
-type _RelationHolders = dict[str, dict[int, tuple[tuple[str, ...], set[str]]]]
+type _TaggedHolders = dict[str, list[tuple[tuple[str, ...], set[str]]]]
 type _HolderRecords = dict[str, collections.Counter[tuple[tuple[str, ...], frozenset[str]]]]
 
 _ENDPOINT_SOURCE = b"""PRISM_EDGES = (
@@ -562,13 +562,12 @@ def _helper_snapshot_relation_holders(
 ) -> None:
     if event == "call" and frame.f_code is fingerprint._relation_digest.__code__:
         projection = cast("types.FrameType", frame.f_back)
-        holders = cast("_RelationHolders", projection.f_locals["holders"])
+        # `_project` forms holder tags only for the keys that gain `values:`.
+        tagged = cast("_TaggedHolders", projection.f_locals["tagged"])
         snapshots.append(
             {
-                key: collections.Counter(
-                    (tag, frozenset(values)) for tag, values in by_owner.values()
-                )
-                for key, by_owner in holders.items()
+                key: collections.Counter((tag, frozenset(values)) for tag, values in holders)
+                for key, holders in tagged.items()
             }
         )
 

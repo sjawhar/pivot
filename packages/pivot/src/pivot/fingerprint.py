@@ -1843,9 +1843,15 @@ def _identity_target(obj: object, form: "_Form | None" = None) -> _IdentityTarge
 # What a node's expansion logs for a relation digest (`_Node.relation`), in walk order, one tuple
 # per event, its kind first; `_relation_replay` reads them.
 
-# `("identity", path, obj, namespace)`: an identity a reader reads, at `path`; `namespace` where
-# it is a module whose identities the node reaches.
-type _IdentityEvent = tuple[typing.Literal["identity"], tuple[str, ...], object, bool]
+# `("identity", walked, steps, obj, namespace)`: an identity a reader reads, at the walk's path
+# `walked` followed by `steps` (joined on replay, as most logs are never replayed); `namespace`
+# where it is a module whose identities the node reaches.
+type _IdentityEvent = tuple[
+    typing.Literal["identity"], tuple[str, ...], tuple[str, ...], object, bool
+]
+# `("mro", walked, mro)`: the identity of each class of a loader class's MRO, at `mro:<index>`
+# from `walked`, one event for them all, since every stage's loaders log them.
+type _MroEvent = tuple[typing.Literal["mro"], tuple[str, ...], tuple[type[Any], ...]]
 # `("read", path, entry)`: a manifest entry read at `path`.
 type _ReadEvent = tuple[typing.Literal["read"], tuple[str, ...], str]
 # `("admit", prefix, root, matched, targets, entry_targets)`: a value root acted on (`_admit`):
@@ -1890,6 +1896,7 @@ type _KeyEvent = tuple[typing.Literal["key"], _RefText]
 type _EntryEvent = tuple[typing.Literal["entry"], str, str, _RefText, str]
 type _RelationEvent = (
     _IdentityEvent
+    | _MroEvent
     | _ReadEvent
     | _AdmitEvent
     | _RegistrationEvent
@@ -1915,8 +1922,7 @@ def _relation_log(node: _Node) -> list[_RelationEvent]:
 
 
 def _record_identity(obj: object, *steps: str, namespace: bool = False) -> None:
-    path = (*_walk_path.get(), *steps)
-    _relation_log(_current_node()).append(("identity", path, obj, namespace))
+    _relation_log(_current_node()).append(("identity", _walk_path.get(), steps, obj, namespace))
 
 
 def _record_relation_reads(path: tuple[str, ...], *entries: str) -> None:
@@ -2746,11 +2752,16 @@ def _relation_replay(node: _Node, forms: _RelationForms) -> _NodeRelations:
     keyed = False
     for event in node.relation or ():
         match event:
-            case ("identity", path, obj, namespace):
+            case ("identity", walked, steps, obj, namespace):
                 target = obj if type(obj) is _IdentityTarget else _identity_target(obj)
                 if namespace:
                     relation.namespaces.append(target.obj)
-                relation.relation_reaches.append((path, target))
+                relation.relation_reaches.append(((*walked, *steps), target))
+            case ("mro", walked, mro):
+                relation.relation_reaches.extend(
+                    ((*walked, f"mro:{index}"), _identity_target(klass))
+                    for index, klass in enumerate(mro)
+                )
             case ("read", path, entry):
                 relation.read_edges.append((path, entry))
             case ("admit", prefix, root, matched, targets, entry_targets):
@@ -5423,6 +5434,20 @@ def _relation_refused_digest(refusal: Exception, eligible: frozenset[str]) -> st
     return xxhash.xxh64(os.urandom(16)).hexdigest()
 
 
+# A binding member, the node that holds it, and that node's first-reach path.
+type _BindingSite = tuple[_BindingMember, _Node, tuple[str, ...]]
+
+
+def _binding_tag(site: _BindingSite) -> tuple[str, ...]:
+    """A binding member's tag: its node's first-reach path, its own path, and for a loader
+    member the place of its owner on the loader class's MRO."""
+    member, node, path = site
+    if member.kind == "loader-member":
+        index = _mro_index(_class_mro(node.obj), cast("type", member.owner))
+        return (*path, *member.path, f"mro:{index}")
+    return (*path, *member.path)
+
+
 def _project(
     root: _Node, manifest: dict[str, str], *, recording: bool = False
 ) -> list[tuple[tuple[str, ...], str]]:
@@ -5446,7 +5471,7 @@ def _project(
     reads = list[tuple[tuple[str, ...], str]]()
     queue = collections.deque([(root, tuple[str, ...]())])
     seen = {id(root)}
-    bindings = dict[str, list[tuple[_BindingMember, _Node, tuple[str, ...]]]]()
+    bindings = dict[str, list[_BindingSite]]()
     nodes = list[_Node]()
     edges = dict[_Node, list[tuple[tuple[str, ...], _Node]]]()
     while queue:
@@ -5460,11 +5485,7 @@ def _project(
         for key, value in node.entries.items():
             manifest.setdefault(key, value)
         for member in node.members:
-            tag = (*path, *member.path)
-            if member.kind == "loader-member":
-                index = _mro_index(_class_mro(node.obj), cast("type", member.owner))
-                tag = (*tag, f"mro:{index}")
-            bindings.setdefault(member.binding_ref, []).append((member, node, tag))
+            bindings.setdefault(member.binding_ref, []).append((member, node, path))
         if (evidence := _active_evidence.get()) is not None:
             _merge_contributions(evidence.contributions, node.contributions)
         if (active_sources := _active_source_map.get()) is not None:
@@ -5496,7 +5517,7 @@ def _project(
     # Each binding member has one holder, however many values it writes.
     if not recording and sum(map(len, bindings.values())) < 2:
         return reads
-    holders = dict[str, dict[int, tuple[tuple[str, ...], set[str]]]]()
+    holders = dict[str, dict[int, tuple[list[_BindingSite], set[str]]]]()
     representatives = dict[str, str]()
     families = {
         binding: {key for member, _, _ in members for key, _ in member.written}
@@ -5504,6 +5525,7 @@ def _project(
     }
     labels = dict[int, tuple[object, int]]()
     holder_observations = dict[_Node, list[_HolderObserve]]()
+    tagged = dict[str, list[tuple[tuple[str, ...], set[str]]]]()
     root_holder = _binding_owner(root.obj)
     if recording and any(
         member.owner is root_holder
@@ -5516,7 +5538,7 @@ def _project(
         family = families[binding]
         if not family:
             continue
-        for member, node, tag in members:
+        for member, node, path in members:
             if recording:
                 holder_observations.setdefault(node, []).append(
                     (member.lens, member.path, _holder_token(member.owner, labels))
@@ -5533,24 +5555,26 @@ def _project(
                 identity = id(member.owner)
                 previous = by_owner.get(identity)
                 if previous is None:
-                    by_owner[identity] = (tag, written.get(key, set[str]()))
+                    by_owner[identity] = ([(member, node, path)], written.get(key, set[str]()))
                 else:
-                    previous_tag, values = previous
-                    values.update(written.get(key, ()))
-                    if tag < previous_tag:
-                        by_owner[identity] = (tag, values)
+                    previous[0].append((member, node, path))
+                    previous[1].update(written.get(key, ()))
     for key, by_owner in holders.items():
         if len(by_owner) < 2:
             continue
         observations = [
-            (tag, cast("set[str | None]", values) if values else {None})
-            for tag, values in by_owner.values()
+            (sites, cast("set[str | None]", values) if values else {None})
+            for sites, values in by_owner.values()
         ]
         if len({value for _, values in observations for value in values}) < 2:
             continue
-        tag_counts = collections.Counter(tag for tag, _ in observations)
+        # A holder's tag is formed only for a key that gains `values:`: every stage projects its
+        # bindings, and almost every key has one holder.
+        tags = [(min(map(_binding_tag, sites)), values) for sites, values in by_owner.values()]
+        tag_counts = collections.Counter(tag for tag, _ in tags)
         tied_tags = {tag for tag, count in tag_counts.items() if count > 1}
         eligible[key] = tied_tags
+        tagged[key] = tags
     relation_digest = (
         _relation_digest(
             nodes,
@@ -5563,7 +5587,7 @@ def _project(
     )
     for key, tied_tags in eligible.items():
         records = list[str]()
-        for tag, values in holders[key].values():
+        for tag, values in tagged[key]:
             observed_values = cast("set[str | None]", values) if values else {None}
             record: list[object] = [
                 tag,
@@ -7355,8 +7379,9 @@ def _expand_loader(loader: Any, key: str) -> None:
     if _attribute_hook(_type_of(loader)) is not None:
         _record_refusal(_hooked_class_message(_type_of(loader)), downgradable=True)
         return
+    own = _node_ref("")
     with _walking("cls"):
-        _add_loader_class(_type_of(loader), _node_ref(""))
+        _add_loader_class(_type_of(loader), own)
     with _binding_scope("loader-config", f"{key}:config", None, loader):
         texts = list[str]()
         roots = list[_RelationRoot]()
@@ -7370,9 +7395,7 @@ def _expand_loader(loader: Any, key: str) -> None:
                 _admit(form, binding, _bound_opaque_message(binding), roots[-1])
         if roots:
             digest = _observation_digest(",".join(texts))
-            _put_value(
-                _entry_key("loader:", _node_ref(""), ":config"), digest, roots[0], *roots[1:]
-            )
+            _put_value(_entry_key("loader:", own, ":config"), digest, roots[0], *roots[1:])
 
 
 def _expand_loader_class(loader_type: type[Any], key: str) -> None:
@@ -7421,9 +7444,9 @@ def _expand_loader_class(loader_type: type[Any], key: str) -> None:
 
     entries = _entries()
     node = _current_node()
+    # Keep already-read identities without classifying bases the library fast path skips.
+    _relation_log(node).append(("mro", _walk_path.get(), mro))
     for index, klass in enumerate(mro):
-        # Keep already-read identities without classifying bases the library fast path skips.
-        _record_identity(klass, f"mro:{index}")
         # A class whose plain metadata (a `str` label naming a loaded plain module whose
         # `__file__` is a `str` or absent) already makes `_reached_library_module` drop its entry
         # (the standard library, pivot's own packages) gets no entry whatever classifying it
