@@ -822,7 +822,7 @@ def test_a_lazy_annotations_entry_written_during_a_class_namespace_loop_keeps_th
         ),
         pytest.param(
             _local_class,
-            "_class_identity_parts",
+            "_class_identity_items",
             "name",
             "cls",
             _copy_value,
@@ -830,7 +830,7 @@ def test_a_lazy_annotations_entry_written_during_a_class_namespace_loop_keeps_th
         ),
         pytest.param(
             _local_class,
-            "_class_identity_parts",
+            "_class_identity_items",
             "name",
             "cls",
             functools.partial(_delete, "UNUSED"),
