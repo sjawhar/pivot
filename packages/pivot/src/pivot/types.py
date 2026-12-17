@@ -681,7 +681,9 @@ type DecisionOutcome = Literal["skip", "restore", "run_cache", "run", "cannot_ru
 
 
 class StageDecision(TypedDict):
-    """A stage's reuse decision, in execution order with its direct waiting producers."""
+    """A stage's reuse decision, in execution order. ``waits_on`` names its direct producers that
+    are not current: those whose outcome is run, waits or cannot_run, and those whose step failed
+    after their decision returned, whatever that decision's outcome."""
 
     stage: str
     outcome: DecisionOutcome

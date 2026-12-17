@@ -16,6 +16,7 @@ and what was downloaded.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import re
@@ -687,6 +688,66 @@ def test_walk_an_unreachable_remote_is_named_once(
     ]
     for text in restores._CLIENT_TEXTS:
         assert text not in result.output, text
+
+
+async def _helper_decided_in_a_loop(pipeline: PipelineLike) -> list[types.StageDecision]:
+    """`stage_decisions` with the remote tier on, called from a coroutine: on a thread that runs
+    an event loop, as a notebook cell's or one under ``asyncio.run`` does."""
+    return status.stage_decisions(
+        pipeline, None, single_stage=False, force=False, remote_run_cache=True
+    )
+
+
+def test_stage_decisions_reads_the_remote_from_inside_a_running_event_loop(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+    bucket: shared._Bucket,
+) -> None:
+    """`pivot.api.stage_decisions` with the remote tier on, called where the thread runs an event
+    loop, reads p/first's row as it does outside one, and names each stage alike: p/first runs,
+    with its run key, as the remote holds no row for it, and the stages below wait."""
+    url = bucket.remote.url
+    with _clone(runner, tmp_path, url) as root:
+        pipeline, _ = _loaded(root)
+        calls = _record(mocker, url)
+        outside = status.stage_decisions(
+            pipeline, None, single_stage=False, force=False, remote_run_cache=True
+        )
+        inside = asyncio.run(_helper_decided_in_a_loop(pipeline))
+
+    assert [(row["stage"], row["outcome"]) for row in outside] == [
+        ("p/first", "run"),
+        ("p/second", "waits"),
+        ("p/third", "waits"),
+    ]
+    assert inside == outside
+    run_key = outside[0]["run_key"]
+    assert run_key is not None, outside
+    assert restores._rows_read(calls) == [("p/first", run_key)] * 2
+
+
+def test_status_of_a_target_names_an_unreachable_remote_once_and_reads_it_once(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C7 with a target: `pivot status --remote-run-cache p/left` walks the target's stages,
+    then the whole pipeline for its orphan reports. The remote refuses every connection: p/left's
+    row is the one row read, and one warning names the remote; the second walk reads no remote
+    and warns about nothing."""
+    url = "s3://unreachable-bucket/cache"
+    for name, value in {"AWS_ENDPOINT_URL": restores._REFUSED, **restores._AWS_KEYS}.items():
+        monkeypatch.setenv(name, value)
+    with _clone(runner, tmp_path, url, _PAIR_PIPELINE):
+        calls = _record(mocker, url)
+        result = _invoke(runner, "status", "--remote-run-cache", "--json", "p/left")
+
+    assert [stage for stage, _ in restores._rows_read(calls)] == ["p/left"]
+    warnings = [line for line in result.stderr.splitlines() if "cannot be reached" in line]
+    assert len(warnings) == 1, result.stderr
+    assert [row["name"] for row in json.loads(result.stdout)["stages"]] == ["p/left"]
 
 
 # A mapped stage's producer, and a stage beside it that reads another input

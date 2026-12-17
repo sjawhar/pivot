@@ -62,7 +62,7 @@ from pivot import status as status_mod
 from pivot.engine import engine as engine_mod
 from pivot.engine import start
 from pivot.executor import commit, settle
-from pivot.storage import lock
+from pivot.storage import cache, lock
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import OnError, StageStatus
@@ -972,6 +972,173 @@ def test_a_fault_only_the_write_tells_is_the_runs_own_in_its_steps(tmp_path: pat
         if ended.stages != fault_free.run.ended.stages or ended.raised is not None
     ]
     assert changed != [], own
+
+
+# =============================================================================
+# A producer whose apply fails after its decision
+# =============================================================================
+
+_MAKE = "test/_helper_make"
+_USE = "test/_helper_use"
+
+
+@compose.stage
+def _helper_make(raw: str) -> str:
+    return raw.upper()
+
+
+@compose.stage
+def _helper_use(made: str) -> str:
+    return made + "!"
+
+
+def _helper_make_use_pipeline(root: pathlib.Path) -> compose.Pipeline:
+    """test/_helper_make reads ``_ROW`` and writes the one file test/_helper_use reads."""
+    with compose.Pipeline("test", root=root) as pipeline:
+        _helper_use(_helper_make(pipeline.input(_ROW, path=_ROW, t=str)))
+    return pipeline
+
+
+def _helper_made(root: pathlib.Path) -> pathlib.Path:
+    """test/_helper_make's output in the project at ``root``."""
+    pipeline = _helper_make_use_pipeline(root)
+    workspace = store_mod.WorkspaceStore(
+        project_root=root, pipeline_name=pipeline.name, input_bindings=pipeline.input_bindings
+    )
+    return workspace.resolve_display_path(pipeline.get_stage(_MAKE)["outs"][0])
+
+
+def _helper_make_use_project(root: pathlib.Path) -> pathlib.Path:
+    """Both stages of ``_helper_make_use_pipeline`` committed (``commit.commit_stages``) over the
+    outputs their run writes, then test/_helper_make's output edited by hand: its lock matches,
+    so the run restores that output from the cache, and test/_helper_use's lock matches its
+    producer's lock."""
+    (root / _ROW).parent.mkdir(parents=True)
+    (root / ".pivot").mkdir()
+    (root / ".git").mkdir()
+    (root / _ROW).write_text("first")
+    root = root.resolve()
+    with start_faults._helper_in(root):
+        pipeline = _helper_make_use_pipeline(root)
+        for name in pipeline.list_stages():
+            pipeline.ensure_fingerprint(name)
+        _helper_write_outputs(root, pipeline, pipeline.list_stages(), "first")
+        committed, failed = commit.commit_stages(pipeline, None)
+        assert (sorted(committed), failed) == ([_MAKE, _USE], []), committed
+        made = _helper_made(root)
+        made.unlink()
+        made.write_text("edited by hand")
+    return root
+
+
+def _helper_unreadable_made(where: pathlib.Path) -> tuple[str, ...]:
+    """Take this user's read of the cache object of test/_helper_make's locked output in the copy
+    at ``where``, which every checkout mode opens to restore it; nothing is mounted read-only."""
+    cache_dir = where / _CACHE / "files"
+    lock_data = lock.StageLock(_MAKE, lock.get_stages_dir(where / ".pivot")).read(
+        cache_dir=cache_dir
+    )
+    assert lock_data is not None, "test/_helper_make is committed"
+    (locked,) = lock_data["output_hashes"].values()
+    cache.get_cache_path(cache_dir, locked["hash"]).chmod(0)
+    return ()
+
+
+def _helper_mounted_made(where: pathlib.Path) -> tuple[str, ...]:
+    """The directory of test/_helper_make's output in the copy at ``where``, mounted read-only."""
+    return (str(_helper_made(where).parent.relative_to(where)),)
+
+
+def _helper_make_use_run(root: pathlib.Path, recorder: _StepRecorder) -> _Ended:
+    """The run of ``_helper_make_use_pipeline``, as ``_helper_run_mode``'s."""
+    pipeline = _helper_make_use_pipeline(root)
+    with state_dir_mod.entry_invocation(pipeline.resolved_state_dirs):
+        outcome, started, error = _helper_begin(root, pipeline, recorder, writes=True)
+        if started is None:
+            return _Ended(outcome, {}, None, error)
+        stages, raised = _helper_settle_all(root, pipeline, started, recorder)
+    return _Ended(outcome, stages, raised)
+
+
+def _helper_make_use_dry(root: pathlib.Path, recorder: _StepRecorder) -> _Ended:
+    """The dry run of ``_helper_make_use_pipeline``, as ``_helper_dry_mode``'s, each stage
+    with the producers it waits on."""
+    pipeline = _helper_make_use_pipeline(root)
+    with state_dir_mod.entry_invocation(pipeline.resolved_state_dirs):
+        outcome, started, error = _helper_begin(root, pipeline, recorder, writes=False)
+        if started is None:
+            return _Ended(outcome, {}, None, error)
+        walked = status_mod.walk_plan(pipeline, started, None, force=False, writes=False)
+    stages = {
+        name: (
+            *_helper_decided(
+                explanation["outcome"] if "outcome" in explanation else None,
+                explanation["reason"],
+                explanation["run_key"] if "run_key" in explanation else None,
+                recorder,
+            ),
+            tuple(explanation["waits_on"] if "waits_on" in explanation else ()),
+        )
+        for name, explanation in walked.explanations.items()
+    }
+    return _Ended(outcome, stages, None)
+
+
+def _helper_make_use_status(root: pathlib.Path, recorder: _StepRecorder) -> _Ended:
+    """``status.stage_decisions`` of ``_helper_make_use_pipeline``, as ``_helper_status_mode``'s,
+    each stage with the producers it waits on."""
+    pipeline = _helper_make_use_pipeline(root)
+    recorder.stepping = True
+    rows = status_mod.stage_decisions(
+        pipeline, None, single_stage=False, force=False, remote_run_cache=False
+    )
+    stages = {
+        row["stage"]: (
+            *_helper_decided(row["outcome"], row["reason"], row["run_key"], recorder),
+            tuple(row["waits_on"]),
+        )
+        for row in rows
+    }
+    return _Ended(start_faults._Outcome("decided", ()), stages, None)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
+@pytest.mark.parametrize(
+    ("fault", "number"),
+    [
+        pytest.param(_helper_unreadable_made, errno.EACCES, id="unreadable-object"),
+        pytest.param(_helper_mounted_made, errno.EROFS, id="read-only-mount"),
+    ],
+)
+def test_a_producer_whose_restore_fails_after_its_decision_ends_alike_with_its_consumer(
+    tmp_path: pathlib.Path, fault: Callable[[pathlib.Path], tuple[str, ...]], number: int
+) -> None:
+    """test/_helper_make is decided ``restore``, its output edited by hand, and its restore then
+    fails with ``number``: this user cannot read the cache object of its locked version, or its
+    output's directory is a read-only mount. The run's settle fails it with that error, keeping
+    its outcome and run key, and settles no stage that reads its output: test/_helper_use is
+    blocked. The dry run, which writes nothing, and status end test/_helper_make alike, with the
+    same error, and name test/_helper_use waiting on it, with no run key."""
+    project = _helper_make_use_project(tmp_path / "project")
+
+    run = _helper_mode(project, tmp_path / "run", _helper_make_use_run, fault=fault)
+    dry = _helper_mode(project, tmp_path / "dry", _helper_make_use_dry, fault=fault)
+    status = _helper_mode(project, tmp_path / "status", _helper_make_use_status, fault=fault)
+
+    ran = run.ended.stages
+    assert run.ended.raised is None, run.ended
+    assert list(ran) == [_MAKE], ran
+    kind, outcome, _, run_key = ran[_MAKE]
+    assert (kind, outcome) == ("decided", "restore"), ran
+    assert isinstance(run_key, str), ran
+    (failed,) = run.recorder.failures.items()
+    assert failed[0] == _MAKE, run.recorder.failures
+    assert isinstance(failed[1], OSError) and failed[1].errno == number, failed
+    assert not dry.recorder.writes, dry.recorder.writes
+    for predicted in (dry, status):
+        stages = predicted.ended.stages
+        assert stages[_MAKE] == (*ran[_MAKE], ()), stages
+        assert (stages[_USE][1], stages[_USE][3], stages[_USE][4]) == ("waits", None, (_MAKE,))
 
 
 # =============================================================================

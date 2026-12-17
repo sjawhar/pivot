@@ -10,10 +10,13 @@ import pytest
 
 from pivot import cli, compose, exceptions, executor, project
 from pivot.storage import cache, listing, lock, track
-from tests import helpers
+from tests import conftest, helpers
+from tests import test_status as status_tests
 from tests.cli import map_removal_project
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import click.testing
     from pytest_mock import MockerFixture
 
@@ -698,6 +701,36 @@ def test_verify_allow_missing_preserves_remote_error_subclass(
 
     assert result.exit_code != 0
     assert "no-such" in result.output
+
+
+# =============================================================================
+# A Stage Whose Step Fails After Its Decision
+# =============================================================================
+
+
+@pytest.mark.parametrize("fault", status_tests.RESTORE_FAULTS)
+def test_verify_fails_a_stage_whose_restore_fails_with_its_error_and_the_stage_below_it(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: Callable[[pathlib.Path, pytest.MonkeyPatch], str],
+) -> None:
+    """p/make's lock matches and its output was edited by hand, so the run restores that output,
+    and the restore fails: this user cannot read the cache object of its locked version, or the
+    output's directory is a read-only mount. The run fails p/make with that error. `pivot verify`
+    fails p/make with that error, though its outcome is restore, and p/use, which waits on it."""
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        status_tests._helper_edited_producer(runner, root)
+        named = fault(root, monkeypatch)
+
+        result = runner.invoke(cli.cli, ["verify", "--json"])
+
+    assert result.exit_code == 1, result.output
+    verified = _verified_stages(result.stdout)
+    assert isinstance(verified, dict), verified
+    assert verified["p/make"][0] == "failed", verified
+    assert named in verified["p/make"][1], verified
+    assert verified["p/use"][0] == "failed", verified
 
 
 # =============================================================================

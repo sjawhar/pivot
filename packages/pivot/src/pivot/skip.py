@@ -24,7 +24,7 @@ from pivot.types import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Collection, Iterable, Mapping, Sequence
 
     from pivot import explain
     from pivot.registry import RegistryStageInfo
@@ -223,7 +223,7 @@ def unreadable_deps_reason(unreadable: Sequence[str]) -> str:
     return f"Unreadable deps: {', '.join(unreadable)}"
 
 
-def _decision(  # noqa: PLR0913 - keep the outcome and its explanation consistent
+def make_decision(  # noqa: PLR0913 - keep the outcome and its explanation consistent
     stage_name: str,
     outcome: types.DecisionOutcome,
     reason: str,
@@ -240,6 +240,10 @@ def _decision(  # noqa: PLR0913 - keep the outcome and its explanation consisten
     miss: run_cache.RowMiss | None = None,
     recovery: Recovery | None = None,
 ) -> Decision:
+    """The decision of ``outcome`` for stage ``stage_name``, with the explanation that names
+    the same outcome, reason, run key, source, producers it waits on and recovery: the one
+    constructor of every decision, ``decide``'s and a failed step's
+    (``decision_inputs.failed_decision``)."""
     waiting = list(waits_on)
     explanation = types.StageExplanation(
         stage_name=stage_name,
@@ -293,7 +297,7 @@ def effective_params(stage: DecisionStage, *, force: bool) -> dict[str, Any] | D
         return parameters.get_effective_params(stage.params_instance, stage.name, stage.overrides)
     except pydantic.ValidationError as error:
         assert stage.params_instance is not None, "only params validation raises here"
-        return _decision(
+        return make_decision(
             stage.name,
             "cannot_run",
             display.compose(
@@ -327,15 +331,18 @@ def restart_refusal(
     return proofs.restart_refusal(name, outs, lock_data)
 
 
-def decide(
+def decide(  # noqa: PLR0913 - the stage and its observations beside where its producers stand
     stage: DecisionStage,
     lock_data: LockData | None,
     observer: Observer,
     *,
     force: bool,
     waits_on: Sequence[str] = (),
+    recovering: Collection[str] = (),
 ) -> Decision:
-    """Decide one stage: validate inputs, compare its lock, then try local and remote rows."""
+    """Decide one stage: validate inputs, compare its lock, then try local and remote rows. A
+    stage that waits on producers (``waits_on``) keeps its own recovery only where each of them
+    comes up to date without running (``recovering``: those of them that have a recovery)."""
     params = effective_params(stage, force=force)
     if isinstance(params, Decision):
         return params
@@ -358,7 +365,7 @@ def decide(
             reasons.append(missing_deps_reason(hashed.missing))
         if hashed.unreadable:
             reasons.append(unreadable_deps_reason(hashed.unreadable))
-        return _decision(
+        return make_decision(
             stage.name,
             "cannot_run",
             "; ".join(reasons),
@@ -383,7 +390,7 @@ def decide(
     )
     refused = restart_refusal(stage.name, stage.outs, lock_data, observer, force=force)
     if refused is not None:
-        return _decision(
+        return make_decision(
             stage.name,
             "cannot_run",
             f"Refused: {refused}",
@@ -406,7 +413,8 @@ def decide(
         else observer.unavailable_reads(lock_data),
     )
     if waits_on:
-        return _decision(
+        recovery = _waiting_recovery(stage, lock_data, changes, observer)
+        return make_decision(
             stage.name,
             "waits",
             _waits_reason(waits_on),
@@ -416,11 +424,11 @@ def decide(
             params=params,
             dep_hashes=hashes,
             changes=changes,
-            recovery=_waiting_recovery(stage, lock_data, changes, observer),
+            recovery=recovery if set(waits_on) <= set(recovering) else None,
         )
     assert run_key is not None, "known inputs have a run key"
     if force:
-        return _decision(
+        return make_decision(
             stage.name,
             "run",
             rerun_mark_reason(stage.fingerprint, current=True) or "forced",
@@ -448,7 +456,7 @@ def decide(
         except exceptions.UnreadableLinkError as error:
             # Whether the outputs match the lock is unknown, and a run or a restore would replace
             # the link: the stage cannot run until the link is readable or removed
-            return _decision(
+            return make_decision(
                 stage.name,
                 "cannot_run",
                 str(error),
@@ -461,7 +469,7 @@ def decide(
         pullable = _pull_restores_all(outputs.unavailable, outputs.empty_dirs_unrecorded)
         if matching_lock:
             if not outputs.unavailable and not outputs.empty_dirs_unrecorded:
-                return _decision(
+                return make_decision(
                     stage.name,
                     "restore" if outputs.to_restore else "skip",
                     RESTORE_REASON if outputs.to_restore else UNCHANGED_REASON,
@@ -503,7 +511,7 @@ def decide(
                     "{reason}; remote run cache: {detail}", reason=reason, detail=remote.detail
                 )
     if row is not None:
-        return _decision(
+        return make_decision(
             stage.name,
             "run_cache",
             LOCAL_RUN_CACHE_REASON if row.source == "local" else REMOTE_RUN_CACHE_REASON,
@@ -515,7 +523,7 @@ def decide(
             source=row.source,
             row=row,
         )
-    return _decision(
+    return make_decision(
         stage.name,
         "run",
         reason,
@@ -534,7 +542,7 @@ def unprepared_waits(stage_name: str, waits_on: Sequence[str], *, force: bool) -
     (its fingerprint cannot be computed, for one): ``waits``, with ``decide``'s reason and no run
     key, change or recovery. A run prepares a stage only when it settles it, once the producers it
     waits on are current, so a prediction meets none of that preparation's errors yet."""
-    return _decision(
+    return make_decision(
         stage_name,
         "waits",
         _waits_reason(waits_on),
@@ -556,9 +564,8 @@ def _waiting_recovery(
     """What brings a waiting stage up to date without running it, once each producer it waits
     on is brought up to date: where its lock matches, a pull of the outputs it lacks
     (``Recovery.PULL_OUTPUTS``), or nothing more than its producers' recovery
-    (``Recovery.UPSTREAM``) where its outputs are in place; None where it runs on its own. The
-    prediction walk keeps it only when every producer it waits on has a recovery
-    (``status._Walk.decide``)."""
+    (``Recovery.UPSTREAM``) where its outputs are in place; None where it runs on its own.
+    ``decide`` keeps it only where each producer it waits on has a recovery."""
     if changes["changed"]:
         return None
     assert lock_data is not None, "a matching lock exists"

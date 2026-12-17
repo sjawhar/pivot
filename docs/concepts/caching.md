@@ -490,8 +490,15 @@ fails; its prediction refuses with the errors the session shows.
 Each decision carries a `reason`, a `run_key` and `waits_on`. The run key is
 64 hex characters when the inputs are known, otherwise null: invalid params,
 missing or unreadable inputs and waiting stages have no key. `waits_on` lists
-only direct producers whose outcome is `run`, `cannot_run` or `waits`, not every
-stale ancestor. It is empty for other outcomes.
+only the direct producers that are not current, not every stale ancestor: one
+whose outcome is `run`, `cannot_run` or `waits`, and one whose step fails after
+its decision returned, whatever its outcome. It is empty for other outcomes.
+
+A step that fails after its decision returned (a restore that cannot read the
+cache object of the locked version, an output path on a read-only mount) keeps
+that decision's outcome, run key and `source`, with the error as its reason. The
+run fails the stage and blocks its consumers; every prediction shows each
+consumer as `waits` on it, and `pivot verify` fails it with the error.
 
 ### Decision order
 
@@ -612,8 +619,9 @@ or sshfs, NFS, overlayfs, tmpfs without `inode64`), and on systems without
 `/proc/self/mountinfo` such as macOS, a copy's outputs are read once instead. A copied output is a
 new file and is read once: `pivot status` saves the hashes it computed, so the next `pivot status`
 reads none of them. Every command that hashes a dependency or an output saves its hash the same
-way, also those that write no lock file: `pivot repro --no-commit`, `--dry-run` and `--explain`,
-`pivot verify`, `pivot diff` and `pivot plots diff`. The tracked-file pass of `pivot status`, and
+way, also those that write no lock file: `pivot repro --no-commit`, `pivot verify`, `pivot diff`
+and `pivot plots diff`. A run's predictions (`--dry-run` and `--explain`) save none: they take the
+run's own path with its writes switched off. The tracked-file pass of `pivot status`, and
 commands that materialize or track files (`pivot checkout`, `get`, `import`, `update`, `track` and
 restore), may create `state.lmdb` when they have hashes to save. The read-only comparison passes
 of explanations, diff and plots diff never create it. A save is skipped, never an error, when the

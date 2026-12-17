@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import functools
+import json
 import os
 import shutil
 import stat
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import lmdb
 import pytest
 
-from pivot import cli, config, exceptions, executor, registry, status
+from pivot import api, cli, config, discovery, exceptions, executor, registry, status
 from pivot.engine import graph as engine_graph
+from pivot.engine import start
 from pivot.executor import core as executor_core
 from pivot.remote import config as remote_config
 from pivot.remote import sync as transfer
@@ -18,13 +21,15 @@ from pivot.storage import state as state_mod
 from pivot.types import (
     OnError,
     Recovery,
+    StageDecision,
     TrackedFileInfo,
     TrackedFileStatus,
 )
-from tests import helpers
+from tests import conftest, helpers
 
 if TYPE_CHECKING:
     import pathlib
+    from collections.abc import Callable
 
     import click.testing
     from pytest_mock import MockerFixture
@@ -999,4 +1004,252 @@ def test_dry_run_keep_going_explains_each_read_of_a_restorable_path_as_after_the
     }
 
 
-# `what_if_changed` path semantics are owned by Task 3 (Copilot finding 2853197734).
+def test_walk_plan_takes_no_default_for_whether_it_saves_file_hashes(
+    set_project_root: pathlib.Path, test_pipeline: Pipeline
+) -> None:
+    """A walk's caller names whether it saves the file hashes it reads, so no prediction of a
+    run saves them by leaving it out: a call that names neither is refused."""
+    (set_project_root / ".git").mkdir(exist_ok=True)
+    plan = start.decision_plan(test_pipeline, None, single_stage=False, force=False)
+
+    with pytest.raises(TypeError, match="writes"):
+        status.walk_plan(test_pipeline, plan, None, force=False)  # pyright: ignore[reportCallIssue] - the missing keyword is what is refused
+
+
+# =============================================================================
+# A stage whose step fails
+# =============================================================================
+
+# p/make writes the file p/use reads
+_MAKE_USE_PIPELINE = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def make(text: str) -> str:
+    return text.upper()
+
+
+@stage
+def use(made: str) -> str:
+    return made + "!"
+
+
+with Pipeline("p") as pipeline:
+    use(make(pipeline.input("in.txt")))
+"""
+
+
+def _helper_edited_producer(runner: click.testing.CliRunner, root: pathlib.Path) -> None:
+    """``_MAKE_USE_PIPELINE`` at ``root``, both stages committed (`pivot commit`, which runs
+    nothing) over the outputs their run writes, then p/make's output edited by hand: p/make's
+    lock matches, so a run restores that output from the cache, and p/use's lock matches
+    p/make's lock."""
+    (root / "pipeline.py").write_text(_MAKE_USE_PIPELINE)
+    for relative, text in (
+        ("data/raw/in.txt", "text"),
+        ("data/p/make.txt", "TEXT"),
+        ("data/p/use.txt", "TEXT!"),
+    ):
+        (root / relative).parent.mkdir(parents=True, exist_ok=True)
+        (root / relative).write_text(text)
+    committed = runner.invoke(cli.cli, ["commit"])
+    assert committed.exit_code == 0, committed.output
+    made = root / "data" / "p" / "make.txt"
+    made.unlink()  # the committed output can be a read-only link of its cache object
+    made.write_text("HAND EDITED")
+
+
+def _helper_unreadable_object(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Take this user's read of the cache object of p/make's locked output, which every checkout
+    mode opens to restore it. The path the restore's error names."""
+    del monkeypatch
+    cache_dir = root / ".pivot" / "cache" / "files"
+    lock_data = lock.StageLock("p/make", lock.get_stages_dir(root / ".pivot")).read(
+        cache_dir=cache_dir
+    )
+    assert lock_data is not None, "p/make is committed"
+    (locked,) = lock_data["output_hashes"].values()
+    held = cache.get_cache_path(cache_dir, locked["hash"])
+    held.chmod(0)
+    return str(held)
+
+
+def _helper_statvfs(
+    real: Callable[[str | os.PathLike[str]], os.statvfs_result],
+    mount: str,
+    path: str | os.PathLike[str],
+) -> os.statvfs_result:
+    """``real``'s figures for ``path``, with ``ST_RDONLY`` at or below ``mount``."""
+    found = real(path)
+    resolved = os.path.realpath(path)
+    if resolved != mount and not resolved.startswith(mount + os.sep):
+        return found
+    return os.statvfs_result((*found[:8], found.f_flag | os.ST_RDONLY, *found[9:]))
+
+
+def _helper_read_only_mount(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Make p/make's output directory behave, in this process, as a filesystem mounted read-only
+    there, which this user cannot make: ``os.statvfs`` at or below it reports ``ST_RDONLY``,
+    which the restore reads before it writes. The path the restore's error names."""
+    mount = os.path.realpath(root / "data" / "p")
+    monkeypatch.setattr(os, "statvfs", functools.partial(_helper_statvfs, os.statvfs, mount))
+    return str(root / "data" / "p" / "make.txt")
+
+
+# Each way p/make's restore fails after its decision, by project root: the path its error names
+RESTORE_FAULTS = [
+    pytest.param(
+        _helper_unreadable_object,
+        id="unreadable-object",
+        marks=pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-0 object"),
+    ),
+    pytest.param(_helper_read_only_mount, id="read-only-mount"),
+]
+
+
+def _helper_document(runner: click.testing.CliRunner, *argv: str) -> dict[str, Any]:
+    result = runner.invoke(cli.cli, list(argv))
+    assert result.exit_code == 0, result.output
+    return json.loads(result.stdout)
+
+
+def _helper_explained(runner: click.testing.CliRunner, *argv: str) -> dict[str, str]:
+    """The status line each stage's explanation gives (``console.Console.explain_stage``, on
+    stderr), by stage."""
+    result = runner.invoke(cli.cli, [*argv, "--explain"])
+    assert result.exit_code == 0, result.output
+    shown = dict[str, str]()
+    stage = ""
+    for line in result.stderr.splitlines():
+        if line.startswith("Stage: "):
+            stage = line.removeprefix("Stage: ")
+        elif line.startswith("  Status: "):
+            shown[stage] = line.removeprefix("  Status: ")
+    return shown
+
+
+@pytest.mark.parametrize("fault", RESTORE_FAULTS)
+def test_a_producer_whose_restore_fails_fails_alone_and_its_consumer_waits_on_every_surface(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: Callable[[pathlib.Path, pytest.MonkeyPatch], str],
+) -> None:
+    """p/make is decided ``restore`` (its output edited by hand), and its restore then fails:
+    this user cannot read the cache object of its locked version, or its output's directory is
+    a read-only mount. `pivot repro` fails p/make with the restore's error, keeping that
+    outcome and its run key, and blocks p/use. Each prediction names p/make as the run does, with
+    the local source a restore has, and p/use waiting on p/make, whose outputs it takes nothing
+    of: `stage_decisions`, `pivot status`, its `--explain`, `repro --dry-run` and `--explain`."""
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_edited_producer(runner, root)
+        named = fault(root, monkeypatch)
+        pipeline = discovery.discover_pipeline(root)
+        assert pipeline is not None, "the project defines a pipeline"
+        decided = {row["stage"]: row for row in api.stage_decisions(pipeline)}
+        shown = _helper_document(runner, "status", "--json")["stages"]
+        explained = _helper_document(runner, "status", "--explain", "--json")["stages"]
+        dry = _helper_document(runner, "repro", "--dry-run", "--json")["stages"]
+        statuses = [_helper_explained(runner, command) for command in ("status", "repro")]
+        ran = runner.invoke(cli.cli, ["repro", "--jsonl"])
+
+    completed = helpers.completed_stages(ran.stdout)
+    made = completed["p/make"]
+    assert (ran.exit_code, made["status"], made["outcome"]) == (1, "failed", "restore"), ran.output
+    reason = made["reason"]
+    run_key = made["run_key"]
+    assert isinstance(reason, str) and named in reason, reason
+    assert isinstance(run_key, str) and len(run_key) == 64, made
+    assert completed["p/use"]["status"] == "blocked", completed
+    assert decided["p/make"] == StageDecision(
+        stage="p/make",
+        outcome="restore",
+        source="local",
+        reason=reason,
+        run_key=run_key,
+        waits_on=[],
+    )
+    used = decided["p/use"]
+    assert (used["outcome"], used["run_key"], used["waits_on"]) == ("waits", None, ["p/make"])
+    for rows in (shown, explained):
+        by_name = {row["name"]: row for row in rows}
+        assert (by_name["p/make"]["outcome"], by_name["p/make"]["run_key"]) == ("restore", run_key)
+        assert by_name["p/make"]["reason"] == reason
+        assert (by_name["p/use"]["outcome"], by_name["p/use"]["run_key"]) == ("waits", None)
+        assert by_name["p/use"]["upstream_stale"] == ["p/make"]
+    assert {name: (row["outcome"], row["run_key"]) for name, row in dry.items()} == {
+        "p/make": ("restore", run_key),
+        "p/use": ("waits", None),
+    }
+    assert dry["p/make"]["reason"] == reason
+    for status_lines in statuses:
+        assert status_lines == {"p/make": "RESTORE", "p/use": "WAITS"}, status_lines
+
+
+def test_status_of_a_target_names_a_failed_step_once(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """`pivot status p/use` walks the target's stages, then the whole pipeline for its orphan
+    reports. p/make's lock is a directory, so its step fails, and the warning that names that
+    lock appears once: the second walk warns about nothing."""
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_edited_producer(runner, root)
+        lock_path = lock.StageLock("p/make", lock.get_stages_dir(root / ".pivot")).path
+        lock_path.unlink()
+        lock_path.mkdir()
+
+        result = runner.invoke(cli.cli, ["status", "--json", "p/use"])
+
+    assert result.exit_code == 0, result.output
+    rows = {row["name"]: row for row in json.loads(result.stdout)["stages"]}
+    assert (rows["p/make"]["outcome"], rows["p/use"]["outcome"]) == ("cannot_run", "waits")
+    assert str(lock_path) in rows["p/make"]["reason"], rows
+    assert len([line for line in result.stderr.splitlines() if str(lock_path) in line]) == 1, (
+        result.stderr
+    )
+
+
+# p/produce, the producer of the mapped stage p/mapped, reads globals(), which its fingerprint
+# refuses
+_BROKEN_PRODUCER_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, stage
+
+
+@stage
+def produce() -> Annotated[dict[str, str], directory]:
+    return {f"part{len(globals())}.txt": "part"}
+
+
+@stage
+def mapped(part: str) -> str:
+    return part.upper()
+
+
+with Pipeline("p") as pipeline:
+    mapped(pipeline.map(produce()))
+"""
+
+
+def test_expand_current_refuses_over_an_unfingerprintable_producer_with_its_steps_error(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, mocker: MockerFixture
+) -> None:
+    """p/produce cannot be fingerprinted, so its step in the walk of the producers fails, and the
+    expansion refuses p/mapped with that step's error, which the walk keeps: p/produce is
+    fingerprinted once, in its step."""
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "pipeline.py").write_text(_BROKEN_PRODUCER_PIPELINE)
+        pipeline = discovery.discover_pipeline(root)
+        assert pipeline is not None, "the project defines a pipeline"
+        fingerprinted = mocker.spy(registry.StageRegistry, "ensure_fingerprint")
+
+        result, walked = status.expand_current(pipeline)
+
+    attempts = [call for call in fingerprinted.call_args_list if call.args[1] == "p/produce"]
+    assert len(attempts) == 1, fingerprinted.call_args_list
+    reason = walked.explanations["p/produce"]["reason"]
+    assert "globals()" in reason, reason
+    assert result["refused"] == {"p/mapped"}
+    assert result["not_expanded"] == {"p/mapped": reason}

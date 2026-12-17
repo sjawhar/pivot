@@ -19,7 +19,7 @@ from pivot.storage import listing, lock, track
 from pivot.types import HashInfo, LockData, PipelineStatus, PipelineStatusInfo, is_dir_hash
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Collection
 
     from pivot.remote import protocol
 
@@ -374,14 +374,27 @@ def _create_remote_if_needed(allow_missing: bool) -> protocol.RemoteStorage | No
 
 def _status_from_explanations(
     explanations: list[types.StageExplanation],
+    failed: Collection[str],
     *,
     allow_missing: bool = False,
 ) -> list[PipelineStatusInfo]:
-    """Convert rich explanations to verification status, retaining changed dep identities."""
+    """Convert rich explanations to verification status, retaining changed dep identities. A
+    stage whose step failed (``failed``, ``status.WalkResult.errors``) is stale with its error,
+    whatever outcome it keeps: the run fails it."""
     statuses = list[PipelineStatusInfo]()
     for explanation in explanations:
         assert "outcome" in explanation, "verify consumes walked stage decisions"
         reason = explanation["reason"]
+        if explanation["stage_name"] in failed:
+            statuses.append(
+                PipelineStatusInfo(
+                    name=explanation["stage_name"],
+                    status=PipelineStatus.STALE,
+                    reason=reason,
+                    upstream_stale=explanation["upstream_stale"],
+                )
+            )
+            continue
         current = explanation["outcome"] in ("skip", "restore") or (
             allow_missing
             and explanation["outcome"] == "run"
@@ -621,7 +634,9 @@ def verify(
     # Rich explanations, so lock-only dependency mismatches identify the producer artifact in
     # verification output
     explanations = status_mod.explanations_shown(pipeline, walked, resolved, None)
-    pipeline_status = _status_from_explanations(explanations, allow_missing=allow_missing)
+    pipeline_status = _status_from_explanations(
+        explanations, walked.errors.keys(), allow_missing=allow_missing
+    )
 
     if not pipeline_status:
         raise click.ClickException("No stages to verify.")

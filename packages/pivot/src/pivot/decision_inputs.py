@@ -22,7 +22,7 @@ from pivot.types import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
     import pygtrie
 
@@ -236,12 +236,14 @@ def try_skip_via_run_cache(
     claims: ownership.StageClaims | None = None,
     restore: bool = True,
     foresee: bool = False,
+    stop: threading.Event | None = None,
 ) -> RunCacheSkipResult | None:
     """Restore all cached outputs from the run-cache row ``entry``: the local one
     (``run_cache_row``) or one read from the remote (``executor.settle``). With ``restore``
     False, only check that every output can be restored, writing nothing to the workspace or
     cache (``stage_files.restore_outputs_to_hashes``), and with ``foresee`` raise what the
-    restore meets before it writes, as reads tell.
+    restore meets before it writes, as reads tell. Once ``stop`` is set, a wait for an output's
+    restore lock ends with ``exceptions.RunStopped``.
 
     No lock records the entry's outputs until one is written (never, under ``--no-commit``), so
     each restore records the ``*.pvt`` members it writes as the stage's (``claims``) first. An
@@ -267,6 +269,7 @@ def try_skip_via_run_cache(
         file_hash_entries=restored_entries,
         claims=claims,
         recorded_by=listing.RUN_CACHE_ROW_RECORDS,
+        stop=stop,
     )
     if not restoration.available:
         return None
@@ -633,35 +636,28 @@ def failed_decision(
     stage_name: str, error: Exception, after: skip.Decision | None
 ) -> skip.Decision:
     """The decision of a stage whose step failed with ``error``: ``cannot_run`` with no run key
-    where no decision had returned, else the outcome and run key of ``after``, the last one; its
-    reason is the error's (``failed_reason``)."""
-    reason = failed_reason(error)
-    outcome: types.DecisionOutcome = "cannot_run" if after is None else after.outcome
-    run_key = None if after is None else after.run_key
-    return skip.Decision(
-        outcome=outcome,
-        reason=reason,
-        source=None,
-        run_key=run_key,
-        waits_on=[],
-        explanation=types.StageExplanation(
-            stage_name=stage_name,
-            will_run=skip.will_run(outcome),
-            is_forced=False,
-            reason=reason,
-            code_changes=[],
-            param_changes=[],
-            dep_changes=[],
-            upstream_stale=[],
-            outcome=outcome,
-            run_key=run_key,
-            waits_on=[],
-        ),
+    where no decision had returned, else the outcome, source and run key of ``after``, the last
+    one; its reason is the error's (``failed_reason``). The run fails the stage whatever its
+    outcome (``failed_result``)."""
+    if after is None:
+        return skip.make_decision(
+            stage_name,
+            "cannot_run",
+            failed_reason(error),
+            force=False,
+            run_key=None,
+            params=None,
+            dep_hashes={},
+        )
+    return skip.make_decision(
+        stage_name,
+        after.outcome,
+        failed_reason(error),
+        force=False,
+        run_key=after.run_key,
         params=None,
         dep_hashes={},
-        to_restore=[],
-        row=None,
-        miss=None,
+        source=after.source,
     )
 
 
@@ -852,6 +848,7 @@ class Step:
         open_db: Callable[[], state.StateDB | None],
         *,
         waits_on: Sequence[str] = (),
+        recovering: Collection[str] = (),
         known: Mapping[ArtifactIdentity, HashInfo] | None = None,
         lock_known: Mapping[ArtifactIdentity, HashInfo | None] | None = None,
         unreadable_listings: Mapping[ArtifactIdentity, str] | None = None,
@@ -867,7 +864,8 @@ class Step:
         workspace through that database and decide the stage on them (``skip.decide``),
         dependencies taking ``known``'s hashes before the disk's. A stage that waits on
         producers decides with no lock where its lock cannot be read: a run reads that lock when
-        it settles the stage, once those producers are current. The step keeps None as its
+        it settles the stage, once those producers are current; ``recovering`` names those of
+        them that come up to date without running (``skip.decide``). The step keeps None as its
         decision first and the decision once it returns.
 
         Without writes, the step takes the run's settle's path with its writes off: before the
@@ -908,7 +906,14 @@ class Step:
             hashed_dirs=hashed_dirs,
         )
         try:
-            decision = skip.decide(stage, lock_data, observer, force=self.force, waits_on=waits_on)
+            decision = skip.decide(
+                stage,
+                lock_data,
+                observer,
+                force=self.force,
+                waits_on=waits_on,
+                recovering=recovering,
+            )
         finally:
             self.file_hash_entries.extend(entries)
         self.tell(decision)

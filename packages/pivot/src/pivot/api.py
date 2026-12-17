@@ -158,7 +158,9 @@ def stage_decisions(
     The list includes instances and mapped stages not yet expanded, but no orphaned instance.
     Each row has ``stage``, ``outcome``, ``source``, ``reason``, ``run_key`` and ``waits_on``.
     A run key is the 64-hex key when inputs are known, otherwise None. ``waits_on`` names only
-    direct producers whose decision is run, waits or cannot_run; other outcomes have no waits.
+    the direct producers that are not current: one whose decision is run, waits or cannot_run,
+    and one whose step failed after its decision returned, which keeps that decision's outcome,
+    run key and source, with the error as its reason. Other outcomes have no waits.
 
     Each target names a stage, a mapped stage or an instance (``<mapped stage>@<key>``) as every
     command takes it (``names.resolve_target``): by its whole name, or by the part after a ``/``
