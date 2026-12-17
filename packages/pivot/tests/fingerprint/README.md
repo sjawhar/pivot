@@ -194,7 +194,8 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   it; code records an absence, so a move that changes which code is held changes the exact graph
   instead. The fallback fires only where the exact graph cannot see a permutation (P2), the values
   formed and the characters written stay linear (P3), and a warm second fingerprint agrees with the
-  cold one (P4). Each eligible write's value is one a producer computes from the objects its
+  cold one (P4). The order of tied set members, where a report with no form of its own names a
+  class before the report that labels it, changes neither graph. Each eligible write's value is one a producer computes from the objects its
   observation names. A key computed from a value and a copy of a part of an observation, named
   limits of decision 3, must fail P1 and nothing else. Functions a set holds directly, or through a
   `<locals>` closure, keyed by rank, are spec v17's placed limit and not drawn.

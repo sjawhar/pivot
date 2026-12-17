@@ -1303,6 +1303,12 @@ def _helper_shape(kind: str, values: _Values, moved: _Values, **axes: typing.Any
     return dataclasses.replace(_PLAIN, kind=kind, values=values, moves=((moved, None),), **axes)
 
 
+# Holders in the instances of a class with no source, reached through metadata, each instance in a
+# set also holding `_BOX`: a report with no form of its own names that class before the report
+# that labels it.
+_SOURCELESS_METADATA = _helper_shape(
+    "int", ("1", "2"), ("2", "1"), placement="sourceless-instance", item="_BOX", route="metadata"
+)
 # One shape of each class the value-blind graph can follow, run on every run so a sample that
 # draws none of them still checks it: entries ordered by their copies inside a form the graph
 # labels as text; holders reached through sibling sets that tie; holders in a class with no source
@@ -1317,14 +1323,7 @@ _CLASSES = (
     _helper_shape("int", ("1", "1", "2"), ("1", "2", "1"), placement="nested-set"),
     _helper_shape("str", ("'a'", "'b'"), ("'b'", "'a'"), placement="sourceless-class"),
     _helper_shape("str", ("'a'", "'b'"), ("'b'", "'a'"), placement="sourceless-instance"),
-    _helper_shape(
-        "int",
-        ("1", "2"),
-        ("2", "1"),
-        placement="sourceless-instance",
-        item="_BOX",
-        route="metadata",
-    ),
+    _SOURCELESS_METADATA,
     _helper_shape("intenum", ("Number.ONE", "Number.TWO"), ("Number.TWO", "Number.ONE")),
     _helper_shape(
         "strenum",
@@ -1392,6 +1391,62 @@ def test_a_move_of_eligible_values_keeps_the_value_blind_graph_and_fires_no_need
 ) -> None:
     """P1 to P4 of the module docstring, for one generated shape and each of its moves."""
     _helper_moves_keep_the_value_blind_graph(same_stat_project, monkeypatch, mocker, shape)
+
+
+# `SourcelessPair` as `_HEAD` writes it, and with one hash for every instance, so a set of them
+# iterates in the order they are made; and the generator expression that makes the
+# `sourceless-instance` placement's members, and that expression reversed.
+_SOURCELESS_PAIR = 'SourcelessPair = type("SourcelessPair", (), {"__init__": Pair.__init__})'
+_ONE_HASH_PAIR = (
+    'SourcelessPair = type("SourcelessPair", (), '
+    + '{"__init__": Pair.__init__, "__hash__": lambda self: 0})'
+)
+_MEMBERS_FORWARD = "for h, name in zip(_HS, NAMES))"
+_MEMBERS_BACKWARD = "for h, name in reversed(tuple(zip(_HS, NAMES))))"
+
+
+@dataclasses.dataclass(frozen=True)
+class _MemberOrderShape(_Shape):
+    """A `sourceless-instance` shape whose set members share one hash, so the set holds them in
+    the order they are made: the holders' order, or that order reversed where `backward`."""
+
+    backward: bool = False
+
+    @typing.override
+    def source(self, values: _Values, second: _Values | None) -> str:
+        text = super().source(values, second)
+        assert text.count(_SOURCELESS_PAIR) == 1, "The prelude writes `SourcelessPair` once"
+        assert text.count(_MEMBERS_FORWARD) == 1, "The placement makes the members once"
+        text = text.replace(_SOURCELESS_PAIR, _ONE_HASH_PAIR)
+        return text.replace(_MEMBERS_FORWARD, _MEMBERS_BACKWARD) if self.backward else text
+
+
+def test_the_order_of_set_members_changes_neither_relation_graph(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+) -> None:
+    """Holders in the instances of a class with no source, reached through metadata, each
+    instance in a set also holding `_BOX` (`_SOURCELESS_METADATA`), whose instances share one
+    hash, so the set iterates in the order they are made: the report with no form of its own
+    that names their class comes before the report that labels it in one order and not in the
+    other. The value-blind and the exact graph's certificates are the same in both orders, each
+    made twice."""
+    monkeypatch.syspath_prepend(str(same_stat_project))
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    fields = {
+        field.name: getattr(_SOURCELESS_METADATA, field.name)
+        for field in dataclasses.fields(_Shape)
+    }
+    certificates = dict[tuple[bool, int], tuple[tuple[str, ...], tuple[str, ...]]]()
+    for run in range(2):
+        for backward in (False, True):
+            shape = _MemberOrderShape(**fields, backward=backward)
+            result = _helper_fingerprint(
+                route, monkeypatch, mocker, shape, shape.values, shape.second
+            )
+            certificates[backward, run] = (tuple(result.blind), tuple(result.exact))
+    assert len(set(certificates.values())) == 1, f"Certificates by order and run: {certificates}"
 
 
 # One shape of each class or function holder whose source writes the value, run on every run

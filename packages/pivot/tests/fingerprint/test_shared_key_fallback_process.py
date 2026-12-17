@@ -2304,7 +2304,7 @@ def test_a_functional_enum_holder_hides_no_definition_of_the_pipeline(
     only by their bodies, sit on the lines that span covers in `enum.py`; a source edit swaps
     their defaults. The manifest changes with no warning, and a cache-enabled fingerprint equals
     the fresh one."""
-    first = enum.Enum.__firstlineno__
+    first = typing.cast("int", vars(enum.Enum)["__firstlineno__"])
     last = first + loaded_source.getsource(enum.Enum).count("\n") - 1
     padding = "\n" * first
     if first + _FUNCTIONAL_ENUM_PIPELINE.count("\n") > last:
