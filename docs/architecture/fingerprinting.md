@@ -405,10 +405,6 @@ neither refinement nor search and retain their existing manifests.
 
 For the measured equal-member-set family of size N, search leaves stay constant,
 verification work grows as O(N²), and refinement's sorting makes the total cost O(N² log N).
-At source `8075c741`, equal-member sets of size 10, 50, 100 and 200 took median whole-digest
-CPU times of 0.0042, 0.061, 0.21 and 0.85 seconds over nine samples per size, with one leaf
-each. The same-code chain of depth 1,000 took 2.02 seconds, with one leaf and no search.
-These are measured relation-encoding costs, not a polynomial bound on general exact search.
 Only projections with a `values:` entry pay for relation encoding; shared-value collection
 and manifest-cache replay have the separate costs described below.
 

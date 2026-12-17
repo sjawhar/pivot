@@ -122,12 +122,6 @@ def _helper_metadata(meta: str, score: str = _SUM, before: str = "") -> str:
     return _METADATA.format(before=before, score=score, meta=meta)
 
 
-# The shapes come from the tester's probes under
-# gs://theorem-build-io/out/BET-2642/01a267b2-37ca-70ab-bd24-f4d145dfe2c8/ (tester13-evidence/
-# probe33.py and probe37.py, tester14-evidence/probe39.py and probe40.py), and from the
-# reviewer's shapes_tied.py, r8_enum.py and r8_ext.py in gs://theorem-build-io/out/BET-2642/
-# 01a26b88-685a-730d-90e7-30ceec83ac3b/reviewer-r8-probes-ed94993f.tgz, the reviewer's findings
-# A and B; each id names the probe and its case.
 _MOVES = [
     # Three holders whose values repeat: a move changes which holders share a value.
     pytest.param(

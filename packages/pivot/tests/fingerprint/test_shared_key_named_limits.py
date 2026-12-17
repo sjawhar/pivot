@@ -422,8 +422,7 @@ def test_a_swap_of_values_under_dict_keys_computed_from_them_reruns_the_stage(
     project: Callable[[tuple[int, int]], dict[str, str]],
     outputs: dict[tuple[int, int], str],
 ) -> None:
-    """A named limit, decision 3 (dispatch://BET-36/comment/737ee864-d974-4fea-8953-08947e969d21),
-    placed on BET-1969 (dispatch://BET-1969): a dict key computed from the value of the holder it
+    """A named limit, decision 3, placed on BET-1969: a dict key computed from the value of the holder it
     reaches, `{h.VALUE * 10: h.read}` for two loads of one module or `{_H0() * 10: _H0}` for two
     `_helper` defaults, equals no observation, so the value-blind graph does not mask it as a copy,
     and it moves with the value. A source swap of the values leaves the manifest as it was, so
@@ -437,8 +436,7 @@ def test_a_swap_of_values_under_dict_keys_computed_from_them_reruns_the_stage(
 def test_a_swap_of_values_under_crossed_dict_keys_computed_from_them_reruns_the_stage(
     tmp_path: pathlib.Path,
 ) -> None:
-    """A named limit, decision 3 (dispatch://BET-36/comment/737ee864-d974-4fea-8953-08947e969d21),
-    placed on BET-1969 (dispatch://BET-1969): a dict key computed from the other holder's value,
+    """A named limit, decision 3, placed on BET-1969: a dict key computed from the other holder's value,
     `{_H1() * 10: _H0, _H0() * 10: _H1}` for two `_helper` defaults, equals no observation, so the
     value-blind graph does not mask it as a copy. A source swap of the defaults leaves the
     manifest as it was, so `pivot repro` keeps the old output while `pivot repro --force` writes
@@ -454,8 +452,7 @@ def test_a_swap_of_values_under_crossed_dict_keys_computed_from_them_reruns_the_
 def test_a_swap_of_values_under_attribute_names_computed_from_them_reruns_the_stage(
     tmp_path: pathlib.Path,
 ) -> None:
-    """A named limit, decision 3 (dispatch://BET-36/comment/737ee864-d974-4fea-8953-08947e969d21),
-    placed on BET-1969 (dispatch://BET-1969): a class attribute named from the value of the holder
+    """A named limit, decision 3, placed on BET-1969: a class attribute named from the value of the holder
     it holds, `setattr(Registry, f"h{h.VALUE * 10}", h.read)` read as `Registry.h10`, equals no
     observation, so the value-blind graph does not mask it as a copy, and it moves with the value.
     A source swap of the values leaves the manifest as it was, so `pivot repro` keeps the old
@@ -472,8 +469,7 @@ def test_a_swap_of_values_under_attribute_names_computed_from_them_reruns_the_st
 def test_a_swap_of_values_under_indexes_set_from_them_reruns_the_stage(
     tmp_path: pathlib.Path,
 ) -> None:
-    """A named limit, decision 3 (dispatch://BET-36/comment/737ee864-d974-4fea-8953-08947e969d21),
-    placed on BET-1969 (dispatch://BET-1969): an index set from the value of the holder it holds,
+    """A named limit, decision 3, placed on BET-1969: an index set from the value of the holder it holds,
     `slots[h.VALUE] = h.read` read as `slots[1]`, is never masked, because masking an index equal
     to its holder's value would rerun every tuple of holders whose values equal their positions.
     The index moves with the value, and a source swap of the values leaves the manifest as it was,
@@ -490,8 +486,7 @@ def test_a_swap_of_values_under_indexes_set_from_them_reruns_the_stage(
 def test_a_swap_of_values_in_sets_built_from_them_reruns_the_stage(
     tmp_path: pathlib.Path,
 ) -> None:
-    """A named limit, decision 3 (dispatch://BET-36/comment/737ee864-d974-4fea-8953-08947e969d21),
-    placed on BET-1969 (dispatch://BET-1969): two holders with the values 1 and 2, each held with
+    """A named limit, decision 3, placed on BET-1969: two holders with the values 1 and 2, each held with
     its own `frozenset({1, h.VALUE})`. The set built at load time has one member where the value
     is 1, so its size tells the holders apart even once every scalar in it is masked, and it moves
     with the value. A source swap of the values leaves the manifest as it was, so `pivot repro`
@@ -521,8 +516,7 @@ def test_a_value_swapped_together_with_a_second_keys_values_reruns_the_stage(
     graph masks both and the stage takes the fallback, so `pivot repro` reruns it. Where `y` holds
     different code on each holder, one absence, it is not eligible, so its code tells the holders
     apart in the value-blind graph, and the swap leaves all Pivot reads as it was and changes only
-    which tag goes with it: a named limit placed on BET-1969
-    (dispatch://BET-1969/comment/80f37248-bcc2-4574-8018-9075c07f6dad), where `pivot repro`
+    which tag goes with it: a named limit placed on BET-1969, where `pivot repro`
     keeps the old output while `pivot repro --force` writes the new one, so the last assertion
     fails until BET-1969 sees the read."""
     outputs = {
@@ -544,8 +538,7 @@ def test_a_swap_of_the_bases_of_two_pydantic_models_reruns_the_stage(
     reads, the walk's edge from `M` to the base, whose code holds its config, so it tells the
     holders apart in the value-blind graph, and after the swap the model naming `Base1` still
     holds `Base1`'s config: only which unread tag goes with that pair changed. A named limit
-    placed on BET-1969 (dispatch://BET-2642/comment/2680e558-28a5-4b42-b70a-87e5bfc8a389), the
-    class of dispatch://BET-1969/comment/80f37248-bcc2-4574-8018-9075c07f6dad, where
+    placed on BET-1969, where
     `pivot repro` keeps the old output while `pivot repro --force` writes the new one, so the
     last assertion fails until BET-1969 sees the read."""
     outputs = {
@@ -582,8 +575,8 @@ def test_a_swap_of_values_in_holders_a_reached_function_makes_reruns_the_stage(
     a `functools.partial`; a source edit swaps the literals. No definition encloses such a
     holder, so the value-blind graph keeps each factory's code, and after the swap the factory
     whose text holds 1 still makes the holder whose value is 1: only which unread tag goes with
-    that pair changed. The second named limit, kept reached code moved with the value
-    (dispatch://BET-2642/comment/effb5418-a2aa-4c9d-9768-d1d7f6880405), placed on BET-1969, where
+    that pair changed. The second named limit, kept reached code moved with the value,
+    placed on BET-1969, where
     `pivot repro` keeps the old output while `pivot repro --force` writes the new one, so the
     last assertion fails until BET-1969 sees the read."""
     outputs = {

@@ -2345,8 +2345,7 @@ def test_dict_keys_copied_from_the_other_holders_value_rerun_with_the_fallback(
     after_values: tuple[int, int],
 ) -> None:
     """Each dict key is a copy of the other holder's value: the value-blind graph masks each key
-    equal to any eligible observation, whichever holder it reaches
-    (dispatch://BET-2642/comment/a987a8b9-0c24-4cb3-86cf-cdc0c6cbbded), so the holders
+    equal to any eligible observation, whichever holder it reaches, so the holders
     look symmetric and a source swap of the defaults, which moves each key with the value it
     copies, takes the fallback, and the swap, which changes the stage's output, changes the
     manifest. A tuple of the same pairs keeps its indices, so there the swap changes the manifest

@@ -323,7 +323,7 @@ _EQUAL_COPY_PRODUCERS = (
 _REFUSED = "so Pivot cannot compare the holders of"
 # The producers whose copies the generator draws none of. A copy of a part of an observation, not
 # all of it, can only be computed from the observation at load time, so it is a named limit of
-# decision 3 (dispatch://BET-2642/comment/db80b58a-a527-415a-8121-ea2d2edf8f12, BET-1969), held as
+# decision 3 (BET-1969), held as
 # expected failures below: `cache_parameters()` holds the fields of an `lru_cache` holder's
 # `[maxsize, typed]` observation, and is never that list itself.
 _PART_PRODUCERS = ("cache-parameters", "default-element", "model-config-field")
@@ -518,8 +518,7 @@ _SET_WRAPPERS = ("plain", "set", "frozenset-subclass", "set-subclass")
 # namespace of a class from source or of one with no source; or each holder as the attribute its
 # value names, which only a `str` value can. A name computed from a value but not equal to it,
 # such as `repr(v)` or `str(1)`, is a named limit of decision 3
-# (dispatch://BET-36/comment/737ee864-d974-4fea-8953-08947e969d21,
-# `test_shared_key_named_limits.py`), held as an expected failure below.
+# (`test_shared_key_named_limits.py`), held as an expected failure below.
 _ANNOTATED = "typing.Annotated[int, LABELLED]"
 _ROUTES: dict[str, tuple[str, str, str]] = {
     "walk": ("", "LABELLED", "int"),
@@ -968,8 +967,7 @@ def _shapes(draw: st.DrawFn) -> _Shape:
     two_keys = producer == "default" and kind != "absence" and draw(st.booleans())
     second = values() if two_keys else None
     # Different code under the second key, no plain value beside it, is not eligible and tells the
-    # holders apart, so a move of both keys together is a named limit
-    # (dispatch://BET-2642/comment/c5125885-202d-42ca-8868-81cb1c1edd9f).
+    # holders apart, so a move of both keys together is a named limit.
     hypothesis.assume(kind != "code" or second is None or "1" in second or len(set(second)) == 1)
     # The module constants that name the values come before the functions code values name.
     names = (
@@ -1255,8 +1253,7 @@ def _helper_moves_keep_the_value_blind_graph(
         assert after.written <= characters, f"P3: {after.written} characters, bound {characters}"
         # The manifest's `values:` entry records each eligible key's observations, so a move that
         # changes them, as True and False moved to True and 1 does, changes the manifest whatever
-        # the value-blind graph does (ruling C,
-        # dispatch://BET-2642/comment/4027dc53-d5d3-458b-b1c9-1716b26c4f09).
+        # the value-blind graph does.
         changed = [
             key
             for key in before.observations.keys() | after.observations.keys()
@@ -1652,9 +1649,8 @@ def test_keys_computed_from_values_are_a_named_limit(
     mocker: pytest_mock.MockerFixture,
 ) -> None:
     """A dict key computed from a holder's value, `str(v) + "!"`, equals no observation, so the
-    value-blind graph does not mask it, and it moves with the value: P1 fails by design
-    (dispatch://BET-36/comment/737ee864-d974-4fea-8953-08947e969d21), and any other failure
-    fails the test."""
+    value-blind graph does not mask it, and it moves with the value: P1 fails by design,
+    and any other failure fails the test."""
     shape = _helper_shape("int", ("1", "2"), ("2", "1"))
     computed = dataclasses.replace(shape, item="str(_copy(h)) + '!'")
     with pytest.raises(AssertionError, match=r"^P1: "):
@@ -1712,7 +1708,7 @@ def test_copies_of_a_part_of_an_observation_are_a_named_limit(
 ) -> None:
     """A key that copies a part of an observation, not all of it, equals no observation, so the
     value-blind graph does not mask it, and it moves with the value: P1 fails by design
-    (dispatch://BET-2642/comment/db80b58a-a527-415a-8121-ea2d2edf8f12, BET-1969), and any other
+    (BET-1969), and any other
     failure fails the test."""
     with pytest.raises(AssertionError, match=r"^P1: "):
         _helper_moves_keep_the_value_blind_graph(same_stat_project, monkeypatch, mocker, shape)
