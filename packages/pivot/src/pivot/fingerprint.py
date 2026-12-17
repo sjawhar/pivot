@@ -1931,9 +1931,17 @@ type _RelationEvent = (
     | _KeyEvent
     | _EntryEvent
 )
-# How to form a value root again (`_relation_root_form`): `("value", value, subject)`, or a
-# partial's `("args", partial, subject)` or `("kwargs", partial, subject)`.
-type _RelationRoot = tuple[typing.Literal["value", "args", "kwargs"], Any, str]
+# How to form a value root again (`_relation_root_form`): `(VALUE, value, subject)`, or a
+# partial's `(ARGS, partial, subject)` or `(KWARGS, partial, subject)`.
+type _RelationRoot = tuple[_RootKind, Any, str]
+
+
+class _RootKind(enum.Enum):
+    """How a relation digest forms a value root again (`_RelationRoot`)."""
+
+    VALUE = "value"
+    ARGS = "args"
+    KWARGS = "kwargs"
 
 
 def _relation_log(node: _Node) -> list[_RelationEvent]:
@@ -2083,7 +2091,7 @@ def _observe_unwritten(binding_ref: str, value: Any, kind: _ValueKind) -> None:
     another reference, is a part of the binding's value, not all of it."""
     member = _active_binding.get()
     if kind in _UNWRITTEN_KINDS and member is not None and member.binding_ref == binding_ref:
-        member.unwritten.append(("value", value, _DEFAULT_SUBJECT))
+        member.unwritten.append((_RootKind.VALUE, value, _DEFAULT_SUBJECT))
 
 
 def _recorded_reads_hold(func: Callable[..., Any], reads: list[object]) -> bool:
@@ -2732,7 +2740,7 @@ class _RelationForms:
     __slots__ = ("identities", "items", "roots", "targets")
 
     def __init__(self) -> None:
-        self.roots: dict[tuple[str, int, str], tuple[object, _Form]] = {}
+        self.roots: dict[tuple[_RootKind, int, str], tuple[object, _Form]] = {}
         self.items: dict[int, tuple[object, _Form]] = {}
         self.targets: dict[tuple[int, _ReportKind | None], tuple[object, _Form]] = {}
         self.identities: dict[int, tuple[_Form, _Form]] = {}
@@ -2850,13 +2858,13 @@ def _relation_replay(node: _Node, forms: _RelationForms) -> _NodeRelations:
 
 def _relation_root_form(root: _RelationRoot) -> "_Form":
     kind, value, subject = root
-    if kind == "value":
+    if kind is _RootKind.VALUE:
         return _relation_form(value, subject=subject)
     builder = _RelationBuilder()
     match kind:
-        case "args":
+        case _RootKind.ARGS:
             return builder.finish(builder.parts(builder.argument_rows(value.args)))
-        case "kwargs":
+        case _RootKind.KWARGS:
             return builder.finish(builder.parts(builder.keyword_rows(value.keywords)))
 
 
@@ -6267,13 +6275,13 @@ def _expand_function(func: Callable[..., Any]) -> None:
                         _form(func, recording=True),
                         binding,
                         _bound_opaque_message(binding),
-                        ("value", func, _DEFAULT_SUBJECT),
+                        (_RootKind.VALUE, func, _DEFAULT_SUBJECT),
                     )
                     return
                 _put_value(
                     _entry_key("default:", binding, ".cache_parameters"),
                     _observation_digest(_form(settings).text),
-                    ("value", settings, _DEFAULT_SUBJECT),
+                    (_RootKind.VALUE, settings, _DEFAULT_SUBJECT),
                 )
         if wrapped is not _UNREAD:
             _record_read(func, "wr")
@@ -6285,7 +6293,7 @@ def _expand_function(func: Callable[..., Any]) -> None:
             ):
                 if _is_user_class_instance(wrapped) and _mark_decision(wrapped) is None:
                     form = _form(wrapped, recording=True)
-                    root = ("value", wrapped, _DEFAULT_SUBJECT)
+                    root = (_RootKind.VALUE, wrapped, _DEFAULT_SUBJECT)
                     _put_value(
                         _entry_key("default:", binding), _observation_digest(form.text), root
                     )
@@ -6374,7 +6382,7 @@ def _expand_class(cls: type) -> None:
     (`_class_key`): two bases one factory made keep apart.
     """
     _relation_log(_current_node()).append(
-        (_EventKind.METADATA, _walk_path.get(), cls, "annotations")
+        (_EventKind.METADATA, _walk_path.get(), cls, _MetadataKind.ANNOTATIONS)
     )
     if is_user_code(cls):
         try:
@@ -6527,7 +6535,7 @@ def _process_dataclass_defaults(cls: type) -> None:
         with _binding_scope("dataclass-field", binding_ref, step, cls), _walking(step):
             if field.default is not dataclasses.MISSING:
                 form = _form(field.default, recording=True)
-                root = ("value", field.default, _DEFAULT_SUBJECT)
+                root = (_RootKind.VALUE, field.default, _DEFAULT_SUBJECT)
                 _put_value(
                     _entry_key("default:", binding_ref), _observation_digest(form.text), root
                 )
@@ -7413,7 +7421,7 @@ def _expand_loader(loader: Any, key: str) -> None:
         roots = list[_RelationRoot]()
         for name, value, subject, form in _loader_config_forms(loader, recording=True):
             texts.append(f"{name}={form.text}")
-            roots.append(("value", value, subject))
+            roots.append((_RootKind.VALUE, value, subject))
             if not form.reports:
                 continue  # nothing to act on (`_admit`): a scalar field, as most loaders' are
             binding = _node_ref(f".{name}")
@@ -8083,7 +8091,7 @@ def _process_instance_class_attributes(cls: type) -> None:
                         _put_value(
                             _entry_key("const:", binding_ref),
                             text,
-                            ("value", value, _DEFAULT_SUBJECT),
+                            (_RootKind.VALUE, value, _DEFAULT_SUBJECT),
                         )
                     else:
                         _process_captured_value(
@@ -8112,13 +8120,13 @@ def _process_model_config(cls: type[Any], binding_ref: str) -> None:
     _record_read(cls, "mc")
     with _binding_scope("model-config", binding_ref, "mc", owner), _walking("mc"):
         form = _form(value, recording=True)
-        root = ("value", value, _DEFAULT_SUBJECT)
+        root = (_RootKind.VALUE, value, _DEFAULT_SUBJECT)
         _put_value(_entry_key("default:", binding_ref), _observation_digest(form.text), root)
         _admit(
             form,
             binding_ref,
             _bound_opaque_message(binding_ref),
-            ("value", value, _DEFAULT_SUBJECT),
+            (_RootKind.VALUE, value, _DEFAULT_SUBJECT),
         )
 
 
@@ -8545,7 +8553,9 @@ def _process_captured_value(
         case _ValueKind.SCALAR:
             text = _immutable_value_text(value)
             assert text is not None
-            _put_value(_entry_key("const:", binding_ref), text, ("value", value, _DEFAULT_SUBJECT))
+            _put_value(
+                _entry_key("const:", binding_ref), text, (_RootKind.VALUE, value, _DEFAULT_SUBJECT)
+            )
         case _ValueKind.REFUSED:
             _check_non_scalar_capture(name, value, stage_name, parameter=parameter)
         case _ValueKind.CLASS_ABOVE_MARK:
@@ -8555,7 +8565,7 @@ def _process_captured_value(
             _put_value(
                 _entry_key("ext:", binding_ref),
                 _library_name(value),
-                ("value", value, _DEFAULT_SUBJECT),
+                (_RootKind.VALUE, value, _DEFAULT_SUBJECT),
             )
             if (receiver := _external_receiver(value)) is not None:
                 _record_identity(receiver, "receiver")
@@ -8637,7 +8647,9 @@ def _process_class_reads(chain: str, cls: type, func: Callable[..., Any], stage_
             if _is_user_enum_member(value):
                 text = _enum_member_text(value, relating=True, recording=True)
                 _put_value(
-                    _entry_key("const:", binding_ref), text, ("value", value, _DEFAULT_SUBJECT)
+                    _entry_key("const:", binding_ref),
+                    text,
+                    (_RootKind.VALUE, value, _DEFAULT_SUBJECT),
                 )
             else:
                 _process_captured_value(
@@ -8731,7 +8743,7 @@ def _process_default_values(func: Callable[..., Any]) -> None:
             members[binding_ref] = member
             _record_read(func, step)
             scalar = issubclass(type(value), _SCALAR_TYPES)
-            root = ("value", value, _DEFAULT_SUBJECT)
+            root = (_RootKind.VALUE, value, _DEFAULT_SUBJECT)
             if scalar:
                 _put_value(_entry_key("default:", binding_ref), repr(value), root)
             kind, expression = _classify_default(func, parameter, value, expressions, record=True)
@@ -9094,8 +9106,8 @@ def _process_partial_dependency(binding_ref: str, partial_obj: Any) -> None:
     if _read_step(partial_obj, "wr") is not _UNREAD:
         _add_child(partial_obj, _NodeKind.FUNCTION, _ref_extend(binding_ref, ".<wrapper>"))
     args_form, kwargs_form = _partial_forms(partial_obj)
-    args = ("args", partial_obj, _DEFAULT_SUBJECT)
-    keywords = ("kwargs", partial_obj, _DEFAULT_SUBJECT)
+    args = (_RootKind.ARGS, partial_obj, _DEFAULT_SUBJECT)
+    keywords = (_RootKind.KWARGS, partial_obj, _DEFAULT_SUBJECT)
     _put_value(
         _entry_key("partial:", binding_ref, ".args"), _observation_digest(args_form.text), args
     )
@@ -9354,7 +9366,12 @@ def _type_parts(hint: Any) -> Iterator[Any]:
             stack.extend(reversed(typing.get_args(part)))
 
 
-type _MetadataKind = typing.Literal["hints", "fields", "annotations"]
+class _MetadataKind(enum.Enum):
+    """Where an owner's `Annotated` metadata is read (`_metadata_items`)."""
+
+    HINTS = "hints"
+    FIELDS = "fields"
+    ANNOTATIONS = "annotations"
 
 
 def _metadata_items(owner: Any, kind: _MetadataKind) -> list[tuple[tuple[str, ...], object]]:
@@ -9366,10 +9383,10 @@ def _metadata_items(owner: Any, kind: _MetadataKind) -> list[tuple[tuple[str, ..
     items = list[tuple[tuple[str, ...], object]]()
     with gc_guard.pause_gc():
         match kind:
-            case "hints":
+            case _MetadataKind.HINTS:
                 for parameter, hint in _resolved_type_hints(owner, extras=True).items():
                     items.extend(_annotation_metadata(hint, (f"hm:{parameter}",)))
-            case "fields":
+            case _MetadataKind.FIELDS:
                 fields = cast("Mapping[str, Any]", getattr(owner, "model_fields", {}))
                 for name, field_info in fields.items():
                     route = (f"field:{name}",)
@@ -9383,7 +9400,7 @@ def _metadata_items(owner: Any, kind: _MetadataKind) -> list[tuple[tuple[str, ..
                         _annotation_metadata(getattr(field_info, "annotation", None), route)
                     )
                     items.append(((*route, "info"), _field_parts(field_info)))
-            case "annotations":
+            case _MetadataKind.ANNOTATIONS:
                 for name, annotation in _class_annotations(owner).items():
                     items.extend(_annotation_metadata(annotation, (f"an:{name}",)))
                 fields = _class_namespace(owner).get("__dataclass_fields__")
@@ -9476,7 +9493,9 @@ def _process_type_hint_dependencies(func: Callable[..., Any]) -> None:
     module of each library class in them (`_hint_parts`); a pydantic model's schema and field
     defaults are its class node's (`_process_model_schema`). A relation digest reads the hints'
     `Annotated` metadata (`_metadata_items`)."""
-    _relation_log(_current_node()).append((_EventKind.METADATA, _walk_path.get(), func, "hints"))
+    _relation_log(_current_node()).append(
+        (_EventKind.METADATA, _walk_path.get(), func, _MetadataKind.HINTS)
+    )
     try:
         parts = _hint_parts(func)
     except _DeepInputRefusal as error:
@@ -9543,7 +9562,9 @@ def _process_model_schema(model: type) -> None:
     state refuses the stage (`_admit`). A cache hit reads the schema hash again, field defaults
     included (`schema`)."""
     key = _current_node().key
-    _relation_log(_current_node()).append((_EventKind.METADATA, _walk_path.get(), model, "fields"))
+    _relation_log(_current_node()).append(
+        (_EventKind.METADATA, _walk_path.get(), model, _MetadataKind.FIELDS)
+    )
     identities = list[tuple[tuple[str, ...], object]]()
     field_classes, fields_too_deep = _model_field_classes(model, identities)
     if fields_too_deep:
@@ -9564,9 +9585,9 @@ def _process_model_schema(model: type) -> None:
     with _binding_scope("schema", f"{key}:schema", "schema", model):
         if schema.hash is not None:
             defaults = list[_RelationRoot](
-                ("value", default, _DEFAULT_SUBJECT) for _, _, default in schema.defaults
+                (_RootKind.VALUE, default, _DEFAULT_SUBJECT) for _, _, default in schema.defaults
             )
-            root = ("value", schema.schema, _DEFAULT_SUBJECT)
+            root = (_RootKind.VALUE, schema.schema, _DEFAULT_SUBJECT)
             _put_value(_entry_key("schema:", _node_ref("")), schema.hash, root, *defaults)
         for route, target in schema.identities:
             _record_identity(target, *route)
@@ -9574,7 +9595,7 @@ def _process_model_schema(model: type) -> None:
             binding = _node_ref(f".{name}")
             message = _field_opaque_message(f"{_definition_ref(model)}.{name}")
             with _walking(f"sd:{name}"):
-                _admit(form, binding, message, ("value", default, _DEFAULT_SUBJECT))
+                _admit(form, binding, message, (_RootKind.VALUE, default, _DEFAULT_SUBJECT))
 
 
 def _schema_hash(model: type[_PydanticModelProtocol]) -> str:
@@ -13457,7 +13478,7 @@ def _process_sourceless_namespace(cls: type) -> None:
             message = _sourceless_opaque_message(_definition_ref(cls), name)
             subject = _class_entry_subject(cls)
             form = _form(value, recording=True, subject=subject)
-            _admit(form, binding, message, ("value", value, subject))
+            _admit(form, binding, message, (_RootKind.VALUE, value, subject))
 
 
 # The class members that hold a function for the class (`_class_member_parts`).
