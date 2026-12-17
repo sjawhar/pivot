@@ -90,7 +90,12 @@ def _helper_status(
 ) -> list[PipelineStatusInfo]:
     """Each stage's status row as ``pivot status`` gives it, for ``targets`` (None for every
     stage)."""
-    return status.explanations_to_status(_helper_explanations(pipeline, targets))
+    _, walked = status.walk_decisions(
+        pipeline, targets, targets, None, single_stage=False, force=False
+    )
+    return status.explanations_to_status(
+        status.explanations_shown(pipeline, walked, targets, None), failed=walked.errors.keys()
+    )
 
 
 # =============================================================================
@@ -179,7 +184,7 @@ def test_status_carries_each_stages_recovery_and_marks_one_stale_only_for_its_up
         cache.get_cache_path(config.get_cache_dir() / "files", record["hash"]).unlink()
 
     enriched = _helper_explanations(mock_discovery)
-    rows = status.explanations_to_status(enriched)
+    rows = _helper_status(mock_discovery)
     expected = {"test/make": Recovery.PULL_OUTPUTS, "test/use": Recovery.UPSTREAM}
     for entries in (
         {e["stage_name"]: e["recovery"] for e in enriched if "recovery" in e},
@@ -1114,19 +1119,25 @@ def _helper_document(runner: click.testing.CliRunner, *argv: str) -> dict[str, A
     return json.loads(result.stdout)
 
 
+def _helper_labelled(stderr: str) -> dict[str, dict[str, str]]:
+    """Each stage's explanation in ``stderr`` (``console.Console.explain_stage``), by stage: the
+    value of each ``  <label>: <value>`` line under its ``Stage: <stage>`` heading, by label."""
+    blocks = dict[str, dict[str, str]]()
+    block = dict[str, str]()
+    for line in stderr.splitlines():
+        if line.startswith("Stage: "):
+            block = blocks.setdefault(line.removeprefix("Stage: "), {})
+        elif line.startswith("  ") and ": " in line:
+            label, _, value = line.strip().partition(": ")
+            block.setdefault(label, value)
+    return blocks
+
+
 def _helper_explained(runner: click.testing.CliRunner, *argv: str) -> dict[str, str]:
-    """The status line each stage's explanation gives (``console.Console.explain_stage``, on
-    stderr), by stage."""
+    """The status line each stage's explanation gives (``_helper_labelled``), by stage."""
     result = runner.invoke(cli.cli, [*argv, "--explain"])
     assert result.exit_code == 0, result.output
-    shown = dict[str, str]()
-    stage = ""
-    for line in result.stderr.splitlines():
-        if line.startswith("Stage: "):
-            stage = line.removeprefix("Stage: ")
-        elif line.startswith("  Status: "):
-            shown[stage] = line.removeprefix("  Status: ")
-    return shown
+    return {stage: block["Status"] for stage, block in _helper_labelled(result.stderr).items()}
 
 
 @pytest.mark.parametrize("fault", RESTORE_FAULTS)
@@ -1185,6 +1196,130 @@ def test_a_producer_whose_restore_fails_fails_alone_and_its_consumer_waits_on_ev
     assert dry["p/make"]["reason"] == reason
     for status_lines in statuses:
         assert status_lines == {"p/make": "RESTORE", "p/use": "WAITS"}, status_lines
+
+
+# ``_MAKE_USE_PIPELINE`` with p/alone beside it, over an input of its own
+_MAKE_USE_ALONE_PIPELINE = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def make(text: str) -> str:
+    return text.upper()
+
+
+@stage
+def use(made: str) -> str:
+    return made + "!"
+
+
+@stage
+def alone(text: str) -> str:
+    return text
+
+
+with Pipeline("p") as pipeline:
+    use(make(pipeline.input("in.txt")))
+    alone(pipeline.input("alone.txt"))
+"""
+
+
+def _helper_alone_cannot_run(runner: click.testing.CliRunner, root: pathlib.Path) -> None:
+    """Add p/alone to ``_helper_edited_producer``'s project, committed over the output its run
+    writes, then take its input away: it is decided ``cannot_run`` (a missing dependency), and
+    no step of it fails."""
+    (root / "pipeline.py").write_text(_MAKE_USE_ALONE_PIPELINE)
+    for relative in ("data/raw/alone.txt", "data/p/alone.txt"):
+        (root / relative).write_text("alone")
+    committed = runner.invoke(cli.cli, ["commit", "p/alone"])
+    assert committed.exit_code == 0, committed.output
+    (root / "data" / "raw" / "alone.txt").unlink()
+
+
+@pytest.mark.parametrize("fault", RESTORE_FAULTS)
+def test_every_status_view_counts_a_stage_whose_restore_fails_where_a_cannot_run_stage_counts(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: Callable[[pathlib.Path, pytest.MonkeyPatch], str],
+) -> None:
+    """p/alone is decided ``cannot_run``; p/make is decided ``restore`` and its restore fails, so
+    the run fails it. In each view of `pivot status` (text, JSON, `--explain` text and JSON)
+    p/make takes the status value p/alone takes and lands in p/alone's summary bucket (stale,
+    among those that will run, and in the suggestions' count), while its own line keeps its
+    outcome, run key and the error as its reason. p/use, which waits on p/make, is stale too."""
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_edited_producer(runner, root)
+        _helper_alone_cannot_run(runner, root)
+        named = fault(root, monkeypatch)
+        shown = _helper_document(runner, "status", "--stages-only", "--json")
+        explained = _helper_document(runner, "status", "--stages-only", "--explain", "--json")
+        text = runner.invoke(cli.cli, ["status", "--stages-only"])
+        explained_text = runner.invoke(cli.cli, ["status", "--stages-only", "--explain"])
+
+    for rows in (shown["stages"], explained["stages"]):
+        by_name = {row["name"]: row for row in rows}
+        assert by_name["p/alone"]["outcome"] == "cannot_run", by_name
+        assert by_name["p/make"]["outcome"] == "restore", by_name
+        assert isinstance(by_name["p/make"]["run_key"], str), by_name
+        assert named in by_name["p/make"]["reason"], by_name
+        assert by_name["p/make"]["status"] == by_name["p/alone"]["status"] == "stale", by_name
+        assert (by_name["p/use"]["status"], by_name["p/use"]["outcome"]) == ("stale", "waits")
+    assert explained["suggestions"] == shown["suggestions"], (explained, shown)
+    assert text.exit_code == 0, text.output
+    lines = text.stdout.splitlines()
+    assert "  3 stages: 0 cached, 3 stale" in lines, text.stdout
+    shown_lines = {line.split()[1]: line for line in lines if len(line.split()) > 1}
+    assert shown_lines["p/make"].split()[0] == shown_lines["p/alone"].split()[0], text.stdout
+    assert named in shown_lines["p/make"], text.stdout
+    assert explained_text.exit_code == 0, explained_text.output
+    assert "Summary: 3 will run, 0 unchanged" in explained_text.stderr.splitlines()
+    blocks = _helper_labelled(explained_text.stderr)
+    assert (blocks["p/make"]["Status"], blocks["p/alone"]["Status"]) == ("RESTORE", "WILL FAIL")
+    assert named in blocks["p/make"]["Reason"], explained_text.stderr
+
+
+def _helper_failed_lock(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Put a directory where p/make's lock is, so its step fails reading it, before its
+    decision. The path that error names."""
+    del monkeypatch
+    lock_path = lock.StageLock("p/make", lock.get_stages_dir(root / ".pivot")).path
+    lock_path.unlink()
+    lock_path.mkdir()
+    return str(lock_path)
+
+
+@pytest.mark.parametrize(
+    "fail",
+    [
+        pytest.param(
+            _helper_unreadable_object,
+            id="after-its-decision",
+            marks=pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-0 object"),
+        ),
+        pytest.param(_helper_failed_lock, id="before-its-decision"),
+    ],
+)
+def test_a_consumer_of_a_failed_producer_names_no_change_of_the_input_it_waits_for(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fail: Callable[[pathlib.Path, pytest.MonkeyPatch], str],
+) -> None:
+    """p/make's step fails, after its decision (its restore) or before it (its lock read), so
+    p/use waits on p/make and takes nothing of p/make's output, which is on disk: that input has
+    no hash until p/make is current, so p/use's explanation names no change of it, where it named
+    it removed, and ``waits_on`` names p/make."""
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_edited_producer(runner, root)
+        named = fail(root, monkeypatch)
+        explained = _helper_document(runner, "status", "--explain", "--json")["stages"]
+
+    rows = {row["name"]: row for row in explained}
+    assert named in rows["p/make"]["reason"], rows
+    used = rows["p/use"]
+    assert (used["outcome"], used["upstream_stale"]) == ("waits", ["p/make"]), used
+    assert used["dep_changes"] == [], used
 
 
 def test_status_of_a_target_names_a_failed_step_once(

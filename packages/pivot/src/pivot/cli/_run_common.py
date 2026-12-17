@@ -692,6 +692,7 @@ def output_prediction(explained: Explained, *, explain: bool, as_json: bool, qui
                     for row in status_mod.orphaned_status(pipeline, explained.orphans)
                 ),
             ],
+            failed=(),
         )
     elif not quiet or as_json:
         removals = {

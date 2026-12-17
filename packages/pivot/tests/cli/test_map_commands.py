@@ -211,9 +211,11 @@ def test_commands_show_mapped_stages_not_yet_expanded_before_the_producer_ran(
     assert listed["templates"][0]["source"] == "p/plan", listed
     assert "Mapped stages, not yet expanded (2):" in listed_text, listed_text
     assert "p/cut (not yet expanded)" in dag, dag
-    assert "NOT YET EXPANDED" in explain and "1 will run, 0 unchanged, 2 not yet" in explain, (
-        explain
-    )
+    # Each mapped stage waits on its producer, so both explanations label it by that outcome
+    for shown in (explain, _ok(helpers.run_pivot(root, home, "repro", "--explain"))):
+        assert "Stage: p/cut\n  Status: WAITS" in shown, shown
+        assert "Stage: p/build\n  Status: WAITS" in shown, shown
+    assert "1 will run, 0 unchanged, 2 not yet" in explain, explain
     assert "p/cut: would expand (Not yet expanded: waits for 'p/plan'" in dry_run, dry_run
 
 

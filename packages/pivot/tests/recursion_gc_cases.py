@@ -1450,6 +1450,7 @@ def _helper_prepare_w10b_status_explain_json(_path: pathlib.Path) -> _Call:
         True,
         False,
         False,
+        failed=(),
     )
 
 
@@ -1469,6 +1470,7 @@ def _helper_error_w10b_status_explain_json(
             True,
             False,
             False,
+            failed=(),
         ),
         (TypeError, None, "Object of type object is not JSON serializable"),
     )

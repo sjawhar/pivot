@@ -400,8 +400,19 @@ def decide(  # noqa: PLR0913 - the stage and its observations beside where its p
             dep_hashes=hashes,
         )
 
+    compared = lock_data
+    if waits_on and lock_data is not None:
+        # A dependency whose producer is not current has no hash yet (``Observer``'s
+        # ``dependency_hashes``): no change of it is known, and ``waits_on`` names its producer
+        unknown = {ref.identity for ref in stage.deps.values()} - hashes.keys()
+        compared = lock_data.copy()
+        compared["dep_hashes"] = {
+            identity: hash_info
+            for identity, hash_info in lock_data["dep_hashes"].items()
+            if identity not in unknown
+        }
     changes = check_stage(
-        lock_data,
+        compared,
         stage.fingerprint,
         params,
         hashes,

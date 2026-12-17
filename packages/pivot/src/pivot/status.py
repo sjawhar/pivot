@@ -1262,13 +1262,18 @@ def orphaned_status(
     ]
 
 
-def explanations_to_status(explanations: list[StageExplanation]) -> list[PipelineStatusInfo]:
-    """The status row of each explanation."""
+def explanations_to_status(
+    explanations: list[StageExplanation], *, failed: Collection[str]
+) -> list[PipelineStatusInfo]:
+    """The status row of each explanation: stale where the stage would run, or where its step
+    failed (``failed``, ``WalkResult.errors``), which the run fails whatever outcome, run key and
+    source its explanation keeps; else cached."""
     rows = list[PipelineStatusInfo]()
     for exp in explanations:
+        stale = exp["will_run"] or exp["stage_name"] in failed
         row = PipelineStatusInfo(
             name=exp["stage_name"],
-            status=PipelineStatus.STALE if exp["will_run"] else PipelineStatus.CACHED,
+            status=PipelineStatus.STALE if stale else PipelineStatus.CACHED,
             reason=exp["reason"],
             upstream_stale=exp["upstream_stale"],
         )

@@ -335,7 +335,9 @@ def status(  # noqa: PLR0913 - one value per option
         if explain:
             pipeline_explanations = explanations
         else:
-            pipeline_status = status_mod.explanations_to_status(explanations)
+            pipeline_status = status_mod.explanations_to_status(
+                explanations, failed=walked.errors.keys()
+            )
 
     if show_tracked:
         # Show progress bar only on TTY and not in quiet/JSON mode
@@ -389,9 +391,12 @@ def status(  # noqa: PLR0913 - one value per option
     if check_imports:
         import_statuses = status_mod.get_import_status(project_root, skip=skip)
 
-    # Compute counts once for suggestions and output
+    # Compute counts once for suggestions and output; a stage whose step failed, which the run
+    # fails, counts stale whatever outcome it keeps, as its status row does
     if explain and pipeline_explanations:
-        stale_count = sum(1 for e in pipeline_explanations if e["will_run"])
+        stale_count = sum(
+            1 for e in pipeline_explanations if e["will_run"] or e["stage_name"] in walked.errors
+        )
         recoveries = [e["recovery"] for e in pipeline_explanations if "recovery" in e]
     else:
         stale_count = sum(1 for s in pipeline_status if s["status"] == PipelineStatus.STALE)
@@ -445,6 +450,7 @@ def status(  # noqa: PLR0913 - one value per option
                 show_stages,
                 show_tracked,
                 show_remote,
+                failed=walked.errors.keys(),
             )
         else:
             _output_json(
@@ -467,7 +473,12 @@ def status(  # noqa: PLR0913 - one value per option
                 show_tracked,
                 rows=[
                     *(
-                        console.ExplainRow(NOT_EXPANDED_ROW, row["name"], row["reason"])
+                        console.ExplainRow(
+                            NOT_EXPANDED_ROW,
+                            row["name"],
+                            row["reason"],
+                            outcome=row["outcome"] if "outcome" in row else None,
+                        )
                         for row in not_expanded
                     ),
                     *(
@@ -475,6 +486,7 @@ def status(  # noqa: PLR0913 - one value per option
                         for row in orphaned
                     ),
                 ],
+                failed=walked.errors.keys(),
             )
         else:
             _output_text(
@@ -536,8 +548,11 @@ def _output_explain_json(
     show_stages: bool,
     show_tracked: bool,
     show_remote: bool,
+    *,
+    failed: Collection[str],
 ) -> None:
-    """Output status with detailed explanations as JSON."""
+    """Output status with detailed explanations as JSON. A stage whose step failed (``failed``)
+    is stale, as a cannot_run stage is, whatever outcome it keeps."""
     data = ExplainOutput()
 
     if show_stages:
@@ -546,7 +561,7 @@ def _output_explain_json(
         for exp in explanations:
             stage_data = ExplainStageJson(
                 name=exp["stage_name"],
-                status="stale" if exp["will_run"] else "cached",
+                status="stale" if exp["will_run"] or exp["stage_name"] in failed else "cached",
                 reason=display.redact_url_credentials(exp["reason"]),
                 will_run=exp["will_run"],
                 is_forced=exp["is_forced"],
@@ -672,10 +687,13 @@ def output_explain_text(
     show_tracked: bool = False,
     *,
     rows: Sequence[console.ExplainRow] = (),
+    failed: Collection[str],
 ) -> None:
     """Output detailed stage explanations as formatted text, then each of ``rows`` (a mapped
     stage, ``Pipeline.map``, or an instance of one) in its order, then a summary that counts
-    them by kind, in the order the kinds first come."""
+    them by kind, in the order the kinds first come. A stage of ``failed``, whose step failed,
+    counts among those that will run, as a cannot_run stage does: `pivot status` passes them,
+    and a run's prediction, whose count follows each outcome, passes none."""
     sections_printed = 0
 
     # Always show stage explanations section
@@ -690,7 +708,7 @@ def output_explain_text(
             con.explain_row(row)
             counts[row.kind] += 1
 
-        will_run = sum(1 for e in explanations if e["will_run"])
+        will_run = sum(1 for e in explanations if e["will_run"] or e["stage_name"] in failed)
         con.explain_summary(will_run, len(explanations) - will_run, counts)
     sections_printed += 1
 
