@@ -516,6 +516,78 @@ _REFUSED = {
         ),
         "default:pipeline.Config.build.x",
     ),
+    "row17-bound-methods-of-a-function-defined-twice": (
+        _helper_source(
+            'str(M1()) + ":" + str(M2())',
+            """
+            import types
+
+            def f(self, x=1):
+                return x
+
+            _FIRST = f
+
+            def f(self, x=2):
+                return x
+
+            M1 = types.MethodType(_FIRST, 3)
+            M2 = types.MethodType(f, 3)
+            """,
+        ),
+        "default:pipeline.f.x",
+    ),
+    "row27-closures-held-by-bound-methods-of-a-function-defined-twice": (
+        _helper_source(
+            'str(M1()) + ":" + str(M2())',
+            _FACTORY_CLOSURE,
+            """
+            import types
+
+            def _helper(self, fn=make(1)):
+                return fn()
+
+            _FIRST = _helper
+
+            def _helper(self, fn=make(2)):
+                return fn()
+
+            M1 = types.MethodType(_FIRST, 3)
+            M2 = types.MethodType(_helper, 3)
+            """,
+        ),
+        "const:pipeline._helper.fn.value",
+    ),
+    "row11-modules-with-no-file": (
+        _helper_source(
+            'str(A.LR) + ":" + str(B.LR)',
+            """
+            import types
+
+            A = types.ModuleType("config")
+            A.LR = 1
+            B = types.ModuleType("config")
+            B.LR = 2
+            """,
+        ),
+        "const:config.LR",
+    ),
+    "row11-modules-with-a-path-as-file": (
+        _helper_source(
+            'str(A.LR) + ":" + str(B.LR)',
+            """
+            import pathlib
+            import types
+
+            A = types.ModuleType("config")
+            A.__file__ = pathlib.Path("cfg_a.py")
+            A.LR = 1
+            B = types.ModuleType("config")
+            B.__file__ = pathlib.Path("cfg_b.py")
+            B.LR = 2
+            """,
+        ),
+        "const:config.LR",
+    ),
 }
 
 
@@ -836,6 +908,16 @@ _NO_FIX = (
     + "To suppress: set core.unsafe_fingerprinting=true or PIVOT_UNSAFE_FINGERPRINTING=1"
 )
 
+# Two modules with no file of their own share a key by their name alone, so their fix is a rename.
+_FILELESS_MODULES = (
+    "2 objects under the manifest key 'module:config' differ in entry 'const:config.LR':\n"
+    + "- no source line: module config, reached through global 'A' -> module attribute 'LR'\n"
+    + "- no source line: module config, reached through global 'B' -> module attribute 'LR'\n"
+    + _ONE_VALUE
+    + _RENAME
+    + _NO_FIX
+)
+
 
 @pytest.mark.parametrize(
     ("case", "expected"),
@@ -993,6 +1075,44 @@ _NO_FIX = (
             + _NO_FIX,
             id="bound-methods-named-by-their-functions",
         ),
+        pytest.param(
+            "row17-bound-methods-of-a-function-defined-twice",
+            "2 objects under the manifest key 'func:pipeline.f' differ in entry "
+            + "'default:pipeline.f.x':\n"
+            + "- pipeline.py:5: function pipeline.f, reached through global 'M1' -> the default of "
+            + "parameter 'x'\n"
+            + "- pipeline.py:10: function pipeline.f, reached through global 'M2' -> the default of "
+            + "parameter 'x'\n"
+            + _ONE_VALUE
+            + _RENAME
+            + _NO_FIX,
+            id="bound-methods-with-no-function-node-keep-the-function-key",
+        ),
+        pytest.param(
+            "row27-closures-held-by-bound-methods-of-a-function-defined-twice",
+            "2 objects under the manifest key 'func:pipeline._helper.fn' differ in entry "
+            + "'const:pipeline._helper.fn.value':\n"
+            + "- pipeline.py:4: function pipeline.make.<locals>.op, reached through global 'M1' "
+            + "-> the default of parameter 'fn' -> closure variable 'value'\n"
+            + "- pipeline.py:4: function pipeline.make.<locals>.op, reached through global 'M2' "
+            + "-> the default of parameter 'fn' -> closure variable 'value'\n"
+            + _ONE_VALUE
+            + "They belong to 2 objects under the key 'func:pipeline._helper', defined at "
+            + "pipeline.py:11, pipeline.py:16.\n"
+            + _RENAME
+            + _NO_FIX,
+            id="owners-reached-as-bound-methods-are-their-functions",
+        ),
+        pytest.param(
+            "row11-modules-with-no-file",
+            _FILELESS_MODULES,
+            id="modules-with-no-file-are-renamed",
+        ),
+        pytest.param(
+            "row11-modules-with-a-path-as-file",
+            _FILELESS_MODULES,
+            id="modules-with-a-path-as-file-are-renamed",
+        ),
     ],
 )
 def test_the_refusal_names_each_object_its_reach_and_the_fix_that_fits(
@@ -1071,6 +1191,53 @@ def test_two_modules_loaded_under_one_name_that_differ_refuse_the_stage(
         + "2 objects under the manifest key 'module:config' differ in entry 'const:config.LR':\n"
         + f"- cfg_a.py:1: module config, reached through {reaches[0]} -> module attribute 'LR'\n"
         + f"- cfg_b.py:1: module config, reached through {reaches[1]} -> module attribute 'LR'\n"
+        + _ONE_VALUE
+        + _RENAME
+        + _NO_FIX
+    )
+
+
+def test_a_function_that_holds_a_module_in_a_cell_is_no_wrapper(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A function of one `config` module that holds another `config` module in a closure cell
+    reads `LR` from each: the two objects are refused, and the fix is a rename, since the cell
+    holds no function the first one wraps."""
+    (same_stat_project / "cfg_c.py").write_text(
+        "LR = 1\n\n\ndef make(m):\n    def get():\n        return LR + m.LR\n\n    return get\n"
+    )
+    (same_stat_project / "cfg_d.py").write_text("LR = 2\n")
+    monkeypatch.setitem(sys.modules, "config", types.ModuleType("config"))
+    source = _helper_source(
+        "str(G())",
+        """
+        import importlib.util
+        import pathlib
+
+        from pivot import discovery
+
+        def _load(name):
+            path = pathlib.Path(__file__).parent / name
+            loader = discovery._ProjectSourceLoader("config", str(path))
+            spec = importlib.util.spec_from_file_location("config", path, loader=loader)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+
+        G = _load("cfg_c.py").make(_load("cfg_d.py"))
+        """,
+    )
+
+    with pytest.raises(exceptions.PivotError) as raised:
+        _helper_fingerprint(same_stat_project, monkeypatch, source)
+
+    assert str(raised.value) == (
+        _STAGE_FAILED
+        + "2 objects under the manifest key 'func:pipeline.G' differ in entry 'const:config.LR':\n"
+        + "- cfg_c.py:5: function config.make.<locals>.get, reached through global 'G' -> global "
+        + "'LR'\n"
+        + "- cfg_d.py:1: module config, reached through global 'G' -> closure variable 'm' -> "
+        + "module attribute 'LR'\n"
         + _ONE_VALUE
         + _RENAME
         + _NO_FIX

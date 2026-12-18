@@ -2359,7 +2359,9 @@ def _shared_key_message(
     path to the node that observed it and the steps of the write in that node) hold different
     values: each object's definition and reach, sorted by file and line, what owns them where
     that decides the fix, and the fix. It prints no value."""
-    nodes = {id(node.obj): node for node in reached}
+    nodes = dict[int, _Node]()
+    for node in reached:
+        nodes.setdefault(id(_holder_of(node.obj)), node)
     objects = [holder for holder, _, _, _ in holders]
     key = _code_key(objects[0], nodes)
     owners = _shared_key_owners(key.partition(":")[2], reached)
@@ -2439,7 +2441,7 @@ def _shared_key_owners(key: str, reached: list[_Node]) -> list[Any]:
     for end in range(1, len(parts)):
         owner_key = ".".join(parts[:end])
         owners = {
-            id(node.obj): node.obj
+            id(_holder_of(node.obj)): _holder_of(node.obj)
             for node in reached
             if node.kind in (_NodeKind.CLASS, _NodeKind.FUNCTION)
             and node.key.partition("@")[0] == owner_key
@@ -2451,7 +2453,10 @@ def _shared_key_owners(key: str, reached: list[_Node]) -> list[Any]:
 
 def _definitions_advice(objects: list[Any]) -> _SharedKeyAdvice:
     """The fix for objects that take one key, by their definitions: classes with no class
-    statement, one definition, or more."""
+    statement, one definition, or more. Modules share a key by their name alone, so a file
+    they lack is no shared definition."""
+    if all(isinstance(obj, types.ModuleType) for obj in objects):
+        return _SharedKeyAdvice.RENAME
     if all(isinstance(obj, type) and _has_no_source(obj) for obj in objects):
         return _SharedKeyAdvice.CLASS_STATEMENT
     if len({_definition_site(obj) for obj in objects}) == 1:
@@ -2469,9 +2474,11 @@ def _definitions_text(objects: list[Any]) -> str:
 
 
 def _holds_in_a_cell(function: Any, other: Any) -> bool:
-    """Whether `function` holds `other` in one of its closure cells, as a wrapper holds the
-    function it wraps."""
+    """Whether `function` holds the function `other` in one of its closure cells, as a wrapper
+    holds the function it wraps; a cell that holds a module or another value makes no wrapper."""
     if not isinstance(function, types.FunctionType):
+        return False
+    if not (isinstance(other, types.FunctionType) or type(other) is _LRU_CACHE_TYPE):
         return False
     for cell in function.__closure__ or ():
         try:
@@ -2923,15 +2930,21 @@ def _write_absence(key: str, absence: _Absence, *steps: str) -> None:
     _observe(_current_node(), key, absence, steps)
 
 
+def _holder_of(obj: Any) -> Any:
+    """The object that holds what `obj` writes: a bound method's defaults, cells and globals are
+    its function's, so it is the function (`_observe`, `_shared_key_message`,
+    `_shared_key_owners`)."""
+    return obj.__func__ if type(obj) is types.MethodType else obj
+
+
 def _observe(node: _Node, key: str, observation: _Observation, steps: tuple[str, ...]) -> None:
     holder = _value_holder.get()
-    if holder is None:
-        holder = node.obj
-    # A bound method's defaults, cells and globals are its function's.
-    if type(holder) is types.MethodType:
-        holder = holder.__func__
     path = _walk_path.get()
-    record = (holder, (*path, *steps) if steps else path, observation)
+    record = (
+        _holder_of(node.obj if holder is None else holder),
+        (*path, *steps) if steps else path,
+        observation,
+    )
     writes = node.observations.get(key)
     if writes is None:
         node.observations[key] = [record]
