@@ -946,14 +946,6 @@ class _Writer[T](NamedTuple):
     wanted: Callable[[T, T], _Wanted]
 
 
-def _shows(shown: _Shown, wanted: _Wanted) -> bool:
-    return (
-        shown.printed == wanted.printed
-        and shown.inputs == wanted.inputs
-        and all(line in shown.stream for line in wanted.lines)
-    )
-
-
 def _assert_hidden(shown: _Shown, wanted: _Wanted, secrets: tuple[str, ...]) -> None:
     """The writer printed ``wanted``, left what it was given as it was, and printed no secret."""
     assert shown.printed == wanted.printed, f"printed other values: {shown.output}"
@@ -1846,20 +1838,6 @@ def test_not_expanded_reason_hides_url_credentials(
     shown = writer.drive(row.text, _Env(request))
 
     _assert_hidden(shown, writer.wanted(row.expected, row.text), row.secrets)
-
-
-@pytest.mark.parametrize("writer", _writer_params(*_WRITERS))
-@pytest.mark.parametrize("row", _ROWS)
-def test_reason_without_url_credentials_is_unchanged(
-    request: pytest.FixtureRequest, row: _Row, writer: _Writer[str]
-) -> None:
-    """Each writer prints a reason either as it printed it before or with only its URL user-info
-    hidden: a reason without user-info reads byte for byte as before."""
-    shown = writer.drive(row.text, _Env(request))
-
-    unchanged = writer.wanted(row.text, row.text)
-    hidden = writer.wanted(row.expected, row.text)
-    assert _shows(shown, unchanged) or _shows(shown, hidden), (shown, unchanged, hidden)
 
 
 @pytest.mark.parametrize("row", _ROWS)
