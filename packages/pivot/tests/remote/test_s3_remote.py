@@ -38,6 +38,22 @@ def _helper_hash(content: bytes) -> str:
     return xxhash.xxh64(content).hexdigest()
 
 
+class _Whole:
+    """A reading (``keys.Reading``) that holds an object's whole bytes."""
+
+    def __init__(self) -> None:
+        self.data: bytearray = bytearray()
+
+    def start(self) -> None:
+        self.data = bytearray()
+
+    def received(self, chunk: bytes) -> None:
+        self.data += chunk
+
+    def result(self) -> bytes:
+        return bytes(self.data)
+
+
 # -----------------------------------------------------------------------------
 # S3Remote Initialization Tests
 # -----------------------------------------------------------------------------
@@ -684,9 +700,9 @@ async def test_read_batch_reads_into_memory_and_fails_as_download_batch(
     aioboto3_s3_client: S3Client,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """read_batch reads each object whole into memory, checked against its hash, where no
-    temporary directory can be made (``tempfile``'s directory is a file): a corrupt or missing
-    object fails with the result download_batch gives it, and the others still arrive."""
+    """read_batch gives each object's bytes to its reading in memory, checked against its hash,
+    where no temporary directory can be made (``tempfile``'s directory is a file): a corrupt or
+    missing object fails with the result download_batch gives it, and the others still arrive."""
     good, corrupt, missing = _helper_hash(b"good"), _helper_hash(b"expected"), "0123456789abcdef"
     for cache_hash, body in ((good, b"good"), (corrupt, b"corrupt")):
         await aioboto3_s3_client.put_object(
@@ -700,7 +716,7 @@ async def test_read_batch_reads_into_memory_and_fails_as_download_batch(
     not_a_directory.write_text("")
     monkeypatch.setattr(tempfile, "tempdir", str(not_a_directory))
 
-    results, read = await s3_remote.read_batch(hashes, concurrency=2)
+    results, read = await s3_remote.read_batch({h: _Whole() for h in hashes}, concurrency=2)
 
     assert results == downloaded
     assert [result["success"] for result in results] == [True, False, False]
@@ -711,7 +727,7 @@ async def test_read_batch_and_object_sizes_of_no_objects_send_nothing() -> None:
     """read_batch and object_sizes of no hashes return nothing without opening a client."""
     r = remote_mod.S3Remote("s3://bucket/prefix")
 
-    assert await r.read_batch([]) == ([], {})
+    assert await r.read_batch({}) == ([], {})
     assert await r.object_sizes([]) == {}
 
 

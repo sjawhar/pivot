@@ -496,8 +496,9 @@ class WorkspaceStore:
         hashed_dirs: dict[str, listing.HashedDirectory] | None = None,
         published: cache.Published | None = None,
     ) -> types.HashInfo:
-        """Hash dependency ``ref`` as it is in the workspace, or, for a prediction, as the run's
-        downloads leave it (``published``, ``cache.hash_directory``).
+        """Hash dependency ``ref`` as it is in the workspace, as the run's downloads leave it
+        (``published``, a decision's, ``cache.hash_directory``); a caller outside a decision (the
+        worker after a run, a commit) passes none, which answers as an empty one (the run's) does.
 
         A directory input leaves out the files ``.pivotignore`` names (``_input_member_filter``).
         A file input that is a FIFO, a socket or a device raises ``exceptions.NotAFileError``
@@ -545,9 +546,11 @@ class WorkspaceStore:
         self,
         ref: types.ArtifactRef,
         output_hash: types.HashInfo,
-        members: listing.DirListing | None = None,
+        members: listing.DirListing | None,
+        published: cache.Published,
     ) -> bool:
-        """Return whether this output can be restored from the local cache.
+        """Whether this output can be restored from the local cache once the run's downloads ran
+        (``published``, ``cache.Published.holds``; the run's is empty): never a metric.
 
         ``members`` is a directory's listing; None reads the cache's listing object.
         """
@@ -557,10 +560,9 @@ class WorkspaceStore:
             if members is None:
                 members = self.cached_listing(output_hash)
             return members is not None and all(
-                cache.resolve_cache_object_path(self._cache_dir, entry["hash"]) is not None
-                for entry in members["files"]
+                published.holds(entry["hash"], notice=True) for entry in members["files"]
             )
-        return cache.resolve_cache_object_path(self._cache_dir, output_hash["hash"]) is not None
+        return published.holds(output_hash["hash"], notice=True)
 
     def resolve_display_path(self, ref: types.ArtifactRef) -> pathlib.Path:
         """Resolve the workspace path for an artifact, for display/CLI use.

@@ -2609,7 +2609,11 @@ def _helper_current_lock(tmp_path: pathlib.Path, pipeline: Pipeline, stage_name:
                     dep.identity: store.hash_artifact(dep, state_db)
                     for dep in stage_info["deps"].values()
                 },
-                output_hashes={out.identity: stage_files.hash_output(output_path, state_db)[0]},
+                output_hashes={
+                    out.identity: stage_files.hash_output(
+                        output_path, state_db, published=cache.Published(store.cache_dir)
+                    )[0]
+                },
             )
         )
 

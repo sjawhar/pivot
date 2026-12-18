@@ -938,7 +938,12 @@ def test_dry_run_keep_going_explains_each_read_of_a_restorable_path_as_after_the
     (raw / "link").symlink_to("dir")
     (raw / "alias").symlink_to("inputs")
     found = executor_core.verify_tracked_files(
-        mock_discovery.root, writes=False, checkout_missing=True, tolerate_missing=True, outputs={}
+        mock_discovery.root,
+        writes=False,
+        checkout_missing=True,
+        tolerate_missing=True,
+        outputs={},
+        links_refused=helpers.links_refused(mock_discovery.root),
     )
     assert found.missing.paths == []
     assert list(found.restorable) == [
@@ -983,7 +988,12 @@ def test_dry_run_keep_going_explains_each_read_of_a_restorable_path_as_after_the
 
     assert _helper_entries(mock_discovery.root) == before
     assert [path for path in found.restorable if os.path.lexists(path)] == []
-    executor_core.verify_tracked_files(mock_discovery.root, writes=True, checkout_missing=True)
+    executor_core.verify_tracked_files(
+        mock_discovery.root,
+        writes=True,
+        checkout_missing=True,
+        links_refused=helpers.links_refused(mock_discovery.root),
+    )
     assert [path for path in found.restorable if not os.path.lexists(path)] == []
     restored = _helper_decisions(mock_discovery)
     assert predicted == restored

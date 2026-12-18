@@ -38,6 +38,7 @@ import contextlib
 import dataclasses
 import functools
 import inspect
+import itertools
 import json
 import os
 import pathlib
@@ -48,8 +49,9 @@ import struct
 import tempfile
 import threading
 import time
+import tracemalloc
 import uuid
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import aioboto3
 import aiohttp
@@ -64,7 +66,7 @@ from pivot.engine import engine as engine_mod
 from pivot.engine import sources
 from pivot.engine.types import EngineState
 from pivot.executor import settle, worker
-from pivot.remote import blobs, gcs, keys, protocol, run_cache, storage
+from pivot.remote import batch, blobs, gcs, keys, protocol, run_cache, storage
 from pivot.storage import artifact_lock, cache, listing, lock, naming, state
 from tests import conftest, helpers, test_reads
 from tests.cli import test_shared_run_cache as shared
@@ -73,7 +75,7 @@ from tests.remote import test_run_cache_rows as rows
 
 if TYPE_CHECKING:
     import multiprocessing as mp
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
 
     import click.testing
     from anyio.streams.memory import MemoryObjectSendStream
@@ -389,7 +391,7 @@ def _downloaded(calls: list[_Call]) -> list[str]:
         if call.method == "download_batch":
             hashes.extend(content_hash for content_hash, _ in call.arguments["items"])
         elif call.method == "read_batch":
-            hashes.extend(call.arguments["hashes"])
+            hashes.extend(call.arguments["readings"])
         elif call.method == "download_file":
             hashes.append(call.arguments["cache_hash"])
     return hashes
@@ -1050,7 +1052,8 @@ def test_a_lookup_without_a_usable_temporary_directory_reads_its_listing_into_me
     """Where no temporary directory can be made (``tempfile``'s directory is a file, as a full or
     unusable TMPDIR leaves it), a lookup (``lookup_row``) of a row whose directory listing the
     cache lacks still reads that listing from the remote: the row is a hit that names the listing
-    and its files, the listing is given as read from the remote, and the cache holds nothing."""
+    and its files, the listing is given as read from the remote, the cache holds nothing, and it
+    names each object the run's read (``fetch_row``) then downloads."""
     first = _ran(clone_a, output_queue, _TREE)
     assert _push_row(remote, clone_a, first) == run_cache.RowPush("created", 3, "")
     (output,) = first.entry["output_hashes"]
@@ -1062,17 +1065,32 @@ def test_a_lookup_without_a_usable_temporary_directory_reads_its_listing_into_me
     not_a_directory.write_text("")
     monkeypatch.setattr(tempfile, "tempdir", str(not_a_directory))
     listings = dict[str, listing.DirListing]()
+    foreseen = list[str]()
 
     found = asyncio.run(
         run_cache.lookup_row(
-            remote, _STAGE, first.key, outs, clone_b.files, listings=listings, foresee=foresee
+            remote,
+            _STAGE,
+            first.key,
+            outs,
+            clone_b.files,
+            listings=listings,
+            foresee=foresee,
+            downloaded=foreseen,
         )
+    )
+    cached_after_lookup = shared._cached(clone_b.root)
+    fetched, downloaded = asyncio.run(
+        run_cache.fetch_row(remote, _STAGE, first.key, outs, clone_b.files)
     )
 
     assert isinstance(found, run_cache.RowHit), found
     assert found.objects == first.objects
     assert listings == {record["hash"]: listing.read(None, record, clone_a.files)}
-    assert shared._cached(clone_b.root) == set()
+    assert cached_after_lookup == set()
+    assert fetched == found
+    assert foreseen == downloaded
+    assert downloaded[0] == record["hash"], "the listing is downloaded first"
 
 
 def _helper_miscounted(remote: _Remote, clone: _Clone, ran: _Ran, tmp_path: pathlib.Path) -> None:
@@ -1116,17 +1134,25 @@ def test_a_lookup_that_misses_gives_each_listing_the_fetch_brings_into_the_cache
 ) -> None:
     """A row of two directory outputs misses once its listings are fetched: the first directory's
     listing fails the row's file count, or its download fails its hash. A prediction's lookup
-    (``lookup_row`` with ``foresee``) misses as the run's read (``fetch_row``) does, and gives
-    each listing that read brings into the cache, so the prediction reads the cache as the run's
-    read leaves it."""
+    (``lookup_row`` with ``foresee``) misses as the run's read (``fetch_row``) does, names each
+    object that read downloads, and gives each listing that read brings into the cache, so the
+    prediction reads the cache as the run's read leaves it."""
     ran = _ran(clone_a, output_queue, _STAMPED_TWO_TREES)
     spoil(remote, clone_a, ran, tmp_path)
     outs = _info(clone_b, _STAMPED_TWO_TREES)["outs"]
     listings = dict[str, listing.DirListing]()
+    foreseen = list[str]()
 
     looked_up = asyncio.run(
         run_cache.lookup_row(
-            remote, _STAGE, ran.key, outs, clone_b.files, listings=listings, foresee=True
+            remote,
+            _STAGE,
+            ran.key,
+            outs,
+            clone_b.files,
+            listings=listings,
+            foresee=True,
+            downloaded=foreseen,
         )
     )
     fetched, downloaded = asyncio.run(
@@ -1136,6 +1162,7 @@ def test_a_lookup_that_misses_gives_each_listing_the_fetch_brings_into_the_cache
     assert isinstance(fetched, run_cache.RowMiss), fetched
     assert looked_up == fetched
     assert downloaded != [], "the run's read brought a listing into the cache"
+    assert foreseen == downloaded
     assert listings == {
         content_hash: listing.decode(cache.get_cache_path(clone_b.files, content_hash).read_bytes())
         for content_hash in downloaded
@@ -1302,6 +1329,150 @@ def test_a_push_dry_run_without_a_usable_temporary_directory_reads_a_listing_int
     assert previewed == preview(pushed)
 
 
+class _StreamedRemote:
+    """A remote whose object at each hash streams the chunks ``bodies`` makes for it, its n-th
+    entry for the n-th read (its last for every later one), given to each reading as a backend
+    gives them (``batch.read_batch``, ``keys.stream_to_reading``) and checked against the hash.
+    ``reads`` holds the hashes of each ``read_batch`` call."""
+
+    url: str = "s3://streamed/cache"
+
+    def __init__(self, bodies: Mapping[str, list[Callable[[], Iterator[bytes]]]]) -> None:
+        self._bodies: Mapping[str, list[Callable[[], Iterator[bytes]]]] = bodies
+        self.reads: list[list[str]] = []
+
+    async def read_batch[T](
+        self, readings: Mapping[str, keys.Reading[T]], concurrency: int = 1
+    ) -> tuple[list[types.TransferResult], dict[str, T]]:
+        self.reads.append(list(readings))
+        return await batch.read_batch(
+            readings,
+            concurrency,
+            open_client=contextlib.nullcontext,
+            read_one=self._read_one,
+            metric="streamed.read_batch",
+        )
+
+    async def _read_one[T](self, _client: None, hash_: str, reading: keys.Reading[T]) -> T:
+        bodies = self._bodies[hash_]
+        chunks = bodies[min(len(self.reads), len(bodies)) - 1]()
+
+        async def read_chunk() -> bytes:
+            return next(chunks, b"")
+
+        digest = await keys.stream_to_reading(read_chunk, reading)
+        keys.check_digest(hash_, digest, f"streamed/{hash_}")
+        return reading.result()
+
+
+def _helper_chunks(data: bytes, size: int) -> Callable[[], Iterator[bytes]]:
+    """``data`` streamed ``size`` bytes at a time."""
+    return lambda: (data[start : start + size] for start in range(0, len(data), size))
+
+
+def _helper_read_listings(
+    remote: _StreamedRemote, record: types.DirHash
+) -> tuple[list[types.TransferResult], dict[str, run_cache.ListingRead]]:
+    return asyncio.run(
+        run_cache.read_listings(
+            cast("protocol.RemoteStorage", cast("object", remote)),
+            {record["hash"]: [record]},
+            {record["hash"]: listing.RUN_CACHE_ROW_RECORDS},
+            _JOBS,
+        )
+    )
+
+
+def _helper_files_listing(nfiles: int, empty_dirs: list[str]) -> tuple[bytes, listing.DirListing]:
+    """The bytes of a listing of ``nfiles`` one-byte files and ``empty_dirs``, and its members."""
+    members = listing.DirListing(
+        files=[
+            types.DirManifestEntry(relpath=f"f{i}", hash=f"{i:016x}", size=1, isexec=False)
+            for i in range(nfiles)
+        ],
+        empty_dirs=empty_dirs,
+    )
+    return listing.encode(members), members
+
+
+def test_a_listing_read_holds_little_of_a_forged_object_that_lists_more_files_than_its_record() -> (
+    None
+):
+    """A listing read into memory holds its bytes only while they list no more files than its
+    record: 32 MiB of file lines at a hash they do not hash to stream to their end, so the read
+    fails as their download fails, holding a fraction of a MiB."""
+    record = types.DirHash(hash="0123456789abcdef", size=5, nfiles=1)
+    chunk = b"fedcba9876543210 5 - f\n" * 2850
+    remote = _StreamedRemote({record["hash"]: [lambda: itertools.repeat(chunk, 512)]})
+
+    tracemalloc.start()
+    try:
+        results, read = _helper_read_listings(remote, record)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert read == {}
+    assert [(result["hash"], result["success"]) for result in results] == [(record["hash"], False)]
+    assert "Hash mismatch" in results[0].get("error", ""), results
+    assert peak < 4 * 2**20, f"the read held {peak} bytes at its peak"
+
+
+def test_a_listing_that_lists_more_files_than_its_record_is_read_again_whole() -> None:
+    """A listing whose bytes hash to its key but list more files than its record is dropped past
+    that count, then read again whole: its record refuses it as a read of the same bytes in the
+    cache refuses it, and its members are known, as the run's download leaves it in the cache."""
+    data, members = _helper_files_listing(3, [])
+    record = types.DirHash(hash=listing.digest(data), size=1, nfiles=1)
+    remote = _StreamedRemote({record["hash"]: [_helper_chunks(data, 8)]})
+    source = f"cache object {record['hash']}"
+    words = listing.RUN_CACHE_ROW_RECORDS
+    with pytest.raises(exceptions.CorruptListingError) as refusal:
+        listing.parse(
+            listing.check(data, record, source, recorded_by=words),
+            record,
+            source,
+            recorded_by=words,
+        )
+
+    results, read = _helper_read_listings(remote, record)
+
+    assert remote.reads == [[record["hash"]], [record["hash"]]]
+    assert results == [types.TransferResult(hash=record["hash"], success=True)]
+    assert str(read[record["hash"]].members(record)) == str(refusal.value)
+    assert read[record["hash"]].decoded == members
+
+
+def test_a_listing_read_again_ends_past_the_length_its_first_read_found() -> None:
+    """The second read of a listing that listed more files than its record holds no more bytes
+    than the first found: an object that grew since fails, holding nothing."""
+    data, _ = _helper_files_listing(3, [])
+    record = types.DirHash(hash=listing.digest(data), size=1, nfiles=1)
+    remote = _StreamedRemote(
+        {record["hash"]: [_helper_chunks(data, 8), _helper_chunks(data + b"\n" * 64, 8)]}
+    )
+
+    results, read = _helper_read_listings(remote, record)
+
+    assert read == {}
+    assert [(result["hash"], result["success"]) for result in results] == [(record["hash"], False)]
+    assert f"more than the {len(data)} bytes" in results[0].get("error", ""), results
+
+
+def test_a_listings_empty_directories_do_not_count_as_its_files() -> None:
+    """The lines of a listing's empty directories are not counted against its record's files:
+    a listing of one file and three empty directories, at a record of one file, is read once."""
+    data, members = _helper_files_listing(1, ["a", "b", "c"])
+    record = types.DirHash(hash=listing.digest(data), size=1, nfiles=1)
+    remote = _StreamedRemote({record["hash"]: [_helper_chunks(data, 8)]})
+
+    results, read = _helper_read_listings(remote, record)
+
+    assert remote.reads == [[record["hash"]]]
+    assert results == [types.TransferResult(hash=record["hash"], success=True)]
+    assert read[record["hash"]].members(record) == members
+
+
 def test_fetch_row_downloads_only_the_objects_its_checked_read_confirmed(
     remote: _Remote,
     clone_a: _Clone,
@@ -1381,22 +1552,34 @@ def test_a_foreseen_lookup_ends_as_the_fetch_under_each_cache_fault(
     ``foresee``), and meets each fault where the run's read (``fetch_row``) downloads its first
     object into the cache, a file or a directory's listing, as that read meets it: the same
     miss, naming the same error, or the same hit where the download keeps what stands at the
-    object's path and the restore then finds no object. A lookup that does not foresee the
-    downloads finds a hit."""
+    object's path and the restore then finds no object; and it names each object that read
+    downloads. A lookup that does not foresee the downloads finds a hit."""
     ran = _ran(clone_a, output_queue, stage)
     assert _push_row(remote, clone_a, ran).outcome == "created"
     outs = _info(clone_b, stage)["outs"]
     (output,) = ran.entry["output_hashes"]
     _DOWNLOAD_FAULTS[fault](cache.get_cache_path(clone_b.files, output["hash"]))
+    foreseen_downloads = list[str]()
 
     looked_up = asyncio.run(run_cache.lookup_row(remote, _STAGE, ran.key, outs, clone_b.files))
     foreseen = asyncio.run(
-        run_cache.lookup_row(remote, _STAGE, ran.key, outs, clone_b.files, foresee=True)
+        run_cache.lookup_row(
+            remote,
+            _STAGE,
+            ran.key,
+            outs,
+            clone_b.files,
+            foresee=True,
+            downloaded=foreseen_downloads,
+        )
     )
-    fetched, _ = asyncio.run(run_cache.fetch_row(remote, _STAGE, ran.key, outs, clone_b.files))
+    fetched, downloaded = asyncio.run(
+        run_cache.fetch_row(remote, _STAGE, ran.key, outs, clone_b.files)
+    )
 
     assert isinstance(looked_up, run_cache.RowHit), looked_up
     assert foreseen == fetched
+    assert foreseen_downloads == downloaded
     assert isinstance(fetched, run_cache.RowHit) == (
         fault == "a FIFO at the object" and stage is _SHOUT
     ), fetched

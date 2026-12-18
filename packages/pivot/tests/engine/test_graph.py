@@ -535,7 +535,7 @@ def _helper_missing_tracked(root: Path, *paths: str) -> list[str]:
     for path in paths:
         helpers.track_without_data(root / path)
     return executor_core.verify_tracked_files(
-        root, writes=False, tolerate_missing=True, outputs={}
+        root, writes=False, tolerate_missing=True, outputs={}, links_refused={}
     ).missing.paths
 
 
@@ -892,7 +892,7 @@ def test_get_runnable_stages_reports_a_missing_tracked_file_a_fifo_stands_in_onc
     (set_project_root / "data" / "alias").symlink_to("dir/x.csv")
     missing = helpers.call_without_waiting(
         lambda: executor_core.verify_tracked_files(
-            set_project_root, writes=False, tolerate_missing=True, outputs={}
+            set_project_root, writes=False, tolerate_missing=True, outputs={}, links_refused={}
         ).missing.paths,
         lambda: helpers.free_fifo(fifo),
     )

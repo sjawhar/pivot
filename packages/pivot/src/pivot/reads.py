@@ -334,48 +334,39 @@ def require_cached(
 
 
 def lock_unavailable(
-    lock_data: types.LockData | None,
-    cache_dir: pathlib.Path | None,
-    published: cache.Published | None = None,
+    lock_data: types.LockData | None, published: cache.Published
 ) -> types.UnavailableReads | None:
     """``unavailable`` for the objects ``lock_data`` records its run read; None for no lock, or
     one that records none. Every skip decision passes this to ``skip.check_stage``."""
     if lock_data is None or "reads" not in lock_data:
         return None
-    return unavailable(lock_data["reads"], cache_dir, published)
+    return unavailable(lock_data["reads"], published)
 
 
 def unavailable(
-    hashes: Collection[str],
-    cache_dir: pathlib.Path | None,
-    published: cache.Published | None = None,
+    hashes: Collection[str], published: cache.Published
 ) -> types.UnavailableReads | None:
     """Why some of ``hashes``, objects a lock or run-cache entry records its run read, are
-    neither in the cache at ``cache_dir`` nor known to be on the project's default remote; None
-    when each is in one of them.
+    neither in the cache at ``published.cache_dir`` once the run's downloads ran nor known to be
+    on the project's default remote; None when each is in one of them.
 
     The check is local, as for a stage's outputs, so plain ``status`` and ``repro`` never wait on
-    the network: the cache is looked up first, one ``lstat`` per object, and an object it lacks
-    counts as on the remote only when the project's remote index (StateDB ``remote:``) records it
-    for that remote's URL. ``pivot push`` records there what it finds on the remote or sends,
+    the network: the cache is looked up first, one ``lstat`` per object
+    (``cache.Published.holds``, which counts what the run's downloads put there; the run's is
+    empty), and an object it lacks counts as on the remote only when the project's remote index
+    (StateDB ``remote:``) records it for that remote's URL, or the run's restores from remote rows
+    record it there (``published.remote_hashes``, where ``state.fetch_lands`` says the run's
+    record lands). ``pivot push`` records there what it finds on the remote or sends,
     ``status --remote`` what the remote's listing holds, and ``pull``, ``fetch``, ``commit``, a
     completed run's reads and a restore from a remote run-cache row what they download; ``push``
     drops the entry of each object it considers that the remote lacks, and ``status --remote``
     each entry the listing lacks. Here it stays a hint: no remote is contacted.
     ``pivot pull <stage>`` fetches the objects a stage's lock records, and a run's read fetches
     what it needs itself; the result is ``pullable`` when a usable remote may hold them.
-    A prediction's ``published`` adds what the run's downloads leave in the cache and its
-    restores from remote rows record in that index, where the run's record would land: under a
-    remote whose index keeps no URL or that remote's URL (``state.StateDB.apply_deferred_writes``).
     """
     missing = sorted(
-        content_hash
-        for content_hash in set(hashes)
-        if cache_dir is None
-        or cache.resolve_cache_object_path(cache_dir, content_hash, notice=False) is None
+        content_hash for content_hash in set(hashes) if not published.holds(content_hash)
     )
-    if published is not None:
-        missing = [content_hash for content_hash in missing if not published.holds(content_hash)]
     if not missing:
         return None
     remote = _default_remote()
@@ -390,7 +381,7 @@ def unavailable(
             if state_db is not None and stored_url == storage.url
             else set[str]()
         )
-    if published is not None and stored_url in (None, storage.url):
+    if state.fetch_lands(stored_url, storage.url):
         known |= published.remote_hashes.get((name, storage.url), set[str]())
     absent = [content_hash for content_hash in missing if content_hash not in known]
     if not absent:

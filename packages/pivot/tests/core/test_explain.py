@@ -57,6 +57,8 @@ if TYPE_CHECKING:
 _BETA_HASH = "f5ee2990398e98c4"  # b"beta"
 _A_CSV_HASH = "c104cf7901c31c75"  # b"a\n1\n"
 _B_CSV_HASH = "7700509cbd39f780"  # b"b\n2\n"
+# What a run's downloads put into a cache, for a read outside any walk: nothing
+_NO_DOWNLOADS = cache.Published(None)
 
 
 class _UpstreamParams(StageParams):
@@ -511,7 +513,7 @@ def _settled_with_outputs(
         path = store.resolve_display_path(ref)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("value: 1\n")
-        output_hashes[ref.identity] = stage_files.hash_output(path)[0]
+        output_hashes[ref.identity] = stage_files.hash_output(path, published=_NO_DOWNLOADS)[0]
     manifest = {"self:summarize": "abc123"}
     lock_data = LockData(
         code_manifest=manifest, params={}, dep_hashes={}, output_hashes=output_hashes
@@ -995,7 +997,11 @@ def test_find_tracked_hash_exact_match() -> None:
     tracked_trie[("/", "project", "data.csv")] = "/project/data.csv"
 
     result = explain.find_tracked_hash(
-        pathlib.Path("/project/data.csv"), tracked_files, tracked_trie, None
+        pathlib.Path("/project/data.csv"),
+        tracked_files,
+        tracked_trie,
+        None,
+        published=_NO_DOWNLOADS,
     )
 
     assert result is not None
@@ -1009,7 +1015,11 @@ def test_find_tracked_hash_reads_a_member_from_the_committed_listing(
     tracked = _track_corpus(mock_discovery.root, runner)
 
     result = explain.find_tracked_hash(
-        tracked["corpus"] / "sub" / "b.csv", tracked["tracked_files"], tracked["tracked_trie"], None
+        tracked["corpus"] / "sub" / "b.csv",
+        tracked["tracked_files"],
+        tracked["tracked_trie"],
+        None,
+        published=_NO_DOWNLOADS,
     )
 
     assert result == {"hash": _B_CSV_HASH, "isexec": False}
@@ -1027,7 +1037,11 @@ def test_find_tracked_hash_carries_a_members_bit(
     tracked = _track_corpus(mock_discovery.root, runner, b_mode=mode)
 
     result = explain.find_tracked_hash(
-        tracked["corpus"] / "sub" / "b.csv", tracked["tracked_files"], tracked["tracked_trie"], None
+        tracked["corpus"] / "sub" / "b.csv",
+        tracked["tracked_files"],
+        tracked["tracked_trie"],
+        None,
+        published=_NO_DOWNLOADS,
     )
 
     assert result == {"hash": _B_CSV_HASH, "isexec": isexec}
@@ -1045,6 +1059,7 @@ def test_find_tracked_hash_reads_a_member_from_the_cache_without_a_committed_lis
         tracked["tracked_files"],
         tracked["tracked_trie"],
         tracked["cache_dir"],
+        published=_NO_DOWNLOADS,
     )
 
     assert result == {"hash": _B_CSV_HASH, "isexec": False}
@@ -1065,6 +1080,7 @@ def test_find_tracked_hash_has_no_hash_for_a_member_when_no_listing_exists(
             tracked["tracked_files"],
             tracked["tracked_trie"],
             tracked["cache_dir"],
+            published=_NO_DOWNLOADS,
         )
         is None
     )
@@ -1078,6 +1094,7 @@ def test_find_tracked_hash_not_tracked() -> None:
             {},
             pygtrie.Trie(),
             None,
+            published=_NO_DOWNLOADS,
         )
         is None
     )
@@ -1095,6 +1112,7 @@ def test_find_tracked_hash_not_in_listing(
             tracked["tracked_files"],
             tracked["tracked_trie"],
             tracked["cache_dir"],
+            published=_NO_DOWNLOADS,
         )
         is None
     )
@@ -1117,6 +1135,7 @@ def test_find_tracked_hash_refuses_an_edited_committed_listing_the_cache_cannot_
             tracked["tracked_files"],
             tracked["tracked_trie"],
             tracked["cache_dir"],
+            published=_NO_DOWNLOADS,
         )
 
 
@@ -1135,6 +1154,7 @@ def test_find_tracked_hash_reads_a_member_from_an_old_directory_pvt_with_one_war
             tracked["tracked_files"],
             tracked["tracked_trie"],
             tracked["cache_dir"],
+            published=_NO_DOWNLOADS,
         )
 
     assert result == {"hash": _B_CSV_HASH, "isexec": False}
@@ -1271,6 +1291,7 @@ def test_workspace_observer_waits_for_a_producer_without_reading_its_missing_out
         project_root=tmp_path,
         known={dep.identity: FileHash(hash=_A_CSV_HASH, isexec=False)},
         lock_known={dep.identity: known},
+        published=cache.Published(tmp_path / ".pivot" / "cache"),
     )
 
     decision = skip.decide(stage, None, observer, force=False, waits_on=["test/producer"])
@@ -1308,6 +1329,7 @@ def test_workspace_observer_still_refuses_a_missing_external_input_while_waiting
         state_dir=tmp_path / ".pivot",
         project_root=tmp_path,
         lock_known={produced.identity: None},
+        published=cache.Published(tmp_path / ".pivot" / "cache"),
     )
 
     decision = skip.decide(stage, None, observer, force=False, waits_on=["test/producer"])
@@ -1328,7 +1350,7 @@ def test_workspace_observer_local_row_keeps_the_restored_lock_and_file_hash_entr
     path = workspace.resolve_display_path(output)
     path.parent.mkdir(parents=True)
     path.write_text("value: 1\n")
-    record = stage_files.hash_output(path)[0]
+    record = stage_files.hash_output(path, published=_NO_DOWNLOADS)[0]
     stage = skip.DecisionStage(
         name="test/s",
         fingerprint={"self:s": "abc123"},
@@ -1365,6 +1387,7 @@ def test_workspace_observer_local_row_keeps_the_restored_lock_and_file_hash_entr
             state_dir=state_dir,
             project_root=tmp_path,
             file_hash_entries=entries,
+            published=cache.Published(workspace.cache_dir),
         )
 
         decision = skip.decide(stage, None, observer, force=False)

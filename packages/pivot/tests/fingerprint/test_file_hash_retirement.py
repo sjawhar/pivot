@@ -674,6 +674,7 @@ def _helper_lifetime_worker_tiers(
                     state_dir=root / ".pivot",
                     project_root=root,
                     remote=reads.read_remote,
+                    published=cache.Published(store.cache_dir),
                 ),
                 force=False,
             ),

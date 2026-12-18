@@ -14,7 +14,7 @@ import contextlib
 import os
 import re
 import tempfile
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 import xxhash
 
@@ -130,15 +130,35 @@ async def stream_to_fd(read_chunk: Callable[[], Awaitable[bytes]], fd: int) -> s
     return hasher.hexdigest()
 
 
-async def stream_to_memory(read_chunk: Callable[[], Awaitable[bytes]]) -> tuple[bytes, str]:
-    """Every chunk ``read_chunk`` returns until it returns b"", joined, and the xxh64 integrity
-    digest of them."""
+class Reading[T](Protocol):
+    """What a read into memory (``RemoteStorage.read_batch``) makes of one object's bytes, given
+    to it chunk by chunk as they come: it holds what it needs of them, and no more."""
+
+    def start(self) -> None:
+        """A read of the object starts, or starts again from its first byte: forget every chunk
+        given before."""
+        ...
+
+    def received(self, chunk: bytes) -> None:
+        """The object's next chunk; raise to end the read as the object's failure."""
+        ...
+
+    def result(self) -> T:
+        """What the object's bytes give, once all of them came and they hash to its key."""
+        ...
+
+
+async def stream_to_reading[T](
+    read_chunk: Callable[[], Awaitable[bytes]], reading: Reading[T]
+) -> str:
+    """Give ``reading`` every chunk ``read_chunk`` returns until it returns b"", from its start
+    (``Reading.start``); return the xxh64 integrity digest of them."""
     hasher = xxhash.xxh64()
-    chunks = list[bytes]()
+    reading.start()
     while chunk := await read_chunk():
         hasher.update(chunk)
-        chunks.append(chunk)
-    return b"".join(chunks), hasher.hexdigest()
+        reading.received(chunk)
+    return hasher.hexdigest()
 
 
 async def read_row_body(

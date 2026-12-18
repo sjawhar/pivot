@@ -354,7 +354,7 @@ KINDS: Mapping[str, Kind] = {
         ("repro", "start"),
         needs=("checkout-missing",),
         not_root=True,
-        refusal=(_CACHE_ERROR, "{tracked}"),
+        refusal=("builtins.PermissionError", "{tracked}"),
         steps=(start._tracked_files,),
     ),
     "register_read_only_copy": Kind(

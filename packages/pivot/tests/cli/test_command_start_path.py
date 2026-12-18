@@ -1208,6 +1208,37 @@ def test_each_prediction_refuses_a_hidden_dependency_where_its_run_starts_worker
             assert "test/value" not in predicted.stdout, (args, predicted.stdout)
 
 
+def test_each_prediction_refuses_a_hidden_dependency_where_a_deleted_metric_goes_to_a_worker(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The metric pipeline's one stage, its metric output deleted while the cache holds an object
+    at its locked hash (a tracked file of the same bytes): the run never restores a metric, so the
+    stage goes to a worker, and the run refuses at its pool start over a project file that hides
+    a module its workers import (`json.py`). Each prediction decides the stage `run` and refuses
+    alike, before any stage."""
+    root = agreement._project(tmp_path, "metric")
+    agreement._seed(root)
+    with agreement._loaded(root) as pipeline:
+        output = helpers.get_output_path("test/value", pipeline=pipeline)
+    (root / "copy.json").write_bytes(output.read_bytes())
+    helpers.ok(agreement._cli(root, "track", "copy.json"))
+    output.unlink()
+    (root / "json.py").write_text("")
+
+    ran = {
+        args: _error(agreement._cli(_start_copy(root), *args))
+        for args in set(_PREDICTED_RUNS.values())
+    }
+
+    for args, refused in ran.items():
+        assert refused[0] == 1, (args, refused)
+        assert "json.py" in refused[1], (args, refused)
+    for args, run_args in _PREDICTED_RUNS.items():
+        predicted = agreement._cli(_start_copy(root), *args)
+        assert _error(predicted) == ran[run_args], (args, predicted.stdout + predicted.stderr)
+        assert "test/value" not in predicted.stdout, (args, predicted.stdout)
+
+
 # Each --tui prediction, beside the --tui run it predicts
 _TUI_PREDICTED_RUNS: dict[tuple[str, ...], tuple[str, ...]] = {
     ("repro", "--tui", "--dry-run"): ("repro", "--tui"),

@@ -1258,19 +1258,22 @@ async def _read_remote_listings_async(
     if not records:
         return listings, []
     words: Mapping[str, str] = {} if recorded_by is None else recorded_by
-    results, read = await remote.read_batch(sorted(records), concurrency=jobs)
+    ordered = sorted(records)
+    results, read = await run_cache_mod.read_listings(
+        remote,
+        {hash_: [records[hash_]] for hash_ in ordered},
+        {hash_: words.get(hash_, listing.LOCK_OR_PVT_RECORDS) for hash_ in ordered},
+        jobs,
+    )
     errors = [r["error"] for r in results if not r["success"] and "error" in r]
     for hash_, record in records.items():
         if hash_ not in read:
             continue
-        recorded_by_words = words.get(hash_, listing.LOCK_OR_PVT_RECORDS)
-        # Named as the cache object a pull downloads these bytes into, where it reads them
-        source = f"cache object {hash_}"
-        try:
-            checked = listing.check(read[hash_], record, source, recorded_by=recorded_by_words)
-            listings[hash_] = listing.parse(checked, record, source, recorded_by=recorded_by_words)
-        except exceptions.CorruptListingError as e:
-            errors.append(str(e))
+        members = read[hash_].members(record)
+        if isinstance(members, exceptions.CorruptListingError):
+            errors.append(str(members))
+        else:
+            listings[hash_] = members
     return listings, errors
 
 

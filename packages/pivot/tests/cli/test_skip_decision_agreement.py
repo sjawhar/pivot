@@ -875,6 +875,26 @@ def test_a_changed_or_missing_metric_output_is_run(
     assert_agree(predicted, _run(root))
 
 
+@pytest.mark.parametrize("held", [True, False], ids=["object-held-by-a-tracked-copy", "no-object"])
+def test_a_deleted_metric_output_is_run_whatever_object_the_cache_holds(
+    tmp_path: pathlib.Path, seeds: _Seeds, held: bool
+) -> None:
+    """The run never restores a metric output from the cache (``store.cache_contains``): with
+    the metric deleted it runs the stage, whether or not the cache holds an object at the metric's
+    locked hash, here a tracked file of the same bytes. Every prediction asks the cache through
+    that one rule and agrees."""
+    root, _ = seeds.copy(tmp_path, "metric")
+    with _loaded(root) as pipeline:
+        output = helpers.get_output_path("test/value", pipeline=pipeline)
+    if held:
+        (root / "copy.json").write_bytes(output.read_bytes())
+        helpers.ok(_cli(root, "track", "copy.json"))
+    output.unlink()
+    predicted = _prediction(root)
+    _outcome(predicted, {"test/value": "run"})
+    assert_agree(predicted, _run(root))
+
+
 def test_params_a_b_a_is_run_cache_from_the_local_row(
     tmp_path: pathlib.Path, seeds: _Seeds
 ) -> None:

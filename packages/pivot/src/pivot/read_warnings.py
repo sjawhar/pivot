@@ -6,8 +6,9 @@ from collections.abc import Iterator
 
 # The warnings given in this process, by logger name, path and check: the state of the file
 # (``mtime_ns``) they were given for, and their messages. A warning about another state drops
-# the messages of the one before, so a long-lived process's memo grows with the files it warned
-# about, not with their edits.
+# the messages of the one before, so a file on disk keeps one entry however often it is edited;
+# a file at a git commit is keyed by that commit (``warn_once_at_commit``), so each commit read
+# with a problem adds one.
 _given = dict[tuple[str, str, str], tuple[int, set[str]]]()
 _lock = threading.Lock()
 # How many ``held_back`` blocks each thread has open; a warning is held back while any is.

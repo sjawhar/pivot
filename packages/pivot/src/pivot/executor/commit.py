@@ -606,6 +606,8 @@ def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
     commit of named stages asks no decision: it refuses only what it cannot record (params that
     do not validate, a missing or unreadable dependency). ``fingerprinting``, where given, is
     held around the stage's fingerprint alone (``commit_stages``)."""
+    # The commit downloads nothing: its step reads the cache as it is
+    published = cache.Published(step.store.cache_dir)
     opened = settle.open_step(
         step,
         None,
@@ -618,6 +620,7 @@ def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
             project_root=step.project_root,
         ),
         None,
+        published=published,
     )
     params = opened.params
     if isinstance(params, skip.Decision):
@@ -630,11 +633,12 @@ def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
     run_record = stage_db.get_no_commit_record(step.name)
     if stale_only:
         stage = opened.prepared.stage
-        settle.StepWrites(None).lock(step, stage, artifact_lock.LockMode.READ)
+        settle.StepWrites(None, published).lock(step, stage, artifact_lock.LockMode.READ)
         decided = step.decide(
             stage,
             functools.partial(open_db, step.state_dir),
             known={types.identity_from_key(key): info for key, info in dep_hashes.items()},
+            published=published,
         )
         decision = decided.decision
         stage_lock, previous_lock = decided.stage_lock, decided.lock_data
@@ -718,18 +722,20 @@ def _output_failure(
 def _missing_under(exc: FileNotFoundError, out_path: pathlib.Path) -> pathlib.Path | None:
     """Identify the missing output path from ``exc``, or return None.
 
-    Use the first path when it is at or under ``out_path`` and is not a restore staging name.
-    For a restore staging name there, use its directory only when that directory is at or
-    under ``out_path`` and gone. Otherwise use the second path's directory only when the
-    second path is at or under ``out_path`` and that directory is gone.
+    For the first path, at or under ``out_path``: its directory when that directory is at or
+    under ``out_path`` and gone (a member's directory that vanished, whether the error names the
+    member, as a staged entry's replace does, or its restore staging name); else the path
+    itself where it is gone and is no restore staging name. A replace whose staged source
+    vanished names the member it replaces, which stands. Otherwise use the second path's
+    directory only when the second path is at or under ``out_path`` and that directory is gone.
     """
     if _is_under(exc.filename, out_path):
         source = pathlib.Path(os.fsdecode(exc.filename))
-        if not cache.is_restore_staging_name(source.name):
-            return source
         parent = source.parent
         if parent.is_relative_to(out_path) and not os.path.lexists(parent):
             return parent
+        if not cache.is_restore_staging_name(source.name) and not os.path.lexists(source):
+            return source
     if _is_under(exc.filename2, out_path):
         directory = os.path.dirname(os.fsdecode(exc.filename2))
         if not os.path.lexists(directory):

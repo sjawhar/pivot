@@ -11,7 +11,7 @@ from pivot.remote import batch, keys
 from pivot.remote import config as remote_config
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
     from pathlib import Path
 
     import aioboto3
@@ -166,12 +166,16 @@ async def _stream_download_to_fd(
             stream.close()  # pyright: ignore[reportUnknownMemberType]
 
 
-async def _stream_download_to_memory(response: GetObjectOutputTypeDef) -> tuple[bytes, str]:
-    """Read an S3 response body into memory; return its bytes and their xxh64 integrity digest."""
+async def _stream_download_to_reading[T](
+    response: GetObjectOutputTypeDef, reading: keys.Reading[T]
+) -> str:
+    """Give ``reading`` an S3 response body (``keys.stream_to_reading``); return its xxh64
+    integrity digest."""
     stream = response["Body"]
     try:
-        return await keys.stream_to_memory(
-            lambda: asyncio.wait_for(stream.read(STREAM_CHUNK_SIZE), timeout=STREAM_READ_TIMEOUT)
+        return await keys.stream_to_reading(
+            lambda: asyncio.wait_for(stream.read(STREAM_CHUNK_SIZE), timeout=STREAM_READ_TIMEOUT),
+            reading,
         )
     finally:
         with contextlib.suppress(Exception):
@@ -218,13 +222,15 @@ async def _download_verified(
     keys.check_digest(expected_hash, actual_hash, f"{bucket}/{key}")
 
 
-async def _read_verified(s3: S3Client, bucket: str, key: str, expected_hash: str) -> bytes:
-    """The bytes of bucket/key (``_get_object``), read into memory, once their xxh64 digest is
-    ``expected_hash``; failures as ``_download_verified``'s."""
+async def _read_verified[T](
+    s3: S3Client, bucket: str, key: str, expected_hash: str, reading: keys.Reading[T]
+) -> T:
+    """What ``reading`` makes of the bytes of bucket/key (``_get_object``), given to it as they
+    come, once their xxh64 digest is ``expected_hash``; failures as ``_download_verified``'s."""
     response = await _get_object(s3, bucket, key)
-    data, actual_hash = await _stream_download_to_memory(response)
+    actual_hash = await _stream_download_to_reading(response, reading)
     keys.check_digest(expected_hash, actual_hash, f"{bucket}/{key}")
-    return data
+    return reading.result()
 
 
 async def _stream_upload(
@@ -548,17 +554,18 @@ class S3Remote:
             metric="storage.download_batch",
         )
 
-    async def read_batch(
-        self, hashes: list[str], concurrency: int = batch.DEFAULT_CONCURRENCY
-    ) -> tuple[list[TransferResult], dict[str, bytes]]:
-        """Read cache objects whole into memory in parallel, each checked against its hash; a
-        failed read is reported in its result, never raised (``batch.read_batch``)."""
+    async def read_batch[T](
+        self, readings: Mapping[str, keys.Reading[T]], concurrency: int = batch.DEFAULT_CONCURRENCY
+    ) -> tuple[list[TransferResult], dict[str, T]]:
+        """Give each cache object of ``readings`` to its reading as its bytes come, in parallel,
+        each checked against its hash before its reading's result is taken; a failed read is
+        reported in its result, never raised (``batch.read_batch``)."""
         return await batch.read_batch(
-            hashes,
+            readings,
             concurrency,
             open_client=self._client,
-            read_one=lambda s3, hash_: _read_verified(
-                s3, self._bucket, keys.hash_to_key(self._prefix, hash_), hash_
+            read_one=lambda s3, hash_, reading: _read_verified(
+                s3, self._bucket, keys.hash_to_key(self._prefix, hash_), hash_, reading
             ),
             metric="storage.read_batch",
         )

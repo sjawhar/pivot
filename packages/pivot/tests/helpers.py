@@ -57,6 +57,7 @@ import pytest
 from pivot import (
     cli,
     compose,
+    config,
     decision_inputs,
     discovery,
     exceptions,
@@ -189,6 +190,17 @@ def track_then_remove(runner: click.testing.CliRunner, root: pathlib.Path, name:
     remove it from the workspace."""
     assert runner.invoke(cli.cli, ["track", name]).exit_code == 0
     cache.remove_output(root / name)
+
+
+def links_refused(root: pathlib.Path) -> dict[str, str]:
+    """The caches whose links a run's registration in the project at ``root`` refuses this
+    process, as a start finds them without registering (``naming.register_refuses_links``):
+    what a test that calls ``executor_core.verify_tracked_files`` outside a start passes it."""
+    return naming.register_refuses_links(
+        lambda: (config.locate_state_dir(), config.locate_cache_dir()),
+        root,
+        config.get_checkout_mode_order(),
+    )
 
 
 def cache_whole_tree(root: pathlib.Path, tracked: pathlib.Path) -> listing.DirListing:

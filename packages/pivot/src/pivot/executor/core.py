@@ -4257,7 +4257,7 @@ def verify_tracked_files(  # noqa: PLR0913 - the run's options for its pre-fligh
     outputs: Mapping[pathlib.Path, str] | None = None,
     tolerate_failed_restore: bool | None = None,
     warn: bool = True,
-    links_refused: Mapping[str, str] | None = None,
+    links_refused: Mapping[str, str],
 ) -> MissingTrackedFiles:
     """The pre-flight of the tracked files, which a run (``writes``) and each prediction of it
     make as one pass (``engine.start``, step 4): only its writes depend on ``writes``.
@@ -4299,8 +4299,7 @@ def verify_tracked_files(  # noqa: PLR0913 - the run's options for its pre-fligh
             stopping restore (``Engine``).
         warn: Whether to warn; `pivot status`, which asks only whether the run starts, does not.
         links_refused: The caches whose links the run's registration refuses this process, as
-            the start kept them (``engine.start.Start.links_refused``); None, a caller outside
-            a start, reads them here (``naming.register_refuses_links``).
+            the start kept them (``engine.start.Start.links_refused``).
 
     Returns:
         The tracked files still missing (the absolute normalized paths discovery gives),
@@ -4387,13 +4386,7 @@ def verify_tracked_files(  # noqa: PLR0913 - the run's options for its pre-fligh
             missing,
             state_dir=state_dir,
             tolerate_failed_restore=tolerate,
-            links_refused=(
-                naming.register_refuses_links(
-                    lambda: (state_dir, cache_root), project_root, config.get_checkout_mode_order()
-                )
-                if links_refused is None
-                else links_refused
-            ),
+            links_refused=links_refused,
         )
         if writes:
             found = _restored(found, project_root, cache_root, state_dir, pending, tolerate)

@@ -751,8 +751,9 @@ def test_commit_names_the_staging_source_gone_at_a_directory_members_rename(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A hardlink-first commit loses its staged source just before the real rename over a
-    directory member. The output and member remain, so the failure names the staging source
-    and member with the OS error, never a missing output, and writes no lock."""
+    directory member. The output and member remain, so the failure gives the OS error, which the
+    replace names by the member alone (``cache._replace_staged``: the staged name is a temporary
+    one), never a missing output, and writes no lock."""
     with isolated_pivot_dir(runner, tmp_path) as root:
         out = _helper_tree_output(root, "hardlink, copy")
         member = out / "value.txt"
@@ -765,7 +766,7 @@ def test_commit_names_the_staging_source_gone_at_a_directory_members_rename(
         assert result.exit_code == 1, result.output
         assert removed == [staging], "the staging source was not removed at its rename"
         output = " ".join(result.output.split())
-        error = f"{os.strerror(errno.ENOENT)}: {staging} -> {member}"
+        error = f"{os.strerror(errno.ENOENT)}: {member}"
         assert f"cannot commit output demo/tree: {error} — skipping" in output, result.output
         assert "output missing" not in output, result.output
         assert out.is_dir() and not out.is_symlink(), "the output stays a directory on disk"
@@ -904,6 +905,36 @@ def test_commit_reports_output_missing_when_a_members_directory_vanishes_before_
         assert out.is_dir() and not out.is_symlink(), "the output stays a directory on disk"
         assert standing.read_bytes() == b"kept", "the surviving member keeps its bytes"
         assert cache_object.read_bytes() == b"ALPHA", "the removed member's cache bytes remain"
+        assert _helper_lock_bytes(root, "tree") is None
+
+
+def test_commit_reports_output_missing_when_a_members_directory_vanishes_at_its_replace(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A member's directory lost just before its staged entry replaces the member: the replace
+    names the member (``cache._replace_staged``), and the commit reports the output missing,
+    naming that directory as gone, as it does where the error names the staging name."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        out = _helper_tree_output(root, "hardlink, copy")
+        sub = out / "sub"
+        sub.mkdir()
+        member = (out / "value.txt").rename(sub / "value.txt")
+        _helper_member_object(root, member)
+        real_replace = cache._replace_staged
+
+        def remove_sub_then_replace(staged: pathlib.Path, path: pathlib.Path) -> None:
+            if path == member and sub.exists():
+                shutil.rmtree(sub)
+            real_replace(staged, path)
+
+        monkeypatch.setattr(cache, "_replace_staged", remove_sub_then_replace)
+
+        result = runner.invoke(cli.cli, ["commit", "demo/tree"])
+
+        assert result.exit_code == 1, result.output
+        assert not sub.exists(), "sub was not removed at its member's replace"
+        output = " ".join(result.output.split())
+        assert f"output missing: demo/tree ({sub} is gone) — skipping" in output, result.output
         assert _helper_lock_bytes(root, "tree") is None
 
 

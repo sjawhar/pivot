@@ -21,6 +21,7 @@ import xxhash
 
 from pivot import decision_inputs, discovery, fingerprint, loaded_source, skip
 from pivot.executor import core
+from pivot.storage import cache
 from pivot.storage import store as store_mod
 from pivot.types import LockData
 
@@ -842,6 +843,7 @@ def run_cache_reached(manifest: dict[str, str], lock: LockData | None) -> bool:
             state_dir=root / ".pivot",
             project_root=root,
             remote=read_remote,
+            published=cache.Published(store.cache_dir),
         ),
         force=False,
     )

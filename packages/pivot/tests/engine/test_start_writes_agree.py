@@ -590,6 +590,11 @@ def _helper_run(  # noqa: PLR0913 - the case: project, copy, mode, flags, writes
     entries = _helper_entries(where)
     if flags.checkout_missing:
         (where / _GONE).unlink()
+        # A restore's lock is named by a hash of the absolute path it restores, so each copy
+        # names the lock of each tracked path differently
+        for tracked in track.discover_pvt_files(where):
+            relative = os.path.relpath(tracked, where)
+            entries[cache._restore_target_token(pathlib.Path(tracked))] = f"<lock of {relative}>"
     read_only = fault(where) if fault is not None else ()
     recorder = _Recorder(
         str(where),

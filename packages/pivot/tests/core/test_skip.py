@@ -13,7 +13,7 @@ import yaml
 from pivot import decision_inputs, exceptions, loaders, parameters, run_history, skip, stage_def
 from pivot import explain as explain_mod
 from pivot.remote import run_cache
-from pivot.storage import lock, stage_files, state
+from pivot.storage import cache, lock, stage_files, state
 from pivot.types import (
     ArtifactIdentity,
     ArtifactRef,
@@ -1558,6 +1558,7 @@ def test_decide_reads_the_remote_row_only_when_no_local_row_is_filed(
             db,
             state_dir=tmp_path / ".pivot",
             project_root=tmp_path,
+            published=cache.Published(workspace.cache_dir),
             remote=functools.partial(_helper_read_remote, asked),
         )
 
@@ -1689,7 +1690,11 @@ def test_decide_declines_an_owner_bit_change_of_a_dependency(
             _helper_stage(deps={"a": dep}, outs=()),
             locked,
             decision_inputs.Observer(
-                workspace, db, state_dir=tmp_path / ".pivot", project_root=tmp_path
+                workspace,
+                db,
+                state_dir=tmp_path / ".pivot",
+                project_root=tmp_path,
+                published=cache.Published(workspace.cache_dir),
             ),
             force=False,
         )

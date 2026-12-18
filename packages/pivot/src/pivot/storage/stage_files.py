@@ -92,42 +92,87 @@ def stage_claims(
     )
 
 
-def _listing(
-    store: store_mod.WorkspaceStore,
-    listing_lock: lock.StageLock | None,
-    ref: types.ArtifactRef,
-    record: types.DirHash,
-    recorded_by: str,
-) -> listing.DirListing | None:
-    """The listing of directory output ``ref`` at ``record``: its committed file beside
-    ``listing_lock``, else the cache's object, whose hash, count and size refusals name
-    ``recorded_by``; None where neither holds it, or where the one read cannot be restored from
-    (the stage runs, which rewrites it), which is named once while that file is unchanged on disk
-    (``read_warnings.warn_once``). A read that takes the file shows that problem gone, so it is
-    named again if it comes back (``_LISTING_CHECK``)."""
-    committed = None if listing_lock is None else listing_lock.output_listing_path(ref.identity)
-    if committed is not None:
-        listed: pathlib.Path | None = committed
-    elif store.cache_dir is not None:
-        listed = cache.get_cache_path(store.cache_dir, record["hash"])
-    else:
-        listed = None
-    try:
-        if committed is not None:
-            members = listing.read(committed, record, store.cache_dir)
-        else:
-            members = store.cached_listing(record, recorded_by=recorded_by)
-    except exceptions.ListingMissingError:
-        return None
-    except exceptions.CorruptListingError as e:
-        assert listed is not None, "a listing that cannot be read is read from a cache"
-        read_warnings.warn_once(
-            logger, listed, read_warnings.mtime_ns(listed), e.with_remedy(), check=_LISTING_CHECK
+class _ListingOnce:
+    """The listing of directory output ``ref`` at ``record`` as the run reads it once its
+    downloads ran (``cache.Published.listing_after``), read at most once: its committed file
+    beside ``listing_lock``, else the cache's object, whose hash, count and size refusals name
+    ``recorded_by``, else the one a row's read downloaded. An output check's hash reads it for the
+    size of an object a link names (``read``), its restore for its members (``members``), which
+    names a listing that cannot be restored from (the stage runs, which rewrites it) once while
+    the file the read took first is unchanged on disk (``read_warnings.warn_once``). A read that
+    takes the file shows that problem gone, so it is named again if it comes back
+    (``_LISTING_CHECK``)."""
+
+    def __init__(  # noqa: PLR0913 - the output and its record beside where the run reads it
+        self,
+        store: store_mod.WorkspaceStore,
+        listing_lock: lock.StageLock | None,
+        ref: types.ArtifactRef,
+        record: types.DirHash,
+        recorded_by: str,
+        published: cache.Published,
+    ) -> None:
+        self._store: store_mod.WorkspaceStore = store
+        self._committed: pathlib.Path | None = (
+            None if listing_lock is None else listing_lock.output_listing_path(ref.identity)
         )
-        return None
-    if listed is not None:
-        read_warnings.forget(logger, listed, _LISTING_CHECK)
-    return members
+        self._record: types.DirHash = record
+        self._recorded_by: str = recorded_by
+        self._published: cache.Published = published
+        self._found: tuple[listing.DirListing | None, exceptions.CorruptListingError | None] | None
+        self._found = None
+
+    def read(self) -> listing.DirListing | None:
+        """The listing, None where no read gives it or it cannot be restored from."""
+        if self._found is None:
+            self._found = self._take()
+        return self._found[0]
+
+    def _take(self) -> tuple[listing.DirListing | None, exceptions.CorruptListingError | None]:
+        committed = self._committed
+        try:
+            if committed is None:
+                found = self._store.cached_listing(self._record, recorded_by=self._recorded_by)
+            else:
+                try:
+                    found = listing.read(committed, self._record, self._store.cache_dir)
+                except exceptions.ListingMissingError:
+                    found = None
+            return self._published.listing_after(
+                found,
+                self._record,
+                recorded_by=listing.LOCK_OR_PVT_RECORDS
+                if committed is not None
+                else self._recorded_by,
+            ), None
+        except exceptions.CorruptListingError as e:
+            return None, e
+
+    def members(self) -> listing.DirListing | None:
+        """The listing, for the output's restore, which names a refusal of it once."""
+        members = self.read()
+        error = None if self._found is None else self._found[1]
+        committed = self._committed
+        cache_dir = self._store.cache_dir
+        listed = (
+            committed
+            if committed is not None
+            else None
+            if cache_dir is None
+            else cache.get_cache_path(cache_dir, self._record["hash"])
+        )
+        if error is not None:
+            assert listed is not None, "a listing that cannot be read is read from a cache"
+            read_warnings.warn_once(
+                logger,
+                listed,
+                read_warnings.mtime_ns(listed),
+                error.with_remedy(),
+                check=_LISTING_CHECK,
+            )
+        elif members is not None and listed is not None:
+            read_warnings.forget(logger, listed, _LISTING_CHECK)
+        return members
 
 
 # The check of the listing a stage's output check reads, keying the warning about one that
@@ -135,27 +180,17 @@ def _listing(
 _LISTING_CHECK = "listing"
 
 
-def _published_holds(
-    published: cache.Published, output_hash: HashInfo, members: listing.DirListing | None
-) -> bool:
-    """Whether the cache holds each object of the output ``output_hash`` (a directory's files,
-    by ``members``) once the run's downloads ran (``cache.Published.holds``)."""
-    hashes = (
-        [output_hash["hash"]] if members is None else [entry["hash"] for entry in members["files"]]
-    )
-    return all(published.holds(content_hash) for content_hash in hashes)
-
-
 def _checked_hash(
     output_path: pathlib.Path,
     store: store_mod.WorkspaceStore,
     state_db: state.StateDB | None,
     file_hash_entries: list[FileHashEntry] | None,
-    published: cache.Published | None,
+    published: cache.Published,
+    listed: Callable[[], listing.DirListing | None] | None,
 ) -> tuple[HashInfo | None, listing.DirListing | None]:
-    """The output at ``output_path`` as an output check hashes it (``hash_output``), its
-    directory's listing; None for both where it cannot be read. ``file_hash_entries`` receives
-    the entry of each file read."""
+    """The output at ``output_path`` as an output check hashes it (``hash_output``, with
+    ``published`` and the listing ``listed`` reads), its directory's listing; None for both
+    where it cannot be read. ``file_hash_entries`` receives the entry of each file read."""
     read = list[tuple[pathlib.Path, os.stat_result, str]]()
     try:
         hashed = hash_output(
@@ -164,6 +199,7 @@ def _checked_hash(
             cache_dir=store.cache_dir,
             pending=None if file_hash_entries is None else read,
             published=published,
+            listed=listed,
         )
     except OSError:
         # An output the check cannot read differs from its lock. A symlink it cannot classify
@@ -190,7 +226,7 @@ def restore_outputs_to_hashes(
     claims: ownership.StageClaims | None = None,
     register: Callable[[], object] | None = None,
     recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
-    published: cache.Published | None = None,
+    published: cache.Published,
     foreseen: cache.ForeseenRestores | None = None,
     stop: threading.Event | None = None,
 ) -> bool: ...
@@ -211,7 +247,7 @@ def restore_outputs_to_hashes(
     claims: ownership.StageClaims | None = None,
     register: Callable[[], object] | None = None,
     recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
-    published: cache.Published | None = None,
+    published: cache.Published,
     foreseen: cache.ForeseenRestores | None = None,
     stop: threading.Event | None = None,
 ) -> OutputRestoreResult: ...
@@ -231,7 +267,7 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
     claims: ownership.StageClaims | None = None,
     register: Callable[[], object] | None = None,
     recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
-    published: cache.Published | None = None,
+    published: cache.Published,
     foreseen: cache.ForeseenRestores | None = None,
     stop: threading.Event | None = None,
 ) -> bool | OutputRestoreResult:
@@ -257,12 +293,14 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
     (``store.WorkspaceStore.restore_problem``), and stops where the restore stops, at the first
     output it cannot get or that holds empty directories its listing does not record: a
     prediction of the restore ends as it ends.
-    ``published``, given for a prediction, is what the run's downloads publish into the cache
-    before it reads (``cache.Published``): the check hashes an output as they leave it, counts an
-    output held whose objects they leave in the cache (``_published_holds``), and takes each
-    directory listing the cache lacks from them. Once ``stop`` is set, a restore's wait for an
-    output's restore lock ends with ``exceptions.RunStopped``. A listing that cannot be restored
-    from is named once while the file the read took first is unchanged on disk (``_listing``).
+    ``published`` is what the run's downloads put into the cache before it reads
+    (``cache.Published``; the run's is empty): the check hashes an output as they leave it, with
+    the listing it compares with read first for the size of an object a link names, asks the
+    cache whether it holds an output's objects (``store.WorkspaceStore.cache_contains``), and
+    reads a listing the cache lacks from them, checked against its record (``_listing``). Once
+    ``stop`` is set, a restore's wait for an output's restore lock ends with
+    ``exceptions.RunStopped``. A listing that cannot be restored from is named once while the
+    file the read took first is unchanged on disk (``_ListingOnce``).
     """
     unavailable = list[types.ArtifactRef]()
     empty_dirs_unrecorded = list[types.ArtifactRef]()
@@ -272,24 +310,22 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
         expected_hash = output_hashes.get(ref.identity)
         if expected_hash is not None:
             output_path = store.resolve_display_path(ref)
+            listed = (
+                _ListingOnce(store, listing_lock, ref, expected_hash, recorded_by, published)
+                if is_dir_hash(expected_hash)
+                else None
+            )
             actual_hash, actual_listing = _checked_hash(
-                output_path, store, state_db, file_hash_entries, published
+                output_path,
+                store,
+                state_db,
+                file_hash_entries,
+                published,
+                None if listed is None else listed.read,
             )
             if actual_hash == expected_hash:
                 continue
-            members = None
-            if is_dir_hash(expected_hash):
-                members = _listing(store, listing_lock, ref, expected_hash, recorded_by)
-                if members is None and published is not None:
-                    members = published.listings.get(expected_hash["hash"])
-                if members is not None and published is not None and published.learn_sizes(members):
-                    # A link to an object the downloads publish, whose size only this listing
-                    # records, is that object's file once they ran
-                    actual_hash, actual_listing = _checked_hash(
-                        output_path, store, state_db, file_hash_entries, published
-                    )
-                    if actual_hash == expected_hash:
-                        continue
+            members = None if listed is None else listed.members()
             if (
                 members is not None
                 and actual_listing is not None
@@ -299,9 +335,8 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
                 if restore or foreseen is not None:
                     break
                 continue
-            if (members is not None or not is_dir_hash(expected_hash)) and (
-                store.cache_contains(ref, expected_hash, members)
-                or (published is not None and _published_holds(published, expected_hash, members))
+            if (members is not None or not is_dir_hash(expected_hash)) and store.cache_contains(
+                ref, expected_hash, members, published
             ):
                 to_restore.append(ref)
                 if not restore:
@@ -348,19 +383,26 @@ def hash_output(
     *,
     cache_dir: pathlib.Path | None = None,
     pending: list[tuple[pathlib.Path, os.stat_result, str]] | None = None,
-    published: cache.Published | None = None,
+    published: cache.Published,
+    listed: Callable[[], listing.DirListing | None] | None = None,
 ) -> tuple[HashInfo, listing.DirListing | None]:
     """Compute output hash without saving to cache, with a directory's listing (None for a
     file).
 
     ``cache_dir`` is the cache object root whose symlinks count as directory content.
     ``pending`` receives the file-hash entry of each file read, as ``cache.hash_file`` says.
-    ``published``, for a prediction, hashes the output as the run's downloads leave it
+    The output is hashed as the run's downloads leave it (``published``; the run's is empty), a
+    directory with the listing ``listed`` reads for the size of an object a link names
     (``cache.hash_directory``, ``cache.hash_file_record``).
     """
     if path.is_dir():
         hashed = cache.hash_directory(
-            path, state_db, cache_dir=cache_dir, pending=pending, published=published
+            path,
+            state_db,
+            cache_dir=cache_dir,
+            pending=pending,
+            published=published,
+            listed=listed,
         )
         return hashed["record"], hashed["listing"]
     return cache.hash_file_record(path, state_db, pending=pending, published=published), None
@@ -416,8 +458,9 @@ def hash_dependencies(
     With a read-only (or no) ``state_db``, the write-backs are the StateDB file-hash entries of
     every file read, a file of a directory dependency included, for the coordinator to save; a
     writable ``state_db`` saves them itself. ``hashed_dirs`` receives each directory
-    dependency, by hash, so the lock writer has its listing. ``published``, for a prediction,
-    hashes each dependency as the run's downloads leave it (``store.WorkspaceStore.hash_artifact``).
+    dependency, by hash, so the lock writer has its listing. ``published``, a decision's, hashes
+    each dependency as the run's downloads leave it (``store.WorkspaceStore.hash_artifact``); a
+    caller outside a decision passes none, which answers as an empty one (the run's) does.
     """
     _t = metrics.start()
     hashes = dict[str, HashInfo]()

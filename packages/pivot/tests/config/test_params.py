@@ -676,6 +676,7 @@ def test_load_params_yaml_leaves_a_variants_rejected_value_to_its_decision(
             None,
             state_dir=tmp_path / ".pivot",
             project_root=tmp_path,
+            published=cache.Published(tmp_path / ".pivot" / "cache" / "files"),
         ),
         force=force,
     )

@@ -8,7 +8,7 @@ from pivot.remote import config as remote_config
 from pivot.remote import storage
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator, Callable, Mapping
     from pathlib import Path
 
     from pivot.remote import keys
@@ -53,20 +53,22 @@ class RemoteStorage(Protocol):
         readonly: bool = False,
     ) -> list[TransferResult]: ...
 
-    async def read_batch(
-        self, hashes: list[str], concurrency: int = ...
-    ) -> tuple[list[TransferResult], dict[str, bytes]]:
-        """Read each cache object of ``hashes`` whole into memory, ``concurrency`` at once, each
-        checked against its hash, writing nothing to disk: every read's result, a failed one as
-        ``download_batch`` reports it, and the bytes of each read that succeeded, by hash."""
+    async def read_batch[T](
+        self, readings: Mapping[str, keys.Reading[T]], concurrency: int = ...
+    ) -> tuple[list[TransferResult], dict[str, T]]:
+        """Give each cache object of ``readings`` to its reading as its bytes come
+        (``keys.Reading``), ``concurrency`` at once, writing nothing to disk; once an object's
+        bytes have all come and hash to its key, take its reading's result. Returns every read's
+        result, a failed one as ``download_batch`` reports it, and each result taken, by hash."""
         ...
 
     async def object_sizes(
         self, hashes: list[str], concurrency: int = ...
     ) -> dict[str, int | None]:
-        """The size in bytes of each cache object of ``hashes``, None for one the remote lacks,
-        ``concurrency`` requests at once. A failed request raises ``RemoteError``
-        (``RemoteUnreachableError`` where no connection to the remote could be made)."""
+        """The size in bytes a download of each cache object of ``hashes`` gives, None for one
+        the remote lacks, ``concurrency`` requests at once, holding no object's bytes. A failed
+        request raises ``RemoteError`` (``RemoteUnreachableError`` where no connection to the
+        remote could be made)."""
         ...
 
     async def put_run_cache_entry(self, stage_name: str, run_key: str, body: bytes) -> bool:

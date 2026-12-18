@@ -31,7 +31,7 @@ def _helper_published(
     """What a prediction counts the run's downloads into ``store``'s cache as publishing: the
     ``objects`` and directory ``listings`` of the remote rows it read."""
     published = cache.Published(store.cache_dir)
-    published.add(objects, listings or {})
+    published.add_row("test/stage", "0" * 64, objects, listings or {})
     return published
 
 
@@ -73,6 +73,7 @@ def _helper_check(
         listing_lock=stage_lock,
         restore=False,
         report_changes=True,
+        published=cache.Published(store.cache_dir),
     )
 
 
@@ -146,6 +147,7 @@ def test_a_foreseen_restore_of_downloaded_objects_meets_a_read_only_output_as_th
         None,
         restore=False,
         report_changes=True,
+        published=cache.Published(store.cache_dir),
         foreseen=cache.ForeseenRestores({}, set(), tmp_path / ".pivot"),
     )
     with pytest.raises(OSError, match="Read-only") as raised:
@@ -189,7 +191,10 @@ def test_a_foreseen_restore_takes_a_downloaded_listing_and_refuses_unrecorded_em
             published=published,
             foreseen=cache.ForeseenRestores({}, set(), tmp_path / ".pivot"),
         )
-        for published in (None, _helper_published(store, listings={record["hash"]: members}))
+        for published in (
+            cache.Published(store.cache_dir),
+            _helper_published(store, listings={record["hash"]: members}),
+        )
     ]
 
     assert [(check.unavailable, check.empty_dirs_unrecorded) for check in checks] == [
@@ -266,6 +271,7 @@ def test_foreseen_restores_keep_the_directory_an_earlier_restore_makes_writable(
             None,
             restore=False,
             report_changes=True,
+            published=cache.Published(store.cache_dir),
             foreseen=cache.ForeseenRestores({}, set(), tmp_path / ".pivot"),
         )
 
@@ -273,7 +279,9 @@ def test_foreseen_restores_keep_the_directory_an_earlier_restore_makes_writable(
     foreseen([replaced])
     with pytest.raises(PermissionError) as raised:
         foreseen([added])
-    restored = stage_files.restore_outputs_to_hashes(store, [replaced, added], hashes, None)
+    restored = stage_files.restore_outputs_to_hashes(
+        store, [replaced, added], hashes, None, published=cache.Published(store.cache_dir)
+    )
 
     assert kept.to_restore == [replaced, added]
     assert raised.value.filename == str(store.resolve_display_path(added))
@@ -405,9 +413,12 @@ def test_a_replace_in_a_directory_this_user_cannot_make_writable_meets_eacces(
             None,
             restore=False,
             foreseen=cache.ForeseenRestores({}, writable, tmp_path / ".pivot"),
+            published=cache.Published(store.cache_dir),
         )
     with pytest.raises(PermissionError) as restored:
-        stage_files.restore_outputs_to_hashes(store, [ref], hashes, None)
+        stage_files.restore_outputs_to_hashes(
+            store, [ref], hashes, None, published=cache.Published(store.cache_dir)
+        )
 
     assert [(error.value.errno, error.value.filename) for error in (foreseen, restored)] == [
         (errno.EACCES, str(output))
@@ -457,6 +468,7 @@ def test_a_foreseen_restore_meets_the_link_refusal_the_run_meets(
             hashes,
             None,
             restore=False,
+            published=cache.Published(store.cache_dir),
             foreseen=cache.ForeseenRestores(
                 cache.unregistered_roots(cache_root, (cache_root,)), set(), tmp_path / ".pivot"
             ),
@@ -464,7 +476,9 @@ def test_a_foreseen_restore_meets_the_link_refusal_the_run_meets(
     monkeypatch.setattr(cache, "_UNREGISTERED_ROOTS", dict[str, str]())
     cache.refuse_links_from(cache_root, (cache_root,))
     with pytest.raises(exceptions.CacheError) as restored:
-        stage_files.restore_outputs_to_hashes(store, [ref], hashes, None)
+        stage_files.restore_outputs_to_hashes(
+            store, [ref], hashes, None, published=cache.Published(store.cache_dir)
+        )
 
     assert str(foreseen.value) == str(restored.value)
     assert str(foreseen.value).startswith("Refusing to link"), foreseen.value

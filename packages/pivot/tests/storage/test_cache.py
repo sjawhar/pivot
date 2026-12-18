@@ -22,12 +22,12 @@ import pytest
 import xxhash
 
 from pivot import exceptions, project
-from pivot.storage import cache, listing, ownership, regular_file, state, track
+from pivot.storage import cache, listing, mounts, ownership, regular_file, state, track
 from pivot.types import DirHash, DirManifestEntry, FileHash, HashInfo, is_dir_hash
 from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from pytest_mock import MockerFixture
 
@@ -5534,6 +5534,123 @@ def test_restore_problem_takes_each_member_on_its_side_of_the_refused_cache(
     assert not path.exists()
 
 
+@pytest.mark.parametrize("bound", [True, False], ids=["two-mount-points", "one-mount-point"])
+def test_restore_problem_foresees_a_hard_link_across_mount_points_of_one_filesystem(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, bound: bool
+) -> None:
+    """The kernel refuses a hard link between two mount points even of one filesystem (bind
+    mounts share a device), with EXDEV. Where the mount table puts the cache and the output's
+    directory on two mount points of one device, a hardlink-only restore meets that, as the
+    mount table tells (``mounts.mount_point``): the prediction names the object and the link as
+    the checkout does. On one mount point it links."""
+    path, stored, cache_dir = _helper_stored_file(tmp_path)
+    path.parent.mkdir(parents=True)
+    device = os.stat(tmp_path).st_dev
+    points = [tmp_path / "cache", tmp_path / "data"] if bound else [tmp_path]
+    table = tmp_path / "mountinfo"
+    table.write_text(
+        "".join(
+            f"{index} 1 {os.major(device)}:{os.minor(device)} / {os.path.realpath(point)} rw"
+            + " - ext4 /dev/bound rw\n"
+            for index, point in enumerate(points, start=2)
+        )
+    )
+    monkeypatch.setattr(mounts, "_MOUNTINFO", table)
+    monkeypatch.setattr(mounts, "_MOUNTS_MEMO", mounts._MountsMemo())
+
+    foreseen = cache.restore_problem(
+        path,
+        stored,
+        cache_dir,
+        cache.ForeseenRestores({}, set(), tmp_path / ".pivot"),
+        checkout_modes=[cache.CheckoutMode.HARDLINK],
+    )
+
+    if bound:
+        assert isinstance(foreseen, OSError)
+        object_path = cache.get_cache_path(cache_dir, stored["hash"])
+        assert (foreseen.errno, foreseen.filename, foreseen.filename2) == (
+            errno.EXDEV,
+            str(object_path),
+            str(path),
+        )
+    else:
+        assert foreseen is None
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root searches any directory")
+@pytest.mark.parametrize(
+    ("other", "first"),
+    [
+        ("unlistable-directory", "tree"),
+        ("lock-directory", "tree"),
+        ("unwritable-directory", "other"),
+    ],
+)
+def test_restore_problem_meets_the_tree_lookup_where_a_stage_restore_meets_it(
+    tmp_path: pathlib.Path, other: str, first: str
+) -> None:
+    """A stage's restore of a directory under a symlink checkout makes its checks before it
+    writes (``store.WorkspaceStore.restore_from_cache``: the output's directory written and
+    searched), then looks the cache's whole tree up before it lists that directory or takes its
+    lock (``_restore_directory_from_cache``). Where the lookup fails (the tree's prefix directory
+    this user cannot search) beside one other fault, the restore meets the first of the two in
+    that order, and so does the prediction."""
+    cache_dir = tmp_path / "cache" / "files"
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "a.txt").write_text("a")
+    modes = [cache.CheckoutMode.SYMLINK, cache.CheckoutMode.COPY]
+    output_hash = cache.save_to_cache(source, cache_dir, checkout_modes=modes)
+    assert is_dir_hash(output_hash)
+    members = listing.read(None, output_hash, cache_dir)
+    prefix = cache.tree_path(cache_dir, output_hash["hash"]).parent
+    assert prefix.is_dir(), "the symlink checkout published the tree"
+    path = tmp_path / "data" / "out"
+    path.parent.mkdir()
+    state_dir = tmp_path / ".pivot"
+    state_dir.mkdir()
+    if other == "lock-directory":
+        (state_dir / "locks").write_text("a file where the restore makes its locks directory")
+    mode = {"unlistable-directory": 0o333, "unwritable-directory": 0o555}.get(other)
+
+    def restore() -> None:
+        problem = cache.restore_problem(
+            path, output_hash, cache_dir, members=members, checkout_modes=modes
+        )
+        if problem is not None:
+            raise problem
+        cache.restore_from_cache(
+            path,
+            output_hash,
+            cache_dir,
+            checkout_modes=modes,
+            state_dir=state_dir,
+            members=members,
+        )
+
+    if mode is not None:
+        path.parent.chmod(mode)
+    prefix.chmod(0)
+    try:
+        foreseen = cache.restore_problem(
+            path,
+            output_hash,
+            cache_dir,
+            cache.ForeseenRestores({}, set(), state_dir),
+            members=members,
+            checkout_modes=modes,
+        )
+        met = _helper_met(restore)
+    finally:
+        prefix.chmod(0o755)
+        path.parent.chmod(0o755)
+
+    assert _helper_words(foreseen) == _helper_words(met)
+    assert isinstance(met, OSError)
+    assert pathlib.Path(str(met.filename)).is_relative_to(prefix) == (first == "tree"), met
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root renames any entry of a sticky directory")
 @pytest.mark.parametrize("kind", ["file", "directory"])
 def test_restore_problem_foresees_a_sticky_directory_refusing_the_swap(
@@ -5794,9 +5911,14 @@ def test_a_link_to_an_object_a_download_publishes_is_hashed_as_that_objects_file
     members = [entries["dir/a.txt"], entries["dir/b.txt"]]
     listed = listing.DirListing(files=members, empty_dirs=[])
     published = cache.Published(files)
-    published.add([entry["hash"] for entry in entries.values()], {"0123456789abcdef": listed})
+    published.add_row(
+        "test/stage",
+        "0" * 64,
+        [entry["hash"] for entry in entries.values()],
+        {"0123456789abcdef": listed},
+    )
     sizeless = cache.Published(files)
-    sizeless.add([entry["hash"] for entry in members], {})
+    sizeless.add_row("test/stage", "0" * 64, [entry["hash"] for entry in members], {})
 
     now = cache.hash_directory(workspace / "dir", cache_dir=files)
     foreseen = cache.hash_directory(workspace / "dir", cache_dir=files, published=published)
@@ -5823,33 +5945,49 @@ def test_a_link_to_an_object_whose_path_an_entry_holds_is_not_foreseen(
     held.parent.mkdir()
     held.symlink_to(tmp_path / "nothing")
     published = cache.Published(files)
-    published.add([single], {})
+    published.add_row("test/stage", "0" * 64, [single], {})
 
     with pytest.raises(FileNotFoundError):
         cache.hash_file_record(workspace / "single.txt", published=published)
 
 
-def test_a_published_object_takes_its_size_from_a_listing_else_from_the_remote_once(
+def test_a_published_object_takes_its_size_from_a_download_then_the_checked_listing_then_the_remote(
     tmp_path: pathlib.Path,
 ) -> None:
-    """A link to an object a remote row names takes the size a listing records for it; one no
-    listing records (a row's file output or read) takes the remote's, read once for all such
-    objects asked at once and never again; one the remote lacks stays without a size."""
-    listed, remote, absent = "1" * 16, "2" * 16, "3" * 16
-    asked = list[list[str]]()
+    """A link to an object a remote row names takes the size a listing that row's read
+    downloaded records for it; else the one the listing the caller compares with records, read
+    only where a downloaded listing leaves a key unsized; else the remote's, asked with the row
+    that named each; one the remote lacks stays without a size. Nothing keeps a size."""
+    downloaded, checked, remote, absent = "1" * 16, "2" * 16, "3" * 16, "4" * 16
+    row = ("p/first", "a" * 64)
+    asked = list[tuple[list[str], dict[str, tuple[str, str]]]]()
 
-    def read_sizes(hashes: list[str]) -> dict[str, int | None]:
-        asked.append(sorted(hashes))
+    def read_sizes(
+        hashes: list[str], named: Mapping[str, tuple[str, str]]
+    ) -> dict[str, int | None]:
+        asked.append((sorted(hashes), dict(named)))
         return {content_hash: 7 if content_hash == remote else None for content_hash in hashes}
+
+    reads_of_listing = list[str]()
+
+    def listed() -> listing.DirListing:
+        reads_of_listing.append("read")
+        return listing.DirListing(
+            files=[DirManifestEntry(relpath="b", hash=checked, size=6, isexec=False)],
+            empty_dirs=[],
+        )
 
     published = cache.Published(tmp_path / "files", read_sizes=read_sizes)
     members = listing.DirListing(
-        files=[DirManifestEntry(relpath="a", hash=listed, size=5, isexec=False)], empty_dirs=[]
+        files=[DirManifestEntry(relpath="a", hash=downloaded, size=5, isexec=False)],
+        empty_dirs=[],
     )
-    published.add([listed, remote, absent], {"0123456789abcdef": members})
+    published.add_row(*row, [downloaded, checked, remote, absent], {"0123456789abcdef": members})
 
-    first = published.sized({listed, remote, absent})
-    again = published.sized({listed, remote, absent})
+    alone = published.sizes_of({downloaded}, listed)
+    every = published.sizes_of({downloaded, checked, remote, absent}, listed)
 
-    assert first == again == {listed: 5, remote: 7}
-    assert asked == [sorted([remote, absent])]
+    assert alone == {downloaded: 5}
+    assert every == {downloaded: 5, checked: 6, remote: 7}
+    assert reads_of_listing == ["read"]
+    assert asked == [(sorted([remote, absent]), {remote: row, absent: row})]

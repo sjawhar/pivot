@@ -362,14 +362,14 @@ def _helper_index(root: pathlib.Path, url: str, content_hash: str) -> None:
 def test_objects_in_the_cache_are_available(files_dir: pathlib.Path) -> None:
     content_hash = _helper_put(files_dir, b"one\n")
 
-    assert reads.unavailable([content_hash], files_dir) is None
+    assert reads.unavailable([content_hash], cache.Published(files_dir)) is None
 
 
 def test_objects_missing_with_no_remote_are_unavailable(files_dir: pathlib.Path) -> None:
     present = _helper_put(files_dir, b"one\n")
     first, second = sorted([_helper_hash(b"absent 1\n"), _helper_hash(b"absent 2\n")])
 
-    unavailable = reads.unavailable([second, present, first], files_dir)
+    unavailable = reads.unavailable([second, present, first], cache.Published(files_dir))
 
     assert unavailable == UnavailableReads(
         reason=f"Read objects missing from the cache: {first}, {second} (no remote is configured)",
@@ -386,7 +386,7 @@ def test_objects_the_remote_index_records_are_available_without_asking_the_remot
     content_hash = _helper_hash(b"snapshot\n")
     _helper_index(set_project_root, url, content_hash)
 
-    assert reads.unavailable([content_hash], files_dir) is None
+    assert reads.unavailable([content_hash], cache.Published(files_dir)) is None
 
 
 def test_objects_the_remote_index_does_not_record_are_unavailable_unasked(
@@ -401,7 +401,7 @@ def test_objects_the_remote_index_does_not_record_are_unavailable_unasked(
     content_hash = _helper_hash(b"snapshot\n")
     s3.put_object(Bucket=bucket, Key=keys.hash_to_key("cache/", content_hash), Body=b"snapshot\n")
 
-    unavailable = reads.unavailable([content_hash], files_dir)
+    unavailable = reads.unavailable([content_hash], cache.Published(files_dir))
 
     assert unavailable == UnavailableReads(
         reason=f"Read objects missing from the cache: {content_hash} (pivot has not seen them on "
@@ -417,7 +417,7 @@ def test_an_index_entry_for_another_url_of_the_remote_does_not_count(
     content_hash = _helper_hash(b"snapshot\n")
     _helper_index(set_project_root, "s3://elsewhere/cache/", content_hash)
 
-    assert reads.unavailable([content_hash], files_dir) is not None
+    assert reads.unavailable([content_hash], cache.Published(files_dir)) is not None
 
 
 def test_a_prediction_counts_what_the_runs_downloads_publish_and_record(
@@ -434,14 +434,14 @@ def test_a_prediction_counts_what_the_runs_downloads_publish_and_record(
     blocked = _helper_hash(b"blocked\n")
     cache.get_cache_path(files_dir, blocked).mkdir(parents=True)
     published = cache.Published(files_dir)
-    published.add([published_object, blocked], {})
+    published.add_row("test/stage", "0" * 64, [published_object, blocked], {})
 
-    unpublished = reads.unavailable([published_object], files_dir)
-    unrecorded = reads.unavailable([published_object, blocked], files_dir, published)
-    published.remote_hashes[("origin", url)] = {blocked}
-    recorded = reads.unavailable([published_object, blocked], files_dir, published)
+    unpublished = reads.unavailable([published_object], cache.Published(files_dir))
+    unrecorded = reads.unavailable([published_object, blocked], published)
+    published.add_index(RemoteHashes(name="origin", url=url, hashes=[blocked]))
+    recorded = reads.unavailable([published_object, blocked], published)
     _helper_index(set_project_root, "s3://elsewhere/cache/", _helper_hash(b"other\n"))
-    elsewhere = reads.unavailable([blocked], files_dir, published)
+    elsewhere = reads.unavailable([blocked], published)
 
     assert unpublished is not None
     assert unrecorded == UnavailableReads(

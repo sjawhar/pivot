@@ -682,16 +682,18 @@ def source_keys(
     resolved from a row (``resolved``, ``explain.WalkListing``), from the listing the walk read,
     else the cache's object, as a restore of the row reads it, never an older lock's committed
     file; for any other, ``read_keys``. Then ``workspace`` or (for a missing listing only)
-    ``fetched``. Or why its templates cannot expand, with the record of a listing that none
-    holds, including the words for hash, count and size refusals: a run-cache row's for a
-    producer the walk resolved from a row, its lock's for any other."""
+    ``fetched``, a listing a remote read brought into the cache. A listing the walk or a fetch
+    read is checked against the record as the run's read of that cache object checks it
+    (``cache.downloaded_listing``). Or why its templates cannot expand, with the record of a
+    listing that none holds, including the words for hash, count and size refusals: a run-cache
+    row's for a producer the walk resolved from a row, its lock's for any other."""
     record = recorded_directory(source, lock_data)
     walked = None if record is None or resolved is None else resolved(source, record["hash"])
     recorded_by = listing.LOCK_OR_PVT_RECORDS if walked is None else listing.RUN_CACHE_ROW_RECORDS
     try:
         if record is not None and walked is not None:
             members = (
-                walked.members
+                cache.downloaded_listing(walked.members, record, recorded_by=recorded_by)
                 if walked.members is not None
                 else listing.read(None, record, cache_dir, recorded_by=recorded_by)
             )
@@ -720,12 +722,16 @@ def source_keys(
             return SourceKeys(keys, None)
         if isinstance(e, exceptions.CorruptListingError):
             return SourceKeys(e, None)
-        members = None if record is None or fetched is None else fetched.get(record["hash"])
+        if record is None:
+            return SourceKeys(e, None)
+        members = None if fetched is None else fetched.get(record["hash"])
         if members is None:
-            return SourceKeys(e, None if record is None else MissingListing(record, recorded_by))
+            return SourceKeys(e, MissingListing(record, recorded_by))
         try:
-            return SourceKeys(keys_of(members), None)
-        except exceptions.PipelineConfigError as error:
+            return SourceKeys(
+                keys_of(cache.downloaded_listing(members, record, recorded_by=recorded_by)), None
+            )
+        except (exceptions.CorruptListingError, exceptions.PipelineConfigError) as error:
             return SourceKeys(error, None)
     except exceptions.PipelineConfigError as e:
         return SourceKeys(e, None)

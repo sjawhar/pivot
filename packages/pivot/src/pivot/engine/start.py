@@ -381,6 +381,22 @@ class _Planning:
             self.cache_dir = config.locate_cache_dir()
         return self.state_dir, self.cache_dir
 
+    def tracked_links_refused(self) -> dict[str, str]:
+        """The caches whose links the tracked files' restore refuses this process: it registers
+        in and links from the configured cache, so the start's own (``links_refused``) where the
+        start's cache is that one, else the configured cache's, read as a plan without refusals
+        reads them (``naming.register_refuses_links``): a library caller can point the start's
+        cache elsewhere."""
+        _, cache_dir = self.located()
+        configured = config.locate_cache_dir()
+        if cache_dir == configured:
+            return self.links_refused
+        return naming.register_refuses_links(
+            lambda: (config.locate_state_dir(), configured),
+            self.project_root,
+            config.get_checkout_mode_order(),
+        )
+
     def planned(self) -> Start:
         """The plan the steps taken so far made."""
         return Start(
@@ -523,7 +539,7 @@ def _tracked_files(planning: _Planning) -> None:
                 tolerate_failed_restore=planning.leave_out,
                 outputs=planning.outputs,
                 warn=planning.warn,
-                links_refused=planning.links_refused,
+                links_refused=planning.tracked_links_refused(),
             )
 
     # The bipartite graph: a template is a node of it, reading its source directory, until the

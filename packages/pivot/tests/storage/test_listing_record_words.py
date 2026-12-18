@@ -27,10 +27,11 @@ from pivot.storage import cache, listing, lock
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from pytest_mock import MockerFixture
 
+    from pivot.remote import keys
     from pivot.remote.protocol import RemoteStorage
 
 # =============================================================================
@@ -126,6 +127,7 @@ def test_a_walked_row_names_the_run_cache_row(
         files_dir,
         walked,
         resolved=_helper_walked_from_cache,
+        published=cache.Published(files_dir),
     )
     refusals = expansion.expand_current(
         pipeline,
@@ -138,7 +140,14 @@ def test_a_walked_row_names_the_run_cache_row(
     read: explain.ReadListings = {}
     lock_first = dict[types.ArtifactIdentity, str]()
     explain.listed_file_hashes(
-        outputs, {"p/_stage_plan": older}, deps, stages_dirs, files_dir, lock_first, read=read
+        outputs,
+        {"p/_stage_plan": older},
+        deps,
+        stages_dirs,
+        files_dir,
+        lock_first,
+        read=read,
+        published=cache.Published(files_dir),
     )
     walked_after_lock = dict[types.ArtifactIdentity, str]()
     explain.listed_file_hashes(
@@ -150,6 +159,7 @@ def test_a_walked_row_names_the_run_cache_row(
         walked_after_lock,
         resolved=_helper_walked_from_cache,
         read=read,
+        published=cache.Published(files_dir),
     )
 
     refusal = (
@@ -186,12 +196,15 @@ class _ForgingRemote:
 
     url: str = "s3://forging/cache"
 
-    async def read_batch(
-        self, hashes: list[str], concurrency: int = 1
-    ) -> tuple[list[types.TransferResult], dict[str, bytes]]:
+    async def read_batch[T](
+        self, readings: Mapping[str, keys.Reading[T]], concurrency: int = 1
+    ) -> tuple[list[types.TransferResult], dict[str, T]]:
+        for reading in readings.values():
+            reading.start()
+            reading.received(_FORGED)
         return (
-            [types.TransferResult(hash=cache_hash, success=True) for cache_hash in hashes],
-            dict.fromkeys(hashes, _FORGED),
+            [types.TransferResult(hash=cache_hash, success=True) for cache_hash in readings],
+            {cache_hash: reading.result() for cache_hash, reading in readings.items()},
         )
 
 

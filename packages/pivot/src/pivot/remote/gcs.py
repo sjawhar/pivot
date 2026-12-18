@@ -29,7 +29,7 @@ from pivot.remote import batch, keys
 from pivot.remote import config as remote_config
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
     from pathlib import Path
 
     from gcloud.aio.storage import Storage, StreamResponse
@@ -172,11 +172,29 @@ async def _stream_download_to_fd(stream: StreamResponse, fd: int) -> str:
     )
 
 
-async def _stream_download_to_memory(stream: StreamResponse) -> tuple[bytes, str]:
-    """Read a GCS download into memory; return its bytes and their xxh64 integrity digest."""
-    return await keys.stream_to_memory(
-        lambda: asyncio.wait_for(stream.read(STREAM_CHUNK_SIZE), timeout=STREAM_READ_TIMEOUT)
+async def _stream_download_to_reading[T](stream: StreamResponse, reading: keys.Reading[T]) -> str:
+    """Give ``reading`` a GCS download (``keys.stream_to_reading``); return its xxh64 integrity
+    digest."""
+    return await keys.stream_to_reading(
+        lambda: asyncio.wait_for(stream.read(STREAM_CHUNK_SIZE), timeout=STREAM_READ_TIMEOUT),
+        reading,
     )
+
+
+class _Counted:
+    """A reading (``keys.Reading``) that counts an object's bytes, holding none of them."""
+
+    def __init__(self) -> None:
+        self.size: int = 0
+
+    def start(self) -> None:
+        self.size = 0
+
+    def received(self, chunk: bytes) -> None:
+        self.size += len(chunk)
+
+    def result(self) -> int:
+        return self.size
 
 
 class GCSRemote:
@@ -326,8 +344,12 @@ class GCSRemote:
         return await self._metadata(client, keys.hash_to_key(self._prefix, hash_)) is not None
 
     async def _size(self, client: Storage, hash_: str) -> int | None:
-        """The size of the cache object ``hash_`` from its metadata (``_metadata``), None on a
-        404; metadata that names no size raises ``RemoteConnectionError``."""
+        """The size a download of the cache object ``hash_`` gives, from its metadata
+        (``_metadata``), None on a 404. A download of an object stored with a
+        ``contentEncoding`` is decoded (Cloud Storage's decompressive transcoding, or the client's
+        own decoding of what it is sent), and no metadata names the decoded size: such an object
+        is sized by a download counted as it comes (``_decoded_size``). Metadata that names no
+        size raises ``RemoteConnectionError``."""
         key = keys.hash_to_key(self._prefix, hash_)
         metadata = await self._metadata(client, key)
         if metadata is None:
@@ -337,12 +359,33 @@ class GCSRemote:
             raise exceptions.RemoteConnectionError(
                 f"GCS read error for {location}: its metadata is not an object resource"
             )
-        size = str(cast("dict[str, object]", metadata).get("size"))
+        resource = cast("dict[str, object]", metadata)
+        if resource.get("contentEncoding") not in (None, "", "identity"):
+            return await self._decoded_size(client, key)
+        size = str(resource.get("size"))
         if not size.isdigit():
             raise exceptions.RemoteConnectionError(
                 f"GCS read error for {location}: its metadata holds no size"
             )
         return int(size)
+
+    async def _decoded_size(self, client: Storage, key: str) -> int:
+        """The bytes a download of the object at ``key`` gives, counted as they come and none
+        held (``_Counted``), the request as ``_read_verified`` sends it; its request and body
+        one attempt, and failures, as ``_read_verified``'s."""
+        counted = _Counted()
+
+        async def attempt() -> int:
+            stream = await client.download_stream(
+                self._bucket,
+                key,
+                timeout=self._timeout,  # pyright: ignore[reportArgumentType] - gcloud-aio passes an aiohttp.ClientTimeout through
+            )
+            async with stream:
+                await _stream_download_to_reading(stream, counted)
+            return counted.result()
+
+        return await self._read_object(key, attempt)
 
     async def _iter_keys(self, client: Storage, prefix: str) -> AsyncGenerator[str]:
         """Every object name under ``prefix``, one listing page at a time."""
@@ -463,23 +506,24 @@ class GCSRemote:
         actual_hash = await self._read_object(key, attempt)
         keys.check_digest(expected_hash, actual_hash, self._location(key))
 
-    async def _read_verified(self, client: Storage, hash_: str) -> bytes:
-        """The bytes of the cache object ``hash_``, read into memory, once their xxh64 digest is
-        ``hash_``; its request and body one attempt, and failures, as ``_download_verified``'s."""
+    async def _read_verified[T](self, client: Storage, hash_: str, reading: keys.Reading[T]) -> T:
+        """What ``reading`` makes of the bytes of the cache object ``hash_``, given to it as they
+        come, once their xxh64 digest is ``hash_``; its request and body one attempt, which
+        starts the reading again, and failures, as ``_download_verified``'s."""
         key = keys.hash_to_key(self._prefix, hash_)
 
-        async def attempt() -> tuple[bytes, str]:
+        async def attempt() -> str:
             stream = await client.download_stream(
                 self._bucket,
                 key,
                 timeout=self._timeout,  # pyright: ignore[reportArgumentType] - gcloud-aio passes an aiohttp.ClientTimeout through
             )
             async with stream:
-                return await _stream_download_to_memory(stream)
+                return await _stream_download_to_reading(stream, reading)
 
-        data, actual_hash = await self._read_object(key, attempt)
+        actual_hash = await self._read_object(key, attempt)
         keys.check_digest(hash_, actual_hash, self._location(key))
-        return data
+        return reading.result()
 
     async def exists(self, cache_hash: str) -> bool:
         """Check if hash exists on remote via an object metadata request."""
@@ -594,14 +638,15 @@ class GCSRemote:
             metric="gcs.download_batch",
         )
 
-    async def read_batch(
-        self, hashes: list[str], concurrency: int = batch.DEFAULT_CONCURRENCY
-    ) -> tuple[list[TransferResult], dict[str, bytes]]:
-        """Read cache objects whole into memory in parallel, each checked against its hash. A
-        failed read is reported in its result, never raised, except that missing or unusable
-        credentials raise one RemoteConnectionError before any read starts."""
+    async def read_batch[T](
+        self, readings: Mapping[str, keys.Reading[T]], concurrency: int = batch.DEFAULT_CONCURRENCY
+    ) -> tuple[list[TransferResult], dict[str, T]]:
+        """Give each cache object of ``readings`` to its reading as its bytes come, in parallel,
+        each checked against its hash before its reading's result is taken. A failed read is
+        reported in its result, never raised, except that missing or unusable credentials raise
+        one RemoteConnectionError before any read starts."""
         return await batch.read_batch(
-            hashes,
+            readings,
             concurrency,
             open_client=self._client,
             read_one=self._read_verified,
@@ -611,8 +656,9 @@ class GCSRemote:
     async def object_sizes(
         self, hashes: list[str], concurrency: int = batch.DEFAULT_CONCURRENCY
     ) -> dict[str, int | None]:
-        """The size of each cache object of ``hashes``, from one metadata request each, None for
-        one the bucket lacks (``batch.object_sizes``)."""
+        """The size a download of each cache object of ``hashes`` gives, None for one the bucket
+        lacks: from one metadata request each, and for one stored encoded a download counted as
+        it comes (``_size``, ``batch.object_sizes``)."""
         return await batch.object_sizes(
             hashes,
             concurrency,

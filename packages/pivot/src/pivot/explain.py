@@ -98,6 +98,7 @@ def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can com
     *,
     resolved: ResolvedListingLookup | None = None,
     read: ReadListings | None = None,
+    published: cache.Published,
 ) -> dict[ArtifactIdentity, HashInfo]:
     """The hash of each dependency in ``deps`` on one file of a directory output, by the
     directory's record in ``outputs``, its producer's decided result
@@ -108,13 +109,16 @@ def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can com
     cache's object, as a restore of the row reads it, never the committed listing file of the
     producer's older lock. For any other producer, its committed listing file beside its current
     lock (``lock.current_stages_dir`` of its configured directory in ``stages_dirs``), else the
-    cache's object. A listing is read only for a dependency on one of its directory's files,
-    once per directory, so a fresh clone needs no pull; ``read``, when given, keeps each listing
-    read, so a caller that asks for many stages reads each one once. If the listing is missing
-    or its committed file cannot be used (``listing.read``), the files are left to be hashed on
-    disk. For an unusable listing, ``unreadable`` receives the reason for each dependency on it.
-    Hash, count and size refusals name the run-cache row for a producer a row resolved, its lock
-    otherwise. It is the consumer's problem, not every stage's.
+    cache's object. Where neither gives it, the one a row's read downloaded into the cache
+    (``published``; the run's is empty, ``cache.Published.listing_after``). A listing the walk or
+    a download read is checked against the record as the run's read of the cache object checks
+    it (``cache.downloaded_listing``). A listing is read only for a dependency on one of its
+    directory's files, once per directory, so a fresh clone needs no pull; ``read``, when given,
+    keeps each listing read, so a caller that asks for many stages reads each one once. If the
+    listing is missing or its committed file cannot be used (``listing.read``), the files are left
+    to be hashed on disk. For an unusable listing, ``unreadable`` receives the reason for each
+    dependency on it. Hash, count and size refusals name the run-cache row for a producer a row
+    resolved, its lock otherwise. It is the consumer's problem, not every stage's.
     """
     hashes = dict[ArtifactIdentity, HashInfo]()
     wanted = dict[ArtifactIdentity, set[ArtifactIdentity]]()
@@ -126,29 +130,34 @@ def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can com
         if record is None or not types.is_dir_hash(record) or directory.producer not in stages_dirs:
             continue
         walked = None if resolved is None else resolved(directory, record["hash"])
-        members = None if walked is None else walked.members
-        if members is None:
-            # None, the cache's object, for a producer a row resolved: what its restore reads
-            committed: pathlib.Path | None = None
-            recorded_by = listing.RUN_CACHE_ROW_RECORDS
-            if walked is None:
-                committed = listing.output_listing_path(
-                    lock.current_stages_dir(stages_dirs[directory.producer], directory.producer),
-                    directory,
-                )
-                recorded_by = listing.LOCK_OR_PVT_RECORDS
-                producer_lock = locks.get(directory.producer)
-                if producer_lock is not None:
-                    committed = lock.committed_listing(producer_lock, committed)
-            found = _read_listing(committed, record, cache_dir, read, recorded_by=recorded_by)
-            if isinstance(found, exceptions.ListingMissingError):
-                continue
-            if isinstance(found, exceptions.CorruptListingError):
-                if unreadable is not None:
-                    unreadable.update(dict.fromkeys(files, str(found)))
-                continue
-            members = found
-        for entry in members["files"]:
+        # None, the cache's object, for a producer a row resolved: what its restore reads
+        committed: pathlib.Path | None = None
+        recorded_by = listing.RUN_CACHE_ROW_RECORDS
+        if walked is None:
+            committed = listing.output_listing_path(
+                lock.current_stages_dir(stages_dirs[directory.producer], directory.producer),
+                directory,
+            )
+            recorded_by = listing.LOCK_OR_PVT_RECORDS
+            producer_lock = locks.get(directory.producer)
+            if producer_lock is not None:
+                committed = lock.committed_listing(producer_lock, committed)
+        try:
+            if walked is not None and walked.members is not None:
+                found = cache.downloaded_listing(walked.members, record, recorded_by=recorded_by)
+            else:
+                found = _read_listing(committed, record, cache_dir, read, recorded_by=recorded_by)
+                if isinstance(found, exceptions.ListingMissingError):
+                    found = published.listing_after(None, record, recorded_by=recorded_by)
+        except exceptions.CorruptListingError as e:
+            found = e
+        if found is None:
+            continue
+        if isinstance(found, exceptions.CorruptListingError):
+            if unreadable is not None:
+                unreadable.update(dict.fromkeys(files, str(found)))
+            continue
+        for entry in found["files"]:
             file_identity = types.directory_file_identity(directory, entry["relpath"])
             if file_identity in files:
                 hashes[file_identity] = types.FileHash(hash=entry["hash"], isexec=entry["isexec"])
@@ -199,18 +208,42 @@ def _find_tracked_ancestor(dep: Path, tracked_trie: pygtrie.Trie[str]) -> Path |
     return None
 
 
+def _tracked_members(
+    tracked_path: Path,
+    pvt_data: track.PvtData,
+    cache_dir: pathlib.Path | None,
+    published: cache.Published,
+) -> listing.DirListing:
+    """The listing of tracked directory ``tracked_path`` as the run reads it once its downloads
+    ran: ``track.tracked_members``, else the one a row's read downloaded into the cache
+    (``published``, ``cache.Published.listing_after``). Raises ``ListingMissingError`` or
+    ``CorruptListingError`` as ``track.tracked_members`` does where no download gives it."""
+    try:
+        return track.tracked_members(tracked_path, pvt_data, cache_dir)
+    except exceptions.ListingMissingError:
+        record = track.pvt_to_hash_info(pvt_data)
+        assert types.is_dir_hash(record), "only a tracked directory has a listing"
+        found = published.listing_after(None, record)
+        if found is None:
+            raise
+        return found
+
+
 def find_tracked_hash(
     dep: Path,
     tracked_files: Mapping[str, track.PvtData],
     tracked_trie: pygtrie.Trie[str],
     cache_dir: pathlib.Path | None,
+    *,
+    published: cache.Published,
 ) -> HashInfo | None:
     """Find hash for dep from tracked files data.
 
     Returns HashInfo if dep is tracked (exact match, or a file or directory inside a tracked
-    directory, found in its listing), None otherwise. ``tracked_trie`` keys each path of
-    ``tracked_files`` by its ``Path.parts``. A missing dependency's explanation takes its hash
-    from here (``dependency_hashes``).
+    directory, found in its listing as the run reads it once its downloads ran:
+    ``_tracked_members``), None otherwise. ``tracked_trie`` keys each path of ``tracked_files``
+    by its ``Path.parts``. A missing dependency's explanation takes its hash from here
+    (``dependency_hashes``).
     """
     tracked_path = _find_tracked_ancestor(dep, tracked_trie)
     if not tracked_path:
@@ -226,10 +259,9 @@ def find_tracked_hash(
     if "nfiles" not in pvt_data:
         return None  # Single file .pvt can't contain nested paths
     try:
-        members = track.tracked_members(tracked_path, pvt_data, cache_dir)
+        members = _tracked_members(tracked_path, pvt_data, cache_dir, published)
     except exceptions.ListingMissingError:
         return None
-
     relpath = dep.relative_to(tracked_path).as_posix()
     for entry in members["files"]:
         if entry["relpath"] == relpath:
@@ -264,13 +296,15 @@ def tracked_directory_listing(
     tracked_files: Mapping[str, track.PvtData],
     tracked_trie: pygtrie.Trie[str],
     cache_dir: pathlib.Path | None,
+    published: cache.Published,
 ) -> listing.DirListing:
     """The listing of directory ``dep``, a tracked directory or one inside it, which
-    ``find_tracked_hash`` gave a directory hash. Raises ``ListingMissingError`` or
-    ``CorruptListingError`` when the tracked directory's listing cannot be read."""
+    ``find_tracked_hash`` gave a directory hash (``_tracked_members``). Raises
+    ``ListingMissingError`` or ``CorruptListingError`` when the tracked directory's listing
+    cannot be read."""
     tracked_path = _find_tracked_ancestor(dep, tracked_trie)
     assert tracked_path is not None, "find_tracked_hash found the tracked directory"
-    members = track.tracked_members(tracked_path, tracked_files[str(tracked_path)], cache_dir)
+    members = _tracked_members(tracked_path, tracked_files[str(tracked_path)], cache_dir, published)
     if dep == tracked_path:
         return members
     directory = _sub_listing(members, dep.relative_to(tracked_path).as_posix())
@@ -324,11 +358,13 @@ def _restored_directory_hash(
     store: store_mod.WorkspaceStore,
     hashed: listing.HashedDirectory,
     restored: RestoredTracked,
+    published: cache.Published,
 ) -> HashInfo | None:
     """The hash ``store.hash_artifact`` gives directory dependency ``ref``, which it hashed from
     the disk as ``hashed``, once the restore writes each path of ``restored`` that the
     directory holds: a file at its ``.pvt``'s hash, size and executable bit, a directory with
-    its listing's files and empty directories. None for a directory that holds none."""
+    its listing's files and empty directories (``_tracked_members``). None for a directory that
+    holds none."""
     root = path_forms.resolved(store.checkout(ref)).parts
     if not restored.written.has_subtrie(root):
         return None
@@ -350,7 +386,7 @@ def _restored_directory_hash(
                 )
             )
             continue
-        members = track.tracked_members(pathlib.Path(path), pvt_data, store.cache_dir)
+        members = _tracked_members(pathlib.Path(path), pvt_data, store.cache_dir, published)
         files.extend(
             types.DirManifestEntry(
                 relpath=f"{relpath}/{entry['relpath']}",
@@ -392,7 +428,7 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
     restored: RestoredTracked | None,
     file_hash_entries: list[FileHashEntry] | None,
     hashed_dirs: dict[str, listing.HashedDirectory] | None,
-    published: cache.Published | None,
+    published: cache.Published,
 ) -> DependencyHashes:
     """The hash of each of a stage's dependencies, as a stage's decision takes them
     (``decision_inputs.Observer``), in the run and in the prediction walk: ``known``'s for a
@@ -406,9 +442,9 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
     is one of them or lies inside one takes its ``.pvt``'s hash, whatever stands in its place
     on disk (``RestoredTracked.at``).
     ``file_hash_entries``, when given, receives the file-hash entry of every file read, and
-    ``hashed_dirs`` each directory hashed from the disk, by hash, with its listing. A
-    prediction's ``published`` hashes the disk as the run's downloads leave it
-    (``stage_files.hash_dependencies``)."""
+    ``hashed_dirs`` each directory hashed from the disk, by hash, with its listing. The disk is
+    hashed as the run's downloads leave it (``published``; the run's is empty,
+    ``stage_files.hash_dependencies``)."""
     pending_deps = {name: ref for name, ref in deps.items() if ref.identity not in known}
     restoring = (
         set[str]()
@@ -440,7 +476,9 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
             on_disk = dep_hashes.get(ref.identity)
             if on_disk is None or not types.is_dir_hash(on_disk):
                 continue
-            after = _restored_directory_hash(ref, store, hashed_dirs[on_disk["hash"]], restored)
+            after = _restored_directory_hash(
+                ref, store, hashed_dirs[on_disk["hash"]], restored, published
+            )
             if after is not None:
                 dep_hashes[ref.identity] = after
     for ref in deps.values():
@@ -459,7 +497,7 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
                 dep_path = project.normalize_path(store.checkout(ref))
                 for form in path_forms.forms(dep_path):
                     tracked_hash = find_tracked_hash(
-                        form, tracked_files, tracked_trie, store.cache_dir
+                        form, tracked_files, tracked_trie, store.cache_dir, published=published
                     )
                     if tracked_hash is not None:
                         dep_path = form
@@ -483,6 +521,7 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
                                 tracked_files,
                                 tracked_trie,
                                 store.cache_dir,
+                                published,
                             ),
                         )
             if tracked_hash is None and allow_missing and recorded is not None:

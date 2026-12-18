@@ -64,7 +64,14 @@ def _restore(
     hashes: dict[types.ArtifactIdentity, HashInfo],
     state_db: state.StateDB,
 ) -> stage_files.OutputRestoreResult:
-    return stage_files.restore_outputs_to_hashes(store, outs, hashes, state_db, report_changes=True)
+    return stage_files.restore_outputs_to_hashes(
+        store,
+        outs,
+        hashes,
+        state_db,
+        report_changes=True,
+        published=cache.Published(store.cache_dir),
+    )
 
 
 def _cached_output(
@@ -147,6 +154,7 @@ def test_restore_uses_committed_listing_when_its_cache_object_is_missing(
         {ref.identity: record},
         state_db,
         listing_lock=stage_lock,
+        published=cache.Published(store.cache_dir),
         report_changes=True,
     )
 
@@ -273,7 +281,13 @@ def test_check_lists_every_unavailable_output_and_writes_nothing(
     }
 
     checked = stage_files.restore_outputs_to_hashes(
-        store, outs, hashes, state_db, restore=False, report_changes=True
+        store,
+        outs,
+        hashes,
+        state_db,
+        restore=False,
+        report_changes=True,
+        published=cache.Published(store.cache_dir),
     )
     restored = _restore(store, outs, hashes, state_db)
 
@@ -357,12 +371,18 @@ def test_old_lock_without_empty_dirs_makes_the_stage_run_instead_of_stripping_th
     ref = helpers.artifact_ref(helpers.WORKER_STAGE, tag=types.ArtifactTag.DIRECTORY)
     directory, old_record = _old_lock_tree(project, store, ref)
     members = store.cached_listing(old_record)
-    assert members is not None and store.cache_contains(ref, old_record, members), (
-        "a restore would be possible"
-    )
+    assert members is not None and store.cache_contains(
+        ref, old_record, members, cache.Published(store.cache_dir)
+    ), "a restore would be possible"
 
     result = stage_files.restore_outputs_to_hashes(
-        store, [ref], {ref.identity: old_record}, state_db, restore=restore, report_changes=True
+        store,
+        [ref],
+        {ref.identity: old_record},
+        state_db,
+        restore=restore,
+        report_changes=True,
+        published=cache.Published(store.cache_dir),
     )
 
     assert result == stage_files.OutputRestoreResult(
@@ -529,6 +549,7 @@ def test_run_cache_key_marks_metric_outputs_uncacheable(
             state_dir=project / ".pivot",
             project_root=project,
             known={info["deps"]["data"].identity: FileHash(hash="0123456789abcdef", isexec=False)},
+            published=cache.Published(project / ".pivot" / "cache" / "files"),
         ),
         force=False,
     )
@@ -595,7 +616,11 @@ def test_a_marked_lock_never_restores_from_the_run_cache(
         ),
         lock_data,
         decision_inputs.Observer(
-            store, state_db, state_dir=project / ".pivot", project_root=project
+            store,
+            state_db,
+            state_dir=project / ".pivot",
+            project_root=project,
+            published=cache.Published(store.cache_dir),
         ),
         force=False,
     )
@@ -665,6 +690,7 @@ def test_output_check_hands_back_the_files_it_read(project: pathlib.Path) -> Non
             restore=False,
             report_changes=True,
             file_hash_entries=entries,
+            published=cache.Published(store.cache_dir),
         )
 
     assert restoration.available
