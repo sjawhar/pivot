@@ -461,12 +461,15 @@ def test_objects_under_one_key_that_differ_in_an_entry_refuse_the_stage(
 
 
 # Each case reaches objects under one key whose observations are equal, or that hold different
-# entries; the stage is fingerprinted, with the entry main records where one is named.
+# entries; the stage is fingerprinted, and each named entry keeps the value main records.
 _ACCEPTED = {
-    "row3-equal-defaults": (_helper_source(_BOTH, _helper_defined_twice("1", "1")), _DEFAULT_X),
+    "row3-equal-defaults": (
+        _helper_source(_BOTH, _helper_defined_twice("1", "1")),
+        {_DEFAULT_X: "1"},
+    ),
     "row7-factory-closures-bound-to-names": (
         _helper_source('str(A()) + ":" + str(B())', _FACTORY_CLOSURE, "A = make(1)\nB = make(2)"),
-        "const:pipeline.A.value",
+        {"const:pipeline.A.value": "1"},
     ),
     "row7-equal-closures-in-a-frozenset": (
         _helper_source(
@@ -481,7 +484,7 @@ _ACCEPTED = {
             _OPS = functools.partial(_apply, frozenset([make(1), make(1)]))
             """,
         ),
-        None,
+        {},
     ),
     "row7-property-setter-default": (
         _helper_source(
@@ -497,22 +500,22 @@ _ACCEPTED = {
                     pass
             """,
         ),
-        "default:pipeline.Holder.x.value",
+        {"default:pipeline.Holder.x.value": "0"},
     ),
     "row7-equal-dispatch-registrations": (
         _helper_source(
             'Fmt().show(1) + ":" + Fmt().show("a")',
             _DISPATCH.format(first="verbose=False", second="verbose=False"),
         ),
-        "default:pipeline.Fmt._.verbose",
+        {"default:pipeline.Fmt._.verbose": "False"},
     ),
     "row8-equal-literal-tuples": (
         _helper_source(_BOTH, _helper_defined_twice("(1,)", "(1,)")),
-        None,
+        {},
     ),
     "row8-equal-literal-sets": (
         _helper_source(_BOTH, _helper_defined_twice("{1, 9}", "{9, 1}")),
-        None,
+        {},
     ),
     "row8-one-literal-tuple-default": (
         _helper_source(
@@ -522,7 +525,7 @@ _ACCEPTED = {
                 return x
             """,
         ),
-        None,
+        {},
     ),
     "row8-no-shared-key": (
         _helper_source(
@@ -534,7 +537,7 @@ _ACCEPTED = {
                 return x * SCALE
             """,
         ),
-        _DEFAULT_X,
+        {_DEFAULT_X: "1"},
     ),
     "row18-overloads": (
         _helper_source(
@@ -552,7 +555,7 @@ _ACCEPTED = {
                 return x
             """,
         ),
-        None,
+        {},
     ),
     "row19-decorators-with-arguments": (
         _helper_source(
@@ -588,7 +591,7 @@ _ACCEPTED = {
                 return 2
             """,
         ),
-        None,
+        {},
     ),
     "row20-factory-closures-in-a-partial": (
         _helper_source(
@@ -603,22 +606,21 @@ _ACCEPTED = {
             _OPS = functools.partial(_apply, (make(0.1), make(0.01)))
             """,
         ),
-        None,
+        {},
     ),
 }
 
 
-@pytest.mark.parametrize(("source", "entry"), _ACCEPTED.values(), ids=_ACCEPTED.keys())
+@pytest.mark.parametrize(("source", "entries"), _ACCEPTED.values(), ids=_ACCEPTED.keys())
 def test_objects_under_one_key_with_equal_observations_are_fingerprinted(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     source: str,
-    entry: str | None,
+    entries: dict[str, str],
 ) -> None:
     manifest = _helper_fingerprint(same_stat_project, monkeypatch, source)
     assert manifest, "The stage must be fingerprinted"
-    if entry is not None:
-        assert entry in manifest, f"{entry} must stay as main records it"
+    assert {key: manifest.get(key) for key in entries} == entries, "Entries stay as main records"
 
 
 @pytest.mark.parametrize(
