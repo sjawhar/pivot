@@ -1451,8 +1451,10 @@ Decisions](../design/decisions.md).
 
 Each value entry is written through `_write_value`, which records an observation beside it: the
 object that holds the value (the node's object, or the class or the module whose attribute a
-function reads, `_value_holder`; a bound method's writes are its function's), the walk path of the
-write, and the text written. An item an object holds but writes no entry for goes through
+function reads, `_value_holder`; a bound method's writes are its function's), the key its producer
+built the entry from (that class's or module's, the module's for a function's globals,
+`_globals_module`, else the node's), the walk path of the write, and the text written. An item an
+object holds but writes no entry for goes through
 `_write_absence` as an `_Absence`: a default equal to the literal its `def` writes, which carries
 that literal; a default of artifact handles, whose paths the registry records; and a
 `logging.Logger`. Objects meet under one key in two places: inside one node, where a key comes from
@@ -1466,20 +1468,23 @@ absences as `equals_literal` compares them, so `{1, 9}` equals `{9, 1}` and `(1,
 traverses no value.
 
 A difference is a downgradable refusal (`_shared_key_message`), reported with the stage's other
-refusals. It names the key (each object's key, where their keys differ; a function's own node gives
-its key before a bound method's), the entry and each object, sorted by file and line, with its
-definition (file and first line; a module is named by its file, a class made without a class
-statement has none, and a wrapper with no code of its own, such as an `lru_cache` wrapper, takes
-its function's) and the path the stage reached it through. Its fix follows what made the objects
-share the key: objects whose keys hold different names meet only through the name their entry is
-written under and take a rename; where their key lies under the key of a class or a function that
-distinct objects share, as for closures that a class defined twice holds, those owners are named
-and decide; a wrapper that holds its function in a closure cell, itself or under an `lru_cache`
-wrapper there, takes `functools.wraps`; two definitions take a rename; objects of one definition
-take a definition of their own; classes made without a class statement take a class statement
-each. Under `core.unsafe_fingerprinting` the refusal is a warning and the manifest
-keeps the last write inside one node, the first reached at the
-join. Manifests cached under a `_CACHE_SCHEMA_VERSION` below 50 hold no such check and are not read.
+refusals. It is built only from what the join recorded (`_Held`). It names the key the writes were
+built from, or each one where they differ, never the key of a node that only reads the value; the
+entry; and each object, sorted by file and line, with its definition (file and first line; a module
+is named by its file, a class made without a class statement has none, and a wrapper with no code
+of its own, such as an `lru_cache` wrapper, takes its function's, or none once it wraps none) and
+the path the stage reached it through. Its fix follows what made the objects share the key, the
+first rule that holds deciding: writes built from keys of different names meet only in the entry's
+text and take a rename; where their key lies under the key of a class or a function that distinct
+objects share, as for closures that a class defined twice holds, those owners are named and decide;
+where one object's node has an edge through a closure cell to another, itself or to an `lru_cache`
+wrapper of it, the wrapper takes `functools.wraps`, and a module in a cell, which makes no node,
+wraps nothing; modules take a rename; classes made without a class statement take a class statement
+each; objects of one kind at one real source line take a definition of their own; any others, of
+different kinds or with no source line among them, take a rename. Under
+`core.unsafe_fingerprinting` the refusal is a warning and the manifest keeps the last write inside
+one node, the first reached at the join. Manifests cached under a `_CACHE_SCHEMA_VERSION` below 50
+hold no such check and are not read.
 
 ## Comparison with Other Tools
 

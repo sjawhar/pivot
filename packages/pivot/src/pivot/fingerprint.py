@@ -744,6 +744,12 @@ _walk_path: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
 # the module a function reads an attribute of.
 _value_holder: contextvars.ContextVar[Any] = contextvars.ContextVar("_value_holder", default=None)
 
+# The module whose globals a function reads, while those reads are processed: the entries they
+# write are built from its key, though the reading function holds their values.
+_globals_module: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "_globals_module", default=None
+)
+
 
 class _NodeKind(enum.Enum):
     """What a node of a `_Walk` is, which decides the edges its expansion follows."""
@@ -805,8 +811,9 @@ class _Node:
     `reads` holds each read's path, the object it reads from and its step (its token is taken only
     when a projection records reads), `children` each edge to another node, `refusals` what its
     edges refused, `sources` the source files of the code its edges hashed, and `observations`
-    each write of a value entry's key: the object that holds the value, the path of the write and
-    what the object holds there (`_write_value`, `_write_absence`)."""
+    each write of a value entry's key: the object that holds the value, the key the entry is built
+    from (`_observe`), the path of the write and what the object holds there (`_write_value`,
+    `_write_absence`)."""
 
     obj: Any  # held, so its id is not reused while the walk lives
     kind: _NodeKind
@@ -821,8 +828,10 @@ class _Node:
     refusals: list[_Refusal] = dataclasses.field(default_factory=list[_Refusal])
     sources: dict[str, str] = dataclasses.field(default_factory=dict[str, str])
     contributions: CodeContributions = dataclasses.field(default_factory=dict)
-    observations: dict[str, list[tuple[Any, tuple[str, ...], _Observation]]] = dataclasses.field(
-        default_factory=dict[str, list[tuple[Any, tuple[str, ...], _Observation]]]
+    observations: dict[str, list[tuple[Any, str, tuple[str, ...], _Observation]]] = (
+        dataclasses.field(
+            default_factory=dict[str, list[tuple[Any, str, tuple[str, ...], _Observation]]]
+        )
     )
 
 
@@ -2152,6 +2161,7 @@ def _expand(node: _Node, walk: _Walk) -> None:
     expanding_token = _expanding.set((node, walk))
     path_token = _walk_path.set(())
     holder_token = _value_holder.set(None)
+    globals_token = _globals_module.set(None)
     try:
         if node.kind is _NodeKind.FUNCTION or (
             node.kind is _NodeKind.CLASS and not _has_no_source(node.obj)
@@ -2167,10 +2177,24 @@ def _expand(node: _Node, walk: _Walk) -> None:
             case _NodeKind.LOADER:
                 _expand_loader(node.obj, node.key)
     finally:
+        _globals_module.reset(globals_token)
         _value_holder.reset(holder_token)
         _walk_path.reset(path_token)
         _expanding.reset(expanding_token)
         _active_source_map.reset(sources_token)
+
+
+class _Held(typing.NamedTuple):
+    """One object's write of a value entry, as the join meets it (`_project`): the object that
+    holds the value, the path to the node that recorded the write, the write's steps in that node,
+    what the object holds there, the key its producer built the entry from, and that node."""
+
+    holder: Any
+    path: tuple[str, ...]
+    steps: tuple[str, ...]
+    observation: _Observation
+    key: str
+    node: _Node
 
 
 def _project(
@@ -2188,7 +2212,7 @@ def _project(
     queue = collections.deque([(root, tuple[str, ...]())])
     seen = {id(root)}
     reached = list[_Node]()
-    observed = dict[str, dict[int, tuple[Any, tuple[str, ...], tuple[str, ...], _Observation]]]()
+    observed = dict[str, dict[int, _Held]]()
     while queue:
         node, path = queue.popleft()
         reached.append(node)
@@ -2203,10 +2227,10 @@ def _project(
             holders = observed.get(key)
             if holders is None:
                 holders = observed[key] = {}
-            for holder, steps, observation in writes:
+            for holder, built_from, steps, observation in writes:
                 # Each record holds its holder, so its id stays its own while `observed` lives.
                 if id(holder) not in holders:
-                    holders[id(holder)] = (holder, path, steps, observation)
+                    holders[id(holder)] = _Held(holder, path, steps, observation, built_from, node)
         if (evidence := _active_evidence.get()) is not None:
             _merge_contributions(evidence.contributions, node.contributions)
         if (active_sources := _active_source_map.get()) is not None:
@@ -2349,76 +2373,30 @@ class _SharedKeyAdvice(enum.Enum):
     CLASS_STATEMENT = "give each class a class statement under a name of its own"
 
 
-def _shared_key_message(
-    entry: str,
-    holders: list[tuple[Any, tuple[str, ...], tuple[str, ...], _Observation]],
-    reached: list[_Node],
-) -> str:
-    """The refusal of value entry `entry`, under which `holders` (distinct objects, each with the
-    path to the node that observed it and the steps of the write in that node) hold different
-    values: the key the objects share, or each object's key where their keys differ, each
-    object's definition and reach, sorted by file and line, what owns them where that decides the
-    fix, and the fix. It prints no value."""
-    # A function's own node keys it; a bound method's node stands in only for a function that has
-    # none, so the key does not depend on which of the two the walk reached first.
-    nodes = dict[int, _Node]()
-    for node in reached:
-        nodes.setdefault(id(node.obj), node)
-    for node in reached:
-        nodes.setdefault(id(_holder_of(node.obj)), node)
-    objects = [holder for holder, _, _, _ in holders]
-    keys = sorted({_code_key(holder, nodes) for holder in objects})
-    quoted = [f"'{key}'" for key in keys]
-    if len(keys) == 1:
-        under = f"under the manifest key {quoted[0]}"
-    else:
-        under = f"with the manifest keys {', '.join(quoted[:-1])} and {quoted[-1]}"
-    names = {key.partition(":")[2] for key in keys}
-    if len(names) > 1:
-        # Objects under different names meet only through the name their entry is written under,
-        # so a rename parts them wherever each is defined, and no key above theirs owns them.
-        advice = _SharedKeyAdvice.RENAME
-        note = ""
-    else:
-        owners = _shared_key_owners(names.pop(), reached)
-        if owners:
-            advice = _definitions_advice(owners)
-            note = display.compose(
-                "They belong to {count} objects under the key '{key}', {where}.\n",
-                count=len(owners),
-                key=_code_key(owners[0], nodes),
-                where=_definitions_text(owners),
-            )
-        else:
-            cells = any(
-                _holds_in_a_cell(one, other)
-                for one in objects
-                for other in objects
-                if one is not other
-            )
-            advice = _SharedKeyAdvice.WRAPPER if cells else _definitions_advice(objects)
-            note = ""
-            if advice is _SharedKeyAdvice.OWN_DEFINITION:
-                note = display.compose(
-                    "The {count} objects claim one definition, {place}.\n",
-                    count=len(objects),
-                    place=_definition_place(objects[0]),
-                )
+def _shared_key_message(entry: str, holders: list[_Held], reached: list[_Node]) -> str:
+    """The refusal of value entry `entry`, under which `holders` (distinct objects, each with what
+    the join recorded of its write, `_Held`) hold different values: the key the writes are built
+    from, or each one where they differ, each object's definition and reach, sorted by file and
+    line, what owns them where that decides the fix, and the fix. It prints no value."""
+    keys = sorted({held.key for held in holders})
     rows = sorted(
         (
-            (_definition_site(holder) or ("", 0), _reach_words((*path, *steps)), holder)
-            for holder, path, steps, _ in holders
-        ),
-        key=lambda row: row[:2],
+            _definition_site(held.holder) or ("", 0),
+            _reach_words((*held.path, *held.steps)),
+            _definition_kind(held.holder),
+            _definition_place(held.holder),
+        )
+        for held in holders
     )
+    advice, note = _shared_key_fix(holders, {key.partition(":")[2] for key in keys}, reached)
     lines = [
         display.compose(
             "- {place}: {what}, reached through {reach}",
-            place=_definition_place(holder),
-            what=_definition_kind(holder),
+            place=place,
+            what=what,
             reach=reach or "the stage itself",
         )
-        for _, reach, holder in rows
+        for _, reach, what, place in rows
     ]
     return display.compose(
         "{prefix}{count} objects {under} differ in entry '{entry}':\n"
@@ -2430,8 +2408,10 @@ def _shared_key_message(
         + "other: a lock or a run cache that an earlier Pivot wrote holds one object's value, "
         + "so an output made with the old values could come back.\n{suppression}",
         prefix=_stage_prefix(),
-        count=len(objects),
-        under=under,
+        count=len(holders),
+        under=f"under the manifest key {_quoted(keys)}"
+        if len(keys) == 1
+        else f"with the manifest keys {_quoted(keys)}",
         entry=entry,
         objects=display.join("\n", lines),
         note=note,
@@ -2440,84 +2420,143 @@ def _shared_key_message(
     )
 
 
-def _code_key(obj: Any, nodes: dict[int, _Node]) -> str:
-    if isinstance(obj, types.ModuleType):
-        return f"module:{obj.__name__}"
-    node = nodes.get(id(obj))
-    if node is None:
-        return _definition_ref(obj)
+def _quoted(keys: list[str]) -> str:
+    """`keys`, each quoted, the last after "and"."""
+    quoted = [f"'{key}'" for key in keys]
+    return quoted[0] if len(quoted) == 1 else f"{', '.join(quoted[:-1])} and {quoted[-1]}"
+
+
+def _shared_key_fix(
+    holders: list[_Held], names: set[str], reached: list[_Node]
+) -> tuple[_SharedKeyAdvice, str]:
+    """The fix for `holders`, whose writes are built from keys that hold `names`, and the note
+    that explains it (`_shared_key_message`). The first rule that holds decides: keys of
+    different names, the owners, a wrapper, then the objects' own definitions."""
+    if len(names) > 1:
+        # Writes built from keys of different names meet only in the entry's text.
+        return _SharedKeyAdvice.RENAME, ""
+    owner_keys, owners = _shared_key_owners(next(iter(names)), reached)
+    if owners:
+        advice = _definitions_advice(owners)
+        return advice, display.compose(
+            "They belong to {count} objects under the key {key}, {where}.\n",
+            count=len(owners),
+            key=_quoted(owner_keys),
+            where=_owners_text(owners, advice),
+        )
+    if _wraps_through_a_cell(holders):
+        return _SharedKeyAdvice.WRAPPER, ""
+    objects = [held.holder for held in holders]
+    advice = _definitions_advice(objects)
+    if advice is not _SharedKeyAdvice.OWN_DEFINITION:
+        return advice, ""
+    return advice, display.compose(
+        "The {count} objects claim one definition, {place}.\n",
+        count=len(objects),
+        place=_definition_place(objects[0]),
+    )
+
+
+def _node_key(node: _Node) -> str:
+    """The manifest key of `node`'s code (`func:`, `class:`, `loader:`), with no hash of a class
+    with no source."""
     prefix = {_NodeKind.FUNCTION: "func:", _NodeKind.CLASS: "class:"}.get(node.kind, "loader:")
     return prefix + node.key.partition("@")[0]
 
 
-def _shared_key_owners(key: str, reached: list[_Node]) -> list[Any]:
-    """The distinct classes or functions that share the outermost key strictly above `key`, the
-    key of objects holding different values (`_shared_key_message`), that two or more share:
-    what made those objects, so what decides the fix. Empty where no such key is shared."""
+def _shared_key_owners(key: str, reached: list[_Node]) -> tuple[list[str], list[Any]]:
+    """The keys and the distinct classes or functions of the outermost key strictly above `key`,
+    the name the differing writes are built from (`_shared_key_message`), that two or more reached
+    objects share: what made those objects, so what decides the fix. Empty where no such key is
+    shared."""
     parts = key.split(".")
     for end in range(1, len(parts)):
         owner_key = ".".join(parts[:end])
-        owners = {
-            id(_holder_of(node.obj)): _holder_of(node.obj)
+        nodes = [
+            node
             for node in reached
             if node.kind in (_NodeKind.CLASS, _NodeKind.FUNCTION)
             and node.key.partition("@")[0] == owner_key
-        }
+        ]
+        owners = {id(_holder_of(node.obj)): _holder_of(node.obj) for node in nodes}
         if len(owners) > 1:
-            return list(owners.values())
-    return []
+            return sorted({_node_key(node) for node in nodes}), list(owners.values())
+    return [], []
+
+
+def _object_kind(obj: Any) -> str:
+    """Whether `obj` is a module, a class, a function (an `lru_cache` wrapper included) or an
+    instance, the kinds whose definitions a refusal can compare."""
+    if isinstance(obj, types.ModuleType):
+        return "module"
+    if isinstance(obj, type):
+        return "class"
+    if isinstance(obj, types.FunctionType) or type(obj) is _LRU_CACHE_TYPE:
+        return "function"
+    return "instance"
 
 
 def _definitions_advice(objects: list[Any]) -> _SharedKeyAdvice:
     """The fix for objects that take one key, by their definitions: classes with no class
-    statement, one definition, or more. Modules share a key by their name alone, so a file
-    they lack is no shared definition."""
+    statement, one definition, or more. Modules share a key by their name alone; objects of
+    different kinds, or with no source line, share no definition."""
     if all(isinstance(obj, types.ModuleType) for obj in objects):
         return _SharedKeyAdvice.RENAME
     if all(isinstance(obj, type) and _has_no_source(obj) for obj in objects):
         return _SharedKeyAdvice.CLASS_STATEMENT
-    if len({_definition_site(obj) for obj in objects}) == 1:
+    sites = {_definition_site(obj) for obj in objects}
+    kinds = {_object_kind(obj) for obj in objects}
+    if len(sites) == 1 and None not in sites and len(kinds) == 1:
         return _SharedKeyAdvice.OWN_DEFINITION
     return _SharedKeyAdvice.RENAME
 
 
-def _definitions_text(objects: list[Any]) -> str:
-    """Where `objects` are defined, for a refusal: the one definition they all claim, or each."""
-    sites = sorted({_definition_site(obj) or ("", 0): obj for obj in objects}.items())
-    places = [_definition_place(obj) for _, obj in sites]
-    if len(places) == 1:
-        return f"which all claim one definition, {places[0]}"
-    return f"defined at {', '.join(places)}"
+def _owners_text(owners: list[Any], advice: _SharedKeyAdvice) -> str:
+    """Where `owners` are defined, for a refusal whose fix `advice` they decide: classes with no
+    source line, the one definition they all claim, or each."""
+    if advice is _SharedKeyAdvice.CLASS_STATEMENT:
+        return "which have no source line"
+    if advice is _SharedKeyAdvice.OWN_DEFINITION:
+        return f"which all claim one definition, {_definition_place(owners[0])}"
+    sites = sorted({_definition_site(owner) or ("", 0): owner for owner in owners}.items())
+    return f"defined at {', '.join(_definition_place(owner) for _, owner in sites)}"
 
 
-def _holds_in_a_cell(function: Any, other: Any) -> bool:
-    """Whether `function` holds `other` in one of its closure cells, as a wrapper holds the
-    function it wraps: itself, or as the function an `lru_cache` wrapper in the cell wraps."""
-    if not isinstance(function, types.FunctionType):
-        return False
-    for cell in function.__closure__ or ():
-        try:
-            held = cell.cell_contents
-        except ValueError:  # an empty cell
+def _wraps_through_a_cell(holders: list[_Held]) -> bool:
+    """Whether one object's node reaches another object through a closure cell, itself or as the
+    function an `lru_cache` wrapper in the cell wraps, by the edges the walk recorded: a wrapper
+    made without `functools.wraps` holds what it wraps. A module in a cell makes no node, so it is
+    wrapped by nothing."""
+    wrapped = {id(held.holder) for held in holders}
+    for held in holders:
+        if not isinstance(held.holder, types.FunctionType):
             continue
-        if held is other or (
-            type(held) is _LRU_CACHE_TYPE and getattr(held, "__wrapped__", None) is other
-        ):
-            return True
+        for steps, child in held.node.children:
+            if len(steps) != 1 or not steps[0].startswith("c:"):
+                continue
+            if _holder_of(child.obj) is not held.holder and id(_holder_of(child.obj)) in wrapped:
+                return True
+            if type(child.obj) is _LRU_CACHE_TYPE and any(
+                inner == ("wr",) and id(_holder_of(below.obj)) in wrapped
+                for inner, below in child.children
+            ):
+                return True
     return False
 
 
 def _definition_site(obj: Any) -> tuple[str, int] | None:
     """Where `obj` is defined: its code's file, relative to the project root when inside it, and
     first line. A wrapper with no code of its own (an `lru_cache` wrapper) is defined where the
-    function it wraps is, and an instance where its class is; a class with no class statement
-    (`_has_no_source`) has no such place, so None; a module is defined by its file, from its first
-    line, and one with no file has no such place."""
+    function it wraps is, and has no such place once it wraps none; an instance is defined where
+    its class is; a class with no class statement (`_has_no_source`) has no such place, so None; a
+    module is defined by its file, from its first line, and one with no file has no such place."""
     if isinstance(obj, types.ModuleType):
         filename = getattr(obj, "__file__", None)
         return (_project_relative(filename), 1) if isinstance(filename, str) else None
     if type(obj) is _LRU_CACHE_TYPE:
-        obj = obj.__wrapped__
+        obj = getattr(obj, "__wrapped__", None)
+        if obj is None:
+            return None
     if isinstance(obj, types.FunctionType):
         code = obj.__code__
         return _project_relative(code.co_filename), code.co_firstlineno
@@ -2954,9 +2993,19 @@ def _holder_of(obj: Any) -> Any:
 
 def _observe(node: _Node, key: str, observation: _Observation, steps: tuple[str, ...]) -> None:
     holder = _value_holder.get()
+    module = _globals_module.get()
+    if isinstance(holder, types.ModuleType):
+        built_from = f"module:{holder.__name__}"
+    elif holder is not None:
+        built_from = f"class:{_definition_ref(holder)}"
+    elif module is not None:
+        built_from = f"module:{module}"
+    else:
+        built_from = _node_key(node)
     path = _walk_path.get()
     record = (
         _holder_of(node.obj if holder is None else holder),
+        built_from,
         (*path, *steps) if steps else path,
         observation,
     )
@@ -5153,23 +5202,29 @@ def _process_closure_values(
 ) -> None:
     """Process the globals (`prefix` "g", dunders skipped) or closure cells ("c") `func` reads.
 
-    A global is keyed by its module (`<module>.NAME`); a cell by the key of the node being
-    expanded (`_current_node`), since two closures from one factory hold different values under
-    one name. Names are walked in sorted order: getclosurevars collects globals in a set.
+    A global is keyed by its module (`<module>.NAME`), whose key its entries are built from
+    (`_globals_module`); a cell by the key of the node being expanded (`_current_node`), since two
+    closures from one factory hold different values under one name. Names are walked in sorted
+    order: getclosurevars collects globals in a set.
     """
     stage_name = _current_stage_name.get() or getattr(func, "__name__", "<unknown>")
-    owner = _current_node().key
-    for name in sorted(values):
-        if prefix == "g" and name.startswith("__"):
-            continue
-        binding_ref = _binding_ref(func, name) if prefix == "g" else f"{owner}.{name}"
-        step = f"{prefix}:{name}"
-        value = _read_step(func, step)
-        _record_read(func, step)
-        if value is _UNREAD:
-            continue
-        with _walking(step):
-            _process_captured_value(name, binding_ref, value, func, stage_name, chain=name)
+    owner = _globals_name(func) if prefix == "g" else _current_node().key
+    module_token = _globals_module.set(owner if prefix == "g" else None)
+    try:
+        for name in sorted(values):
+            if prefix == "g" and name.startswith("__"):
+                continue
+            step = f"{prefix}:{name}"
+            value = _read_step(func, step)
+            _record_read(func, step)
+            if value is _UNREAD:
+                continue
+            with _walking(step):
+                _process_captured_value(
+                    name, f"{owner}.{name}", value, func, stage_name, chain=name
+                )
+    finally:
+        _globals_module.reset(module_token)
 
 
 def _process_captured_value(
@@ -8465,11 +8520,10 @@ def _definition_ref(obj: Any) -> str:
     return f"{module}.{_get_qualname_for_cache(obj)}"
 
 
-def _binding_ref(func: Callable[..., Any], name: str) -> str:
-    """Return a module-qualified reference for a value reached through `func`."""
+def _globals_name(func: Callable[..., Any]) -> str:
+    """The name of the module whose globals `func` reads."""
     globals_dict = getattr(func, "__globals__", {})
-    module = _dict_get(globals_dict, "__name__") or getattr(func, "__module__", None) or "<unknown>"
-    return f"{module}.{name}"
+    return _dict_get(globals_dict, "__name__") or getattr(func, "__module__", None) or "<unknown>"
 
 
 def _callable_ref(func: Callable[..., Any], binding_ref: str) -> str:
