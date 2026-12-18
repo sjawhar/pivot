@@ -170,6 +170,18 @@ def _helper_project(root: pathlib.Path) -> pathlib.Path:
     return root
 
 
+@pytest.fixture(scope="module")
+def built(tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
+    """``_helper_project``'s project, built once for the tests that start from it."""
+    return _helper_project(tmp_path_factory.mktemp("built") / "project")
+
+
+def _helper_copy(built: pathlib.Path, root: pathlib.Path) -> pathlib.Path:
+    """A copy at ``root`` of the project ``built``, for a test to change."""
+    shutil.copytree(built, root, symlinks=True, copy_function=shutil.copy)
+    return root
+
+
 class _Flags(NamedTuple):
     checkout_missing: bool = False
     allow_uncached_incremental: bool = True
@@ -859,12 +871,14 @@ def test_a_fault_only_the_write_tells_is_the_runs_own(
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
-def test_a_damaged_state_database_stops_both_starts_alike(tmp_path: pathlib.Path) -> None:
+def test_a_damaged_state_database_stops_both_starts_alike(
+    tmp_path: pathlib.Path, built: pathlib.Path
+) -> None:
     """The state database's data file holds other bytes of its size, and ``params.yaml`` names a
     stage that does not exist, a refusal at the last step: the run's start, at its open of the
     database to write, and the prediction's, at its read of the database for the tracked files,
     stop with the same error."""
-    project = _helper_project(tmp_path / "project")
+    project = _helper_copy(built, tmp_path / "project")
     (project / "params.yaml").write_text("test/nosuchstage:\n  value: 1\n")
     damaged = functools.partial(_helper_at, _FAULTS["other_bytes"], ".pivot/state.lmdb/data.mdb")
 
@@ -888,16 +902,14 @@ def test_a_damaged_state_database_stops_both_starts_alike(tmp_path: pathlib.Path
     ],
 )
 def test_a_state_database_this_user_cannot_open_to_write_stops_both_starts_alike(
-    tmp_path: pathlib.Path, fault: _Fault, relative: str
+    tmp_path: pathlib.Path, built: pathlib.Path, fault: _Fault, relative: str
 ) -> None:
     """A state database whose data file is readable and not writable, which a read of the
     database does not mind, or none in a state directory this user cannot write in: the run's
     start refuses before it opens the database to write, which would make it, and the
     prediction's start, which reads the same, refuses with the same error."""
-    project = _helper_project(tmp_path / "project")
-
     compared = _helper_compare(
-        project,
+        built,
         tmp_path,
         _MODES["plain"],
         _FLAGS["base"],
@@ -911,13 +923,13 @@ def test_a_state_database_this_user_cannot_open_to_write_stops_both_starts_alike
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
 def test_a_state_directory_below_an_unwritable_parent_stops_both_starts_alike(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, built: pathlib.Path
 ) -> None:
     """The configured state directory does not exist, below a directory this user cannot write
     in: the run's start, which would make it, and the prediction's, which reads that it cannot
     be made, refuse with the same error, the state-directory check's that every surface makes
     first (``exceptions.StateDirTargetError``), and neither makes anything there."""
-    project = _helper_project(tmp_path / "project")
+    project = _helper_copy(built, tmp_path / "project")
     (project / "outer").mkdir()
     (project / ".pivot" / "config.yaml").write_text("core:\n  state_dir: outer/state\n")
     locked = functools.partial(
@@ -933,13 +945,13 @@ def test_a_state_directory_below_an_unwritable_parent_stops_both_starts_alike(
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
 def test_a_read_only_register_below_a_writable_cache_root_refuses_links_in_both_starts(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, built: pathlib.Path
 ) -> None:
     """The register (``projects/``) on a read-only mount below a writable cache root, and no
     COPY among the checkout modes: the run's registration meets ``EROFS`` at the entry's nonce
     and refuses links, so its ``--checkout-missing`` restore of ``_GONE`` refuses to link; the
     prediction foresees that write and refuses alike."""
-    project = _helper_project(tmp_path / "project")
+    project = _helper_copy(built, tmp_path / "project")
     (project / ".pivot" / "config.yaml").write_text(
         "cache:\n  checkout_mode: [hardlink, symlink]\n"
     )
@@ -954,10 +966,10 @@ def test_a_read_only_register_below_a_writable_cache_root_refuses_links_in_both_
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
-def test_a_prediction_makes_no_state_directory(tmp_path: pathlib.Path) -> None:
+def test_a_prediction_makes_no_state_directory(tmp_path: pathlib.Path, built: pathlib.Path) -> None:
     """A project whose configured state directory does not exist yet: the prediction's start
     makes nothing, and ends as the run's start, which makes the directory."""
-    project = _helper_project(tmp_path / "project")
+    project = _helper_copy(built, tmp_path / "project")
     (project / ".pivot" / "config.yaml").write_text("core:\n  state_dir: elsewhere\n")
 
     predicted = _helper_run(

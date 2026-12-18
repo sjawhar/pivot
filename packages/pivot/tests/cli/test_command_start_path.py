@@ -154,8 +154,8 @@ class _Trace(NamedTuple):
     refusal: tuple[int, str]
     """How the command ended when it did not reach ``start.plan`` (``_refusal``)."""
     snapshots: list[str]
-    """Each stage whose fingerprint a watch or serve session's startup snapshot checked
-    (``start.snapshot_error``) before ``start.plan``, in order."""
+    """Each check a watch or serve session's startup snapshot made before ``start.plan``, in
+    order (``_snapshot_check``)."""
 
 
 class _ReachedStart(BaseException):  # noqa: N818 - a signal that ends the trace, not an error
@@ -165,6 +165,8 @@ class _ReachedStart(BaseException):  # noqa: N818 - a signal that ends the trace
 
 _PLAN = start.plan.__code__
 _SNAPSHOT = start.snapshot_error.__code__
+_PARAMS_CHECK = start.params_error.__code__
+_SNAPSHOT_CHECKS = (_SNAPSHOT, _PARAMS_CHECK)
 # What the run passes that a prediction cannot: its writes, its replay callback and its engine's
 # fingerprint lock
 _PLAN_IGNORED = frozenset({"writes", "on_inputs_met", "fingerprinting"})
@@ -189,10 +191,10 @@ _COMMAND_LAYERS = frozenset(code for command in (repro.repro, run.run) for code 
 # The exemptions: the before_run hook; the claim of the agent socket that the run's interactive
 # display and a serve session make (the session's claim of its control socket is not a step on
 # the run's path to its stages); a watch or serve session's startup snapshot, with the check of
-# each stage it runs in a worker thread, outside its own frames (it refuses nothing: a stage
-# that fails leaves the session logging and waiting for a reload, and each prediction takes the
-# same snapshot as `start.plan`'s first step, which `_snapshots` checks); and the run's own
-# output, whose failure is a failed write
+# each stage it runs in a worker thread, outside its own frames, and its check of params.yaml (it
+# refuses nothing: an error leaves the session logging and waiting for a reload, and each
+# prediction takes the same snapshot as `start.plan`'s first step, which `_snapshots` checks);
+# and the run's own output, whose failure is a failed write
 _EXEMPT = frozenset(
     {
         _run_common.planned_run.__code__,
@@ -484,8 +486,8 @@ def _trace(runner: CliRunner, argv: list[str], tables: _MountTables) -> _Trace:
             if code in _ENTRIES:
                 entry.append(frame)
             return None
-        if code is _SNAPSHOT:
-            snapshots.append(str(frame.f_locals["stage_name"]))
+        if code in _SNAPSHOT_CHECKS:
+            snapshots.append(_snapshot_check(code, frame))
         if code is _PLAN:
             calls.append("pivot.engine.start.plan")
             steps.append(
@@ -649,25 +651,34 @@ def _agree(ran: _Trace, predicted: _Trace) -> None:
     )
 
 
+def _snapshot_check(code: types.CodeType, frame: types.FrameType) -> str:
+    """What the call of ``code`` at ``frame``, one of ``_SNAPSHOT_CHECKS``, checks as a watch or
+    serve session's snapshot does: a stage's fingerprint (``start.snapshot_error``), by the
+    stage's name, or ``params.yaml`` (``start.params_error``)."""
+    return str(frame.f_locals["stage_name"]) if code is _SNAPSHOT else "params.yaml"
+
+
 def _snapshots(runner: CliRunner, argv: list[str]) -> list[str]:
-    """Run ``pivot`` with ``argv`` in this process, to its end: each stage whose fingerprint it
-    checked as a watch or serve session's snapshot does (``start.snapshot_error``), in order."""
+    """Run ``pivot`` with ``argv`` in this process, to its end: each check it made as a watch or
+    serve session's snapshot does (``_snapshot_check``), in order."""
     monitoring = sys.monitoring
     checked = list[str]()
 
     def started(code: types.CodeType, _offset: int) -> object:
-        checked.append(str(sys._getframe(1).f_locals["stage_name"]))
+        checked.append(_snapshot_check(code, sys._getframe(1)))
         return None
 
     project._project_root_cache = None
     tool = next(tool for tool in range(6) if monitoring.get_tool(tool) is None)
     monitoring.use_tool_id(tool, "snapshot")
     monitoring.register_callback(tool, monitoring.events.PY_START, started)
-    monitoring.set_local_events(tool, _SNAPSHOT, monitoring.events.PY_START)
+    for code in _SNAPSHOT_CHECKS:
+        monitoring.set_local_events(tool, code, monitoring.events.PY_START)
     try:
         runner.invoke(cli.cli, argv)
     finally:
-        monitoring.set_local_events(tool, _SNAPSHOT, monitoring.events.NO_EVENTS)
+        for code in _SNAPSHOT_CHECKS:
+            monitoring.set_local_events(tool, code, monitoring.events.NO_EVENTS)
         monitoring.register_callback(tool, monitoring.events.PY_START, None)
         monitoring.free_tool_id(tool)
     return checked
@@ -784,10 +795,11 @@ def test_each_prediction_takes_its_runs_steps_to_the_start(
     `repro._run_serve_mode` calls it), which it writes after the state-directory check that
     every surface makes first; a watch or serve session's startup snapshot
     (`engine.Engine._fingerprint_watched_stages`, with `start.snapshot_error`, which it runs for
-    each stage in a worker thread), which refuses nothing: a stage that fails leaves the session
-    logging and waiting for a reload. A prediction takes that snapshot as `start.plan`'s first
-    step, and the test checks that it checks each stage the session fingerprinted before its
-    start (`_snapshots`), so the exemption hides no dropped snapshot. Also exempt is the run's
+    each stage in a worker thread, and `start.params_error`), which refuses nothing: an error
+    leaves the session logging and waiting for a reload. A prediction takes that snapshot as
+    `start.plan`'s first step, and the test checks that it makes each check the session made
+    before its start, each stage's fingerprint and params.yaml, in the same order (`_snapshots`),
+    so the exemption hides no dropped check. Also exempt is the run's
     JSONL output (`cli_helpers.emit_jsonl`), whose failure is a failed write. Usage errors
     (exit 2) are excluded by their class, `--fail-fast` beside `--keep-going` among them:
     `pivot repro --explain` takes that pair (exit 0), as the way it leaves leave-out mode, where
@@ -808,7 +820,7 @@ def test_each_prediction_takes_its_runs_steps_to_the_start(
         tables = _copy_mount_tables(tmp_path / "mount-tables")
         ran = _trace(runner, [*command, *mode], tables)
 
-        assert checked == ran.snapshots, "the prediction checks each stage the session checks"
+        assert checked == ran.snapshots, "the prediction makes each check the session makes"
         for flag in _PREDICTIONS:
             _agree(ran, _trace(runner, [*command, *mode, flag], tables))
 

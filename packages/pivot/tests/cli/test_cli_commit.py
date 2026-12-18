@@ -1235,21 +1235,25 @@ def _helper_one_stage_per_decision(runner: click.testing.CliRunner, root: pathli
 
 
 def _helper_inputs_key(
-    pipeline: api.PipelineLike, root: pathlib.Path, stage: str, params: dict[str, object]
+    pipeline: api.PipelineLike,
+    root: pathlib.Path,
+    stage: str,
+    params: dict[str, object],
+    tag: types.ArtifactTag = types.ArtifactTag.DATA,
 ) -> str:
-    """The run key of the inputs of ``stage``, a stage of `_DECISIONS_PIPELINE`, each taken where
-    it is now and not from a decision: the fingerprint of its code, ``params``, the bytes on disk
-    of its one input file, data/raw/<function>.txt, and its declared outputs, keyed as
-    ``run_history.stage_run_key`` keys them (tests/test_run_history.py pins that encoding)."""
-    info = pipeline.get_stage(stage)
-    (dep,) = info["deps"].values()
-    raw = root / "data" / "raw" / f"{stage.rpartition('/')[2]}.txt"
+    """The run key (``run_history.stage_run_key``, whose encoding tests/test_run_history.py
+    pins) of inputs built here for ``stage``, a stage of `_DECISIONS_PIPELINE` named for its
+    function, and not taken from the registry or a decision: the fingerprint of its code,
+    ``params``, its one input, data/raw/<function>.txt, by that input's name and the bytes on
+    disk there, and its one output, under the stage's name, with ``tag``."""
+    function = stage.rpartition("/")[2]
+    dep = helpers.artifact_ref(f"{function}.txt", tag=types.ArtifactTag.INPUT)
     return run_history.stage_run_key(
         pipeline.ensure_fingerprint(stage),
         params,
         [dep],
-        {dep.identity: cache.hash_file_record(raw)},
-        info["outs"],
+        {dep.identity: cache.hash_file_record(root / "data" / "raw" / f"{function}.txt")},
+        [helpers.artifact_ref(stage, tag=tag)],
     )
 
 
@@ -1293,7 +1297,9 @@ def test_commit_with_no_stage_named_commits_exactly_what_stage_decisions_does_no
             "demo/changed": _helper_inputs_key(pipeline, root, "demo/changed", {}),
             "demo/revisited": _helper_inputs_key(pipeline, root, "demo/revisited", {}),
             "demo/recorded": _helper_inputs_key(pipeline, root, "demo/recorded", {"note": ""}),
-            "demo/scored": _helper_inputs_key(pipeline, root, "demo/scored", {}),
+            "demo/scored": _helper_inputs_key(
+                pipeline, root, "demo/scored", {}, types.ArtifactTag.METRIC
+            ),
         }
         assert {row["stage"]: row["run_key"] for row in decisions if row["stage"] in committed} == (
             keys
@@ -1665,43 +1671,55 @@ def _helper_suffixed_outputs(root: pathlib.Path) -> None:
     (outputs / "note.txt").write_text("ECHO HI\n")
 
 
-def test_commit_fails_only_the_stage_whose_params_do_not_validate(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path
-) -> None:
-    """params.yaml gives demo/script a value its params class rejects, which a run fails that
-    stage alone for. `pivot commit` fails demo/script, naming the field, its value and the params
-    class, still commits demo/note after it, reports both and exits 1; no lock is written for
-    demo/script."""
-    with isolated_pivot_dir(runner, tmp_path) as root:
-        _helper_suffixed_outputs(root)
-        (root / "params.yaml").write_text("demo/script:\n  suffix: 3\n")
+def _helper_invalid_params(root: pathlib.Path) -> None:
+    """params.yaml gives demo/script a value its params class rejects."""
+    (root / "params.yaml").write_text("demo/script:\n  suffix: 3\n")
 
-        result = runner.invoke(cli.cli, ["commit"])
 
-        assert result.exit_code == 1, result.output
-        assert _helper_reported(result.output) == {
-            "Committed": ["demo/note"],
-            "Failed": ["demo/script"],
-        }, result.output
-        flat = " ".join(result.output.split())
-        assert (
+def _helper_lock_path_a_directory(root: pathlib.Path) -> None:
+    """demo/script's lock path is a directory, so its lock cannot be read."""
+    (root / ".pivot" / "stages" / "demo" / "script.lock").mkdir(parents=True)
+
+
+def _helper_kind(path: pathlib.Path) -> str:
+    """What is at ``path``: "directory", "file" or "nothing"."""
+    if path.is_dir():
+        return "directory"
+    return "file" if path.exists() else "nothing"
+
+
+@pytest.mark.parametrize(
+    ("make", "error", "script_lock"),
+    [
+        pytest.param(
+            _helper_invalid_params,
             "Stage 'demo/script': Invalid params.yaml: field 'suffix' value 3 is invalid for "
-            + "SuffixParams:"
-        ) in flat, result.output
-        assert _helper_lock_bytes(root, "script") is None
-        assert _helper_lock_bytes(root, "note") is not None
-
-
-def test_commit_fails_only_the_stage_whose_lock_cannot_be_read(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+            + "SuffixParams:",
+            "nothing",
+            id="params_do_not_validate",
+        ),
+        pytest.param(
+            _helper_lock_path_a_directory,
+            "Stage 'demo/script': Is a directory",
+            "directory",
+            id="lock_cannot_be_read",
+        ),
+    ],
+)
+def test_commit_fails_only_the_stage_a_run_fails_alone(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    make: Callable[[pathlib.Path], None],
+    error: str,
+    script_lock: str,
 ) -> None:
-    """demo/script's lock path is a directory, so its lock cannot be read, which a run fails that
-    stage alone for. `pivot commit` fails demo/script, naming the error, still commits demo/note
-    after it, reports both and exits 1; demo/script's lock path stays a directory."""
+    """``make`` gives demo/script params that do not validate, or a lock that cannot be read,
+    which a run fails that stage alone for. `pivot commit` fails demo/script, naming the error,
+    still commits demo/note after it, reports both and exits 1, and leaves demo/script's lock
+    path as ``make`` left it (``script_lock``): no lock is written, and a directory stays."""
     with isolated_pivot_dir(runner, tmp_path) as root:
         _helper_suffixed_outputs(root)
-        script_lock = root / ".pivot" / "stages" / "demo" / "script.lock"
-        script_lock.mkdir(parents=True)
+        make(root)
 
         result = runner.invoke(cli.cli, ["commit"])
 
@@ -1710,9 +1728,8 @@ def test_commit_fails_only_the_stage_whose_lock_cannot_be_read(
             "Committed": ["demo/note"],
             "Failed": ["demo/script"],
         }, result.output
-        flat = " ".join(result.output.split())
-        assert "Stage 'demo/script': Is a directory" in flat, result.output
-        assert script_lock.is_dir()
+        assert error in " ".join(result.output.split()), result.output
+        assert _helper_kind(root / ".pivot" / "stages" / "demo" / "script.lock") == script_lock
         assert _helper_lock_bytes(root, "note") is not None
 
 

@@ -533,13 +533,12 @@ def test_run_cache_key_marks_metric_outputs_uncacheable(
         force=False,
     )
 
-    assert decision.run_key == run_history.stage_run_key(
-        dict(helpers.WORKER_FINGERPRINT),
-        {},
-        [helpers.artifact_ref("raw", tag=types.ArtifactTag.INPUT)],
-        {types.ArtifactIdentity("raw", None): FileHash(hash="0123456789abcdef", isexec=False)},
-        [data_out, metric_out],
-    )
+    # The SHA-256 of the stage's inputs as a run key encodes them (``run_history.stage_run_key``),
+    # the metric output score's cache flag false:
+    # {"code_manifest":{"self:consume":"0123456789abcdef"},"deps":[["raw",null,"0123456789abcdef",
+    # false]],"directories":"listing","files":"isexec","out_specs":[["skip/consume:score",false],
+    # ["skip/consume:table",true]],"params":{}}
+    assert decision.run_key == "ff27732e4c51734e1a9ccaa100887f7f8dd7c8140a93bee5bcd106fcacfd7c8e"
 
 
 @pytest.mark.parametrize("marked", [False, True], ids=["code-changed", "rerun-mark"])
