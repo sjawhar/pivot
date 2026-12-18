@@ -221,11 +221,13 @@ commands that predict or decide such a run — `pivot status`, `pivot verify`, `
 each `--dry-run` and `--explain` of `repro` and `run`, the dry run of `repro --all --keep-going`,
 and `pivot.api.stage_decisions` — resolve `core.state_dir` as that run does: they fall back to
 `.pivot` where it falls back. Where it refuses before any stage runs, because the directory it
-would open holds no state database and none can be made there, or holds one this user cannot
-write (a read-only filesystem included), the run and those commands refuse in the same one error
-line, with no warning before it, which names `core.state_dir` and the cause when the configured
-path is at fault: `stage_decisions` names every stage `cannot_run` with it, and `pivot commit`
-records no stage. Every other state-using command that
+would open holds no state database and none can be made there, the run and those commands
+refuse in the same one error line, with no warning before it, which names `core.state_dir` and
+the cause when the configured path is at fault: `stage_decisions` names every stage `cannot_run`
+with it, and `pivot commit` records no stage. A state database there that this user cannot write
+(a read-only replica, or a read-only filesystem) refuses the run at its start, and its
+predictions and `pivot commit` with it; `pivot status`, `pivot verify` and `stage_decisions`
+read the replica and refuse nothing. Every other state-using command that
 Pivot 0.5.2 ran keeps its exit code, warns once and uses the
 default `.pivot`; one that 0.5.2 failed still fails in one error line. The exception is a
 hand-edited empty value: `show` returns 0 because it reads the retained `.pivot` run history,

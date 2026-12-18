@@ -552,8 +552,8 @@ execution and predictions consider that row without an option.
 row at the full run key. Execution downloads and verifies the objects it names,
 restores outputs and records the row locally; a committed restore writes the
 restored lock. Predictions only check the row and object availability. A
-directory listing absent from the cache is read into a temporary directory,
-not stored in the cache. See
+directory listing absent from the cache is read into memory, not stored in the
+cache or written anywhere on disk. See
 [Sharing Run-Cache Rows](../guides/remote-storage.md#sharing-run-cache-rows).
 `pivot run` and `stage_decisions(single_stage=True)` never read remote rows.
 

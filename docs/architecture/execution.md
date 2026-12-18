@@ -973,6 +973,12 @@ the cache, foreseeing each download `fetch_row` makes there: where staging an
 object in the cache would fail, the prediction names the run's miss (`object …
 could not be downloaded: …`) and the stage runs; an object whose path in the
 cache another entry holds stays missing, as the download keeps that entry.
+A walk keeps what the run's downloads put in the cache (`storage.cache.Published`): each
+object and listing a row it read names, from that stage on, and the remote index entries a
+restore from a row records. Every later read of the cache in the walk counts them, as the run
+reads the cache its earlier downloads left: hashing a symlink checkout's link to such an object
+(whose size a listing records, else the remote's size read gives), an output's or a read
+object's presence, a listing the cache lacks, and the index.
 Execution uses `fetch_row` and verifies downloaded objects before the
 coordinator restores them.
 
