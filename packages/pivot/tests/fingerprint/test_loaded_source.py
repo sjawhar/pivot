@@ -685,6 +685,46 @@ def test_a_function_with_other_container_defaults_keeps_an_unchanged_preloaded_f
 
 
 @pytest.mark.parametrize(
+    ("text", "other_text", "entry"),
+    [
+        pytest.param(
+            "def value(x=1):\n    return x\n",
+            "def value(x=2):\n    return x\n",
+            "x",
+            id="scalar-defaults",
+        ),
+        pytest.param(
+            'def value(keys=["a"]):\n    return keys\n',
+            'def value(keys=["b"]):\n    return keys\n',
+            "keys",
+            id="literal-beside-recorded",
+        ),
+    ],
+)
+def test_a_stage_reaching_a_preloaded_files_function_and_other_text_with_another_default_is_refused(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, text: str, other_text: str, entry: str
+) -> None:
+    """The file's own function and one compiled from other text under its file name and first
+    line take one manifest key and claim one definition. A stage that reaches both, whose
+    defaults differ, is refused, as any two objects under one key whose values differ are."""
+    module, original, other, _ = _record_preloaded_file_beside_other_text(
+        tmp_path / "preloaded.py", monkeypatch, text, other_text, "value"
+    )
+    vars(source_races.bridge(monkeypatch)).update(FILES=original, OTHER=other)
+    stage = source_races.load_stage(
+        tmp_path,
+        monkeypatch,
+        b"from reload_bridge import FILES, OTHER\n\n\ndef stage():\n    return FILES(), OTHER()\n",
+    )
+
+    with pytest.raises(
+        exceptions.StageDefinitionError,
+        match=f"differ in entry 'default:{module.__name__}.value.{entry}'",
+    ):
+        fingerprint.get_stage_fingerprint(stage)
+
+
+@pytest.mark.parametrize(
     ("text", "name", "argument", "parameter"),
     [
         pytest.param(
