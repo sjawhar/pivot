@@ -467,8 +467,8 @@ differences:
 - A write that fails after the read that checked it (a full disk, an I/O error,
   a change between the read and the write) is the run's alone.
 - A command-line usage error is outside this rule.
-- A prediction confirms a remote object without reading its bytes, so only
-  `pivot repro` finds a remote object whose bytes fail their hash.
+- A prediction does not check a remote non-listing object's bytes against its
+  hash. Only `pivot repro` detects that corruption.
 - Stages with no order between them settle at the same time in the run. Where one
   such stage's remote-row download brings an object that another reads by hash,
   the run's outcome for the reader can depend on which settles first; a
@@ -561,6 +561,13 @@ directory listing absent from the cache is read into memory, not stored in the
 cache or written anywhere on disk. See
 [Sharing Run-Cache Rows](../guides/remote-storage.md#sharing-run-cache-rows).
 `pivot run` and `stage_decisions(single_stage=True)` never read remote rows.
+
+When a symlink points to an object an earlier row's download brings, a prediction
+uses a directory listing's recorded size, or asks the remote for the size.
+For a GCS object stored with a content encoding, that request streams the decoded
+bytes to count them. Size results are memoized. A failed size request is named
+once, keeps every row hit already found, and ends the walk's reads of that
+remote, as an unreachable remote does.
 
 Every run prunes history to `core.run_history_retention` runs (100 by default),
 dropping rows older than the oldest retained run. A `pivot commit` row has a new

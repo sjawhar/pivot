@@ -359,8 +359,8 @@ never read
   same rules, and writes nothing: it sends, replaces or deletes no object or row, and stores
   nothing in the remote index or in the cache (but the inline listings of a lock an older Pivot
   wrote, which every command that reads such a lock stores). It asks the remote itself for each
-  stage's objects, counting a committed listing the push would store in the cache as the
-  cache's, then reads the row already at the stage's key, its bytes alone, and checks it as the
+  stage's objects, counting a committed listing the cache lacks as one the push sends from
+  memory, then reads the row already at the stage's key, its bytes alone, and checks it as the
   push checks it. A directory listing that row names and the cache lacks is taken from such a
   committed listing, else read from the remote into memory when the remote holds it, writing
   nothing to disk; each listing is checked against the row's file count and size for

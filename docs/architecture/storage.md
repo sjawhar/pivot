@@ -195,7 +195,11 @@ docstring says its order of forms and questions.
   copy does not hash to the hash it is stored under, `ListingRecordMismatchError` when the bytes
   hash to the record but do not decode or do not hold its file count and size (`listing.parse`),
   and a plain `CorruptListingError` when a committed listing is refused with no cache or at once
-  (`REFUSE`). A prefix directory of the cache that cannot be searched raises its `OSError`.
+  (`REFUSE`). A prefix directory of the cache that cannot be searched raises its `OSError`. A
+  prediction passes `listing.read` its view of the cache as the run's downloads leave it
+  (`cache.Published`): where neither cache holds the listing's object, a listing an earlier row's
+  read downloaded stands in for it, past a missing or a refused committed listing, with the
+  run's warning for a stale one.
 
 ### Objects read by hash
 
