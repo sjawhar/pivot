@@ -172,9 +172,10 @@ def stage_decisions(
     selected target. With ``targets=None`` it decides every stage alone, as commit does. It
     reads no remote row. Otherwise ``remote_run_cache=None`` reads ``remote.run_cache``.
 
-    Raises ``PipelineConfigError`` where the run refuses the pipeline: it or a pipeline it
-    includes sets a ``root=`` other than the project root, a fingerprinted source file changed,
-    disappeared or cannot be read on disk, or the state directory moved since load;
+    The project is the one at the pipeline's own root. Raises ``PipelineConfigError`` where the
+    run refuses the pipeline: a pipeline it includes sets a ``root=`` other than that project's,
+    a fingerprinted source file changed, disappeared or cannot be read on disk, or the state
+    directory moved since load;
     ``StageNotFoundError`` for targets that name nothing or more than one; ``RemoteError`` for an
     unusable requested remote; and ``ValueError`` for ``single_stage=True,
     remote_run_cache=True``. Mapped targets refuse single-stage mode.

@@ -44,8 +44,9 @@ unexpanded, with a reason naming it in `pivot status` and `pivot list`, and `piv
 `Pipeline(name, root=None)` takes the pipeline name. A pipeline keeps its lock files and state in
 the project's configured state directory and its outputs in the project's `data/`, so `root` may
 only be the project root (the top-most directory that contains `.pivot/`) or omitted; discovery
-refuses any other `root`, and so do a library run (`pivot.executor.run(pipeline=...)`) and
-`pivot.api.stage_decisions` of a pipeline that sets one or includes one that does.
+refuses any other `root`, and so does a library run (`pivot.executor.run(pipeline=...)`) of a
+pipeline that sets one or includes one that does. `pivot.api.stage_decisions` reads the project
+at the pipeline's own root, and refuses a pipeline that includes one with another `root`.
 
 ### Where Pivot looks
 
