@@ -965,3 +965,57 @@ def test_the_refusal_names_each_object_its_reach_and_the_fix_that_fits(
     with pytest.raises(exceptions.PivotError) as raised:
         _helper_fingerprint(same_stat_project, monkeypatch, _REFUSED[case][0])
     assert str(raised.value) == _STAGE_FAILED + expected
+
+
+@pytest.mark.parametrize(
+    "definitions",
+    [
+        pytest.param(
+            """
+            def _helper(x=1):
+                return x
+
+            _FIRST = _helper
+
+            def _helper(x=1):
+                return x + 0
+            """,
+            id="function-defined-twice",
+        ),
+        pytest.param(
+            """
+            class _Helper:
+                SCALE = 1
+
+                def __call__(self):
+                    return self.SCALE
+
+            _FIRST = _Helper
+
+            class _Helper:
+                SCALE = 1
+
+                def __call__(self):
+                    return self.SCALE + 0
+
+            _helper = _Helper
+            """,
+            id="class-defined-twice",
+        ),
+    ],
+)
+def test_a_warm_ast_hash_cache_gives_the_cold_manifest(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, definitions: str
+) -> None:
+    """Row 6: two definitions of one name in one file, with equal values and different code, keep
+    their own hashes in the state directory's AST-hash cache, so a fingerprint that reads that
+    cache gives the manifest of one that computes every hash, with both definitions' code."""
+    source = _helper_source('str(_FIRST()) + ":" + str(_helper())', definitions)
+    cold = _helper_fingerprint(same_stat_project, monkeypatch, source)
+    fingerprint.flush_ast_hash_cache()
+    fingerprint._close_state_db()
+    fingerprint._hash_function_ast_cache.clear()
+
+    warm = _helper_fingerprint(same_stat_project, monkeypatch, source)
+
+    assert warm == cold

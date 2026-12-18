@@ -406,6 +406,67 @@ import spellings (`__import__`, an alias of `import_module`, `exec`) are not
 refused: a user module one of them loads while the stage runs makes its result
 not reusable, as described above, and a library module costs nothing.
 
+### Two Objects under One Name
+
+Pivot records each function or class a stage reaches under a manifest key made
+from its module and qualified name, and each value it reads from that object
+under an entry of that key. Two distinct objects can take one key:
+
+- a name defined twice in one module, with the stage reaching both (the first
+  kept under another name);
+- classes that one factory makes, such as `A = make(1)` and `B = make(2)`
+  where `make` defines and returns a class, with their methods, and classes
+  made without a class statement (`type(...)`, `collections.namedtuple`).
+  Functions that one factory makes keep keys of their own (the name they are
+  bound to, or their place in a partial's arguments), so they share a key
+  only where the class or function that holds them does;
+- a decorator's wrapper made without `functools.wraps`, which shares the key
+  of the function it wraps.
+
+When their values under one entry differ, the manifest could hold only one of
+them, so a change to the other would leave the stage cached with its old
+output. Pivot refuses such a stage:
+
+```python
+def scale(x, factor=2):
+    return x * factor
+
+
+double = scale
+
+
+def scale(x, factor=3):  # Error: a second `scale` with another default
+    return x * factor
+
+
+@stage
+def process(data: pd.DataFrame) -> pd.DataFrame:
+    return scale(double(data))
+```
+
+The error names the key and the entry, and each object with its definition
+(file and line) and the path the stage reached it through. A default equal to
+the literal its `def` writes records no entry, but it still counts: two
+definitions whose defaults are the literals `(1,)` and `(2,)` differ. Objects
+whose values are all equal pass, such as a property's getter and setter, and so
+do `@overload` functions and functions that a decorator with arguments wraps
+under names of their own (`@retry(3)`, `@retry(5)`). Objects that differ only
+in code pass too, as Pivot hashes the code of each one.
+
+Fix: give each object a name of its own; give each class one factory makes a
+class statement of its own, such as `class A:` and `class B:` at module level,
+each with its values; apply `functools.wraps` to a wrapper; or move the value
+into the stage's [StageParams](parameters.md). The error says which fits.
+
+Making the values equal is no fix, whether you set them equal or bind one
+object to the other. A lock or a run cache that an earlier Pivot wrote holds
+the value of only one of the objects, so once the values are equal, an output
+made with the other object's old value can match it and come back.
+
+`core.unsafe_fingerprinting` turns the error into a warning, as it does for
+the other fingerprinting errors: the stage keeps one object's values in its
+manifest, and its result stays out of the run cache.
+
 ### Code Edited While Pivot Runs
 
 Pivot loads your code once, when it discovers `pipeline.py`, and the run uses

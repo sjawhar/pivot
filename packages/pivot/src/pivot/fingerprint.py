@@ -152,7 +152,9 @@ _PYTHON_VERSION = f"{sys.version_info.major}.{sys.version_info.minor}"
 # only assigns or deletes, misses once.
 # Version 50 refuses a stage whose distinct objects under one key hold different values
 # (`_project`), which a manifest cached before it replays with no refusal, so each stage is walked
-# once more.
+# once more; and it keys each cached AST hash by its definition's first line beside its qualified
+# name (`_ast_cache_name`), so a row keyed by the name alone, which two definitions of one name in
+# one file share, is not read.
 _CACHE_SCHEMA_VERSION = 50
 
 _SCALAR_TYPES = (bool, int, float, str, bytes, type(None))
@@ -772,8 +774,6 @@ class _AbsenceKind(enum.Enum):
     LITERAL = "literal"  # a default equal to the literal its `def` writes, carried by the absence
     HANDLES = "handles"  # a default of artifact handles, whose paths the registry records
     LOGGER = "logger"  # a `logging.Logger`, of which no state is read
-
-    __hash__ = object.__hash__
 
 
 @dataclasses.dataclass(frozen=True, slots=True, eq=False)
@@ -2188,7 +2188,7 @@ def _project(
     queue = collections.deque([(root, tuple[str, ...]())])
     seen = {id(root)}
     reached = list[_Node]()
-    observed = dict[str, list[tuple[Any, tuple[str, ...], tuple[str, ...], _Observation]]]()
+    observed = dict[str, dict[int, tuple[Any, tuple[str, ...], tuple[str, ...], _Observation]]]()
     while queue:
         node, path = queue.popleft()
         reached.append(node)
@@ -2202,10 +2202,11 @@ def _project(
         for key, writes in node.observations.items():
             holders = observed.get(key)
             if holders is None:
-                holders = observed[key] = []
+                holders = observed[key] = {}
             for holder, steps, observation in writes:
-                if all(other is not holder for other, _, _, _ in holders):
-                    holders.append((holder, path, steps, observation))
+                # Each record holds its holder, so its id stays its own while `observed` lives.
+                if id(holder) not in holders:
+                    holders[id(holder)] = (holder, path, steps, observation)
         if (evidence := _active_evidence.get()) is not None:
             _merge_contributions(evidence.contributions, node.contributions)
         if (active_sources := _active_source_map.get()) is not None:
@@ -2230,10 +2231,11 @@ def _project(
             if id(child) not in seen:
                 seen.add(id(child))
                 queue.append((child, (*path, *steps)))
-    for key, holders in observed.items():
-        if len(holders) > 1 and not all(
-            _same_observation(holders[0][3], other[3]) for other in holders[1:]
-        ):
+    for key, by_holder in observed.items():
+        if len(by_holder) < 2:
+            continue
+        holders = list(by_holder.values())
+        if not all(_same_observation(holders[0][3], other[3]) for other in holders[1:]):
             _report_refusal(_shared_key_message(key, holders, reached), downgradable=True)
     return reads
 
@@ -2345,8 +2347,6 @@ class _SharedKeyAdvice(enum.Enum):
     RENAME = "rename the objects defined under one name, so that each has a name of its own"
     OWN_DEFINITION = "give each object a definition of its own"
     CLASS_STATEMENT = "give each class a class statement under a name of its own"
-
-    __hash__ = object.__hash__
 
 
 def _shared_key_message(
@@ -8361,6 +8361,20 @@ def _scan_user_submodules(
             _scan_user_submodules(f"{chain}.{attribute}", submodule, func, entries)
 
 
+def _ast_cache_name(func: Callable[..., Any]) -> str:
+    """The name the persistent AST-hash cache keys `func` by beside its file and the file's
+    digest: its qualified name (`_get_qualname_for_cache`) and its definition's first line, for a
+    function and a class alike, so two definitions of one qualified name in one file keep their
+    own hashes. Objects one definition makes share a hash, as their code is the same."""
+    name = _get_qualname_for_cache(func)
+    if isinstance(func, type):
+        line = _class_namespace(func).get("__firstlineno__")
+    else:
+        code = getattr(func, "__code__", None)
+        line = code.co_firstlineno if isinstance(code, types.CodeType) else None
+    return name if line is None else f"{name}@{line}"
+
+
 def _get_qualname_for_cache(func: Callable[..., Any]) -> str:
     """Get qualname, disambiguated for lambdas.
 
@@ -8459,7 +8473,7 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
     """Hash function AST (ignores whitespace, comments, docstrings).
 
     Uses persistent cache in StateDB when available, keyed by
-    (file_path, source content digest, qualname, py_version, schema_version)
+    (file_path, source content digest, qualname and first line, py_version, schema_version)
     for automatic invalidation on file changes or Python upgrades.
 
     Python code shown to have no source file of its own (`exec`, `eval`) is hashed by its code
@@ -8521,7 +8535,7 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
         if not _should_skip_persistent_cache(func):
             source_info = _get_func_source_info(func, observation=observation)
             if source_info is not None:
-                qualname = _get_qualname_for_cache(func)
+                qualname = _ast_cache_name(func)
                 db = _get_state_db()
                 if db is not None:
                     rel_path, digest = source_info
