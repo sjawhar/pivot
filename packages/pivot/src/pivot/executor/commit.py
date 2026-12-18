@@ -29,7 +29,7 @@ from pivot import (
 from pivot import fingerprint as fingerprint_mod
 from pivot import state_dir as state_dir_mod
 from pivot.executor import settle
-from pivot.storage import cache, listing, lock, naming, stage_files
+from pivot.storage import artifact_lock, cache, listing, lock, naming, stage_files
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import ArtifactTag, DeferredWrites, HashInfo, LockData
@@ -596,15 +596,16 @@ def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
     """The stage the commit records, through its step (``decision_inputs.Step``), opened as the
     run's settle opens it (``settle.open_step``), its state directory made by its database's open
     (``open_db``): the reason it refuses it, for a failed stage; or None for a stage it leaves as
-    it is.
+    it is. Params that do not validate refuse it first, as they do in the run.
 
-    A commit of the stale stages (``stale_only``) takes each refusal from the decision
-    (``skip.decide``'s cannot_run, a restart proof and an output link it cannot read included),
-    and leaves a stage the decision skips or restores, unless a ``--no-commit`` run's record is
-    left for it, which only the outputs' hashes can settle. A commit of named stages asks no
-    decision: it refuses only what it cannot record (params that do not validate, a missing or
-    unreadable dependency). ``fingerprinting``, where given, is held around the stage's
-    fingerprint alone (``commit_stages``)."""
+    A commit of the stale stages (``stale_only``) fails a stage where the run would take its
+    artifact locks and could not (``settle.StepWrites.lock``, foreseen: it takes none), takes
+    each refusal from the decision (``skip.decide``'s cannot_run, a restart proof and an output
+    link it cannot read included), and leaves a stage the decision skips or restores, unless a
+    ``--no-commit`` run's record is left for it, which only the outputs' hashes can settle. A
+    commit of named stages asks no decision: it refuses only what it cannot record (params that
+    do not validate, a missing or unreadable dependency). ``fingerprinting``, where given, is
+    held around the stage's fingerprint alone (``commit_stages``)."""
     opened = settle.open_step(
         step,
         None,
@@ -618,6 +619,9 @@ def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
         ),
         None,
     )
+    params = opened.params
+    if isinstance(params, skip.Decision):
+        return params.reason
     stage_db = open_db(step.state_dir)
     hashed_dirs = dict[str, listing.HashedDirectory]()
     dep_hashes, missing, unreadable, _ = stage_files.hash_dependencies(
@@ -625,8 +629,15 @@ def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
     )
     run_record = stage_db.get_no_commit_record(step.name)
     if stale_only:
+        stage = opened.prepared.stage
+        settle.StepWrites(None).lock(
+            step.state_dir,
+            artifact_lock.expand_lock_requests(
+                stage.deps, stage.outs, step.project_root, outs_mode=artifact_lock.LockMode.READ
+            ),
+        )
         decided = step.decide(
-            opened.prepared.stage,
+            stage,
             functools.partial(open_db, step.state_dir),
             known={types.identity_from_key(key): info for key, info in dep_hashes.items()},
         )
@@ -643,9 +654,6 @@ def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
             return None
     else:
         stage_lock, previous_lock = step.read_lock()
-    params = opened.params
-    if isinstance(params, skip.Decision):
-        return params.reason
     if missing:
         return skip.missing_deps_reason(missing)
     if unreadable:

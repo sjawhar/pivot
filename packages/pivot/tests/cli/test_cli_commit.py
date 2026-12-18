@@ -20,7 +20,7 @@ from conftest import isolated_pivot_dir
 from pivot import api, cli, compose, discovery, executor, run_history, types
 from pivot.engine import agent_rpc
 from pivot.engine import engine as engine_mod
-from pivot.storage import cache, lock, state
+from pivot.storage import artifact_lock, cache, lock, state
 from pivot.storage import store as store_mod
 from tests import helpers
 
@@ -1842,6 +1842,75 @@ def test_bare_commit_fails_a_stage_stage_decisions_names_cannot_run(
         assert _helper_grow_lock(root).read_bytes() == lock_before
         with state.StateDB(root / ".pivot", readonly=True) as db:
             assert (db.get_no_commit_record("p/grow") is not None) == no_commit_record
+
+
+def _helper_locks_a_file(root: pathlib.Path) -> None:
+    """A regular file stands where the state directory's artifact-lock directory goes."""
+    locks = root / ".pivot" / "locks"
+    shutil.rmtree(locks, ignore_errors=True)
+    locks.write_text("")
+
+
+def _helper_script_output_lock_a_directory(root: pathlib.Path) -> None:
+    """A directory stands where the artifact lock file of demo/script's output goes."""
+    pipeline = discovery.discover_pipeline(root)
+    assert pipeline is not None, "the project defines a pipeline"
+    outs = pipeline.get_stage("demo/script")["outs"]
+    for request in artifact_lock.expand_lock_requests({}, outs, root):
+        artifact_lock.lock_path(root / ".pivot" / "locks", request["key"]).mkdir(parents=True)
+
+
+@pytest.mark.parametrize(
+    ("make", "reported"),
+    [
+        pytest.param(
+            _helper_locks_a_file,
+            {"Failed": ["demo/script", "demo/note"]},
+            id="lock_directory_a_file",
+        ),
+        pytest.param(
+            _helper_script_output_lock_a_directory,
+            {"Committed": ["demo/note"], "Failed": ["demo/script"]},
+            id="lock_file_a_directory",
+        ),
+    ],
+)
+def test_bare_commit_fails_a_stage_whose_artifact_locks_cannot_be_taken(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    make: Callable[[pathlib.Path], None],
+    reported: dict[str, list[str]],
+) -> None:
+    """Both stages committed, then demo/note's params changed, so a bare commit takes it again,
+    and ``make`` leaves the artifact locks of demo/script, or of both stages, impossible to take:
+    a run fails each such stage where it takes them, before its decision, and `stage_decisions`
+    names it cannot_run with that error, demo/script though its lock is current. A bare
+    `pivot commit` fails each with that same reason, commits the others, exits 1 and leaves
+    demo/script's lock as it was."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_suffixed_outputs(root)
+        first = runner.invoke(cli.cli, ["commit"])
+        assert first.exit_code == 0, first.output
+        (root / "params.yaml").write_text("demo/note:\n  suffix: '!'\n")
+        script_lock = _helper_lock_bytes(root, "script")
+        make(root)
+        pipeline = discovery.discover_pipeline(root)
+        assert pipeline is not None, "the project defines a pipeline"
+        decided = {row["stage"]: row for row in api.stage_decisions(pipeline)}
+
+        result = runner.invoke(cli.cli, ["commit"])
+
+        failed = reported["Failed"]
+        assert {name: decided[name]["outcome"] for name in failed} == dict.fromkeys(
+            failed, "cannot_run"
+        ), decided
+        assert result.exit_code == 1, result.output
+        assert _helper_reported(result.output) == reported, result.output
+        flat = " ".join(result.output.split())
+        for name in failed:
+            line = f"Stage '{name}': {' '.join(decided[name]['reason'].split())}"
+            assert line in flat, result.output
+        assert _helper_lock_bytes(root, "script") == script_lock
 
 
 def test_named_commit_still_commits_a_stage_whose_lock_an_older_pivot_rewrote(
