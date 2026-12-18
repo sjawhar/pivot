@@ -2433,20 +2433,27 @@ def _shared_key_fix(
     # An entry's text is a name and an item, so names that differ nest and the shortest is the one
     # the others lie under: its own objects made them. One name's owners lie strictly above it.
     shared = min(sorted(names), key=len).split(".")
-    owner_keys, owners = _shared_key_owners(shared if len(names) > 1 else shared[:-1], reached)
+    owner_keys, owners = _shared_key_owners(
+        shared if len(names) > 1 else shared[:-1], holders, reached
+    )
     if owners:
-        advice = _definitions_advice(owners)
+        objects = [owner for owner, _ in owners]
+        advice = (
+            _SharedKeyAdvice.WRAPPER
+            if _wraps_through_a_cell(owners)
+            else _definitions_advice(objects)
+        )
         return advice, display.compose(
             "They belong to {count} objects under the {noun} {key}, {where}.\n",
-            count=len(owners),
+            count=len(objects),
             noun="key" if len(owner_keys) == 1 else "keys",
             key=_quoted(owner_keys),
-            where=_owners_text(owners, advice),
+            where=_owners_text(objects, advice),
         )
     if len(names) > 1:
         # Writes built from keys of different names with no owner meet only in the entry's text.
         return _SharedKeyAdvice.RENAME, ""
-    if _wraps_through_a_cell(holders):
+    if _wraps_through_a_cell([(held.holder, held.node) for held in holders]):
         return _SharedKeyAdvice.WRAPPER, ""
     objects = [held.holder for held in holders]
     advice = _definitions_advice(objects)
@@ -2466,11 +2473,13 @@ def _node_key(node: _Node) -> str:
     return prefix + node.key.partition("@")[0]
 
 
-def _shared_key_owners(parts: list[str], reached: list[_Node]) -> tuple[list[str], list[Any]]:
-    """The keys and the distinct classes or functions of the outermost name that `parts` begins
-    with, up to all of `parts`, that two or more reached objects share: what made the objects
-    whose writes differ (`_shared_key_message`), so what decides the fix. Empty where no such name
-    is shared."""
+def _shared_key_owners(
+    parts: list[str], holders: list[_Held], reached: list[_Node]
+) -> tuple[list[str], list[tuple[Any, _Node]]]:
+    """The keys and the distinct classes or functions, each with its node, of the outermost name
+    that `parts` begins with, up to all of `parts`, under which two or more reached objects hold
+    the writes of `holders` (`_shared_key_message`): what made those writes differ, so what
+    decides the fix. Empty where no such name is shared."""
     for end in range(1, len(parts) + 1):
         owner_key = ".".join(parts[:end])
         nodes = [
@@ -2479,10 +2488,46 @@ def _shared_key_owners(parts: list[str], reached: list[_Node]) -> tuple[list[str
             if node.kind in (_NodeKind.CLASS, _NodeKind.FUNCTION)
             and node.key.partition("@")[0] == owner_key
         ]
-        owners = {id(_holder_of(node.obj)): _holder_of(node.obj) for node in nodes}
+        holding = [node for node in nodes if _holds_a_write(node, nodes, holders, reached)]
+        owners = dict[int, tuple[Any, _Node]]()
+        for node in holding:
+            owners.setdefault(id(_holder_of(node.obj)), (_holder_of(node.obj), node))
         if len(owners) > 1:
-            return sorted({_node_key(node) for node in nodes}), list(owners.values())
+            return sorted({_node_key(node) for node in holding}), list(owners.values())
     return [], []
+
+
+def _holds_a_write(
+    owner: _Node, peers: list[_Node], holders: list[_Held], reached: list[_Node]
+) -> bool:
+    """Whether the object of a write of `holders` is `owner`'s or lies under it: reached by an
+    edge whose node's key extends its key, never through another of `peers` (the nodes of its
+    key), from a node under it or along a path through one, as `g:X/ca:OP` lies under the node
+    `g:X` reaches. Two definitions of one name hold the objects made under each, so renaming one
+    parts them; objects that one definition made all lie under that one."""
+    key = owner.key.partition("@")[0]
+    others = {id(peer) for peer in peers if peer is not owner}
+    inside = {id(owner): owner}
+    grown = True
+    while grown:
+        grown = False
+        for node in reached:
+            through = [steps for steps, child in node.children if id(child) in inside]
+            for steps, child in node.children:
+                below = child.key.partition("@")[0]
+                if (
+                    id(child) in inside
+                    or id(child) in others
+                    or not (below == key or below.startswith(f"{key}."))
+                ):
+                    continue
+                if id(node) in inside or any(
+                    len(step) < len(steps) and steps[: len(step)] == step for step in through
+                ):
+                    inside[id(child)] = child
+                    grown = True
+    objects = {id(_holder_of(node.obj)) for node in inside.values()}
+    return any(id(held.holder) in objects for held in holders)
 
 
 def _object_kind(obj: Any) -> str:
@@ -2522,23 +2567,23 @@ def _owners_text(owners: list[Any], advice: _SharedKeyAdvice) -> str:
     return f"defined at {', '.join(_definition_place(owner) for _, owner in sites)}"
 
 
-def _wraps_through_a_cell(holders: list[_Held]) -> bool:
-    """Whether one object's node reaches another object through a closure cell, itself or as the
-    function an `lru_cache` wrapper in the cell wraps, by the edges the walk recorded: a wrapper
-    made without `functools.wraps` holds what it wraps. A module in a cell makes no node, so it is
-    wrapped by nothing."""
-    wrapped = {id(held.holder) for held in holders}
-    for held in holders:
-        if not isinstance(held.holder, types.FunctionType):
+def _wraps_through_a_cell(objects: list[tuple[Any, _Node]]) -> bool:
+    """Whether one of `objects` reaches another through a closure cell of its node, itself or as
+    the function an `lru_cache` wrapper in the cell wraps, by the edges the walk recorded: a
+    wrapper made without `functools.wraps` holds what it wraps. A module in a cell makes no node,
+    so it is wrapped by nothing."""
+    wrapped = {id(obj) for obj, _ in objects}
+    for obj, node in objects:
+        if not isinstance(obj, types.FunctionType):
             continue
-        for steps, child in held.node.children:
+        for steps, child in node.children:
             if len(steps) != 1 or not steps[0].startswith("c:"):
                 continue
             targets = [child]
             if type(child.obj) is _LRU_CACHE_TYPE:
                 targets += [below for inner, below in child.children if inner == ("wr",)]
             if any(
-                _holder_of(target.obj) is not held.holder and id(_holder_of(target.obj)) in wrapped
+                _holder_of(target.obj) is not obj and id(_holder_of(target.obj)) in wrapped
                 for target in targets
             ):
                 return True

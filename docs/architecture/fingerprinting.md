@@ -1475,18 +1475,19 @@ is named by its file, a class made without a class statement has none, and a wra
 of its own, such as an `lru_cache` wrapper, takes its function's, or none once it wraps none) and
 the path the stage reached it through. Its fix follows what made the objects share the key, the
 first rule that holds deciding: where the key lies under the key of a class or a function that
-distinct objects share, as for closures that a class defined twice holds, those owners are named and
-decide (keys of different names nest, an entry being a name and an item, so their owners lie at or
-above the shortest name); writes built from keys of different names with no owners meet only in the
-entry's text and take a rename; where one object's node has an edge through a closure cell to
-another, itself or to an `lru_cache` wrapper of it, the wrapper takes `functools.wraps`, and a module
-in a cell, which makes no node, wraps nothing; modules take a rename; classes made without a class
-statement take a class statement
-each; objects of one kind at one real source line take a definition of their own; any others, of
-different kinds or with no source line among them, take a rename. Under
-`core.unsafe_fingerprinting` the refusal is a warning and the manifest keeps the last write inside
-one node, the first reached at the join. Manifests cached under a `_CACHE_SCHEMA_VERSION` below 50
-hold no such check and are not read.
+distinct objects share, and two or more of them each hold an object whose write differs (reach it
+through edges whose keys extend their own), as for closures that a class defined twice holds, those
+owners are named and decide, the outermost such key first (keys of different names nest, an entry
+being a name and an item, so their owners lie at or above the shortest name); an outer definition
+that made none of the objects does not decide; writes built from keys of different names with no
+owners meet only in the entry's text and take a rename; where one object's node has an edge through
+a closure cell to another, itself or to an `lru_cache` wrapper of it, the wrapper takes
+`functools.wraps`, and a module in a cell, which makes no node, wraps nothing; modules take a
+rename; classes made without a class statement take a class statement each; objects of one kind at
+one real source line take a definition of their own; any others, of different kinds or with no
+source line among them, take a rename. Under `core.unsafe_fingerprinting` the refusal is a warning
+and the manifest keeps the last write inside one node, the first reached at the join. Manifests
+cached under a `_CACHE_SCHEMA_VERSION` below 50 hold no such check and are not read.
 
 ## Comparison with Other Tools
 
