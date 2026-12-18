@@ -741,8 +741,7 @@ _walk_path: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
 )
 
 # The object whose value a write records when that is not the node being expanded: the class or
-# the module a function reads an attribute of (`_process_class_reads`,
-# `_process_module_dependency`).
+# the module a function reads an attribute of.
 _value_holder: contextvars.ContextVar[Any] = contextvars.ContextVar("_value_holder", default=None)
 
 
@@ -2430,8 +2429,6 @@ def _shared_key_message(
 
 
 def _code_key(obj: Any, nodes: dict[int, _Node]) -> str:
-    """The manifest key `obj`'s code takes (`func:`, `class:`, `loader:`), as its node keys it,
-    with no hash of a class with no source."""
     if isinstance(obj, types.ModuleType):
         return f"module:{obj.__name__}"
     node = nodes.get(id(obj))
@@ -2522,8 +2519,6 @@ def _definition_site(obj: Any) -> tuple[str, int] | None:
 
 
 def _definition_place(obj: Any) -> str:
-    """`obj`'s definition as a refusal names it: `<file>:<line>`, or, for a class with no class
-    statement, that it has no source line."""
     site = _definition_site(obj)
     return "no source line" if site is None else f"{site[0]}:{site[1]}"
 

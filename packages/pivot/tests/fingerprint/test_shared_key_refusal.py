@@ -1175,8 +1175,7 @@ def test_two_modules_loaded_under_one_name_that_differ_refuse_the_stage(
 ) -> None:
     """Two modules loaded from two files under one name hold an attribute that their key's entry
     records: each module is the object that holds its value, so the stage is refused, naming
-    each module by its file, whether one function reads both, each is read by its own, or one is
-    reached through a body import."""
+    each module by its file."""
     (same_stat_project / "cfg_a.py").write_text("LR = 1\n")
     (same_stat_project / "cfg_b.py").write_text("LR = 2\n")
     # The body-import case binds `config` in sys.modules; the patch takes it out again.
