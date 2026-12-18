@@ -5,14 +5,14 @@ import re
 import sys
 import textwrap
 import types
-from typing import TYPE_CHECKING
+import typing
 
 import pytest
 from tests.fingerprint import source_races
 
 from pivot import api, exceptions, fingerprint
 
-if TYPE_CHECKING:
+if typing.TYPE_CHECKING:
     import pathlib
 
 _PIVOT_SOURCE_ISOLATION = True
@@ -667,6 +667,112 @@ _REFUSED = {
         ),
         "default:pipeline.C.x",
     ),
+    "closures-of-factory-classes-under-bound-methods": (
+        _helper_source(
+            'str(A()) + ":" + str(X.OP()) + ":" + str(Y.OP())',
+            """
+            import types
+
+            def make(value):
+                def op(self):
+                    return value
+
+                return op
+
+            def _make(value):
+                class C:
+                    OP = types.MethodType(make(value), 0)
+
+                return C
+
+            X = _make(1)
+            Y = _make(2)
+            A = types.MethodType(X.OP.__func__, 0)
+            """,
+        ),
+        "const:pipeline._make.<locals>.C.OP.value",
+    ),
+    "a-function-holding-a-module-of-its-own-name": (
+        _helper_source(
+            "str(G())",
+            """
+            import types
+
+            _M = types.ModuleType("pipeline.G")
+            _M.LR = 1
+
+            def make(m, LR):
+                def get():
+                    return LR + m.LR
+
+                return get
+
+            G = make(_M, 2)
+            """,
+        ),
+        "const:pipeline.G.LR",
+    ),
+    "row29-lru-cache-wrappers-of-no-function": (
+        _helper_source(
+            _BOTH,
+            """
+            import functools
+
+            @functools.lru_cache(maxsize=1)
+            def _helper():
+                return 1
+
+            _FIRST = _helper
+
+            @functools.lru_cache(maxsize=2)
+            def _helper():
+                return 2
+
+            del _FIRST.__wrapped__
+            del _helper.__wrapped__
+            """,
+        ),
+        "default:pipeline._helper.cache_parameters",
+    ),
+    "a-module-and-a-class-of-one-name-with-no-source": (
+        _helper_source(
+            'str(M.SCALE) + ":" + str(Cfg.SCALE)',
+            """
+            import types
+
+            M = types.ModuleType("pipeline.Cfg")
+            M.SCALE = 1
+            Cfg = type("Cfg", (), {"SCALE": 2})
+            """,
+        ),
+        "const:pipeline.Cfg.SCALE",
+    ),
+    "row23-closures-under-classes-made-by-type": (
+        _helper_source(
+            'str(A.OP()) + ":" + str(B.OP())',
+            _FACTORY_CLOSURE,
+            """
+            A = type("Cfg", (), {"OP": make(1)})
+            B = type("Cfg", (), {"OP": make(2)})
+            """,
+        ),
+        "const:pipeline.Cfg.OP.value",
+    ),
+    "row24-lru-cache-wrappers-of-one-function": (
+        _helper_source(
+            'str(f()) + ":" + str(h())',
+            """
+            import functools
+
+            def g():
+                return 1
+
+            f = functools.lru_cache(maxsize=1)(g)
+            h = functools.lru_cache(maxsize=2)(g)
+            """,
+        ),
+        "default:pipeline.g.cache_parameters",
+    ),
 }
 
 
@@ -984,6 +1090,10 @@ _WRAPS = (
     "Fix: apply functools.wraps to the wrapper, so that it takes a key of its own, or move the "
     + "value into the stage's StageParams.\n"
 )
+_CLASS_STATEMENT = (
+    "Fix: give each class a class statement under a name of its own, or move the value into the "
+    + "stage's StageParams.\n"
+)
 _NO_FIX = (
     "Making the values equal is no fix, by setting them or by binding one object to the other: a "
     + "lock or a run cache that an earlier Pivot wrote holds one object's value, so an output made "
@@ -1249,6 +1359,73 @@ _FILELESS_MODULES = (
             + _NO_FIX,
             id="a-class-decorator-without-wraps-takes-functools-wraps",
         ),
+        pytest.param(
+            "closures-of-factory-classes-under-bound-methods",
+            "2 objects under the manifest key 'func:pipeline._make.<locals>.C.OP' differ in entry "
+            + "'const:pipeline._make.<locals>.C.OP.value':\n"
+            + "- pipeline.py:6: function pipeline.make.<locals>.op, reached through global 'X' -> "
+            + "class attribute 'OP' -> closure variable 'value'\n"
+            + "- pipeline.py:6: function pipeline.make.<locals>.op, reached through global 'Y' -> "
+            + "class attribute 'OP' -> closure variable 'value'\n"
+            + _ONE_VALUE
+            + "They belong to 2 objects under the key 'class:pipeline._make.<locals>.C', which all "
+            + "claim one definition, pipeline.py:12.\n"
+            + _OWN_DEFINITION
+            + _NO_FIX,
+            id="functions-take-the-key-their-entry-is-written-under",
+        ),
+        pytest.param(
+            "a-function-holding-a-module-of-its-own-name",
+            "2 objects with the manifest keys 'func:pipeline.G' and 'module:pipeline.G' differ in "
+            + "entry 'const:pipeline.G.LR':\n"
+            + "- no source line: module pipeline.G, reached through global 'G' -> closure variable "
+            + "'m' -> module attribute 'LR'\n"
+            + "- pipeline.py:9: function pipeline.make.<locals>.get, reached through global 'G' -> "
+            + "closure variable 'LR'\n"
+            + _ONE_VALUE
+            + _RENAME
+            + _NO_FIX,
+            id="a-module-in-a-cell-is-no-wrapper-under-one-name",
+        ),
+        pytest.param(
+            "row29-lru-cache-wrappers-of-no-function",
+            "2 objects under the manifest key 'func:pipeline._helper' differ in entry "
+            + "'default:pipeline._helper.cache_parameters':\n"
+            + "- no source line: function pipeline._helper, reached through global '_FIRST'\n"
+            + "- no source line: function pipeline._helper, reached through global '_helper'\n"
+            + _ONE_VALUE
+            + _RENAME
+            + _NO_FIX,
+            id="lru-cache-wrappers-of-no-function-are-renamed",
+        ),
+        pytest.param(
+            "a-module-and-a-class-of-one-name-with-no-source",
+            "2 objects with the manifest keys 'class:pipeline.Cfg' and 'module:pipeline.Cfg' "
+            + "differ in entry 'const:pipeline.Cfg.SCALE':\n"
+            + "- no source line: class pipeline.Cfg made without a class statement, reached "
+            + "through global 'Cfg' -> class attribute 'SCALE'\n"
+            + "- no source line: module pipeline.Cfg, reached through global 'M' -> module "
+            + "attribute 'SCALE'\n"
+            + _ONE_VALUE
+            + _RENAME
+            + _NO_FIX,
+            id="objects-with-no-source-line-claim-no-definition",
+        ),
+        pytest.param(
+            "row23-closures-under-classes-made-by-type",
+            "2 objects under the manifest key 'func:pipeline.Cfg.OP' differ in entry "
+            + "'const:pipeline.Cfg.OP.value':\n"
+            + "- pipeline.py:4: function pipeline.make.<locals>.op, reached through global 'A' -> "
+            + "class attribute 'OP' -> closure variable 'value'\n"
+            + "- pipeline.py:4: function pipeline.make.<locals>.op, reached through global 'B' -> "
+            + "class attribute 'OP' -> closure variable 'value'\n"
+            + _ONE_VALUE
+            + "They belong to 2 objects under the key 'class:pipeline.Cfg', which have no source "
+            + "line.\n"
+            + _CLASS_STATEMENT
+            + _NO_FIX,
+            id="owners-made-without-a-class-statement-take-one-each",
+        ),
     ],
 )
 def test_the_refusal_names_each_object_its_reach_and_the_fix_that_fits(
@@ -1332,35 +1509,50 @@ def test_two_modules_loaded_under_one_name_that_differ_refuse_the_stage(
     )
 
 
+_LOAD_AS_CONFIG = """
+import importlib.util
+import pathlib
+
+from pivot import discovery
+
+def _load(name):
+    path = pathlib.Path(__file__).parent / name
+    loader = discovery._ProjectSourceLoader("config", str(path))
+    spec = importlib.util.spec_from_file_location("config", path, loader=loader)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+"""
+_MODULE_IN_A_CELL = (
+    (
+        "cfg_c.py",
+        "LR = 1\n\n\ndef make(m):\n    def get():\n        return LR + m.LR\n\n    return get\n",
+    ),
+    ("cfg_d.py", "LR = 2\n"),
+)
+_ONE_FILE_TWICE = (("cfg_e.py", "def get():\n    return LR + M.LR\n\n\nLR = 1\nM = None\n"),)
+
+
+def _helper_write_files(
+    root: pathlib.Path, monkeypatch: pytest.MonkeyPatch, files: tuple[tuple[str, str], ...]
+) -> None:
+    """Write `files` into the project at `root`; the patch takes out the `config` module that a
+    fixture loading modules under that name binds."""
+    for name, text in files:
+        (root / name).write_text(text)
+    monkeypatch.setitem(sys.modules, "config", types.ModuleType("config"))
+
+
 def test_a_function_that_holds_a_module_in_a_cell_is_no_wrapper(
     same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A function of one `config` module that holds another `config` module in a closure cell
-    reads `LR` from each: the two objects are refused, the error names each one's own key, and
-    the fix is a rename, since their keys name different objects that meet only in the entry."""
-    (same_stat_project / "cfg_c.py").write_text(
-        "LR = 1\n\n\ndef make(m):\n    def get():\n        return LR + m.LR\n\n    return get\n"
-    )
-    (same_stat_project / "cfg_d.py").write_text("LR = 2\n")
-    monkeypatch.setitem(sys.modules, "config", types.ModuleType("config"))
+    reads `LR` from each: both writes are built from the module's key, which the error names, and
+    the fix is a rename, since a module in a cell wraps nothing and a function and a module never
+    share one definition."""
+    _helper_write_files(same_stat_project, monkeypatch, _MODULE_IN_A_CELL)
     source = _helper_source(
-        "str(G())",
-        """
-        import importlib.util
-        import pathlib
-
-        from pivot import discovery
-
-        def _load(name):
-            path = pathlib.Path(__file__).parent / name
-            loader = discovery._ProjectSourceLoader("config", str(path))
-            spec = importlib.util.spec_from_file_location("config", path, loader=loader)
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            return module
-
-        G = _load("cfg_c.py").make(_load("cfg_d.py"))
-        """,
+        "str(G())", _LOAD_AS_CONFIG, 'G = _load("cfg_c.py").make(_load("cfg_d.py"))'
     )
 
     with pytest.raises(exceptions.PivotError) as raised:
@@ -1368,8 +1560,7 @@ def test_a_function_that_holds_a_module_in_a_cell_is_no_wrapper(
 
     assert str(raised.value) == (
         _STAGE_FAILED
-        + "2 objects with the manifest keys 'func:pipeline.G' and 'module:config' differ in entry "
-        + "'const:config.LR':\n"
+        + "2 objects under the manifest key 'module:config' differ in entry 'const:config.LR':\n"
         + "- cfg_c.py:5: function config.make.<locals>.get, reached through global 'G' -> global "
         + "'LR'\n"
         + "- cfg_d.py:1: module config, reached through global 'G' -> closure variable 'm' -> "
@@ -1380,47 +1571,34 @@ def test_a_function_that_holds_a_module_in_a_cell_is_no_wrapper(
     )
 
 
-def test_objects_of_different_keys_defined_on_one_line_are_renamed(
+_ONE_FILE_TWICE_SOURCE = _helper_source(
+    "str(G())",
+    _LOAD_AS_CONFIG,
+    """
+    A = _load("cfg_e.py")
+    B = _load("cfg_e.py")
+    B.LR = 2
+    A.M = B
+    G = A.get
+    """,
+)
+
+
+def test_a_function_and_a_module_from_one_file_under_one_name_are_renamed(
     same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A function defined on line 1 of a `config` module and another module loaded from that
-    file under the same name meet in `config.LR`'s entry under two keys: the name the entry is
-    written under joins them, so the fix is a rename, though both are defined at one place."""
-    (same_stat_project / "cfg_e.py").write_text(
-        "def get():\n    return LR + M.LR\n\n\nLR = 1\nM = None\n"
-    )
-    monkeypatch.setitem(sys.modules, "config", types.ModuleType("config"))
-    source = _helper_source(
-        "str(G())",
-        """
-        import importlib.util
-        import pathlib
-
-        from pivot import discovery
-
-        def _load(name):
-            path = pathlib.Path(__file__).parent / name
-            loader = discovery._ProjectSourceLoader("config", str(path))
-            spec = importlib.util.spec_from_file_location("config", path, loader=loader)
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            return module
-
-        A = _load("cfg_e.py")
-        B = _load("cfg_e.py")
-        B.LR = 2
-        A.M = B
-        G = A.get
-        """,
-    )
+    """A function defined on line 1 of a `config` module reads its global `LR`, and a second
+    module loaded from that file under the same name holds `LR` too: both writes are built from
+    the module's key, and the fix is a rename, though both are listed at one place, since a
+    function and a module never share one definition."""
+    _helper_write_files(same_stat_project, monkeypatch, _ONE_FILE_TWICE)
 
     with pytest.raises(exceptions.PivotError) as raised:
-        _helper_fingerprint(same_stat_project, monkeypatch, source)
+        _helper_fingerprint(same_stat_project, monkeypatch, _ONE_FILE_TWICE_SOURCE)
 
     assert str(raised.value) == (
         _STAGE_FAILED
-        + "2 objects with the manifest keys 'func:config.get' and 'module:config' differ in entry "
-        + "'const:config.LR':\n"
+        + "2 objects under the manifest key 'module:config' differ in entry 'const:config.LR':\n"
         + "- cfg_e.py:1: function config.get, reached through global 'G' -> global 'LR'\n"
         + "- cfg_e.py:1: module config, reached through global 'G' -> global 'M' -> module "
         + "attribute 'LR'\n"
@@ -1428,6 +1606,292 @@ def test_objects_of_different_keys_defined_on_one_line_are_renamed(
         + _RENAME
         + _NO_FIX
     )
+
+
+class _Case(typing.NamedTuple):
+    """A refused fixture of the refusal's case table and what its error says: the keys its header
+    names, each object's definition, the opening words of its note (None for no note) and its
+    fix; `files` are written into the project first."""
+
+    source: str
+    keys: tuple[str, ...]
+    definitions: tuple[str, ...]
+    note: str | None
+    fix: str
+    files: tuple[tuple[str, str], ...] = ()
+
+
+_OWNERS = "They belong to "
+_TWO_CLAIM_ONE = "The 2 objects claim one definition, "
+
+
+def _refused_case(
+    case: str, keys: tuple[str, ...], definitions: tuple[str, ...], note: str | None, fix: str
+) -> _Case:
+    return _Case(_REFUSED[case][0], keys, definitions, note, fix)
+
+
+_CASES = {
+    "row1-defined-twice": _refused_case(
+        "row1-defined-twice",
+        ("func:pipeline._helper",),
+        ("pipeline.py:3", "pipeline.py:8"),
+        None,
+        _RENAME,
+    ),
+    "row10-factory-class-methods": _refused_case(
+        "row10-factory-class-methods",
+        ("func:pipeline._make.<locals>.C.method",),
+        ("pipeline.py:5", "pipeline.py:5", "pipeline.py:5"),
+        _OWNERS,
+        _OWN_DEFINITION,
+    ),
+    "row11-class-defined-twice": _refused_case(
+        "row11-class-defined-twice",
+        ("class:pipeline.Config",),
+        ("pipeline.py:3", "pipeline.py:8"),
+        None,
+        _RENAME,
+    ),
+    "row11-modules-with-no-file": _refused_case(
+        "row11-modules-with-no-file",
+        ("module:config",),
+        ("no source line", "no source line"),
+        None,
+        _RENAME,
+    ),
+    "row11-modules-with-a-path-as-file": _refused_case(
+        "row11-modules-with-a-path-as-file",
+        ("module:config",),
+        ("no source line", "no source line"),
+        None,
+        _RENAME,
+    ),
+    "row16-factory-dataclass": _refused_case(
+        "row16-factory-dataclass",
+        ("class:pipeline._make.<locals>.D",),
+        ("pipeline.py:6", "pipeline.py:6"),
+        _TWO_CLAIM_ONE,
+        _OWN_DEFINITION,
+    ),
+    "row17-bound-methods-of-a-class-defined-twice": _refused_case(
+        "row17-bound-methods-of-a-class-defined-twice",
+        ("func:pipeline.Config.build",),
+        ("pipeline.py:4", "pipeline.py:11"),
+        _OWNERS,
+        _RENAME,
+    ),
+    "row17-bound-methods-of-a-function-defined-twice": _refused_case(
+        "row17-bound-methods-of-a-function-defined-twice",
+        ("func:pipeline.f",),
+        ("pipeline.py:5", "pipeline.py:10"),
+        None,
+        _RENAME,
+    ),
+    "row25-closures-held-by-a-class-defined-twice": _refused_case(
+        "row25-closures-held-by-a-class-defined-twice",
+        ("func:pipeline.Config.OP",),
+        ("pipeline.py:4", "pipeline.py:4"),
+        _OWNERS,
+        _RENAME,
+    ),
+    "row26-wrapper-without-wraps": _refused_case(
+        "row26-wrapper-without-wraps",
+        ("func:pipeline.c",),
+        ("pipeline.py:4", "pipeline.py:9"),
+        None,
+        _WRAPS,
+    ),
+    "row26-wrapper-over-an-lru-cache": _refused_case(
+        "row26-wrapper-over-an-lru-cache",
+        ("func:pipeline.c",),
+        ("pipeline.py:6", "pipeline.py:11"),
+        None,
+        _WRAPS,
+    ),
+    "row26-class-decorator-without-wraps": _refused_case(
+        "row26-class-decorator-without-wraps",
+        ("class:pipeline.C", "func:pipeline.C"),
+        ("pipeline.py:6", "pipeline.py:11"),
+        None,
+        _WRAPS,
+    ),
+    "row27-closures-held-by-a-function-defined-twice": _refused_case(
+        "row27-closures-held-by-a-function-defined-twice",
+        ("func:pipeline._helper.fn",),
+        ("pipeline.py:4", "pipeline.py:4"),
+        _OWNERS,
+        _RENAME,
+    ),
+    "row27-closures-held-by-bound-methods-of-a-function-defined-twice": _refused_case(
+        "row27-closures-held-by-bound-methods-of-a-function-defined-twice",
+        ("func:pipeline._helper.fn",),
+        ("pipeline.py:4", "pipeline.py:4"),
+        _OWNERS,
+        _RENAME,
+    ),
+    "row28-classes-made-without-a-class-statement": _refused_case(
+        "row28-classes-made-without-a-class-statement",
+        ("class:pipeline.Cfg",),
+        ("no source line", "no source line"),
+        None,
+        _CLASS_STATEMENT,
+    ),
+    "row29-lru-cache-defined-twice": _refused_case(
+        "row29-lru-cache-defined-twice",
+        ("func:pipeline._helper",),
+        ("pipeline.py:5", "pipeline.py:11"),
+        None,
+        _RENAME,
+    ),
+    "row29-lru-cache-wrappers-of-no-function": _refused_case(
+        "row29-lru-cache-wrappers-of-no-function",
+        ("func:pipeline._helper",),
+        ("no source line", "no source line"),
+        None,
+        _RENAME,
+    ),
+    "closures-of-factory-classes-beside-a-bound-method": _refused_case(
+        "closures-of-factory-classes-beside-a-bound-method",
+        ("func:pipeline._make.<locals>.C.OP",),
+        ("pipeline.py:4", "pipeline.py:4"),
+        _OWNERS,
+        _OWN_DEFINITION,
+    ),
+    "closures-of-factory-classes-under-bound-methods": _refused_case(
+        "closures-of-factory-classes-under-bound-methods",
+        ("func:pipeline._make.<locals>.C.OP",),
+        ("pipeline.py:6", "pipeline.py:6"),
+        _OWNERS,
+        _OWN_DEFINITION,
+    ),
+    "a-function-holding-a-module-of-its-own-name": _refused_case(
+        "a-function-holding-a-module-of-its-own-name",
+        ("func:pipeline.G", "module:pipeline.G"),
+        ("no source line", "pipeline.py:9"),
+        None,
+        _RENAME,
+    ),
+    "a-module-and-a-class-of-one-name-with-no-source": _refused_case(
+        "a-module-and-a-class-of-one-name-with-no-source",
+        ("class:pipeline.Cfg", "module:pipeline.Cfg"),
+        ("no source line", "no source line"),
+        None,
+        _RENAME,
+    ),
+    "a-closure-and-a-class-of-classes-defined-twice": _refused_case(
+        "a-closure-and-a-class-of-classes-defined-twice",
+        ("class:pipeline.Config.OP", "func:pipeline.Config.OP"),
+        ("pipeline.py:4", "pipeline.py:15"),
+        _OWNERS,
+        _RENAME,
+    ),
+    "row23-closures-under-classes-made-by-type": _refused_case(
+        "row23-closures-under-classes-made-by-type",
+        ("func:pipeline.Cfg.OP",),
+        ("pipeline.py:4", "pipeline.py:4"),
+        _OWNERS,
+        _CLASS_STATEMENT,
+    ),
+    "row24-lru-cache-wrappers-of-one-function": _refused_case(
+        "row24-lru-cache-wrappers-of-one-function",
+        ("func:pipeline.g",),
+        ("pipeline.py:5", "pipeline.py:5"),
+        _TWO_CLAIM_ONE,
+        _OWN_DEFINITION,
+    ),
+    "two-modules-with-files": _Case(
+        _helper_source('str(A.LR) + ":" + str(B.LR)', _MODULES),
+        ("module:config",),
+        ("cfg_a.py:1", "cfg_b.py:1"),
+        None,
+        _RENAME,
+        (("cfg_a.py", "LR = 1\n"), ("cfg_b.py", "LR = 2\n")),
+    ),
+    "a-module-in-a-cell": _Case(
+        _helper_source(
+            "str(G())", _LOAD_AS_CONFIG, 'G = _load("cfg_c.py").make(_load("cfg_d.py"))'
+        ),
+        ("module:config",),
+        ("cfg_c.py:5", "cfg_d.py:1"),
+        None,
+        _RENAME,
+        _MODULE_IN_A_CELL,
+    ),
+    "a-function-and-a-module-from-one-file": _Case(
+        _ONE_FILE_TWICE_SOURCE,
+        ("module:config",),
+        ("cfg_e.py:1", "cfg_e.py:1"),
+        None,
+        _RENAME,
+        _ONE_FILE_TWICE,
+    ),
+}
+
+
+def _helper_refusal_parts(message: str) -> tuple[tuple[str, ...], list[str], str | None, str]:
+    """The keys a shared-key refusal's header names, each object's definition, sorted, its note
+    line or None, and its fix line."""
+    head, *lines = message.removeprefix(_STAGE_FAILED).splitlines()
+    keys = tuple(re.findall(r"'([^']*)'", head.partition(" differ in entry ")[0]))
+    definitions = sorted(line[2:].partition(": ")[0] for line in lines if line.startswith("- "))
+    note = next((line for line in lines if line.startswith((_OWNERS, "The "))), None)
+    fix = next(line for line in lines if line.startswith("Fix: "))
+    return keys, definitions, note, f"{fix}\n"
+
+
+def _helper_reach_order_free(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Build each shared-key refusal a second time, from its objects and the reached nodes in
+    reverse order, and fail unless both texts are equal."""
+    build = fingerprint._shared_key_message
+
+    def built(entry: str, holders: list[typing.Any], reached: list[typing.Any]) -> str:
+        text = build(entry, holders, reached)
+        assert build(entry, holders[::-1], reached[::-1]) == text
+        return text
+
+    monkeypatch.setattr(fingerprint, "_shared_key_message", built)
+
+
+@pytest.mark.parametrize("case", _CASES.values(), ids=_CASES.keys())
+def test_each_case_of_the_refusal_names_its_keys_definitions_and_fix(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, case: _Case
+) -> None:
+    """Each row of the case table: the header names only the keys its entry is written under,
+    each object is listed at its definition, the note and the fix are the row's, and the text is
+    the same whatever order the walk reached the objects in."""
+    _helper_write_files(same_stat_project, monkeypatch, case.files)
+    _helper_reach_order_free(monkeypatch)
+
+    with pytest.raises(exceptions.PivotError) as raised:
+        _helper_fingerprint(same_stat_project, monkeypatch, case.source)
+
+    keys, definitions, note, fix = _helper_refusal_parts(str(raised.value))
+    assert keys == case.keys, raised.value
+    assert definitions == sorted(case.definitions), raised.value
+    if case.note is None:
+        assert note is None, raised.value
+    else:
+        assert note is not None and note.startswith(case.note), raised.value
+    assert fix == case.fix, raised.value
+
+
+@pytest.mark.parametrize("case", _CASES.values(), ids=_CASES.keys())
+def test_each_case_of_the_refusal_is_a_warning_under_unsafe_fingerprinting(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    case: _Case,
+) -> None:
+    """Building each row's error raises nothing of its own, so `core.unsafe_fingerprinting`
+    turns the refusal into a warning and the stage is fingerprinted."""
+    _helper_write_files(same_stat_project, monkeypatch, case.files)
+    monkeypatch.setenv("PIVOT_UNSAFE_FINGERPRINTING", "1")
+
+    with caplog.at_level(logging.WARNING):
+        _helper_fingerprint(same_stat_project, monkeypatch, case.source)
+
+    assert any("differ in entry" in record.getMessage() for record in caplog.records), caplog.text
 
 
 @pytest.mark.parametrize(
