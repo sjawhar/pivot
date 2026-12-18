@@ -332,12 +332,13 @@ never read
 
 - A push writes a stage's row only once the remote holds every object the row names. It asks
   the remote itself, not its local record of what the remote holds, and first sends each object
-  the remote lacks.
+  the remote lacks: from the local cache, or, for a committed directory listing the cache lacks,
+  from the listing file's bytes read into memory, storing nothing in the cache.
 - A row is written create-only (S3 `If-None-Match: *`, GCS `ifGenerationMatch=0`): the first
   writer's row stays.
 - A push that finds a row already at the key asks the remote the same way for each object that
   row names, but for the push's own objects, which it just confirmed, and sends again each one
-  the remote lacks and the local cache holds (`repaired`).
+  the remote lacks that the local cache holds, or that a committed listing gives (`repaired`).
 - A row that then still names an object the remote lacks is replaced by the push's own row,
   only while it is still the version the push read (S3 `If-Match` on its ETag, GCS
   `ifGenerationMatch` on its generation; `replaced`). A row another writer rewrites before each
@@ -448,9 +449,10 @@ To clear a broken row:
   code, params and inputs) and whose local run cache holds a row at that key.
 - A row that names an object the remote lost: run `pivot push --remote-run-cache <stage>` on a
   machine whose current lock of the stage is at that row's run key. The push first sends each
-  object that lock names that the remote lacks and the local cache holds, whether or not the
-  local run cache has a row at the key. With a local row there too, it then reads the remote's
-  row and sends again each object that row names that the remote lacks and the cache holds
+  object that lock names that the remote lacks and the local cache holds, or that a committed
+  listing gives, whether or not the local run cache has a row at the key. With a local row
+  there too, it then reads the remote's row and sends again each object that row names that
+  the remote lacks and the cache holds or a committed listing gives
   (`repaired`), and replaces a row that still names an object no one can send with its own
   (`replaced`).
 - An object whose bytes do not match its hash: delete the object from the remote and push it

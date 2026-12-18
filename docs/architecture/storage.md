@@ -247,7 +247,7 @@ user-facing rules and their limits are under [`pivot track`](../cli/index.md#piv
   built (`_checkout_restore._restore_path_locked`, `restore._replace_checked`), and at its swap
   (`ownership.swap_refusal`, passed to `cache.restore_from_cache` as `before_swap`).
 - A swap's backup cleanup (`cache._remove_backup_left`) catches only `OutputOwnershipError`, so
-  every swap check raises that error itself (`_checkout_restore._refuse_swap`).
+  every swap check raises that error itself (`ownership.refuse_swap`).
 - A stage's own `*.pvt` members: `ownership.stage_members` decides from the lock, the hash a
   restore writes, what this run writes and the `nocommit:` record, read once per command
   (`ownership.StageClaims`). A run records the members its staged outputs hold

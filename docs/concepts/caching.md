@@ -474,6 +474,11 @@ differences:
   the run's outcome for the reader can depend on which settles first; a
   prediction gives the outcome of the execution order, as it does where a
   failing stage ends a fail-fast run before a mapped stage expands.
+- A prediction asks the remote for the size of an object only a row's download
+  brings, where no listing records it; the run downloads the object and makes no
+  such request. Where that request fails (a network fault between the row read
+  and the size read), the prediction names the remote once and reads it no more,
+  while the run's download can still succeed.
 - A run that pushes as it goes (`pivot repro --push`, or `remote.push_on_repro`)
   can let a later stage's remote-row read find objects that an earlier stage's
   push uploaded, so that stage restores where it would otherwise run; a
@@ -567,11 +572,14 @@ cache or written anywhere on disk. See
 `pivot run` and `stage_decisions(single_stage=True)` never read remote rows.
 
 When a symlink points to an object an earlier row's download brings, a prediction
-uses a directory listing's recorded size, or asks the remote for the size.
-For a GCS object stored with a content encoding, that request streams the decoded
-bytes to count them. Size results are memoized. A failed size request is named
-once, keeps every row hit already found, and ends the walk's reads of that
-remote, as an unreachable remote does.
+uses a directory listing's recorded size, or asks the remote for the size; the run
+makes no size request, since it downloads the object. For a GCS object stored with
+a content encoding, that request streams the decoded bytes to count them. Where such
+a link is a `*.pvt` file an ownership check reads, the prediction reads that object's
+bytes from the remote into memory, as the run reads the file its download leaves.
+Size and byte results are memoized for the command. A failed size or byte request is
+named once, keeps every row hit already found, and ends the prediction's reads of
+that remote, as an unreachable remote does.
 
 Every run prunes history to `core.run_history_retention` runs (100 by default),
 dropping rows older than the oldest retained run. A `pivot commit` row has a new
