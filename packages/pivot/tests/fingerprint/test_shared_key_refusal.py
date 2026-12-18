@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import pytest
 from tests.fingerprint import source_races
 
-from pivot import api, exceptions
+from pivot import api, exceptions, fingerprint
 
 if TYPE_CHECKING:
     import pathlib
@@ -449,6 +449,49 @@ _REFUSED = {
         _helper_source(_BOTH, _helper_defined_twice("(1,)", "(True,)")),
         _DEFAULT_X,
     ),
+    "row17-library-callables": (
+        _helper_source(
+            _BOTH,
+            """
+            import math
+
+            def _helper(fn=math.floor):
+                return fn(1.5)
+
+            _FIRST = _helper
+
+            def _helper(fn=math.ceil):
+                return fn(1.5)
+            """,
+        ),
+        "ext:pipeline._helper.fn",
+    ),
+    "row17-changed-literal-defaults": (
+        _helper_source(
+            _BOTH,
+            _helper_defined_twice("[1]", "[1]"),
+            "_FIRST.__defaults__[0].append(2)\n_helper.__defaults__[0].append(3)",
+        ),
+        _DEFAULT_X,
+    ),
+    "row17-named-immutable-defaults": (
+        _helper_source(
+            _BOTH,
+            """
+            _A = (1,)
+            _B = (2,)
+
+            def _helper(x=_A):
+                return x
+
+            _FIRST = _helper
+
+            def _helper(x=_B):
+                return x
+            """,
+        ),
+        _DEFAULT_X,
+    ),
 }
 
 
@@ -462,7 +505,7 @@ def test_objects_under_one_key_that_differ_in_an_entry_refuse_the_stage(
 
 # Each case reaches objects under one key whose observations are equal, or that hold different
 # entries; the stage is fingerprinted, and each named entry keeps the value main records.
-_ACCEPTED = {
+_ACCEPTED: dict[str, tuple[str, dict[str, str]]] = {
     "row3-equal-defaults": (
         _helper_source(_BOTH, _helper_defined_twice("1", "1")),
         {_DEFAULT_X: "1"},
@@ -567,6 +610,8 @@ _ACCEPTED = {
                 def deco(f):
                     @functools.wraps(f)
                     def wrapper(*args, **kwargs):
+                        for _ in range(times - 1):
+                            pass
                         return f(*args, **kwargs)
 
                     return wrapper
@@ -576,6 +621,8 @@ _ACCEPTED = {
             def retry_plain(times):
                 def deco(f):
                     def wrapper(*args, **kwargs):
+                        for _ in range(times - 1):
+                            pass
                         return f(*args, **kwargs)
 
                     return wrapper
@@ -591,7 +638,7 @@ _ACCEPTED = {
                 return 2
             """,
         ),
-        {},
+        {"const:pipeline.a.<wrapper>.times": "3", "const:pipeline.b.times": "5"},
     ),
     "row20-factory-closures-in-a-partial": (
         _helper_source(
@@ -712,3 +759,209 @@ def test_unsafe_fingerprinting_warns_and_keeps_mains_manifest(
     assert any(
         re.search(_helper_refusal(entry), record.getMessage()) for record in caplog.records
     ), caplog.text
+
+
+def _helper_any_values_equal(_first: object, _other: object) -> bool:
+    """An earlier Pivot's comparison of the values under one key: it made none."""
+    return True
+
+
+def test_a_manifest_an_earlier_pivot_cached_is_walked_again_and_refused(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Row 24: a state directory an earlier Pivot wrote gives the decision an empty one gives. That
+    Pivot cached the stage's manifest under its schema with no comparison of the values under one
+    key, and the schema now differs, so the stage is walked again."""
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    route.write(_REFUSED["row1-defined-twice"][0].encode())
+    module = route.load(monkeypatch)
+    info = module.pipeline.get_stage(_STAGE)
+    with monkeypatch.context() as earlier:
+        earlier.setattr(fingerprint, "_CACHE_SCHEMA_VERSION", 49)
+        earlier.setattr(fingerprint, "_same_observation", _helper_any_values_equal)
+        api.stage_fingerprint(_STAGE, info, use_manifest_cache=True)
+        fingerprint.flush_ast_hash_cache()
+        fingerprint.flush_manifest_cache()
+        fingerprint._close_state_db()
+        assert fingerprint._try_manifest_cache_hit(_STAGE, info["func"]) is not None, (
+            "The earlier Pivot's manifest must replay under its own schema"
+        )
+    fingerprint._close_state_db()
+
+    with pytest.raises(exceptions.PivotError, match=_helper_refusal(_DEFAULT_X)):
+        api.stage_fingerprint(_STAGE, info, use_manifest_cache=True)
+
+
+_STAGE_FAILED = "Stage 'probe/result': fingerprinting failed: "
+_ONE_VALUE = (
+    "Pivot records one value under a key, so a change to another object's value could leave the "
+    + "stage cached with its old output.\n"
+)
+_RENAME = (
+    "Fix: rename the objects defined under one name, so that each has a name of its own, or move "
+    + "the value into the stage's StageParams.\n"
+)
+_OWN_DEFINITION = (
+    "Fix: give each object a definition of its own, or move the value into the stage's "
+    + "StageParams.\n"
+)
+_NO_FIX = (
+    "Making the values equal is no fix, by setting them or by binding one object to the other: a "
+    + "lock or a run cache that an earlier Pivot wrote holds one object's value, so an output made "
+    + "with the old values could come back.\n"
+    + "To suppress: set core.unsafe_fingerprinting=true or PIVOT_UNSAFE_FINGERPRINTING=1"
+)
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        pytest.param(
+            "row1-defined-twice",
+            "2 objects under the manifest key 'func:pipeline._helper' differ in entry "
+            + "'default:pipeline._helper.x':\n"
+            + "- pipeline.py:3: function pipeline._helper, reached through global '_FIRST' -> the "
+            + "default of parameter 'x'\n"
+            + "- pipeline.py:8: function pipeline._helper, reached through global '_helper' -> the "
+            + "default of parameter 'x'\n"
+            + _ONE_VALUE
+            + _RENAME
+            + _NO_FIX,
+            id="name-defined-twice",
+        ),
+        pytest.param(
+            "row16-factory-dataclass",
+            "2 objects under the manifest key 'class:pipeline._make.<locals>.D' differ in entry "
+            + "'default:pipeline._make.<locals>.D.x':\n"
+            + "- pipeline.py:6: class pipeline._make.<locals>.D, reached through global 'A' -> the "
+            + "default of field 'x'\n"
+            + "- pipeline.py:6: class pipeline._make.<locals>.D, reached through global 'B' -> the "
+            + "default of field 'x'\n"
+            + _ONE_VALUE
+            + "The 2 objects claim one definition, pipeline.py:6.\n"
+            + _OWN_DEFINITION
+            + _NO_FIX,
+            id="factory-made-class",
+        ),
+        pytest.param(
+            "row10-factory-class-methods",
+            "3 objects under the manifest key 'func:pipeline._make.<locals>.C.method' differ in "
+            + "entry 'default:pipeline._make.<locals>.C.method.x':\n"
+            + "- pipeline.py:5: function pipeline._make.<locals>.C.method, reached through global "
+            + "'A' "
+            + "-> member 'method' -> the default of parameter 'x'\n"
+            + "- pipeline.py:5: function pipeline._make.<locals>.C.method, reached through global "
+            + "'B' "
+            + "-> member 'method' -> the default of parameter 'x'\n"
+            + "- pipeline.py:5: function pipeline._make.<locals>.C.method, reached through global "
+            + "'C' "
+            + "-> member 'method' -> the default of parameter 'x'\n"
+            + _ONE_VALUE
+            + "They belong to 3 objects under the key 'class:pipeline._make.<locals>.C', which all "
+            + "claim one definition, pipeline.py:4.\n"
+            + _OWN_DEFINITION
+            + _NO_FIX,
+            id="row10-methods-of-factory-made-classes",
+        ),
+        pytest.param(
+            "row11-class-defined-twice",
+            "2 objects under the manifest key 'class:pipeline.Config' differ in entry "
+            + "'const:pipeline.Config.SCALE':\n"
+            + "- pipeline.py:3: class pipeline.Config, reached through global '_FIRST' -> class "
+            + "attribute 'SCALE'\n"
+            + "- pipeline.py:8: class pipeline.Config, reached through global 'Config' -> class "
+            + "attribute 'SCALE'\n"
+            + _ONE_VALUE
+            + _RENAME
+            + _NO_FIX,
+            id="row11-two-writes-inside-one-node",
+        ),
+        pytest.param(
+            "row25-closures-held-by-a-class-defined-twice",
+            "2 objects under the manifest key 'func:pipeline.Config.OP' differ in entry "
+            + "'const:pipeline.Config.OP.value':\n"
+            + "- pipeline.py:4: function pipeline.make.<locals>.op, reached through global "
+            + "'Config' "
+            + "-> class attribute 'OP' -> closure variable 'value'\n"
+            + "- pipeline.py:4: function pipeline.make.<locals>.op, reached through global "
+            + "'_FIRST' "
+            + "-> class attribute 'OP' -> closure variable 'value'\n"
+            + _ONE_VALUE
+            + "They belong to 2 objects under the key 'class:pipeline.Config', defined at "
+            + "pipeline.py:9, pipeline.py:14.\n"
+            + _RENAME
+            + _NO_FIX,
+            id="row25-closures-held-by-a-class-defined-twice",
+        ),
+        pytest.param(
+            "row26-wrapper-without-wraps",
+            "2 objects under the manifest key 'func:pipeline.c' differ in entry "
+            + "'default:pipeline.c.x':\n"
+            + "- pipeline.py:4: function pipeline.deco.<locals>.wrapper, reached through global "
+            + "'c' "
+            + "-> the default of parameter 'x'\n"
+            + "- pipeline.py:9: function pipeline.c, reached through global 'c' -> closure "
+            + "variable "
+            + "'f' -> the default of parameter 'x'\n"
+            + _ONE_VALUE
+            + "Fix: apply functools.wraps to the wrapper, so that it takes a key of its own, or "
+            + "move "
+            + "the value into the stage's StageParams.\n"
+            + _NO_FIX,
+            id="row26-wrapper",
+        ),
+        pytest.param(
+            "row27-closures-held-by-a-function-defined-twice",
+            "2 objects under the manifest key 'func:pipeline._helper.fn' differ in entry "
+            + "'const:pipeline._helper.fn.value':\n"
+            + "- pipeline.py:4: function pipeline.make.<locals>.op, reached through global "
+            + "'_FIRST' "
+            + "-> the default of parameter 'fn' -> closure variable 'value'\n"
+            + "- pipeline.py:4: function pipeline.make.<locals>.op, reached through global "
+            + "'_helper' "
+            + "-> the default of parameter 'fn' -> closure variable 'value'\n"
+            + _ONE_VALUE
+            + "They belong to 2 objects under the key 'func:pipeline._helper', defined at "
+            + "pipeline.py:9, pipeline.py:14.\n"
+            + _RENAME
+            + _NO_FIX,
+            id="row27-closures-held-by-a-function-defined-twice",
+        ),
+        pytest.param(
+            "row28-classes-made-without-a-class-statement",
+            "2 objects under the manifest key 'class:pipeline.Cfg' differ in entry "
+            + "'const:pipeline.Cfg.SCALE':\n"
+            + "- no source line: class pipeline.Cfg made without a class statement, reached "
+            + "through "
+            + "global 'A' -> class attribute 'SCALE'\n"
+            + "- no source line: class pipeline.Cfg made without a class statement, reached "
+            + "through "
+            + "global 'B' -> class attribute 'SCALE'\n"
+            + _ONE_VALUE
+            + "Fix: give each class a class statement under a name of its own, or move the value "
+            + "into the stage's StageParams.\n"
+            + _NO_FIX,
+            id="row28-classes-made-without-a-class-statement",
+        ),
+        pytest.param(
+            "row29-lru-cache-defined-twice",
+            "2 objects under the manifest key 'func:pipeline._helper' differ in entry "
+            + "'default:pipeline._helper.cache_parameters':\n"
+            + "- pipeline.py:5: function pipeline._helper, reached through global '_FIRST'\n"
+            + "- pipeline.py:11: function pipeline._helper, reached through global '_helper'\n"
+            + _ONE_VALUE
+            + _RENAME
+            + _NO_FIX,
+            id="row29-lru-cache-functions-defined-twice",
+        ),
+    ],
+)
+def test_the_refusal_names_each_object_its_reach_and_the_fix_that_fits(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, case: str, expected: str
+) -> None:
+    """The error names the stage, the key and the entry, then each object by definition and
+    reach, sorted by file and line, what owns them where that decides the fix, the fix with the
+    StageParams way out, and why making the values equal is no fix. It prints no value."""
+    with pytest.raises(exceptions.PivotError) as raised:
+        _helper_fingerprint(same_stat_project, monkeypatch, _REFUSED[case][0])
+    assert str(raised.value) == _STAGE_FAILED + expected

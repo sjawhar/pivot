@@ -706,7 +706,8 @@ def test_a_stage_reaching_a_preloaded_files_function_and_other_text_with_another
 ) -> None:
     """The file's own function and one compiled from other text under its file name and first
     line take one manifest key and claim one definition. A stage that reaches both, whose
-    defaults differ, is refused, as any two objects under one key whose values differ are."""
+    defaults differ, is refused, as any two objects under one key whose values differ are; the
+    error names the one place both claim and gives the fix for objects of one definition."""
     module, original, other, _ = _record_preloaded_file_beside_other_text(
         tmp_path / "preloaded.py", monkeypatch, text, other_text, "value"
     )
@@ -716,12 +717,28 @@ def test_a_stage_reaching_a_preloaded_files_function_and_other_text_with_another
         monkeypatch,
         b"from reload_bridge import FILES, OTHER\n\n\ndef stage():\n    return FILES(), OTHER()\n",
     )
+    name = f"{module.__name__}.value"
+    place = f"{tmp_path / 'preloaded.py'}:1"
+    default = f"the default of parameter '{entry}'"
 
-    with pytest.raises(
-        exceptions.StageDefinitionError,
-        match=f"differ in entry 'default:{module.__name__}.value.{entry}'",
-    ):
-        fingerprint.get_stage_fingerprint(stage)
+    with pytest.raises(exceptions.StageDefinitionError) as raised:
+        source_races.fingerprint_stage(stage)
+
+    assert str(raised.value) == (
+        f"Stage 'reload/stage': 2 objects under the manifest key 'func:{name}' differ in entry "
+        + f"'default:{name}.{entry}':\n"
+        + f"- {place}: function {name}, reached through global 'FILES' -> {default}\n"
+        + f"- {place}: function {name}, reached through global 'OTHER' -> {default}\n"
+        + "Pivot records one value under a key, so a change to another object's value could "
+        + "leave the stage cached with its old output.\n"
+        + f"The 2 objects claim one definition, {place}.\n"
+        + "Fix: give each object a definition of its own, or move the value into the stage's "
+        + "StageParams.\n"
+        + "Making the values equal is no fix, by setting them or by binding one object to the "
+        + "other: a lock or a run cache that an earlier Pivot wrote holds one object's value, "
+        + "so an output made with the old values could come back.\n"
+        + "To suppress: set core.unsafe_fingerprinting=true or PIVOT_UNSAFE_FINGERPRINTING=1"
+    )
 
 
 @pytest.mark.parametrize(

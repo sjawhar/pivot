@@ -150,7 +150,10 @@ _PYTHON_VERSION = f"{sys.version_info.major}.{sys.version_info.minor}"
 # read as globals (`_collect_nested_code_globals`), not every name its `co_names` holds, so a cached
 # manifest that recorded the same-named global of an attribute that code reads, or of a name it
 # only assigns or deletes, misses once.
-_CACHE_SCHEMA_VERSION = 49
+# Version 50 refuses a stage whose distinct objects under one key hold different values
+# (`_project`), which a manifest cached before it replays with no refusal, so each stage is walked
+# once more.
+_CACHE_SCHEMA_VERSION = 50
 
 _SCALAR_TYPES = (bool, int, float, str, bytes, type(None))
 # The ids of those exact types: a memo compares a default of one by its value (`_expect_default`),
@@ -735,6 +738,10 @@ _walk_path: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
     "_walk_path", default=()
 )
 
+# The object whose value a write records when that is not the node being expanded: the class a
+# function reads an attribute of (`_process_class_reads`).
+_value_holder: contextvars.ContextVar[Any] = contextvars.ContextVar("_value_holder", default=None)
+
 
 class _NodeKind(enum.Enum):
     """What a node of a `_Walk` is, which decides the edges its expansion follows."""
@@ -759,6 +766,29 @@ class _Refusal:
     downgradable: bool
 
 
+class _AbsenceKind(enum.Enum):
+    """Why an object that holds an item writes no entry for it (`_write_absence`)."""
+
+    LITERAL = "literal"  # a default equal to the literal its `def` writes, carried by the absence
+    HANDLES = "handles"  # a default of artifact handles, whose paths the registry records
+    LOGGER = "logger"  # a `logging.Logger`, of which no state is read
+
+    __hash__ = object.__hash__
+
+
+@dataclasses.dataclass(frozen=True, slots=True, eq=False)
+class _Absence:
+    """An item an object holds with no entry written for it: compared under the entry's key as a
+    written value is (`_same_observation`), and never part of a manifest."""
+
+    kind: _AbsenceKind
+    literal: object = None
+
+
+# What an object holds under a value entry's key: the text it writes, or an absence.
+_Observation = str | _Absence
+
+
 @typing.final
 class _DeepInputRefusal(exceptions.StageDefinitionError):
     """A fingerprint walk exceeded Python's or pydantic's nesting limit.
@@ -774,7 +804,9 @@ class _Node:
     """One code object of a `_Walk` and what its own edges found. Paths are relative to the node:
     `reads` holds each read's path, the object it reads from and its step (its token is taken only
     when a projection records reads), `children` each edge to another node, `refusals` what its
-    edges refused, and `sources` the source files of the code its edges hashed."""
+    edges refused, `sources` the source files of the code its edges hashed, and `observations`
+    each write of a value entry's key: the object that holds the value, the path of the write and
+    what the object holds there (`_write_value`, `_write_absence`)."""
 
     obj: Any  # held, so its id is not reused while the walk lives
     kind: _NodeKind
@@ -789,6 +821,9 @@ class _Node:
     refusals: list[_Refusal] = dataclasses.field(default_factory=list[_Refusal])
     sources: dict[str, str] = dataclasses.field(default_factory=dict[str, str])
     contributions: CodeContributions = dataclasses.field(default_factory=dict)
+    observations: dict[str, list[tuple[Any, tuple[str, ...], _Observation]]] = dataclasses.field(
+        default_factory=dict[str, list[tuple[Any, tuple[str, ...], _Observation]]]
+    )
 
 
 @typing.final
@@ -1070,16 +1105,21 @@ def _cell_value(cell: types.CellType) -> Any:
 
 def _project_file(func: Callable[..., Any]) -> str | None:
     """Return the file defining `func`, relative to the project root when it is inside it."""
-    from pivot import project
-
     code = getattr(func, "__code__", None)
     if not isinstance(code, types.CodeType):
         return None
+    return _project_relative(code.co_filename)
+
+
+def _project_relative(filename: str) -> str:
+    """Return `filename` relative to the project root when it is inside it, else unchanged."""
+    from pivot import project
+
     try:
         root: pathlib.Path | None = project.get_project_root()
     except exceptions.ProjectNotInitializedError:
         root = None
-    return _portable_path(code.co_filename, root)
+    return _portable_path(filename, root)
 
 
 @functools.lru_cache(maxsize=4096)
@@ -1449,7 +1489,7 @@ def _default_token(owner: Callable[..., Any], parameter: str, value: Any) -> str
     gives it (`_classify_default`), which records what a memo checks the default against: a
     default the walk records by its form is named by that form, so a cache hit tells a literal
     default that changed from its unchanged literal and from its other changes."""
-    kind, _ = _classify_default(
+    kind, _, _ = _classify_default(
         owner, parameter, value, functools.partial(_default_expressions, owner), record=True
     )
     if kind is _DefaultKind.HANDLES:
@@ -2111,6 +2151,7 @@ def _expand(node: _Node, walk: _Walk) -> None:
     sources_token = _active_source_map.set(None if outer_sources is None else node.sources)
     expanding_token = _expanding.set((node, walk))
     path_token = _walk_path.set(())
+    holder_token = _value_holder.set(None)
     try:
         if node.kind is _NodeKind.FUNCTION or (
             node.kind is _NodeKind.CLASS and not _has_no_source(node.obj)
@@ -2126,6 +2167,7 @@ def _expand(node: _Node, walk: _Walk) -> None:
             case _NodeKind.LOADER:
                 _expand_loader(node.obj, node.key)
     finally:
+        _value_holder.reset(holder_token)
         _walk_path.reset(path_token)
         _expanding.reset(expanding_token)
         _active_source_map.reset(sources_token)
@@ -2137,13 +2179,19 @@ def _project(
     """Add to `manifest` the entries of every node `root` reaches, breadth-first, each node's
     edges taken in the order of their paths, and report each node's refusals with the path that
     first reaches it (`_with_reach`). Node keys name what each entry records, never where it is
-    reached, so the union does not depend on the order. With `recording`, return each node's
-    reads under that first path, with the token each gives now (`_read_token`)."""
+    reached, so the union does not depend on the order. Where distinct objects that the nodes
+    observe hold different values under one value entry's key, written in one node or in several,
+    refuse the stage (`_shared_key_message`): the manifest keeps one of the values, so a change to
+    another would leave the stage cached. With `recording`, return each node's reads under that
+    first path, with the token each gives now (`_read_token`)."""
     reads = list[tuple[tuple[str, ...], str]]()
     queue = collections.deque([(root, tuple[str, ...]())])
     seen = {id(root)}
+    reached = list[_Node]()
+    observed = dict[str, list[tuple[Any, tuple[str, ...], tuple[str, ...], _Observation]]]()
     while queue:
         node, path = queue.popleft()
+        reached.append(node)
         has_witness = node.kind is _NodeKind.FUNCTION or (
             node.kind is _NodeKind.CLASS and not _has_no_source(node.obj)
         )
@@ -2151,6 +2199,13 @@ def _project(
             _note_source(node.obj)
         for key, value in node.entries.items():
             manifest.setdefault(key, value)
+        for key, writes in node.observations.items():
+            holders = observed.get(key)
+            if holders is None:
+                holders = observed[key] = []
+            for holder, steps, observation in writes:
+                if all(other is not holder for other, _, _, _ in holders):
+                    holders.append((holder, path, steps, observation))
         if (evidence := _active_evidence.get()) is not None:
             _merge_contributions(evidence.contributions, node.contributions)
         if (active_sources := _active_source_map.get()) is not None:
@@ -2175,6 +2230,11 @@ def _project(
             if id(child) not in seen:
                 seen.add(id(child))
                 queue.append((child, (*path, *steps)))
+    for key, holders in observed.items():
+        if len(holders) > 1 and not all(
+            _same_observation(holders[0][3], other[3]) for other in holders[1:]
+        ):
+            _report_refusal(_shared_key_message(key, holders, reached), downgradable=True)
     return reads
 
 
@@ -2242,12 +2302,7 @@ def _with_reach(message: str, paths: list[tuple[str, ...]]) -> str:
     for path in paths:
         if not path:
             continue
-        words = list[str]()
-        for step in path:
-            kind, _, arg = step.partition(":")
-            phrase = _STEP_WORDS.get(kind, step)
-            words.append(phrase.format(arg) if "{}" in phrase else phrase)
-        line = f"Reached through: {' -> '.join(words)}."
+        line = f"Reached through: {_reach_words(path)}."
         if line not in lines:
             lines.append(line)
     shown = lines[:_REACHES_SHOWN]
@@ -2259,6 +2314,207 @@ def _with_reach(message: str, paths: list[tuple[str, ...]]) -> str:
 def _insert_reach(message: str, reaches: str) -> str:
     head, newline, rest = message.partition("\n")
     return "\n".join([head, reaches] if reaches else [head]) + f"{newline}{rest}"
+
+
+def _reach_words(path: tuple[str, ...]) -> str:
+    """The steps of `path` in words (`_STEP_WORDS`), joined by arrows."""
+    words = list[str]()
+    for step in path:
+        kind, _, arg = step.partition(":")
+        phrase = _STEP_WORDS.get(kind, step)
+        words.append(phrase.format(arg) if "{}" in phrase else phrase)
+    return " -> ".join(words)
+
+
+def _same_observation(first: _Observation, other: _Observation) -> bool:
+    """Whether two objects hold the same under one value entry's key: equal written texts, or
+    absences of one kind; an absence of a literal compares that literal as `equals_literal` does,
+    so `{1, 9}` equals `{9, 1}` and `(1,)` does not equal `(True,)`."""
+    if isinstance(first, str) or isinstance(other, str):
+        return first == other
+    if first.kind is not other.kind:
+        return False
+    return first.kind is not _AbsenceKind.LITERAL or equals_literal(first.literal, other.literal)
+
+
+class _SharedKeyAdvice(enum.Enum):
+    """The fix a shared-key refusal gives, by what made its objects take one key
+    (`_shared_key_message`)."""
+
+    WRAPPER = "apply functools.wraps to the wrapper, so that it takes a key of its own"
+    RENAME = "rename the objects defined under one name, so that each has a name of its own"
+    OWN_DEFINITION = "give each object a definition of its own"
+    CLASS_STATEMENT = "give each class a class statement under a name of its own"
+
+    __hash__ = object.__hash__
+
+
+def _shared_key_message(
+    entry: str,
+    holders: list[tuple[Any, tuple[str, ...], tuple[str, ...], _Observation]],
+    reached: list[_Node],
+) -> str:
+    """The refusal of value entry `entry`, under which `holders` (distinct objects, each with the
+    path to the node that observed it and the steps of the write in that node) hold different
+    values: each object's definition and reach, sorted by file and line, what owns them where
+    that decides the fix, and the fix. It prints no value."""
+    nodes = {id(node.obj): node for node in reached}
+    objects = [holder for holder, _, _, _ in holders]
+    key = _code_key(objects[0], nodes)
+    owners = _shared_key_owners(key.partition(":")[2], reached)
+    rows = sorted(
+        (
+            (_definition_site(holder) or ("", 0), _reach_words((*path, *steps)), holder)
+            for holder, path, steps, _ in holders
+        ),
+        key=lambda row: row[:2],
+    )
+    lines = [
+        display.compose(
+            "- {place}: {what}, reached through {reach}",
+            place=_definition_place(holder),
+            what=_definition_kind(holder),
+            reach=reach or "the stage itself",
+        )
+        for _, reach, holder in rows
+    ]
+    if owners:
+        advice = _definitions_advice(owners)
+        note = display.compose(
+            "They belong to {count} objects under the key '{key}', {where}.\n",
+            count=len(owners),
+            key=_code_key(owners[0], nodes),
+            where=_definitions_text(owners),
+        )
+    else:
+        cells = any(
+            _holds_in_a_cell(one, other) for one in objects for other in objects if one is not other
+        )
+        advice = _SharedKeyAdvice.WRAPPER if cells else _definitions_advice(objects)
+        note = ""
+        if advice is _SharedKeyAdvice.OWN_DEFINITION:
+            note = display.compose(
+                "The {count} objects claim one definition, {place}.\n",
+                count=len(objects),
+                place=_definition_place(objects[0]),
+            )
+    return display.compose(
+        "{prefix}{count} objects under the manifest key '{key}' differ in entry '{entry}':\n"
+        + "{objects}\n"
+        + "Pivot records one value under a key, so a change to another object's value could "
+        + "leave the stage cached with its old output.\n"
+        + "{note}Fix: {advice}, or move the value into the stage's StageParams.\n"
+        + "Making the values equal is no fix, by setting them or by binding one object to the "
+        + "other: a lock or a run cache that an earlier Pivot wrote holds one object's value, "
+        + "so an output made with the old values could come back.\n{suppression}",
+        prefix=_stage_prefix(),
+        count=len(objects),
+        key=key,
+        entry=entry,
+        objects=display.join("\n", lines),
+        note=note,
+        advice=advice.value,
+        suppression=_SUPPRESSION,
+    )
+
+
+def _code_key(obj: Any, nodes: dict[int, _Node]) -> str:
+    """The manifest key `obj`'s code takes (`func:`, `class:`, `loader:`), as its node keys it,
+    with no hash of a class with no source."""
+    node = nodes.get(id(obj))
+    if node is None:
+        return _definition_ref(obj)
+    prefix = {_NodeKind.FUNCTION: "func:", _NodeKind.CLASS: "class:"}.get(node.kind, "loader:")
+    return prefix + node.key.partition("@")[0]
+
+
+def _shared_key_owners(key: str, reached: list[_Node]) -> list[Any]:
+    """The distinct classes or functions that share the outermost key strictly above `key`, the
+    key of objects holding different values (`_shared_key_message`), that two or more share:
+    what made those objects, so what decides the fix. Empty where no such key is shared."""
+    parts = key.split(".")
+    for end in range(1, len(parts)):
+        owner_key = ".".join(parts[:end])
+        owners = {
+            id(node.obj): node.obj
+            for node in reached
+            if node.kind in (_NodeKind.CLASS, _NodeKind.FUNCTION)
+            and node.key.partition("@")[0] == owner_key
+        }
+        if len(owners) > 1:
+            return list(owners.values())
+    return []
+
+
+def _definitions_advice(objects: list[Any]) -> _SharedKeyAdvice:
+    """The fix for objects that take one key, by their definitions: classes with no class
+    statement, one definition, or more."""
+    if all(isinstance(obj, type) and _has_no_source(obj) for obj in objects):
+        return _SharedKeyAdvice.CLASS_STATEMENT
+    if len({_definition_site(obj) for obj in objects}) == 1:
+        return _SharedKeyAdvice.OWN_DEFINITION
+    return _SharedKeyAdvice.RENAME
+
+
+def _definitions_text(objects: list[Any]) -> str:
+    """Where `objects` are defined, for a refusal: the one definition they all claim, or each."""
+    sites = sorted({_definition_site(obj) or ("", 0): obj for obj in objects}.items())
+    places = [_definition_place(obj) for _, obj in sites]
+    if len(places) == 1:
+        return f"which all claim one definition, {places[0]}"
+    return f"defined at {', '.join(places)}"
+
+
+def _holds_in_a_cell(function: Any, other: Any) -> bool:
+    """Whether `function` holds `other` in one of its closure cells, as a wrapper holds the
+    function it wraps."""
+    if not isinstance(function, types.FunctionType):
+        return False
+    for cell in function.__closure__ or ():
+        try:
+            if cell.cell_contents is other:
+                return True
+        except ValueError:  # an empty cell
+            continue
+    return False
+
+
+def _definition_site(obj: Any) -> tuple[str, int] | None:
+    """Where `obj` is defined: its code's file, relative to the project root when inside it, and
+    first line. A wrapper with no code of its own (an `lru_cache` wrapper) is defined where the
+    function it wraps is, and an instance where its class is; a class with no class statement
+    (`_has_no_source`) has no such place, so None."""
+    if type(obj) is _LRU_CACHE_TYPE:
+        obj = obj.__wrapped__
+    if isinstance(obj, types.FunctionType):
+        code = obj.__code__
+        return _project_relative(code.co_filename), code.co_firstlineno
+    cls = obj if isinstance(obj, type) else type(obj)
+    if _has_no_source(cls):
+        return None
+    name = _class_module(cls)
+    module = sys.modules.get(name) if isinstance(name, str) else None
+    filename = getattr(module, "__file__", None)
+    line = _class_namespace(cls).get("__firstlineno__", 0)
+    return _project_relative(filename if isinstance(filename, str) else "<unknown>"), line
+
+
+def _definition_place(obj: Any) -> str:
+    """`obj`'s definition as a refusal names it: `<file>:<line>`, or, for a class with no class
+    statement, that it has no source line."""
+    site = _definition_site(obj)
+    return "no source line" if site is None else f"{site[0]}:{site[1]}"
+
+
+def _definition_kind(obj: Any) -> str:
+    """What `obj` is, for a refusal: a function or a class by module and qualified name (a class
+    with no class statement says so), else an instance of its class."""
+    if isinstance(obj, type):
+        made = " made without a class statement" if _has_no_source(obj) else ""
+        return f"class {_definition_ref(obj)}{made}"
+    if isinstance(obj, types.FunctionType) or type(obj) is _LRU_CACHE_TYPE:
+        return f"function {_definition_ref(obj)}"
+    return f"{_definition_ref(type(obj))} instance"
 
 
 def _merged_refusals(refusals: list[_Refusal]) -> list[str]:
@@ -2642,6 +2898,37 @@ def _entries() -> dict[str, str]:
     return _current_node().entries
 
 
+def _write_value(key: str, text: str, *steps: str) -> None:
+    """Write value entry `key` into the node being expanded, a second write of the key replacing
+    the first, and observe it with the object that holds the value and the path of the write, the
+    current path and `steps`, so that `_project` compares the values that distinct objects hold
+    under one key, inside one node and across nodes."""
+    node = _current_node()
+    node.entries[key] = text
+    _observe(node, key, text, steps)
+
+
+def _write_absence(key: str, absence: _Absence, *steps: str) -> None:
+    """Observe that the object being read holds the item of value entry `key` and writes nothing
+    for it: `_project` compares the absence as it compares a value, and no manifest holds it."""
+    _observe(_current_node(), key, absence, steps)
+
+
+def _observe(node: _Node, key: str, observation: _Observation, steps: tuple[str, ...]) -> None:
+    holder = _value_holder.get()
+    path = _walk_path.get()
+    record = (
+        node.obj if holder is None else holder,
+        (*path, *steps) if steps else path,
+        observation,
+    )
+    writes = node.observations.get(key)
+    if writes is None:
+        node.observations[key] = [record]
+    else:
+        writes.append(record)
+
+
 def _add_child(obj: Any, kind: _NodeKind, key: str) -> _Node:
     """The node of `obj` as `kind` (made with `key` when new), with an edge to it from the node
     being expanded at the current path."""
@@ -2780,9 +3067,10 @@ def _expand_function(func: Callable[..., Any]) -> None:
             if settings is _UNREAD:
                 _admit(_form(func, recording=True), binding, _bound_opaque_message(binding))
                 return
-            _entries()[f"default:{binding}.cache_parameters"] = xxhash.xxh64(
-                _form(settings).text.encode()
-            ).hexdigest()
+            _write_value(
+                f"default:{binding}.cache_parameters",
+                xxhash.xxh64(_form(settings).text.encode()).hexdigest(),
+            )
         if wrapped is not _UNREAD:
             _record_read(func, "wr")
             binding = f"{_current_node().key}.__wrapped__"
@@ -2790,7 +3078,7 @@ def _expand_function(func: Callable[..., Any]) -> None:
             with _walking("wr"):
                 if _is_user_class_instance(wrapped) and _mark_decision(wrapped) is None:
                     form = _form(wrapped, recording=True)
-                    _entries()[f"default:{binding}"] = xxhash.xxh64(form.text.encode()).hexdigest()
+                    _write_value(f"default:{binding}", xxhash.xxh64(form.text.encode()).hexdigest())
                     _admit(form, binding, _bound_opaque_message(binding))
                 else:
                     _process_captured_value(
@@ -2999,7 +3287,7 @@ def _process_dataclass_defaults(cls: type) -> None:
         with _walking(step):
             if field.default is not dataclasses.MISSING:
                 form = _form(field.default, recording=True)
-                _entries()[f"default:{binding_ref}"] = xxhash.xxh64(form.text.encode()).hexdigest()
+                _write_value(f"default:{binding_ref}", xxhash.xxh64(form.text.encode()).hexdigest())
                 message = _field_opaque_message(f"{_definition_ref(cls)}.{name}")
                 _admit(form, binding_ref, message)
             elif field.default_factory is not dataclasses.MISSING:
@@ -3863,7 +4151,7 @@ def _expand_loader(loader: Any, key: str) -> None:
         with _walking(f"cfg:{name}"):
             _admit(form, binding, _bound_opaque_message(binding))
     if texts:
-        _entries()[f"loader:{key}:config"] = xxhash.xxh64(",".join(texts).encode()).hexdigest()
+        _write_value(f"loader:{key}:config", xxhash.xxh64(",".join(texts).encode()).hexdigest())
 
 
 def _expand_loader_class(loader_type: type[Any], key: str) -> None:
@@ -4464,7 +4752,7 @@ def _process_instance_class_attributes(cls: type) -> None:
                 with _walking(step):
                     if _is_user_enum_member(value):
                         text = _enum_member_text(value, recording=True)
-                        _entries()[f"const:{binding_ref}"] = text
+                        _write_value(f"const:{binding_ref}", text)
                     else:
                         _process_captured_value(
                             binding_ref, binding_ref, value, body, stage_name, chain=None
@@ -4491,7 +4779,7 @@ def _process_model_config(cls: type[Any], binding_ref: str) -> None:
     _record_read(cls, "mc")
     with _walking("mc"):
         form = _form(value, recording=True)
-        _entries()[f"default:{binding_ref}"] = xxhash.xxh64(form.text.encode()).hexdigest()
+        _write_value(f"default:{binding_ref}", xxhash.xxh64(form.text.encode()).hexdigest())
         _admit(form, binding_ref, _bound_opaque_message(binding_ref))
 
 
@@ -4892,7 +5180,7 @@ def _process_captured_value(
         case _ValueKind.SCALAR:
             text = _immutable_value_text(value)
             assert text is not None
-            entries[f"const:{binding_ref}"] = text
+            _write_value(f"const:{binding_ref}", text)
         case _ValueKind.REFUSED:
             _check_non_scalar_capture(name, value, stage_name, parameter=parameter)
         case _ValueKind.CLASS_ABOVE_MARK:
@@ -4900,12 +5188,13 @@ def _process_captured_value(
         case _ValueKind.EXTERNAL:
             # A library function or class is named by where it is defined; its code is not
             # hashed, but rebinding the name to another one must change the manifest.
-            entries[f"ext:{binding_ref}"] = _library_name(value)
+            _write_value(f"ext:{binding_ref}", _library_name(value))
             module_name = getattr(value, "__module__", None)
             accepted = module_name if isinstance(module_name, str) else None
             _mark_by_name(_library_callable_module(value, accepted), entries)
         case _ValueKind.LOGGER:
-            return
+            prefix = "const" if parameter is None else "default"
+            _write_absence(f"{prefix}:{binding_ref}", _Absence(_AbsenceKind.LOGGER))
         case _ValueKind.HOOKED:
             _record_refusal(_hooked_class_message(value), downgradable=True)
 
@@ -4963,19 +5252,23 @@ def _process_class_reads(chain: str, cls: type, func: Callable[..., Any], stage_
         value = _class_attribute(cls, attribute)
         if value is _UNREAD:
             continue
-        with _walking(step):
-            if _is_user_enum_member(value):
-                text = _enum_member_text(value, recording=True)
-                _entries()[f"const:{class_ref}.{attribute}"] = text
-            else:
-                _process_captured_value(
-                    f"{class_ref}.{attribute}",
-                    f"{class_ref}.{attribute}",
-                    value,
-                    func,
-                    stage_name,
-                    chain=None,
-                )
+        holder_token = _value_holder.set(cls)
+        try:
+            with _walking(step):
+                if _is_user_enum_member(value):
+                    text = _enum_member_text(value, recording=True)
+                    _write_value(f"const:{class_ref}.{attribute}", text)
+                else:
+                    _process_captured_value(
+                        f"{class_ref}.{attribute}",
+                        f"{class_ref}.{attribute}",
+                        value,
+                        func,
+                        stage_name,
+                        chain=None,
+                    )
+        finally:
+            _value_holder.reset(holder_token)
 
 
 def _is_user_class_attribute(cls: type, attribute: str) -> bool:
@@ -5054,7 +5347,6 @@ def _process_default_values(func: Callable[..., Any]) -> None:
         return
     stage_name = _current_stage_name.get() or getattr(func, "__name__", "<unknown>")
     func_ref = _current_node().key
-    entries = _entries()
     expressions = functools.cache(functools.partial(_walk_default_expressions, func))
     for parameter, value in defaults:
         binding_ref = f"{func_ref}.{parameter}"
@@ -5062,20 +5354,30 @@ def _process_default_values(func: Callable[..., Any]) -> None:
         _record_read(func, step)
         scalar = issubclass(type(value), _SCALAR_TYPES)
         if scalar:
-            entries[f"default:{binding_ref}"] = repr(value)
-        kind, expression = _classify_default(func, parameter, value, expressions, record=True)
+            _write_value(f"default:{binding_ref}", repr(value), step)
+        kind, expression, literal = _classify_default(
+            func, parameter, value, expressions, record=True
+        )
         if kind in (_DefaultKind.FORMED, _DefaultKind.CHANGED_LITERAL):
             with _walking(step):
                 form = _form(value, recording=True)
                 if not scalar:
-                    entries[f"default:{binding_ref}"] = xxhash.xxh64(form.text.encode()).hexdigest()
+                    _write_value(
+                        f"default:{binding_ref}", xxhash.xxh64(form.text.encode()).hexdigest()
+                    )
                 _admit(form, binding_ref, _bound_opaque_message(binding_ref))
+            continue
+        if kind is _DefaultKind.LITERAL:
+            _write_absence(f"default:{binding_ref}", _Absence(_AbsenceKind.LITERAL, literal), step)
+            continue
+        if kind is _DefaultKind.HANDLES:
+            _write_absence(f"default:{binding_ref}", _Absence(_AbsenceKind.HANDLES), step)
             continue
         if kind is not _DefaultKind.OTHER:
             continue
         text = _immutable_value_text(value)
         if text is not None:
-            entries[f"default:{binding_ref}"] = text
+            _write_value(f"default:{binding_ref}", text, step)
             continue
         try:
             with gc_guard.pause_gc():
@@ -5116,7 +5418,7 @@ def _classify_default(
     expressions: Callable[[], Mapping[str, ast.expr]],
     *,
     record: bool,
-) -> tuple[_DefaultKind, ast.expr | None]:
+) -> tuple[_DefaultKind, ast.expr | None, object]:
     """The kind of the default `value` of `owner`'s `parameter`. Every kind is decided here, by
     the table `_process_default_values` states, for the walk, a cache hit's token
     (`_default_token`) and `manifest_value` alike. Only with `record` does it record what a memo
@@ -5124,7 +5426,9 @@ def _classify_default(
     to its literal, else the value. `expressions` gives the function's default expressions
     (`_default_expressions`); it is called only for a default that reaches the literal check.
     Also returns the default's expression (None where there is none or that check was not
-    reached), which the walk unparses for an `OTHER` default it treats as a captured value."""
+    reached), which the walk unparses for an `OTHER` default it treats as a captured value, and
+    what a memo checks the default against, the literal of a `LITERAL` default, which the walk
+    compares in place of its value (`_write_absence`)."""
     from pivot import compose
 
     expression: ast.expr | None = None
@@ -5146,7 +5450,7 @@ def _classify_default(
             kind = _DefaultKind.OTHER
     if record:
         _expect_default(owner, parameter, expected, literal=kind is _DefaultKind.LITERAL)
-    return kind, expression
+    return kind, expression, expected
 
 
 def _is_artifact_handles(value: object, handle_type: type) -> bool:
@@ -5229,7 +5533,7 @@ def manifest_value(key: str, obj: Any) -> str | None:
     value = defaults[name]
     if issubclass(type(value), _SCALAR_TYPES):
         return repr(value)
-    default_kind, _ = _classify_default(
+    default_kind, _, _ = _classify_default(
         owner, name, value, functools.partial(_default_expressions, owner), record=False
     )
     if default_kind in (_DefaultKind.FORMED, _DefaultKind.CHANGED_LITERAL):
@@ -5384,9 +5688,10 @@ def _process_partial_dependency(binding_ref: str, partial_obj: Any) -> None:
     if _read_step(partial_obj, "wr") is not _UNREAD:
         _add_child(partial_obj, _NodeKind.FUNCTION, f"{binding_ref}.<wrapper>")
     args_form, kwargs_form = _partial_forms(partial_obj)
-    entries = _entries()
-    entries[f"partial:{binding_ref}.args"] = xxhash.xxh64(args_form.text.encode()).hexdigest()
-    entries[f"partial:{binding_ref}.kwargs"] = xxhash.xxh64(kwargs_form.text.encode()).hexdigest()
+    _write_value(f"partial:{binding_ref}.args", xxhash.xxh64(args_form.text.encode()).hexdigest())
+    _write_value(
+        f"partial:{binding_ref}.kwargs", xxhash.xxh64(kwargs_form.text.encode()).hexdigest()
+    )
     message = _bound_opaque_message(binding_ref)
     _admit(args_form, binding_ref, message)
     _admit(kwargs_form, binding_ref, message)
@@ -5657,7 +5962,7 @@ def _process_model_schema(model: type) -> None:
         with _walking(f"fc:{index}"):
             _add_callable(field_class)
     if schema.hash is not None:
-        _entries()[f"schema:{key}"] = schema.hash
+        _write_value(f"schema:{key}", schema.hash)
     for name, form in schema.defaults:
         binding = f"{key}.{name}"
         with _walking(f"sd:{name}"):
