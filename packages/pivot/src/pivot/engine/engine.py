@@ -570,7 +570,7 @@ def _read_map_keys(
             lock_data,
             default_state_dir=default_state_dir,
             cache_dir=files_dir,
-            fetched=None,
+            published=None,
             resolved=None,
             workspace=map_run.store if map_run.no_commit else None,
         )

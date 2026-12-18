@@ -29,7 +29,14 @@ from pivot.remote import batch, keys
 from pivot.remote import config as remote_config
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
+    from collections.abc import (
+        AsyncGenerator,
+        AsyncIterator,
+        Awaitable,
+        Callable,
+        Mapping,
+        Sequence,
+    )
     from pathlib import Path
 
     from gcloud.aio.storage import Storage, StreamResponse
@@ -427,37 +434,45 @@ class GCSRemote:
 
         await self._with_retries(attempt)
 
-    async def _upload(self, client: Storage, hash_: str, local_path: Path) -> None:
-        """Upload one file in one simple upload (``uploadType=media``), at any size.
+    async def _upload(self, client: Storage, hash_: str, source: Path | bytes) -> None:
+        """Upload one object, a local file or its bytes held in memory, in one simple upload
+        (``uploadType=media``), at any size.
 
-        The upload streams the file from disk in a single POST carrying ``self._timeout``. A
-        transient failure is retried by ``_with_retries`` as a new upload that reopens the file
-        from byte 0; a 4xx other than 408 and 429 fails at once. gcloud-aio's resumable upload
-        is never used: with every failure restarting from byte 0 it resumes nothing, and its own
-        retry resends the body on the same session, which Cloud Storage refuses with a 400.
+        The upload sends a file streamed from disk, or the bytes, in a single POST carrying
+        ``self._timeout``. A transient failure is retried by ``_with_retries`` as a new upload
+        from byte 0, a file opened again; a 4xx other than 408 and 429 fails at once.
+        gcloud-aio's resumable upload is never used: with every failure restarting from byte 0
+        it resumes nothing, and its own retry resends the body on the same session, which Cloud
+        Storage refuses with a 400.
 
-        The upload counts only when the object the server returns has this key, the local
-        file's size and its MD5; any other reply is retried as a new upload, then fails.
-        gcloud-aio returns the JSON of any reply below 400, so a reply without the stored
-        object (an empty body, a short object) would otherwise count as uploaded.
+        The upload counts only when the object the server returns has this key, the source's
+        size and its MD5; any other reply is retried as a new upload, then fails. gcloud-aio
+        returns the JSON of any reply below 400, so a reply without the stored object (an empty
+        body, a short object) would otherwise count as uploaded.
         """
         key = keys.hash_to_key(self._prefix, hash_)
-        size = local_path.stat().st_size
-        md5 = await asyncio.to_thread(_md5_base64, local_path)
+        if isinstance(source, bytes):
+            size, md5, sent = len(source), _md5_base64_of(source), "the bytes sent"
+        else:
+            size = source.stat().st_size
+            md5 = await asyncio.to_thread(_md5_base64, source)
+            sent = "the local file"
 
         async def send() -> object:
-            with local_path.open("rb") as f:
+            with (
+                contextlib.nullcontext(source) if isinstance(source, bytes) else source.open("rb")
+            ) as body:
                 return await client.upload(
                     self._bucket,
                     key,
-                    f,
+                    body,
                     content_type=_OCTET_STREAM,
                     force_resumable_upload=False,
                     timeout=self._timeout,  # pyright: ignore[reportArgumentType] - gcloud-aio passes an aiohttp.ClientTimeout through
                 )
 
         try:
-            await self._upload_checked(send, key, size, md5, "the local file")
+            await self._upload_checked(send, key, size, md5, sent)
         except _UploadNotStoredError as e:
             raise exceptions.RemoteConnectionError(
                 f"Upload to {self._location(key)} did not complete: {e}"
@@ -583,17 +598,18 @@ class GCSRemote:
 
     async def upload_batch(
         self,
-        items: list[tuple[Path, str]],
+        items: Sequence[tuple[Path | bytes, str]],
         concurrency: int = batch.DEFAULT_CONCURRENCY,
         callback: Callable[[int, int, str], None] | None = None,
     ) -> list[TransferResult]:
-        """Upload multiple files in parallel; a failed file is reported, never raised.
+        """Upload many objects in parallel, each from a local file or its bytes held in memory
+        (``_upload``); a failed object is reported, never raised.
 
         Missing or unusable credentials are the exception: they raise one RemoteConnectionError
         before any transfer starts, rather than a failed result per file.
         """
         return await batch.transfer_batch(
-            [(h, p) for p, h in items],
+            [(h, source) for source, h in items],
             concurrency,
             callback,
             open_client=self._client,

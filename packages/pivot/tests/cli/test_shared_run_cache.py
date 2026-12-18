@@ -3693,9 +3693,10 @@ def _repair_member(made: _Clones, bucket: helpers.S3Bucket) -> _Existing:
 def _shared_unstored_listing(made: _Clones, bucket: helpers.S3Bucket) -> _Existing:
     """Clone A pushes p/tree with its committed listing absent from both object stores; clone A's
     index still lists it from its first push. The remote row names the same output as its local
-    row but has another writer's run id. The push stores the listing in the cache from its
-    committed file, and its object transfer asks the remote, which lacks it, and sends it again;
-    the row push then checks that row, finds every object there and keeps the row's bytes."""
+    row but has another writer's run id. The push reads the listing from its committed file and
+    sends it from memory, writing nothing into the cache: its object transfer asks the remote,
+    which lacks it, and sends it again; the row push then checks that row, finds every object
+    there and keeps the row's bytes."""
     run_keys = _run_and_push(made, bucket.remote)
     local_row = _local_row(made.a, "p/tree")
     entry = json.loads(local_row)
@@ -3763,8 +3764,8 @@ def _remote_listing(made: _Clones, bucket: helpers.S3Bucket) -> _Existing:
 
 
 def _denied_listing(made: _Clones, bucket: helpers.S3Bucket) -> _Existing:
-    """As ``_remote_listing``, and the backend refuses the listing's read (``download_batch`` for
-    the push, ``read_batch`` for its dry run, which the probe fails): the push names the refusal."""
+    """As ``_remote_listing``, and the backend refuses the listing's read (``read_batch``, for the
+    push and its dry run alike, which the probe fails): the push names the refusal."""
     return _remote_listing(made, bucket)._replace(named=(_DENIAL,))
 
 
@@ -3909,7 +3910,7 @@ def _corrupt_listing(made: _Clones, bucket: helpers.S3Bucket) -> _Existing:
         pytest.param(
             _denied_listing,
             _ROWS_ON,
-            ("download_batch", "read_batch"),
+            ("read_batch",),
             _Expected(_NO_ROW_PLAN, [rows_line("origin", failed=1)], 1, 1),
             id="denied-listing",
         ),
@@ -3951,7 +3952,8 @@ def test_push_dry_run_checks_existing_row_without_writing(
     read of whether objects exist, of a row or of a listing (without the option, of whether
     objects exist alone). The push then prints its row line, leaves the row's bytes it should
     (the existing row's, or its own where it creates or replaces the row), and sends again each
-    lost object it repairs."""
+    lost object it repairs, writing no object into the clone's cache: a listing it reads from the
+    remote or from a committed file stays in memory."""
     bucket = helpers.s3_bucket(moto_services["s3"])
     made = _clones(tmp_path, bucket.remote, _STAMPED_PAIR_PIPELINE)
     existing = arrange(made, bucket)
@@ -4010,6 +4012,7 @@ def test_push_dry_run_checks_existing_row_without_writing(
     assert _lines_starting(pushed.stdout, "Run-cache rows to ") == expected.rows, pushed.stdout
     assert _bucket_read(bucket, row) == existing.row, "the push leaves the row's bytes it should"
     assert set(_object_keys(existing.restored)) <= set(_bucket_keys(bucket, f"{_PREFIX}files/"))
+    assert _cached(clone) == set(local_before[0]), "the push writes no object into the cache"
 
 
 # =============================================================================
@@ -4198,12 +4201,13 @@ def test_row_preview_uses_another_targets_committed_listing(
     first. With the row as pushed, both keep it; with the extra file, both fail p/first on the
     listing's check against the row's record, naming the listing, exit 1 and keep the row.
     Either way p/tree's row goes: the dry run names it as a row it would push, and the push
-    creates it and sends the listing. The dry run writes nothing (the remote's objects, the
-    clone's cache, local rows and remote index are as they were), and sends only reads of
-    whether objects exist and of rows: it downloads no listing. Whether the command sends the
-    lost listing before it reaches p/first's row (``already``) or p/first's row push sends it
-    (``repaired``) depends on the targets and the order the stages are registered in, so each
-    case names its own row line; in every case the first writer's row is kept."""
+    creates it and sends the listing from memory, writing no object into the clone's cache. The
+    dry run writes nothing (the remote's objects, the clone's cache, local rows and remote index
+    are as they were), and sends only reads of whether objects exist and of rows: it downloads
+    no listing. Whether the command sends the lost listing before it reaches p/first's row
+    (``already``) or p/first's row push sends it (``repaired``) depends on the targets and the
+    order the stages are registered in, so each case names its own row line; in every case the
+    first writer's row is kept."""
     bucket = helpers.s3_bucket(moto_services["s3"])
     made = _clones(tmp_path, bucket.remote, pipeline, _TWO_DIRECTORIES_FILES)
     listed, b_keys = _listing_from_another_stage(made, bucket)
@@ -4275,6 +4279,7 @@ def test_row_preview_uses_another_targets_committed_listing(
     assert _lines_starting(pushed.stdout, "Run-cache rows to ") == expected.rows, pushed.stdout
     sent_listing = keys.hash_to_key(_PREFIX, listed)
     assert sent_listing in _bucket_keys(bucket, _PREFIX), "the push sends the listing"
+    assert _cached(made.b) == set(local_before[0]), "the push writes no object into the cache"
 
 
 # `python -c _FAILING_LISTING_LOOKUP_PROBE <log> <path> <cause> <pivot argument>...` runs

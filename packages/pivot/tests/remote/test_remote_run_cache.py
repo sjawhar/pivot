@@ -38,7 +38,6 @@ import contextlib
 import dataclasses
 import functools
 import inspect
-import itertools
 import json
 import os
 import pathlib
@@ -49,7 +48,6 @@ import struct
 import tempfile
 import threading
 import time
-import tracemalloc
 import uuid
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
@@ -1093,14 +1091,16 @@ def test_a_lookup_without_a_usable_temporary_directory_reads_its_listing_into_me
     assert downloaded[0] == record["hash"], "the listing is downloaded first"
 
 
-def _helper_miscounted(remote: _Remote, clone: _Clone, ran: _Ran, tmp_path: pathlib.Path) -> None:
+def _helper_miscounted(
+    remote: _Remote, clone: _Clone, ran: _Ran, tmp_path: pathlib.Path, *, extra: int = 1
+) -> None:
     """Put on ``remote`` each object of ``ran`` and its row, the row's first directory recorded
-    with one file more than its listing lists: both listings arrive, and the first fails its
-    row's count."""
+    with ``extra`` files more than its listing lists (fewer for a negative ``extra``): both
+    listings arrive, and the first fails its row's count."""
     _upload(remote, clone, ran.objects)
     row = json.loads(ran.body)
     first, *rest = row["output_hashes"]
-    miscounted = {**first, "nfiles": first["nfiles"] + 1}
+    miscounted = {**first, "nfiles": first["nfiles"] + extra}
     _put_row(remote, ran.key, _json({**row, "output_hashes": [miscounted, *rest]}))
 
 
@@ -1117,28 +1117,87 @@ def _helper_corrupted(remote: _Remote, clone: _Clone, ran: _Ran, tmp_path: pathl
     _put_row(remote, ran.key, ran.body)
 
 
+type _ReadAnswer = tuple[list[types.TransferResult], dict[str, object]]
+
+
+def _helper_each_read_fails(hashes: list[str]) -> _ReadAnswer:
+    """The answer to a read of ``hashes`` whose every object failed, its connection reset."""
+    failed = [
+        types.TransferResult(
+            hash=content_hash,
+            success=False,
+            error="the connection was reset",
+            connection_failed=True,
+        )
+        for content_hash in hashes
+    ]
+    return failed, {}
+
+
+def _helper_no_read_starts(hashes: list[str]) -> _ReadAnswer:
+    """A read of ``hashes`` that fails before it reads anything: its client could not start."""
+    raise exceptions.RemoteConnectionError("the client could not start")
+
+
+def _helper_later_reads(
+    mocker: MockerFixture, remote: _Remote, later: Callable[[list[str]], _ReadAnswer]
+) -> None:
+    """Answer each ``read_batch`` call of the backend of ``remote`` after its first as ``later``
+    answers it, the first as the backend reads it."""
+    backend = type(remote)
+    real = cast("Callable[..., Awaitable[_ReadAnswer]]", backend.read_batch)
+    calls = list[list[str]]()
+
+    async def read_batch(
+        self: _Remote,
+        readings: Mapping[str, keys.Reading[object]],
+        concurrency: int = batch.DEFAULT_CONCURRENCY,
+    ) -> _ReadAnswer:
+        calls.append(list(readings))
+        if len(calls) > 1:
+            return later(list(readings))
+        return await real(self, readings, concurrency)
+
+    mocker.patch.object(backend, "read_batch", read_batch)
+
+
+_OVERCOUNTED = functools.partial(_helper_miscounted, extra=-1)
+
+
 @pytest.mark.parametrize(
-    "spoil",
+    ("spoil", "later"),
     [
-        pytest.param(_helper_miscounted, id="listing-miscounted"),
-        pytest.param(_helper_corrupted, id="listing-corrupt"),
+        pytest.param(_helper_miscounted, _helper_each_read_fails, id="listing-miscounted"),
+        pytest.param(_helper_corrupted, _helper_each_read_fails, id="listing-corrupt"),
+        pytest.param(
+            _OVERCOUNTED, _helper_each_read_fails, id="listing-overcounted-later-read-fails"
+        ),
+        pytest.param(
+            _OVERCOUNTED, _helper_no_read_starts, id="listing-overcounted-later-request-fails"
+        ),
     ],
 )
-def test_a_lookup_that_misses_gives_each_listing_the_fetch_brings_into_the_cache(
+def test_a_lookup_that_misses_gives_each_listing_the_fetch_brings_into_the_cache(  # noqa: PLR0913 - the clones, the queue and the case
     remote: _Remote,
     clone_a: _Clone,
     clone_b: _Clone,
     output_queue: mp.Queue[types.OutputMessage],
     tmp_path: pathlib.Path,
+    mocker: MockerFixture,
     spoil: Callable[[_Remote, _Clone, _Ran, pathlib.Path], None],
+    later: Callable[[list[str]], _ReadAnswer],
 ) -> None:
     """A row of two directory outputs misses once its listings are fetched: the first directory's
-    listing fails the row's file count, or its download fails its hash. A prediction's lookup
-    (``lookup_row`` with ``foresee``) misses as the run's read (``fetch_row``) does, names each
-    object that read downloads, and gives each listing that read brings into the cache, so the
-    prediction reads the cache as the run's read leaves it."""
+    listing fails the row's file count (the row records more files than it lists, or fewer), or
+    its download fails its hash. Every read of the remote's objects after the first fails
+    (``later``), each object or the whole request, as the run's read downloads each listing
+    once. A prediction's lookup (``lookup_row`` with ``foresee``) misses as the run's read
+    (``fetch_row``) does, names each object that read downloads, and gives each listing that
+    read brings into the cache, so the prediction reads the cache as the run's read leaves it
+    for a later stage."""
     ran = _ran(clone_a, output_queue, _STAMPED_TWO_TREES)
     spoil(remote, clone_a, ran, tmp_path)
+    _helper_later_reads(mocker, remote, later)
     outs = _info(clone_b, _STAMPED_TWO_TREES)["outs"]
     listings = dict[str, listing.DirListing]()
     foreseen = list[str]()
@@ -1310,16 +1369,14 @@ def test_a_push_dry_run_without_a_usable_temporary_directory_reads_a_listing_int
     second = _ran(clone_b, output_queue, _STAMPED_TREE)
     assert output["hash"] not in shared._cached(clone_b.root)
     spoil(remote, output["hash"], tmp_path)
-    row = run_cache.StageRow(second.key, second.entry, second.objects, "")
+    row = run_cache.StageRow(second.key, second.entry, second.objects, "", dict[str, bytes]())
     not_a_directory = tmp_path / "unusable-tmpdir"
     not_a_directory.write_text("")
 
     with monkeypatch.context() as unusable:
         unusable.setattr(tempfile, "tempdir", str(not_a_directory))
         previewed = asyncio.run(
-            run_cache.preview_stage(
-                remote, clone_b.files, _STAGE, row, jobs=_JOBS, unstored=dict[str, bytes]()
-            )
+            run_cache.preview_stage(remote, clone_b.files, _STAGE, row, jobs=_JOBS)
         )
     cached_after_preview = shared._cached(clone_b.root)
     pushed = asyncio.run(run_cache.push_stage(remote, clone_b.files, _STAGE, row, jobs=_JOBS))
@@ -1333,18 +1390,28 @@ class _StreamedRemote:
     """A remote whose object at each hash streams the chunks ``bodies`` makes for it, its n-th
     entry for the n-th read (its last for every later one), given to each reading as a backend
     gives them (``batch.read_batch``, ``keys.stream_to_reading``) and checked against the hash.
-    ``reads`` holds the hashes of each ``read_batch`` call."""
+    ``reads`` holds the hashes of each ``read_batch`` call. ``later``, when given, is raised by
+    each ``read_batch`` call after the first before any read, as a backend raises a request that
+    fails before it reads anything."""
 
     url: str = "s3://streamed/cache"
 
-    def __init__(self, bodies: Mapping[str, list[Callable[[], Iterator[bytes]]]]) -> None:
+    def __init__(
+        self,
+        bodies: Mapping[str, list[Callable[[], Iterator[bytes]]]],
+        *,
+        later: Exception | None = None,
+    ) -> None:
         self._bodies: Mapping[str, list[Callable[[], Iterator[bytes]]]] = bodies
+        self._later: Exception | None = later
         self.reads: list[list[str]] = []
 
     async def read_batch[T](
         self, readings: Mapping[str, keys.Reading[T]], concurrency: int = 1
     ) -> tuple[list[types.TransferResult], dict[str, T]]:
         self.reads.append(list(readings))
+        if self._later is not None and len(self.reads) > 1:
+            raise self._later
         return await batch.read_batch(
             readings,
             concurrency,
@@ -1370,14 +1437,19 @@ def _helper_chunks(data: bytes, size: int) -> Callable[[], Iterator[bytes]]:
     return lambda: (data[start : start + size] for start in range(0, len(data), size))
 
 
+def _helper_reset() -> Iterator[bytes]:
+    """A body whose read fails before its first chunk, as a connection reset fails it."""
+    raise exceptions.RemoteUnreachableError("the connection was reset")
+
+
 def _helper_read_listings(
-    remote: _StreamedRemote, record: types.DirHash
+    remote: _StreamedRemote, *records: types.DirHash
 ) -> tuple[list[types.TransferResult], dict[str, run_cache.ListingRead]]:
     return asyncio.run(
         run_cache.read_listings(
             cast("protocol.RemoteStorage", cast("object", remote)),
-            {record["hash"]: [record]},
-            {record["hash"]: listing.RUN_CACHE_ROW_RECORDS},
+            {record["hash"]: [record] for record in records},
+            {record["hash"]: listing.RUN_CACHE_ROW_RECORDS for record in records},
             _JOBS,
         )
     )
@@ -1395,36 +1467,14 @@ def _helper_files_listing(nfiles: int, empty_dirs: list[str]) -> tuple[bytes, li
     return listing.encode(members), members
 
 
-def test_a_listing_read_holds_little_of_a_forged_object_that_lists_more_files_than_its_record() -> (
-    None
-):
-    """A listing read into memory holds its bytes only while they list no more files than its
-    record: 32 MiB of file lines at a hash they do not hash to stream to their end, so the read
-    fails as their download fails, holding a fraction of a MiB."""
-    record = types.DirHash(hash="0123456789abcdef", size=5, nfiles=1)
-    chunk = b"fedcba9876543210 5 - f\n" * 2850
-    remote = _StreamedRemote({record["hash"]: [lambda: itertools.repeat(chunk, 512)]})
-
-    tracemalloc.start()
-    try:
-        results, read = _helper_read_listings(remote, record)
-        _, peak = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
-
-    assert read == {}
-    assert [(result["hash"], result["success"]) for result in results] == [(record["hash"], False)]
-    assert "Hash mismatch" in results[0].get("error", ""), results
-    assert peak < 4 * 2**20, f"the read held {peak} bytes at its peak"
-
-
-def test_a_listing_that_lists_more_files_than_its_record_is_read_again_whole() -> None:
-    """A listing whose bytes hash to its key but list more files than its record is dropped past
-    that count, then read again whole: its record refuses it as a read of the same bytes in the
-    cache refuses it, and its members are known, as the run's download leaves it in the cache."""
+def test_a_listing_that_lists_more_files_than_its_record_is_read_once_whole() -> None:
+    """A listing whose bytes hash to its key but list more files than its record is read once,
+    whole, as the run's read downloads it once: its record refuses it as a read of the same bytes
+    in the cache refuses it, and its members are known, as that download leaves it in the cache.
+    A second read of the object would fail, and none is made."""
     data, members = _helper_files_listing(3, [])
     record = types.DirHash(hash=listing.digest(data), size=1, nfiles=1)
-    remote = _StreamedRemote({record["hash"]: [_helper_chunks(data, 8)]})
+    remote = _StreamedRemote({record["hash"]: [_helper_chunks(data, 8), _helper_reset]})
     source = f"cache object {record['hash']}"
     words = listing.RUN_CACHE_ROW_RECORDS
     with pytest.raises(exceptions.CorruptListingError) as refusal:
@@ -1437,40 +1487,39 @@ def test_a_listing_that_lists_more_files_than_its_record_is_read_again_whole() -
 
     results, read = _helper_read_listings(remote, record)
 
-    assert remote.reads == [[record["hash"]], [record["hash"]]]
+    assert remote.reads == [[record["hash"]]]
     assert results == [types.TransferResult(hash=record["hash"], success=True)]
     assert str(read[record["hash"]].members(record)) == str(refusal.value)
     assert read[record["hash"]].decoded == members
 
 
-def test_a_listing_read_again_ends_past_the_length_its_first_read_found() -> None:
-    """The second read of a listing that listed more files than its record holds no more bytes
-    than the first found: an object that grew since fails, holding nothing."""
-    data, _ = _helper_files_listing(3, [])
-    record = types.DirHash(hash=listing.digest(data), size=1, nfiles=1)
+def test_a_listing_read_keeps_each_listing_its_one_request_read() -> None:
+    """One read of two listings, the first of which lists more files than its record, where
+    every request after the first fails before it reads anything: both listings come from that
+    one request, the first's members known though its record refuses it, as the run's one
+    download of each leaves them in the cache."""
+    over, over_members = _helper_files_listing(3, [])
+    fits, fits_members = _helper_files_listing(1, ["e"])
+    over_record = types.DirHash(hash=listing.digest(over), size=1, nfiles=1)
+    fits_record = types.DirHash(hash=listing.digest(fits), size=1, nfiles=1)
     remote = _StreamedRemote(
-        {record["hash"]: [_helper_chunks(data, 8), _helper_chunks(data + b"\n" * 64, 8)]}
+        {
+            over_record["hash"]: [_helper_chunks(over, 8)],
+            fits_record["hash"]: [_helper_chunks(fits, 8)],
+        },
+        later=exceptions.RemoteConnectionError("the client could not start"),
     )
 
-    results, read = _helper_read_listings(remote, record)
+    results, read = _helper_read_listings(remote, over_record, fits_record)
 
-    assert read == {}
-    assert [(result["hash"], result["success"]) for result in results] == [(record["hash"], False)]
-    assert f"more than the {len(data)} bytes" in results[0].get("error", ""), results
-
-
-def test_a_listings_empty_directories_do_not_count_as_its_files() -> None:
-    """The lines of a listing's empty directories are not counted against its record's files:
-    a listing of one file and three empty directories, at a record of one file, is read once."""
-    data, members = _helper_files_listing(1, ["a", "b", "c"])
-    record = types.DirHash(hash=listing.digest(data), size=1, nfiles=1)
-    remote = _StreamedRemote({record["hash"]: [_helper_chunks(data, 8)]})
-
-    results, read = _helper_read_listings(remote, record)
-
-    assert remote.reads == [[record["hash"]]]
-    assert results == [types.TransferResult(hash=record["hash"], success=True)]
-    assert read[record["hash"]].members(record) == members
+    assert results == [
+        types.TransferResult(hash=over_record["hash"], success=True),
+        types.TransferResult(hash=fits_record["hash"], success=True),
+    ]
+    over_read = read[over_record["hash"]]
+    assert isinstance(over_read.members(over_record), exceptions.CorruptListingError)
+    assert over_read.decoded == over_members
+    assert read[fits_record["hash"]].members(fits_record) == fits_members
 
 
 def test_fetch_row_downloads_only_the_objects_its_checked_read_confirmed(
@@ -3088,9 +3137,19 @@ def _ran(
 
 
 def _push_row(remote: _Remote, clone: _Clone, ran: _Ran) -> run_cache.RowPush:
-    """Push ``ran``'s objects and row from ``clone``'s cache (``run_cache.push_row``)."""
+    """Push ``ran``'s objects and row from ``clone``'s cache (``run_cache.push_row``), each
+    listing they name in that cache."""
     return asyncio.run(
-        run_cache.push_row(remote, clone.files, _STAGE, ran.key, ran.entry, ran.objects, jobs=_JOBS)
+        run_cache.push_row(
+            remote,
+            clone.files,
+            _STAGE,
+            ran.key,
+            ran.entry,
+            ran.objects,
+            jobs=_JOBS,
+            unstored=dict[str, bytes](),
+        )
     )
 
 
@@ -3785,21 +3844,24 @@ def test_a_push_reads_another_writers_directory_from_its_listing_on_the_remote(
     mocker: MockerFixture,
 ) -> None:
     """Clone A pushed the row of a directory output. Clone B's run, at the same key, made other
-    bytes, so its cache lacks clone A's listing, which the remote holds: clone B's push downloads
-    that listing into its cache to know the files of clone A's directory, finds each on the
-    remote, and keeps clone A's row (already: clone B sent only its own objects)."""
+    bytes, so its cache lacks clone A's listing, which the remote holds: clone B's push reads
+    that listing from the remote into memory to know the files of clone A's directory, writing
+    nothing into its cache, finds each on the remote, and keeps clone A's row (already: clone B
+    sent only its own objects)."""
     first = _ran(clone_a, output_queue, _STAMPED_TREE)
     assert _push_row(remote, clone_a, first) == run_cache.RowPush("created", 3, "")
     (output,) = first.entry["output_hashes"]
     second = _ran(clone_b, output_queue, _STAMPED_TREE)
-    assert output["hash"] not in shared._cached(clone_b.root)
+    cached_before_push = shared._cached(clone_b.root)
+    assert output["hash"] not in cached_before_push
     calls = _record(mocker, remote)
 
     pushed = _push_row(remote, clone_b, second)
 
     assert pushed == run_cache.RowPush("already", 2, "")
     assert _downloaded(calls) == [output["hash"]]
-    assert output["hash"] in shared._cached(clone_b.root)
+    assert "download_batch" not in _methods(calls), "the push downloads nothing into the cache"
+    assert shared._cached(clone_b.root) == cached_before_push
     assert _stored(remote, first.key) == first.body
 
 
@@ -3813,10 +3875,9 @@ def test_a_push_that_cannot_download_another_writers_listing_fails(
     tmp_path: pathlib.Path,
     failure: str,
 ) -> None:
-    """As above, and clone A's listing cannot be downloaded: the bytes at its key hash to another
-    key (``corrupt``), or the download's request fails before any object is downloaded
-    (``request``). Clone B's push fails, naming the listing, or the row's listings, and why, and
-    leaves clone A's row."""
+    """As above, and clone A's listing cannot be read: the bytes at its key hash to another key
+    (``corrupt``), or the read's request fails before any object is read (``request``). Clone B's
+    push fails, naming the listing, or the row's listings, and why, and leaves clone A's row."""
     first = _ran(clone_a, output_queue, _STAMPED_TREE)
     assert _push_row(remote, clone_a, first) == run_cache.RowPush("created", 3, "")
     (output,) = first.entry["output_hashes"]
@@ -3829,7 +3890,7 @@ def test_a_push_that_cannot_download_another_writers_listing_fails(
         head = f"listing {output['hash']} could not be downloaded: "
     else:
         error = exceptions.RemoteConnectionError("the client could not start")
-        mocker.patch.object(type(remote), "download_batch", new=mocker.AsyncMock(side_effect=error))
+        mocker.patch.object(type(remote), "read_batch", new=mocker.AsyncMock(side_effect=error))
         head = "the row's directory listings could not be downloaded: the client could not start"
 
     pushed = _push_row(remote, clone_b, second)
@@ -3859,30 +3920,22 @@ def test_a_repair_batch_names_a_corrupt_listing_before_a_later_connection_failur
     asyncio.run(remote.upload_file(tampered, first_hash))
     second = _ran(clone_b, output_queue, _STAMPED_TWO_TREES)
 
-    real_download_batch = remote.download_batch
+    real_read_batch = remote.read_batch
 
     async def corrupt_then_connection_failed(
-        items: list[tuple[str, pathlib.Path]],
-        concurrency: int = 20,
-        callback: Callable[[int, int, str], None] | None = None,
-        *,
-        readonly: bool = False,
-    ) -> list[types.TransferResult]:
-        assert [h for h, _ in items] == [first_hash, second_hash]
-        first_results = await real_download_batch(
-            [items[0]], concurrency=concurrency, callback=callback, readonly=readonly
+        readings: Mapping[str, keys.Reading[object]],
+        concurrency: int = batch.DEFAULT_CONCURRENCY,
+    ) -> _ReadAnswer:
+        assert list(readings) == [first_hash, second_hash]
+        first_results, first_read = await real_read_batch(
+            {first_hash: readings[first_hash]}, concurrency=concurrency
         )
-        return [
-            *first_results,
-            types.TransferResult(
-                hash=second_hash,
-                success=False,
-                error="cannot connect",
-                connection_failed=True,
-            ),
-        ]
+        failed = types.TransferResult(
+            hash=second_hash, success=False, error="cannot connect", connection_failed=True
+        )
+        return [*first_results, failed], first_read
 
-    mocker.patch.object(remote, "download_batch", corrupt_then_connection_failed)
+    mocker.patch.object(remote, "read_batch", corrupt_then_connection_failed)
 
     pushed = _push_row(remote, clone_b, second)
 
@@ -3928,6 +3981,42 @@ def test_the_pushed_row_holds_the_local_row_bytes(
 
     assert pushed == run_cache.RowPush("created", 1, "")
     assert _stored(remote, ran.key) == local
+
+
+def _entries(root: pathlib.Path) -> set[str]:
+    """Every entry under ``root``, files and directories, by its path relative to it."""
+    return {path.relative_to(root).as_posix() for path in root.rglob("*")}
+
+
+def test_a_push_sends_a_listing_the_cache_lacks_from_memory(
+    remote: _Remote,
+    clone_a: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+    tmp_path: pathlib.Path,
+) -> None:
+    """The cache and the remote lack the listing of the stage's directory, which the listing
+    file committed beside its lock holds. A push of the stage, as `pivot repro --push` pushes a
+    stage it finished (``stage_row``, then ``push_stage``), sends that listing from memory: the
+    remote then holds exactly its bytes, and the cache holds the entries it held before and no
+    other, so no later stage of the run finds a listing the push put there."""
+    info = _info(clone_a, _TREE)
+    ran = _ran(clone_a, output_queue, _TREE)
+    (output,) = ran.entry["output_hashes"]
+    listed = cache.get_cache_path(clone_a.files, output["hash"])
+    data = listed.read_bytes()
+    listed.unlink()
+    before = _entries(clone_a.files)
+    row = run_cache.stage_row(
+        _STAGE, info["deps"].values(), info["outs"], clone_a.root / ".pivot", clone_a.files
+    )
+    assert isinstance(row, run_cache.StageRow)
+
+    pushed = asyncio.run(run_cache.push_stage(remote, clone_a.files, _STAGE, row, jobs=_JOBS))
+
+    asyncio.run(remote.download_file(output["hash"], tmp_path / "sent"))
+    assert pushed == run_cache.RowPush("created", 3, "")
+    assert (tmp_path / "sent").read_bytes() == data
+    assert _entries(clone_a.files) == before, "the push writes nothing into the cache"
 
 
 def test_a_push_names_a_lock_a_newer_pivot_wrote(

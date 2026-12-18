@@ -199,10 +199,10 @@ def _mapped_source_listing(
 
     A clone without the producer's committed listing fetches this object to expand the mapped
     stage before it can pull or check out the instance, so the instance's set holds it. It is
-    stored from the committed listing when the cache lacks it, so push can send it, or recorded
-    in ``unstored`` (a dry run). ``source_listings`` holds the answer for each mapped stage already
-    asked about, by its name: every instance of one mapped stage has the same answer, so the
-    producer's lock and listing are read once, not once per instance.
+    stored from the committed listing when the cache lacks it, or recorded in ``unstored`` (a
+    push, which sends it from memory, or a dry run). ``source_listings`` holds the answer for
+    each mapped stage already asked about, by its name: every instance of one mapped stage has
+    the same answer, so the producer's lock and listing are read once, not once per instance.
     """
     template = registry.template_of(stage_name, templates)
     if template is None:
@@ -289,9 +289,10 @@ def get_target_hashes(
     listing object the cache lacks raises rather than naming an object that is not there
     (``blobs.blob_hashes``); without it, such a directory names its listing object alone and is
     added to ``unlisted``. A directory listing the cache lacks is stored in it from the committed
-    listing; with ``unstored`` (a dry run) it is recorded there instead (``blobs.blob_hashes``),
-    and the committed listing is not written to the cache. Reading a lock an older pivot wrote
-    stores the listings it holds inline in the cache in a dry run too (``lock.StageLock.read``).
+    listing; with ``unstored`` (a push, which sends it from memory, or a dry run) it is recorded
+    there instead (``blobs.blob_hashes``), and the committed listing is not written to the cache.
+    Reading a lock an older pivot wrote stores the listings it holds inline in the cache in a
+    push and a dry run too (``lock.StageLock.read``).
     A ``*.pvt`` file a stage wrote as its own member resolves nothing
     (``member_skip.own_member_skip``: the stages of ``all_stages`` by the registry, any other by
     its lock or its ``--no-commit`` record in ``state_dir``).
@@ -479,7 +480,7 @@ async def compare_status(
 class _PushPlan(TypedDict):
     """What a push of a set of cache objects does, by the remote's own answer."""
 
-    upload: list[tuple[pathlib.Path, str]]  # (cache file, hash) of each object it uploads
+    upload: list[tuple[pathlib.Path | bytes, str]]  # (cache file or bytes, hash) it uploads
     on_remote: set[str]  # the objects the remote says it holds
     unavailable: list[str]  # the objects the remote lacks and the cache does not hold
     absent: set[str]  # the objects the remote says it lacks
@@ -491,11 +492,12 @@ def _push_hashes(
     targets: list[str] | None,
     all_stages: dict[str, RegistryStageInfo] | None,
     templates: Mapping[str, MapTemplate] | None,
-    unstored: blobs.Unstored | None = None,
+    unstored: dict[str, bytes],
 ) -> set[str]:
     """The objects a push of ``targets`` sends when the remote lacks them: their objects
-    (``get_target_hashes``, which records in ``unstored`` a listing it would store), or every
-    cached object when there are no targets.
+    (``get_target_hashes``, which reads into ``unstored`` each directory listing the cache lacks
+    from its committed file, by hash, and stores none), or every cached object when there are
+    no targets.
 
     Raises:
         UnknownTargetError: A target is not a stage, stage output or tracked path.
@@ -516,12 +518,17 @@ def _push_hashes(
 
 
 async def _plan_push(
-    cache_dir: pathlib.Path, hashes: set[str], remote: protocol.RemoteStorage, jobs: int
+    cache_dir: pathlib.Path,
+    hashes: set[str],
+    remote: protocol.RemoteStorage,
+    jobs: int,
+    unstored: Mapping[str, bytes],
 ) -> _PushPlan:
     """What pushing ``hashes`` does, by what the remote itself says of every one of them
     (``batch.absent``, ``jobs`` requests at once; the ``remote:`` index is never read): each one
-    it lacks is uploaded from the cache, or is unavailable when the configured and legacy caches
-    hold no regular file for it; it holds each other one.
+    it lacks is uploaded from the cache, or, for a listing of ``unstored`` (its bytes read from
+    its committed file, by hash), from memory, or is unavailable when the configured and legacy
+    caches hold no regular file for it and ``unstored`` lacks it; it holds each other one.
 
     Raises:
         RemoteError: The remote could not answer.
@@ -533,7 +540,7 @@ async def _plan_push(
 
     files_dir = cache_dir / "files"
     other_files_dir = state_dir_mod.other_cache_files_dir_for(files_dir)
-    upload = list[tuple[pathlib.Path, str]]()
+    upload = list[tuple[pathlib.Path | bytes, str]]()
     unavailable = list[str]()
     for hash_ in lacked:
         cache_path = cache.get_cache_path(files_dir, hash_)
@@ -544,6 +551,8 @@ async def _plan_push(
                 cache_path = other_path
         if cache_path.is_file():
             upload.append((cache_path, hash_))
+        elif hash_ in unstored:
+            upload.append((unstored[hash_], hash_))
         else:
             unavailable.append(hash_)
     return _PushPlan(
@@ -627,9 +636,10 @@ def _stage_row(
     state_dir: pathlib.Path,
     cache_dir: pathlib.Path,
     *,
-    unstored: blobs.Unstored | None = None,
+    unstored: dict[str, bytes],
 ) -> run_cache_mod.StageRow | run_cache_mod.RowPush | None:
-    """What a push of ``stage_name`` sends (``run_cache.stage_row``), read in its own state
+    """What a push of ``stage_name`` sends (``run_cache.stage_row``, which reads into
+    ``unstored`` each listing the cache lacks from its committed file), read in its own state
     directory (``state_dir`` unless the stage keeps its records elsewhere) and the cache at
     ``cache_dir`` (its root)."""
     stage_info = all_stages[stage_name]
@@ -649,10 +659,12 @@ def _read_stage_rows(
     state_dir: pathlib.Path,
     cache_dir: pathlib.Path,
     *,
-    unstored: blobs.Unstored | None = None,
+    unstored: dict[str, bytes],
     errors: dict[str, Exception] | None = None,
 ) -> dict[str, run_cache_mod.StageRow | run_cache_mod.RowPush]:
-    """Read every selected stage before row decisions, making its listings available to all.
+    """Read every selected stage before row decisions, making its listings available to all:
+    each listing the cache lacks that any of them names, read from its committed file into
+    ``unstored``, which every stage's row holds (``StageRow.unstored``).
 
     A preview raises immediately; a push collects discovery errors in ``errors`` to raise after
     the unaffected stages finish pushing.
@@ -671,23 +683,31 @@ def _read_stage_rows(
     return read
 
 
-async def _push_rows(
+async def _push_rows(  # noqa: PLR0913 - the stores, the targets, and the listings read so far
     cache_dir: pathlib.Path,
     state_dir: pathlib.Path,
     remote: protocol.RemoteStorage,
     targets: list[str] | None,
     all_stages: dict[str, RegistryStageInfo],
     jobs: int,
+    unstored: dict[str, bytes],
 ) -> dict[str, run_cache_mod.RowPush]:
-    """Discover all selected stages (``_read_stage_rows``), then push each one's row and objects
-    through ``run_cache.push_stage``, the stages at once as ``run_cache.push_slots`` shares
-    ``jobs`` between them; a stage whose records cannot be read fails alone. The pushes are
-    returned in ``row_stages`` order, and a discovery or push error is raised once every push
-    has ended, the first stage's in that order."""
+    """Discover all selected stages (``_read_stage_rows``, adding to ``unstored`` each listing
+    the cache lacks that one names), then push each one's row and objects through
+    ``run_cache.push_stage``, the stages at once as ``run_cache.push_slots`` shares ``jobs``
+    between them; a stage whose records cannot be read fails alone. The pushes are returned in
+    ``row_stages`` order, and a discovery or push error is raised once every push has ended,
+    the first stage's in that order."""
     stages = row_stages(targets, all_stages)
     discovery_errors = dict[str, Exception]()
     read = await asyncio.to_thread(
-        _read_stage_rows, stages, all_stages, state_dir, cache_dir, errors=discovery_errors
+        _read_stage_rows,
+        stages,
+        all_stages,
+        state_dir,
+        cache_dir,
+        unstored=unstored,
+        errors=discovery_errors,
     )
     slots = run_cache_mod.push_slots(jobs)
     limiter = asyncio.Semaphore(slots.stages)
@@ -713,7 +733,7 @@ async def _push_rows(
     return pushed
 
 
-async def _push_objects(
+async def _push_objects(  # noqa: PLR0913 - the stores, the targets, and the listings read so far
     cache_dir: pathlib.Path,
     state_dir: pathlib.Path,
     remote: protocol.RemoteStorage,
@@ -724,13 +744,16 @@ async def _push_objects(
     callback: Callable[[int, int, str], None] | None,
     all_stages: dict[str, RegistryStageInfo] | None,
     templates: Mapping[str, MapTemplate] | None,
+    unstored: dict[str, bytes],
 ) -> TransferSummary:
     """Push the objects of ``targets``, or every cached object, that the remote itself says it
-    lacks (``_plan_push``). Before any upload, the index entry of each object considered is made
-    to agree with the remote's answer; then each object sent is recorded, none whose upload failed.
+    lacks (``_plan_push``), a directory listing the cache lacks from memory, read from its
+    committed file into ``unstored``. Before any upload, the index entry of each object
+    considered is made to agree with the remote's answer; then each object sent is recorded,
+    none whose upload failed.
     """
     _t = metrics.start()
-    hashes = _push_hashes(cache_dir, state_dir, targets, all_stages, templates)
+    hashes = _push_hashes(cache_dir, state_dir, targets, all_stages, templates, unstored)
     if not hashes:
         metrics.end("sync.push_async", _t)
         return TransferSummary(transferred=0, skipped=0, failed=0, errors=[])
@@ -738,7 +761,7 @@ async def _push_objects(
     check_remote_url(state_db, remote_name, remote)
     # Read only to write what the remote's answer changes: it decides nothing
     indexed = state_db.remote_hashes_intersection(remote_name, hashes)
-    plan = await _plan_push(cache_dir, hashes, remote, jobs)
+    plan = await _plan_push(cache_dir, hashes, remote, jobs, unstored)
     # Before any upload, so a push that stops part way leaves listed only what the remote held
     state_db.remote_hashes_remove(remote_name, plan["absent"] & indexed)
     state_db.remote_hashes_add(remote_name, plan["on_remote"] - indexed)
@@ -778,8 +801,11 @@ async def _push_async(
     templates: Mapping[str, MapTemplate] | None = None,
     run_cache: bool = False,
 ) -> PushSummary:
-    """The objects (``_push_objects``), then, with ``run_cache``, the rows (``_push_rows``)."""
+    """The objects (``_push_objects``), then, with ``run_cache``, the rows (``_push_rows``):
+    a directory listing the cache lacks is read from its committed file once, into one mapping
+    both steps send it from, and never stored in the cache."""
     jobs = jobs if jobs is not None else config.get_remote_jobs()
+    unstored = dict[str, bytes]()
     objects = await _push_objects(
         cache_dir,
         state_dir,
@@ -791,6 +817,7 @@ async def _push_async(
         callback,
         all_stages,
         templates,
+        unstored,
     )
     summary = PushSummary(
         transferred=objects["transferred"],
@@ -802,7 +829,7 @@ async def _push_async(
         summary["rows"] = (
             {}
             if all_stages is None
-            else await _push_rows(cache_dir, state_dir, remote, targets, all_stages, jobs)
+            else await _push_rows(cache_dir, state_dir, remote, targets, all_stages, jobs, unstored)
         )
     return summary
 
@@ -866,35 +893,35 @@ def push_dry_run(
 
     It asks the remote itself about every object, as ``push`` does (``_plan_push``). The row step
     asks the remote itself too, as ``push``'s does, and reads the row already at each stage's key.
-    A directory listing ``push`` would store in the cache from its committed file before sending
-    it is not stored, and counts as the cache's; the row step keeps its bytes in memory to check a
-    row that names it. Reading a lock an older pivot wrote stores the listings it holds inline in
-    the cache, creating the cache directory when there is none, as every command that reads such
-    a lock does.
+    A directory listing the cache lacks is read from its committed file into memory, as ``push``
+    reads the listing it sends from memory, and counts as one it would upload; the row step
+    checks a row that names it with those bytes. Reading a lock an older pivot wrote stores the
+    listings it holds inline in the cache, creating the cache directory when there is none, as
+    every command that reads such a lock does.
     """
-    # Only the row step reads the listings the dry run leaves out of the cache, so only it keeps
-    # their bytes; without it, their hashes alone
-    listings = dict[str, bytes]() if run_cache and all_stages is not None else None
-    unstored: blobs.Unstored = set[str]() if listings is None else listings
+    unstored = dict[str, bytes]()
     hashes = _push_hashes(cache_dir, state_dir, targets, all_stages, templates, unstored)
     summary = PushDryRunSummary(transferred=0, skipped=0, failed=0, errors=[])
     if hashes:
         plan = asyncio.run(
             _plan_push(
-                cache_dir, hashes, remote, jobs if jobs is not None else config.get_remote_jobs()
+                cache_dir,
+                hashes,
+                remote,
+                jobs if jobs is not None else config.get_remote_jobs(),
+                unstored,
             )
         )
-        unavailable = [hash_ for hash_ in plan["unavailable"] if hash_ not in unstored]
         summary = PushDryRunSummary(
-            transferred=len(plan["upload"]) + len(plan["unavailable"]) - len(unavailable),
+            transferred=len(plan["upload"]),
             skipped=len(plan["on_remote"]),
-            failed=len(unavailable),
-            errors=_unavailable_errors(remote_name, unavailable),
+            failed=len(plan["unavailable"]),
+            errors=_unavailable_errors(remote_name, plan["unavailable"]),
         )
     if run_cache:
         summary["rows"] = (
             RowsToPush([], {})
-            if all_stages is None or listings is None
+            if all_stages is None
             else asyncio.run(
                 _rows_to_push(
                     targets,
@@ -903,7 +930,7 @@ def push_dry_run(
                     cache_dir,
                     remote,
                     jobs if jobs is not None else config.get_remote_jobs(),
-                    listings,
+                    unstored,
                 )
             )
         )
@@ -921,11 +948,11 @@ async def _rows_to_push(
 ) -> RowsToPush:
     """What a push of the rows of ``targets`` (``row_stages``) would do, writing nothing. Each
     stage is read as ``push`` reads it (``_read_stage_rows``; ``unstored`` takes the bytes of each
-    listing the push would store in the cache), every stage before any is previewed, so a
-    listing that any target or stage of the push would store counts for every stage. Then each
-    stage with a lock, with or without a row to push, is previewed as ``push`` would push it
-    (``run_cache.preview_stage``: its objects asked of the remote and the cache, then the row at
-    its key read and checked by the push's rules), the stages at once as
+    listing the cache lacks, which the push sends from memory), every stage before any is
+    previewed, so a listing that any target or stage of the push names counts for every stage.
+    Then each stage with a lock, with or without a row to push, is previewed as ``push`` would
+    push it (``run_cache.preview_stage``: its objects asked of the remote and the cache, then the
+    row at its key read and checked by the push's rules), the stages at once as
     ``run_cache.push_slots`` shares ``jobs`` between them. It would push the row of a stage with
     a lock and a local row at its lock's key that the preview names nothing of."""
     read = _read_stage_rows(
@@ -936,7 +963,7 @@ async def _rows_to_push(
     files_dir = cache_dir / "files"
     previews = await asyncio.gather(
         *(
-            _preview_stage(limiter, remote, files_dir, stage_name, row, slots.jobs, unstored)
+            _preview_stage(limiter, remote, files_dir, stage_name, row, slots.jobs)
             for stage_name, row in read.items()
         )
     )
@@ -957,14 +984,11 @@ async def _preview_stage(  # noqa: PLR0913 - the stage, the stores, and its shar
     stage_name: str,
     row: run_cache_mod.StageRow | run_cache_mod.RowPush,
     jobs: int,
-    unstored: Mapping[str, bytes],
 ) -> run_cache_mod.RowPush | None:
     """What a push of ``stage_name``'s ``row`` would name (``run_cache.preview_stage``, ``jobs``
     requests at once, from the cache at ``files_dir``), once ``limiter`` lets the stage go."""
     async with limiter:
-        return await run_cache_mod.preview_stage(
-            remote, files_dir, stage_name, row, jobs=jobs, unstored=unstored
-        )
+        return await run_cache_mod.preview_stage(remote, files_dir, stage_name, row, jobs=jobs)
 
 
 def _locked_stage_names(stages_dir: pathlib.Path) -> set[str]:

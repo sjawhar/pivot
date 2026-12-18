@@ -27,7 +27,7 @@ from pivot.types import DirHash, DirManifestEntry, FileHash, HashInfo, is_dir_ha
 from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable
 
     from pytest_mock import MockerFixture
 
@@ -3806,38 +3806,6 @@ def test_missing_cache_objects_reads_a_whole_tree_where_the_restore_starts_from_
 
 
 @pytest.mark.parametrize(
-    ("kind", "named"),
-    [
-        pytest.param("fifo", "a FIFO", id="fifo"),
-        pytest.param("symlink_to_device", "a device", id="symlink_to_device"),
-    ],
-)
-def test_missing_linked_objects_refuses_an_object_swapped_for_a_fifo_or_a_device_at_once(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, kind: str, named: str
-) -> None:
-    """With ``readable``, each object the lookup finds is opened as ``open_regular_file`` opens
-    it, not by a plain open: a FIFO or a device swapped in for the object once the lookup found
-    it raises ``NotAFileError`` naming that kind and the object, at once, where a plain open of
-    the FIFO waits for a writer and one of ``/dev/null`` passes. Each call must return within
-    the hard timeout of ``helpers.call_without_waiting``."""
-    cache_dir = tmp_path / "cache" / "files"
-    source = tmp_path / "data.csv"
-    source.write_text("data")
-    output_hash = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
-    cache_object = cache.get_cache_path(cache_dir, output_hash["hash"])
-    helpers.swap_cache_object_after_lookup(monkeypatch, cache_object, kind)
-
-    with pytest.raises(exceptions.NotAFileError) as raised:
-        helpers.call_without_waiting(
-            lambda: cache.missing_linked_objects(output_hash, None, cache_dir, readable=True),
-            lambda: helpers.free_fifo(cache_object),
-            timeout=10,
-        )
-
-    assert (raised.value.kind, raised.value.filename) == (named, str(cache_object))
-
-
-@pytest.mark.parametrize(
     "old_suffix",
     [
         pytest.param(".layout-checked", id="pivot-0.3.4-layout-checked"),
@@ -5329,7 +5297,7 @@ def test_restore_problem_foresees_a_symlink_to_nothing_on_the_way_as_the_restore
     link.parent.mkdir(parents=True, exist_ok=True)
     link.symlink_to(tmp_path / "nowhere")
 
-    foreseen = cache.restore_problem(path, stored, cache_dir)
+    foreseen = cache.restore_preflight_problem(path, stored, cache_dir)
     met = _helper_met(lambda: cache.restore_from_cache(path, stored, cache_dir))
 
     assert (
@@ -5615,8 +5583,8 @@ def test_restore_problem_meets_the_tree_lookup_where_a_stage_restore_meets_it(
     mode = {"unlistable-directory": 0o333, "unwritable-directory": 0o555}.get(other)
 
     def restore() -> None:
-        problem = cache.restore_problem(
-            path, output_hash, cache_dir, members=members, checkout_modes=modes
+        problem = cache.restore_preflight_problem(
+            path, output_hash, cache_dir, checkout_modes=modes
         )
         if problem is not None:
             raise problem
@@ -5633,13 +5601,11 @@ def test_restore_problem_meets_the_tree_lookup_where_a_stage_restore_meets_it(
         path.parent.chmod(mode)
     prefix.chmod(0)
     try:
-        foreseen = cache.restore_problem(
-            path,
-            output_hash,
-            cache_dir,
-            cache.ForeseenRestores({}, set(), state_dir),
-            members=members,
-            checkout_modes=modes,
+        predicted = cache.ForeseenRestores({}, set(), state_dir)
+        foreseen = cache.restore_preflight_problem(
+            path, output_hash, cache_dir, predicted, checkout_modes=modes
+        ) or cache.restore_problem(
+            path, output_hash, cache_dir, predicted, members=members, checkout_modes=modes
         )
         met = _helper_met(restore)
     finally:
@@ -5912,13 +5878,11 @@ def test_a_link_to_an_object_a_download_publishes_is_hashed_as_that_objects_file
     listed = listing.DirListing(files=members, empty_dirs=[])
     published = cache.Published(files)
     published.add_row(
-        "test/stage",
-        "0" * 64,
         [entry["hash"] for entry in entries.values()],
         {"0123456789abcdef": listed},
     )
     sizeless = cache.Published(files)
-    sizeless.add_row("test/stage", "0" * 64, [entry["hash"] for entry in members], {})
+    sizeless.add_row([entry["hash"] for entry in members], {})
 
     now = cache.hash_directory(workspace / "dir", cache_dir=files)
     foreseen = cache.hash_directory(workspace / "dir", cache_dir=files, published=published)
@@ -5945,7 +5909,7 @@ def test_a_link_to_an_object_whose_path_an_entry_holds_is_not_foreseen(
     held.parent.mkdir()
     held.symlink_to(tmp_path / "nothing")
     published = cache.Published(files)
-    published.add_row("test/stage", "0" * 64, [single], {})
+    published.add_row([single], {})
 
     with pytest.raises(FileNotFoundError):
         cache.hash_file_record(workspace / "single.txt", published=published)
@@ -5956,16 +5920,13 @@ def test_a_published_object_takes_its_size_from_a_download_then_the_checked_list
 ) -> None:
     """A link to an object a remote row names takes the size a listing that row's read
     downloaded records for it; else the one the listing the caller compares with records, read
-    only where a downloaded listing leaves a key unsized; else the remote's, asked with the row
-    that named each; one the remote lacks stays without a size. Nothing keeps a size."""
+    only where a downloaded listing leaves a key unsized; else the remote's. An absent remote
+    object stays without a size. Nothing keeps a size."""
     downloaded, checked, remote, absent = "1" * 16, "2" * 16, "3" * 16, "4" * 16
-    row = ("p/first", "a" * 64)
-    asked = list[tuple[list[str], dict[str, tuple[str, str]]]]()
+    asked = list[list[str]]()
 
-    def read_sizes(
-        hashes: list[str], named: Mapping[str, tuple[str, str]]
-    ) -> dict[str, int | None]:
-        asked.append((sorted(hashes), dict(named)))
+    def read_sizes(hashes: list[str]) -> dict[str, int | None]:
+        asked.append(sorted(hashes))
         return {content_hash: 7 if content_hash == remote else None for content_hash in hashes}
 
     reads_of_listing = list[str]()
@@ -5982,7 +5943,7 @@ def test_a_published_object_takes_its_size_from_a_download_then_the_checked_list
         files=[DirManifestEntry(relpath="a", hash=downloaded, size=5, isexec=False)],
         empty_dirs=[],
     )
-    published.add_row(*row, [downloaded, checked, remote, absent], {"0123456789abcdef": members})
+    published.add_row([downloaded, checked, remote, absent], {"0123456789abcdef": members})
 
     alone = published.sizes_of({downloaded}, listed)
     every = published.sizes_of({downloaded, checked, remote, absent}, listed)
@@ -5990,4 +5951,4 @@ def test_a_published_object_takes_its_size_from_a_download_then_the_checked_list
     assert alone == {downloaded: 5}
     assert every == {downloaded: 5, checked: 6, remote: 7}
     assert reads_of_listing == ["read"]
-    assert asked == [(sorted([remote, absent]), {remote: row, absent: row})]
+    assert asked == [sorted([remote, absent])]

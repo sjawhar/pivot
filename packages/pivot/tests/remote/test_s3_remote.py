@@ -808,6 +808,32 @@ async def test_upload_file_small_uses_put_object(
     assert await response["Body"].read() == b"small content"
 
 
+@pytest.mark.parametrize(
+    "size",
+    [
+        pytest.param(13, id="put-object"),
+        pytest.param(remote_mod.STREAM_CHUNK_SIZE + 1, id="multipart"),
+    ],
+)
+async def test_upload_batch_sends_bytes_held_in_memory(
+    s3_remote: remote_mod.S3Remote, aioboto3_s3_client: S3Client, size: int
+) -> None:
+    """An object ``upload_batch`` is given as its bytes, not a file's path, goes up from memory,
+    as a file of that size does: one ``put_object`` up to ``STREAM_CHUNK_SIZE``, a multipart
+    upload above it. The bucket then holds exactly those bytes at the object's key."""
+    payload = os.urandom(size)
+    cache_hash = "abc123def4567890"
+
+    results = await s3_remote.upload_batch([(payload, cache_hash)])
+
+    response = await aioboto3_s3_client.get_object(
+        Bucket=s3_remote.bucket,
+        Key=keys.hash_to_key(s3_remote.prefix, cache_hash),
+    )
+    assert results == [{"hash": cache_hash, "success": True}]
+    assert await response["Body"].read() == payload
+
+
 async def test_upload_file_multipart_aborts_on_error(
     s3_remote: remote_mod.S3Remote, tmp_path: pathlib.Path, mocker: MockerFixture
 ) -> None:

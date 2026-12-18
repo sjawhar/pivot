@@ -368,19 +368,16 @@ def restore_stage_pool_picklers(monkeypatch: pytest.MonkeyPatch) -> Generator[No
             pickler.reducer_override = original
 
 
-@pytest.fixture(autouse=True)
-def restore_import_machinery(restore_stage_pool_picklers: None) -> Generator[None]:
-    """Give the next test the import machinery this test started with.
+@contextlib.contextmanager
+def restored_import_machinery() -> Generator[None]:
+    """Give back the import machinery the block started with (``restore_import_machinery``).
 
-    One pytest-xdist worker runs many tests in one process. A test that installs Pivot's user-code
-    loader (``discovery.install_user_code_loader``, as a worker's initializer does) or runs a
-    discovery changes process-wide import state: ``sys.meta_path``, ``sys.path_hooks``,
-    ``sys.path_importer_cache``, ``importlib.util.spec_from_file_location``, and the import
-    session a discovery leaves for fingerprinting and workers, with its records of loaded source.
-    Left behind, they change what a later test imports and fingerprints. The session is ended
-    before ``restore_stage_pool_picklers`` undoes the test's ``sys.path`` and ``sys.modules``
-    changes through ``monkeypatch``; this fixture requests that fixture for that order.
+    Closing the block's import session puts back the ``sys.path`` entries the session displaced
+    when it started (``discovery._end_import_session``), also an entry that a ``MonkeyPatch``
+    context inside the block prepended and has already removed. ``sys.path`` is restored after
+    that close, so a finished test's project root never stays on a later test's import path.
     """
+    path = list(sys.path)
     meta_path = list(sys.meta_path)
     path_hooks = list(sys.path_hooks)
     importer_cache = dict(sys.path_importer_cache)
@@ -389,11 +386,30 @@ def restore_import_machinery(restore_stage_pool_picklers: None) -> Generator[Non
     yield
     if discovery._import_session is not None and discovery._import_session is not session:
         discovery._close_import_session(discovery._import_session)
+    sys.path[:] = path
     sys.meta_path[:] = meta_path
     sys.path_hooks[:] = path_hooks
     sys.path_importer_cache.clear()
     sys.path_importer_cache.update(importer_cache)
     importlib.util.spec_from_file_location = spec_from_file_location
+
+
+@pytest.fixture(autouse=True)
+def restore_import_machinery(restore_stage_pool_picklers: None) -> Generator[None]:
+    """Give the next test the import machinery this test started with.
+
+    One pytest-xdist worker runs many tests in one process. A test that installs Pivot's user-code
+    loader (``discovery.install_user_code_loader``, as a worker's initializer does) or runs a
+    discovery changes process-wide import state: ``sys.path``, ``sys.meta_path``,
+    ``sys.path_hooks``, ``sys.path_importer_cache``, ``importlib.util.spec_from_file_location``,
+    and the import session a discovery leaves for fingerprinting and workers, with its records of
+    loaded source. Left behind, they change what a later test imports and fingerprints: a finished
+    test's root with a ``json.py`` in it shadows the module in every later worker. The session is
+    ended before ``restore_stage_pool_picklers`` undoes the test's ``sys.modules`` changes through
+    ``monkeypatch``; this fixture requests that fixture for that order.
+    """
+    with restored_import_machinery():
+        yield
 
 
 @pytest.fixture

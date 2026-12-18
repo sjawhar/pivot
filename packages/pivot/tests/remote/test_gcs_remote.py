@@ -694,6 +694,27 @@ async def test_upload_batch_shares_one_http_session(
     assert session_init.call_count == 1
 
 
+@pytest.mark.parametrize("size", [100, gcs.STREAM_CHUNK_SIZE + 1], ids=["small", "above-8-MiB"])
+async def test_upload_batch_sends_bytes_held_in_memory(
+    gcs_remote: gcs.GCSRemote,
+    gcs_client: gcloud_storage.Storage,
+    mocker: MockerFixture,
+    size: int,
+) -> None:
+    """An object ``upload_batch`` is given as its bytes, not a file's path, goes up from memory in
+    one simple upload, as a file does, and counts once the stored object has their size and MD5:
+    the bucket then holds exactly those bytes at the object's key."""
+    payload = os.urandom(size)
+    cache_hash = _helper_hash(payload)
+    simple = mocker.spy(gcloud_storage.Storage, "_upload_simple")
+
+    results = await gcs_remote.upload_batch([(payload, cache_hash)])
+
+    assert results == [{"hash": cache_hash, "success": True}]
+    assert simple.call_count == 1
+    assert await _get(gcs_client, gcs_remote, cache_hash) == payload
+
+
 # -----------------------------------------------------------------------------
 # download_file
 # -----------------------------------------------------------------------------

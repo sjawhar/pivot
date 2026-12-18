@@ -982,6 +982,7 @@ class _Settle:
             self.step.project_root,
             self.writes.member_recorder(self.step.project_root, self.state_dir, self.stage.name),
             stage_lock=decided.stage_lock,
+            published=self.writes.published,
         )
 
     def _record_membership(

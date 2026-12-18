@@ -434,7 +434,7 @@ def test_a_prediction_counts_what_the_runs_downloads_publish_and_record(
     blocked = _helper_hash(b"blocked\n")
     cache.get_cache_path(files_dir, blocked).mkdir(parents=True)
     published = cache.Published(files_dir)
-    published.add_row("test/stage", "0" * 64, [published_object, blocked], {})
+    published.add_row([published_object, blocked], {})
 
     unpublished = reads.unavailable([published_object], cache.Published(files_dir))
     unrecorded = reads.unavailable([published_object, blocked], published)

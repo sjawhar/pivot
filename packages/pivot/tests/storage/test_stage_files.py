@@ -31,7 +31,7 @@ def _helper_published(
     """What a prediction counts the run's downloads into ``store``'s cache as publishing: the
     ``objects`` and directory ``listings`` of the remote rows it read."""
     published = cache.Published(store.cache_dir)
-    published.add_row("test/stage", "0" * 64, objects, listings or {})
+    published.add_row(objects, listings or {})
     return published
 
 

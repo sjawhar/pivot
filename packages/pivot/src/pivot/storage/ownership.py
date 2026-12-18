@@ -78,6 +78,8 @@ class StageClaims(TypedDict):
     read from the listing file committed beside the lock (byte-checked, else the cache's copy;
     ``stage_claims``), or None when neither can be read. Without it, or with None, the listing is
     read from the cache alone."""
+    published: NotRequired[cache.Published]
+    """The cache view at these ownership reads; downloads are recorded only by the row reader."""
 
 
 class ReplacementKind(enum.StrEnum):
@@ -177,14 +179,17 @@ def normalized(path: pathlib.Path) -> pathlib.Path:
 
 
 def _cached_listing(
-    output_hash: types.DirHash, cache_dir: pathlib.Path | None
+    output_hash: types.DirHash,
+    cache_dir: pathlib.Path | None,
+    published: cache.Published | None = None,
 ) -> listing.DirListing | None:
     """The listing the cache holds for a directory hash (``cache_dir``, else the configured
     cache), or None when it holds no usable copy: the directory's members are then unknown, so
     no ``*.pvt`` in it counts as the stage's and each is refused as the user's."""
     try:
         files_dir = cache_dir if cache_dir is not None else config.locate_cache_dir() / "files"
-        return cache.cached_listing(files_dir, output_hash)
+        found = cache.cached_listing(files_dir, output_hash)
+        return found if published is None else published.listing_after(found, output_hash)
     except (exceptions.CorruptListingError, exceptions.ProjectNotInitializedError):
         return None
 
@@ -195,6 +200,7 @@ def member_hashes(
     *,
     members: listing.DirListing | None = None,
     cache_dir: pathlib.Path | None = None,
+    published: cache.Published | None = None,
 ) -> dict[pathlib.Path, str]:
     """The ``*.pvt`` files ``output_hash`` puts in ``output_path``, each with its content hash.
 
@@ -203,7 +209,7 @@ def member_hashes(
     if output_hash is None or not types.is_dir_hash(output_hash):
         return {}
     if members is None:
-        members = _cached_listing(output_hash, cache_dir)
+        members = _cached_listing(output_hash, cache_dir, published)
         if members is None:
             return {}
     root = normalized(output_path)
@@ -218,12 +224,15 @@ def _hash_members(
     output_path: pathlib.Path,
     hashes: Iterable[tuple[types.HashInfo | None, listing.DirListing | None]],
     cache_dir: pathlib.Path | None,
+    published: cache.Published | None = None,
 ) -> StageMembers:
     """The ``*.pvt`` files ``hashes`` put in ``output_path``, each with every hash recorded; each
     hash comes with its listing when the caller has read it (``member_hashes``)."""
     found = dict[pathlib.Path, set[str]]()
     for output_hash, members in hashes:
-        listed = member_hashes(output_path, output_hash, members=members, cache_dir=cache_dir)
+        listed = member_hashes(
+            output_path, output_hash, members=members, cache_dir=cache_dir, published=published
+        )
         for path, content_hash in listed.items():
             found.setdefault(path, set[str]()).add(content_hash)
     return {path: frozenset(recorded) for path, recorded in found.items()}
@@ -256,18 +265,23 @@ def stage_members(
     root = normalized(output_path)
     locked = claims["locked"].get(root) if claims is not None else None
     cache_dir = claims["cache_dir"] if claims is not None else None
+    published = (
+        claims["published"]
+        if claims is not None and "published" in claims
+        else cache.Published(cache_dir)
+    )
     locked_members = (
         claims["locked_members"](root)
         if claims is not None and locked is not None and "locked_members" in claims
         else None
     )
     hashes = ((restored, restored_members), (locked, locked_members))
-    for path, recorded in _hash_members(output_path, hashes, cache_dir).items():
+    for path, recorded in _hash_members(output_path, hashes, cache_dir, published).items():
         found[path] = set(recorded)
         located = path if moved_to is None else moved_to / path.relative_to(root)
-        if cache_dir is not None and located.is_file():
-            content = cache.hash_file(located)[0]
-            if content not in recorded and cache.get_cache_path(cache_dir, content).exists():
+        if cache_dir is not None and (located.is_file() or published.link_key(located) is not None):
+            content = cache.hash_file_record(located, published=published)["hash"]
+            if content not in recorded and published.holds(content):
                 found[path].add(content)
     sources = list[StageMembers]()
     if claims is not None:
@@ -341,7 +355,9 @@ def record_restored(
 
 
 def _no_commit_members(
-    project_root: pathlib.Path, record: types.NoCommitRecord | None
+    project_root: pathlib.Path,
+    record: types.NoCommitRecord | None,
+    published: cache.Published,
 ) -> StageMembers:
     """The ``*.pvt`` members the stage's ``nocommit:`` record lists that still hold what Pivot
     wrote there, each with that content hash.
@@ -355,7 +371,9 @@ def _no_commit_members(
     members = dict[pathlib.Path, frozenset[str]]()
     for relpath, content_hash in record["pvt_members"].items():
         path = root / relpath
-        if path.is_file() and cache.hash_file(path)[0] == content_hash:
+        if (path.is_file() or published.link_key(path) is not None) and cache.hash_file_record(
+            path, published=published
+        )["hash"] == content_hash:
             members[path] = frozenset([content_hash])
     return members
 
@@ -368,12 +386,14 @@ def stage_claims(
     cache_dir: pathlib.Path | None,
     recorder: MemberRecorder | None = None,
     listing_readers: Mapping[pathlib.Path, Callable[[], listing.DirListing]] | None = None,
+    published: cache.Published | None = None,
 ) -> StageClaims:
     """A stage's claims: ``locked`` maps each output path to the hash the stage's lock records
     for it, and ``no_commit_record`` is the stage's ``nocommit:`` record. ``listing_readers``
     maps a directory output's path to a reader of the listing committed beside the lock
     (``listing.read``); each is called at most once, when an output holds a ``*.pvt``."""
     readers = {normalized(path): reader for path, reader in (listing_readers or {}).items()}
+    cache_view = published if published is not None else cache.Published(cache_dir)
 
     @functools.cache
     def locked_members(output_path: pathlib.Path) -> listing.DirListing | None:
@@ -389,10 +409,11 @@ def stage_claims(
 
     return StageClaims(
         locked={normalized(path): output_hash for path, output_hash in locked.items()},
-        no_commit=_no_commit_members(project_root, no_commit_record),
+        no_commit=_no_commit_members(project_root, no_commit_record, cache_view),
         recorder=recorder,
         cache_dir=cache_dir,
         locked_members=locked_members,
+        published=cache_view,
     )
 
 
@@ -435,12 +456,14 @@ def lock_listing_readers(
     lock_data: types.LockData | None,
     paths: Mapping[types.ArtifactIdentity, pathlib.Path],
     cache_dir: pathlib.Path | None,
+    *,
+    published: cache.Published | None = None,
 ) -> dict[pathlib.Path, Callable[[], listing.DirListing]]:
     """For each directory output ``lock_data`` records at one of ``paths``, a reader of its
     listing: the file committed beside the lock (``StageLock.output_listing_path``), byte-checked,
-    else the cache's copy (``listing.read``). A lock an older pivot wrote listed each directory
-    inline, and ``StageLock.read`` put that listing in the cache, so only the cache is read
-    (``lock.committed_listing``)."""
+    else the cache's copy as the run's downloads leave it (``listing.read`` with ``published``).
+    A lock an older pivot wrote listed each directory inline, and ``StageLock.read`` put that
+    listing in the cache, so only the cache is read (``lock.committed_listing``)."""
     readers: dict[pathlib.Path, Callable[[], listing.DirListing]] = {}
     if lock_data is None:
         return readers
@@ -449,7 +472,9 @@ def lock_listing_readers(
         if path is None or not types.is_dir_hash(output_hash):
             continue
         committed = lock.committed_listing(lock_data, stage_lock.output_listing_path(identity))
-        readers[path] = functools.partial(listing.read, committed, output_hash, cache_dir)
+        readers[path] = functools.partial(
+            listing.read, committed, output_hash, cache_dir, published=published
+        )
     return readers
 
 
@@ -939,6 +964,16 @@ def forced_restore_refusal(
     if not overlaps:
         return None
     return ownership_error(project_root, [overlaps[key] for key in sorted(overlaps)])
+
+
+def refuse_swap(project_root: pathlib.Path, target: ForcedRestore, entry: pathlib.Path) -> None:
+    """Raise ``swap_refusal``'s refusal, the ``OutputOwnershipError`` it is, for the entry the
+    swap of ``target`` removes, now at ``entry``: the one check every swap, removal and cleanup of
+    a backup a killed command left makes, in a run and in its plan. A cleanup keeps a backup this
+    refuses, with a warning (``cache._remove_backup_left``)."""
+    refusal = swap_refusal(project_root, target, entry)
+    if refusal is not None:
+        raise refusal
 
 
 def swap_refusal(

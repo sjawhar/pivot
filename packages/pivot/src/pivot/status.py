@@ -58,7 +58,6 @@ from pivot.types import (
     RemoteSyncInfo,
     StageDecision,
     StageExplanation,
-    StageStatus,
     TrackedFileInfo,
     TrackedFileStatus,
     hash_and_bit,
@@ -296,7 +295,6 @@ class StageDownloads(NamedTuple):
     """What the run's read of one stage's remote row puts into the cache, and the remote index
     entries a restore from that row records once the stage's step succeeds (``_WalkRows``)."""
 
-    run_key: str
     objects: list[str]
     """Each object the read downloads into the cache, as the walk's row lookup reports it, a
     miss's too."""
@@ -308,10 +306,9 @@ class StageDownloads(NamedTuple):
     row, once its step succeeded (the row reader's ``fetched_writes``)."""
 
 
-def _publish(published: cache.Published, stage_name: str, downloads: StageDownloads) -> None:
-    """Put into ``published`` what ``stage_name``'s row read and restore put into the cache
-    (``downloads``)."""
-    published.add_row(stage_name, downloads.run_key, downloads.objects, downloads.listings)
+def _publish(published: cache.Published, downloads: StageDownloads) -> None:
+    """Put into ``published`` what the row read and restore put into the cache (``downloads``)."""
+    published.add_row(downloads.objects, downloads.listings)
     for entries in downloads.indexed:
         published.add_index(entries)
 
@@ -326,8 +323,8 @@ class RemoteReads(NamedTuple):
     """The remote, opened once."""
     jobs: int
     unreachable: threading.Event
-    """Set once a read found the remote unreachable: no row of it is read after that, as the run
-    reads none."""
+    """Set once a row read found the remote unreachable, or a size read failed: no row or size
+    of it is read after that, as the run reads no more rows from a remote it cannot reach."""
     sizes: dict[str, int | None]
     """Each object the size read asked for, with its size, None for one the remote lacks or a
     read that failed."""
@@ -344,18 +341,9 @@ class RemoteReads(NamedTuple):
         )
 
 
-def _object_sizes(
-    remote_reads: RemoteReads, hashes: list[str], named: Mapping[str, tuple[str, str]]
-) -> dict[str, int | None]:
-    """The size on the remote of each of ``hashes``, objects rows the walk read name, None for one
-    it lacks: the walk's size read (``cache.Published.read_sizes``), which asks each object once
-    (``RemoteReads.sizes``) and none once a read found the remote unreachable
-    (``RemoteReads.unreachable``, which the walk's row reader shares). A failed read stands for
-    the run's failed download of those objects: it sizes none of them, and is named once, as the
-    run names that download's miss for the row that named the first of them (``named``:
-    ``run_cache.request_miss``, ``run_cache.not_downloaded``, ``run_cache.describe_miss``); an
-    unreachable remote sets ``unreachable``, so the walk reads that remote no more, as the run
-    reads no more rows from it."""
+def _object_sizes(remote_reads: RemoteReads, hashes: list[str]) -> dict[str, int | None]:
+    """Read each object's size once. A failed size batch keeps every row hit the walk found, is
+    named once, and sets the flag the row reader shares, so the walk reads that remote no more."""
     sizes = remote_reads.sizes
     asked = [content_hash for content_hash in hashes if content_hash not in sizes]
     if asked and not remote_reads.unreachable.is_set():
@@ -366,17 +354,14 @@ def _object_sizes(
             sizes.update(reads.run_async(lambda: storage.object_sizes(asked, jobs)))
         except exceptions.RemoteError as error:
             sizes.update(dict.fromkeys(asked))
-            kind = run_cache.request_miss(error).kind
-            if kind == "unreachable":
-                remote_reads.unreachable.set()
-            first = next((content_hash for content_hash in asked if content_hash in named), None)
-            if first is not None:
-                stage_name, run_key = named[first]
-                miss = run_cache.not_downloaded(kind, first, exceptions.describe_error(error))
-                logger.warning(
-                    "%s",
-                    run_cache.describe_miss(stage_name, remote_reads.remote, run_key, miss),
-                )
+            remote_reads.unreachable.set()
+            logger.warning(
+                "Remote '%s' (%s): could not read object sizes: %s. Pivot reads no more "
+                + "run-cache rows from this remote in this run.",
+                remote_reads.remote.name,
+                remote_reads.remote.url,
+                exceptions.describe_error(error),
+            )
     return {content_hash: sizes.get(content_hash) for content_hash in hashes}
 
 
@@ -440,7 +425,6 @@ class _WalkRows(settle.RowReads):
         )
         self._listings.update(listings)
         downloads = StageDownloads(
-            run_key,
             landed,
             listings
             if isinstance(found, run_cache.RowMiss)
@@ -448,7 +432,7 @@ class _WalkRows(settle.RowReads):
             [],
         )
         self._downloads[stage.name] = downloads
-        _publish(self._published, stage.name, downloads)
+        _publish(self._published, downloads)
         if isinstance(found, run_cache.RowMiss) and found.kind != "no_row":
             logger.warning("%s", run_cache.describe_miss(stage.name, self._remote, run_key, found))
         return found, landed
@@ -459,11 +443,7 @@ class _WalkRows(settle.RowReads):
         (``engine._deferred_writes_to_apply``)."""
         writes = result["deferred_writes"] if "deferred_writes" in result else DeferredWrites()
         downloads = self._downloads.get(stage_name)
-        if (
-            result["status"] != StageStatus.CACHED
-            or "remote_hashes" not in writes
-            or downloads is None
-        ):
+        if "remote_hashes" not in writes or downloads is None:
             return
         for entries in writes["remote_hashes"]:
             downloads.indexed.append(entries)
@@ -538,7 +518,7 @@ class _Walk:
             return
         carried = self.carried.pop(stage_name, None)
         if carried is not None:
-            _publish(self.foresight.published, stage_name, carried)
+            _publish(self.foresight.published, carried)
         selected = (
             set(self.stage_dag.successors(stage_name))
             if not self.single_stage
@@ -670,16 +650,17 @@ class _Walk:
     ) -> list[tuple[str, str]]:
         """The keys of directory output ``source`` by its producer's lock ``lock_data``, as the
         walk decided that producer (``expansion.source_keys``: the listing a row's lock records,
-        read by the walk or from the cache; else the committed listing or the cache's; else the
-        one a row's read downloaded into the cache so far, ``cache.Published.listings``; under
-        ``--no-commit``, the workspace's where neither holds it)."""
+        read by the walk or from the cache; else the committed listing or the cache's, the cache
+        as the run's downloads so far leave it, ``cache.Published``, also past a committed
+        listing the read refuses; under ``--no-commit``, the workspace's where neither holds
+        it)."""
         found = expansion.source_keys(
             source,
             self.stages[source.producer],
             lock_data,
             default_state_dir=self.default_state_dir,
             cache_dir=self.store.cache_dir,
-            fetched=self.foresight.published.listings,
+            published=self.foresight.published,
             resolved=self.result.resolved_listing,
             workspace=self.store if self.no_commit else None,
         )

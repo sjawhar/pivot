@@ -4384,6 +4384,7 @@ def verify_tracked_files(  # noqa: PLR0913 - the run's options for its pre-fligh
         found = _planned_restores(
             tracked_files,
             missing,
+            project_root=project_root,
             state_dir=state_dir,
             tolerate_failed_restore=tolerate,
             links_refused=links_refused,
@@ -4513,6 +4514,7 @@ def _planned_restores(
     tracked_files: Mapping[str, track.PvtData],
     found: list[str],
     *,
+    project_root: pathlib.Path,
     state_dir: pathlib.Path,
     tolerate_failed_restore: bool,
     links_refused: Mapping[str, str],
@@ -4547,6 +4549,7 @@ def _planned_restores(
             cache_root,
             checkout_modes,
             state_dir=state_dir,
+            project_root=project_root,
             links_refused=links_refused,
             tolerate_failed=tolerate_failed_restore,
         )

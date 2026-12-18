@@ -113,7 +113,7 @@ def test_stage_row_deep_lock_params_reports_named_failure(tmp_path: pathlib.Path
     )
     deep_input_support.assert_no_generic_report(result.detail)
     assert run_cache.stage_row("p/good", [], [], tmp_path, tmp_path / "cache") == (
-        run_cache.StageRow(key, entry, [], "")
+        run_cache.StageRow(key, entry, [], "", {})
     )
     assert sibling.path.exists()
     assert stage_lock.path.read_bytes() == content
@@ -147,4 +147,4 @@ def test_stage_row_stack_allowed_lock_params_keeps_row(tmp_path: pathlib.Path) -
             run_history.serialize_to_bytes(entry),
         )
     result = run_cache.stage_row("p/s", [], [], tmp_path, tmp_path / "cache")
-    assert result == run_cache.StageRow(expected_key, entry, [], "")
+    assert result == run_cache.StageRow(expected_key, entry, [], "", {})

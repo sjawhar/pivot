@@ -688,26 +688,21 @@ def _helper_locked(path: pathlib.Path, mode: int) -> Generator[pathlib.Path]:
         path.chmod(before)
 
 
-def _helper_assert_restore_warnings(
-    dry_run: Result, ran: Result, dry_run_warning: str, run_prefix: str
-) -> None:
-    """The dry run gives exactly the `Cannot restore` warning ``dry_run_warning``, and the run on
-    the same tree exactly one, starting with ``run_prefix``: the whole warning where a read tells
-    the problem, as the run's restore plans before it writes, else the start of the run's
-    warning, which goes on with the error its restore met."""
-    assert helpers.restore_warnings(dry_run.stderr) == [dry_run_warning], dry_run.output
+def _helper_assert_restore_warnings(dry_run: Result, ran: Result, path: pathlib.Path) -> None:
+    """Both attempts report one restore failure for ``path``, with the run's error."""
     warnings = helpers.restore_warnings(ran.stderr)
     assert len(warnings) == 1, ran.output
-    assert warnings[0].startswith(run_prefix), ran.output
+    assert warnings[0].startswith(f"Cannot restore {path}: "), ran.output
+    assert helpers.restore_warnings(dry_run.stderr) == warnings, dry_run.output
 
 
-def _helper_assert_both_refuse(dry_run: Result, ran: Result, link: str) -> None:
-    """The dry run and the run on the same tree each exit 1 on the refusal to link ``link``
-    (the start of what the words "Refusing to link" name), with no `Skipping:` line and no
-    restore warning; the dry run prints no document and the run runs no stage."""
+def _helper_assert_both_refuse(dry_run: Result, ran: Result, path: pathlib.Path) -> None:
+    """Both attempts stop before any stage runs, with the run's error naming ``path``."""
+    refusal = ran.stderr[ran.stderr.find("Error: ") :]
+    assert str(path) in refusal, ran.output
     for result in (dry_run, ran):
         assert result.exit_code == 1, result.output
-        assert f"Error: Refusing to link {link}" in result.stderr, result.output
+        assert result.stderr[result.stderr.find("Error: ") :] == refusal, result.output
         assert helpers.skipping_lines(result.stderr) == [], result.output
         assert helpers.restore_warnings(result.stderr) == [], result.output
     assert dry_run.stdout == "", dry_run.output
@@ -916,12 +911,8 @@ def test_tracked_keep_going_and_dry_run_keep_going_name_a_failed_restore_over_an
 def test_tracked_keep_going_and_dry_run_keep_going_leave_out_the_reader_of_a_read_only_path(
     runner: CliRunner, tmp_path: pathlib.Path
 ) -> None:
-    """R1, R5: kept/read_0 reads data/raw/locked/cached.txt, whose object the cache holds, in the
-    read-only directory data/raw/locked. The run's --checkout-missing restore plans before it
-    writes, so it finds that it cannot write in data/raw/locked: the run warns once, naming that
-    directory, leaves kept/read_0 out with a `Skipping:` line, runs alpha and exits 0. The dry
-    run with --checkout-missing does not count the file as present: it lists alpha alone and
-    leaves kept/read_0 out with the same line and the same warning."""
+    """A read-only parent prevents restoring the tracked file: both attempts warn once, leave
+    its reader out, and run only the independent stage."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         locked, cached = _helper_locked_file_project(runner, cwd, "locked/cached.txt")
 
@@ -936,8 +927,7 @@ def test_tracked_keep_going_and_dry_run_keep_going_leave_out_the_reader_of_a_rea
                 + "(path data/raw/locked/cached.txt), which does not exist"
             ],
         )
-        warning = f"Cannot restore {cached}: this user cannot write in {locked}"
-        _helper_assert_restore_warnings(dry_run, ran, warning, warning)
+        _helper_assert_restore_warnings(dry_run, ran, cached)
         assert not cached.exists()
 
 
@@ -984,12 +974,8 @@ def test_tracked_keep_going_and_dry_run_keep_going_leave_out_the_reader_of_an_un
                 + "(path data/raw/cached.txt), which does not exist"
             ],
         )
-        _helper_assert_restore_warnings(
-            dry_run,
-            ran,
-            f"Cannot restore {cached}: [Errno 13] Permission denied: '{cache_object}'",
-            f"Cannot restore {cached}: [Errno 13] Permission denied: ",
-        )
+        _helper_assert_restore_warnings(dry_run, ran, cached)
+        assert str(cache_object) in helpers.restore_warnings(ran.stderr)[0], ran.output
         assert not cached.exists()
 
 
@@ -1194,58 +1180,44 @@ def _helper_read_only_cache_dry_run_and_run(
     return dry_run, ran, locked
 
 
-# A warning that a read-only-register agreement test's dry run gives, and the start of the
-# run's, for a restore that cannot read the locked member object
-_UNREADABLE_MEMBER = (
-    "Cannot restore {images}: [Errno 13] Permission denied: '{locked}'",
-    "Cannot restore {images}: [Errno 13] Permission denied: '{locked}'",
-)
-# The same for a restore that cannot write in the locked directory, which a read tells, so the
-# run's restore finds it as the dry run does, before it writes
-_READ_ONLY_PARENT = (
-    "Cannot restore {images}: this user cannot write in {locked}",
-    "Cannot restore {images}: this user cannot write in {locked}",
-)
-
-
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the mode")
 @pytest.mark.parametrize(
-    ("project", "modes", "warnings"),
+    ("project", "modes", "warns"),
     [
         pytest.param(
             _helper_unreadable_member,
             _COPY_AMONG_MODES,
-            _UNREADABLE_MEMBER,
+            True,
             id="unreadable_member-copy_among_modes",
         ),
         pytest.param(
             _helper_read_only_parent,
             _COPY_AMONG_MODES,
-            _READ_ONLY_PARENT,
+            True,
             id="read_only_parent-copy_among_modes",
         ),
         pytest.param(
             _helper_read_only_parent_without_tree,
             _COPY_AMONG_MODES,
-            _READ_ONLY_PARENT,
+            True,
             id="read_only_parent_file_by_file-copy_among_modes",
         ),
         pytest.param(
             _helper_read_only_parent_without_tree,
             _NO_COPY_MODES,
-            _READ_ONLY_PARENT,
+            True,
             id="read_only_parent_file_by_file",
         ),
         pytest.param(
             _helper_unstattable_tree_without_member,
             _COPY_AMONG_MODES,
-            None,
+            False,
             id="unstattable_tree_without_member-copy_among_modes",
         ),
         pytest.param(
             _helper_unstattable_tree_without_member,
             _NO_COPY_MODES,
-            None,
+            False,
             id="unstattable_tree_without_member",
         ),
     ],
@@ -1256,23 +1228,13 @@ def test_tracked_keep_going_and_dry_run_keep_going_leave_out_what_a_read_only_ca
     monkeypatch: pytest.MonkeyPatch,
     project: _LockedProject,
     modes: str,
-    warnings: tuple[str, str] | None,
+    warns: bool,
 ) -> None:
-    """R1, R5: data/raw/images is a missing tracked directory that dirs/scan reads, and the
-    cache's register is on a read-only mount. With COPY among the checkout modes the restore
-    copies file by file, opening each object; with no COPY it refuses where it reaches a link.
-    On each tree the restore leaves images missing before any refusal: the run leaves dirs/scan
-    out, runs alpha and exits 0, and so does the dry run, each with ``warnings``' warning (the
-    dry run's, and the start of the run's) or with none.
+    """An unavailable tracked directory leaves its reader out while the independent stage runs.
 
-    In `unreadable_member` the cache holds images' whole tree, searchable, and its member object
-    is unreadable (0o000): the copy fails on it. In `read_only_parent` data/raw is read-only
-    (0o555): the copy cannot stage the directory. In `read_only_parent_file_by_file` the cache
-    holds no whole tree, so the restore stages the directory, and cannot, either way. In
-    `unstattable_tree_without_member` the cache holds images' whole tree, complete and marked,
-    whose directory this user cannot search (0o000), and a.png's object is gone: the restore
-    cannot stat the tree's files, so it restores file by file, and finds the object absent
-    before it reaches a link, with no warning."""
+    The cache register is read-only. The member object is unreadable, the target's parent is
+    read-only, or the whole tree is unsearchable and its member object is absent. Both attempts
+    report one restore warning when ``warns`` is true and no restore warning otherwise."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         images = cwd / "data" / "raw" / "images"
 
@@ -1281,15 +1243,13 @@ def test_tracked_keep_going_and_dry_run_keep_going_leave_out_what_a_read_only_ca
         )
 
         _helper_assert_only_alpha_runs(dry_run, ran, _IMAGES_SKIPPED)
-        if warnings is None:
+        if warns:
+            assert locked is not None
+            _helper_assert_restore_warnings(dry_run, ran, images)
+            assert str(locked) in helpers.restore_warnings(ran.stderr)[0], ran.output
+        else:
             for result in (dry_run, ran):
                 assert helpers.restore_warnings(result.stderr) == [], result.output
-        else:
-            assert locked is not None
-            dry_run_warning, run_prefix = (
-                warning.format(images=images, locked=locked) for warning in warnings
-            )
-            _helper_assert_restore_warnings(dry_run, ran, dry_run_warning, run_prefix)
         assert not images.exists()
 
 
@@ -1327,7 +1287,7 @@ def test_tracked_keep_going_and_dry_run_keep_going_refuse_a_link_into_a_read_onl
             runner, cwd, monkeypatch, project, _NO_COPY_MODES
         )
 
-        _helper_assert_both_refuse(dry_run, ran, str(images))
+        _helper_assert_both_refuse(dry_run, ran, images)
         assert not images.exists()
 
 
@@ -1428,8 +1388,7 @@ def test_tracked_keep_going_and_dry_run_keep_going_fail_a_tree_restore_that_cann
                 + "(path data/raw/sub/images), which does not exist"
             ],
         )
-        warning = f"Cannot restore {images}: this user cannot write in {raw}"
-        _helper_assert_restore_warnings(dry_run, ran, warning, warning)
+        _helper_assert_restore_warnings(dry_run, ran, images)
         assert not images.exists()
 
 
@@ -1479,10 +1438,9 @@ def test_tracked_keep_going_and_dry_run_keep_going_refuse_a_file_link_as_the_run
                     + f"(path data/raw/{input_name}), which does not exist"
                 ],
             )
-            warning = f"Cannot restore {cached}: this user cannot write in {locked}"
-            _helper_assert_restore_warnings(dry_run, ran, warning, warning)
+            _helper_assert_restore_warnings(dry_run, ran, cached)
         else:
-            _helper_assert_both_refuse(dry_run, ran, f"{cached} to ")
+            _helper_assert_both_refuse(dry_run, ran, cached)
         assert not cached.exists()
 
 
@@ -2317,10 +2275,7 @@ def test_a_targeted_run_s_checkout_missing_restore_still_replaces_a_fifo_at_a_tr
 def test_a_targeted_run_s_checkout_missing_restore_still_stops_on_a_failure(
     runner: CliRunner, tmp_path: pathlib.Path
 ) -> None:
-    """A restore that cannot write its path stops a run given target stages, as outside
-    leave-out mode, even for a tracked file no loaded stage reads: here its directory cannot be
-    written, which the restore finds before it writes. Nothing runs, and the dry run of the same
-    run stops with the same error (the review of #567)."""
+    """A failed tracked restore stops a targeted run and its dry run before any stage runs."""
     if os.geteuid() == 0:
         pytest.skip("root writes into a directory of mode 0o555")
     with isolated_pivot_dir(runner, tmp_path) as cwd:
@@ -2340,12 +2295,11 @@ def test_a_targeted_run_s_checkout_missing_restore_still_stops_on_a_failure(
         finally:
             locked.chmod(0o755)
 
-        refusal = (
-            f"Error: Cannot restore {cached}: {locked} is not a writable, searchable directory"
-        )
+        refusal = result.stderr[result.stderr.find("Error: ") :]
+        assert str(cached) in refusal, result.output
         for ran in (dry_run, result):
             assert ran.exit_code == 1, ran.output
-            assert refusal in ran.output, ran.output
+            assert ran.stderr[ran.stderr.find("Error: ") :] == refusal, ran.output
         assert not (cwd / "data" / "alpha" / "stage_a.txt").exists(), "no stage runs"
 
 

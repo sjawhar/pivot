@@ -464,17 +464,20 @@ def keys_of(members: listing.DirListing) -> list[tuple[str, str]]:
     return registry.map_instance_keys(entry["relpath"] for entry in members["files"])
 
 
-def read_keys(
+def read_keys(  # noqa: PLR0913 - the source and its producer beside where its listing is read
     source: types.ArtifactIdentity,
     producer: registry.RegistryStageInfo,
     lock_data: types.LockData | None,
     *,
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path | None,
+    published: cache.Published | None = None,
 ) -> list[tuple[str, str]]:
     """The (instance key, file key) of each file of directory output ``source``, by the listing
     ``producer``'s lock (``lock_data``) records for it: the listing committed beside the lock
-    that is current (``lock.current_stages_dir``), else the cache's copy.
+    that is current (``lock.current_stages_dir``), else the cache's copy as the run's downloads
+    leave it, also past a committed listing the read refuses (``listing.read`` with
+    ``published``; None, as in the run, for the cache as it stands).
 
     Raises:
         ListingMissingError: The lock records no such directory, or neither the committed
@@ -493,7 +496,7 @@ def read_keys(
         lock_data,
         listing.output_listing_path(lock.current_stages_dir(stages_dir, producer["name"]), source),
     )
-    return keys_of(listing.read(committed, record, cache_dir))
+    return keys_of(listing.read(committed, record, cache_dir, published=published))
 
 
 UPSTREAM_NOT_EXPANDED_REASON = "mapped over the instances of '{}', which is not expanded"
@@ -582,15 +585,18 @@ def expand_current(
         read = read_by_source.get(source)
         if read is None:
             try:
-                read = source_keys(
-                    source,
-                    pipeline.get_stage(producer),
-                    locks[producer],
-                    default_state_dir=default_state_dir,
-                    cache_dir=cache_dir,
-                    fetched=fetched,
-                    resolved=resolved,
-                    workspace=None,
+                read = _fetched_keys(
+                    source_keys(
+                        source,
+                        pipeline.get_stage(producer),
+                        locks[producer],
+                        default_state_dir=default_state_dir,
+                        cache_dir=cache_dir,
+                        published=None,
+                        resolved=resolved,
+                        workspace=None,
+                    ),
+                    fetched,
                 )
             except OSError as error:
                 read = error
@@ -662,18 +668,18 @@ class SourceKeys(NamedTuple):
     (``refusal_reason`` words it): ``ListingMissingError`` or ``CorruptListingError`` when no
     listing could be read, ``PipelineConfigError`` when a file's key cannot name a stage."""
     missing: MissingListing | None
-    """The missing listing's record and recorder, else None when the committed file, the cache
-    or ``fetched`` holds it."""
+    """The missing listing's record and recorder, else None when the committed file or the cache,
+    as the run's downloads leave it, holds it."""
 
 
-def source_keys(
+def source_keys(  # noqa: PLR0913 - the source and its producer beside where its listing is read
     source: types.ArtifactIdentity,
     producer: registry.RegistryStageInfo,
     lock_data: types.LockData | None,
     *,
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path | None,
-    fetched: Mapping[str, listing.DirListing] | None,
+    published: cache.Published | None,
     resolved: ResolvedListingLookup | None,
     workspace: store_mod.WorkspaceStore | None,
 ) -> SourceKeys:
@@ -681,12 +687,14 @@ def source_keys(
     lock is ``lock_data``, as ``expand_current`` reads them: for a producer the run-cache walk
     resolved from a row (``resolved``, ``explain.WalkListing``), from the listing the walk read,
     else the cache's object, as a restore of the row reads it, never an older lock's committed
-    file; for any other, ``read_keys``. Then ``workspace`` or (for a missing listing only)
-    ``fetched``, a listing a remote read brought into the cache. A listing the walk or a fetch
-    read is checked against the record as the run's read of that cache object checks it
-    (``cache.downloaded_listing``). Or why its templates cannot expand, with the record of a
-    listing that none holds, including the words for hash, count and size refusals: a run-cache
-    row's for a producer the walk resolved from a row, its lock's for any other."""
+    file; for any other, ``read_keys``. The cache is read as the run's downloads leave it
+    (``published``, the walk's; None, as in the run, for the cache as it stands), so a listing a
+    row's read downloaded stands in for the object the cache lacks, past a committed file that is
+    missing or refused alike. Then ``workspace``. A listing the walk read is checked against the
+    record as the run's read of that cache object checks it (``cache.downloaded_listing``). Or
+    why its templates cannot expand, with the record of a listing that none holds, including the
+    words for hash, count and size refusals: a run-cache row's for a producer the walk resolved
+    from a row, its lock's for any other."""
     record = recorded_directory(source, lock_data)
     walked = None if record is None or resolved is None else resolved(source, record["hash"])
     recorded_by = listing.LOCK_OR_PVT_RECORDS if walked is None else listing.RUN_CACHE_ROW_RECORDS
@@ -695,7 +703,9 @@ def source_keys(
             members = (
                 cache.downloaded_listing(walked.members, record, recorded_by=recorded_by)
                 if walked.members is not None
-                else listing.read(None, record, cache_dir, recorded_by=recorded_by)
+                else listing.read(
+                    None, record, cache_dir, recorded_by=recorded_by, published=published
+                )
             )
             return SourceKeys(keys_of(members), None)
         return SourceKeys(
@@ -705,6 +715,7 @@ def source_keys(
                 lock_data,
                 default_state_dir=default_state_dir,
                 cache_dir=cache_dir,
+                published=published,
             ),
             None,
         )
@@ -720,21 +731,31 @@ def source_keys(
             except (exceptions.ListingMissingError, exceptions.PipelineConfigError) as error:
                 return SourceKeys(error, None)
             return SourceKeys(keys, None)
-        if isinstance(e, exceptions.CorruptListingError):
+        if isinstance(e, exceptions.CorruptListingError) or record is None:
             return SourceKeys(e, None)
-        if record is None:
-            return SourceKeys(e, None)
-        members = None if fetched is None else fetched.get(record["hash"])
-        if members is None:
-            return SourceKeys(e, MissingListing(record, recorded_by))
-        try:
-            return SourceKeys(
-                keys_of(cache.downloaded_listing(members, record, recorded_by=recorded_by)), None
-            )
-        except (exceptions.CorruptListingError, exceptions.PipelineConfigError) as error:
-            return SourceKeys(error, None)
+        return SourceKeys(e, MissingListing(record, recorded_by))
     except exceptions.PipelineConfigError as e:
         return SourceKeys(e, None)
+
+
+def _fetched_keys(read: SourceKeys, fetched: Mapping[str, listing.DirListing] | None) -> SourceKeys:
+    """``read``, or where the listing it names missing is one a pull dry run fetched from the
+    remote (``fetched``, by directory hash), that listing's keys, checked against its record as
+    the pull's read of the cache object it downloads checks it (``cache.downloaded_listing``). A
+    pull fetches only a missing listing, so a committed listing ``read`` refused still refuses."""
+    missing = read.missing
+    members = None if missing is None or fetched is None else fetched.get(missing.record["hash"])
+    if missing is None or members is None:
+        return read
+    try:
+        return SourceKeys(
+            keys_of(
+                cache.downloaded_listing(members, missing.record, recorded_by=missing.recorded_by)
+            ),
+            None,
+        )
+    except (exceptions.CorruptListingError, exceptions.PipelineConfigError) as error:
+        return SourceKeys(error, None)
 
 
 def instance_files(

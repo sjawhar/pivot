@@ -74,6 +74,7 @@ def stage_claims(
     recorder: ownership.MemberRecorder | None = None,
     *,
     stage_lock: lock.StageLock,
+    published: cache.Published | None = None,
 ) -> ownership.StageClaims:
     """The stage's claims on the ``*.pvt`` files in its workspace outputs
     (``ownership.StageClaims``), from its lock (``stage_lock``, which read ``lock_data``; a
@@ -86,21 +87,24 @@ def stage_claims(
         no_commit_record,
         cache_dir=store.cache_dir,
         recorder=recorder,
+        published=published,
         listing_readers=ownership.lock_listing_readers(
-            stage_lock, lock_data, paths, store.cache_dir
+            stage_lock, lock_data, paths, store.cache_dir, published=published
         ),
     )
 
 
 class _ListingOnce:
     """The listing of directory output ``ref`` at ``record`` as the run reads it once its
-    downloads ran (``cache.Published.listing_after``), read at most once: its committed file
-    beside ``listing_lock``, else the cache's object, whose hash, count and size refusals name
-    ``recorded_by``, else the one a row's read downloaded. An output check's hash reads it for the
-    size of an object a link names (``read``), its restore for its members (``members``), which
-    names a listing that cannot be restored from (the stage runs, which rewrites it) once while
-    the file the read took first is unchanged on disk (``read_warnings.warn_once``). A read that
-    takes the file shows that problem gone, so it is named again if it comes back
+    downloads ran, read at most once: its committed file beside ``listing_lock``, else the
+    cache's object as those downloads leave it, also past a committed file the read refuses
+    (``listing.read`` with ``published``); with no lock, the cache's object, whose hash, count
+    and size refusals name ``recorded_by``, else the one a row's read downloaded
+    (``cache.Published.listing_after``). An output check's hash reads it for the size of an
+    object a link names (``read``), its restore for its members (``members``), which names a
+    listing that cannot be restored from (the stage runs, which rewrites it) once while the file
+    the read took first is unchanged on disk (``read_warnings.warn_once``). A read that takes
+    the file shows that problem gone, so it is named again if it comes back
     (``_LISTING_CHECK``)."""
 
     def __init__(  # noqa: PLR0913 - the output and its record beside where the run reads it
@@ -132,21 +136,21 @@ class _ListingOnce:
         committed = self._committed
         try:
             if committed is None:
-                found = self._store.cached_listing(self._record, recorded_by=self._recorded_by)
+                found = self._published.listing_after(
+                    self._store.cached_listing(self._record, recorded_by=self._recorded_by),
+                    self._record,
+                    recorded_by=self._recorded_by,
+                )
             else:
                 try:
-                    found = listing.read(committed, self._record, self._store.cache_dir)
+                    found = listing.read(
+                        committed, self._record, self._store.cache_dir, published=self._published
+                    )
                 except exceptions.ListingMissingError:
                     found = None
-            return self._published.listing_after(
-                found,
-                self._record,
-                recorded_by=listing.LOCK_OR_PVT_RECORDS
-                if committed is not None
-                else self._recorded_by,
-            ), None
         except exceptions.CorruptListingError as e:
             return None, e
+        return found, None
 
     def members(self) -> listing.DirListing | None:
         """The listing, for the output's restore, which names a refusal of it once."""

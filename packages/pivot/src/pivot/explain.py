@@ -109,14 +109,16 @@ def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can com
     cache's object, as a restore of the row reads it, never the committed listing file of the
     producer's older lock. For any other producer, its committed listing file beside its current
     lock (``lock.current_stages_dir`` of its configured directory in ``stages_dirs``), else the
-    cache's object. Where neither gives it, the one a row's read downloaded into the cache
-    (``published``; the run's is empty, ``cache.Published.listing_after``). A listing the walk or
-    a download read is checked against the record as the run's read of the cache object checks
-    it (``cache.downloaded_listing``). A listing is read only for a dependency on one of its
-    directory's files, once per directory, so a fresh clone needs no pull; ``read``, when given,
-    keeps each listing read, so a caller that asks for many stages reads each one once. If the
-    listing is missing or its committed file cannot be used (``listing.read``), the files are left
-    to be hashed on disk. For an unusable listing, ``unreadable`` receives the reason for each
+    cache's object. The cache is read as the run's downloads leave it (``published``; the run's
+    is empty): where it lacks the object, the listing a row's read downloaded stands in for it,
+    past a committed file that is missing or refused alike, as in the run (``listing.read``). A
+    listing the walk read is checked against the record as the run's read of the cache object
+    checks it (``cache.downloaded_listing``). A listing is read only for a dependency on one of
+    its directory's files, once per directory, so a fresh clone needs no pull; ``read``, when
+    given, keeps each listing read, so a caller that asks for many stages reads each one once, as
+    the run's record of its producers does (``decision_inputs.Producers``). If the listing is
+    missing or its committed file cannot be used (``listing.read``), the files are left to be
+    hashed on disk. For an unusable listing, ``unreadable`` receives the reason for each
     dependency on it. Hash, count and size refusals name the run-cache row for a producer a row
     resolved, its lock otherwise. It is the consumer's problem, not every stage's.
     """
@@ -146,12 +148,12 @@ def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can com
             if walked is not None and walked.members is not None:
                 found = cache.downloaded_listing(walked.members, record, recorded_by=recorded_by)
             else:
-                found = _read_listing(committed, record, cache_dir, read, recorded_by=recorded_by)
-                if isinstance(found, exceptions.ListingMissingError):
-                    found = published.listing_after(None, record, recorded_by=recorded_by)
+                found = _read_listing(
+                    committed, record, cache_dir, read, recorded_by=recorded_by, published=published
+                )
         except exceptions.CorruptListingError as e:
             found = e
-        if found is None:
+        if isinstance(found, exceptions.ListingMissingError):
             continue
         if isinstance(found, exceptions.CorruptListingError):
             if unreadable is not None:
@@ -164,23 +166,25 @@ def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can com
     return hashes
 
 
-def _read_listing(
+def _read_listing(  # noqa: PLR0913 - the listing's places beside the reads kept
     committed: pathlib.Path | None,
     record: types.DirHash,
     cache_dir: pathlib.Path | None,
     read: ReadListings | None,
     *,
     recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
+    published: cache.Published,
 ) -> listing.DirListing | exceptions.ListingMissingError | exceptions.CorruptListingError:
-    """The listing or its read error, reused from ``read`` when present. Hash, count and size
-    refusals name ``recorded_by`` (``listing.read``)."""
+    """The listing or its read error (``listing.read`` with ``published``), reused from
+    ``read`` when present: the first read's answer stands, as the run's record of a listing it
+    read does. Hash, count and size refusals name ``recorded_by``."""
     key = (committed, record["hash"], recorded_by)
     if read is not None and key in read:
         return read[key]
     try:
         members: (
             listing.DirListing | exceptions.ListingMissingError | exceptions.CorruptListingError
-        ) = listing.read(committed, record, cache_dir, recorded_by=recorded_by)
+        ) = listing.read(committed, record, cache_dir, recorded_by=recorded_by, published=published)
     except (exceptions.ListingMissingError, exceptions.CorruptListingError) as e:
         members = e
     if read is not None:
@@ -208,27 +212,6 @@ def _find_tracked_ancestor(dep: Path, tracked_trie: pygtrie.Trie[str]) -> Path |
     return None
 
 
-def _tracked_members(
-    tracked_path: Path,
-    pvt_data: track.PvtData,
-    cache_dir: pathlib.Path | None,
-    published: cache.Published,
-) -> listing.DirListing:
-    """The listing of tracked directory ``tracked_path`` as the run reads it once its downloads
-    ran: ``track.tracked_members``, else the one a row's read downloaded into the cache
-    (``published``, ``cache.Published.listing_after``). Raises ``ListingMissingError`` or
-    ``CorruptListingError`` as ``track.tracked_members`` does where no download gives it."""
-    try:
-        return track.tracked_members(tracked_path, pvt_data, cache_dir)
-    except exceptions.ListingMissingError:
-        record = track.pvt_to_hash_info(pvt_data)
-        assert types.is_dir_hash(record), "only a tracked directory has a listing"
-        found = published.listing_after(None, record)
-        if found is None:
-            raise
-        return found
-
-
 def find_tracked_hash(
     dep: Path,
     tracked_files: Mapping[str, track.PvtData],
@@ -241,9 +224,9 @@ def find_tracked_hash(
 
     Returns HashInfo if dep is tracked (exact match, or a file or directory inside a tracked
     directory, found in its listing as the run reads it once its downloads ran:
-    ``_tracked_members``), None otherwise. ``tracked_trie`` keys each path of ``tracked_files``
-    by its ``Path.parts``. A missing dependency's explanation takes its hash from here
-    (``dependency_hashes``).
+    ``track.tracked_members`` with ``published``), None otherwise. ``tracked_trie`` keys each
+    path of ``tracked_files`` by its ``Path.parts``. A missing dependency's explanation takes its
+    hash from here (``dependency_hashes``).
     """
     tracked_path = _find_tracked_ancestor(dep, tracked_trie)
     if not tracked_path:
@@ -259,7 +242,7 @@ def find_tracked_hash(
     if "nfiles" not in pvt_data:
         return None  # Single file .pvt can't contain nested paths
     try:
-        members = _tracked_members(tracked_path, pvt_data, cache_dir, published)
+        members = track.tracked_members(tracked_path, pvt_data, cache_dir, published=published)
     except exceptions.ListingMissingError:
         return None
     relpath = dep.relative_to(tracked_path).as_posix()
@@ -299,12 +282,14 @@ def tracked_directory_listing(
     published: cache.Published,
 ) -> listing.DirListing:
     """The listing of directory ``dep``, a tracked directory or one inside it, which
-    ``find_tracked_hash`` gave a directory hash (``_tracked_members``). Raises
-    ``ListingMissingError`` or ``CorruptListingError`` when the tracked directory's listing
-    cannot be read."""
+    ``find_tracked_hash`` gave a directory hash (``track.tracked_members`` with ``published``).
+    Raises ``ListingMissingError`` or ``CorruptListingError`` when the tracked directory's
+    listing cannot be read."""
     tracked_path = _find_tracked_ancestor(dep, tracked_trie)
     assert tracked_path is not None, "find_tracked_hash found the tracked directory"
-    members = _tracked_members(tracked_path, tracked_files[str(tracked_path)], cache_dir, published)
+    members = track.tracked_members(
+        tracked_path, tracked_files[str(tracked_path)], cache_dir, published=published
+    )
     if dep == tracked_path:
         return members
     directory = _sub_listing(members, dep.relative_to(tracked_path).as_posix())
@@ -363,8 +348,8 @@ def _restored_directory_hash(
     """The hash ``store.hash_artifact`` gives directory dependency ``ref``, which it hashed from
     the disk as ``hashed``, once the restore writes each path of ``restored`` that the
     directory holds: a file at its ``.pvt``'s hash, size and executable bit, a directory with
-    its listing's files and empty directories (``_tracked_members``). None for a directory that
-    holds none."""
+    its listing's files and empty directories (``track.tracked_members`` with ``published``).
+    None for a directory that holds none."""
     root = path_forms.resolved(store.checkout(ref)).parts
     if not restored.written.has_subtrie(root):
         return None
@@ -386,7 +371,9 @@ def _restored_directory_hash(
                 )
             )
             continue
-        members = _tracked_members(pathlib.Path(path), pvt_data, store.cache_dir, published)
+        members = track.tracked_members(
+            pathlib.Path(path), pvt_data, store.cache_dir, published=published
+        )
         files.extend(
             types.DirManifestEntry(
                 relpath=f"{relpath}/{entry['relpath']}",

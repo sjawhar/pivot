@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import pathlib
 from collections import defaultdict
 from typing import TYPE_CHECKING
 
@@ -30,7 +31,6 @@ if TYPE_CHECKING:
         Sequence,
     )
     from contextlib import AbstractAsyncContextManager
-    from pathlib import Path
 
     from pivot.remote import protocol
 
@@ -231,30 +231,33 @@ def _failed(hash_: str, error: Exception) -> TransferResult:
     return TransferResult(hash=hash_, success=False, error=exceptions.describe_error(error))
 
 
-async def transfer_batch[C](
-    items: list[tuple[str, Path]],
+async def transfer_batch[C, S](
+    items: list[tuple[str, S]],
     concurrency: int,
     callback: Callable[[int, int, str], None] | None,
     *,
     open_client: Callable[[], AbstractAsyncContextManager[C]],
-    transfer_one: Callable[[C, str, Path], Awaitable[None]],
+    transfer_one: Callable[[C, str, S], Awaitable[None]],
     metric: str,
 ) -> list[TransferResult]:
-    """Run ``transfer_one`` for every ``(hash, local_path)`` in parallel on one client
-    (``_batch``).
+    """Run ``transfer_one`` for every ``(hash, source)`` in parallel on one client (``_batch``):
+    ``source`` is a local file's path, or an upload's bytes held in memory.
 
     A transfer that raises becomes its ``_failed`` result, so one failed file never stops the
-    rest. ``callback(completed, total, file_name)`` runs after each success.
+    rest. ``callback(completed, total, name)`` runs after each success, ``name`` the file's
+    name, or the hash of bytes.
     """
     completed = 0
 
-    async def transfer(client: C, item: tuple[str, Path]) -> None:
+    async def transfer(client: C, item: tuple[str, S]) -> None:
         nonlocal completed
-        hash_, local_path = item
-        await transfer_one(client, hash_, local_path)
+        hash_, source = item
+        await transfer_one(client, hash_, source)
         completed += 1
         if callback:
-            callback(completed, len(items), local_path.name)
+            callback(
+                completed, len(items), source.name if isinstance(source, pathlib.Path) else hash_
+            )
 
     async def run(client: C) -> list[TransferResult]:
         done = await _each(client, items, concurrency, transfer)

@@ -349,13 +349,6 @@ def _write_fallback_content(
     )
 
 
-def _refuse_swap(target: ownership.ForcedRestore, entry: pathlib.Path) -> None:
-    """Raise if the entry the swap of ``target`` removes holds a user's file."""
-    refusal = ownership.swap_refusal(project.get_project_root(), target, entry)
-    if refusal is not None:
-        raise refusal
-
-
 def _replace_checked[T](
     dest_path: pathlib.Path,
     target: ownership.ForcedRestore,
@@ -367,7 +360,10 @@ def _replace_checked[T](
         refusal = ownership.forced_restore_refusal(project.get_project_root(), [target])
         if refusal is not None:
             raise refusal
-        return replace(lock_token, functools.partial(_refuse_swap, target))
+        return replace(
+            lock_token,
+            functools.partial(ownership.refuse_swap, project.get_project_root(), target),
+        )
 
 
 def _reason(error: exceptions.PivotError | OSError) -> str:

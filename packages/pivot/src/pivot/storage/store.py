@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import os
 import pathlib
 from typing import TYPE_CHECKING, NamedTuple, TypedDict
@@ -277,12 +278,9 @@ class WorkspaceStore:
         """Remove the entry at ``path`` (``cache.remove_output_checked``), checking what it
         removes just before as a replacement of ``target`` (``ownership.swap_refusal``)."""
 
-        def refuse_moved(entry: pathlib.Path) -> None:
-            refusal = ownership.swap_refusal(self._project_root, target, entry)
-            if refusal is not None:
-                raise refusal
-
-        cache.remove_output_checked(path, refuse_moved, state_dir)
+        cache.remove_output_checked(
+            path, functools.partial(ownership.refuse_swap, self._project_root, target), state_dir
+        )
 
     def prepare_commit(
         self,
@@ -355,12 +353,6 @@ class WorkspaceStore:
         """
         if self._cache_dir is not None and ref.tag is not types.ArtifactTag.METRIC:
             target = self._write_target(ref, claims, written)
-
-            def refuse_moved(entry: pathlib.Path) -> None:
-                refusal = ownership.swap_refusal(self._project_root, target, entry)
-                if refusal is not None:
-                    raise refusal
-
             cache.store_hashed_output(
                 path,
                 hashed,
@@ -368,7 +360,7 @@ class WorkspaceStore:
                 self._checkout_modes,
                 state_dir=state_dir,
                 verify=True,
-                before_remove=refuse_moved,
+                before_remove=functools.partial(ownership.refuse_swap, self._project_root, target),
             )
         return hashed["record"] if "listing" in hashed else hashed
 
@@ -398,9 +390,10 @@ class WorkspaceStore:
         The stage's own ``*.pvt`` files are ``ownership.stage_members`` of ``claims`` and the
         restored hash, whose files a directory's listing names: ``members``, else the cache's
         listing, read once here for the checks and the restore. The checks before any write are
-        ``restore_problem``'s, which a prediction makes alone. ``ownership.record_restored``
-        records the ones ``output_hash`` writes that the stage's lock does not list before the
-        restore writes them. ``recorded`` and ``stop`` are as ``cache.restore_from_cache`` says.
+        ``_restore_target``'s (``cache.restore_preflight_problem``), which a prediction makes too.
+        ``ownership.record_restored`` records the ones ``output_hash`` writes that the stage's
+        lock does not list before the restore writes them. ``recorded`` and ``stop`` are as
+        ``cache.restore_from_cache`` says.
         """
         checked = self._restore_target(ref, output_hash, members, claims, None)
         if checked is None:
@@ -408,12 +401,6 @@ class WorkspaceStore:
         output_path, target, members = checked
         if claims is not None:
             ownership.record_restored(lambda: claims, output_path, output_hash, members)
-
-        def before_swap(entry: pathlib.Path) -> None:
-            refusal = ownership.swap_refusal(self._project_root, target, entry)
-            if refusal is not None:
-                raise refusal
-
         assert self._cache_dir is not None, "a restore target has a cache"
         return cache.restore_from_cache(
             output_path,
@@ -422,7 +409,7 @@ class WorkspaceStore:
             checkout_modes=checkout_modes if checkout_modes is not None else self._checkout_modes,
             state_dir=state_dir,
             members=members,
-            before_swap=before_swap,
+            before_swap=functools.partial(ownership.refuse_swap, self._project_root, target),
             recorded=recorded,
             stop=stop,
         )
@@ -439,8 +426,10 @@ class WorkspaceStore:
         """Raise what ``restore_from_cache`` of ``ref`` meets before it writes anything, as reads
         tell: a prediction, which restores nothing, ends where and as the restore ends. The
         refusal of a control path or of a user's file in the output (``_output_target``,
-        ``ownership.refuse_output_replacements``), then what the restore's writes meet that a
-        read tells (``cache.restore_problem``, with the prediction's ``foreseen``)."""
+        ``ownership.refuse_output_replacements``), the checks the restore makes before it calls
+        ``cache.restore_from_cache`` (``cache.restore_preflight_problem``), then, with the
+        prediction's ``foreseen``, what that call meets that a read tells
+        (``cache.restore_problem``)."""
         self._restore_target(ref, output_hash, members, claims, foreseen)
 
     def _restore_target(
@@ -451,7 +440,8 @@ class WorkspaceStore:
         claims: ownership.StageClaims | None,
         foreseen: cache.ForeseenRestores | None,
     ) -> _RestoreTarget | None:
-        """The checks a restore of ``ref`` makes before it writes, all reads (``restore_problem``),
+        """The checks a restore of ``ref`` makes before it writes, all reads (``restore_problem``):
+        with a prediction's ``foreseen``, also what ``cache.restore_from_cache`` meets after them;
         and what it restores; None where it restores nothing: no cache, a metric, a directory
         whose listing the cache lacks."""
         if self._cache_dir is None:
@@ -475,14 +465,20 @@ class WorkspaceStore:
                 path, claims, restored=output_hash, restored_members=members
             ),
         )
-        problem = cache.restore_problem(
-            output_path,
-            output_hash,
-            self._cache_dir,
-            foreseen,
-            members=members,
-            checkout_modes=self._checkout_modes,
+
+        problem = cache.restore_preflight_problem(
+            output_path, output_hash, self._cache_dir, foreseen, checkout_modes=self._checkout_modes
         )
+        if problem is None and foreseen is not None:
+            problem = cache.restore_problem(
+                output_path,
+                output_hash,
+                self._cache_dir,
+                foreseen,
+                members=members,
+                checkout_modes=self._checkout_modes,
+                before_swap=functools.partial(ownership.refuse_swap, self._project_root, target),
+            )
         if problem is not None:
             raise problem
         return _RestoreTarget(output_path, target, members)

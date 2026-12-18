@@ -8,7 +8,7 @@ from pivot.remote import config as remote_config
 from pivot.remote import storage
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Mapping
+    from collections.abc import AsyncIterator, Callable, Mapping, Sequence
     from pathlib import Path
 
     from pivot.remote import keys
@@ -39,10 +39,13 @@ class RemoteStorage(Protocol):
 
     async def upload_batch(
         self,
-        items: list[tuple[Path, str]],
+        items: Sequence[tuple[Path | bytes, str]],
         concurrency: int = ...,
         callback: Callable[[int, int, str], None] | None = None,
-    ) -> list[TransferResult]: ...
+    ) -> list[TransferResult]:
+        """Upload each object of ``items`` from its source, a local file or its bytes held in
+        memory, ``concurrency`` at once: every upload's result, a failed one reported in it."""
+        ...
 
     async def download_batch(
         self,

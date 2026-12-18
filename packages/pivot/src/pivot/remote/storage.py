@@ -11,7 +11,15 @@ from pivot.remote import batch, keys
 from pivot.remote import config as remote_config
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
+    from collections.abc import (
+        AsyncGenerator,
+        AsyncIterator,
+        Awaitable,
+        Callable,
+        Generator,
+        Mapping,
+        Sequence,
+    )
     from pathlib import Path
 
     import aioboto3
@@ -233,19 +241,31 @@ async def _read_verified[T](
     return reading.result()
 
 
+def _parts(source: Path | bytes) -> Generator[bytes]:
+    """``source``'s bytes, ``STREAM_CHUNK_SIZE`` at a time: a file read a part at a time, or
+    slices of bytes held in memory."""
+    if isinstance(source, bytes):
+        for start in range(0, len(source), STREAM_CHUNK_SIZE):
+            yield source[start : start + STREAM_CHUNK_SIZE]
+        return
+    with source.open("rb") as f:
+        while chunk := f.read(STREAM_CHUNK_SIZE):
+            yield chunk
+
+
 async def _stream_upload(
     s3: S3Client,
     bucket: str,
     key: str,
-    local_path: Path,
+    source: Path | bytes,
 ) -> None:
-    """Upload file to S3 with streaming to avoid memory exhaustion on large files."""
-    file_size = local_path.stat().st_size
+    """Upload a local file, or bytes held in memory, to S3: one ``put_object`` up to
+    ``STREAM_CHUNK_SIZE``, a multipart upload above it, so a large file is never read whole."""
+    size = len(source) if isinstance(source, bytes) else source.stat().st_size
 
-    # For small files (<= 8MB), use simple put_object
-    if file_size <= STREAM_CHUNK_SIZE:
-        with local_path.open("rb") as f:
-            await s3.put_object(Bucket=bucket, Key=key, Body=f.read())
+    if size <= STREAM_CHUNK_SIZE:
+        body = source if isinstance(source, bytes) else source.read_bytes()
+        await s3.put_object(Bucket=bucket, Key=key, Body=body)
         return
 
     # For large files, use multipart upload
@@ -254,12 +274,8 @@ async def _stream_upload(
     parts = list[_MultipartPart]()
 
     try:
-        with local_path.open("rb") as f:
-            part_number = 1
-            while True:
-                chunk = f.read(STREAM_CHUNK_SIZE)
-                if not chunk:
-                    break
+        with contextlib.closing(_parts(source)) as chunks:
+            for part_number, chunk in enumerate(chunks, start=1):
                 part_response = await s3.upload_part(
                     Bucket=bucket,
                     Key=key,
@@ -268,7 +284,6 @@ async def _stream_upload(
                     Body=chunk,
                 )
                 parts.append(_MultipartPart(PartNumber=part_number, ETag=part_response["ETag"]))
-                part_number += 1
 
         await s3.complete_multipart_upload(
             Bucket=bucket,
@@ -500,18 +515,19 @@ class S3Remote:
         except botocore_exc.NoCredentialsError as e:
             raise exceptions.RemoteConnectionError(_AUTH_ERROR_MESSAGE) from e
 
-    async def _upload_one(self, s3: S3Client, hash_: str, local_path: Path) -> None:
-        await _stream_upload(s3, self._bucket, keys.hash_to_key(self._prefix, hash_), local_path)
+    async def _upload_one(self, s3: S3Client, hash_: str, source: Path | bytes) -> None:
+        await _stream_upload(s3, self._bucket, keys.hash_to_key(self._prefix, hash_), source)
 
     async def upload_batch(
         self,
-        items: list[tuple[Path, str]],
+        items: Sequence[tuple[Path | bytes, str]],
         concurrency: int = batch.DEFAULT_CONCURRENCY,
         callback: Callable[[int, int, str], None] | None = None,
     ) -> list[TransferResult]:
-        """Upload multiple files in parallel with streaming for large files."""
+        """Upload many objects in parallel, each from a local file or its bytes held in memory
+        (``_stream_upload``)."""
         return await batch.transfer_batch(
-            [(h, p) for p, h in items],
+            [(h, source) for source, h in items],
             concurrency,
             callback,
             open_client=self._client,

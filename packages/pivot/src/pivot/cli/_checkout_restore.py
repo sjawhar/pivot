@@ -241,17 +241,6 @@ def refuse(targets: Iterable[ownership.ForcedRestore]) -> None:
         raise click.ClickException(display.text_of(refusal))
 
 
-def _refuse_swap(target: ownership.ForcedRestore, entry: pathlib.Path) -> None:
-    """Raise the refusal, naming the target, if the entry its swap removes, now at ``entry``,
-    holds a user's file (``ownership.swap_refusal``). It stays the ``OutputOwnershipError`` it is,
-    so a restore's cleanup of a backup a killed command left keeps that backup with a warning
-    (``cache._remove_backup_left``); ``_checkout_files_async`` reports a swap's refusal like the
-    others."""
-    refusal = ownership.swap_refusal(project.get_project_root(), target, entry)
-    if refusal is not None:
-        raise refusal
-
-
 def _restore_path_sync(
     path: pathlib.Path,
     expected: Expected,
@@ -412,7 +401,7 @@ def _restore_path_locked(
         state_dir=state_dir,
         lock_token=lock_token,
         members=members,
-        before_swap=functools.partial(_refuse_swap, target),
+        before_swap=functools.partial(ownership.refuse_swap, project.get_project_root(), target),
         recorded=restored,
     )
     if not success:
@@ -469,7 +458,7 @@ async def _checkout_files_async(
         except click.ClickException as e:
             immediate_errors.append(RestoreOutcome("failed", path.name, error=e.message))
         except exceptions.OutputOwnershipError as e:
-            # A swap's refusal (_refuse_swap), reported with the other immediate failures
+            # A swap's refusal (ownership.refuse_swap), reported with the other immediate failures
             immediate_errors.append(RestoreOutcome("failed", path.name, error=display.text_of(e)))
 
     # Anything else a restore raises leaves as an exception group, which the command's error

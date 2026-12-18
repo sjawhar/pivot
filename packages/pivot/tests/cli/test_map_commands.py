@@ -1276,15 +1276,16 @@ def test_a_dry_run_reads_a_committed_listing_without_caching_it(
 
 
 @pytest.mark.usefixtures("moto_services")
-def test_a_row_enabled_push_dry_run_counts_a_committed_listing_the_push_would_cache(
+def test_a_row_enabled_push_dry_run_counts_a_committed_listing_the_push_sends_from_memory(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
     """P20g: the mapped project ran and pushed nothing; then its cache lost p/plan's listing,
     whose committed file stays beside the lock, and kept the objects of the directory's files.
-    `pivot push --remote-run-cache --dry-run p/plan` counts that listing as the cache's, as the
-    push that follows stores it there from the committed file before sending it: the dry run
-    would push p/plan's row, exits 0, stores nothing in the cache and writes nothing on the
-    remote; the push then sends the listing and creates the row."""
+    `pivot push --remote-run-cache --dry-run p/plan` counts that listing as one the push sends,
+    as the push that follows sends it from the committed file's bytes, held in memory: the dry
+    run would push p/plan's row, exits 0, stores nothing in the cache and writes nothing on the
+    remote; the push then sends the listing, creates the row and stores nothing in the cache
+    either."""
     root, home = _project(tmp_path, {"a": 1, "b": 2})
     env = _s3_remote(root, home, moto_services["s3"])
     _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
@@ -1297,6 +1298,7 @@ def test_a_row_enabled_push_dry_run_counts_a_committed_listing_the_push_would_ca
     cache_after_dry = _cache_bytes(root)
     remote_after_dry = _remote_keys(root, home, env, "")
     pushed = helpers.run_pivot(root, home, "push", "--remote-run-cache", "p/plan", extra_env=env)
+    cache_after_push = _cache_bytes(root)
 
     _ok(dry)
     assert [line for line in dry.stdout.splitlines() if "run-cache rows" in line] == [
@@ -1307,6 +1309,7 @@ def test_a_row_enabled_push_dry_run_counts_a_committed_listing_the_push_would_ca
     _ok(pushed)
     assert _pushed_rows(pushed, root, home, env) == _Rows(_rows_line(created=1), ["p/plan"])
     assert listing_hash in _remote_objects(root, home, env)
+    assert cache_after_push == before, "the push sends the listing without storing it"
 
 
 @pytest.mark.usefixtures("moto_services")

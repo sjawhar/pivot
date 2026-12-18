@@ -1121,12 +1121,13 @@ def tracked_members(
     cache_dir: pathlib.Path | None,
     *,
     on_stale: listing.OnStale = listing.OnStale.WARN,
+    published: cache.Published | None = None,
 ) -> listing.DirListing:
     """A tracked directory's listing: for a .pvt an older pivot wrote, the listing it holds
     inline (a ``<path>.pvt.listing`` beside it is a stale one of this pivot's, and is named in
     a warning, not read); else its committed ``<path>.pvt.listing``, or the cache's object at
-    its hash (``listing.read``, which ``on_stale`` passes on). Raises ``CorruptListingError`` or
-    ``ListingMissingError``."""
+    its hash as the run's downloads leave it (``listing.read``, which ``on_stale`` and
+    ``published`` pass on). Raises ``CorruptListingError`` or ``ListingMissingError``."""
     from pivot.types import is_dir_hash
 
     record = pvt_to_hash_info(pvt_data)
@@ -1136,5 +1137,9 @@ def tracked_members(
     if isinstance(parsed, tuple) and parsed[1] is not None and parsed[0]["hash"] == record["hash"]:
         return parsed[1]
     return listing.read(
-        listing.tracked_listing_path(pvt_path), record, cache_dir, on_stale=on_stale
+        listing.tracked_listing_path(pvt_path),
+        record,
+        cache_dir,
+        on_stale=on_stale,
+        published=published,
     )

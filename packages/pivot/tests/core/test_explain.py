@@ -49,6 +49,8 @@ from pivot.types import (
 from tests import helpers
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import click.testing
 
     from pivot.parameters import ParamsOverrides
@@ -1137,6 +1139,71 @@ def test_find_tracked_hash_refuses_an_edited_committed_listing_the_cache_cannot_
             tracked["cache_dir"],
             published=_NO_DOWNLOADS,
         )
+
+
+def _helper_stale_listing(committed: pathlib.Path) -> None:
+    """Leave bytes at ``committed`` that hash to no directory a ``.pvt`` records."""
+    committed.write_bytes(b"stale listing bytes\n")
+
+
+def _helper_directory_listing(committed: pathlib.Path) -> None:
+    """Put a directory where the listing file at ``committed`` is kept."""
+    committed.unlink()
+    committed.mkdir()
+
+
+@pytest.mark.parametrize(
+    "refuse",
+    [
+        pytest.param(_helper_stale_listing, id="stale"),
+        pytest.param(_helper_directory_listing, id="directory"),
+    ],
+)
+def test_find_tracked_hash_reads_past_a_refused_committed_listing_one_a_row_read_downloaded(
+    mock_discovery: compose.Pipeline,
+    runner: click.testing.CliRunner,
+    caplog: pytest.LogCaptureFixture,
+    refuse: Callable[[pathlib.Path], None],
+) -> None:
+    """Past a committed listing that is refused, beside a cache that lost its object, a member's
+    hash comes from the listing a row's read downloaded (``published``), with one warning naming
+    the committed file: what the run's read gives once that download put the object in the
+    cache, which then warns no more."""
+    tracked = _track_corpus(mock_discovery.root, runner)
+    committed = mock_discovery.root / "corpus.pvt.listing"
+    data = committed.read_bytes()
+    cache.get_cache_path(tracked["cache_dir"], listing.digest(data)).unlink()
+    refuse(committed)
+    published = cache.Published(tracked["cache_dir"])
+    published.add_row(set[str](), {listing.digest(data): listing.decode(data)})
+    member = tracked["corpus"] / "sub" / "b.csv"
+
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.listing"):
+        predicted = [
+            explain.find_tracked_hash(
+                member,
+                tracked["tracked_files"],
+                tracked["tracked_trie"],
+                tracked["cache_dir"],
+                published=published,
+            )
+            for _ in range(2)
+        ]
+        listing.store_object(tracked["cache_dir"], listing.digest(data), data)
+        ran = explain.find_tracked_hash(
+            member,
+            tracked["tracked_files"],
+            tracked["tracked_trie"],
+            tracked["cache_dir"],
+            published=_NO_DOWNLOADS,
+        )
+
+    assert predicted == [{"hash": _B_CSV_HASH, "isexec": False}] * 2
+    assert ran == predicted[0]
+    warnings = [record.getMessage() for record in caplog.records]
+    assert len(warnings) == 1, warnings
+    assert "corpus.pvt.listing" in warnings[0], warnings
+    assert "using the cache's copy of that listing" in warnings[0], warnings
 
 
 def test_find_tracked_hash_reads_a_member_from_an_old_directory_pvt_with_one_warning(

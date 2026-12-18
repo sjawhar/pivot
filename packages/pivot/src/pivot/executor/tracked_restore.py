@@ -15,6 +15,7 @@ which give a dry run and a run the same tree, guard that prediction.
 from __future__ import annotations
 
 import enum
+import functools
 import itertools
 import logging
 import pathlib
@@ -147,11 +148,6 @@ def restore_tracked(
     if source.members is not None:
         target["restored_members"] = source.members
 
-    def before_swap(entry: pathlib.Path) -> None:
-        refusal = ownership.swap_refusal(project_root, target, entry)
-        if refusal is not None:
-            raise refusal
-
     checkout_modes = config.get_checkout_mode_order()
     try:
         restored = cache.restore_from_cache(
@@ -161,7 +157,7 @@ def restore_tracked(
             checkout_modes=checkout_modes,
             state_dir=state_dir,
             members=source.members,
-            before_swap=before_swap,
+            before_swap=functools.partial(ownership.refuse_swap, project_root, target),
             recorded=recorded,
         )
     except OSError as e:
@@ -179,6 +175,7 @@ def check_tracked(
     checkout_modes: list[cache.CheckoutMode],
     *,
     state_dir: pathlib.Path,
+    project_root: pathlib.Path,
     links_refused: Mapping[str, str],
     tolerate_failed: bool = True,
 ) -> Check:
@@ -192,16 +189,15 @@ def check_tracked(
     The rules of a tracked path come first: in leave-out mode no entry the restore does not
     replace may stand at the path (``_occupied``, the read the restore makes first); the
     restore's own source (``_source``) must be found (an unavailable listing fails, a missing one
-    is absent); and every object it links must be in the cache (``_absent``), which the restore
-    looks up before it links or copies anything, so one the cache lacks leaves the path absent,
-    with no warning. Then the restore meets what any restore from the cache meets
-    (``cache.restore_from_cache``), as the stages' restores foresee it (``cache.restore_problem``,
-    with ``links_refused`` and the restore's lock in ``state_dir``): an ``OSError`` fails the
-    restore (``_failed``), and a refusal (a ``CacheError``: a link into a cache whose links the
-    run's registration refuses, with no COPY among ``checkout_modes``, or a link to an object
-    whose owner execute bit is not the one its record holds) is raised, as the restore raises
-    it. ``Check.linked`` says whether the restore links the cache's whole tree of a directory as
-    it is (``_linked_tree``).
+    is absent). Then it foresees ``cache.restore_from_cache`` itself, which ``restore_tracked``
+    calls with no check of its own first, in that call's order (``cache.restore_problem``, with
+    ``links_refused``, the restore's lock in ``state_dir`` and the swap check of ``project_root``
+    that each backup a killed restore left meets): an object the call finds missing where it
+    returns False leaves the path absent; an ``OSError`` fails the restore (``_failed``); and a
+    refusal (a ``CacheError``: a link into a cache whose links the run's registration refuses,
+    with no COPY among ``checkout_modes``, or a link to an object whose owner execute bit is not
+    the one its record holds) is raised, as the restore raises it. ``Check.linked`` says whether
+    the restore links the cache's whole tree of a directory as it is (``_linked_tree``).
 
     Raises:
         CacheError: The refusal the restore raises (``cache.restore_problem``).
@@ -212,10 +208,13 @@ def check_tracked(
     source = _source(path, track_data, cache_dir, tolerate_missing=tolerate_failed)
     if isinstance(source, Outcome):
         return Check(source, set())
+    target = ownership.ForcedRestore(
+        replacement=ownership.tracked_restore(path), restored=source.hash, claims=None
+    )
+    if source.members is not None:
+        target["restored_members"] = source.members
+    absent = set[str]()
     try:
-        tree = _linked_tree(source, cache_dir, checkout_modes, links_refused)
-        if _absent(path, source, tree, cache_dir, links_refused):
-            return Check(Outcome.ABSENT, set())
         problem = cache.restore_problem(
             path,
             source.hash,
@@ -223,6 +222,8 @@ def check_tracked(
             cache.ForeseenRestores(links_refused, set[pathlib.Path](), state_dir),
             members=source.members,
             checkout_modes=checkout_modes,
+            before_swap=functools.partial(ownership.refuse_swap, project_root, target),
+            absent=absent,
         )
     except OSError as e:
         return _failed(path, e, tolerate_failed=tolerate_failed)
@@ -230,35 +231,13 @@ def check_tracked(
         raise problem
     if problem is not None:
         return _failed(path, problem, tolerate_failed=tolerate_failed)
+    if absent:
+        return Check(Outcome.ABSENT, set())
+    try:
+        tree = _linked_tree(source, cache_dir, checkout_modes, links_refused)
+    except OSError as error:
+        return _failed(path, error, tolerate_failed=tolerate_failed)
     return Check(Outcome.RESTORED, _created_inside(source.members), linked=tree is not None)
-
-
-def _absent(
-    path: pathlib.Path,
-    source: _Source,
-    tree: pathlib.Path | None,
-    cache_dir: pathlib.Path,
-    links_refused: Mapping[str, str],
-) -> bool:
-    """Whether the cache at ``cache_dir`` lacks an object the restore of ``source`` at ``path``
-    links, as the restore looks them up before it links or copies any (``cache.restore_from_cache``
-    returns False): a file's object; for a directory, each member's wherever the restore goes
-    file by file, which is unless it links ``tree``, the cache's whole tree of it, as it is
-    (``_linked_tree``) and either refuses that link (``cache.link_refusal``, with
-    ``links_refused``) or its swap meets nothing (``cache.swap_problem``): with no tree, with a
-    tree it does not link, and where the tree's swap fails, as the restore falls back."""
-    if not types.is_dir_hash(source.hash):
-        return cache.resolve_cache_object_path(cache_dir, source.hash["hash"], notice=False) is None
-    assert source.members is not None, "a directory is restored from its listing"
-    if tree is not None and (
-        cache.link_refusal(tree, path, links_refused) is not None
-        or cache.swap_problem(path) is None
-    ):
-        return False
-    return any(
-        cache.resolve_cache_object_path(cache_dir, entry["hash"], notice=False) is None
-        for entry in source.members["files"]
-    )
 
 
 def _linked_tree(
