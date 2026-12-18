@@ -2430,10 +2430,10 @@ def _shared_key_fix(
 ) -> tuple[_SharedKeyAdvice, str]:
     """The fix for `holders`, whose writes are built from keys that hold `names`, and the note
     that explains it (`_shared_key_message`)."""
-    if len(names) > 1:
-        # Writes built from keys of different names meet only in the entry's text.
-        return _SharedKeyAdvice.RENAME, ""
-    owner_keys, owners = _shared_key_owners(next(iter(names)), reached)
+    # An entry's text is a name and an item, so names that differ nest and the shortest is the one
+    # the others lie under: its own objects made them. One name's owners lie strictly above it.
+    shared = min(sorted(names), key=len).split(".")
+    owner_keys, owners = _shared_key_owners(shared if len(names) > 1 else shared[:-1], reached)
     if owners:
         advice = _definitions_advice(owners)
         return advice, display.compose(
@@ -2443,6 +2443,9 @@ def _shared_key_fix(
             key=_quoted(owner_keys),
             where=_owners_text(owners, advice),
         )
+    if len(names) > 1:
+        # Writes built from keys of different names with no owner meet only in the entry's text.
+        return _SharedKeyAdvice.RENAME, ""
     if _wraps_through_a_cell(holders):
         return _SharedKeyAdvice.WRAPPER, ""
     objects = [held.holder for held in holders]
@@ -2463,13 +2466,12 @@ def _node_key(node: _Node) -> str:
     return prefix + node.key.partition("@")[0]
 
 
-def _shared_key_owners(key: str, reached: list[_Node]) -> tuple[list[str], list[Any]]:
-    """The keys and the distinct classes or functions of the outermost key strictly above `key`,
-    the name the differing writes are built from (`_shared_key_message`), that two or more reached
-    objects share: what made those objects, so what decides the fix. Empty where no such key is
-    shared."""
-    parts = key.split(".")
-    for end in range(1, len(parts)):
+def _shared_key_owners(parts: list[str], reached: list[_Node]) -> tuple[list[str], list[Any]]:
+    """The keys and the distinct classes or functions of the outermost name that `parts` begins
+    with, up to all of `parts`, that two or more reached objects share: what made the objects
+    whose writes differ (`_shared_key_message`), so what decides the fix. Empty where no such name
+    is shared."""
+    for end in range(1, len(parts) + 1):
         owner_key = ".".join(parts[:end])
         nodes = [
             node

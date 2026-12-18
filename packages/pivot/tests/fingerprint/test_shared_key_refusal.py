@@ -1924,6 +1924,67 @@ _TABLE_CASES = {
         + "'func:pipeline.Config', defined at pipeline.py:9, pipeline.py:14.",
         _RENAME,
     ),
+    "factory-classes-under-keys-of-different-names": _Case(
+        _helper_source(
+            'str(X.OP(4.0)) + ":" + str(Y.OP(4.0))',
+            """
+            import functools
+            import math
+
+            def wrap(f):
+                func = f
+
+                def op(x):
+                    return func(x)
+
+                return op
+
+            def _make(op):
+                class C:
+                    OP = op
+
+                return C
+
+            X = _make(wrap(math.sqrt))
+            Y = _make(functools.partial(math.floor))
+            """,
+        ),
+        ("class:pipeline._make.<locals>.C", "func:pipeline._make.<locals>.C.OP"),
+        ("pipeline.py:9", "pipeline.py:15"),
+        "They belong to 2 objects under the key 'class:pipeline._make.<locals>.C', which all "
+        + "claim one definition, pipeline.py:15.",
+        _OWN_DEFINITION,
+    ),
+    "a-class-defined-twice-under-keys-of-different-names": _Case(
+        _helper_source(
+            'str(_FIRST.OP(4.0)) + ":" + str(Config.OP(4.0))',
+            """
+            import functools
+            import math
+
+            def wrap(f):
+                func = f
+
+                def op(x):
+                    return func(x)
+
+                return op
+
+            class Config:
+                OP = wrap(math.sqrt)
+
+            _FIRST = Config
+
+            class Config:
+                OP = functools.partial(math.floor)
+            """,
+        ),
+        ("class:pipeline.Config", "func:pipeline.Config.OP"),
+        ("pipeline.py:9", "pipeline.py:19"),
+        "They belong to 2 objects under the key 'class:pipeline.Config', defined at "
+        + "pipeline.py:14, pipeline.py:19.",
+        _RENAME,
+    ),
 }
 
 
