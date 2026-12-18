@@ -1105,6 +1105,11 @@ _WRAPS = (
     "Fix: apply functools.wraps to the wrapper, so that it takes a key of its own, or move the "
     + "value into the stage's StageParams.\n"
 )
+_METHOD_WRAPPER = (
+    "Fix: reach the wrapper through a module-level name instead of a method (it applies "
+    + "functools.wraps already, which gives a wrapper reached through a method no key of its own), "
+    + "or move the value into the stage's StageParams.\n"
+)
 _CLASS_STATEMENT = (
     "Fix: give each class a class statement under a name of its own, or move the value into the "
     + "stage's StageParams.\n"
@@ -2178,15 +2183,18 @@ _TABLE_CASES = {
         + "pipeline.py:15.",
         _RENAME,
     ),
-    "classes-defined-twice-inside-a-function-both-definitions-reach-through-a-global": _Case(
+    "classes-defined-twice-inside-a-function-each-definition-reaching-one-through-a-global": _Case(
         _helper_source(
             'str(_OLD_F()()) + ":" + str(f()[2]())',
             """
-            def pair():
-                return _FIRST.S + _SECOND.S
+            def first():
+                return _FIRST.S
+
+            def second():
+                return _SECOND.S
 
             def f():
-                return pair
+                return first
 
             _OLD_F = f
 
@@ -2194,18 +2202,18 @@ _TABLE_CASES = {
                 class Inner:
                     S = 1
 
-                first = Inner
+                kept = Inner
 
                 class Inner:
                     S = 2
 
-                return first, Inner, pair
+                return kept, Inner, second
 
             _FIRST, _SECOND, _ = f()
             """,
         ),
         ("class:pipeline.f.<locals>.Inner",),
-        ("pipeline.py:12", "pipeline.py:17"),
+        ("pipeline.py:15", "pipeline.py:20"),
         None,
         _RENAME,
     ),
@@ -2234,6 +2242,329 @@ _TABLE_CASES = {
         ("pipeline.py:4", "pipeline.py:9"),
         None,
         _RENAME,
+    ),
+    "an-owner-that-made-two-differing-closures": _Case(
+        _helper_source(
+            'str(_FIRST.Inner.OP()) + ":" + str(Outer.FIRST_INNER.OP()) + ":" + str(Outer.Inner.OP())',
+            """
+            def make(value):
+                def op():
+                    return value
+
+                return op
+
+            class Outer:
+                class Inner:
+                    OP = make(1)
+
+            _FIRST = Outer
+
+            class Outer:
+                class Inner:
+                    OP = make(2)
+
+                FIRST_INNER = Inner
+
+                class Inner:
+                    OP = make(3)
+            """,
+        ),
+        ("func:pipeline.Outer.Inner.OP",),
+        ("pipeline.py:4", "pipeline.py:4", "pipeline.py:4"),
+        "They belong to 3 objects under the key 'class:pipeline.Outer.Inner', defined at pipeline.py:10, pipeline.py:16, pipeline.py:21.",
+        _RENAME,
+    ),
+    "a-wraps-wrapper-reached-through-a-bound-method": _Case(
+        _helper_source(
+            "str(M())",
+            """
+            def make(value):
+                def op():
+                    return value
+
+                return op
+
+            import functools
+            import types
+
+            def deco(f):
+                @functools.wraps(f)
+                def wrapper(self, fn=make(2)):
+                    return f(self, fn)
+
+                return wrapper
+
+            @deco
+            def c(self, fn=make(1)):
+                return fn()
+
+            M = types.MethodType(c, 0)
+            """,
+        ),
+        ("func:pipeline.c.fn",),
+        ("pipeline.py:4", "pipeline.py:4"),
+        "They belong to 2 objects under the key 'func:pipeline.c', defined at pipeline.py:13, pipeline.py:19.",
+        _METHOD_WRAPPER,
+    ),
+    "a-wraps-wrapper-with-scalar-defaults-reached-through-a-bound-method": _Case(
+        _helper_source(
+            "str(M())",
+            """
+            import functools
+            import types
+
+            def deco(f):
+                @functools.wraps(f)
+                def wrapper(self, x=3):
+                    return f(self) + x
+
+                return wrapper
+
+            @deco
+            def c(self, x=1):
+                return x
+
+            M = types.MethodType(c, 0)
+            """,
+        ),
+        ("func:pipeline.c",),
+        ("pipeline.py:7", "pipeline.py:13"),
+        None,
+        _METHOD_WRAPPER,
+    ),
+    "a-wraps-decorated-classmethod": _Case(
+        _helper_source(
+            "str(B())",
+            """
+            def make(value):
+                def op():
+                    return value
+
+                return op
+
+            import functools
+            import types
+
+            def deco(f):
+                @functools.wraps(f)
+                def wrapper(self, fn=make(2)):
+                    return f(self, fn)
+
+                return wrapper
+
+            class Config:
+                @classmethod
+                @deco
+                def build(cls, fn=make(1)):
+                    return fn()
+
+            B = Config.build
+            """,
+        ),
+        ("func:pipeline.Config.build.fn",),
+        ("pipeline.py:4", "pipeline.py:4"),
+        "They belong to 2 objects under the key 'func:pipeline.Config.build', defined at pipeline.py:13, pipeline.py:20.",
+        _METHOD_WRAPPER,
+    ),
+    "a-factory-defined-twice-whose-first-is-called-twice": _Case(
+        _helper_source(
+            "str(A.S) + str(B.S) + str(D.S) + str(_OLD_MAKE(0).S) + str(_make(0).S)",
+            """
+            def _make(v):
+                class C:
+                    S = v
+
+                return C
+
+            A = _make(1)
+            B = _make(2)
+            _OLD_MAKE = _make
+
+            def _make(v):
+                class C:
+                    S = v
+
+                return C
+
+            D = _make(3)
+            """,
+        ),
+        ("class:pipeline._make.<locals>.C",),
+        ("pipeline.py:4", "pipeline.py:4", "pipeline.py:14"),
+        None,
+        _RENAME,
+    ),
+    "a-wrapper-without-wraps-over-a-function-defined-twice": _Case(
+        _helper_source(
+            'str(_FIRST()) + ":" + str(c())',
+            """
+            def deco(f):
+                def wrapper(x=3):
+                    return f() + x
+
+                return wrapper
+
+            def c(x=1):
+                return x
+
+            _FIRST = c
+
+            @deco
+            def c(x=2):
+                return x
+            """,
+        ),
+        ("func:pipeline.c",),
+        ("pipeline.py:4", "pipeline.py:9", "pipeline.py:14"),
+        None,
+        _WRAPS,
+    ),
+    "closures-under-a-wrapper-without-wraps-over-a-function-defined-twice": _Case(
+        _helper_source(
+            'str(_FIRST()) + ":" + str(c())',
+            """
+            def make(value):
+                def op():
+                    return value
+
+                return op
+
+            def deco(f):
+                def wrapper(fn=make(3)):
+                    return f(fn)
+
+                return wrapper
+
+            def c(fn=make(1)):
+                return fn()
+
+            _FIRST = c
+
+            @deco
+            def c(fn=make(2)):
+                return fn()
+            """,
+        ),
+        ("func:pipeline.c.fn",),
+        ("pipeline.py:4", "pipeline.py:4", "pipeline.py:4"),
+        "They belong to 3 objects under the key 'func:pipeline.c', defined at pipeline.py:10, pipeline.py:15, pipeline.py:20.",
+        _WRAPS,
+    ),
+    "a-callback-in-a-closure-cell-under-its-own-name": _Case(
+        _helper_source(
+            "str(c())",
+            """
+            def make(value):
+                def op():
+                    return value
+
+                return op
+
+            import functools
+
+            def c(fn=make(1)):
+                return fn()
+
+            _FIRST = c
+
+            def _second(cb):
+                def c(fn=make(2)):
+                    return cb() + fn()
+
+                return c
+
+            c = _second(_FIRST)
+            """,
+        ),
+        ("func:pipeline.c.fn",),
+        ("pipeline.py:4", "pipeline.py:4"),
+        "They belong to 2 objects under the key 'func:pipeline.c', defined at pipeline.py:11, pipeline.py:17.",
+        _WRAPS,
+    ),
+    "a-wrapper-without-wraps-holding-its-function-in-a-default": _Case(
+        _helper_source(
+            "str(c())",
+            """
+            def deco(f):
+                def wrapper(x=2, f=f):
+                    return f(x)
+
+                return wrapper
+
+            @deco
+            def c(x=1):
+                return x
+            """,
+        ),
+        ("func:pipeline.c",),
+        ("pipeline.py:4", "pipeline.py:9"),
+        None,
+        _WRAPS,
+    ),
+    "a-wrapper-without-wraps-holding-its-function-in-a-partial": _Case(
+        _helper_source(
+            "str(c())",
+            """
+            import functools
+
+            def deco(f):
+                p = functools.partial(f)
+
+                def wrapper(x=2):
+                    return p(x)
+
+                return wrapper
+
+            @deco
+            def c(x=1):
+                return x
+            """,
+        ),
+        ("func:pipeline.c",),
+        ("pipeline.py:8", "pipeline.py:13"),
+        None,
+        _WRAPS,
+    ),
+    "a-second-definition-holding-the-first-in-a-default": _Case(
+        _helper_source(
+            'str(_FIRST()) + ":" + str(_helper())',
+            """
+            def _helper(x=1):
+                return x
+
+            _FIRST = _helper
+
+            def _helper(x=2, f=_FIRST):
+                return f(x)
+            """,
+        ),
+        ("func:pipeline._helper",),
+        ("pipeline.py:3", "pipeline.py:8"),
+        None,
+        _WRAPS,
+    ),
+    "a-second-definition-made-by-a-factory-holding-the-first-in-a-cell": _Case(
+        _helper_source(
+            'str(_FIRST()) + ":" + str(_helper())',
+            """
+            def _helper(x=1):
+                return x
+
+            _FIRST = _helper
+
+            def mk(f):
+                def _helper(x=2):
+                    return f(x)
+
+                return _helper
+
+            _helper = mk(_FIRST)
+            """,
+        ),
+        ("func:pipeline._helper",),
+        ("pipeline.py:3", "pipeline.py:9"),
+        None,
+        _WRAPS,
     ),
 }
 
@@ -2272,9 +2603,9 @@ def _helper_reach_order_free(monkeypatch: pytest.MonkeyPatch) -> None:
     reverse order, and fail unless both texts are equal."""
     build = fingerprint._shared_key_message
 
-    def built(entry: str, holders: list[typing.Any], reached: list[typing.Any]) -> str:
+    def built(entry: str, holders: list[typing.Any], reached: typing.Any) -> str:
         text = build(entry, holders, reached)
-        assert build(entry, holders[::-1], reached[::-1]) == text
+        assert build(entry, holders[::-1], fingerprint._Reached(reached.nodes[::-1])) == text
         return text
 
     monkeypatch.setattr(fingerprint, "_shared_key_message", built)
@@ -2319,12 +2650,16 @@ def test_each_case_of_the_refusal_is_a_warning_under_unsafe_fingerprinting(
 
 
 class _Fixed(typing.NamedTuple):
-    """A row's fixture with the fix its error gives applied, and nothing else: each edit replaces
-    text found once in the row's source, and `entries` are the value entries of the objects, which
-    the fixed stage's manifest holds under keys of their own."""
+    """A row's fixture with the fix its error gives applied, and nothing else: `fix` is the error's
+    fix line, each edit replaces text found once in the row's source, and `entries` are the value
+    entries of the objects, which the fixed stage's manifest holds under keys of their own. A row
+    of two causes is refused again once its first fix is applied, with the fix of `then`, which
+    then holds the entries."""
 
+    fix: str
     edits: tuple[tuple[str, str], ...]
-    entries: tuple[str, ...]
+    entries: tuple[str, ...] = ()
+    then: _Fixed | None = None
 
 
 def _factory_copy(factory: str, use: str, name: str) -> tuple[str, str]:
@@ -2381,10 +2716,12 @@ _MODULE_NAME = (
 
 _FIXED = {
     "row1-defined-twice": _Fixed(
+        _RENAME,
         (("def _helper(x=2):", "def _helper2(x=2):"), ("str(_helper())", "str(_helper2())")),
         ("default:pipeline._helper.x", "default:pipeline._helper2.x"),
     ),
     "row10-factory-class-methods": _Fixed(
+        _OWN_DEFINITION,
         (
             _factory_copy(_ROW10_FACTORY, "B = _make(2)", "_make_b"),
             _factory_copy(_ROW10_FACTORY, "C = _make(3)", "_make_c"),
@@ -2396,6 +2733,7 @@ _FIXED = {
         ),
     ),
     "row11-class-defined-twice": _Fixed(
+        _RENAME,
         (
             ("class Config:\n    SCALE = 2", "class Config2:\n    SCALE = 2"),
             ("str(Config.SCALE)", "str(Config2.SCALE)"),
@@ -2403,18 +2741,22 @@ _FIXED = {
         ("const:pipeline.Config.SCALE", "const:pipeline.Config2.SCALE"),
     ),
     "row11-modules-with-no-file": _Fixed(
+        _RENAME,
         (('B = types.ModuleType("config")', 'B = types.ModuleType("config2")'),),
         ("const:config.LR", "const:config2.LR"),
     ),
     "row11-modules-with-a-path-as-file": _Fixed(
+        _RENAME,
         (('B = types.ModuleType("config")', 'B = types.ModuleType("config2")'),),
         ("const:config.LR", "const:config2.LR"),
     ),
     "row16-factory-dataclass": _Fixed(
+        _OWN_DEFINITION,
         (_factory_copy(_DATACLASS_FACTORY, "B = _make(2)", "_make_b"),),
         ("default:pipeline._make.<locals>.D.x", "default:pipeline._make_b.<locals>.D.x"),
     ),
     "row17-bound-methods-of-a-class-defined-twice": _Fixed(
+        _RENAME,
         (
             (
                 "class Config:\n    @classmethod\n    def build(cls, x=2):",
@@ -2425,6 +2767,7 @@ _FIXED = {
         ("default:pipeline.Config.build.x", "default:pipeline.Config2.build.x"),
     ),
     "row17-bound-methods-of-a-function-defined-twice": _Fixed(
+        _RENAME,
         (
             ("def f(self, x=2):", "def f2(self, x=2):"),
             ("types.MethodType(f, 3)", "types.MethodType(f2, 3)"),
@@ -2432,6 +2775,7 @@ _FIXED = {
         ("default:pipeline.f.x", "default:pipeline.f2.x"),
     ),
     "row25-closures-held-by-a-class-defined-twice": _Fixed(
+        _RENAME,
         (
             ("class Config:\n    OP = make(2)", "class Config2:\n    OP = make(2)"),
             ("str(Config.OP())", "str(Config2.OP())"),
@@ -2439,15 +2783,16 @@ _FIXED = {
         ("const:pipeline.Config.OP.value", "const:pipeline.Config2.OP.value"),
     ),
     "row26-wrapper-without-wraps": _Fixed(
-        _wrapped("f"), ("default:pipeline.c.x", "default:pipeline.c.<wrapper>.x")
+        _WRAPS, _wrapped("f"), ("default:pipeline.c.x", "default:pipeline.c.<wrapper>.x")
     ),
     "row26-wrapper-over-an-lru-cache": _Fixed(
-        _wrapped("f"), ("default:pipeline.c.x", "default:pipeline.c.<wrapper>.x")
+        _WRAPS, _wrapped("f"), ("default:pipeline.c.x", "default:pipeline.c.<wrapper>.x")
     ),
     "row26-class-decorator-without-wraps": _Fixed(
-        _wrapped("cls"), ("default:pipeline.C.x", "default:pipeline.C.<wrapper>.x")
+        _WRAPS, _wrapped("cls"), ("default:pipeline.C.x", "default:pipeline.C.<wrapper>.x")
     ),
     "row27-closures-held-by-a-function-defined-twice": _Fixed(
+        _RENAME,
         (
             ("def _helper(fn=make(2)):", "def _helper2(fn=make(2)):"),
             ("str(_helper())", "str(_helper2())"),
@@ -2455,6 +2800,7 @@ _FIXED = {
         ("const:pipeline._helper.fn.value", "const:pipeline._helper2.fn.value"),
     ),
     "row27-closures-held-by-bound-methods-of-a-function-defined-twice": _Fixed(
+        _RENAME,
         (
             ("def _helper(self, fn=make(2)):", "def _helper2(self, fn=make(2)):"),
             ("types.MethodType(_helper, 3)", "types.MethodType(_helper2, 3)"),
@@ -2462,6 +2808,7 @@ _FIXED = {
         ("const:pipeline._helper.fn.value", "const:pipeline._helper2.fn.value"),
     ),
     "row28-classes-made-without-a-class-statement": _Fixed(
+        _CLASS_STATEMENT,
         (
             (
                 'def _make(scale):\n    return type("Cfg", (), {"SCALE": scale})\n\n'
@@ -2472,6 +2819,7 @@ _FIXED = {
         ("const:pipeline.A.SCALE", "const:pipeline.B.SCALE"),
     ),
     "row29-lru-cache-defined-twice": _Fixed(
+        _RENAME,
         (
             (
                 "@functools.lru_cache(maxsize=2)\ndef _helper():",
@@ -2482,6 +2830,7 @@ _FIXED = {
         ("default:pipeline._helper.cache_parameters", "default:pipeline._helper2.cache_parameters"),
     ),
     "row29-lru-cache-wrappers-of-no-function": _Fixed(
+        _RENAME,
         (
             (
                 "@functools.lru_cache(maxsize=2)\ndef _helper():",
@@ -2493,6 +2842,7 @@ _FIXED = {
         ("default:pipeline._helper.cache_parameters", "default:pipeline._helper2.cache_parameters"),
     ),
     "closures-of-factory-classes-beside-a-bound-method": _Fixed(
+        _OWN_DEFINITION,
         (_factory_copy(_CLOSURE_CLASS_FACTORY, "Y = _make(2)", "_make_b"),),
         (
             "const:pipeline._make.<locals>.C.OP.value",
@@ -2500,6 +2850,7 @@ _FIXED = {
         ),
     ),
     "closures-of-factory-classes-under-bound-methods": _Fixed(
+        _OWN_DEFINITION,
         (_factory_copy(_BOUND_CLASS_FACTORY, "Y = _make(2)", "_make_b"),),
         (
             "const:pipeline._make.<locals>.C.OP.value",
@@ -2507,14 +2858,17 @@ _FIXED = {
         ),
     ),
     "a-function-holding-a-module-of-its-own-name": _Fixed(
+        _RENAME,
         (('types.ModuleType("pipeline.G")', 'types.ModuleType("pipeline.G2")'),),
         ("const:pipeline.G.LR", "const:pipeline.G2.LR"),
     ),
     "a-module-and-a-class-of-one-name-with-no-source": _Fixed(
+        _RENAME,
         (('types.ModuleType("pipeline.Cfg")', 'types.ModuleType("pipeline.Cfg2")'),),
         ("const:pipeline.Cfg.SCALE", "const:pipeline.Cfg2.SCALE"),
     ),
     "a-closure-and-a-class-of-classes-defined-twice": _Fixed(
+        _RENAME,
         (
             ("class Config:\n    class OP:", "class Config2:\n    class OP:"),
             ("_SECOND_OP = Config.OP", "_SECOND_OP = Config2.OP"),
@@ -2523,6 +2877,7 @@ _FIXED = {
         ("const:pipeline.Config.OP.value", "const:pipeline.Config2.OP.value"),
     ),
     "row23-closures-under-classes-made-by-type": _Fixed(
+        _CLASS_STATEMENT,
         (
             (
                 'A = type("Cfg", (), {"OP": make(1)})\nB = type("Cfg", (), {"OP": make(2)})',
@@ -2532,6 +2887,7 @@ _FIXED = {
         ("const:pipeline.A.OP.value", "const:pipeline.B.OP.value"),
     ),
     "row24-lru-cache-wrappers-of-one-function": _Fixed(
+        _OWN_DEFINITION,
         (
             (
                 "h = functools.lru_cache(maxsize=2)(g)",
@@ -2541,6 +2897,7 @@ _FIXED = {
         ("default:pipeline.g.cache_parameters", "default:pipeline.g2.cache_parameters"),
     ),
     "two-modules-with-files": _Fixed(
+        _RENAME,
         (
             ("def _load(name):", 'def _load(name, module_name="config"):'),
             (
@@ -2552,22 +2909,27 @@ _FIXED = {
         ("const:config.LR", "const:config_b.LR"),
     ),
     "a-module-in-a-cell": _Fixed(
+        _RENAME,
         (*_MODULE_NAME, ('.make(_load("cfg_d.py"))', '.make(_load("cfg_d.py", "config_d"))')),
         ("const:config.LR", "const:config_d.LR"),
     ),
     "a-function-and-a-module-from-one-file": _Fixed(
+        _RENAME,
         (*_MODULE_NAME, ('B = _load("cfg_e.py")', 'B = _load("cfg_e.py", "config_b")')),
         ("const:config.LR", "const:config_b.LR"),
     ),
     "row1-second-definition-calls-the-first": _Fixed(
+        _RENAME,
         (("def _helper(x=2):", "def _helper2(x=2):"), ("str(_helper())", "str(_helper2())")),
         ("default:pipeline._helper.x", "default:pipeline._helper2.x"),
     ),
     "one-file-loaded-as-two-modules": _Fixed(
+        _RENAME,
         (*_MODULE_NAME, ('B = _load("cfg_f.py")', 'B = _load("cfg_f.py", "config_b")')),
         ("const:config.LR", "const:config_b.LR"),
     ),
     "keys-of-different-names": _Fixed(
+        _RENAME,
         (
             ("P = functools.partial(math.floor)", "P2 = functools.partial(math.floor)"),
             ("str(P(4.0))", "str(P2(4.0))"),
@@ -2575,10 +2937,12 @@ _FIXED = {
         ("ext:pipeline.P.func", "ext:pipeline.P2.func"),
     ),
     "a-closure-that-memoizes-itself-defined-twice": _Fixed(
+        _RENAME,
         (("c = make()", "c2 = make()"), ("str(c())", "str(c2())")),
         ("default:pipeline.c.x", "default:pipeline.c2.x"),
     ),
     "owners-under-two-keys": _Fixed(
+        _RENAME,
         (
             ("def Config(OP=make(2)):", "def Config2(OP=make(2)):"),
             ("str(Config())", "str(Config2())"),
@@ -2586,6 +2950,7 @@ _FIXED = {
         ("const:pipeline.Config.OP.value", "const:pipeline.Config2.OP.value"),
     ),
     "factory-classes-under-keys-of-different-names": _Fixed(
+        _OWN_DEFINITION,
         (
             _factory_copy(
                 _HOLDER_CLASS_FACTORY, "Y = _make(functools.partial(math.floor))", "_make_b"
@@ -2594,6 +2959,7 @@ _FIXED = {
         ("ext:pipeline._make.<locals>.C.OP.func", "ext:pipeline._make_b.<locals>.C.OP.func"),
     ),
     "a-class-defined-twice-under-keys-of-different-names": _Fixed(
+        _RENAME,
         (
             (
                 "class Config:\n    OP = functools.partial(math.floor)",
@@ -2604,9 +2970,10 @@ _FIXED = {
         ("ext:pipeline.Config.OP.func", "ext:pipeline.Config2.OP.func"),
     ),
     "closures-under-a-wrapper-and-its-function": _Fixed(
-        _wrapped("f"), ("const:pipeline.c.fn.value", "const:pipeline.c.<wrapper>.fn.value")
+        _WRAPS, _wrapped("f"), ("const:pipeline.c.fn.value", "const:pipeline.c.<wrapper>.fn.value")
     ),
     "classes-defined-twice-inside-a-function-defined-twice": _Fixed(
+        _RENAME,
         (
             (
                 "    class Inner:\n        OP = functools.partial(math.floor)",
@@ -2620,6 +2987,7 @@ _FIXED = {
         ),
     ),
     "classes-of-one-name-defined-twice-inside-a-function-defined-twice": _Fixed(
+        _RENAME,
         (
             ("    class Inner:\n        S = 2", "    class Inner2:\n        S = 2"),
             ("return first, Inner\n", "return first, Inner2\n"),
@@ -2627,6 +2995,7 @@ _FIXED = {
         ("const:pipeline.f.<locals>.Inner.S", "const:pipeline.f.<locals>.Inner2.S"),
     ),
     "classes-defined-twice-inside-a-class-defined-twice": _Fixed(
+        _RENAME,
         (
             (
                 "    class Inner:\n        OP = functools.partial(math.floor)",
@@ -2637,6 +3006,7 @@ _FIXED = {
         ("ext:pipeline.Config.Inner.OP.func", "ext:pipeline.Config.Inner2.OP.func"),
     ),
     "a-class-defined-three-times-whose-second-is-reached-through-its-member": _Fixed(
+        _RENAME,
         (
             (
                 "class A:\n    B = functools.partial(math.floor)\n\n_V1 = A\n",
@@ -2650,6 +3020,7 @@ _FIXED = {
         ("ext:pipeline.A1.B.func", "ext:pipeline.A.B.func", "ext:pipeline.A3.B.func"),
     ),
     "classes-defined-twice-inside-a-class-defined-twice-each": _Fixed(
+        _RENAME,
         (
             (
                 "class Outer:\n    class Inner:\n        OP = make(2)",
@@ -2659,44 +3030,333 @@ _FIXED = {
         ),
         ("const:pipeline.Outer.Inner.OP.value", "const:pipeline.Outer2.Inner.OP.value"),
     ),
-    "classes-defined-twice-inside-a-function-both-definitions-reach-through-a-global": _Fixed(
+    "classes-defined-twice-inside-a-function-each-definition-reaching-one-through-a-global": _Fixed(
+        _RENAME,
         (
             ("    class Inner:\n        S = 2", "    class Inner2:\n        S = 2"),
-            ("return first, Inner, pair", "return first, Inner2, pair"),
+            ("return kept, Inner, second", "return kept, Inner2, second"),
         ),
         ("const:pipeline.f.<locals>.Inner.S", "const:pipeline.f.<locals>.Inner2.S"),
     ),
     "classes-defined-twice-inside-a-class-that-a-second-definition-holds": _Fixed(
+        _RENAME,
         (
             ("    class Inner:\n        S = 2", "    class Inner2:\n        S = 2"),
             ("_B = Config.Inner\n", "_B = Config.Inner2\n"),
         ),
         ("const:pipeline.Config.Inner.S", "const:pipeline.Config.Inner2.S"),
     ),
+    "an-owner-that-made-two-differing-closures": _Fixed(
+        _RENAME,
+        (
+            (
+                "    class Inner:\n        OP = make(2)\n\n    FIRST_INNER = Inner",
+                "    class Inner2:\n        OP = make(2)\n\n    FIRST_INNER = Inner2",
+            ),
+            ("    class Inner:\n        OP = make(3)", "    class Inner3:\n        OP = make(3)"),
+            ("str(Outer.Inner.OP())", "str(Outer.Inner3.OP())"),
+        ),
+        (
+            "const:pipeline.Outer.Inner.OP.value",
+            "const:pipeline.Outer.Inner2.OP.value",
+            "const:pipeline.Outer.Inner3.OP.value",
+        ),
+    ),
+    "a-wraps-wrapper-reached-through-a-bound-method": _Fixed(
+        _METHOD_WRAPPER,
+        (("M = types.MethodType(c, 0)\n", ""), ("str(M())", "str(c(0))")),
+        ("const:pipeline.c.fn.value", "const:pipeline.c.<wrapper>.fn.value"),
+    ),
+    "a-wraps-wrapper-with-scalar-defaults-reached-through-a-bound-method": _Fixed(
+        _METHOD_WRAPPER,
+        (("M = types.MethodType(c, 0)\n", ""), ("str(M())", "str(c(0))")),
+        ("default:pipeline.c.x", "default:pipeline.c.<wrapper>.x"),
+    ),
+    "a-wraps-decorated-classmethod": _Fixed(
+        _METHOD_WRAPPER,
+        (
+            ("B = Config.build\n", 'B = Config.__dict__["build"].__func__\n'),
+            ("str(B())", "str(B(Config))"),
+        ),
+        ("const:pipeline.Config.build.fn.value", "const:pipeline.B.<wrapper>.fn.value"),
+    ),
+    "a-factory-defined-twice-whose-first-is-called-twice": _Fixed(
+        _RENAME,
+        (
+            (
+                "    class C:\n        S = v\n\n    return C\n\nD = _make(3)",
+                "    class C2:\n        S = v\n\n    return C2\n\nD = _make(3)",
+            ),
+        ),
+        then=_Fixed(
+            _OWN_DEFINITION,
+            (
+                (
+                    "B = _make(2)",
+                    "def _make_b(v):\n    class C:\n        S = v\n\n    return C\n\nB = _make_b(2)",
+                ),
+            ),
+            (
+                "const:pipeline._make.<locals>.C.S",
+                "const:pipeline._make_b.<locals>.C.S",
+                "const:pipeline._make.<locals>.C2.S",
+            ),
+        ),
+    ),
+    "a-wrapper-without-wraps-over-a-function-defined-twice": _Fixed(
+        _WRAPS,
+        _wrapped("f"),
+        then=_Fixed(
+            _RENAME,
+            (("@deco\ndef c(x=2):", "@deco\ndef c2(x=2):"), ("str(c())", "str(c2())")),
+            ("default:pipeline.c.x", "default:pipeline.c2.x", "default:pipeline.c2.<wrapper>.x"),
+        ),
+    ),
+    "closures-under-a-wrapper-without-wraps-over-a-function-defined-twice": _Fixed(
+        _WRAPS,
+        _wrapped("f"),
+        then=_Fixed(
+            _RENAME,
+            (
+                ("@deco\ndef c(fn=make(2)):", "@deco\ndef c2(fn=make(2)):"),
+                ("str(c())", "str(c2())"),
+            ),
+            (
+                "const:pipeline.c.fn.value",
+                "const:pipeline.c2.fn.value",
+                "const:pipeline.c2.<wrapper>.fn.value",
+            ),
+        ),
+    ),
+    "a-callback-in-a-closure-cell-under-its-own-name": _Fixed(
+        _WRAPS,
+        (
+            (
+                "def _second(cb):\n    def c(",
+                "def _second(cb):\n    @functools.wraps(cb)\n    def c(",
+            ),
+        ),
+        ("const:pipeline.c.fn.value", "const:pipeline.c.<wrapper>.fn.value"),
+    ),
+    "a-wrapper-without-wraps-holding-its-function-in-a-default": _Fixed(
+        _WRAPS, _wrapped("f"), ("default:pipeline.c.x", "default:pipeline.c.<wrapper>.x")
+    ),
+    "a-wrapper-without-wraps-holding-its-function-in-a-partial": _Fixed(
+        _WRAPS,
+        (("    def wrapper(x=2):", "    @functools.wraps(f)\n    def wrapper(x=2):"),),
+        ("default:pipeline.c.x", "default:pipeline.c.<wrapper>.x"),
+    ),
+    "a-second-definition-holding-the-first-in-a-default": _Fixed(
+        _WRAPS,
+        (
+            (
+                "def _helper(x=2, f=_FIRST):",
+                "import functools\n\n@functools.wraps(_FIRST)\ndef _helper(x=2, f=_FIRST):",
+            ),
+        ),
+        ("default:pipeline._helper.x", "default:pipeline._helper.<wrapper>.x"),
+    ),
+    "a-second-definition-made-by-a-factory-holding-the-first-in-a-cell": _Fixed(
+        _WRAPS,
+        (
+            (
+                "def mk(f):\n    def _helper(",
+                "import functools\n\ndef mk(f):\n    @functools.wraps(f)\n    def _helper(",
+            ),
+        ),
+        ("default:pipeline._helper.x", "default:pipeline._helper.<wrapper>.x"),
+    ),
+    "row1-defaults-assigned": _Fixed(
+        _RENAME,
+        (
+            ("def _helper(x=2):", "def _helper2(x=2):"),
+            ("_helper.__defaults__ = (9,)", "_helper2.__defaults__ = (9,)"),
+            ("str(_helper())", "str(_helper2())"),
+        ),
+        ("default:pipeline._helper.x", "default:pipeline._helper2.x"),
+    ),
+    "row2-defaults-edited": _Fixed(
+        _RENAME,
+        (
+            ("def _helper(x=2):", "def _helper2(x=2):"),
+            ("_helper.__defaults__ = (7,)", "_helper2.__defaults__ = (7,)"),
+            ("str(_helper())", "str(_helper2())"),
+        ),
+        ("default:pipeline._helper.x", "default:pipeline._helper2.x"),
+    ),
+    "row4-first-default-edited": _Fixed(
+        _RENAME,
+        (("def _helper(x=2):", "def _helper2(x=2):"), ("str(_helper())", "str(_helper2())")),
+        ("default:pipeline._helper.x", "default:pipeline._helper2.x"),
+    ),
+    "row5-first-two-agree": _Fixed(
+        _RENAME,
+        (
+            ("_FIRST = _helper\n\ndef _helper(x=1):", "_FIRST = _helper\n\ndef _helper2(x=1):"),
+            ("_SECOND = _helper\n\ndef _helper(x=1):", "_SECOND = _helper2\n\ndef _helper3(x=1):"),
+            ("_helper.__defaults__ = (2,)", "_helper3.__defaults__ = (2,)"),
+            ("str(_helper())", "str(_helper3())"),
+        ),
+        ("default:pipeline._helper2.x", "default:pipeline._helper3.x", "func:pipeline._helper"),
+    ),
+    "row12-partial-arguments": _Fixed(
+        _RENAME,
+        (
+            (
+                "class Config:\n    OP = functools.partial(base, 2)",
+                "class Config2:\n    OP = functools.partial(base, 2)",
+            ),
+            ("str(Config.OP())", "str(Config2.OP())"),
+        ),
+        ("partial:pipeline.Config.OP.args", "partial:pipeline.Config2.OP.args"),
+    ),
+    "row12-partial-keywords": _Fixed(
+        _RENAME,
+        (
+            (
+                "class Config:\n    OP = functools.partial(base, x=2)",
+                "class Config2:\n    OP = functools.partial(base, x=2)",
+            ),
+            ("str(Config.OP())", "str(Config2.OP())"),
+        ),
+        ("partial:pipeline.Config.OP.kwargs", "partial:pipeline.Config2.OP.kwargs"),
+    ),
+    "row13-model-defined-twice": _Fixed(
+        _RENAME,
+        (
+            (
+                "class Config(pydantic.BaseModel):\n    value: int = 2",
+                "class Config2(pydantic.BaseModel):\n    value: int = 2",
+            ),
+            ("str(Config().value)", "str(Config2().value)"),
+        ),
+        ("schema:pipeline.Config", "schema:pipeline.Config2"),
+    ),
+    "row14-equal-defaults-made-to-differ": _Fixed(
+        _RENAME,
+        (
+            ("_FIRST = _helper\n\ndef _helper(x=1):", "_FIRST = _helper\n\ndef _helper2(x=1):"),
+            ("_helper.__defaults__ = (9,)", "_helper2.__defaults__ = (9,)"),
+            ("str(_helper())", "str(_helper2())"),
+        ),
+        ("func:pipeline._helper", "default:pipeline._helper2.x"),
+    ),
+    "row15-literal-beside-scalar": _Fixed(
+        _RENAME,
+        (("def _helper(x=1):", "def _helper2(x=1):"), ("str(_helper())", "str(_helper2())")),
+        ("func:pipeline._helper", "func:pipeline._helper2"),
+    ),
+    "row17-wrapped-instance": _Fixed(
+        _RENAME,
+        (
+            ("class Config:\n    F = _wrap(Box(2))", "class Config2:\n    F = _wrap(Box(2))"),
+            ("str(Config.F())", "str(Config2.F())"),
+        ),
+        (
+            "default:pipeline.Config.F.<wrapper>.__wrapped__",
+            "default:pipeline.Config2.F.<wrapper>.__wrapped__",
+        ),
+    ),
+    "row17-model-config": _Fixed(
+        _RENAME,
+        (
+            (
+                'class Config(pydantic.BaseModel):\n    model_config = pydantic.ConfigDict(title="B")',
+                'class Config2(pydantic.BaseModel):\n    model_config = pydantic.ConfigDict(title="B")',
+            ),
+            ("Config().title()", "Config2().title()"),
+        ),
+        ("default:pipeline.Config.model_config", "default:pipeline.Config2.model_config"),
+    ),
+    "row17-enum-member-of-a-class": _Fixed(
+        _RENAME,
+        (
+            ("class Config:\n    MODE = Color.BLUE", "class Config2:\n    MODE = Color.BLUE"),
+            ("Config().mode()", "Config2().mode()"),
+        ),
+        ("const:pipeline.Config.MODE", "const:pipeline.Config2.MODE"),
+    ),
+    "row17-enum-member-read-on-a-class": _Fixed(
+        _RENAME,
+        (
+            ("class Config:\n    MODE = Color.BLUE", "class Config2:\n    MODE = Color.BLUE"),
+            ("Config.MODE.name", "Config2.MODE.name"),
+        ),
+        ("const:pipeline.Config.MODE", "const:pipeline.Config2.MODE"),
+    ),
+    "row21-dispatch-registrations": _Fixed(
+        _RENAME,
+        (("    def _(self, arg: str, scale=3):", "    def _str(self, arg: str, scale=3):"),),
+        ("default:pipeline.Fmt._.scale", "default:pipeline.Fmt._str.scale"),
+    ),
+    "row31-literal-tuples": _Fixed(
+        _RENAME,
+        (("def _helper(x=(2,)):", "def _helper2(x=(2,)):"), ("str(_helper())", "str(_helper2())")),
+        ("func:pipeline._helper", "func:pipeline._helper2"),
+    ),
+    "row31-literal-int-beside-bool": _Fixed(
+        _RENAME,
+        (
+            ("def _helper(x=(True,)):", "def _helper2(x=(True,)):"),
+            ("str(_helper())", "str(_helper2())"),
+        ),
+        ("func:pipeline._helper", "func:pipeline._helper2"),
+    ),
+    "row17-library-callables": _Fixed(
+        _RENAME,
+        (
+            ("def _helper(fn=math.ceil):", "def _helper2(fn=math.ceil):"),
+            ("str(_helper())", "str(_helper2())"),
+        ),
+        ("ext:pipeline._helper.fn", "ext:pipeline._helper2.fn"),
+    ),
+    "row17-changed-literal-defaults": _Fixed(
+        _RENAME,
+        (
+            ("_FIRST = _helper\n\ndef _helper(x=[1]):", "_FIRST = _helper\n\ndef _helper2(x=[1]):"),
+            ("_helper.__defaults__[0].append(3)", "_helper2.__defaults__[0].append(3)"),
+            ("str(_helper())", "str(_helper2())"),
+        ),
+        ("default:pipeline._helper.x", "default:pipeline._helper2.x"),
+    ),
+    "row17-named-immutable-defaults": _Fixed(
+        _RENAME,
+        (("def _helper(x=_B):", "def _helper2(x=_B):"), ("str(_helper())", "str(_helper2())")),
+        ("default:pipeline._helper.x", "default:pipeline._helper2.x"),
+    ),
 }
 
 
-@pytest.mark.parametrize("name", _TABLE_CASES)
+@pytest.mark.parametrize("name", list(dict.fromkeys([*_TABLE_CASES, *_REFUSED])))
 def test_each_case_with_the_fix_its_error_gives_is_fingerprinted(
     same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
     """The fix each row's error gives fits the row: its fixture with that fix applied to the
     objects the error names, and nothing else changed, is refused nothing, and its manifest holds
-    each object's value under a key of its own."""
-    case, fixed = _TABLE_CASES[name], _FIXED[name]
-    _helper_write_files(same_stat_project, monkeypatch, case.files)
-    with pytest.raises(exceptions.PivotError) as raised:
-        _helper_fingerprint(same_stat_project, monkeypatch, case.source)
-    _, _, note, fix = _helper_refusal_parts(str(raised.value))
-    assert (note, fix) == (case.note, case.fix), raised.value
-    source = case.source
-    for old, new in fixed.edits:
-        assert source.count(old) == 1, old
-        source = source.replace(old, new)
+    each object's value under a key of its own. A row of two causes is refused again after its
+    first fix, by an error whose header or fix differs, and that error's fix completes it."""
+    case = _TABLE_CASES.get(name)
+    steps = [_FIXED[name]]
+    while (then := steps[-1].then) is not None:
+        steps.append(then)
+    _helper_write_files(same_stat_project, monkeypatch, case.files if case else ())
+    source = case.source if case else _REFUSED[name][0]
+    previous: tuple[str, str] | None = None
+    for step in steps:
+        with pytest.raises(exceptions.PivotError) as raised:
+            _helper_fingerprint(same_stat_project, monkeypatch, source)
+        _, _, note, fix = _helper_refusal_parts(str(raised.value))
+        assert fix == step.fix, raised.value
+        assert previous is not None or case is None or note == case.note, raised.value
+        assert (str(raised.value).splitlines()[0], fix) != previous, raised.value
+        previous = (str(raised.value).splitlines()[0], fix)
+        for old, new in step.edits:
+            assert source.count(old) == 1, old
+            source = source.replace(old, new)
 
     manifest = _helper_fingerprint(same_stat_project, monkeypatch, source)
 
-    assert set(fixed.entries) <= manifest.keys(), sorted(manifest)
+    assert set(steps[-1].entries) <= manifest.keys(), sorted(manifest)
 
 
 @pytest.mark.parametrize(

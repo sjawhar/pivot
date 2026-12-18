@@ -22,7 +22,7 @@ Read this when loading or running a pipeline fails, or when you port a DVC pipel
 | `received handle from multi-output stage` | Select a field: `handle.field` |
 | `Cannot infer serialization format` | Return a supported type or `Annotated[T, loaders.X()]` |
 | `captures non-scalar variable 'X'` | Move `X` into `StageParams` |
-| `<n> objects under the manifest key '<key>' differ in entry '<entry>'`, or `<n> objects with the manifest keys '<a>' and '<b>' differ in entry '<entry>'` | Do the error's fix: rename one of two objects defined under one name, give each class a factory makes a definition of its own, or apply `functools.wraps` to a wrapper; or move the value into `StageParams`. Making the values equal is no fix |
+| `<n> objects under the manifest key '<key>' differ in entry '<entry>'`, or `<n> objects with the manifest keys '<a>' and '<b>' differ in entry '<entry>'` | Do the error's fix: rename one of two objects defined under one name, give each class a factory makes a definition of its own, or apply `functools.wraps` to a wrapper, or reach a wrapper that has it through a module-level name instead of a method; or move the value into `StageParams`. Where two causes meet, the next error names the second fix. Making the values equal is no fix |
 | `depends on input '<name>' (path data/raw/<name>), which does not exist` | Put the file at `data/raw/<name>` or pass `path=` |
 | `must have a return type annotation` | Annotate the return; `-> None` stages have no outputs |
 | `Invalid variant name 'big one': use only letters, digits and the characters _ . -` | Rename the variant; `/`, `@` and spaces are not allowed |

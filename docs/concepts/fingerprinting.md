@@ -421,7 +421,8 @@ under an entry of that key. Two distinct objects can take one key:
   bound to, or their place in a partial's arguments), so they share a key
   only where the class or function that holds them does;
 - a decorator's wrapper made without `functools.wraps`, which shares the key
-  of the function it wraps;
+  of the function it wraps, and one made with it that the stage reaches
+  through a method (`types.MethodType`, a `classmethod`);
 - two modules loaded from two files under one name, as two
   `importlib.util.spec_from_file_location("config", path)` loads make.
 
@@ -458,8 +459,11 @@ hashes the code of each one.
 
 Fix: give each object a name of its own; give each class one factory makes a
 class statement of its own, such as `class A:` and `class B:` at module level,
-each with its values; apply `functools.wraps` to a wrapper; or move the value
+each with its values; apply `functools.wraps` to a wrapper, or reach a wrapper
+that has it through a module-level name instead of a method; or move the value
 into the stage's [StageParams](parameters.md). The error says which fits.
+Where two causes meet in one entry, the error names the fix of one, and once
+that is applied, the next error names the other's.
 
 Making the values equal is no fix, whether you set them equal or bind one
 object to the other. A lock or a run cache that an earlier Pivot wrote holds

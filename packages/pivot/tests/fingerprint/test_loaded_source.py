@@ -771,6 +771,34 @@ def test_a_stage_reaching_a_preloaded_files_function_and_other_text_warns_under_
     assert any(refusal in record.getMessage() for record in caplog.records), caplog.text
 
 
+@pytest.mark.parametrize(("text", "other_text", "entry"), _OTHER_TEXT_DEFAULTS)
+def test_a_preloaded_files_function_and_other_text_given_a_definition_of_its_own_are_fingerprinted(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, text: str, other_text: str, entry: str
+) -> None:
+    """The fix the refusal above gives fits it: with the other text's function given a definition
+    of its own in the file, under a name of its own, the stage that reaches both functions is
+    fingerprinted, and each has a key of its own."""
+    path = tmp_path / "preloaded.py"
+    path.write_bytes((text + "\n\n" + other_text.replace("def value(", "def value2(")).encode())
+    module = helpers.import_before_recorder(path, monkeypatch)
+    _started_now(monkeypatch)
+    loaded_source.record_unseen_modules()
+    vars(source_races.bridge(monkeypatch)).update(FILES=module.value, OTHER=module.value2)
+    stage = source_races.load_stage(
+        tmp_path,
+        monkeypatch,
+        b"from reload_bridge import FILES, OTHER\n\n\ndef stage():\n    return FILES(), OTHER()\n",
+    )
+
+    manifest = source_races.fingerprint_stage(stage).manifest
+
+    assert {f"func:{module.__name__}.value", f"func:{module.__name__}.value2"} <= manifest.keys()
+    if entry == "x":
+        assert {f"default:{module.__name__}.{name}.x" for name in ("value", "value2")} <= (
+            manifest.keys()
+        )
+
+
 @pytest.mark.parametrize(
     ("text", "name", "argument", "parameter"),
     [
