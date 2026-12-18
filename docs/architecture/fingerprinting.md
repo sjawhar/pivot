@@ -1466,15 +1466,18 @@ absences as `equals_literal` compares them, so `{1, 9}` equals `{9, 1}` and `(1,
 traverses no value.
 
 A difference is a downgradable refusal (`_shared_key_message`), reported with the stage's other
-refusals. It names the key, the entry and each object, sorted by file and line, with its definition
-(file and first line; a module is named by its file, a class made without a class statement has
-none, and a wrapper with no code of its own, such as an `lru_cache` wrapper, takes its function's)
-and the path the stage reached it through. Its fix follows what made the objects share the key:
-where their key lies under the key of a class or a function that distinct objects share, as for
-closures that a class defined twice holds, those owners are named and decide; a wrapper that reaches
-its function through a closure cell takes `functools.wraps`; two definitions take a rename; objects
-of one definition take a definition of their own; classes made without a class statement take a
-class statement each. Under `core.unsafe_fingerprinting` the refusal is a warning and the manifest
+refusals. It names the key (each object's key, where their keys differ; a function's own node gives
+its key before a bound method's), the entry and each object, sorted by file and line, with its
+definition (file and first line; a module is named by its file, a class made without a class
+statement has none, and a wrapper with no code of its own, such as an `lru_cache` wrapper, takes
+its function's) and the path the stage reached it through. Its fix follows what made the objects
+share the key: objects whose keys hold different names meet only through the name their entry is
+written under and take a rename; where their key lies under the key of a class or a function that
+distinct objects share, as for closures that a class defined twice holds, those owners are named
+and decide; a wrapper that holds its function in a closure cell, itself or under an `lru_cache`
+wrapper there, takes `functools.wraps`; two definitions take a rename; objects of one definition
+take a definition of their own; classes made without a class statement take a class statement
+each. Under `core.unsafe_fingerprinting` the refusal is a warning and the manifest
 keeps the last write inside one node, the first reached at the
 join. Manifests cached under a `_CACHE_SCHEMA_VERSION` below 50 hold no such check and are not read.
 

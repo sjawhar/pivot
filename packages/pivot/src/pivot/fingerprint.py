@@ -2359,19 +2359,51 @@ def _shared_key_message(
     values: the key the objects share, or each object's key where their keys differ, each
     object's definition and reach, sorted by file and line, what owns them where that decides the
     fix, and the fix. It prints no value."""
+    # A function's own node keys it; a bound method's node stands in only for a function that has
+    # none, so the key does not depend on which of the two the walk reached first.
     nodes = dict[int, _Node]()
+    for node in reached:
+        nodes.setdefault(id(node.obj), node)
     for node in reached:
         nodes.setdefault(id(_holder_of(node.obj)), node)
     objects = [holder for holder, _, _, _ in holders]
     keys = sorted({_code_key(holder, nodes) for holder in objects})
+    quoted = [f"'{key}'" for key in keys]
     if len(keys) == 1:
-        under = f"under the manifest key '{keys[0]}'"
-        owners = _shared_key_owners(keys[0].partition(":")[2], reached)
+        under = f"under the manifest key {quoted[0]}"
     else:
-        # Objects of different keys meet only in the value entry, so no key above theirs owns them.
-        quoted = [f"'{key}'" for key in keys]
         under = f"with the manifest keys {', '.join(quoted[:-1])} and {quoted[-1]}"
-        owners = list[Any]()
+    names = {key.partition(":")[2] for key in keys}
+    if len(names) > 1:
+        # Objects under different names meet only through the name their entry is written under,
+        # so a rename parts them wherever each is defined, and no key above theirs owns them.
+        advice = _SharedKeyAdvice.RENAME
+        note = ""
+    else:
+        owners = _shared_key_owners(names.pop(), reached)
+        if owners:
+            advice = _definitions_advice(owners)
+            note = display.compose(
+                "They belong to {count} objects under the key '{key}', {where}.\n",
+                count=len(owners),
+                key=_code_key(owners[0], nodes),
+                where=_definitions_text(owners),
+            )
+        else:
+            cells = any(
+                _holds_in_a_cell(one, other)
+                for one in objects
+                for other in objects
+                if one is not other
+            )
+            advice = _SharedKeyAdvice.WRAPPER if cells else _definitions_advice(objects)
+            note = ""
+            if advice is _SharedKeyAdvice.OWN_DEFINITION:
+                note = display.compose(
+                    "The {count} objects claim one definition, {place}.\n",
+                    count=len(objects),
+                    place=_definition_place(objects[0]),
+                )
     rows = sorted(
         (
             (_definition_site(holder) or ("", 0), _reach_words((*path, *steps)), holder)
@@ -2388,26 +2420,6 @@ def _shared_key_message(
         )
         for _, reach, holder in rows
     ]
-    if owners:
-        advice = _definitions_advice(owners)
-        note = display.compose(
-            "They belong to {count} objects under the key '{key}', {where}.\n",
-            count=len(owners),
-            key=_code_key(owners[0], nodes),
-            where=_definitions_text(owners),
-        )
-    else:
-        cells = any(
-            _holds_in_a_cell(one, other) for one in objects for other in objects if one is not other
-        )
-        advice = _SharedKeyAdvice.WRAPPER if cells else _definitions_advice(objects)
-        note = ""
-        if advice is _SharedKeyAdvice.OWN_DEFINITION:
-            note = display.compose(
-                "The {count} objects claim one definition, {place}.\n",
-                count=len(objects),
-                place=_definition_place(objects[0]),
-            )
     return display.compose(
         "{prefix}{count} objects {under} differ in entry '{entry}':\n"
         + "{objects}\n"
@@ -2479,18 +2491,19 @@ def _definitions_text(objects: list[Any]) -> str:
 
 
 def _holds_in_a_cell(function: Any, other: Any) -> bool:
-    """Whether `function` holds the function `other` in one of its closure cells, as a wrapper
-    holds the function it wraps; a cell that holds a module or another value makes no wrapper."""
+    """Whether `function` holds `other` in one of its closure cells, as a wrapper holds the
+    function it wraps: itself, or as the function an `lru_cache` wrapper in the cell wraps."""
     if not isinstance(function, types.FunctionType):
-        return False
-    if not (isinstance(other, types.FunctionType) or type(other) is _LRU_CACHE_TYPE):
         return False
     for cell in function.__closure__ or ():
         try:
-            if cell.cell_contents is other:
-                return True
+            held = cell.cell_contents
         except ValueError:  # an empty cell
             continue
+        if held is other or (
+            type(held) is _LRU_CACHE_TYPE and getattr(held, "__wrapped__", None) is other
+        ):
+            return True
     return False
 
 

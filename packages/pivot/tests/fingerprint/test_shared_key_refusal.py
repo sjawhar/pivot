@@ -588,6 +588,85 @@ _REFUSED = {
         ),
         "const:config.LR",
     ),
+    "closures-of-factory-classes-beside-a-bound-method": (
+        _helper_source(
+            'str(X.OP()) + ":" + str(Y.OP()) + str(M)',
+            _FACTORY_CLOSURE,
+            """
+            import types
+
+            def _make(value):
+                class C:
+                    OP = make(value)
+
+                return C
+
+            X = _make(1)
+            Y = _make(2)
+            M = types.MethodType(X.OP, 3)
+            """,
+        ),
+        "const:pipeline._make.<locals>.C.OP.value",
+    ),
+    "row26-wrapper-over-an-lru-cache": (
+        _helper_source(
+            "str(c())",
+            """
+            import functools
+
+            def deco(f):
+                def wrapper(x=2):
+                    return f(x)
+
+                return wrapper
+
+            @deco
+            @functools.lru_cache(maxsize=None)
+            def c(x=1):
+                return x
+            """,
+        ),
+        "default:pipeline.c.x",
+    ),
+    "a-closure-and-a-class-of-classes-defined-twice": (
+        _helper_source(
+            'str(_FIRST.OP()) + ":" + str(_SECOND_OP.value) + str(Config)',
+            _FACTORY_CLOSURE,
+            """
+            class Config:
+                OP = make(1)
+
+            _FIRST = Config
+
+            class Config:
+                class OP:
+                    value = 2
+
+            _SECOND_OP = Config.OP
+            """,
+        ),
+        "const:pipeline.Config.OP.value",
+    ),
+    "row26-class-decorator-without-wraps": (
+        _helper_source(
+            "str(C().x)",
+            """
+            import dataclasses
+
+            def deco(cls):
+                def wrapper(x=2):
+                    return cls(x)
+
+                return wrapper
+
+            @deco
+            @dataclasses.dataclass
+            class C:
+                x: int = 1
+            """,
+        ),
+        "default:pipeline.C.x",
+    ),
 }
 
 
@@ -901,6 +980,10 @@ _OWN_DEFINITION = (
     "Fix: give each object a definition of its own, or move the value into the stage's "
     + "StageParams.\n"
 )
+_WRAPS = (
+    "Fix: apply functools.wraps to the wrapper, so that it takes a key of its own, or move the "
+    + "value into the stage's StageParams.\n"
+)
 _NO_FIX = (
     "Making the values equal is no fix, by setting them or by binding one object to the other: a "
     + "lock or a run cache that an earlier Pivot wrote holds one object's value, so an output made "
@@ -1009,9 +1092,7 @@ _FILELESS_MODULES = (
             + "variable "
             + "'f' -> the default of parameter 'x'\n"
             + _ONE_VALUE
-            + "Fix: apply functools.wraps to the wrapper, so that it takes a key of its own, or "
-            + "move "
-            + "the value into the stage's StageParams.\n"
+            + _WRAPS
             + _NO_FIX,
             id="row26-wrapper",
         ),
@@ -1112,6 +1193,62 @@ _FILELESS_MODULES = (
             _FILELESS_MODULES,
             id="modules-with-a-path-as-file-are-renamed",
         ),
+        pytest.param(
+            "closures-of-factory-classes-beside-a-bound-method",
+            "2 objects under the manifest key 'func:pipeline._make.<locals>.C.OP' differ in entry "
+            + "'const:pipeline._make.<locals>.C.OP.value':\n"
+            + "- pipeline.py:4: function pipeline.make.<locals>.op, reached through global 'X' -> "
+            + "class attribute 'OP' -> closure variable 'value'\n"
+            + "- pipeline.py:4: function pipeline.make.<locals>.op, reached through global 'Y' -> "
+            + "class attribute 'OP' -> closure variable 'value'\n"
+            + _ONE_VALUE
+            + "They belong to 2 objects under the key 'class:pipeline._make.<locals>.C', which all "
+            + "claim one definition, pipeline.py:12.\n"
+            + _OWN_DEFINITION
+            + _NO_FIX,
+            id="functions-keep-their-own-key-beside-a-bound-method",
+        ),
+        pytest.param(
+            "row26-wrapper-over-an-lru-cache",
+            "2 objects under the manifest key 'func:pipeline.c' differ in entry "
+            + "'default:pipeline.c.x':\n"
+            + "- pipeline.py:6: function pipeline.deco.<locals>.wrapper, reached through global "
+            + "'c' -> the default of parameter 'x'\n"
+            + "- pipeline.py:11: function pipeline.c, reached through global 'c' -> closure "
+            + "variable 'f' -> the function it wraps -> the default of parameter 'x'\n"
+            + _ONE_VALUE
+            + _WRAPS
+            + _NO_FIX,
+            id="a-wrapper-over-an-lru-cache-takes-functools-wraps",
+        ),
+        pytest.param(
+            "a-closure-and-a-class-of-classes-defined-twice",
+            "2 objects with the manifest keys 'class:pipeline.Config.OP' and "
+            + "'func:pipeline.Config.OP' differ in entry 'const:pipeline.Config.OP.value':\n"
+            + "- pipeline.py:4: function pipeline.make.<locals>.op, reached through global "
+            + "'_FIRST' -> class attribute 'OP' -> closure variable 'value'\n"
+            + "- pipeline.py:15: class pipeline.Config.OP, reached through global '_SECOND_OP' -> "
+            + "class attribute 'value'\n"
+            + _ONE_VALUE
+            + "They belong to 2 objects under the key 'class:pipeline.Config', defined at "
+            + "pipeline.py:9, pipeline.py:14.\n"
+            + _RENAME
+            + _NO_FIX,
+            id="keys-of-one-name-keep-their-owners",
+        ),
+        pytest.param(
+            "row26-class-decorator-without-wraps",
+            "2 objects with the manifest keys 'class:pipeline.C' and 'func:pipeline.C' differ in "
+            + "entry 'default:pipeline.C.x':\n"
+            + "- pipeline.py:6: function pipeline.deco.<locals>.wrapper, reached through global "
+            + "'C' -> the default of parameter 'x'\n"
+            + "- pipeline.py:11: class pipeline.C, reached through global 'C' -> closure variable "
+            + "'cls' -> the default of field 'x'\n"
+            + _ONE_VALUE
+            + _WRAPS
+            + _NO_FIX,
+            id="a-class-decorator-without-wraps-takes-functools-wraps",
+        ),
     ],
 )
 def test_the_refusal_names_each_object_its_reach_and_the_fix_that_fits(
@@ -1200,7 +1337,7 @@ def test_a_function_that_holds_a_module_in_a_cell_is_no_wrapper(
 ) -> None:
     """A function of one `config` module that holds another `config` module in a closure cell
     reads `LR` from each: the two objects are refused, the error names each one's own key, and
-    the fix is a rename, since the cell holds no function the first one wraps."""
+    the fix is a rename, since their keys name different objects that meet only in the entry."""
     (same_stat_project / "cfg_c.py").write_text(
         "LR = 1\n\n\ndef make(m):\n    def get():\n        return LR + m.LR\n\n    return get\n"
     )
@@ -1237,6 +1374,56 @@ def test_a_function_that_holds_a_module_in_a_cell_is_no_wrapper(
         + "'LR'\n"
         + "- cfg_d.py:1: module config, reached through global 'G' -> closure variable 'm' -> "
         + "module attribute 'LR'\n"
+        + _ONE_VALUE
+        + _RENAME
+        + _NO_FIX
+    )
+
+
+def test_objects_of_different_keys_defined_on_one_line_are_renamed(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A function defined on line 1 of a `config` module and another module loaded from that
+    file under the same name meet in `config.LR`'s entry under two keys: the name the entry is
+    written under joins them, so the fix is a rename, though both are defined at one place."""
+    (same_stat_project / "cfg_e.py").write_text(
+        "def get():\n    return LR + M.LR\n\n\nLR = 1\nM = None\n"
+    )
+    monkeypatch.setitem(sys.modules, "config", types.ModuleType("config"))
+    source = _helper_source(
+        "str(G())",
+        """
+        import importlib.util
+        import pathlib
+
+        from pivot import discovery
+
+        def _load(name):
+            path = pathlib.Path(__file__).parent / name
+            loader = discovery._ProjectSourceLoader("config", str(path))
+            spec = importlib.util.spec_from_file_location("config", path, loader=loader)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+
+        A = _load("cfg_e.py")
+        B = _load("cfg_e.py")
+        B.LR = 2
+        A.M = B
+        G = A.get
+        """,
+    )
+
+    with pytest.raises(exceptions.PivotError) as raised:
+        _helper_fingerprint(same_stat_project, monkeypatch, source)
+
+    assert str(raised.value) == (
+        _STAGE_FAILED
+        + "2 objects with the manifest keys 'func:config.get' and 'module:config' differ in entry "
+        + "'const:config.LR':\n"
+        + "- cfg_e.py:1: function config.get, reached through global 'G' -> global 'LR'\n"
+        + "- cfg_e.py:1: module config, reached through global 'G' -> global 'M' -> module "
+        + "attribute 'LR'\n"
         + _ONE_VALUE
         + _RENAME
         + _NO_FIX
