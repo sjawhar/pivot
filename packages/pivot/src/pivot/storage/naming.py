@@ -34,7 +34,7 @@ from pivot.storage import mounts as mounts_mod
 
 if TYPE_CHECKING:
     import threading
-    from collections.abc import Generator, Iterable
+    from collections.abc import Callable, Generator, Iterable
 
 logger = logging.getLogger(__name__)
 
@@ -1306,9 +1306,11 @@ def register_use(
     state_dir: pathlib.Path,
     *,
     stop: threading.Event | None = None,
-) -> None:
+) -> dict[str, str]:
     """Register ``project_root`` in ``cache_root`` in one naming unit, before a command links
-    or names that cache's objects outside a publishing unit.
+    or names that cache's objects outside a publishing unit: the caches whose links the
+    registration refuses this process, as it keeps them (``cache.unregistered_roots``), empty
+    where it refuses none.
 
     Pass the cache the command reads from: a restore links objects of the cache it restores
     from, and that cache's collection reads only its own register, so registering in another
@@ -1316,47 +1318,66 @@ def register_use(
     created or registered for it. A run's settle passes the run's ``stop`` flag, which ends a
     wait for the naming lock (``naming_unit``).
     """
-    if cache_root.is_dir():
-        with naming_unit(cache_root, project=(project_root, state_dir), stop=stop):
-            pass
+    if not cache_root.is_dir():
+        return {}
+    writes = _RegistrationWrites(stop=stop)
+    try:
+        _enter_unit(cache_root, (project_root, state_dir), writes)
+    finally:
+        writes.release()
+    return writes.refused
 
 
 def check_use(
     cache_root: pathlib.Path, project_root: pathlib.Path, state_dir: pathlib.Path
-) -> None:
+) -> dict[str, str]:
     """``register_use`` of ``project_root`` with each write foreseen from reads, writing nothing
     and waiting for no lock (``_RegistrationWrites``): what each prediction of a run makes where
-    the run registers (``engine.start``). It refuses where and as the registration refuses: an
-    object store that is the root of a mount of its own (``require_shared_store``), a naming
-    lock file that cannot be opened, a write of the register that fails. Whether the
-    registration refuses this process's links instead, a restore reads for itself
-    (``register_refuses_links``). A cache that does not exist is registered in by no one.
+    the run registers (``engine.start``), and the caches whose links that registration refuses
+    this process (empty for none), which the prediction's restores read. It refuses where and as
+    the registration refuses: an object store that is the root of a mount of its own
+    (``require_shared_store``), a naming lock file that cannot be opened, a write of the
+    register that fails. A cache that does not exist is registered in by no one.
 
     Raises:
         exceptions.CacheError: The registration refuses, as a read tells.
     """
-    if cache_root.is_dir():
-        _enter_unit(cache_root, (project_root, state_dir), _RegistrationWrites(foresee=True))
+    if not cache_root.is_dir():
+        return {}
+    writes = _RegistrationWrites(foresee=True)
+    _enter_unit(cache_root, (project_root, state_dir), writes)
+    return writes.refused
 
 
 def register_refuses_links(
-    cache_root: pathlib.Path, project_root: pathlib.Path, state_dir: pathlib.Path
-) -> bool:
-    """Whether ``register_use`` of ``project_root`` in ``cache_root`` refuses this process's
-    links into the cache, foreseen as ``check_use`` foresees it: a write of it meets a
-    filesystem mounted read-only here (``os.statvfs``'s ``ST_RDONLY``), where it refuses the
-    links (``cache.refuse_links_from``) and lets the command go on, so a restore copies each
-    object, or refuses to link without COPY among its checkout modes
-    (``cache.refused_link_modes``). A registration that refuses the command (``check_use``)
-    refuses no links, and a cache that does not exist is registered in by no one."""
-    if not cache_root.is_dir():
-        return False
-    writes = _RegistrationWrites(foresee=True)
+    located: Callable[[], tuple[pathlib.Path, pathlib.Path]],
+    project_root: pathlib.Path,
+    checkout_modes: list[config.CheckoutMode],
+) -> dict[str, str]:
+    """The caches whose links ``register_use`` of ``project_root`` refuses this process
+    (``cache.unregistered_roots``), in the cache root that ``located`` gives with the state
+    directory (``(state_dir, cache_root)``), foreseen as ``check_use`` foresees it, for a
+    command that does not refuse where that registration refuses (a plan without refusals,
+    ``pivot checkout``, the stage-only walk): a write of it meets a filesystem mounted read-only
+    here (``os.statvfs``'s ``ST_RDONLY``), where it refuses the links
+    (``cache.refuse_links_from``) and lets the command go on, so a restore copies each object,
+    or refuses to link without COPY among its checkout modes (``cache.refused_link_modes``).
+    With COPY among ``checkout_modes`` a restore copies each object from such a cache, which
+    reads as a link's checkout reads, so nothing is located or read: none. Except with SYMLINK
+    first, where the refusal also keeps a restore from linking a directory's whole tree from that
+    cache (``cache.restore_tree``), so it copies the files one by one and opens each object: then
+    the register is read as without COPY. A registration that refuses the command refuses no
+    links, and a cache that does not exist is registered in by no one."""
+    if (
+        cache.refused_link_modes(checkout_modes) is not None
+        and checkout_modes[0] != config.CheckoutMode.SYMLINK
+    ):
+        return {}
+    state_dir, cache_root = located()
     try:
-        _enter_unit(cache_root, (project_root, state_dir), writes)
+        return check_use(cache_root, project_root, state_dir)
     except exceptions.CacheError:
-        return False
-    return writes.refuses_links
+        return {}
 
 
 def _creation_problem(directory: pathlib.Path) -> OSError | None:
@@ -1437,8 +1458,8 @@ class _RegistrationWrites:
     ends. What only the write tells (a full disk, an I/O error, a change between the read and
     the write) is the run's alone, and so is the path of an entry whose project id is yet to be
     made, which the run draws at random. A foreseen registration takes no lock and changes
-    nothing this process keeps (the memo, the caches it refuses links into); ``refuses_links``
-    tells whether it refused the links.
+    nothing this process keeps (the memo, the caches it refuses links into); ``refused`` holds
+    the caches whose links it refused (``cache.unregistered_roots``), as a made one keeps them.
 
     A made unit holds the naming lock files open until ``release``, and its registration the
     nonce files until ``close_nonces`` or until the memo takes them (``remember``). Once
@@ -1447,7 +1468,7 @@ class _RegistrationWrites:
 
     def __init__(self, *, foresee: bool = False, stop: threading.Event | None = None) -> None:
         self.foresee: bool = foresee
-        self.refuses_links: bool = False
+        self.refused: dict[str, str] = dict[str, str]()
         self._stop: threading.Event | None = stop
         self._locks: dict[pathlib.Path, int] = dict[pathlib.Path, int]()
         self._nonces: dict[pathlib.Path, int] = dict[pathlib.Path, int]()
@@ -1455,7 +1476,7 @@ class _RegistrationWrites:
     def make_cache_dir(self, cache_dir: pathlib.Path) -> None:
         if not self.foresee:
             config.make_dirs(cache_dir)
-        elif (error := _made_problem(cache_dir)) is not None:
+        elif (error := state_dir_mod.made_dirs_problem(cache_dir)) is not None:
             raise error
 
     def open_lock(self, path: pathlib.Path) -> None:
@@ -1499,7 +1520,9 @@ class _RegistrationWrites:
     def make_dir(self, directory: pathlib.Path, *, parents: bool = False) -> None:
         if not self.foresee:
             directory.mkdir(parents=parents, exist_ok=True)
-        elif (error := _made_problem(directory)) is not None:
+            return
+        error = state_dir_mod.made_dirs_problem(directory) if parents else _made_problem(directory)
+        if error is not None:
             raise error
 
     def link_new(self, target: pathlib.Path, value: str, *, shared: bool) -> bool:
@@ -1617,7 +1640,7 @@ class _RegistrationWrites:
             cache.allow_links_from((cache_dir, root))
 
     def refuse_links(self, cache_dir: pathlib.Path, root: pathlib.Path) -> None:
-        self.refuses_links = True
+        self.refused = cache.unregistered_roots(cache_dir, (cache_dir, root))
         if not self.foresee:
             cache.refuse_links_from(cache_dir, (cache_dir, root))
 

@@ -1053,7 +1053,7 @@ def _run_oneshot_mode(
     + "stage runs. --dry-run shows a stage such a row would restore as would restore (remote run "
     + "cache) and --explain as RESTORE (remote run cache), restoring nothing and putting nothing "
     + "from the remote into the cache "
-    + "(a directory listing the cache lacks is read from the remote into a temporary directory); "
+    + "(a directory listing the cache lacks is read from the remote into memory); "
     + "refused with --watch, --serve and --tui, with --dry-run or --explain too. Default: the "
     + "remote.run_cache config key.",
 )

@@ -87,12 +87,15 @@ def stage_changed(params: _ChangedParams) -> None:
     pass
 
 
-def _head_lock(stage_name: str, params: dict[str, object]) -> dict[str, bytes]:
-    """HEAD lock-file content for ``git.read_files_from_head`` (path keyed by qualified name)."""
+def _head_lock(stage_name: str, params: dict[str, object]) -> tuple[dict[str, bytes], str]:
+    """HEAD lock-file content and HEAD's commit for ``git.read_files_at_commit`` (path keyed by
+    qualified name)."""
     content = yaml.dump(
         {"schema_version": 3, "code_manifest": {}, "params": params, "deps": [], "outs": []}
     )
-    return {f".pivot/stages/{stage_name}.lock": content.encode()}
+    return {f".pivot/stages/{stage_name}.lock": content.encode()}, (
+        "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    )
 
 
 # =============================================================================
@@ -281,7 +284,7 @@ def test_params_diff_no_changes(
         stage_simple(params=_SimpleParams())
 
     mocker.patch.object(
-        git, "read_files_from_head", return_value=_head_lock("test/stage_simple", {"x": 1})
+        git, "read_files_at_commit", return_value=_head_lock("test/stage_simple", {"x": 1})
     )
 
     result = runner.invoke(cli.cli, ["params", "diff"])
@@ -303,7 +306,7 @@ def test_params_diff_with_changes(
         stage_changed(params=_ChangedParams())
 
     mocker.patch.object(
-        git, "read_files_from_head", return_value=_head_lock("test/stage_changed", {"x": 1})
+        git, "read_files_at_commit", return_value=_head_lock("test/stage_changed", {"x": 1})
     )
 
     result = runner.invoke(cli.cli, ["params", "diff"])
@@ -326,7 +329,7 @@ def test_params_diff_json_format(
         stage_changed(params=_ChangedParams())
 
     mocker.patch.object(
-        git, "read_files_from_head", return_value=_head_lock("test/stage_changed", {"x": 1})
+        git, "read_files_at_commit", return_value=_head_lock("test/stage_changed", {"x": 1})
     )
 
     result = runner.invoke(cli.cli, ["params", "diff", "--json"])
@@ -389,7 +392,7 @@ def test_params_diff_md_format(
         stage_changed(params=_ChangedParams())
 
     mocker.patch.object(
-        git, "read_files_from_head", return_value=_head_lock("test/stage_changed", {"x": 1})
+        git, "read_files_at_commit", return_value=_head_lock("test/stage_changed", {"x": 1})
     )
 
     result = runner.invoke(cli.cli, ["params", "diff", "--md"])
@@ -464,7 +467,7 @@ def test_params_diff_no_git_warning(
     with mock_discovery:
         stage_simple(params=_SimpleParams())
 
-    mocker.patch.object(git, "read_files_from_head", return_value={})
+    mocker.patch.object(git, "read_files_at_commit", return_value=({}, None))
     mocker.patch.object(git, "is_git_repo_with_head", return_value=False)
 
     result = runner.invoke(cli.cli, ["params", "diff"])

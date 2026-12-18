@@ -276,6 +276,37 @@ def test_file_read_error_logs_warning(
     assert [record.getMessage() for record in caplog.records] == once * 2
 
 
+def test_a_pivotignore_that_cannot_be_read_again_after_a_clean_read_is_named_again(
+    tmp_path: pathlib.Path, caplog: LogCaptureFixture, mocker: MockerFixture
+) -> None:
+    """A read that finds .pivotignore readable shows its read failure gone: when it cannot be
+    read again, unchanged on disk as a permission put back and taken away again leaves it, the
+    next filter names it again."""
+    pivotignore = tmp_path / ".pivotignore"
+    pivotignore.write_text("*.log\n")
+    _helper_touch(pivotignore, 1)
+    denied = [True]
+    original_open = open
+
+    def mock_open(path: str | pathlib.Path, *args: Any, **kwargs: Any) -> Any:
+        if denied[0] and str(path) == str(pivotignore):
+            raise PermissionError("Access denied")
+        return original_open(path, *args, **kwargs)
+
+    mocker.patch("builtins.open", side_effect=mock_open)
+
+    with caplog.at_level("WARNING", logger="pivot.ignore"):
+        ignored = list[bool]()
+        for deny in (True, True, False, True):
+            denied[0] = deny
+            ignored.append(ignore.IgnoreFilter(project_root=tmp_path).is_ignored("app.log"))
+
+    assert ignored == [False, False, True, False]
+    assert [record.getMessage() for record in caplog.records] == [
+        "Failed to read .pivotignore: Access denied"
+    ] * 2
+
+
 # =============================================================================
 # Auto-detect is_dir Tests
 # =============================================================================
@@ -673,6 +704,25 @@ def test_member_filter_is_none_for_an_ignored_directory_and_warns_once(
     assert f"Input directory {directory} is ignored by .pivotignore" in once[0]
     assert "'build/' at .pivotignore:2" in once[0]
     assert [record.getMessage() for record in caplog.records] == once * 2
+
+
+def test_an_input_directory_ignored_again_after_a_check_kept_it_is_named_again(
+    tmp_path: pathlib.Path, caplog: LogCaptureFixture
+) -> None:
+    """A check that finds the input directory not ignored shows the warning given before gone,
+    so .pivotignore ignoring it again, at the file's old modification time (a copy that keeps
+    its times), is named again."""
+    pivotignore = tmp_path / ".pivotignore"
+
+    with caplog.at_level("WARNING", logger="pivot.ignore"):
+        for text in ("build/\n", "build/\n", "*.pyc\n", "build/\n"):
+            pivotignore.write_text(text)
+            _helper_touch(pivotignore, 1)
+            ignore.IgnoreFilter(project_root=tmp_path).member_filter("build")
+
+    warnings = [record.getMessage() for record in caplog.records]
+    assert len(warnings) == 2, warnings
+    assert len(set(warnings)) == 1, warnings
 
 
 def test_member_filter_never_ignores_a_protected_path(tmp_path: pathlib.Path) -> None:

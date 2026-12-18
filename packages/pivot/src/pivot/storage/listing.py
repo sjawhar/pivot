@@ -405,25 +405,38 @@ class OnStale(enum.Enum):
     """Refuse it at once, for ``pivot verify``: a fresh clone has no cache to fall back on."""
 
 
+# The check of a committed listing a read takes, keying the warning about one it passes over
+# (``read_warnings.warn_once``): a read that takes the file, or finds none, forgets it.
+_COMMITTED_CHECK = "committed listing"
+
+
 def _warn_stale(source: pathlib.Path | str, problem: str, commit: str | None) -> None:
     """Warn about the committed listing at ``source`` that a read had to pass over, naming what
-    puts it right, once per process while that file is unchanged on disk. A file read at a git
+    puts it right, once per process while that file is unchanged on disk, and again when the
+    problem comes back after a read took the file (``_read_clean``). A file read at a git
     revision (``source`` given as text, which names the revision as given) is keyed on the
     commit it was read at (``commit``), which never changes, so a revision that moves to another
     commit (``HEAD``, a branch) is warned about again."""
-    if isinstance(source, str):
-        key: pathlib.Path | str = f"{source} at commit {commit}"
-        state = 0
-    else:
-        key = source
-        state = read_warnings.mtime_ns(source)
-    read_warnings.warn_once(
-        logger,
-        key,
-        state,
+    message = (
         f"{problem}; using the cache's copy of that listing. "
-        + exceptions.CorruptListingError.REMEDY,
+        + exceptions.CorruptListingError.REMEDY
     )
+    if isinstance(source, str):
+        assert commit is not None, "bytes read at a revision come from a commit"
+        read_warnings.warn_once_at_commit(logger, source, commit, message, check=_COMMITTED_CHECK)
+    else:
+        read_warnings.warn_once(
+            logger, source, read_warnings.mtime_ns(source), message, check=_COMMITTED_CHECK
+        )
+
+
+def _read_clean(source: pathlib.Path | str | None) -> None:
+    """A read found nothing to pass over in the committed listing at ``source`` (it took the
+    file, or found none): forget a warning given before about that workspace file, so it is
+    given again if its problem comes back (``_COMMITTED_CHECK``). A file at a commit never
+    changes."""
+    if source is not None and not isinstance(source, str):
+        read_warnings.forget(logger, source, _COMMITTED_CHECK)
 
 
 _DIRECTORY_IN_THE_WAY = (
@@ -547,6 +560,7 @@ def _resolve(
             problem = e
         else:
             cached = _read_cached(cache_dir, record, notice=notice, recorded_by=recorded_by)
+            _read_clean(source)
             if cached is None:
                 return checked, source
             if cached.data != checked:
@@ -555,6 +569,8 @@ def _resolve(
                     + f"though both hash to directory {record['hash']}; refuse an XXH64 collision"
                 )
             return checked, source
+    if problem is None:
+        _read_clean(source)
     if problem is not None and on_stale is OnStale.REFUSE:
         raise problem
     cached = _read_cached(cache_dir, record, notice=notice, recorded_by=recorded_by)

@@ -8,7 +8,6 @@ import logging
 import multiprocessing
 import os
 import pathlib
-import signal
 import sys
 import threading
 import time
@@ -766,18 +765,7 @@ def test_a_fork_child_can_flush_after_the_parent_metadata_lock_was_held(
 
     assert not holder.is_alive()
     assert pid > 0
-    deadline = time.monotonic() + 15.0
-    status = None
-    while time.monotonic() < deadline:
-        waited, raw = os.waitpid(pid, os.WNOHANG)
-        if waited == pid:
-            status = raw
-            break
-        time.sleep(0.02)
-    if status is None:
-        os.kill(pid, signal.SIGKILL)
-        os.waitpid(pid, 0)
-        pytest.fail("fork child hung on inherited pending-writes lock")
+    status = helpers.wait_for_child(pid, 15.0, "fork child hung on inherited pending-writes lock")
     assert os.waitstatus_to_exitcode(status) == 0
     assert _read_ast_value(state_dir) == _AST_ENTRY[-1]
     assert _read_manifest_value(state_dir) == _MANIFEST_ENTRY[1]

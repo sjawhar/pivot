@@ -247,6 +247,36 @@ def test_a_listing_that_does_not_match_its_record_falls_back_to_the_cache_object
     assert len(warnings) == 2, warnings
 
 
+def test_a_committed_listing_that_cannot_be_read_again_after_a_clean_read_is_named_again(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A committed listing that cannot be read (a symbolic link to itself, whose state reads as
+    the same each time) is passed over for the cache's copy with a warning; a read that finds
+    the file readable shows that problem gone, so the loop put back is named again."""
+    data = f"{_A} 1 - a.txt\n".encode()
+    record = _helper_record(data, size=1, nfiles=1)
+    cache_dir = tmp_path / "files"
+    listing.store_object(cache_dir, record["hash"], data)
+    committed = tmp_path / "=inputs" / "data.listing"
+    committed.parent.mkdir()
+
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.listing"):
+        read = list[listing.DirListing]()
+        for looped in (True, True, False, True):
+            committed.unlink(missing_ok=True)
+            if looped:
+                committed.symlink_to(committed.name)
+            else:
+                committed.write_bytes(data)
+            read.append(listing.read(committed, record, cache_dir))
+
+    assert read == [listing.decode(data)] * 4
+    warnings = [r.getMessage() for r in caplog.records if "data.listing" in r.getMessage()]
+    assert len(warnings) == 2, warnings
+    assert len(set(warnings)) == 1, warnings
+    assert "cannot be read" in warnings[0]
+
+
 def test_store_object_refuses_bytes_that_do_not_hash_to_the_directory_hash(
     tmp_path: pathlib.Path,
 ) -> None:

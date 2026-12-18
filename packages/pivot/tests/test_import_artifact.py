@@ -54,6 +54,10 @@ def _github_files(*names: str) -> list[dict[str, str]]:
     return [{"name": name, "type": "file"} for name in names]
 
 
+# The commit an import locked, which each read of the source after resolving its ref is given.
+_LOCKED_COMMIT = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+
 def test_resolve_remote_path_exact_file(mocker: MockerFixture) -> None:
     repo_url = "https://github.com/org/repo"
     remote_url = "s3://bucket/prefix"
@@ -204,7 +208,7 @@ def test_read_remote_config_success(mocker: MockerFixture) -> None:
     read_file.return_value = _config_bytes(remote_url)
 
     remote_url_result, config_data = asyncio.run(
-        import_artifact.read_remote_config(repo_url, "main", None)
+        import_artifact.read_remote_config(repo_url, _LOCKED_COMMIT, None)
     )
 
     assert remote_url_result == remote_url
@@ -244,7 +248,7 @@ def test_read_remote_config_reads_the_source_config_as_yaml_1_2(
 
     with caplog.at_level(logging.WARNING, logger="pivot.import_artifact"):
         url, source_config = asyncio.run(
-            import_artifact.read_remote_config("https://github.com/org/repo", "main", None)
+            import_artifact.read_remote_config("https://github.com/org/repo", _LOCKED_COMMIT, None)
         )
 
     warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
@@ -291,7 +295,9 @@ def test_read_remote_config_refuses_a_source_config_it_cannot_use(
     mocker.patch("pivot.import_artifact.github.read_file", autospec=True, return_value=raw)
 
     with pytest.raises(exceptions.RemoteError, match=message):
-        asyncio.run(import_artifact.read_remote_config("https://github.com/org/repo", "main", None))
+        asyncio.run(
+            import_artifact.read_remote_config("https://github.com/org/repo", _LOCKED_COMMIT, None)
+        )
 
 
 def test_read_remote_config_refuses_a_url_default_remote_as_masked(mocker: MockerFixture) -> None:
@@ -303,7 +309,9 @@ def test_read_remote_config_refuses_a_url_default_remote_as_masked(mocker: Mocke
     mocker.patch("pivot.import_artifact.github.read_file", autospec=True, return_value=raw)
 
     with pytest.raises(exceptions.RemoteError) as exc_info:
-        asyncio.run(import_artifact.read_remote_config("https://github.com/org/repo", "main", None))
+        asyncio.run(
+            import_artifact.read_remote_config("https://github.com/org/repo", _LOCKED_COMMIT, None)
+        )
 
     assert str(exc_info.value) == "Default remote '***' not found in config"
 
@@ -318,7 +326,7 @@ def test_read_remote_config_names_a_default_remote_that_is_not_text_by_its_kind(
 
     with caplog.at_level(logging.WARNING, logger="pivot.import_artifact"):
         url, _ = asyncio.run(
-            import_artifact.read_remote_config("https://github.com/org/repo", "main", None)
+            import_artifact.read_remote_config("https://github.com/org/repo", _LOCKED_COMMIT, None)
         )
 
     warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
@@ -341,7 +349,7 @@ def _helper_read_outcome(mocker: MockerFixture, raw: bytes) -> tuple[str, str]:
     `RemoteError` it raises."""
     mocker.patch("pivot.import_artifact.github.read_file", autospec=True, return_value=raw)
     try:
-        url, _ = asyncio.run(import_artifact.read_remote_config(_REPO, "main", None))
+        url, _ = asyncio.run(import_artifact.read_remote_config(_REPO, _LOCKED_COMMIT, None))
     except exceptions.RemoteError as e:
         return (type(e).__name__, str(e))
     return ("url", url)
@@ -388,7 +396,7 @@ def _helper_trap_key_beside_the_default(calls: list[str]) -> dict[str, object]:
 
 def _helper_read_url() -> str:
     """The URL `read_remote_config` reads from the source config the test double gives."""
-    url, _ = asyncio.run(import_artifact.read_remote_config(_REPO, "main", None))
+    url, _ = asyncio.run(import_artifact.read_remote_config(_REPO, _LOCKED_COMMIT, None))
     return url
 
 
@@ -443,7 +451,7 @@ def test_the_default_remote_read_turns_no_value_into_text(
     }
 
     with pytest.raises(exceptions.InvalidRemoteURLError) as raised:
-        import_artifact._default_remote_url(_REPO, "main", config_data)
+        import_artifact._default_remote_url(_REPO, _LOCKED_COMMIT, config_data)
 
     assert str(raised.value) == f"Invalid remote URL: {kind}. {_FORMAT}"
     assert calls == []
@@ -493,7 +501,7 @@ def test_the_default_remote_read_reads_no_other_remote(
         "default_remote": "origin",
     }
 
-    url = import_artifact._default_remote_url(_REPO, "main", config_data)
+    url = import_artifact._default_remote_url(_REPO, _LOCKED_COMMIT, config_data)
 
     assert url == "s3://good/x"
     assert calls == []
@@ -543,7 +551,7 @@ def test_the_default_remote_read_turns_no_key_into_text(
     default remote is found by the text of `default_remote`."""
     calls = list[str]()
 
-    url = import_artifact._default_remote_url(_REPO, "main", config_data(calls))
+    url = import_artifact._default_remote_url(_REPO, _LOCKED_COMMIT, config_data(calls))
 
     assert url == "s3://good/x"
     assert calls == []
@@ -693,7 +701,7 @@ def test_read_remote_config_passes_on_a_fetch_error(mocker: MockerFixture) -> No
     mocker.patch("pivot.import_artifact.github.read_file", autospec=True, side_effect=error)
 
     with pytest.raises(exceptions.RemoteError) as raised:
-        asyncio.run(import_artifact.read_remote_config(_REPO, "main", None))
+        asyncio.run(import_artifact.read_remote_config(_REPO, _LOCKED_COMMIT, None))
 
     assert raised.value is error
 
@@ -1376,7 +1384,7 @@ async def test_read_remote_lock_file_deep_yaml_warns_naming_file_and_skips(
     mocker.patch("pivot.import_artifact.github.read_file", autospec=True, return_value=raw)
 
     parsed = await import_artifact.read_remote_lock_file(
-        "https://github.com/org/repo", "bad", "main", None, ".pivot/stages"
+        "https://github.com/org/repo", "bad", _LOCKED_COMMIT, None, ".pivot/stages"
     )
 
     assert parsed is None
@@ -1396,7 +1404,7 @@ async def test_read_remote_lock_file_stack_safe_yaml_keeps_lock(
     mocker.patch("pivot.import_artifact.github.read_file", autospec=True, return_value=raw)
 
     parsed = await import_artifact.read_remote_lock_file(
-        "https://github.com/org/repo", "safe", "main", None, ".pivot/stages"
+        "https://github.com/org/repo", "safe", _LOCKED_COMMIT, None, ".pivot/stages"
     )
 
     assert parsed is not None

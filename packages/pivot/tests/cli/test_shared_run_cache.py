@@ -3763,8 +3763,8 @@ def _remote_listing(made: _Clones, bucket: helpers.S3Bucket) -> _Existing:
 
 
 def _denied_listing(made: _Clones, bucket: helpers.S3Bucket) -> _Existing:
-    """As ``_remote_listing``, and the backend refuses the listing's download (``download_batch``,
-    which the probe fails): the push names the refusal."""
+    """As ``_remote_listing``, and the backend refuses the listing's read (``download_batch`` for
+    the push, ``read_batch`` for its dry run, which the probe fails): the push names the refusal."""
     return _remote_listing(made, bucket)._replace(named=(_DENIAL,))
 
 
@@ -3909,7 +3909,7 @@ def _corrupt_listing(made: _Clones, bucket: helpers.S3Bucket) -> _Existing:
         pytest.param(
             _denied_listing,
             _ROWS_ON,
-            ("download_batch",),
+            ("download_batch", "read_batch"),
             _Expected(_NO_ROW_PLAN, [rows_line("origin", failed=1)], 1, 1),
             id="denied-listing",
         ),

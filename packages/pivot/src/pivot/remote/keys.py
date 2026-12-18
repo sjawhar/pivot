@@ -130,6 +130,17 @@ async def stream_to_fd(read_chunk: Callable[[], Awaitable[bytes]], fd: int) -> s
     return hasher.hexdigest()
 
 
+async def stream_to_memory(read_chunk: Callable[[], Awaitable[bytes]]) -> tuple[bytes, str]:
+    """Every chunk ``read_chunk`` returns until it returns b"", joined, and the xxh64 integrity
+    digest of them."""
+    hasher = xxhash.xxh64()
+    chunks = list[bytes]()
+    while chunk := await read_chunk():
+        hasher.update(chunk)
+        chunks.append(chunk)
+    return b"".join(chunks), hasher.hexdigest()
+
+
 async def read_row_body(
     read: Callable[[int], Awaitable[bytes]], location: str, *, chunk_size: int, timeout: float
 ) -> bytes:

@@ -109,16 +109,25 @@ def _warnings_held_back() -> Iterator[None]:
     """Hold back each warning pivot logs inside the block, so a walk that only feeds `pivot
     status`'s reports names no lock or listing again, and none of a stage the command does not
     show: each read's warning through ``read_warnings.held_back``, whatever level its logger
-    has, and counted as not given, and every other warning through ``pivot``'s loggers, which
-    take ERROR as their level."""
-    logger = logging.getLogger("pivot")
-    level = logger.level
-    logger.setLevel(max(level, logging.ERROR))
+    has, and counted as not given, and every other warning through ``pivot`` and each of its
+    child loggers with a level of its own (an embedder's), which take ERROR as their level and
+    get their own back after the block."""
+    named = [
+        logger
+        for name, logger in list(logging.Logger.manager.loggerDict.items())
+        if name.startswith("pivot.")
+        and isinstance(logger, logging.Logger)
+        and logger.level != logging.NOTSET
+    ]
+    levels = [(logger, logger.level) for logger in (logging.getLogger("pivot"), *named)]
+    for logger, level in levels:
+        logger.setLevel(max(level, logging.ERROR))
     try:
         with read_warnings.held_back():
             yield
     finally:
-        logger.setLevel(level)
+        for logger, level in levels:
+            logger.setLevel(level)
 
 
 def _refused_upstream(
@@ -238,7 +247,7 @@ def explained(  # noqa: PLR0913 - the run's options beside its start
     + "matches and that a local run-cache row, or the default remote's, would restore is "
     + "cached, and JSON names its source (local or remote); nothing is restored and nothing "
     + "from the remote enters the cache (a directory listing the cache lacks is read from the "
-    + "remote into a temporary directory). Default: the remote.run_cache config key.",
+    + "remote into memory). Default: the remote.run_cache config key.",
 )
 @click.pass_context
 def status(  # noqa: PLR0913 - one value per option

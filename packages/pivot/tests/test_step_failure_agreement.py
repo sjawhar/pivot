@@ -166,12 +166,9 @@ _READ_FILES = {
 
 @pytest.fixture
 def bucket(moto_services: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> helpers.S3Bucket:
-    """A fresh bucket on the in-process moto server, as the remote ``s3://<bucket>/cache``; this
-    process's environment reaches it, and so do the worker processes a run here starts."""
-    made = helpers.s3_bucket(moto_services["s3"])
-    for name, value in made.remote.env.items():
-        monkeypatch.setenv(name, value)
-    return made
+    """A fresh bucket on the in-process moto server (``helpers.reached_s3_bucket``), as the
+    remote ``s3://<bucket>/cache``."""
+    return helpers.reached_s3_bucket(moto_services["s3"], monkeypatch)
 
 
 def _ok(result: click.testing.Result) -> click.testing.Result:
@@ -394,6 +391,31 @@ def _directory_of_another_user(
     return str(root / "data" / "p" / "make.txt")
 
 
+def _hardlink_to_an_executable_object(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Check out by hard link alone (``cache.checkout_mode: [hardlink]``) in
+    ``helpers.edited_producer``'s project at ``root``, and make the cache object of p/make's
+    locked output executable (``helpers.locked_object``), which its lock records not executable:
+    the restore can neither link the output to that object nor copy it. The path the error
+    names."""
+    del monkeypatch
+    helpers.locked_object(root).chmod(0o555)
+    (root / ".pivot" / "config.yaml").write_text(
+        yaml.safe_dump({"cache": {"checkout_mode": ["hardlink"]}})
+    )
+    return str(root / "data" / "p" / "make.txt")
+
+
+def _output_directory_linked_to_nothing(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Put a symlink to nothing in place of p/make's output directory in
+    ``helpers.edited_producer``'s project at ``root``: the restore of p/make's locked output
+    cannot make that directory. The path the error names."""
+    del monkeypatch
+    output_dir = root / "data" / "p"
+    shutil.rmtree(output_dir)
+    output_dir.symlink_to(root / "data" / "nowhere")
+    return str(output_dir)
+
+
 class _Command(NamedTuple):
     """A command of the table, as a project runs it."""
 
@@ -464,11 +486,12 @@ def _edited_input(fault: Callable[[pathlib.Path, pytest.MonkeyPatch], str]) -> _
 
 
 # Each input: a matching lock whose restore fails after its decision (each fault of
-# ``helpers.RESTORE_FAULTS``, and an edited output in a directory another user owns); a remote
-# row whose restore fails after its decision (a read-only output directory, with or without the
-# row's objects cached, and a link Pivot cannot classify); and a remote row the run gives up
-# before any step fails (an empty directory its listing does not record, alone or before a
-# read-only output, and a read object the download cannot put in the cache)
+# ``helpers.RESTORE_FAULTS``, an edited output in a directory another user owns, an executable
+# object only a hard link may check out, and an output directory replaced by a symlink to
+# nothing); a remote row whose restore fails after its decision (a read-only output directory,
+# with or without the row's objects cached, and a link Pivot cannot classify); and a remote
+# row the run gives up before any step fails (an empty directory its listing does not record,
+# alone or before a read-only output, and a read object the download cannot put in the cache)
 _INPUTS = [
     *(
         pytest.param(
@@ -488,6 +511,13 @@ _INPUTS = [
         _edited_input(functools.partial(_directory_of_another_user, 0o555)),
         id="another-users-directory-owner-bit-clear",
         marks=_SKIP_ROOT,
+    ),
+    pytest.param(
+        _edited_input(_hardlink_to_an_executable_object), id="hardlink-to-an-executable-object"
+    ),
+    pytest.param(
+        _edited_input(_output_directory_linked_to_nothing),
+        id="output-directory-linked-to-nothing",
     ),
     pytest.param(
         _Input(
@@ -708,6 +738,23 @@ def _dry_run_surface(asked: _Asked, command: _Command) -> _Shown:
     return _Shown(stages, result=result)
 
 
+# A stage's line of a dry run's text: its name, its word, and its reason in parentheses
+_DRY_RUN_LINE = re.compile(r"  (?P<name>\S+): (?P<word>would [a-z ]+?) \((?P<reason>.*)\)")
+
+
+def _dry_run_text_surface(asked: _Asked, command: _Command) -> _Shown:
+    """``command``, a dry run, in text: each stage's word, which stands for its outcome
+    (``_Surface.words``), and its reason."""
+    lines = _invoked(asked, command).stdout.splitlines()
+    shown = (_DRY_RUN_LINE.fullmatch(line) for line in lines[lines.index("Would run:") + 1 :])
+    stages = {
+        found["name"]: _Said(found["word"], reason=found["reason"])
+        for found in shown
+        if found is not None
+    }
+    return _Shown(stages)
+
+
 async def _rpc_explained(
     pipeline: PipelineLike, stages: Iterable[str]
 ) -> dict[str, types.StageExplanation]:
@@ -765,13 +812,15 @@ def _pull_surface(asked: _Asked) -> _Shown:
 
 class _Surface(NamedTuple):
     """A surface of the table: how it is read, whether it reads the remote's rows, which stages
-    it names (``"stages"``, ``"mapped"``, ``"instances"``), and its counts for an input."""
+    it names (``"stages"``, ``"mapped"``, ``"instances"``), its counts for an input, and whether
+    it shows a stage's outcome as a dry run's word (``_shown_outcome``)."""
 
     read: Callable[[_Asked], _Shown]
     rows: bool
     names: tuple[str, ...]
     counts: Callable[[_Input], dict[str, int]] | None = None
     remote_only: bool = False
+    words: bool = False
 
 
 def _plain(case: _Input) -> list[str]:
@@ -857,6 +906,22 @@ _SURFACES = {
         False,
         ("stages",),
     ),
+    "repro --dry-run": _Surface(
+        functools.partial(
+            _dry_run_text_surface, command=_Command(("repro", "--dry-run"), rows=True)
+        ),
+        True,
+        _EVERY,
+        words=True,
+    ),
+    "run --dry-run": _Surface(
+        functools.partial(
+            _dry_run_text_surface, command=_Command(("run", "--dry-run"), rows=False, targets=True)
+        ),
+        False,
+        ("stages",),
+        words=True,
+    ),
     "the leave-out dry run": _Surface(
         functools.partial(_dry_run_surface, command=_LEFT_OUT), True, _EVERY
     ),
@@ -924,6 +989,13 @@ def _expected(case: _Input, name: str, decided: _Producer, run_key: str) -> tupl
     return _Said("waits", None, None, current=False, waits_on=waits_on), waits_on
 
 
+def _shown_outcome(case: _Input, name: str, outcome: object) -> object:
+    """``outcome``, stage ``name``'s, as a dry run's text shows it: a mapped stage not yet
+    expanded is to be expanded, and every other stage takes its outcome's word
+    (``helpers.DRY_RUN_WORDS``)."""
+    return "would expand" if name in case.mapped else helpers.DRY_RUN_WORDS[str(outcome)]
+
+
 def _surface_departures(  # noqa: PLR0913 - the surface beside what its run gives
     case: _Input,
     label: str,
@@ -949,6 +1021,8 @@ def _surface_departures(  # noqa: PLR0913 - the surface beside what its run give
         if said is None:
             continue
         expected, waited = _expected(case, name, decided, run_key)
+        if surface.words:
+            expected = expected._replace(outcome=_shown_outcome(case, name, expected.outcome))
         for field in _Said._fields:
             value = getattr(said, field)
             if field != "reason" and value is not _UNSHOWN and value != getattr(expected, field):

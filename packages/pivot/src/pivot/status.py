@@ -31,6 +31,7 @@ from pivot import (
     project,
     reads,
     registry,
+    run_history,
     skip,
 )
 from pivot import state_dir as state_dir_mod
@@ -109,24 +110,6 @@ def _make_workspace_store(pipeline: registry.PipelineLike) -> store_mod.Workspac
         input_bindings=pipeline.input_bindings,
         cache_dir=config.locate_cache_dir() / "files",
         checkout_modes=config.get_checkout_mode_order(),
-    )
-
-
-def _refused_root(
-    store: store_mod.WorkspaceStore, project_root: pathlib.Path, state_dir: pathlib.Path
-) -> pathlib.Path | None:
-    """The cache root of ``store`` into which the run's registration refuses this process's
-    links (``naming.register_refuses_links``), where a restore meets that refusal: no COPY among
-    the configured checkout modes (``cache.refused_link_modes``); else None. A restore with COPY
-    copies from such a cache, which reads the same as a link's checkout does, so no read of the
-    register is made then."""
-    if store.cache_dir is None or (
-        cache.refused_link_modes(config.get_checkout_mode_order()) is not None
-    ):
-        return None
-    cache_root = store.cache_dir.parent
-    return (
-        cache_root if naming.register_refuses_links(cache_root, project_root, state_dir) else None
     )
 
 
@@ -269,22 +252,75 @@ def template_decision(
     )
 
 
+def _row_listings(
+    hit: run_cache.RowHit, downloaded: Mapping[str, listing.DirListing], cache_dir: pathlib.Path
+) -> dict[str, listing.DirListing]:
+    """The listing of each directory ``hit`` names, by hash: the one its read downloaded, in
+    ``downloaded``, else the cache's at ``cache_dir`` (the object root), which that read found.
+    A listing the cache no longer gives is left out: a later walk of the command takes a kept hit
+    from an earlier walk, and the cache can have changed between them."""
+    listings = dict[str, listing.DirListing]()
+    for output in hit.entry["output_hashes"]:
+        record = run_history.entry_to_output_hash(output)
+        if record is None or not is_dir_hash(record):
+            continue
+        members = downloaded.get(record["hash"])
+        if members is None:
+            try:
+                members = listing.read(
+                    None, record, cache_dir, recorded_by=listing.RUN_CACHE_ROW_RECORDS
+                )
+            except (exceptions.ListingMissingError, exceptions.CorruptListingError):
+                continue
+        listings[record["hash"]] = members
+    return listings
+
+
+def _published(
+    known: WalkResult, remote: run_cache.RemoteRef | None, cache_dir: pathlib.Path | None
+) -> cache.Published:
+    """What the run's downloads publish into the cache at ``cache_dir`` as a walk starts: each
+    remote row an earlier walk of the command read for a stage it kept (``known``,
+    ``WalkResult.settled``), with the index entries the run records for each such stage restored
+    from its row; nothing more, since the walk reads every other row again (``_WalkRows``)."""
+    published = cache.Published(cache_dir)
+    if cache_dir is None:
+        return published
+    for name, hit in known.hits.items():
+        published.add(hit.objects, _row_listings(hit, known.listings, cache_dir))
+        explanation = known.explanations.get(name)
+        if (
+            remote is not None
+            and name not in known.errors
+            and explanation is not None
+            and "outcome" in explanation
+            and explanation["outcome"] == "run_cache"
+        ):
+            published.remote_hashes.setdefault((remote.name, remote.url), set[str]()).update(
+                hit.objects
+            )
+    return published
+
+
 class _WalkRows(settle.RowReads):
     """A walk's reads of its stages' rows on its remote (``run_cache.lookup_row``), which download
     nothing into the cache, name a miss other than no row as they find it, and give the stage's
-    result neither remote index entries nor a miss line. With ``foresee``, a prediction of the
-    run (``walk_plan``), each read foresees the downloads the run's read makes into the cache,
-    and names the miss a download there meets as the run names it; the stage-only walk
+    result neither remote index entries nor a miss line. Each read adds what the run's read of
+    that row downloads into the cache to the walk's ``published``, and a restore from a row the
+    index entries the run records for it. With ``foresee``, a prediction of the run
+    (``walk_plan``), each read foresees the downloads the run's read makes into the cache, and
+    names the miss a download there meets as the run names it; the stage-only walk
     (``walk_run_cache``) does not: a pull fetches the rows it finds, and its own download names a
     failure."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - the remote and the cache beside what the walk keeps of reads
         self,
         remote: run_cache.RemoteRef,
         cache_dir: pathlib.Path,
         *,
         jobs: int,
         listings: dict[str, listing.DirListing],
+        published: cache.Published,
         foresee: bool,
     ) -> None:
         super().__init__(threading.Event())
@@ -294,16 +330,56 @@ class _WalkRows(settle.RowReads):
         # Each directory listing the cache lacks that a row names, read for the walk
         # (``WalkResult.listings``)
         self._listings: dict[str, listing.DirListing] = listings
+        self._published: cache.Published = published
+        # A link to an object a row names as a file output or a read takes its size from here
+        published.read_sizes = self._object_sizes
         self._foresee: bool = foresee
         self._storage: protocol.RemoteStorage | None = None
+
+    def _opened(self) -> protocol.RemoteStorage:
+        """The remote, opened once."""
+        if self._storage is None:
+            self._storage = protocol.open_remote(self._remote.url)
+        return self._storage
+
+    def _object_sizes(self, hashes: list[str]) -> dict[str, int | None]:
+        """The size of each of ``hashes``, objects rows the walk read name, on the remote, None
+        for one it lacks (``cache.Published.sized``). A failed read sizes none of them, and is
+        named for each row that names one as the run names its download's failure
+        (``run_cache.describe_miss``)."""
+        storage = self._opened()
+        try:
+            # A caller of ``stage_decisions`` can hold a running event loop on this thread
+            return reads.run_async(lambda: storage.object_sizes(hashes, self._jobs))
+        except exceptions.RemoteError as error:
+            kind: run_cache.MissKind = (
+                "unreachable" if isinstance(error, exceptions.RemoteUnreachableError) else "error"
+            )
+            for (stage_name, run_key), (found, _) in self._read.items():
+                if not isinstance(found, run_cache.RowHit):
+                    continue
+                named = sorted(set(hashes).intersection(found.objects))
+                if named:
+                    detail = run_cache.safe_detail(
+                        f"object {named[0]} could not be downloaded: "
+                        + exceptions.describe_error(error)
+                    )
+                    miss = run_cache.RowMiss(kind, detail)
+                    logger.warning(
+                        "%s", run_cache.describe_miss(stage_name, self._remote, run_key, miss)
+                    )
+            return {}
 
     @override
     def _fetch(
         self, stage: skip.DecisionStage, run_key: str
     ) -> tuple[run_cache.RowHit | run_cache.RowMiss, list[str]]:
-        if self._storage is None:
-            self._storage = protocol.open_remote(self._remote.url)
-        storage = self._storage
+        """The row, and, for a hit, each object it names as the objects the run's read of it
+        downloads. The run downloads only those the cache lacks; ``published`` and the index
+        entries a restore records count an object only where the cache lacks it, so the rest
+        change no read."""
+        storage = self._opened()
+        downloaded = dict[str, listing.DirListing]()
         # A caller of ``stage_decisions`` can hold a running event loop on this thread
         found = reads.run_async(
             lambda: run_cache.lookup_row(
@@ -313,16 +389,28 @@ class _WalkRows(settle.RowReads):
                 stage.outs,
                 self._cache_dir,
                 jobs=self._jobs,
-                listings=self._listings,
+                listings=downloaded,
                 foresee=self._foresee,
             )
         )
-        if isinstance(found, run_cache.RowMiss) and found.kind != "no_row":
-            logger.warning("%s", run_cache.describe_miss(stage.name, self._remote, run_key, found))
-        return found, []
+        self._listings.update(downloaded)
+        if isinstance(found, run_cache.RowMiss):
+            # The run's read downloaded the listings it read before it missed
+            self._published.add((), downloaded)
+            if found.kind != "no_row":
+                logger.warning(
+                    "%s", run_cache.describe_miss(stage.name, self._remote, run_key, found)
+                )
+            return found, []
+        self._published.add(found.objects, _row_listings(found, downloaded, self._cache_dir))
+        return found, found.objects
 
     @override
     def fetched_writes(self, fetched: list[str]) -> DeferredWrites:
+        """No write: the walk's ``published`` takes the remote index entries the run records for
+        the objects a restore from a row downloaded, for the walk's later reads."""
+        remote = (self._remote.name, self._remote.url)
+        self._published.remote_hashes.setdefault(remote, set[str]()).update(fetched)
         return DeferredWrites()
 
     @override
@@ -366,7 +454,7 @@ class _Walk:
     force: bool
     tracked: decision_inputs.TrackedFiles
     rows: _WalkRows | None  # where the steps read the remote's rows; None for no remote
-    # What the walk's foreseen writes read beside the disk (``settle.foresee_stage``)
+    # What the walk's reads and foreseen writes read beside the disk (``settle.foresee_stage``)
     foresight: settle.Foresight
     result: WalkResult
     not_current: set[str]
@@ -589,6 +677,7 @@ class _Walk:
             unreadable_listings=opened.unreadable,
             tracked=self.tracked,
             remote=None if self.rows is None else self.rows.row,
+            published=self.foresight.published,
         )
         self._record(step.name, decided.decision, decided)
         return decided.decision.explanation
@@ -648,6 +737,10 @@ class _WalkInputs(NamedTuple):
     # The plan's state-directory refusal, which refuses every stage before it reads anything
     # (``start.Start.refusal``)
     refusal: exceptions.ConfigError | OSError | None
+    # The caches whose links the run's registration refuses this process
+    # (``start.Start.links_refused``); None, the stage-only walk, which no start plans, reads
+    # them itself (``naming.register_refuses_links``)
+    links_refused: Mapping[str, str] | None
 
 
 def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
@@ -712,6 +805,7 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
         state_dbs = decision_inputs.StateDBs()
         # A remote an earlier walk of this command found unreachable is read no more
         unreachable = any(miss.kind == "unreachable" for miss in result.misses.values())
+        published = _published(result, remote, store.cache_dir)
         walk = _Walk(
             pipeline=pipeline,
             stages=dict(inputs.stages),
@@ -745,15 +839,23 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
                 store.cache_dir,
                 jobs=jobs,
                 listings=result.listings,
+                published=published,
                 foresee=foresee_downloads,
             ),
             foresight=settle.Foresight(
-                result.listings,
+                published,
                 cache.ForeseenRestores(
-                    None
+                    {}
                     if inputs.refusal is not None
-                    else _refused_root(store, project.get_project_root(), default_state_dir),
+                    else inputs.links_refused
+                    if inputs.links_refused is not None
+                    else naming.register_refuses_links(
+                        lambda: (default_state_dir, config.locate_cache_dir()),
+                        project.get_project_root(),
+                        config.get_checkout_mode_order(),
+                    ),
                     set[pathlib.Path](),
+                    default_state_dir,
                 ),
             ),
             result=result,
@@ -852,6 +954,7 @@ def walk_plan(  # noqa: PLR0913 - the plan beside the run's options
                 restorable=plan.found.restorable,
                 linked=plan.found.linked,
                 refusal=plan.refusal,
+                links_refused=plan.links_refused,
             ),
             remote,
             force=force,
@@ -913,6 +1016,7 @@ def walk_run_cache(  # noqa: PLR0913 - the walk's options
                     restorable=restorable,
                     linked=linked,
                     refusal=None,
+                    links_refused=None,
                 ),
                 remote,
                 force=force,

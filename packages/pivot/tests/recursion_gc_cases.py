@@ -1707,6 +1707,7 @@ def _helper_prepare_w12b_parse_lock_contents(_path: pathlib.Path) -> _Call:
             ["p/s"],
             {".pivot/stages/p/s.lock": content},
             ".pivot/stages",
+            "0" * 40,
         ),
     )
 
@@ -1722,6 +1723,7 @@ def _helper_error_w12b_parse_lock_contents(
                 ["p/s"],
                 {".pivot/stages/p/s.lock": b"{"},
                 ".pivot/stages",
+                "0" * 40,
             ),
         ),
         (None, {"p/s": None}, ""),

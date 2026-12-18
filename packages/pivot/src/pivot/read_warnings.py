@@ -4,22 +4,26 @@ import os
 import threading
 from collections.abc import Iterator
 
-# The warnings given in this process, by logger name, path and check, each message with the
-# state of the file (``mtime_ns``) it was given for: a read warns about a file's state on disk,
-# and the process may read that file many times. Only the latest state is kept, so a long-lived
-# process's memo grows with the files it warned about, not with their edits.
-_given = dict[tuple[str, str, str], dict[str, int]]()
+# The warnings given in this process, by logger name, path and check: the state of the file
+# (``mtime_ns``) they were given for, and their messages. A warning about another state drops
+# the messages of the one before, so a long-lived process's memo grows with the files it warned
+# about, not with their edits.
+_given = dict[tuple[str, str, str], tuple[int, set[str]]]()
 _lock = threading.Lock()
-# How many ``held_back`` blocks are open in this process.
-_held = 0
+# How many ``held_back`` blocks each thread has open; a warning is held back while any is.
+_held = dict[int, int]()
 
 
-def _reset_lock_after_fork() -> None:
-    global _lock
+def _reset_after_fork() -> None:
+    # Only the forking thread lives on in the child, so only its own blocks still hold back.
+    global _lock, _held
     _lock = threading.Lock()
+    ident = threading.get_ident()
+    depth = _held.get(ident, 0)
+    _held = {ident: depth} if depth else dict[int, int]()
 
 
-os.register_at_fork(after_in_child=_reset_lock_after_fork)
+os.register_at_fork(after_in_child=_reset_after_fork)
 
 
 def warn_once(
@@ -32,30 +36,52 @@ def warn_once(
 ) -> None:
     """Log ``message``, a warning a read found about the file at ``path``, through ``logger``,
     once per process for each state of that file on disk (``mtime_ns``): a long-lived process
-    warns again once the file changes. A file at a git commit never changes: its ``path`` names
-    the commit, with ``mtime_ns`` 0.
+    warns again once the file changes. A file at a git commit is warned about through
+    ``warn_once_at_commit``.
 
-    ``check`` names the one check of the file that found the problem, where a read can find
-    the problem gone while the file is unchanged on disk (a permission put back, a symbolic link
-    moved back): a read that runs it and finds another problem replaces the one given before,
-    and one that finds none calls ``forget``, so a problem that comes back is given again.
+    A problem can go while the file keeps its state (a permission put back, a symbolic link
+    moved back), so each reader shows a read that found it gone: one whose warnings about a
+    file can be many calls ``forget`` after a read that gave none, and one that finds one problem
+    at a time names that check (``check``), where a read that finds another problem replaces the
+    one given before and a read that finds none calls ``forget``. A problem that comes back is
+    then given again.
 
     A warning ``logger`` would not emit now, or one inside ``held_back``, is not counted as
     given, so the next read gives it. The record names the caller as where it was logged.
     """
+    if _given_now(logger, os.fspath(path), mtime_ns, message, check):
+        logger.warning("%s", message, stacklevel=2)
+
+
+def warn_once_at_commit(
+    logger: logging.Logger, path: str, commit: str, message: str, *, check: str = ""
+) -> None:
+    """``warn_once`` for the file at ``path`` (a repository-relative path, which may name its
+    repository too) at the git commit ``commit``, which never changes: once per process for
+    that commit, and again for another commit."""
+    if _given_now(logger, f"{path} at commit {commit}", 0, message, check):
+        logger.warning("%s", message, stacklevel=2)
+
+
+def _given_now(logger: logging.Logger, path: str, mtime_ns: int, message: str, check: str) -> bool:
+    """Whether ``message`` is to be logged now, recording it as given when it is."""
     if not logger.isEnabledFor(logging.WARNING):
-        return
-    key = (logger.name, os.fspath(path), check)
+        return False
+    key = (logger.name, path, check)
     with _lock:
         if _held:
-            return
-        given = _given.setdefault(key, {})
-        if given.get(message) == mtime_ns:
-            return
+            return False
+        state = _given.get(key)
+        if state is None or state[0] != mtime_ns:
+            state = (mtime_ns, set[str]())
+            _given[key] = state
+        messages = state[1]
+        if message in messages:
+            return False
         if check:
-            given.clear()
-        given[message] = mtime_ns
-    logger.warning("%s", message, stacklevel=2)
+            messages.clear()
+        messages.add(message)
+    return True
 
 
 def forget(logger: logging.Logger, path: str | os.PathLike[str], check: str = "") -> None:
@@ -69,14 +95,18 @@ def forget(logger: logging.Logger, path: str | os.PathLike[str], check: str = ""
 def held_back() -> Iterator[None]:
     """Hold back every ``warn_once`` warning in this process inside the block, whatever level
     its logger has: none is emitted or counted as given, so the first read after it gives it."""
-    global _held
+    ident = threading.get_ident()
     with _lock:
-        _held += 1
+        _held[ident] = _held.get(ident, 0) + 1
     try:
         yield
     finally:
         with _lock:
-            _held -= 1
+            depth = _held[ident] - 1
+            if depth:
+                _held[ident] = depth
+            else:
+                del _held[ident]
 
 
 def reset() -> None:

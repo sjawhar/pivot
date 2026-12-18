@@ -4257,6 +4257,7 @@ def verify_tracked_files(  # noqa: PLR0913 - the run's options for its pre-fligh
     outputs: Mapping[pathlib.Path, str] | None = None,
     tolerate_failed_restore: bool | None = None,
     warn: bool = True,
+    links_refused: Mapping[str, str] | None = None,
 ) -> MissingTrackedFiles:
     """The pre-flight of the tracked files, which a run (``writes``) and each prediction of it
     make as one pass (``engine.start``, step 4): only its writes depend on ``writes``.
@@ -4297,6 +4298,9 @@ def verify_tracked_files(  # noqa: PLR0913 - the run's options for its pre-fligh
             tolerates both; a run given target stages tolerates a missing file and keeps the
             stopping restore (``Engine``).
         warn: Whether to warn; `pivot status`, which asks only whether the run starts, does not.
+        links_refused: The caches whose links the run's registration refuses this process, as
+            the start kept them (``engine.start.Start.links_refused``); None, a caller outside
+            a start, reads them here (``naming.register_refuses_links``).
 
     Returns:
         The tracked files still missing (the absolute normalized paths discovery gives),
@@ -4381,9 +4385,15 @@ def verify_tracked_files(  # noqa: PLR0913 - the run's options for its pre-fligh
         found = _planned_restores(
             tracked_files,
             missing,
-            project_root=project_root,
             state_dir=state_dir,
             tolerate_failed_restore=tolerate,
+            links_refused=(
+                naming.register_refuses_links(
+                    lambda: (state_dir, cache_root), project_root, config.get_checkout_mode_order()
+                )
+                if links_refused is None
+                else links_refused
+            ),
         )
         if writes:
             found = _restored(found, project_root, cache_root, state_dir, pending, tolerate)
@@ -4510,15 +4520,15 @@ def _planned_restores(
     tracked_files: Mapping[str, track.PvtData],
     found: list[str],
     *,
-    project_root: pathlib.Path,
     state_dir: pathlib.Path,
     tolerate_failed_restore: bool,
+    links_refused: Mapping[str, str],
 ) -> MissingTrackedFiles:
     """The plan of the ``--checkout-missing`` restore of each missing tracked path of ``found``,
-    in that order, read from the configured cache (``tracked_restore.check_tracked``): the paths
-    it brings back, and those it does not, with those whose restore fails. It reads whether the
-    run's registration refuses links into the cache (``naming.register_refuses_links``), and
-    warns as the restore does for each path whose restore fails.
+    in that order, read from the configured cache (``tracked_restore.check_tracked``), with the
+    caches whose links the run's registration refuses (``links_refused``): the paths it brings
+    back, and those it does not, with those whose restore fails. It warns as the restore does
+    for each path whose restore fails.
 
     Raises:
         CorruptListingError: A missing directory's listing is corrupt; with
@@ -4532,7 +4542,6 @@ def _planned_restores(
     """
     cache_root = config.locate_cache_dir()
     checkout_modes = config.get_checkout_mode_order()
-    links_refused = naming.register_refuses_links(cache_root, project_root, state_dir)
     missing = list[str]()
     failed = set[str]()
     restorable = dict[str, track.PvtData]()

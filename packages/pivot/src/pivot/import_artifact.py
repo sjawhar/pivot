@@ -164,16 +164,16 @@ async def _resolve_ref(
 _SOURCE_CONFIG = ".pivot/config.yaml"
 
 
-def _source_file(repo_url: str, rev: str, path: str) -> str:
-    """The file at ``path`` of the source ``repo_url`` at commit ``rev``, as its warnings are
-    keyed (``read_warnings.warn_once``): it never changes, so each is given once per process,
-    however many imports of the source at that commit read it, as `pivot update` makes of
-    every .pvt."""
-    return f"{path} at commit {rev} of {repo_url}"
+def _source_file(repo_url: str, path: str) -> str:
+    """The file at ``path`` of the source ``repo_url``, as its warnings name it, keyed on the
+    commit an import read it at (``read_warnings.warn_once_at_commit``): a file at a commit
+    never changes, so each warning is given once per process, however many imports of the
+    source at that commit read it, as `pivot update` makes of every .pvt."""
+    return f"{path} of {repo_url}"
 
 
 def _warn_source_file(repo_url: str, rev: str, path: str, message: str) -> None:
-    read_warnings.warn_once(logger, _source_file(repo_url, rev, path), 0, message)
+    read_warnings.warn_once_at_commit(logger, _source_file(repo_url, path), rev, message)
 
 
 async def read_remote_config(
@@ -189,7 +189,7 @@ async def read_remote_config(
 
     try:
         data = config_io.parse_config_yaml(
-            raw, "remote config", file_at_commit=_source_file(repo_url, rev, _SOURCE_CONFIG)
+            raw, "remote config", path=_source_file(repo_url, _SOURCE_CONFIG), commit=rev
         )
     except exceptions.ConfigError as e:
         raise exceptions.RemoteError(str(e)) from e

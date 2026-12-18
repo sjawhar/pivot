@@ -23,10 +23,12 @@ def _parse_lock_contents(
     stage_names: Sequence[str],
     lock_contents: dict[str, bytes],
     stages_dir: str,
+    commit: str | None,
 ) -> dict[str, lock.LocatedLock | None]:
-    """Parse committed lock file contents read at git HEAD, and keep the ``stages_dir`` each was
-    read from. A lock too deep to parse is warned about once per process for the commit HEAD
-    names when the warning is given, which never changes (``read_warnings.warn_once``)."""
+    """Parse committed lock file contents read at git HEAD's commit ``commit`` (None, with no
+    contents, when HEAD names none), and keep the ``stages_dir`` each was read from. A lock too
+    deep to parse is warned about once per process for that commit, which never changes
+    (``read_warnings.warn_once_at_commit``)."""
     result = dict[str, lock.LocatedLock | None]()
     for stage_name in stage_names:
         lock_path = f"{stages_dir}/{stage_name}.lock"
@@ -43,10 +45,11 @@ def _parse_lock_contents(
             result[stage_name] = None
             continue
         except RecursionError:
-            read_warnings.warn_once(
+            assert commit is not None, "contents read at HEAD come from a commit"
+            read_warnings.warn_once_at_commit(
                 logger,
-                f"{lock_path} at commit {git.resolve_revision('HEAD')}",
-                0,
+                lock_path,
+                commit,
                 f"Failed to parse lock file {lock_path} at HEAD: YAML is nested too deep",
             )
             result[stage_name] = None
@@ -63,7 +66,8 @@ def read_lock_files_from_head(
     stage_names: Sequence[str],
 ) -> dict[str, lock.LocatedLock | None]:
     """Read HEAD locks from the configured layout, then the legacy one, with the
-    repository-relative stages directory each lock was read from."""
+    repository-relative stages directory each lock was read from, both at the one commit HEAD
+    names when the read starts."""
     if not stage_names:
         return {}
     root = project.get_project_root()
@@ -74,17 +78,20 @@ def read_lock_files_from_head(
         stages_dir = None
 
     result = dict[str, lock.LocatedLock | None]((name, None) for name in stage_names)
+    commit: str | None = None
     if stages_dir is not None:
         lock_paths = [f"{stages_dir}/{name}.lock" for name in stage_names]
-        result = _parse_lock_contents(stage_names, git.read_files_from_head(lock_paths), stages_dir)
+        contents, commit = git.read_files_at_commit(lock_paths, "HEAD")
+        result = _parse_lock_contents(stage_names, contents, stages_dir, commit)
 
     legacy_stages_dir = ".pivot/stages"
     missing = [name for name, data in result.items() if data is None]
     if missing and stages_dir != legacy_stages_dir:
         legacy_paths = [f"{legacy_stages_dir}/{name}.lock" for name in missing]
-        legacy = _parse_lock_contents(
-            missing, git.read_files_from_head(legacy_paths), legacy_stages_dir
+        contents, commit = git.read_files_at_commit(
+            legacy_paths, "HEAD" if commit is None else commit
         )
+        legacy = _parse_lock_contents(missing, contents, legacy_stages_dir, commit)
         if any(data is not None for data in legacy.values()):
             state_dir_mod.report_legacy_state_dir(state_dir)
         result.update({name: data for name, data in legacy.items() if data is not None})

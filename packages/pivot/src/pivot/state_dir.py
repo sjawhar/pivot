@@ -472,8 +472,7 @@ def _unusable_target(
     the stages keep their state, when the path falls back (it holds a database this process can
     write, so 0.5.2 ran the command); otherwise the path, which ``ensure_state_dir`` leaves
     uncreated: a run, and each command that predicts or decides one, refuses on it before any
-    stage where no state database can be made there, or one is there that this user cannot write
-    (``start_refusal``), and any other
+    stage where no state database can be made there (``start_refusal``), and any other
     command fails where it opens it, as 0.5.2 did. Either way the command reports the path
     once, as every command that uses the state directory does.
     """
@@ -492,9 +491,10 @@ def start_refusal(root: pathlib.Path) -> exceptions.ConfigError | OSError | None
     database there and none can be made, as reads tell (``database_creation_problem``), the run
     refuses: for a path the record keeps although it cannot be used, with the record's
     ``StateDirTargetError``, which names ``core.state_dir`` and why; else with that problem.
-    Where a database is there that this user cannot write (``database_write_problem``), the run
-    refuses with the error its open meets, in every directory; a directory that lost its write
-    permission but keeps a database this user can write refuses nothing. Where
+    None where a database is there, or can be made, as in a directory that lost its write
+    permission but keeps a database: whether this user can write a database that is there is
+    the start's state-database step's (``storage.state.open_state_database``), which the run and
+    its predictions take and ``pivot status`` and ``stage_decisions`` do not. Where
     ``.pivot/config.yaml`` cannot be opened or read, the run fails on it before any stage, so
     this refuses with that error (``exceptions.ConfigReadError``); a config that is read but
     holds a value that cannot be used gives None, and fails each command where it reads it.
@@ -529,8 +529,6 @@ def start_refusal(root: pathlib.Path) -> exceptions.ConfigError | OSError | None
             state_dir = root / ".pivot"
         problem = database_creation_problem(state_dir)
         refusal = kept if problem is not None and kept is not None else problem
-        if refusal is None:
-            refusal = database_write_problem(state_dir)
         if invocation is not None:
             invocation["refusals"][root] = refusal
     # A fresh copy each time, so refusals never share one exception's traceback
@@ -935,6 +933,8 @@ def warn_if_global_state_dir_ignored(root: pathlib.Path, *, shadowed: bool) -> N
     except (exceptions.ConfigError, UnicodeDecodeError):
         return
     if not present:
+        # A global file that sets no core.state_dir shows the warning given before gone
+        read_warnings.forget(logger, global_path)
         return
     read_warnings.warn_once(
         logger,
@@ -1088,14 +1088,19 @@ def database_creation_problem(state_dir: pathlib.Path) -> OSError | None:
 def database_write_problem(state_dir: pathlib.Path) -> PermissionError | None:
     """The error the open of the state database in ``state_dir`` to write meets where one is
     there that this user cannot write, as ``os.access`` reads it (a read-only filesystem
-    included): its data file, then its lock file. None where there is none, or this user can
-    write both."""
+    included): its data file, then its lock file, or, where the lock file is absent, the
+    database's directory, in which the open makes it. None where there is none, or this user can
+    write each."""
     lmdb_path = state_dir / "state.lmdb"
     data = lmdb_path / "data.mdb"
     if not os.path.lexists(data):
         return None
-    for path in (data, lmdb_path / "lock.mdb"):
-        if os.path.lexists(path) and not os.access(path, os.W_OK):
+    lock_path = lmdb_path / "lock.mdb"
+    checks = [(data, os.W_OK), (lock_path, os.W_OK)]
+    if not os.path.lexists(lock_path):
+        checks[1] = (lmdb_path, os.W_OK | os.X_OK)
+    for path, needs in checks:
+        if not os.access(path, needs):
             return PermissionError(
                 errno.EACCES, "this user cannot open the state database to write", str(path)
             )

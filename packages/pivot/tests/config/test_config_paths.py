@@ -519,6 +519,30 @@ def test_an_ignored_global_core_state_dir_is_named_once_until_the_global_file_ch
     assert _helper_state_dir_warnings(caplog) == once * 2
 
 
+def test_an_ignored_global_core_state_dir_put_back_after_a_clean_read_is_named_again(
+    project_root: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A command that finds no ``core.state_dir`` in the global config file shows the warning
+    given before gone, so the value put back, at the file's old modification time (a copy that
+    keeps its times), is named again."""
+    global_path = config_files.get_global_config_path()
+    global_path.parent.mkdir(parents=True)
+    caplog.set_level(logging.WARNING, logger="pivot.state_dir")
+
+    for text in (
+        ("core:\n  state_dir: elsewhere\n",) * 2
+        + ("cache:\n  dir: c\n",)
+        + ("core:\n  state_dir: elsewhere\n",)
+    ):
+        global_path.write_text(text)
+        _helper_touch(global_path, 1)
+        _helper_report_ignored_global(project_root)
+
+    warnings = _helper_state_dir_warnings(caplog)
+    assert len(warnings) == 2, warnings
+    assert len(set(warnings)) == 1, warnings
+
+
 def _helper_load_as_a_library(project_root: pathlib.Path) -> None:
     """One library entry point's record, reporting the state directory a load decided."""
     with state_dir_mod.entry_invocation():

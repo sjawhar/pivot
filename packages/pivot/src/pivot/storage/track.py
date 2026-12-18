@@ -149,9 +149,15 @@ def pvt_field_error(data: Mapping[str, object]) -> str | None:
     return None
 
 
+# The check of a .pvt's format, keying the warning about an older pivot's directory .pvt, with
+# or without a stale listing beside it (``read_warnings.warn_once``): one read finds one of the
+# two, so a listing removed and checked out again gets its own warning again.
+_FORMAT_CHECK = "format"
+
+
 def _warn_old_format(pvt_path: pathlib.Path) -> None:
     """Warn about an older directory record and how to rename or convert it, once per process
-    while the ``.pvt`` is unchanged on disk."""
+    while the ``.pvt`` is unchanged on disk (``_FORMAT_CHECK``)."""
     data_name = _data_filename(pvt_path)
     if data_name is None:
         advice = (
@@ -170,13 +176,14 @@ def _warn_old_format(pvt_path: pathlib.Path) -> None:
         read_warnings.mtime_ns(pvt_path),
         f"{os.path.relpath(pvt_path)} was written by an older pivot, with its files listed "
         + f"inside it; pivot reads that list as the directory's listing. {advice}",
+        check=_FORMAT_CHECK,
     )
 
 
 def _warn_stale_listing(pvt_path: pathlib.Path) -> None:
     """Warn about a directory .pvt an older pivot wrote over this pivot's, leaving this pivot's
     ``.pvt.listing`` beside it, naming that file and the command that removes it, once per
-    process while the ``.pvt`` is unchanged on disk."""
+    process while the ``.pvt`` is unchanged on disk and the listing stays (``_FORMAT_CHECK``)."""
     stale = os.path.relpath(listing.tracked_listing_path(pvt_path))
     read_warnings.warn_once(
         logger,
@@ -185,6 +192,7 @@ def _warn_stale_listing(pvt_path: pathlib.Path) -> None:
         f"{os.path.relpath(pvt_path)} was written by an older pivot, with its files listed "
         + f"inside it, and pivot reads that list; {stale} beside it is a listing this pivot "
         + f"wrote before, which no .pvt records now. Remove it with `git rm {shlex.quote(stale)}`",
+        check=_FORMAT_CHECK,
     )
 
 
@@ -305,13 +313,14 @@ def _load_pvt(
     except RecursionError:
         return "YAML is nested too deep"
     parsed = parse_pvt(data)
-    if isinstance(parsed, str):
-        return parsed
-    if parsed is not None and parsed[1] is not None:
+    if isinstance(parsed, tuple) and parsed[1] is not None:
         if listing.tracked_listing_path(pvt_path).exists():
             _warn_stale_listing(pvt_path)
         else:
             _warn_old_format(pvt_path)
+    else:
+        # A read of this pivot's format shows an older one named before gone.
+        read_warnings.forget(logger, pvt_path, _FORMAT_CHECK)
     return parsed
 
 

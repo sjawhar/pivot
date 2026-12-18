@@ -1625,9 +1625,7 @@ def test_an_incremental_metric_or_unsafe_stage_with_no_matching_lock_reads_no_ro
                 run_cache_entry=entry,
             ),
         )
-    bucket = helpers.s3_bucket(request.getfixturevalue("moto_services")["s3"])
-    for name, value in bucket.remote.env.items():
-        monkeypatch.setenv(name, value)
+    bucket = helpers.reached_s3_bucket(request.getfixturevalue("moto_services")["s3"], monkeypatch)
     bucket.client.put_object(
         Bucket=bucket.name,
         Key=keys.run_cache_key(shared._PREFIX, stage, key),

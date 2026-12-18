@@ -420,6 +420,39 @@ def test_an_index_entry_for_another_url_of_the_remote_does_not_count(
     assert reads.unavailable([content_hash], files_dir) is not None
 
 
+def test_a_prediction_counts_what_the_runs_downloads_publish_and_record(
+    files_dir: pathlib.Path, set_project_root: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A prediction checks the objects a lock records its run read against the cache as the
+    run's downloads leave it (``cache.Published``). An object a remote row it read names, where
+    nothing stands at its path, is in the cache by then; one where an entry stands is not (the
+    download keeps the entry), and counts as on the default remote only where a restore from a
+    row of that remote recorded it in the index, as the run records it, while the index keeps no
+    other URL for that remote."""
+    url = _helper_unreachable_remote(set_project_root, monkeypatch)
+    published_object = _helper_hash(b"published\n")
+    blocked = _helper_hash(b"blocked\n")
+    cache.get_cache_path(files_dir, blocked).mkdir(parents=True)
+    published = cache.Published(files_dir)
+    published.add([published_object, blocked], {})
+
+    unpublished = reads.unavailable([published_object], files_dir)
+    unrecorded = reads.unavailable([published_object, blocked], files_dir, published)
+    published.remote_hashes[("origin", url)] = {blocked}
+    recorded = reads.unavailable([published_object, blocked], files_dir, published)
+    _helper_index(set_project_root, "s3://elsewhere/cache/", _helper_hash(b"other\n"))
+    elsewhere = reads.unavailable([blocked], files_dir, published)
+
+    assert unpublished is not None
+    assert unrecorded == UnavailableReads(
+        reason=f"Read objects missing from the cache: {blocked} (pivot has not seen them on "
+        + "remote 'origin'; `pivot pull` fetches them)",
+        pullable=True,
+    )
+    assert recorded is None
+    assert elsewhere is not None
+
+
 def _plan_pinned(pin: str) -> dict[str, list[str]]:
     return {"rows": [pivot.read_by_hash(content_hash).read_text() for content_hash in pin.split()]}
 

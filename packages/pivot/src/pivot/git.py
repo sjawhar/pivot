@@ -257,8 +257,22 @@ def _resolve_revision_with_repo(repo: dulwich.repo.Repo, rev: str) -> str | None
         except KeyError:
             continue
 
+    is_hex = len(rev) >= 4 and all(c in "0123456789abcdefABCDEF" for c in rev)
+    # A whole SHA, as a read at a commit already resolved passes, names one object: look it up
+    # rather than walk the object store
+    if is_hex and len(rev) == 40:
+        sha_bytes = rev.lower().encode()
+        try:
+            obj = repo[sha_bytes]
+        except KeyError:
+            pass
+        else:
+            result = _dereference_to_commit(repo, obj, sha_bytes.decode())
+            if result is not None:
+                return result
+
     # Try as hex SHA (full or short)
-    if len(rev) >= 4 and all(c in "0123456789abcdefABCDEF" for c in rev):
+    if is_hex:
         rev_lower = rev.lower()
         try:
             # object_store iteration yields 40-char hex string as bytes
@@ -311,10 +325,7 @@ def resolve_revision(rev: str) -> str | None:
 
 def read_file_from_revision(rel_path: str, rev: str) -> bytes | None:
     """Read file contents from a specific git revision."""
-    ctx = _get_revision_context(rev)
-    if ctx is None:
-        return None
-    return _read_blob(ctx.repo, ctx.commit, ctx.proj_prefix, rel_path)
+    return read_file_at_commit(rel_path, rev)[0]
 
 
 def read_file_at_commit(rel_path: str, rev: str) -> tuple[bytes | None, str | None]:
@@ -329,14 +340,17 @@ def read_file_at_commit(rel_path: str, rev: str) -> tuple[bytes | None, str | No
 
 def read_files_from_revision(rel_paths: Sequence[str], rev: str) -> dict[str, bytes]:
     """Read multiple files from a git revision, each directory of that commit read once."""
-    if not rel_paths:
-        return {}
+    return read_files_at_commit(rel_paths, rev)[0] if rel_paths else {}
 
+
+def read_files_at_commit(rel_paths: Sequence[str], rev: str) -> tuple[dict[str, bytes], str | None]:
+    """The contents of each of ``rel_paths`` that git revision ``rev`` holds, each directory of
+    that commit read once, and the commit ``rev`` names (None, with no contents, when it names
+    none), from one resolution of ``rev``."""
     ctx = _get_revision_context(rev)
     if ctx is None:
-        return {}
-
-    return _read_blobs(ctx.repo, ctx.commit, ctx.proj_prefix, rel_paths)
+        return {}, None
+    return _read_blobs(ctx.repo, ctx.commit, ctx.proj_prefix, rel_paths), ctx.commit.id.decode()
 
 
 def in_repository(root: Path) -> bool:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import logging
 import os
 import posixpath
@@ -1810,6 +1811,30 @@ def test_a_lock_read_names_each_warning_once_until_the_lock_changes_on_disk(
     assert all(str(stage_lock.path) in message and named in message for message in messages)
 
 
+def test_a_lock_that_cannot_be_parsed_again_after_a_clean_read_is_named_again(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A read that parses the lock shows its parse failure gone, so the same broken lock put
+    back at its old modification time (a copy that keeps its times) is named again."""
+    stage_lock = lock.StageLock("p/stage", tmp_path)
+    stage_lock.path.parent.mkdir(parents=True)
+    broken = "deps: [unclosed\n"
+
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.lock"):
+        stage_lock.path.write_text(broken)
+        os.utime(stage_lock.path, ns=(1_000_000_000, 1_000_000_000))
+        assert stage_lock.read() is None
+        stage_lock.write(LockData(code_manifest={}, params={}, dep_hashes={}, output_hashes={}))
+        assert stage_lock.read() is not None
+        stage_lock.path.write_text(broken)
+        os.utime(stage_lock.path, ns=(1_000_000_000, 1_000_000_000))
+        assert stage_lock.read() is None
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == 2, messages
+    assert all("Failed to parse" in message for message in messages), messages
+
+
 @pytest.mark.parametrize(("first", "second", "named"), _WARNED_LOCKS)
 def test_a_lock_read_without_warn_names_nothing(
     tmp_path: Path,
@@ -1870,3 +1895,28 @@ def test_record_instance_of_stack_allowed_params_records_membership(tmp_path: Pa
     restored = stage_lock.read()
     assert restored is not None and "instance_of" in restored and restored["instance_of"] == "p/s"
     assert restored["params"] == {"x": nested}
+
+
+@pytest.mark.parametrize("dangling", ["stages", "stages/p"], ids=["stages-directory", "own"])
+def test_write_problem_foresees_a_symlink_to_nothing_on_the_way_as_the_write_meets_it(
+    tmp_path: Path, dangling: str
+) -> None:
+    """A symlink to nothing stands at the stages directory, or at the lock's own directory: the
+    lock write's make of that directory fails on it with EEXIST, naming it, and so does the
+    prediction of the write (``write_problem``)."""
+    state_dir = tmp_path / ".pivot"
+    (state_dir / dangling).parent.mkdir(parents=True)
+    (state_dir / dangling).symlink_to(tmp_path / "nowhere")
+    stage_lock = lock.StageLock("p/stage", state_dir / "stages")
+
+    foreseen = stage_lock.write_problem()
+    with pytest.raises(OSError) as met:
+        stage_lock.write(LockData(code_manifest={}, params={}, dep_hashes={}, output_hashes={}))
+
+    assert foreseen is not None
+    assert (type(foreseen), foreseen.errno, str(foreseen.filename)) == (
+        type(met.value),
+        met.value.errno,
+        str(met.value.filename),
+    )
+    assert met.value.errno == errno.EEXIST

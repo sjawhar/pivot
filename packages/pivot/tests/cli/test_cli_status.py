@@ -9,6 +9,7 @@ import logging
 import os
 import pathlib
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -29,11 +30,13 @@ from pivot import (
     executor,
     import_artifact,
     project,
+    read_warnings,
     types,
     yaml_config,
 )
 from pivot import status as status_mod
 from pivot.cli import console
+from pivot.cli import status as cli_status
 from pivot.storage import cache, lock, state, track
 from pivot.types import RemoteSyncInfo
 from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support
@@ -2722,25 +2725,136 @@ def test_status_names_the_link_refusal_the_run_meets_restoring_an_edited_output(
         assert (root / "data" / "p" / "make.txt").read_text() == "HAND EDITED"
 
 
+def test_status_names_the_link_refusal_under_the_register_root_of_a_linked_store(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cache's `files/` is a link to a store elsewhere, whose parent holds the cache's
+    register, on a mount where this project cannot register; no COPY is among the checkout
+    modes, and p/make's output is missing under its matching lock. The run's registration
+    refuses links into the cache root and into the register root, so its restore refuses to
+    link the object, whose real path is in the store, and fails p/make: `pivot status` says so
+    first, with the run's reason."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        helpers.edited_producer(runner, root)
+        (root / "data" / "p" / "make.txt").unlink()
+        store = tmp_path / "store" / "files"
+        store.parent.mkdir()
+        files = root / ".pivot" / "cache" / "files"
+        files.rename(store)
+        files.symlink_to(store)
+        (root / ".pivot" / "config.yaml").write_text(
+            yaml.safe_dump({"cache": {"checkout_mode": ["hardlink"]}})
+        )
+        helpers.register_on_a_read_only_mount(monkeypatch, root / ".pivot" / "cache")
+
+        shown = runner.invoke(cli.cli, ["status", "--json"])
+        ran = runner.invoke(cli.cli, ["repro", "--jsonl"])
+
+        assert shown.exit_code == 0, shown.output
+        assert ran.exit_code == 1, ran.output
+        completed = helpers.completed_stages(ran.stdout)["p/make"]
+        reason = completed["reason"]
+        assert isinstance(reason, str), completed
+        assert (completed["status"], reason.startswith("Refusing to link")) == ("failed", True)
+        made = {row["name"]: row for row in json.loads(shown.stdout)["stages"]}["p/make"]
+        assert (made["status"], made["outcome"], made["reason"]) == ("stale", "restore", reason)
+        assert not (root / "data" / "p" / "make.txt").exists()
+
+
+# p/plan writes a directory
+_PLAN_DIRECTORY_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, loaders, stage
+
+
+@stage
+def plan(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
+
+
+with Pipeline("p") as pipeline:
+    plan(pipeline.input("plan.yaml", t=dict[str, int]))
+"""
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-000 object")
+def test_status_foresees_a_refused_cache_copied_file_by_file_with_symlink_first(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The checkout modes are symlink then copy, and the cache holds p/plan's output as a whole
+    tree, one of whose member objects this user cannot read; p/plan's output is missing under
+    its matching lock, and the cache is on a mount where this project cannot register. The
+    run's registration refuses links into the cache, so its restore links no whole tree there:
+    it copies the files one by one, meets the unreadable object and fails p/plan. `pivot status`
+    reads the register though COPY is among the modes, and says so first, in the run's words."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "pipeline.py").write_text(_PLAN_DIRECTORY_PIPELINE)
+        (root / ".pivot" / "config.yaml").write_text(
+            yaml.safe_dump({"cache": {"checkout_mode": ["symlink", "copy"]}})
+        )
+        output = root / "data" / "p" / "plan"
+        for relative, text in (
+            ("data/raw/plan.yaml", "a: 1\nb: 2\n"),
+            ("data/p/plan/a.yaml", "value: 1\n"),
+            ("data/p/plan/b.yaml", "value: 2\n"),
+        ):
+            (root / relative).parent.mkdir(parents=True, exist_ok=True)
+            (root / relative).write_text(text)
+        committed = runner.invoke(cli.cli, ["commit"])
+        assert committed.exit_code == 0, committed.output
+        locked = lock.StageLock("p/plan", lock.get_stages_dir(root / ".pivot")).read()
+        assert locked is not None
+        (record,) = locked["output_hashes"].values()
+        assert "nfiles" in record
+        files = root / ".pivot" / "cache" / "files"
+        assert cache.tree_path(files, record["hash"]).is_dir(), "the cache holds the whole tree"
+        members = cache.cached_listing(files, record)
+        assert members is not None
+        unreadable = cache.get_cache_path(files, members["files"][0]["hash"])
+        if output.is_symlink():
+            output.unlink()
+        else:
+            shutil.rmtree(output)
+        unreadable.chmod(0)
+        helpers.register_on_a_read_only_mount(monkeypatch, root / ".pivot" / "cache")
+
+        shown = runner.invoke(cli.cli, ["status", "--json"])
+        ran = runner.invoke(cli.cli, ["repro", "--jsonl"])
+
+        assert shown.exit_code == 0, shown.output
+        assert ran.exit_code == 1, ran.output
+        completed = helpers.completed_stages(ran.stdout)["p/plan"]
+        reason = completed["reason"]
+        assert isinstance(reason, str), completed
+        assert completed["status"] == "failed", completed
+        assert str(unreadable) in reason, completed
+        planned = {row["name"]: row for row in json.loads(shown.stdout)["stages"]}["p/plan"]
+        assert (planned["status"], planned["outcome"], planned["reason"]) == (
+            "stale",
+            "restore",
+            reason,
+        )
+        assert not output.exists()
+
+
 def _helper_made_elsewhere() -> str:
     return "made elsewhere"
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root writes any database")
 def test_stage_decisions_refuses_a_pipeline_included_from_another_root_as_the_run_does(
     set_project_root: pathlib.Path,
     tmp_path_factory: pytest.TempPathFactory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A pipeline included from another root keeps its stage's state in that root's state
-    directory, whose database this user cannot write: a stage of it would record a restore's
-    `*.pvt` members there. The library run refuses such a pipeline before any stage
+    """A pipeline included from another root would keep its stage's state in that root's state
+    directory. The library run refuses such a pipeline before any stage
     (`executor.run(pipeline=...)`), so `stage_decisions` refuses it with the run's error, naming
     no stage's outcome."""
     other = tmp_path_factory.mktemp("other")
-    state.StateDB(other / ".pivot").close()
-    for path in (other / ".pivot" / "state.lmdb").iterdir():
-        path.chmod(0o444)
+    (other / ".pivot").mkdir()
     with compose.Pipeline("other", root=other) as included:
         compose.stage(_helper_made_elsewhere)()
     pipeline = compose.Pipeline("all", root=set_project_root)
@@ -2753,3 +2867,30 @@ def test_stage_decisions_refuses_a_pipeline_included_from_another_root_as_the_ru
         api.stage_decisions(pipeline)
 
     assert str(decided.value) == str(ran.value)
+
+
+def test_the_second_walk_holds_back_a_child_logger_with_its_own_level(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The block `pivot status <targets>` walks the whole pipeline in holds back every warning of
+    a `pivot` logger, a child logger whose level an embedder set to WARNING included, a read's
+    warning through it too, and gives that logger its own level back after it."""
+    child = logging.getLogger("pivot.test_cli_status.embedder_child")
+    child.setLevel(logging.WARNING)
+    try:
+        with caplog.at_level(logging.WARNING, logger="pivot"):
+            with cli_status._warnings_held_back():
+                child.warning("a warning of the second walk")
+                read_warnings.warn_once(child, tmp_path / "record", 1, "record is stale")
+            held = [record.getMessage() for record in caplog.records]
+            child.warning("after the walk")
+            read_warnings.warn_once(child, tmp_path / "record", 1, "record is stale")
+
+        assert held == []
+        assert child.level == logging.WARNING
+        assert [record.getMessage() for record in caplog.records] == [
+            "after the walk",
+            "record is stale",
+        ]
+    finally:
+        child.setLevel(logging.NOTSET)

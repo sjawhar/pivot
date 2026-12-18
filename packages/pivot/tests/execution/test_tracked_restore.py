@@ -668,7 +668,7 @@ def test_a_cache_object_swapped_for_a_fifo_or_a_device_fails_the_predicted_resto
                 cache_root,
                 config.get_checkout_mode_order(),
                 state_dir=pipeline_dir / ".pivot",
-                links_refused=False,
+                links_refused={},
             ),
             lambda: helpers.free_fifo(cache_object),
             timeout=10,
@@ -738,3 +738,63 @@ def test_an_entry_the_restore_does_not_replace_leaves_its_path_missing_in_leave_
     assert restored == _NONE_MISSING
     restored_file = data_path if kind == "file" else data_path / "a.jpg"
     assert restored_file.read_bytes() == (b"cached data" if kind == "file" else b"image1")
+
+
+@pytest.mark.parametrize("refused", ["the cache", "another cache"])
+def test_a_predicted_restore_refuses_a_link_where_the_run_refuses_it(
+    pipeline_dir: pathlib.Path,
+    runner: click.testing.CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    refused: str,
+) -> None:
+    """With no COPY among the checkout modes, the run's restore of a missing tracked file refuses
+    its link only where the object's real path is in a cache whose links the registration refuses
+    (``cache.link_refusal``), naming that object and the path. The prediction
+    (``check_tracked``), given those caches, refuses in the same words where the run refuses, and
+    restores where the run links: an object outside the refused cache."""
+    (pipeline_dir / ".pivot" / "config.yaml").write_text("cache:\n  checkout_mode: [hardlink]\n")
+    data_path = pipeline_dir / "cached.csv"
+    data_path.write_text("cached data")
+    helpers.track_then_remove(runner, pipeline_dir, data_path.name)
+    record = track.read_pvt_file(track.get_pvt_path(data_path))
+    assert record is not None
+    cache_root = pipeline_dir / ".pivot" / "cache"
+    refused_root = cache_root if refused == "the cache" else pipeline_dir / "elsewhere"
+    refused_root.mkdir(exist_ok=True)
+    roots = cache.unregistered_roots(refused_root, (refused_root,))
+    state_dir = pipeline_dir / ".pivot"
+
+    def predicted() -> tracked_restore.Check:
+        return tracked_restore.check_tracked(
+            data_path,
+            record,
+            cache_root,
+            [config.CheckoutMode.HARDLINK],
+            state_dir=state_dir,
+            links_refused=roots,
+            tolerate_failed=False,
+        )
+
+    def ran() -> tracked_restore.Outcome:
+        monkeypatch.setattr(cache, "_UNREGISTERED_ROOTS", dict(roots))
+        return tracked_restore.restore_tracked(
+            data_path,
+            record,
+            cache_root / "files",
+            pipeline_dir,
+            state_dir,
+            [],
+            tolerate_missing=False,
+        )
+
+    if refused == "the cache":
+        with pytest.raises(exceptions.CacheError) as foreseen:
+            predicted()
+        with pytest.raises(exceptions.CacheError) as met:
+            ran()
+        assert str(foreseen.value) == str(met.value)
+        assert str(met.value).startswith(f"Refusing to link {data_path} to "), met.value
+    else:
+        assert predicted().outcome is tracked_restore.Outcome.RESTORED
+        assert ran() is tracked_restore.Outcome.RESTORED
+        assert data_path.read_text() == "cached data"

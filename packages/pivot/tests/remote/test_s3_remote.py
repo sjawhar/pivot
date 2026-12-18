@@ -4,6 +4,7 @@ import asyncio
 import errno
 import os
 import pathlib
+import tempfile
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -675,6 +676,72 @@ async def test_download_batch_empty() -> None:
     results = await r.download_batch([])
 
     assert results == []
+
+
+async def test_read_batch_reads_into_memory_and_fails_as_download_batch(
+    s3_remote: remote_mod.S3Remote,
+    tmp_path: pathlib.Path,
+    aioboto3_s3_client: S3Client,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """read_batch reads each object whole into memory, checked against its hash, where no
+    temporary directory can be made (``tempfile``'s directory is a file): a corrupt or missing
+    object fails with the result download_batch gives it, and the others still arrive."""
+    good, corrupt, missing = _helper_hash(b"good"), _helper_hash(b"expected"), "0123456789abcdef"
+    for cache_hash, body in ((good, b"good"), (corrupt, b"corrupt")):
+        await aioboto3_s3_client.put_object(
+            Bucket=s3_remote.bucket, Key=keys.hash_to_key(s3_remote.prefix, cache_hash), Body=body
+        )
+    hashes = [good, corrupt, missing]
+    downloaded = await s3_remote.download_batch(
+        [(h, cache.get_cache_path(tmp_path / "files", h)) for h in hashes], readonly=True
+    )
+    not_a_directory = tmp_path / "unusable-tmpdir"
+    not_a_directory.write_text("")
+    monkeypatch.setattr(tempfile, "tempdir", str(not_a_directory))
+
+    results, read = await s3_remote.read_batch(hashes, concurrency=2)
+
+    assert results == downloaded
+    assert [result["success"] for result in results] == [True, False, False]
+    assert read == {good: b"good"}
+
+
+async def test_read_batch_and_object_sizes_of_no_objects_send_nothing() -> None:
+    """read_batch and object_sizes of no hashes return nothing without opening a client."""
+    r = remote_mod.S3Remote("s3://bucket/prefix")
+
+    assert await r.read_batch([]) == ([], {})
+    assert await r.object_sizes([]) == {}
+
+
+async def test_object_sizes_names_each_size_and_none_for_an_object_s3_lacks(
+    s3_remote: remote_mod.S3Remote, aioboto3_s3_client: S3Client
+) -> None:
+    """object_sizes gives each object's size from its HEAD, and None for one S3 lacks."""
+    present, missing = _helper_hash(b"twelve bytes"), "0123456789abcdef"
+    await aioboto3_s3_client.put_object(
+        Bucket=s3_remote.bucket,
+        Key=keys.hash_to_key(s3_remote.prefix, present),
+        Body=b"twelve bytes",
+    )
+
+    assert await s3_remote.object_sizes([present, missing]) == {present: 12, missing: None}
+
+
+async def test_object_sizes_that_cannot_connect_is_unreachable(
+    s3_remote: remote_mod.S3Remote, mocker: MockerFixture
+) -> None:
+    """A size read that cannot connect to S3 raises RemoteUnreachableError, as a download does,
+    so a caller knows the remote, not one object, is unusable."""
+    mock_client = mocker.AsyncMock()
+    mock_client.head_object = mocker.AsyncMock(
+        side_effect=botocore_exc.EndpointConnectionError(endpoint_url="http://127.0.0.1:9/b/files")
+    )
+    _helper_patch_s3_client(mocker, s3_remote, mock_client)
+
+    with pytest.raises(exceptions.RemoteUnreachableError, match="Cannot reach S3"):
+        await s3_remote.object_sizes(["abc123def4567890"])
 
 
 # -----------------------------------------------------------------------------

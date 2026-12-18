@@ -531,7 +531,9 @@ def restorable_tracked_files(
     from pivot.storage import track as track_mod
 
     links_refused = naming.register_refuses_links(
-        cache_dir.parent, project.get_project_root(), config.locate_state_dir()
+        lambda: (config.locate_state_dir(), cache_dir.parent),
+        project.get_project_root(),
+        checkout_modes,
     )
     files = dict[str, track_mod.PvtData]()
     linked = set[str]()

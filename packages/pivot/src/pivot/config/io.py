@@ -157,10 +157,10 @@ def _load_config_preserving_structure(path: pathlib.Path) -> dict[str, Any] | No
     return None if data is None else config_files.require_mapping(data, path)
 
 
-def parse_config_yaml(raw: bytes, source: str, *, file_at_commit: str) -> object:
+def parse_config_yaml(raw: bytes, source: str, *, path: str, commit: str) -> object:
     """Parse config file contents with the YAML 1.2 parser that reads config files: the bytes
-    of the file at a git commit ``file_at_commit`` names, which never changes, so each anchor
-    they give again is named once per process (``config_files.reused_anchors_named_once``).
+    of the file at ``path`` at the git commit ``commit``, which never changes, so each anchor
+    they give again is named once per process (``config_files.reused_anchors_named_at_commit``).
 
     Returns the document as parsed, which may be a mapping or not.
     """
@@ -168,7 +168,7 @@ def parse_config_yaml(raw: bytes, source: str, *, file_at_commit: str) -> object
         raw,
         source,
         as_dict=False,
-        name_reused_anchor=config_files.reused_anchors_named_once(file_at_commit, 0),
+        name_reused_anchor=config_files.reused_anchors_named_at_commit(path, commit),
     )
 
 

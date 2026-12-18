@@ -177,6 +177,56 @@ async def _exists_via_list[C](
     return output
 
 
+async def object_sizes[C](
+    hashes: list[str],
+    concurrency: int,
+    *,
+    open_client: Callable[[], AbstractAsyncContextManager[C]],
+    size_one: Callable[[C, str], Awaitable[int | None]],
+    label: str,
+    metric: str,
+) -> dict[str, int | None]:
+    """The size in bytes of each object of ``hashes`` on a remote, None for one it lacks: asks
+    ``size_one`` for each in parallel, ``concurrency`` at once, on one client.
+
+    Raises:
+        RemoteError: A hash is not a valid cache hash (before any request); or the
+            ``RemoteError`` a request raised, as it is (``RemoteUnreachableError`` where no
+            connection to the remote could be made).
+        Exception: Whatever ``open_client`` raises, unchanged.
+        RemoteConnectionError: A request failed otherwise; the message starts with ``label`` (the
+            backend's name).
+    """
+    _t = metrics.start()
+    try:
+        if not hashes:
+            return {}
+        for h in hashes:
+            keys.validate_hash(h)
+        semaphore = asyncio.Semaphore(concurrency)
+
+        async with open_client() as client:
+
+            async def size_each(hash_: str) -> tuple[str, int | None]:
+                async with semaphore:
+                    return hash_, await size_one(client, hash_)
+
+            results = await asyncio.gather(*[size_each(h) for h in hashes], return_exceptions=True)
+        sizes = dict[str, int | None]()
+        for result in results:
+            if isinstance(result, exceptions.RemoteError):
+                raise result
+            if isinstance(result, BaseException):
+                raise exceptions.RemoteConnectionError(
+                    f"{label} object_sizes failed: {result}"
+                ) from result
+            hash_, size = result
+            sizes[hash_] = size
+        return sizes
+    finally:
+        metrics.end(metric, _t)
+
+
 async def transfer_batch[C](
     items: list[tuple[str, Path]],
     concurrency: int,
@@ -221,14 +271,62 @@ async def transfer_batch[C](
                         if callback:
                             callback(completed, len(items), local_path.name)
                         return TransferResult(hash=hash_, success=True)
-                    except exceptions.RemoteUnreachableError as e:
-                        return TransferResult(
-                            hash=hash_, success=False, error=str(e), connection_failed=True
-                        )
                     except Exception as e:
-                        error = exceptions.describe_error(e)
-                        return TransferResult(hash=hash_, success=False, error=error)
+                        return _failed(hash_, e)
 
             return await asyncio.gather(*[transfer(h, p) for h, p in items])
+    finally:
+        metrics.end(metric, _t)
+
+
+def _failed(hash_: str, error: Exception) -> TransferResult:
+    """The result of a transfer of ``hash_`` that raised ``error``: a ``RemoteUnreachableError``
+    (no connection to the remote could be made) keeps its message and sets ``connection_failed``;
+    any other error is worded by ``exceptions.describe_error``."""
+    if isinstance(error, exceptions.RemoteUnreachableError):
+        return TransferResult(hash=hash_, success=False, error=str(error), connection_failed=True)
+    return TransferResult(hash=hash_, success=False, error=exceptions.describe_error(error))
+
+
+async def read_batch[C](
+    hashes: list[str],
+    concurrency: int,
+    *,
+    open_client: Callable[[], AbstractAsyncContextManager[C]],
+    read_one: Callable[[C, str], Awaitable[bytes]],
+    metric: str,
+) -> tuple[list[TransferResult], dict[str, bytes]]:
+    """Run ``read_one`` for every hash of ``hashes`` in parallel on one client, each object's
+    bytes kept in memory: each read's result, a failed one as ``transfer_batch`` reports it, and
+    the bytes of each read that succeeded, by hash.
+
+    Raises:
+        RemoteError: A hash is not a valid cache hash (before any read).
+        Exception: Whatever ``open_client`` raises, unchanged, before any read starts.
+    """
+    _t = metrics.start()
+    read = dict[str, bytes]()
+    if not hashes:
+        metrics.end(metric, _t)
+        return [], read
+
+    for h in hashes:
+        keys.validate_hash(h)
+
+    try:
+        semaphore = asyncio.Semaphore(concurrency)
+
+        async with open_client() as client:
+
+            async def read_each(hash_: str) -> TransferResult:
+                async with semaphore:
+                    try:
+                        read[hash_] = await read_one(client, hash_)
+                    except Exception as e:
+                        return _failed(hash_, e)
+                    return TransferResult(hash=hash_, success=True)
+
+            results = await asyncio.gather(*[read_each(h) for h in hashes])
+        return results, read
     finally:
         metrics.end(metric, _t)

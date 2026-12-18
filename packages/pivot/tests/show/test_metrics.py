@@ -24,6 +24,9 @@ if TYPE_CHECKING:
     from pivot.types import MetricValue
     from tests.conftest import ValidLockContentFactory
 
+# The commit HEAD names, as a read at HEAD gives it with the contents.
+_HEAD_COMMIT = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
 
 def _register_metric_stage(test_pipeline: PipelineLike, name: str) -> Path:
     """Register a stage with one JSON metric output; return the workspace path pivot writes."""
@@ -670,8 +673,8 @@ def test_get_metric_info_from_head_with_metric_stage(
     )
     mocker.patch.object(
         git,
-        "read_files_from_head",
-        return_value={".pivot/stages/my_stage.lock": lock_content.encode()},
+        "read_files_at_commit",
+        return_value=({".pivot/stages/my_stage.lock": lock_content.encode()}, _HEAD_COMMIT),
     )
 
     result = metrics.get_metric_info_from_head()
@@ -688,7 +691,7 @@ def test_get_metric_info_from_head_no_lock_file(
 
     _register_metric_stage(mock_discovery, "my_stage")
 
-    mocker.patch.object(git, "read_files_from_head", return_value={})
+    mocker.patch.object(git, "read_files_at_commit", return_value=({}, _HEAD_COMMIT))
 
     result = metrics.get_metric_info_from_head()
 
@@ -706,8 +709,8 @@ def test_get_metric_info_from_head_invalid_lock_yaml(
 
     mocker.patch.object(
         git,
-        "read_files_from_head",
-        return_value={".pivot/stages/my_stage.lock": b":\n  :\n invalid"},
+        "read_files_at_commit",
+        return_value=({".pivot/stages/my_stage.lock": b":\n  :\n invalid"}, _HEAD_COMMIT),
     )
 
     result = metrics.get_metric_info_from_head()
@@ -727,8 +730,8 @@ def test_get_metric_info_from_head_lock_missing_outs(
     lock_content = yaml.dump({"schema_version": 3, "code_manifest": {}, "params": {}, "deps": []})
     mocker.patch.object(
         git,
-        "read_files_from_head",
-        return_value={".pivot/stages/my_stage.lock": lock_content.encode()},
+        "read_files_at_commit",
+        return_value=({".pivot/stages/my_stage.lock": lock_content.encode()}, _HEAD_COMMIT),
     )
 
     result = metrics.get_metric_info_from_head()
@@ -756,8 +759,8 @@ def test_get_metric_info_from_head_outs_not_list(
     )
     mocker.patch.object(
         git,
-        "read_files_from_head",
-        return_value={".pivot/stages/my_stage.lock": lock_content.encode()},
+        "read_files_at_commit",
+        return_value=({".pivot/stages/my_stage.lock": lock_content.encode()}, _HEAD_COMMIT),
     )
 
     result = metrics.get_metric_info_from_head()

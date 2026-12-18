@@ -2542,9 +2542,7 @@ def test_explain_names_the_serving_sessions_run_of_a_stage_only_the_remote_has_a
     remote row (`Engine.session_request`), so the RPC `explain` names what that session's run
     of the stage does: it runs, at its inputs' key, not `run_cache` from the remote's row."""
     monkeypatch.chdir(set_project_root)
-    bucket = helpers.s3_bucket(moto_services["s3"])
-    for name, value in bucket.remote.env.items():
-        monkeypatch.setenv(name, value)
+    bucket = helpers.reached_s3_bucket(moto_services["s3"], monkeypatch)
     (set_project_root / ".pivot" / "config.yaml").write_text(
         yaml.safe_dump(
             {

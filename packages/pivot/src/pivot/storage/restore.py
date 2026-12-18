@@ -87,17 +87,17 @@ def _parse_lock_data_from_bytes(
 ) -> lock.CommittedLock | None:
     """Parse the content of the lock file at ``rel_path`` at git revision ``rev``, which named
     ``commit``, an older pivot's format included. A lock too deep to parse is warned about once
-    per process for that commit, which never changes (``read_warnings.warn_once``)."""
+    per process for that commit, which never changes (``read_warnings.warn_once_at_commit``)."""
     try:
         with gc_guard.pause_gc():
             data: object = yaml.load(content, Loader=yaml_config.Loader)
     except yaml.YAMLError:
         return None
     except RecursionError:
-        read_warnings.warn_once(
+        read_warnings.warn_once_at_commit(
             logger,
-            f"{rel_path} at commit {commit}",
-            0,
+            rel_path,
+            commit,
             f"Failed to parse lock file {rel_path} at {rev}: YAML is nested too deep",
         )
         return None

@@ -26,7 +26,7 @@ from pivot.types import (
 if TYPE_CHECKING:
     import pathlib
     import threading
-    from collections.abc import Callable, Collection, Mapping
+    from collections.abc import Callable, Collection
 
     from pivot import explain
     from pivot.storage import cache, lock
@@ -239,12 +239,13 @@ def foresee_stage(  # noqa: PLR0913 - the walk's sources beside the stage's step
 
 
 class Foresight(NamedTuple):
-    """What a prediction's foreseen writes read beside the disk (``StepWrites``): one for each
-    walk, as what the run's writes do stays for the rest of the run."""
+    """What a prediction's reads and foreseen writes read beside the disk (``StepWrites``,
+    ``decision_inputs.Step.decide``): one for each walk, as what the run's downloads and writes do
+    stays for the rest of the run."""
 
-    listings: Mapping[str, listing.DirListing]
-    """Each directory listing a remote row names that the cache lacks, read for the walk, by
-    directory hash: the run's read of the row downloads it before its restore reads it."""
+    published: cache.Published
+    """What the run's downloads publish into the cache before each read the walk foresees: every
+    remote row the walk read, from the stage that read it on."""
     restores: cache.ForeseenRestores
     """What the walk's foreseen restores leave for its later ones (``cache.restore_problem``)."""
 
@@ -280,10 +281,10 @@ class StepWrites:
     error, a change between the read and the write) is the run's alone. A foreseen artifact lock
     holds nothing and waits for no other process. A foreseen naming unit takes no lock: the
     prediction foresaw the registration it makes at its start (``naming.check_use``). A foreseen
-    restore of a remote row's outputs counts each object the cache lacks as held where the run's
-    download, which comes before its restore, leaves it in the cache, and checks the rest as the
-    run's restore meets it, as far as the run's restore goes. A foreseen restore reads what the
-    walk's earlier foreseen restores leave (``foresight``, ``cache.restore_problem``);
+    restore reads the cache as the run's downloads leave it (``Foresight.published``): each
+    remote row read so far, this stage's among them, comes before the restore in the run. It
+    checks each output as the run's restore meets it, as far as the run's restore goes, and reads
+    what the walk's earlier foreseen restores leave (``foresight``, ``cache.restore_problem``);
     ``pivot commit``'s step, which foresees no restore, has no ``foresight``. A membership record
     fails no stage, and a record of the ``*.pvt`` members a restore writes fails one only where
     the write itself fails: the database it writes is the project's, as a run refuses a pipeline
@@ -359,8 +360,8 @@ class StepWrites:
     ) -> bool:
         """Restore each of ``outs`` the workspace lacks or holds edited from the cache, the
         project registered in it first (``stage_files.restore_outputs_to_hashes``, ``register``):
-        whether every output is available. Foreseen: ``restore_outputs_to_hashes``' ``foresee``,
-        with the walk's foreseen restores."""
+        whether every output is available. Foreseen: ``restore_outputs_to_hashes`` with the
+        walk's foreseen restores, on the cache the run's downloads leave."""
         if self.run is None:
             assert self.foresight is not None, "a step that foresees a restore has the walk's"
             return stage_files.restore_outputs_to_hashes(
@@ -370,8 +371,8 @@ class StepWrites:
                 state_db,
                 listing_lock=listing_lock,
                 restore=False,
-                foresee=True,
                 claims=claims,
+                published=self.foresight.published,
                 foreseen=self.foresight.restores,
             )
         run = self.run
@@ -416,9 +417,8 @@ class StepWrites:
         claims: ownership.StageClaims,
     ) -> decision_inputs.RunCacheSkipResult | None:
         """Restore ``row``'s outputs (``decision_inputs.try_skip_via_run_cache``), None where it
-        cannot. Foreseen: its ``foresee``, with the walk's foreseen restores, a remote row's
-        objects the cache lacks counting as held where the run's download leaves them in the
-        cache, each directory listing the cache lacks taken from the walk's listings."""
+        cannot. Foreseen: with the walk's foreseen restores, on the cache the run's downloads
+        leave, a remote row's own download among them."""
         if self.run is not None:
             return decision_inputs.try_skip_via_run_cache(
                 row.entry,
@@ -437,8 +437,7 @@ class StepWrites:
             state_db,
             claims=claims,
             restore=False,
-            foresee=True,
-            downloads=self.foresight.listings if row.source == "remote" else None,
+            published=self.foresight.published,
             foreseen=self.foresight.restores,
         )
 
@@ -579,6 +578,8 @@ class RowReads(abc.ABC):
         self._read: dict[
             tuple[str, str], tuple[run_cache.RowHit | run_cache.RowMiss | None, list[str]]
         ] = {}
+        # This reader's own read that found the remote unreachable: stage, run key and miss
+        self._unreachable_read: tuple[str, str, run_cache.RowMiss] | None = None
 
     def row(
         self, stage: skip.DecisionStage, run_key: str
@@ -593,6 +594,7 @@ class RowReads(abc.ABC):
         found, fetched = self._fetch(stage, run_key)
         if isinstance(found, run_cache.RowMiss) and found.kind == "unreachable":
             self._unreachable.set()
+            self._unreachable_read = (stage.name, run_key, found)
         self._read[key] = (found, fetched)
         return found, fetched
 
@@ -638,7 +640,6 @@ class _RemoteRows(RowReads):
         self._remote: run_cache.RemoteRef = remote
         self._objects_root: pathlib.Path = objects_root
         self._stop: threading.Event | None = stop
-        self._unreachable_miss: str | None = None  # the line of this settle's unreachable finding
 
     @override
     def _fetch(
@@ -650,10 +651,6 @@ class _RemoteRows(RowReads):
                 storage, stage.name, run_key, stage.outs, self._objects_root, stop=self._stop
             )
         )
-        if isinstance(found, run_cache.RowMiss) and found.kind == "unreachable":
-            self._unreachable_miss = run_cache.describe_miss(
-                stage.name, self._remote, run_key, found
-            )
         return found, fetched
 
     @override
@@ -678,12 +675,15 @@ class _RemoteRows(RowReads):
             return run_cache.describe_miss(
                 stage_name, self._remote, decision.run_key, decision.miss
             )
-        return self._unreachable_miss
+        if self._unreachable_read is None:
+            return None
+        name, run_key, miss = self._unreachable_read
+        return run_cache.describe_miss(name, self._remote, run_key, miss)
 
     @property
     @override
     def found_unreachable(self) -> bool:
-        return self._unreachable_miss is not None
+        return self._unreachable_read is not None
 
 
 @dataclasses.dataclass(slots=True, kw_only=True)
@@ -814,9 +814,11 @@ class _Settle:
         """Decide the stage through its step on a fresh read of its lock, through the database
         ``open_db`` opens, dependencies taking its producers' hashes (``open_step``), then the
         disk's through the file-hash cache; with ``read_remote``, a key with no local row reads
-        the remote's row."""
+        the remote's row. A prediction reads the cache as the run's downloads leave it
+        (``Foresight.published``)."""
         assert self.opened is not None, "the settle opens its step first"
         remote = self.rows.row if read_remote and self.rows is not None else None
+        foresight = self.writes.foresight
         self.decided = self.step.decide(
             self.stage,
             open_db,
@@ -824,6 +826,7 @@ class _Settle:
             unreadable_listings=self.opened.unreadable,
             tracked=self.tracked,
             remote=remote,
+            published=None if foresight is None else foresight.published,
         )
         return self.decided
 

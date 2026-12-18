@@ -594,8 +594,10 @@ def output_dry_run(
     *,
     as_json: bool,
 ) -> None:
-    """Render run and repro predictions as one JSON document or plain text: a stage that will
-    run (``will_run``) would run, or fail where its step failed."""
+    """Render run and repro predictions as one JSON document or plain text. A stage's word in
+    the text, like its ``outcome`` in the JSON, follows its decision's outcome, with its reason in
+    parentheses: a stage whose step failed keeps its outcome, with the error as its reason. Only
+    ``would_run`` follows ``will_run``, whether the run does not take the stage as current."""
     from pivot.cli import status as status_cli
 
     if not (explanations or rows or removals):

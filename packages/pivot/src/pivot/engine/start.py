@@ -90,6 +90,10 @@ class Start(NamedTuple):
     refusal: exceptions.ConfigError | OSError | None
     """A decision plan's state-directory refusal (step 1), which refuses every stage of the order
     before it reads anything; None in a run's plan, which raises it."""
+    links_refused: dict[str, str]
+    """The caches whose links the run's registration refuses this process
+    (``cache.unregistered_roots``, step 2): the run's restores keep to them, and a prediction's
+    restores foresee them (``cache.ForeseenRestores``); empty for none."""
 
 
 class StartInvalid(Exception):  # noqa: N818 - a watch session's signal, not an error it shows
@@ -151,18 +155,20 @@ def plan(  # noqa: PLR0913 - the run's options
        session shows them, with its pipeline invalid. ``fingerprinting``, where given, is held
        around each stage's fingerprint (``engine.Engine.fingerprinting``).
     1. The pipeline's state directories are the ones it loaded with (``discovery``). Then the
-       state directory: the run refuses where it has no state database and cannot make one, or
-       has one this user cannot write, as reads tell (``state_dir.start_refusal``), the one check
-       every command that predicts or decides it makes too. Then the pipeline's source files are
-       the ones it loaded with, and no cache in the project hides one of its workspace paths
-       (``discovery``).
+       state directory: the run refuses where it has no state database and cannot make one, as
+       reads tell (``state_dir.start_refusal``), the one check every command that predicts or
+       decides it makes too. Then the pipeline's source files are the ones it loaded with, and
+       no cache in the project hides one of its workspace paths (``discovery``).
     2. The registration in ``cache_dir`` (``writes``: ``naming.register_use``; else
-       ``naming.check_use``).
+       ``naming.check_use``), which gives the caches whose links it refuses this process
+       (``Start.links_refused``); a plan without refusals reads only those.
     3. The mapped targets: an instance target stands for its template, which adds that instance
        alone (``expansion.mapped_targets``). Then the state database, which the run's settles
-       read and its results write (``state.open_state_database``): with ``writes``, the open,
-       which makes the state directory and the database, and a cache in the project that has no
-       ignore file is named (``config.get_cache_dir``); without, the same open read-only.
+       read and its results write (``state.open_state_database``): in both modes, a database
+       there that this user cannot write refuses (a watch or serve session waits for an edit);
+       with ``writes``, the open, which makes the state directory and the database, and a cache
+       in the project that has no ignore file is named (``config.get_cache_dir``); without, the
+       same open read-only.
     4. The tracked files (``executor.core.verify_tracked_files``, which restores with
        ``checkout_missing`` and ``writes``), a missing one tolerated in leave-out mode and in a
        run given targets, whose restore keeps stopping on a failure. A tracked path that cannot
@@ -196,7 +202,7 @@ def plan(  # noqa: PLR0913 - the run's options
     ``no_commit`` is the run's ``--no-commit``, which its expansion reads keys by.
 
     ``watching``: a watch or serve session, which reloads where 1 refuses and waits for a
-    missing input or an edit where 0, 6, 10 or 11 refuse (``StartInvalid``).
+    missing input or an edit where 0, 3's state database, 6, 10 or 11 refuse (``StartInvalid``).
     ``awaiting_inputs``: the session replays a run that missing inputs stopped, so a target
     still missing one stays out, and ``on_inputs_met`` is called once 6 passes. Without
     ``warn`` (``pivot status``, which asks only whether the run starts) none of 4, 5 and 6
@@ -357,6 +363,8 @@ class _Planning:
     overrides: parameters.ParamsOverrides = dataclasses.field(init=False, default_factory=dict)
     refusal: exceptions.ConfigError | OSError | None = dataclasses.field(init=False, default=None)
     """A decision plan's state-directory refusal (step 1), which the run raises."""
+    links_refused: dict[str, str] = dataclasses.field(init=False, default_factory=dict)
+    """The caches whose links the run's registration refuses this process (step 2)."""
     ended: bool = dataclasses.field(init=False, default=False)
     """A step ended the start: the run runs nothing."""
 
@@ -402,6 +410,7 @@ class _Planning:
             no_commit=self.no_commit,
             tracked=self.tracked,
             refusal=self.refusal,
+            links_refused=self.links_refused,
         )
 
 
@@ -436,8 +445,13 @@ def _loaded_state(planning: _Planning) -> None:
 
 
 def _registration(planning: _Planning) -> None:
-    """Step 2 of ``plan``; without refusals, nothing."""
+    """Step 2 of ``plan``; without refusals, only the read of the caches whose links the run's
+    registration refuses (``naming.register_refuses_links``)."""
     if not planning.refuses:
+        if planning.refusal is None:
+            planning.links_refused = naming.register_refuses_links(
+                planning.located, planning.project_root, config.get_checkout_mode_order()
+            )
         return
     planning.state_dir = state_dir_mod.locate_state_dir(planning.project_root)
     state_dir, cache_dir = planning.located()
@@ -445,9 +459,9 @@ def _registration(planning: _Planning) -> None:
         # Register the project before any stage runs or restores. A stage that executes takes
         # its first naming unit at its commit, possibly hours later; a stage skipped with its
         # outputs in place takes none; and a peer's `pivot gc` reads only registered projects.
-        naming.register_use(cache_dir, planning.project_root, state_dir)
+        planning.links_refused = naming.register_use(cache_dir, planning.project_root, state_dir)
     else:
-        naming.check_use(cache_dir, planning.project_root, state_dir)
+        planning.links_refused = naming.check_use(cache_dir, planning.project_root, state_dir)
 
 
 def _mapped_targets(planning: _Planning) -> None:
@@ -473,6 +487,9 @@ def _mapped_targets(planning: _Planning) -> None:
     if planning.tolerate_missing:
         planning.outputs = ownership.stage_output_paths(planning.project_root, planning.all_stages)
     state_dir, _ = planning.located()
+    problem = state_dir_mod.database_write_problem(state_dir) if planning.watching else None
+    if problem is not None:
+        raise StartInvalid(exceptions.describe_error(problem)) from problem
     state_mod.open_state_database(state_dir, writes=planning.writes)
     if planning.writes:
         config.get_cache_dir()
@@ -506,6 +523,7 @@ def _tracked_files(planning: _Planning) -> None:
                 tolerate_failed_restore=planning.leave_out,
                 outputs=planning.outputs,
                 warn=planning.warn,
+                links_refused=planning.links_refused,
             )
 
     # The bipartite graph: a template is a node of it, reading its source directory, until the

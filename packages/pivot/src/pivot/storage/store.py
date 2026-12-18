@@ -494,8 +494,10 @@ class WorkspaceStore:
         *,
         pending: list[tuple[pathlib.Path, os.stat_result, str]] | None = None,
         hashed_dirs: dict[str, listing.HashedDirectory] | None = None,
+        published: cache.Published | None = None,
     ) -> types.HashInfo:
-        """Hash dependency ``ref`` as it is in the workspace.
+        """Hash dependency ``ref`` as it is in the workspace, or, for a prediction, as the run's
+        downloads leave it (``published``, ``cache.hash_directory``).
 
         A directory input leaves out the files ``.pivotignore`` names (``_input_member_filter``).
         A file input that is a FIFO, a socket or a device raises ``exceptions.NotAFileError``
@@ -510,9 +512,10 @@ class WorkspaceStore:
                 cache_dir=self._cache_dir,
                 pending=pending,
                 ignored=self._input_member_filter(ref),
+                published=published,
             )
             return _record(hashed, hashed_dirs)
-        return cache.hash_file_record(path, state_db, pending=pending)
+        return cache.hash_file_record(path, state_db, pending=pending, published=published)
 
     def recorded_input_hash(
         self,

@@ -23,6 +23,18 @@ def _helper_rewrite(path: pathlib.Path, data: bytes) -> None:
     os.utime(path, ns=(mtime_ns, mtime_ns))
 
 
+def _helper_published(
+    store: store_mod.WorkspaceStore,
+    *objects: str,
+    listings: dict[str, listing.DirListing] | None = None,
+) -> cache.Published:
+    """What a prediction counts the run's downloads into ``store``'s cache as publishing: the
+    ``objects`` and directory ``listings`` of the remote rows it read."""
+    published = cache.Published(store.cache_dir)
+    published.add(objects, listings or {})
+    return published
+
+
 def _helper_listed_output(
     root: pathlib.Path,
 ) -> tuple[store_mod.WorkspaceStore, types.ArtifactRef, types.DirHash, lock.StageLock]:
@@ -86,13 +98,38 @@ def test_a_listing_that_cannot_be_restored_from_is_named_once_until_it_changes_o
     assert all(str(listed) in message for message in messages), messages
 
 
+def test_a_listing_that_cannot_be_read_again_after_a_clean_read_is_named_again(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A committed listing that cannot be read, with no copy in the cache, is named; a check
+    that reads it shows that problem gone, so the same unreadable state put back (a symbolic
+    link to itself, unchanged on disk each time) is named again."""
+    store, ref, record, stage_lock = _helper_listed_output(tmp_path)
+    listed = stage_lock.output_listing_path(ref.identity)
+    readable = listed.read_bytes()
+
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.stage_files"):
+        for looped in (True, True, False, True):
+            listed.unlink()
+            if looped:
+                listed.symlink_to(listed.name)
+            else:
+                listed.write_bytes(readable)
+            _helper_check(store, ref, record, stage_lock)
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == 2, messages
+    assert len(set(messages)) == 1, messages
+    assert str(listed) in messages[0]
+
+
 def test_a_foreseen_restore_of_downloaded_objects_meets_a_read_only_output_as_the_run_does(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A remote row's objects are downloaded before the run restores them: a foreseen restore
-    given what it downloads counts an object the cache lacks as held, and checks the output's
-    path as the run's restore meets it, so an output on a read-only mount raises EROFS, where a
-    check without the downloads finds the object missing."""
+    given what the downloads publish counts an object the cache lacks as held, and checks the
+    output's path as the run's restore meets it, so an output on a read-only mount raises EROFS,
+    where a check without the downloads finds the object missing."""
     (tmp_path / ".pivot" / "cache" / "files").mkdir(parents=True)
     store = helpers.workspace_store(tmp_path, {})
     ref = helpers.artifact_ref(helpers.WORKER_STAGE)
@@ -103,7 +140,13 @@ def test_a_foreseen_restore_of_downloaded_objects_meets_a_read_only_output_as_th
     }
 
     checked = stage_files.restore_outputs_to_hashes(
-        store, [ref], hashes, None, restore=False, foresee=True, report_changes=True
+        store,
+        [ref],
+        hashes,
+        None,
+        restore=False,
+        report_changes=True,
+        foreseen=cache.ForeseenRestores({}, set(), tmp_path / ".pivot"),
     )
     with pytest.raises(OSError, match="Read-only") as raised:
         stage_files.restore_outputs_to_hashes(
@@ -112,9 +155,9 @@ def test_a_foreseen_restore_of_downloaded_objects_meets_a_read_only_output_as_th
             hashes,
             None,
             restore=False,
-            foresee=True,
             report_changes=True,
-            downloads={},
+            published=_helper_published(store, "0123456789abcdef"),
+            foreseen=cache.ForeseenRestores({}, set(), tmp_path / ".pivot"),
         )
 
     assert checked.unavailable == [ref]
@@ -126,9 +169,9 @@ def test_a_foreseen_restore_takes_a_downloaded_listing_and_refuses_unrecorded_em
     tmp_path: pathlib.Path,
 ) -> None:
     """A directory output holding its row's files and an empty directory the row's listing does
-    not record: given the listing the run downloads, a foreseen restore refuses the output for
-    that empty directory, as the run's restore does, where a check without it finds the listing
-    missing."""
+    not record: given the listing the run downloads (what its downloads publish), a foreseen
+    restore refuses the output for that empty directory, as the run's restore does, where a
+    check without it finds the listing missing."""
     store, ref, record, stage_lock = _helper_listed_output(tmp_path)
     members = listing.read(stage_lock.output_listing_path(ref.identity), record, None)
     directory = store.prepare_output(ref)
@@ -142,11 +185,11 @@ def test_a_foreseen_restore_takes_a_downloaded_listing_and_refuses_unrecorded_em
             {ref.identity: record},
             None,
             restore=False,
-            foresee=True,
             report_changes=True,
-            downloads=downloads,
+            published=published,
+            foreseen=cache.ForeseenRestores({}, set(), tmp_path / ".pivot"),
         )
-        for downloads in (None, {record["hash"]: members})
+        for published in (None, _helper_published(store, listings={record["hash"]: members}))
     ]
 
     assert [(check.unavailable, check.empty_dirs_unrecorded) for check in checks] == [
@@ -160,8 +203,8 @@ def test_a_foreseen_restore_counts_a_downloaded_object_only_where_nothing_stands
 ) -> None:
     """The run's download publishes an object the cache lacks only where nothing stands at its
     path (``cache.publish_cache_object`` keeps what stands there), and its restore then finds no
-    object where a FIFO stands: a foreseen restore given the downloads counts the object held
-    where its path is free, and the output unavailable where a FIFO stands there."""
+    object where a FIFO stands: a foreseen restore given what the downloads publish counts the
+    object held where its path is free, and the output unavailable where a FIFO stands there."""
     (tmp_path / ".pivot" / "cache" / "files").mkdir(parents=True)
     store = helpers.workspace_store(tmp_path, {})
     ref = helpers.artifact_ref(helpers.WORKER_STAGE)
@@ -177,9 +220,9 @@ def test_a_foreseen_restore_counts_a_downloaded_object_only_where_nothing_stands
             {ref.identity: record},
             None,
             restore=False,
-            foresee=True,
             report_changes=True,
-            downloads={},
+            published=_helper_published(store, record["hash"]),
+            foreseen=cache.ForeseenRestores({}, set(), tmp_path / ".pivot"),
         )
 
     free = check()
@@ -200,7 +243,7 @@ def test_foreseen_restores_keep_the_directory_an_earlier_restore_makes_writable(
     """The run's restore of a file over an entry in a directory without the owner's write bit
     makes the directory writable, so its next restore of a new file there succeeds: foreseen
     restores that share one set of the directories they make writable end as the run's restores
-    end, where without it the second meets EACCES."""
+    end, where the second, foreseen apart from the first, meets EACCES."""
     (tmp_path / ".pivot" / "cache" / "files").mkdir(parents=True)
     store = helpers.workspace_store(tmp_path, {})
     assert store.cache_dir is not None
@@ -215,21 +258,21 @@ def test_foreseen_restores_keep_the_directory_an_earlier_restore_makes_writable(
     store.resolve_display_path(replaced).write_text("edited")
     directory.chmod(0o555)
 
-    def foreseen(writable: set[pathlib.Path] | None) -> stage_files.OutputRestoreResult:
+    def foreseen(refs: list[types.ArtifactRef]) -> stage_files.OutputRestoreResult:
         return stage_files.restore_outputs_to_hashes(
             store,
-            [replaced, added],
+            refs,
             hashes,
             None,
             restore=False,
-            foresee=True,
             report_changes=True,
-            foreseen=None if writable is None else cache.ForeseenRestores(None, writable),
+            foreseen=cache.ForeseenRestores({}, set(), tmp_path / ".pivot"),
         )
 
-    kept = foreseen(set())
+    kept = foreseen([replaced, added])
+    foreseen([replaced])
     with pytest.raises(PermissionError) as raised:
-        foreseen(None)
+        foreseen([added])
     restored = stage_files.restore_outputs_to_hashes(store, [replaced, added], hashes, None)
 
     assert kept.to_restore == [replaced, added]
@@ -271,10 +314,12 @@ def test_a_foreseen_restore_stops_at_the_output_the_restore_stops_at(
         },
         None,
         restore=False,
-        foresee=True,
         report_changes=True,
-        downloads={record["hash"]: members} if stop == "unrecorded empty directory" else {},
-        foreseen=cache.ForeseenRestores(None, writable),
+        published=_helper_published(
+            store,
+            listings={record["hash"]: members} if stop == "unrecorded empty directory" else {},
+        ),
+        foreseen=cache.ForeseenRestores({}, writable, tmp_path / ".pivot"),
     )
 
     assert (checked.available, checked.empty_dirs_unrecorded, checked.unavailable) == (
@@ -292,8 +337,8 @@ def test_a_foreseen_row_restore_refuses_a_read_object_the_download_cannot_publis
     """A remote row whose run read object H by hash: the run downloads H into the cache before it
     restores, and the download keeps whatever stands at H's path, so where a FIFO, a directory or
     a symlink to nothing stands there, and the remote index does not record H, the restore finds
-    H unavailable (``reads.unavailable``) and uses no row. A foreseen restore given the downloads
-    refuses the row alike, and takes it where nothing stands at H's path."""
+    H unavailable (``reads.unavailable``) and uses no row. A foreseen restore given what the
+    downloads publish refuses the row alike, and takes it where nothing stands at H's path."""
     (set_project_root / ".pivot" / "cache" / "files").mkdir(parents=True)
     store = helpers.workspace_store(set_project_root, {})
     assert store.cache_dir is not None
@@ -310,7 +355,13 @@ def test_a_foreseen_row_restore_refuses_a_read_object_the_download_cannot_publis
 
     def foreseen() -> decision_inputs.RunCacheSkipResult | None:
         return decision_inputs.try_skip_via_run_cache(
-            entry, [ref], store, None, restore=False, foresee=True, downloads={}
+            entry,
+            [ref],
+            store,
+            None,
+            restore=False,
+            published=_helper_published(store, read, "0123456789abcdef"),
+            foreseen=cache.ForeseenRestores({}, set(), set_project_root / ".pivot"),
         )
 
     free = foreseen()
@@ -329,10 +380,11 @@ def test_a_replace_in_a_directory_this_user_cannot_make_writable_meets_eacces(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mode: int
 ) -> None:
     """An output file that differs from its record, in a directory another user owns and this
-    user cannot write: the run's restore makes a directory writable only where the owner's write
-    bit is clear and this user owns it (``cache._checkout_from_cache``), so here it meets EACCES
-    naming the output before it writes, and a foreseen restore meets it alike and keeps no
-    directory it makes writable."""
+    user cannot write: the run's checkout would make such a directory writable only where the
+    owner's write bit is clear and this user owns it (``cache._checkout_from_cache``), so the
+    restore's check before it writes (``cache.restore_problem``, ``_chmod_makes_writable``)
+    refuses with EACCES naming the output, and a foreseen restore meets it alike and keeps no
+    directory it makes writable. The checkout's own chmod is never reached."""
     (tmp_path / ".pivot" / "cache" / "files").mkdir(parents=True)
     store = helpers.workspace_store(tmp_path, {})
     assert store.cache_dir is not None
@@ -352,8 +404,7 @@ def test_a_replace_in_a_directory_this_user_cannot_make_writable_meets_eacces(
             hashes,
             None,
             restore=False,
-            foresee=True,
-            foreseen=cache.ForeseenRestores(None, writable),
+            foreseen=cache.ForeseenRestores({}, writable, tmp_path / ".pivot"),
         )
     with pytest.raises(PermissionError) as restored:
         stage_files.restore_outputs_to_hashes(store, [ref], hashes, None)
@@ -373,7 +424,7 @@ def test_a_foreseen_restore_meets_the_link_refusal_the_run_meets(
     is read-only here) and no COPY is among the checkout modes, the run's restore refuses at its
     first link into the cache (``cache.refuse_unregistered_link``): a file's object, a directory's
     whole tree where it links the tree as it is, else the directory's first file. A foreseen
-    restore told of that refusal (``cache.ForeseenRestores.refused_root``) meets the same one."""
+    restore told of that refusal (``cache.ForeseenRestores.refused``) meets the same one."""
     cache_root = tmp_path / ".pivot" / "cache"
     (cache_root / "files").mkdir(parents=True)
     modes = [
@@ -406,8 +457,9 @@ def test_a_foreseen_restore_meets_the_link_refusal_the_run_meets(
             hashes,
             None,
             restore=False,
-            foresee=True,
-            foreseen=cache.ForeseenRestores(cache_root, set()),
+            foreseen=cache.ForeseenRestores(
+                cache.unregistered_roots(cache_root, (cache_root,)), set(), tmp_path / ".pivot"
+            ),
         )
     monkeypatch.setattr(cache, "_UNREGISTERED_ROOTS", dict[str, str]())
     cache.refuse_links_from(cache_root, (cache_root,))

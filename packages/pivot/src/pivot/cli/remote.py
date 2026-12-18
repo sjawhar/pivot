@@ -154,7 +154,7 @@ def _expand_mapped_targets(
     ``fetch_listings`` gets the listings this clone lacks of the directories that the targets'
     mapped stages are mapped over: the mapped stages the targets name (``_mapped_targets``) and
     those these are mapped over (``cli_helpers.templates_and_upstream``), no other. A fetch or
-    pull downloads them into the cache, a dry run reads them into a temporary directory; then
+    pull downloads them into the cache, a dry run reads them into memory; then
     the mapped stages expand again. Returns the targets and the hashes downloaded, which the
     transfer that follows counts (``transfer.pull``'s ``prefetched``).
 
@@ -256,7 +256,7 @@ def _fetch_listings(
 def _read_listings(
     remote_storage: protocol.RemoteStorage, jobs: int, records: dict[str, MissingListing]
 ) -> tuple[dict[str, listing.DirListing], frozenset[str], list[str]]:
-    """Read the directory listings at ``records`` from the remote into a temporary directory,
+    """Read the directory listings at ``records`` from the remote into memory,
     for a dry run's expansion: nothing is written to the cache (``_ListingFetch``). Hash, count
     and size refusals use each record's words (``MissingListing.recorded_by``)."""
     listings, errors = transfer.read_remote_listings(
@@ -774,7 +774,7 @@ def fetch(
 
     # A dry run downloads nothing into the cache and leaves the remote index as it is; it locates
     # the cache and state directories without creating them, and reads a listing it needs from
-    # the remote into a temporary directory (_read_listings). Reading a lock an older pivot wrote
+    # the remote into memory (_read_listings). Reading a lock an older pivot wrote
     # stores the listings it holds inline in the cache, creating the cache directory when there
     # is none, as every command that reads such a lock does. Expanding the mapped stages
     # (Pipeline.map) its targets name opens the state database, which creates state.lmdb in the
@@ -908,7 +908,7 @@ def pull(  # noqa: PLR0913 - one value per option
 
     # A dry run downloads nothing into the cache, restores nothing and leaves the remote index as
     # it is; it locates the cache and state directories without creating them, and reads a
-    # listing it needs from the remote into a temporary directory (_read_listings). Reading a
+    # listing it needs from the remote into memory (_read_listings). Reading a
     # lock an older pivot wrote stores the listings it holds inline in the cache, creating the
     # cache directory when there is none, as every command that reads such a lock does.
     # Expanding the mapped stages (Pipeline.map) its targets name opens the state database,

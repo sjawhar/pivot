@@ -854,7 +854,7 @@ def test_pull_dry_run_of_a_mapped_stage_counts_what_the_pull_fetches(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
     """In a clone without the producer's committed listing, `pivot pull --dry-run p/cut` reads
-    that listing from the remote into a temporary directory to expand p/cut, leaves the cache
+    that listing from the remote into memory to expand p/cut, leaves the cache
     as it was, and counts what the pull fetches: the listing and the instances' outputs."""
     root, home = _project(tmp_path, {"a": 1, "b": 2})
     env = _s3_remote(root, home, moto_services["s3"])

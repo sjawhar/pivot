@@ -6,16 +6,15 @@ import functools
 import gc
 import json
 import os
-import signal
 import subprocess
 import sys
 import threading
-import time
 from typing import TYPE_CHECKING, final, override
 
 import pytest
 
 from pivot import gc_guard
+from tests import helpers
 from tests import recursion_gc_support as support
 
 if TYPE_CHECKING:
@@ -386,22 +385,11 @@ def _helper_fork_gc_guard(
 
 
 def _helper_wait_gc_guard_child(child: int) -> int:
-    reaped = False
-    try:
-        deadline = time.monotonic() + support._HANG_SECONDS
-        while time.monotonic() < deadline:
-            pid, status = os.waitpid(child, os.WNOHANG)
-            if pid == child:
-                reaped = True
-                return status
-            time.sleep(0.01)
-        pytest.fail("The forked child did not finish; its GC guard may hold a stuck lock")
-    finally:
-        if not reaped:
-            # Reap this exact child on failure; no process from this test may outlive teardown.
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(child, signal.SIGKILL)
-            os.waitpid(child, 0)
+    return helpers.wait_for_child(
+        child,
+        support._HANG_SECONDS,
+        "The forked child did not finish; its GC guard may hold a stuck lock",
+    )
 
 
 @pytest.mark.parametrize(

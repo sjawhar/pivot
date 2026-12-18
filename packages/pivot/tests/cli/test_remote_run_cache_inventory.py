@@ -389,12 +389,10 @@ def test_every_command_is_classed_for_the_remote_run_cache() -> None:
 def bucket(
     moto_services: dict[str, str], monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> helpers.S3Bucket:
-    """A fresh bucket on the in-process moto server, as the remote ``s3://<bucket>/cache``, which
-    this process's environment reaches. HOME is a directory of the test's own, so no user config
+    """A fresh bucket on the in-process moto server (``helpers.reached_s3_bucket``), as the
+    remote ``s3://<bucket>/cache``. HOME is a directory of the test's own, so no user config
     turns ``remote.run_cache`` on."""
-    made = helpers.s3_bucket(moto_services["s3"])
-    for name, value in made.remote.env.items():
-        monkeypatch.setenv(name, value)
+    made = helpers.reached_s3_bucket(moto_services["s3"], monkeypatch)
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))

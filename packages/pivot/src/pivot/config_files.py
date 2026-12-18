@@ -502,10 +502,10 @@ def parse_yaml(
     the line and column for a file.
 
     Each anchor the stream gives again is named, in ruamel's words, to ``name_reused_anchor``:
-    a warning each parse gives by default; once per process for each state of the file the
-    stream holds with ``reused_anchors_named_once``, as for a config file (``load_yaml``) or a
-    file at a git commit; never with None, as for a read-back of the text a write is about to
-    put in a file whose own read named them.
+    a warning each parse gives by default; once per process for each state of a config file
+    (``load_yaml``), and for a file at a git commit (``reused_anchors_named_at_commit``); never
+    with None, as for a read-back of the text a write is about to put in a file whose own read
+    named them.
 
     ``as_dict`` returns a plain dict (``{}`` for an empty document) and raises a ConfigError for
     a document whose top level is not a mapping; otherwise the document is returned as parsed.
@@ -551,21 +551,32 @@ def _opened(path: pathlib.Path) -> Generator[TextIO | None]:
         raise exceptions.ConfigReadError(f"Error reading {path}: {e}") from e
 
 
-def reused_anchors_named_once(path: str | os.PathLike[str], mtime_ns: int) -> Callable[[str], None]:
-    """``parse_yaml``'s ``name_reused_anchor`` for the file at ``path`` in the state
-    ``mtime_ns``: each anchor it gives again is named once per process for that state
-    (``read_warnings.warn_once``)."""
-    return functools.partial(read_warnings.warn_once, logger, path, mtime_ns)
+def reused_anchors_named_at_commit(path: str, commit: str) -> Callable[[str], None]:
+    """``parse_yaml``'s ``name_reused_anchor`` for the file at ``path`` at git commit ``commit``:
+    each anchor it gives again is named once per process
+    (``read_warnings.warn_once_at_commit``)."""
+    return functools.partial(read_warnings.warn_once_at_commit, logger, path, commit)
 
 
 def load_yaml(path: pathlib.Path, *, as_dict: bool) -> Any:
     """Load YAML config with error handling; each anchor the file gives again is named once per
-    process while the file is unchanged on disk (``reused_anchors_named_once``)."""
+    process while the file is unchanged on disk (``read_warnings.warn_once``), and a read that
+    names none shows those named before gone, so an anchor given again later is named again."""
     with _opened(path) as f:
         if f is None:
             return {} if as_dict else None
-        name_reused_anchor = reused_anchors_named_once(path, os.fstat(f.fileno()).st_mtime_ns)
-        return parse_yaml(f, path, as_dict=as_dict, name_reused_anchor=name_reused_anchor)
+        mtime_ns = os.fstat(f.fileno()).st_mtime_ns
+        named = False
+
+        def name_reused_anchor(message: str) -> None:
+            nonlocal named
+            named = True
+            read_warnings.warn_once(logger, path, mtime_ns, message)
+
+        data = parse_yaml(f, path, as_dict=as_dict, name_reused_anchor=name_reused_anchor)
+        if not named:
+            read_warnings.forget(logger, path)
+        return data
 
 
 def not_utf8_error(path: pathlib.Path) -> exceptions.ConfigError:

@@ -702,6 +702,38 @@ def test_an_old_directory_pvt_is_named_once_until_it_changes_on_disk(
     assert all(name in warning for name in named for warning in warnings), warnings
 
 
+def test_an_old_directory_pvt_names_its_stale_listing_again_once_it_comes_back(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An older pivot's directory .pvt with a listing this pivot wrote beside it is named with
+    the `git rm` that removes the listing; once the listing is gone a read names the older
+    format alone, and when the listing comes back (checked out again) the next read gives the
+    `git rm` advice again, though the .pvt never changed. A read of the .pvt rewritten in this
+    pivot's format and then put back, at the same modification time, names it again too."""
+    pvt_path = tmp_path / "images.pvt"
+    pvt_path.write_text(_OLD_PVT)
+    stale = tmp_path / "images.pvt.listing"
+    _helper_touch(pvt_path, 1)
+
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.track"):
+        for beside in (True, True, False, True):
+            if beside:
+                stale.write_bytes(_LISTING)
+            else:
+                stale.unlink()
+            track.read_pvt_file(pvt_path)
+        stale.unlink()
+        track.write_pvt_file(pvt_path, _RECORD)
+        track.read_pvt_file(pvt_path)
+        pvt_path.write_text(_OLD_PVT)
+        _helper_touch(pvt_path, 1)
+        track.read_pvt_file(pvt_path)
+
+    warnings = _helper_warnings(caplog)
+    assert ["images.pvt.listing" in warning for warning in warnings] == [True, False, True, False]
+    assert len(set(warnings)) == 2, warnings
+
+
 def test_discover_pvt_files_names_a_skipped_pvt_once_until_it_changes_on_disk(
     tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
 ) -> None:

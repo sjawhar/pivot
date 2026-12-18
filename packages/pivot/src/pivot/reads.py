@@ -334,17 +334,21 @@ def require_cached(
 
 
 def lock_unavailable(
-    lock_data: types.LockData | None, cache_dir: pathlib.Path | None
+    lock_data: types.LockData | None,
+    cache_dir: pathlib.Path | None,
+    published: cache.Published | None = None,
 ) -> types.UnavailableReads | None:
     """``unavailable`` for the objects ``lock_data`` records its run read; None for no lock, or
     one that records none. Every skip decision passes this to ``skip.check_stage``."""
     if lock_data is None or "reads" not in lock_data:
         return None
-    return unavailable(lock_data["reads"], cache_dir)
+    return unavailable(lock_data["reads"], cache_dir, published)
 
 
 def unavailable(
-    hashes: Collection[str], cache_dir: pathlib.Path | None
+    hashes: Collection[str],
+    cache_dir: pathlib.Path | None,
+    published: cache.Published | None = None,
 ) -> types.UnavailableReads | None:
     """Why some of ``hashes``, objects a lock or run-cache entry records its run read, are
     neither in the cache at ``cache_dir`` nor known to be on the project's default remote; None
@@ -360,6 +364,9 @@ def unavailable(
     each entry the listing lacks. Here it stays a hint: no remote is contacted.
     ``pivot pull <stage>`` fetches the objects a stage's lock records, and a run's read fetches
     what it needs itself; the result is ``pullable`` when a usable remote may hold them.
+    A prediction's ``published`` adds what the run's downloads leave in the cache and its
+    restores from remote rows record in that index, where the run's record would land: under a
+    remote whose index keeps no URL or that remote's URL (``state.StateDB.apply_deferred_writes``).
     """
     missing = sorted(
         content_hash
@@ -367,6 +374,8 @@ def unavailable(
         if cache_dir is None
         or cache.resolve_cache_object_path(cache_dir, content_hash, notice=False) is None
     )
+    if published is not None:
+        missing = [content_hash for content_hash in missing if not published.holds(content_hash)]
     if not missing:
         return None
     remote = _default_remote()
@@ -375,11 +384,14 @@ def unavailable(
     name, storage = remote
     state_dir = state_dir_mod.locate_state_dir(project.get_project_root())
     with state.open_readonly(state_dir, create=False) as state_db:
+        stored_url = None if state_db is None else state_db.remote_get_url(name)
         known = (
             state_db.remote_hashes_intersection(name, set(missing))
-            if state_db is not None and state_db.remote_get_url(name) == storage.url
+            if state_db is not None and stored_url == storage.url
             else set[str]()
         )
+    if published is not None and stored_url in (None, storage.url):
+        known |= published.remote_hashes.get((name, storage.url), set[str]())
     absent = [content_hash for content_hash in missing if content_hash not in known]
     if not absent:
         return None

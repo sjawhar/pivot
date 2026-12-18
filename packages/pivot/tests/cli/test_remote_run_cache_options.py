@@ -133,12 +133,9 @@ probe()
 
 @pytest.fixture
 def bucket(moto_services: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> helpers.S3Bucket:
-    """A fresh bucket on the in-process moto server, as the remote ``s3://<bucket>/cache``; this
-    process's environment reaches it, as a backend opened here (``_push_the_chain``) needs."""
-    made = helpers.s3_bucket(moto_services["s3"])
-    for name, value in made.remote.env.items():
-        monkeypatch.setenv(name, value)
-    return made
+    """A fresh bucket on the in-process moto server (``helpers.reached_s3_bucket``), as the
+    remote ``s3://<bucket>/cache``, which a backend opened here (``_push_the_chain``) needs."""
+    return helpers.reached_s3_bucket(moto_services["s3"], monkeypatch)
 
 
 def _env(tmp_path: pathlib.Path, bucket: helpers.S3Bucket) -> dict[str, str]:

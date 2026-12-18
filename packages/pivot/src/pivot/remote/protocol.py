@@ -53,6 +53,22 @@ class RemoteStorage(Protocol):
         readonly: bool = False,
     ) -> list[TransferResult]: ...
 
+    async def read_batch(
+        self, hashes: list[str], concurrency: int = ...
+    ) -> tuple[list[TransferResult], dict[str, bytes]]:
+        """Read each cache object of ``hashes`` whole into memory, ``concurrency`` at once, each
+        checked against its hash, writing nothing to disk: every read's result, a failed one as
+        ``download_batch`` reports it, and the bytes of each read that succeeded, by hash."""
+        ...
+
+    async def object_sizes(
+        self, hashes: list[str], concurrency: int = ...
+    ) -> dict[str, int | None]:
+        """The size in bytes of each cache object of ``hashes``, None for one the remote lacks,
+        ``concurrency`` requests at once. A failed request raises ``RemoteError``
+        (``RemoteUnreachableError`` where no connection to the remote could be made)."""
+        ...
+
     async def put_run_cache_entry(self, stage_name: str, run_key: str, body: bytes) -> bool:
         """Create ``stage_name``'s row for ``run_key`` (``keys.run_cache_key``) holding ``body``,
         only where no row is: True when created, False when a row is already there."""

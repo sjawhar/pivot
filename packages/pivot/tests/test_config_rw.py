@@ -262,6 +262,26 @@ def test_a_config_file_that_gives_an_anchor_twice_warns_once_until_it_changes(
     assert _helper_anchor_warnings(caplog) == once * 2
 
 
+def test_an_anchor_given_twice_again_after_a_clean_read_is_named_again(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A read of the config file that names no anchor given again shows the one named before
+    gone, so the same text put back at its old modification time (a copy that keeps its times)
+    is named again."""
+    path = tmp_path / "config.yaml"
+    twice = b"a: &plain 1\nb: &plain 2\n"
+
+    with caplog.at_level(logging.WARNING, logger="pivot.config_files"):
+        for text in (twice, twice, b"a: &plain 1\nb: 2\n", twice):
+            path.write_bytes(text)
+            os.utime(path, ns=(1_000_000_000, 1_000_000_000))
+            config_files.load_yaml(path, as_dict=True)
+
+    warnings = _helper_anchor_warnings(caplog)
+    assert len(warnings) == 2, warnings
+    assert len(set(warnings)) == 1, warnings
+
+
 @pytest.mark.parametrize(
     ("name", "shown", "absent"),
     [

@@ -45,6 +45,7 @@ import re
 import shutil
 import socket
 import struct
+import tempfile
 import threading
 import time
 import uuid
@@ -381,11 +382,14 @@ def _rows_read(calls: list[_Call]) -> list[tuple[str, str]]:
 
 
 def _downloaded(calls: list[_Call]) -> list[str]:
-    """Each object a download asked the remote for, in call order."""
+    """Each object whose bytes a download, or a read into memory (``read_batch``), asked the
+    remote for, in call order."""
     hashes = list[str]()
     for call in calls:
         if call.method == "download_batch":
             hashes.extend(content_hash for content_hash, _ in call.arguments["items"])
+        elif call.method == "read_batch":
+            hashes.extend(call.arguments["hashes"])
         elif call.method == "download_file":
             hashes.append(call.arguments["cache_hash"])
     return hashes
@@ -1032,6 +1036,270 @@ def test_a_lookup_reads_a_directory_listing_the_cache_holds_from_the_cache(
     assert hit.objects == first.objects
     assert listings == {}
     assert _downloaded(calls) == []
+
+
+@pytest.mark.parametrize("foresee", [False, True], ids=["walk", "prediction"])
+def test_a_lookup_without_a_usable_temporary_directory_reads_its_listing_into_memory(
+    remote: _Remote,
+    clone_a: _Clone,
+    clone_b: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+    monkeypatch: pytest.MonkeyPatch,
+    foresee: bool,
+) -> None:
+    """Where no temporary directory can be made (``tempfile``'s directory is a file, as a full or
+    unusable TMPDIR leaves it), a lookup (``lookup_row``) of a row whose directory listing the
+    cache lacks still reads that listing from the remote: the row is a hit that names the listing
+    and its files, the listing is given as read from the remote, and the cache holds nothing."""
+    first = _ran(clone_a, output_queue, _TREE)
+    assert _push_row(remote, clone_a, first) == run_cache.RowPush("created", 3, "")
+    (output,) = first.entry["output_hashes"]
+    record = run_history.entry_to_output_hash(output)
+    assert record is not None
+    assert types.is_dir_hash(record)
+    outs = _info(clone_b, _TREE)["outs"]
+    not_a_directory = clone_b.root.parent / "unusable-tmpdir"
+    not_a_directory.write_text("")
+    monkeypatch.setattr(tempfile, "tempdir", str(not_a_directory))
+    listings = dict[str, listing.DirListing]()
+
+    found = asyncio.run(
+        run_cache.lookup_row(
+            remote, _STAGE, first.key, outs, clone_b.files, listings=listings, foresee=foresee
+        )
+    )
+
+    assert isinstance(found, run_cache.RowHit), found
+    assert found.objects == first.objects
+    assert listings == {record["hash"]: listing.read(None, record, clone_a.files)}
+    assert shared._cached(clone_b.root) == set()
+
+
+def _helper_miscounted(remote: _Remote, clone: _Clone, ran: _Ran, tmp_path: pathlib.Path) -> None:
+    """Put on ``remote`` each object of ``ran`` and its row, the row's first directory recorded
+    with one file more than its listing lists: both listings arrive, and the first fails its
+    row's count."""
+    _upload(remote, clone, ran.objects)
+    row = json.loads(ran.body)
+    first, *rest = row["output_hashes"]
+    miscounted = {**first, "nfiles": first["nfiles"] + 1}
+    _put_row(remote, ran.key, _json({**row, "output_hashes": [miscounted, *rest]}))
+
+
+def _helper_corrupted(remote: _Remote, clone: _Clone, ran: _Ran, tmp_path: pathlib.Path) -> None:
+    """Put on ``remote`` ``ran``'s row and each of its objects, the first directory's listing as
+    bytes that hash to another key: that listing's download fails, and the other's arrives."""
+    corrupt = ran.entry["output_hashes"][0]["hash"]
+    _upload(
+        remote, clone, [content_hash for content_hash in ran.objects if content_hash != corrupt]
+    )
+    tampered = tmp_path / "tampered"
+    tampered.write_bytes(b"tampered")
+    asyncio.run(remote.upload_file(tampered, corrupt))
+    _put_row(remote, ran.key, ran.body)
+
+
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        pytest.param(_helper_miscounted, id="listing-miscounted"),
+        pytest.param(_helper_corrupted, id="listing-corrupt"),
+    ],
+)
+def test_a_lookup_that_misses_gives_each_listing_the_fetch_brings_into_the_cache(
+    remote: _Remote,
+    clone_a: _Clone,
+    clone_b: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+    tmp_path: pathlib.Path,
+    spoil: Callable[[_Remote, _Clone, _Ran, pathlib.Path], None],
+) -> None:
+    """A row of two directory outputs misses once its listings are fetched: the first directory's
+    listing fails the row's file count, or its download fails its hash. A prediction's lookup
+    (``lookup_row`` with ``foresee``) misses as the run's read (``fetch_row``) does, and gives
+    each listing that read brings into the cache, so the prediction reads the cache as the run's
+    read leaves it."""
+    ran = _ran(clone_a, output_queue, _STAMPED_TWO_TREES)
+    spoil(remote, clone_a, ran, tmp_path)
+    outs = _info(clone_b, _STAMPED_TWO_TREES)["outs"]
+    listings = dict[str, listing.DirListing]()
+
+    looked_up = asyncio.run(
+        run_cache.lookup_row(
+            remote, _STAGE, ran.key, outs, clone_b.files, listings=listings, foresee=True
+        )
+    )
+    fetched, downloaded = asyncio.run(
+        run_cache.fetch_row(remote, _STAGE, ran.key, outs, clone_b.files)
+    )
+
+    assert isinstance(fetched, run_cache.RowMiss), fetched
+    assert looked_up == fetched
+    assert downloaded != [], "the run's read brought a listing into the cache"
+    assert listings == {
+        content_hash: listing.decode(cache.get_cache_path(clone_b.files, content_hash).read_bytes())
+        for content_hash in downloaded
+    }
+
+
+type _Seen = tuple[object, object, object]  # a stage's outcome, run key and reason
+
+
+def _predictions(
+    runner: click.testing.CliRunner, root: pathlib.Path
+) -> dict[str, dict[str, _Seen]]:
+    """What each prediction of `pivot repro --remote-run-cache` in the project at ``root`` gives
+    each stage, by surface."""
+    status_rows = json.loads(
+        _ok(runner.invoke(cli.cli, ["status", "--remote-run-cache", "--json"])).stdout
+    )["stages"]
+    dry_run_rows = json.loads(
+        _ok(runner.invoke(cli.cli, ["repro", "--dry-run", "--json", "--remote-run-cache"])).stdout
+    )["stages"]
+    explained = helpers.explained_stages(
+        _ok(runner.invoke(cli.cli, ["repro", "--explain", "--remote-run-cache"])).stderr
+    )
+    pipeline = discovery.discover_pipeline(root)
+    assert pipeline is not None
+    decisions = api.stage_decisions(pipeline, remote_run_cache=True)
+    return {
+        "status": {
+            row["name"]: (row["outcome"], row["run_key"], row["reason"]) for row in status_rows
+        },
+        "dry_run": {
+            name: (row["outcome"], row["run_key"], row["reason"])
+            for name, row in dry_run_rows.items()
+        },
+        "explain": {
+            name: (
+                helpers.EXPLAINED_OUTCOMES[block["Status"]],
+                block["Run key"] if "Run key" in block else None,
+                block["Reason"],
+            )
+            for name, block in explained.items()
+        },
+        "stage_decisions": {
+            row["stage"]: (row["outcome"], row["run_key"], row["reason"]) for row in decisions
+        },
+    }
+
+
+def test_every_prediction_reads_a_rows_listing_without_a_usable_temporary_directory(
+    remote: _Remote,
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The remote holds each stage's row and objects; p/tree's lock, its listing file, its
+    directory output, every cache object and the local rows are gone, so the run restores p/tree
+    from its row before p/pick, which reads p/tree's a.txt, is decided. Where no temporary
+    directory can be made for the predictions (``tempfile``'s directory is a file, as a full or
+    unusable TMPDIR leaves it), `pivot status`, `pivot repro --dry-run --json`, `pivot repro
+    --explain` and ``stage_decisions``, each with the remote run cache, still read p/tree's
+    listing from the remote, and give each stage the outcome, run key and reason that `pivot
+    repro --remote-run-cache` then gives it."""
+    not_a_directory = tmp_path / "unusable-tmpdir"
+    not_a_directory.write_text("")
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "pipeline.py").write_text(_KEYED_PIPELINE)
+        (root / "data" / "raw").mkdir(parents=True)
+        (root / "data" / "raw" / "in.txt").write_text("hello\n")
+        (root / ".pivot" / "config.yaml").write_text(
+            yaml.safe_dump({"remotes": {_REMOTE: remote.url}})
+        )
+        _ok(runner.invoke(cli.cli, ["repro", "--push"]))
+        (identity,) = shared._lock_data(root, "p/tree")["output_hashes"]
+        listing.output_listing_path(lock.get_stages_dir(root / ".pivot"), identity).unlink()
+        shared._stage_lock_path(root, "p/tree").unlink()
+        shutil.rmtree(root / "data" / "p" / "tree")
+        shutil.rmtree(root / ".pivot" / "cache" / "files")
+        shutil.rmtree(root / ".pivot" / "state.lmdb")
+        with monkeypatch.context() as unusable:
+            unusable.setattr(tempfile, "tempdir", str(not_a_directory))
+            predicted = _predictions(runner, root)
+        completed = helpers.completed_stages(
+            _ok(runner.invoke(cli.cli, ["repro", "--remote-run-cache", "--jsonl"])).stdout
+        )
+
+    ran = {
+        stage: (event["outcome"], event["run_key"], event["reason"])
+        for stage, event in completed.items()
+    }
+    assert (ran["p/tree"][0], ran["p/tree"][2]) == ("run_cache", "remote run cache"), ran
+    for surface, seen in predicted.items():
+        assert seen == ran, surface
+
+
+def _helper_listing_kept(remote: _Remote, content_hash: str, tmp_path: pathlib.Path) -> None:
+    """Leave the listing at ``content_hash`` on ``remote`` as pushed."""
+
+
+def _helper_listing_tampered(remote: _Remote, content_hash: str, tmp_path: pathlib.Path) -> None:
+    """Put at ``content_hash`` on ``remote`` bytes that hash to another key."""
+    tampered = tmp_path / "tampered"
+    tampered.write_bytes(b"tampered")
+    _lose_on_remote(remote, [content_hash])
+    asyncio.run(remote.upload_file(tampered, content_hash))
+
+
+def _helper_previews_nothing(pushed: run_cache.RowPush) -> None:
+    """A push that keeps, repairs or replaces a row is named by no dry run."""
+
+
+def _helper_previews_the_failure(pushed: run_cache.RowPush) -> run_cache.RowPush:
+    """A failed push is named by its dry run with the same detail, nothing sent."""
+    return pushed._replace(objects_sent=0)
+
+
+@pytest.mark.parametrize(
+    ("spoil", "outcome", "preview"),
+    [
+        pytest.param(_helper_listing_kept, "already", _helper_previews_nothing, id="listing"),
+        pytest.param(
+            _helper_listing_tampered, "failed", _helper_previews_the_failure, id="tampered"
+        ),
+    ],
+)
+def test_a_push_dry_run_without_a_usable_temporary_directory_reads_a_listing_into_memory(  # noqa: PLR0913 - the clones, the queue and the case
+    remote: _Remote,
+    clone_a: _Clone,
+    clone_b: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    spoil: Callable[[_Remote, str, pathlib.Path], None],
+    outcome: str,
+    preview: Callable[[run_cache.RowPush], run_cache.RowPush | None],
+) -> None:
+    """Clone A pushed the row of a directory output; clone B's run, at the same key, made other
+    bytes, so its cache lacks clone A's listing, which the remote holds as pushed or tampered.
+    Where no temporary directory can be made (``tempfile``'s directory is a file, as a full or
+    unusable TMPDIR leaves it), clone B's push dry run (``preview_stage``) still reads that
+    listing from the remote, and names what clone B's push (``push_stage``) then does: nothing
+    for a push that keeps clone A's row, the push's own failure for a tampered listing."""
+    first = _ran(clone_a, output_queue, _STAMPED_TREE)
+    assert _push_row(remote, clone_a, first) == run_cache.RowPush("created", 3, "")
+    (output,) = first.entry["output_hashes"]
+    second = _ran(clone_b, output_queue, _STAMPED_TREE)
+    assert output["hash"] not in shared._cached(clone_b.root)
+    spoil(remote, output["hash"], tmp_path)
+    row = run_cache.StageRow(second.key, second.entry, second.objects, "")
+    not_a_directory = tmp_path / "unusable-tmpdir"
+    not_a_directory.write_text("")
+
+    with monkeypatch.context() as unusable:
+        unusable.setattr(tempfile, "tempdir", str(not_a_directory))
+        previewed = asyncio.run(
+            run_cache.preview_stage(
+                remote, clone_b.files, _STAGE, row, jobs=_JOBS, unstored=dict[str, bytes]()
+            )
+        )
+    cached_after_preview = shared._cached(clone_b.root)
+    pushed = asyncio.run(run_cache.push_stage(remote, clone_b.files, _STAGE, row, jobs=_JOBS))
+
+    assert output["hash"] not in cached_after_preview, "the dry run writes no listing"
+    assert pushed.outcome == outcome, pushed
+    assert previewed == preview(pushed)
 
 
 def test_fetch_row_downloads_only_the_objects_its_checked_read_confirmed(

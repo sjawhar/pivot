@@ -11,6 +11,7 @@ each ``--dry-run`` and ``--explain`` of ``repro`` and ``run``, the leave-out dry
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -51,6 +52,12 @@ _COMMANDS: dict[str, tuple[str, ...]] = {
     "commit": ("commit",),
     "verify": ("verify",),
 }
+
+# The commands that take the run's start refusal at its state database, which this user cannot
+# write: the runs, their predictions and commit (status, verify and stage_decisions read it)
+_REFUSING_AT_THE_DATABASE = tuple(
+    surface for surface in _COMMANDS if surface not in ("status", "status_json", "verify")
+)
 
 _AS_ROOT = pytest.mark.skipif(os.geteuid() == 0, reason="root ignores permission bits")
 
@@ -119,6 +126,14 @@ def _unwritable_data_file(root: pathlib.Path) -> None:
 def _unwritable_lock_file(root: pathlib.Path) -> None:
     """`.pivot` holds the state database a run filled, but this user cannot write its lock file."""
     (root / ".pivot" / "state.lmdb" / "lock.mdb").chmod(0o444)
+
+
+def _lock_file_absent_in_unwritable_directory(root: pathlib.Path) -> None:
+    """`.pivot` holds the state database a run filled with no lock file beside it, in a
+    directory this user cannot write, where an open to write would make that file."""
+    lmdb_dir = root / ".pivot" / "state.lmdb"
+    (lmdb_dir / "lock.mdb").unlink()
+    lmdb_dir.chmod(0o555)
 
 
 def _errors(proc: subprocess.CompletedProcess[str]) -> list[str]:
@@ -206,18 +221,22 @@ def test_each_surface_refuses_with_the_run_s_line_where_the_run_refuses(
     [
         pytest.param(_unwritable_data_file, "data.mdb", id="data-file", marks=_AS_ROOT),
         pytest.param(_unwritable_lock_file, "lock.mdb", id="lock-file", marks=_AS_ROOT),
+        pytest.param(
+            _lock_file_absent_in_unwritable_directory, "", id="lock-file-absent", marks=_AS_ROOT
+        ),
     ],
 )
-def test_each_surface_refuses_with_the_run_s_line_where_this_user_cannot_write_the_database(
+def test_the_run_refuses_and_status_serves_where_this_user_cannot_write_the_database(
     tmp_path: pathlib.Path,
     seeds: agreement._Seeds,
     state: Callable[[pathlib.Path], None],
     file_name: str,
 ) -> None:
-    """The state database is there, but this user cannot write one of its files, so the run
-    refuses before any stage in one line naming that file, though test/a's params changed: every
-    command refuses in just that way, `pivot status --explain` too, `stage_decisions` and the RPC
-    name every stage cannot_run with it and no run key, and commit records no stage."""
+    """The state database is there, but this user cannot write one of its files, as in a
+    read-only replica. The run refuses at its start in one line naming that file, though
+    test/a's params changed, and so does each prediction of it and commit, which records no
+    stage. `pivot status` (text, JSON and `--explain`), `pivot verify`, `stage_decisions` and
+    the RPC read the database, refuse nothing, and name each stage's outcome alike."""
     root, _ = seeds.copy(tmp_path, "chain")
     agreement._params(root, {"test/a": {"value": "b"}})
     state(root)
@@ -228,21 +247,25 @@ def test_each_surface_refuses_with_the_run_s_line_where_this_user_cannot_write_t
         "Error: this user cannot open the state database to write: "
         + str(root / ".pivot" / "state.lmdb" / file_name)
     ), error
-    _assert_each_command_refuses(root, error)
-    explained = agreement._cli(root, "status", "--explain")
-    assert (explained.returncode, _errors(explained)) == (1, [error]), explained.stderr
-    refused = ("cannot_run", None, list[str](), error.removeprefix("Error: "))
-    rows = agreement._api_rows(root)
-    assert [row["stage"] for row in rows] == _STAGES, rows
-    assert [(row["outcome"], row["run_key"], row["waits_on"], row["reason"]) for row in rows] == [
-        refused
-    ] * len(_STAGES), rows
+    locks = agreement._lock_files(root)
+    for surface in _REFUSING_AT_THE_DATABASE:
+        proc = agreement._cli(root, *_COMMANDS[surface])
+        assert (proc.returncode, _errors(proc), _started(proc)) == (1, [error], []), (
+            surface,
+            proc.stdout + proc.stderr,
+        )
+    assert agreement._lock_files(root) == locks, "commit recorded a stage the run refuses"
+    for args in (("status",), ("status", "--explain"), ("verify",)):
+        proc = agreement._cli(root, *args)
+        assert error not in _errors(proc), (args, proc.stderr)
+    status = agreement._cli(root, "status", "--json")
+    assert (status.returncode, _errors(status)) == (0, []), status.stderr
+    shown = {row["name"]: row["outcome"] for row in json.loads(status.stdout)["stages"]}
+    decided = {row["stage"]: row["outcome"] for row in agreement._api_rows(root)}
     with agreement._loaded(root) as pipeline:
         rpc = anyio.run(agreement._rpc_rows, pipeline, _STAGES)
-    assert {
-        name: (row["outcome"], row["run_key"], row["waits_on"], row["reason"])
-        for name, row in rpc.items()
-    } == dict.fromkeys(_STAGES, refused), rpc
+    assert decided["test/a"] == "run", decided
+    assert shown == decided == {name: row["outcome"] for name, row in rpc.items()}, rpc
 
 
 @pytest.mark.parametrize(

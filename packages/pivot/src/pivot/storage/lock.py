@@ -87,6 +87,9 @@ _READS_KEY = "reads"
 of content hashes, sorted, each once, written only when the run read one. Every released pivot
 allows an unknown top-level key (``lock_data_error``), so it reads such a lock as it reads any
 other, and its own records stay where it looks for them."""
+_READ_CHECK = "read"
+"""The check a lock read makes, keying the one warning it can give about the lock it took
+(``StageLock._warn``)."""
 _RESTART_PROOF_SUFFIX = ".incremental"
 """The suffix of the file this pivot writes beside the lock of a stage that keeps an incremental
 output and commits with it (``restart_proof_path``). No released pivot writes one, so this file
@@ -1335,6 +1338,9 @@ class StageLock:
             with open(read_path) as f, gc_guard.pause_gc():
                 return yaml.load(f, Loader=yaml_config.Loader)
         except FileNotFoundError:
+            if warn:
+                # No lock: a problem named before is gone with it
+                read_warnings.forget(logger, read_path, _READ_CHECK)
             return None  # Normal case - lock doesn't exist yet
         except (UnicodeDecodeError, yaml.YAMLError) as e:
             if warn:
@@ -1417,16 +1423,22 @@ class StageLock:
         )
         if converted is not None:
             result["older_format"] = True
+        elif warn:
+            # A lock read in this pivot's format shows a problem named before gone
+            read_warnings.forget(logger, self._read_path, _READ_CHECK)
         return result
 
     def _warn(self, template: str, *args: object) -> None:
         """Warn ``template % args`` about the lock the last read took, once per process while
-        that file is unchanged on disk (``read_warnings.warn_once``)."""
+        that file is unchanged on disk (``read_warnings.warn_once``). One read finds one problem
+        (``_READ_CHECK``), and a read that finds none forgets it, so it is named again if it
+        comes back."""
         read_warnings.warn_once(
             logger,
             self._read_path,
             read_warnings.mtime_ns(self._read_path),
             display.percent_message(template, args),
+            check=_READ_CHECK,
         )
 
     def output_listing_path(self, identity: ArtifactIdentity) -> pathlib.Path:
@@ -1463,18 +1475,19 @@ class StageLock:
     def write_problem(self) -> OSError | None:
         """The error ``write`` meets before it writes anything, as reads tell, or None: a
         filesystem mounted read-only at the lock (``state_dir.on_read_only``), named by the lock;
-        the error making the lock's directory meets (``state_dir.make_problem``), named by the
-        first directory it makes; a directory there this user cannot write in and search, named
-        by the lock. A write's files are staged under random names, so ``write`` checks this
-        first, and a prediction of the write, which writes nothing, ends with the same error."""
+        the error making the lock's directory meets (``state_dir.made_dirs_problem``, as
+        ``cache.atomic_write_file``'s ``config.make_dirs`` meets it); a directory there this user
+        cannot write in and search, named by the lock. A write's files are staged under random
+        names, so ``write`` checks this first, and a prediction of the write, which writes
+        nothing, ends with the same error."""
         if state_dir_mod.on_read_only(self.path):
-            return OSError(errno.EROFS, os.strerror(errno.EROFS), str(self.path))
+            return state_dir_mod.os_error(errno.EROFS, self.path)
         directory = self.path.parent
-        problem = state_dir_mod.make_problem(directory)
+        problem = state_dir_mod.made_dirs_problem(directory)
         if problem is not None:
             return problem
         if os.path.isdir(directory) and not os.access(directory, os.W_OK | os.X_OK):
-            return OSError(errno.EACCES, os.strerror(errno.EACCES), str(self.path))
+            return state_dir_mod.os_error(errno.EACCES, self.path)
         return None
 
     def write(

@@ -1,13 +1,13 @@
 import logging
 import os
 import pathlib
-import signal
 import threading
-import time
+from typing import override
 
 import pytest
 
 from pivot import read_warnings
+from tests import helpers
 
 
 def _helper_warnings(caplog: pytest.LogCaptureFixture, name: str) -> list[str]:
@@ -100,6 +100,31 @@ def test_only_the_latest_state_of_a_file_is_remembered(
     assert _helper_warnings(caplog, logger.name) == ["record is stale"] * 3
 
 
+def test_a_new_state_of_a_file_drops_the_warnings_of_its_other_states(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Each warning carries its file's state, and a warning about another state drops every
+    one remembered for the earlier state, so edits that each change a message (an anchor moved
+    to another line) leave one state's messages in the memo: the first message, given again
+    after the file went back to its first state, is warned about again."""
+    logger = logging.getLogger("pivot.test_read_warnings.dropped")
+    path = tmp_path / "config.yaml"
+    caplog.set_level(logging.WARNING)
+
+    for stamp, message in (
+        (1, "anchor at line 2"),
+        (2, "anchor at line 3"),
+        (1, "anchor at line 2"),
+    ):
+        read_warnings.warn_once(logger, path, stamp, message)
+
+    assert _helper_warnings(caplog, logger.name) == [
+        "anchor at line 2",
+        "anchor at line 3",
+        "anchor at line 2",
+    ]
+
+
 def test_a_check_that_finds_another_problem_or_none_gives_the_first_again(
     tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -168,12 +193,46 @@ def _helper_hold_memo_lock(locked: threading.Event, release: threading.Event) ->
         release.wait(10)
 
 
+def _helper_hold_back(entered: threading.Event, release: threading.Event) -> None:
+    with read_warnings.held_back():
+        entered.set()
+        release.wait(10)
+
+
+class _HelperRecords(logging.Handler):
+    """A handler that keeps each record it is given."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+
+    @override
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+def _helper_given_in_child(path: pathlib.Path) -> int:
+    """In a fork child: how many records one ``warn_once`` about ``path`` gives."""
+    logger = logging.getLogger("pivot.test_read_warnings.fork_child")
+    logger.propagate = False
+    logger.setLevel(logging.WARNING)
+    handler = _HelperRecords()
+    logger.addHandler(handler)
+    read_warnings.warn_once(logger, path, 1, "record is stale")
+    read_warnings.forget(logger, path)
+    return len(handler.records)
+
+
+def _helper_child_exit_code(pid: int) -> int:
+    """The exit code of the fork child ``pid``, which fails the test if it runs past 15 s."""
+    return os.waitstatus_to_exitcode(helpers.wait_for_child(pid, 15.0, "the fork child hung"))
+
+
 # Run externally: a real fork may inherit a lock owned by another parent thread.
 def test_a_fork_child_can_warn_after_the_parent_held_the_memo_lock(
     tmp_path: pathlib.Path,
 ) -> None:
     """A forked child replaces the inherited memo lock and warns without hanging."""
-    logger = logging.getLogger("pivot.test_read_warnings.fork")
     locked, release = threading.Event(), threading.Event()
     holder = threading.Thread(target=_helper_hold_memo_lock, args=(locked, release))
     holder.start()
@@ -183,9 +242,7 @@ def test_a_fork_child_can_warn_after_the_parent_held_the_memo_lock(
         pid = os.fork()
         if pid == 0:
             try:
-                read_warnings.warn_once(logger, tmp_path / "record", 1, "record is stale")
-                read_warnings.forget(logger, tmp_path / "record")
-                os._exit(0)
+                os._exit(0 if _helper_given_in_child(tmp_path / "record") == 1 else 2)
             except BaseException:
                 os._exit(3)
     finally:
@@ -194,16 +251,44 @@ def test_a_fork_child_can_warn_after_the_parent_held_the_memo_lock(
 
     assert not holder.is_alive()
     assert pid > 0
-    deadline = time.monotonic() + 15.0
-    status = None
-    while time.monotonic() < deadline:
-        waited, raw = os.waitpid(pid, os.WNOHANG)
-        if waited == pid:
-            status = raw
-            break
-        time.sleep(0.02)
-    if status is None:
-        os.kill(pid, signal.SIGKILL)
-        os.waitpid(pid, 0)
-        pytest.fail("the fork child hung on the inherited memo lock")
-    assert os.waitstatus_to_exitcode(status) == 0
+    assert _helper_child_exit_code(pid) == 0
+
+
+# Run externally: a real fork.
+def test_a_fork_child_gives_the_warnings_another_thread_held_back(tmp_path: pathlib.Path) -> None:
+    """A ``held_back`` block open in another thread of the parent does not live on in a fork
+    child, where only the forking thread runs: the child gives the warning."""
+    entered, release = threading.Event(), threading.Event()
+    holder = threading.Thread(target=_helper_hold_back, args=(entered, release))
+    holder.start()
+    pid = -1
+    try:
+        assert entered.wait(10), "the holder did not enter held_back"
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os._exit(0 if _helper_given_in_child(tmp_path / "record") == 1 else 2)
+            except BaseException:
+                os._exit(3)
+    finally:
+        release.set()
+        holder.join(10)
+
+    assert not holder.is_alive()
+    assert pid > 0
+    assert _helper_child_exit_code(pid) == 0
+
+
+# Run externally: a real fork.
+def test_a_fork_child_keeps_the_forking_threads_own_hold(tmp_path: pathlib.Path) -> None:
+    """A child forked inside the forking thread's own ``held_back`` block is still inside it:
+    it gives no warning there."""
+    with read_warnings.held_back():
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os._exit(0 if _helper_given_in_child(tmp_path / "record") == 0 else 2)
+            except BaseException:
+                os._exit(3)
+
+    assert _helper_child_exit_code(pid) == 0

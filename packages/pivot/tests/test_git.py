@@ -316,8 +316,8 @@ def test_read_file_at_commit_names_the_commit_its_revision_resolved_to(
     git_repo: GitRepo, monkeypatch: MonkeyPatch
 ) -> None:
     """The file's contents at a revision come with the commit that revision named when it was
-    read: HEAD's commit, a short SHA's whole commit, the commit for a file it does not hold, and
-    nothing for a revision that names no commit."""
+    read: HEAD's commit, a short SHA's and a whole SHA's commit, the commit for a file it does not
+    hold, and nothing for a revision that names no commit. The batch read answers the same."""
     repo_path, commit = git_repo
     (repo_path / "file.txt").write_text("original content")
     first = commit("first")
@@ -327,8 +327,14 @@ def test_read_file_at_commit_names_the_commit_its_revision_resolved_to(
 
     assert git.read_file_at_commit("file.txt", "HEAD") == (b"modified content", second)
     assert git.read_file_at_commit("file.txt", first[:7]) == (b"original content", first)
+    assert git.read_file_at_commit("file.txt", first) == (b"original content", first)
     assert git.read_file_at_commit("absent.txt", "HEAD") == (None, second)
     assert git.read_file_at_commit("file.txt", "invalid-rev") == (None, None)
+    assert git.read_files_at_commit(["file.txt", "absent.txt"], first) == (
+        {"file.txt": b"original content"},
+        first,
+    )
+    assert git.read_files_at_commit(["file.txt"], "0" * 40) == ({}, None)
 
 
 # =============================================================================

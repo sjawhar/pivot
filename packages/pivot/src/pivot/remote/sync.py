@@ -4,7 +4,6 @@ import asyncio
 import logging
 import os
 import pathlib
-import tempfile
 from typing import TYPE_CHECKING, NamedTuple, NotRequired, TypedDict
 
 from pivot import config, exceptions, expansion, metrics, names, project, registry, types
@@ -1259,24 +1258,20 @@ async def _read_remote_listings_async(
     if not records:
         return listings, []
     words: Mapping[str, str] = {} if recorded_by is None else recorded_by
-    with tempfile.TemporaryDirectory() as scratch:
-        files_dir = pathlib.Path(scratch)
-        results = await remote.download_batch(
-            [(hash_, cache.get_cache_path(files_dir, hash_)) for hash_ in sorted(records)],
-            concurrency=jobs,
-        )
-        errors = [r["error"] for r in results if not r["success"] and "error" in r]
-        for hash_, record in records.items():
-            try:
-                listings[hash_] = listing.read(
-                    None,
-                    record,
-                    files_dir,
-                    recorded_by=words.get(hash_, listing.LOCK_OR_PVT_RECORDS),
-                )
-            except (exceptions.ListingMissingError, exceptions.CorruptListingError) as e:
-                errors.append(str(e))
-        return listings, errors
+    results, read = await remote.read_batch(sorted(records), concurrency=jobs)
+    errors = [r["error"] for r in results if not r["success"] and "error" in r]
+    for hash_, record in records.items():
+        if hash_ not in read:
+            continue
+        recorded_by_words = words.get(hash_, listing.LOCK_OR_PVT_RECORDS)
+        # Named as the cache object a pull downloads these bytes into, where it reads them
+        source = f"cache object {hash_}"
+        try:
+            checked = listing.check(read[hash_], record, source, recorded_by=recorded_by_words)
+            listings[hash_] = listing.parse(checked, record, source, recorded_by=recorded_by_words)
+        except exceptions.CorruptListingError as e:
+            errors.append(str(e))
+    return listings, errors
 
 
 def read_remote_listings(
@@ -1286,9 +1281,9 @@ def read_remote_listings(
     *,
     recorded_by: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, listing.DirListing], list[str]]:
-    """The directory listings at ``records`` (by hash), read from the remote into a temporary
-    directory, checked against their records, and dropped: nothing is written to the cache or
-    the remote index (a dry run's read). Returns those read, and why each other one was not. A
+    """The directory listings at ``records`` (by hash), read from the remote into memory,
+    checked against their records, and dropped: nothing is written to disk, the cache or the
+    remote index (a dry run's read). Returns those read, and why each other one was not. A
     hash, count or size refusal uses the words ``recorded_by`` holds at the directory's hash
     (``listing.RUN_CACHE_ROW_RECORDS`` for a row's). A hash it lacks, or no mapping, keeps
     ``listing.LOCK_OR_PVT_RECORDS``."""
@@ -1363,7 +1358,7 @@ def pull_dry_run(
 ) -> TransferSummary:
     """What ``pull`` would download, downloading nothing into the cache and leaving the remote
     index as it is: ``transferred`` counts the objects the cache lacks and the remote holds,
-    the files of a listing only the remote holds included (read into a temporary directory and
+    the files of a listing only the remote holds included (read into memory and
     dropped), and ``failed`` and ``errors`` the objects of ``targets`` the remote lacks too.
     Without targets, a referenced object the remote does not list is neither counted nor
     failed, as ``pull`` leaves it for checkout; ``listed`` is the remote's objects the cache

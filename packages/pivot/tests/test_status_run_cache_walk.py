@@ -19,6 +19,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
+import pathlib
 import re
 import shutil
 from typing import TYPE_CHECKING, Any
@@ -38,7 +40,6 @@ from tests.remote import test_remote_run_cache as restores
 from tests.remote import test_run_cache_rows as rows
 
 if TYPE_CHECKING:
-    import pathlib
     from collections.abc import Callable, Iterator, Mapping
 
     import click.testing
@@ -160,12 +161,9 @@ _IN_FILES = {"data/raw/in.txt": "hello\n"}
 
 @pytest.fixture
 def bucket(moto_services: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> helpers.S3Bucket:
-    """A fresh bucket on the in-process moto server, as the remote ``s3://<bucket>/cache``; this
-    process's environment reaches it, and so do the worker processes a run here starts."""
-    made = helpers.s3_bucket(moto_services["s3"])
-    for name, value in made.remote.env.items():
-        monkeypatch.setenv(name, value)
-    return made
+    """A fresh bucket on the in-process moto server (``helpers.reached_s3_bucket``), as the
+    remote ``s3://<bucket>/cache``."""
+    return helpers.reached_s3_bucket(moto_services["s3"], monkeypatch)
 
 
 def _ref(url: str) -> run_cache.RemoteRef:
@@ -952,7 +950,8 @@ def test_walk_a_file_of_a_remote_directory_gets_its_hash_from_the_remote_listing
     read_stages: tuple[str, ...],
     listing_count: int,
 ) -> None:
-    """A missing listing is verified outside the cache and removed, whether intact or corrupt.
+    """A missing listing is read from the remote into memory and verified there, whether intact
+    or corrupt: nothing of it reaches the cache or the disk.
 
     Only an intact listing supplies p/pick's dependency hash and permits its row lookup.
     """
@@ -988,16 +987,7 @@ def test_walk_a_file_of_a_remote_directory_gets_its_hash_from_the_remote_listing
     assert restores._rows_read(calls) == [(stage, pushed[stage]) for stage in read_stages]
     assert restores._downloaded(calls) == [record["hash"]]
     assert shared._cache_objects(root) == set()
-    ((downloaded_hash, temporary),) = [
-        item
-        for call in calls
-        if call.method == "download_batch"
-        for item in call.arguments["items"]
-    ]
-    assert downloaded_hash == record["hash"], "no member's file bytes may be downloaded"
-    assert not temporary.is_relative_to(root / ".pivot" / "cache"), temporary
-    assert not temporary.exists(), temporary
-    assert not temporary.parents[1].exists(), "lookup must remove its whole temporary directory"
+    assert "download_batch" not in restores._methods(calls), "the walk downloads no object"
 
 
 def test_pull_walks_the_run_cache_tiers_once(
@@ -1865,3 +1855,386 @@ def test_every_explanation_surface_names_a_remote_hit(
         result = _invoke(runner, *argv, "--remote-run-cache")
 
     check(result, _pushed_keys(bucket))
+
+
+# =============================================================================
+# What the run's downloads publish, foreseen against the run
+# =============================================================================
+
+# p/second reads p/first's output by the hash pin.txt holds
+_READ_BY_HASH_PIPELINE = """\
+import pivot
+from pivot import Pipeline, stage
+
+
+@stage
+def first(text: str) -> str:
+    return text.upper()
+
+
+@stage
+def second(first: str, pin: str) -> str:
+    return first + pivot.read_by_hash(pin.strip()).read_text()
+
+
+with Pipeline("p") as pipeline:
+    second(first(pipeline.input("in.txt", t=str)), pipeline.input("pin.txt", t=str))
+"""
+# p/second's output holds p/first's bytes, so both outputs are one object
+_SAME_OBJECT_PIPELINE = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def first(text: str) -> str:
+    return text.upper()
+
+
+@stage
+def second(first: str) -> str:
+    return first
+
+
+with Pipeline("p") as pipeline:
+    second(first(pipeline.input("in.txt", t=str)))
+"""
+# One stage whose output is a directory
+_DIRECTORY_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, loaders, stage
+
+
+@stage
+def plan(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
+
+
+with Pipeline("p") as pipeline:
+    plan(pipeline.input("plan.yaml", t=dict[str, int]))
+"""
+# A prediction's word for each stage beside the run's
+_RUN_STATUS = {"cached": "cached", "stale": "ran"}
+
+
+def _helper_predicted_and_ran(
+    runner: click.testing.CliRunner,
+) -> tuple[dict[str, tuple[str, object]], dict[str, tuple[object, object]]]:
+    """What `pivot status --remote-run-cache` says of each stage, in the run's words
+    (``_RUN_STATUS``), with its reason; then what `pivot repro --remote-run-cache` does to it,
+    with its reason."""
+    predicted = {
+        row["name"]: (_RUN_STATUS[row["status"]], row["reason"]) for row in _walk_rows(runner)
+    }
+    completed = helpers.completed_stages(
+        _invoke(runner, "repro", "--remote-run-cache", "--jsonl").stdout
+    )
+    ran = {stage: (event["status"], event["reason"]) for stage, event in completed.items()}
+    return predicted, ran
+
+
+def _helper_lose_first(root: pathlib.Path) -> None:
+    """Remove p/first's lock and output, every cache object and the local rows: the run reads
+    p/first's row from the remote, whose download brings p/first's object back into the cache."""
+    shared._stage_lock_path(root, "p/first").unlink()
+    (root / "data" / "p" / "first.txt").unlink()
+    shutil.rmtree(root / ".pivot" / "cache" / "files")
+    shutil.rmtree(root / ".pivot" / "state.lmdb")
+
+
+def test_a_later_stage_reads_by_hash_the_object_an_earlier_row_download_brings(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    bucket: helpers.S3Bucket,
+) -> None:
+    """p/second's lock matches, and records that its run read p/first's object by hash; the
+    cache has lost that object and p/first has no lock. The run reads p/first's row from the
+    remote, whose download brings the object back before p/second is decided, so p/second skips:
+    a prediction says so too, rather than naming the object unavailable."""
+    url = bucket.remote.url
+    pin = {"data/raw/pin.txt": ""}
+    with _clone(runner, tmp_path, url, _READ_BY_HASH_PIPELINE, {**_IN_FILES, **pin}) as root:
+        _invoke(runner, "repro", "p/first")
+        (first_object,) = shared._output_hashes(root, "p/first")
+        (root / "data" / "raw" / "pin.txt").write_text(first_object + "\n")
+        _invoke(runner, "repro")
+        _invoke(runner, "push", "--remote-run-cache")
+        second_lock = shared._lock_data(root, "p/second")
+        assert "reads" in second_lock
+        assert second_lock["reads"] == [first_object]
+        _helper_lose_first(root)
+        predicted, ran = _helper_predicted_and_ran(runner)
+
+    assert ran == {"p/first": ("cached", _REMOTE_REASON), "p/second": ("cached", "unchanged")}
+    assert predicted == ran
+
+
+def test_a_later_stage_restores_from_its_lock_the_object_an_earlier_row_download_brings(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    bucket: helpers.S3Bucket,
+) -> None:
+    """p/second's lock matches, its output is gone and the cache has lost its object, which is
+    p/first's too; p/first has no lock. The run reads p/first's row from the remote, whose
+    download brings the object back, so the run restores p/second from its lock: a prediction
+    says so too, rather than naming p/second's output missing from the cache."""
+    url = bucket.remote.url
+    with _clone(runner, tmp_path, url, _SAME_OBJECT_PIPELINE) as root:
+        _invoke(runner, "repro", "--push")
+        assert shared._output_hashes(root, "p/first") == shared._output_hashes(root, "p/second")
+        (root / "data" / "p" / "second.txt").unlink()
+        _helper_lose_first(root)
+        predicted, ran = _helper_predicted_and_ran(runner)
+
+    assert ran == {
+        "p/first": ("cached", _REMOTE_REASON),
+        "p/second": ("cached", "restore outputs from cache"),
+    }
+    assert predicted == ran
+
+
+def _helper_symlink_checkout(root: pathlib.Path, url: str) -> None:
+    """Give the clone at ``root`` the symlink checkout mode alone, beside its remote ``url``."""
+    (root / ".pivot" / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "remotes": {_REMOTE: url},
+                "remote": {"retries": 0},
+                "cache": {"checkout_mode": ["symlink"]},
+            }
+        )
+    )
+
+
+def _helper_restored_file_by_file(root: pathlib.Path, members: listing.DirListing) -> None:
+    """Make p/plan's output what a file-by-file symlink checkout of ``members`` leaves: a
+    directory whose each file is a link to its object in the cache."""
+    output = root / "data" / "p" / "plan"
+    if output.is_symlink():
+        output.unlink()
+    else:
+        shutil.rmtree(output)
+    output.mkdir()
+    objects = pathlib.Path(os.path.realpath(root / ".pivot" / "cache" / "files"))
+    for entry in members["files"]:
+        (output / entry["relpath"]).symlink_to(cache.get_cache_path(objects, entry["hash"]))
+
+
+@pytest.mark.parametrize("listing_kept", [False, True], ids=["listing-lost", "listing-kept"])
+def test_a_prediction_hashes_a_directory_output_as_the_run_finds_it_after_its_download(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    bucket: helpers.S3Bucket,
+    listing_kept: bool,
+) -> None:
+    """Under a symlink checkout, p/plan's output was restored file by file, each file a link to
+    its object; the cache has since lost those objects (its listing too, or not), an empty
+    directory was added by hand, and p/plan has no lock and no local row. The run reads the
+    remote's row, whose download brings the objects back: its check of the output then finds the
+    row's files plus a directory the row's listing does not record, so it runs the stage. A
+    prediction hashes the output as that download leaves it, each link counting as its object's
+    file, and says the stage runs too."""
+    url = bucket.remote.url
+    with _clone(runner, tmp_path, url, _DIRECTORY_PIPELINE, _TREE_FILES) as root:
+        _helper_symlink_checkout(root, url)
+        _invoke(runner, "repro", "--push")
+        (record,) = shared._lock_data(root, "p/plan")["output_hashes"].values()
+        assert types.is_dir_hash(record)
+        files = root / ".pivot" / "cache" / "files"
+        listing_object = cache.get_cache_path(files, record["hash"])
+        listing_bytes = listing_object.read_bytes()
+        _helper_restored_file_by_file(root, listing.read(None, record, files))
+        (root / "data" / "p" / "plan" / "added").mkdir()
+        shutil.rmtree(files)
+        if listing_kept:
+            listing_object.parent.mkdir(parents=True)
+            listing_object.write_bytes(listing_bytes)
+        shared._stage_lock_path(root, "p/plan").unlink()
+        shutil.rmtree(root / ".pivot" / "state.lmdb")
+        predicted, ran = _helper_predicted_and_ran(runner)
+
+    assert ran == {"p/plan": ("ran", "No previous run")}
+    assert predicted == ran
+
+
+# p/plan's one file holds p/first's bytes, so p/first's row names that file's object as its
+# own output, with no listing to record its size
+_FILE_IN_DIRECTORY_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, stage
+
+
+@stage
+def first(text: str) -> str:
+    return text
+
+
+@stage
+def plan(first: str) -> Annotated[dict[str, str], directory]:
+    return {"a.txt": first}
+
+
+with Pipeline("p") as pipeline:
+    plan(first(pipeline.input("in.txt", t=str)))
+"""
+
+
+def test_a_prediction_sizes_a_published_file_object_from_the_listing_its_check_reads(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    bucket: helpers.S3Bucket,
+) -> None:
+    """Under a symlink checkout, p/plan's output was restored file by file, its one file a link
+    to an object the cache has since lost; that object is p/first's output too, and p/first has
+    no lock. The run reads p/first's row from the remote, whose download brings the object back,
+    so p/plan's matching lock finds its output whole and skips it. The row records no size for a
+    file output; a prediction takes the size from p/plan's listing, which its check reads, hashes
+    the link as that object's file, and skips p/plan too."""
+    url = bucket.remote.url
+    with _clone(runner, tmp_path, url, _FILE_IN_DIRECTORY_PIPELINE) as root:
+        _helper_symlink_checkout(root, url)
+        _invoke(runner, "repro", "--push")
+        (record,) = shared._lock_data(root, "p/plan")["output_hashes"].values()
+        assert types.is_dir_hash(record)
+        files = root / ".pivot" / "cache" / "files"
+        members = listing.read(None, record, files)
+        assert [entry["hash"] for entry in members["files"]] == sorted(
+            shared._output_hashes(root, "p/first")
+        )
+        _helper_restored_file_by_file(root, members)
+        _helper_lose_first(root)
+        predicted, ran = _helper_predicted_and_ran(runner)
+
+    assert ran == {"p/first": ("cached", _REMOTE_REASON), "p/plan": ("cached", "unchanged")}
+    assert predicted == ran
+
+
+# p/left and p/right write the same directory, so one listing records both outputs
+_TWIN_DIRECTORIES_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, loaders, stage
+
+
+@stage
+def left(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
+
+
+@stage
+def right(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
+
+
+with Pipeline("p") as pipeline:
+    source = pipeline.input("plan.yaml", t=dict[str, int])
+    left(source)
+    right(source)
+"""
+
+
+def test_a_row_that_misses_on_its_listing_leaves_that_listing_for_a_later_stage(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    bucket: helpers.S3Bucket,
+) -> None:
+    """p/left and p/right write one directory, whose listing the cache has lost (its files stay);
+    one worker settles one stage at a time, p/left first. p/left has no lock and no local row,
+    and the remote's row records its directory with a wrong file count: the run's read of that
+    row downloads the listing into the cache, then misses on the count, so p/left runs. p/right's
+    lock matches, its output is gone and its committed listing too: its check reads the listing
+    from the cache, where p/left's read left it, so the run restores p/right. A prediction counts
+    the listing that read downloaded though its check failed, and restores p/right too."""
+    url = bucket.remote.url
+    with _clone(runner, tmp_path, url, _TWIN_DIRECTORIES_PIPELINE, _TREE_FILES) as root:
+        (root / ".pivot" / "config.yaml").write_text(
+            yaml.safe_dump(
+                {"remotes": {_REMOTE: url}, "remote": {"retries": 0}, "core": {"max_workers": 1}}
+            )
+        )
+        pushed = _invoke(runner, "repro", "--push", "--jsonl")
+        run_key = helpers.run_keys(pushed.stdout)["p/left"]
+        ((identity, record),) = shared._lock_data(root, "p/right")["output_hashes"].items()
+        assert types.is_dir_hash(record)
+        assert list(shared._lock_data(root, "p/left")["output_hashes"].values()) == [record]
+        row_key = _row_key("p/left", run_key)
+        entry = json.loads(bucket.client.get_object(Bucket=bucket.name, Key=row_key)["Body"].read())
+        (output,) = entry["output_hashes"]
+        bucket.client.put_object(
+            Bucket=bucket.name,
+            Key=row_key,
+            Body=restores._json(
+                {**entry, "output_hashes": [{**output, "nfiles": record["nfiles"] + 1}]}
+            ),
+        )
+        listing_object = cache.get_cache_path(root / ".pivot" / "cache" / "files", record["hash"])
+        listing_object.chmod(0o644)
+        listing_object.unlink()
+        right_lock = lock.StageLock("p/right", lock.get_stages_dir(root / ".pivot"))
+        right_lock.output_listing_path(identity).unlink()
+        shared._stage_lock_path(root, "p/left").unlink()
+        shutil.rmtree(root / ".pivot" / "state.lmdb")
+        for stage in ("left", "right"):
+            shutil.rmtree(root / "data" / "p" / stage)
+        predicted, ran = _helper_predicted_and_ran(runner)
+
+    assert ran["p/right"] == ("cached", "restore outputs from cache")
+    assert ran["p/left"][0] == "ran"
+    assert predicted == ran
+
+
+# p/use reads p/first's output and the directory tree, whose one file holds p/first's bytes
+_LINKED_INPUT_PIPELINE = """\
+import pathlib
+
+from pivot import Pipeline, stage
+
+
+@stage
+def first(text: str) -> str:
+    return text
+
+
+@stage
+def use(first: str, tree: pathlib.Path) -> str:
+    return first + "".join(sorted(path.name for path in tree.iterdir()))
+
+
+with Pipeline("p") as pipeline:
+    use(first(pipeline.input("in.txt", t=str)), pipeline.input("tree", t=pathlib.Path))
+"""
+
+
+def test_a_prediction_sizes_a_published_object_a_dependency_links_from_the_remote(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    bucket: helpers.S3Bucket,
+) -> None:
+    """The input directory tree's one file is a link to its object in the cache, as a symlink
+    checkout leaves it, and that object is p/first's output too; the cache has lost it and
+    p/first has no lock. The run reads p/first's row from the remote, whose download brings the
+    object back, so p/use hashes tree with that file, its lock matches, and it skips. No listing
+    records the object's size: a prediction reads it from the remote, hashes the link as the
+    object's file, and skips p/use too."""
+    url = bucket.remote.url
+    files = {**_IN_FILES, "data/raw/tree/m.txt": _IN_FILES["data/raw/in.txt"]}
+    with _clone(runner, tmp_path, url, _LINKED_INPUT_PIPELINE, files) as root:
+        _invoke(runner, "repro", "--push")
+        (first_object,) = shared._output_hashes(root, "p/first")
+        member = root / "data" / "raw" / "tree" / "m.txt"
+        member.unlink()
+        objects = pathlib.Path(os.path.realpath(root / ".pivot" / "cache" / "files"))
+        member.symlink_to(cache.get_cache_path(objects, first_object))
+        assert _status_rows(runner)[1]["status"] == "cached", "the link is the object's file"
+        _helper_lose_first(root)
+        predicted, ran = _helper_predicted_and_ran(runner)
+
+    assert ran == {"p/first": ("cached", _REMOTE_REASON), "p/use": ("cached", "unchanged")}
+    assert predicted == ran

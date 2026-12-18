@@ -38,12 +38,14 @@ import pathlib
 import re
 import shlex
 import shutil
+import signal
 import socket
 import stat
 import subprocess
 import sys
 import textwrap
 import threading
+import time
 import typing
 import uuid
 from typing import TYPE_CHECKING, Any, NoReturn, Self, override
@@ -366,18 +368,23 @@ def edited_producer(runner: click.testing.CliRunner, root: pathlib.Path) -> None
     made.write_text("HAND EDITED")
 
 
-def unreadable_object(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> str:
-    """Take this user's read of the cache object of p/make's locked output in
-    ``edited_producer``'s project at ``root``, which every checkout mode opens to restore it.
-    The path the restore's error names."""
-    del monkeypatch
+def locked_object(root: pathlib.Path) -> pathlib.Path:
+    """The cache object of p/make's locked output in ``edited_producer``'s project at ``root``."""
     cache_dir = root / ".pivot" / "cache" / "files"
     lock_data = lock.StageLock("p/make", lock.get_stages_dir(root / ".pivot")).read(
         cache_dir=cache_dir
     )
     assert lock_data is not None, "p/make is committed"
     (locked,) = lock_data["output_hashes"].values()
-    held = cache.get_cache_path(cache_dir, locked["hash"])
+    return cache.get_cache_path(cache_dir, locked["hash"])
+
+
+def unreadable_object(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Take this user's read of the cache object of p/make's locked output in
+    ``edited_producer``'s project at ``root`` (``locked_object``), which every checkout mode
+    opens to restore it. The path the restore's error names."""
+    del monkeypatch
+    held = locked_object(root)
     held.chmod(0)
     return str(held)
 
@@ -436,6 +443,18 @@ EXPLAINED_OUTCOMES = {
     "WILL FAIL": "cannot_run",
     "WAITS": "waits",
     "NOT YET EXPANDED": "waits",
+}
+
+# The word of each outcome on a stage's line of a dry run's text (``_run_common.output_dry_run``),
+# as its label in an explanation's text follows the outcome too; a mapped stage's row reads by its
+# kind instead (``cli.status.DRY_RUN_SHOWN``)
+DRY_RUN_WORDS = {
+    "skip": "would skip",
+    "restore": "would restore",
+    "run_cache": "would restore",
+    "run": "would run",
+    "cannot_run": "would fail",
+    "waits": "would wait",
 }
 
 
@@ -578,6 +597,16 @@ def s3_bucket(endpoint: str) -> S3Bucket:
         "AWS_DEFAULT_REGION": "us-east-1",
     }
     return S3Bucket(Remote(f"s3://{name}/cache", env), client, name)
+
+
+def reached_s3_bucket(endpoint: str, monkeypatch: pytest.MonkeyPatch) -> S3Bucket:
+    """A fresh bucket on the moto server at ``endpoint`` (``s3_bucket``), whose environment this
+    process takes for the test: a backend opened here reaches it, and so does each worker
+    process a run here starts."""
+    made = s3_bucket(endpoint)
+    for name, value in made.remote.env.items():
+        monkeypatch.setenv(name, value)
+    return made
 
 
 def ok(proc: subprocess.CompletedProcess[str]) -> str:
@@ -2029,3 +2058,24 @@ def workspace_store(root: pathlib.Path, bindings: dict[str, str]) -> store.Works
         input_bindings=bindings,
         cache_dir=root / ".pivot" / "cache" / "files",
     )
+
+
+def wait_for_child(pid: int, timeout: float, hung: str) -> int:
+    """The wait status of the fork child ``pid``, waited for at most ``timeout`` seconds. A child
+    still running then fails the test with ``hung``; on any way out it is killed and reaped, so
+    no child outlives the test."""
+    reaped = False
+    try:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            waited, status = os.waitpid(pid, os.WNOHANG)
+            if waited == pid:
+                reaped = True
+                return status
+            time.sleep(0.01)
+        pytest.fail(hung)
+    finally:
+        if not reaped:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)

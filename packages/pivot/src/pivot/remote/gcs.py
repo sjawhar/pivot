@@ -172,6 +172,13 @@ async def _stream_download_to_fd(stream: StreamResponse, fd: int) -> str:
     )
 
 
+async def _stream_download_to_memory(stream: StreamResponse) -> tuple[bytes, str]:
+    """Read a GCS download into memory; return its bytes and their xxh64 integrity digest."""
+    return await keys.stream_to_memory(
+        lambda: asyncio.wait_for(stream.read(STREAM_CHUNK_SIZE), timeout=STREAM_READ_TIMEOUT)
+    )
+
+
 class GCSRemote:
     """Async Google Cloud Storage remote backend.
 
@@ -293,23 +300,49 @@ class GCSRemote:
             logger.debug("Retrying GCS request (attempt %d) in %.2fs", attempt + 1, delay)
             await asyncio.sleep(delay)
 
-    async def _exists(self, client: Storage, hash_: str) -> bool:
-        key = keys.hash_to_key(self._prefix, hash_)
+    async def _metadata(self, client: Storage, key: str) -> object | None:
+        """The metadata of the object at ``key``, as any JSON, None on a 404; a failed request
+        raises ``_remote_error``'s error."""
         try:
-            await self._with_retries(
-                lambda: client.download_metadata(
-                    self._bucket,
-                    key,
-                    timeout=self._timeout,  # pyright: ignore[reportArgumentType] - gcloud-aio passes an aiohttp.ClientTimeout through
-                )
+            # The parsed answer can be any JSON, whatever the client library's type says
+            return cast(
+                "object",
+                await self._with_retries(
+                    lambda: client.download_metadata(
+                        self._bucket,
+                        key,
+                        timeout=self._timeout,  # pyright: ignore[reportArgumentType] - gcloud-aio passes an aiohttp.ClientTimeout through
+                    )
+                ),
             )
         except aiohttp.ClientResponseError as e:
             if e.status == 404:
-                return False
+                return None
             raise _remote_error(e, "read", self._location(key)) from None
         except (aiohttp.ClientError, TimeoutError) as e:
             raise _remote_error(e, "read", self._location(key)) from None
-        return True
+
+    async def _exists(self, client: Storage, hash_: str) -> bool:
+        return await self._metadata(client, keys.hash_to_key(self._prefix, hash_)) is not None
+
+    async def _size(self, client: Storage, hash_: str) -> int | None:
+        """The size of the cache object ``hash_`` from its metadata (``_metadata``), None on a
+        404; metadata that names no size raises ``RemoteConnectionError``."""
+        key = keys.hash_to_key(self._prefix, hash_)
+        metadata = await self._metadata(client, key)
+        if metadata is None:
+            return None
+        location = self._location(key)
+        if not isinstance(metadata, dict):
+            raise exceptions.RemoteConnectionError(
+                f"GCS read error for {location}: its metadata is not an object resource"
+            )
+        size = str(cast("dict[str, object]", metadata).get("size"))
+        if not size.isdigit():
+            raise exceptions.RemoteConnectionError(
+                f"GCS read error for {location}: its metadata holds no size"
+            )
+        return int(size)
 
     async def _iter_keys(self, client: Storage, prefix: str) -> AsyncGenerator[str]:
         """Every object name under ``prefix``, one listing page at a time."""
@@ -389,13 +422,28 @@ class GCSRemote:
         except (aiohttp.ClientError, TimeoutError) as e:
             raise _remote_error(e, "write", self._location(key)) from None
 
+    async def _read_object[T](self, key: str, attempt: Callable[[], Awaitable[T]]) -> T:
+        """What ``attempt``, one request for the cache object ``key`` and its body, returns, retried
+        as ``_with_retries`` retries it: a 404 raises ``RemoteError`` naming the object as not
+        found, any other failure ``_remote_error``'s error."""
+        try:
+            return await self._with_retries(attempt)
+        except aiohttp.ClientResponseError as e:
+            if e.status == 404:
+                raise exceptions.RemoteError(
+                    f"Remote cache file not found: {self._location(key)}"
+                ) from None
+            raise _remote_error(e, "read", self._location(key)) from None
+        except (aiohttp.ClientError, TimeoutError) as e:
+            raise _remote_error(e, "read", self._location(key)) from None
+
     async def _download_verified(
         self, client: Storage, key: str, dest: Path, expected_hash: str
     ) -> None:
         """Stream ``key`` into the existing file ``dest`` and check its xxh64 digest.
 
-        The request and its body are one attempt, so a body that breaks off or stalls is retried
-        like a failed request, rewriting ``dest`` from its start.
+        The request and its body are one attempt (``_read_object``), so a body that breaks off or
+        stalls is retried like a failed request, rewriting ``dest`` from its start.
         """
 
         async def attempt() -> str:
@@ -412,17 +460,26 @@ class GCSRemote:
                     with contextlib.suppress(OSError):
                         os.close(fd)
 
-        try:
-            actual_hash = await self._with_retries(attempt)
-        except aiohttp.ClientResponseError as e:
-            if e.status == 404:
-                raise exceptions.RemoteError(
-                    f"Remote cache file not found: {self._location(key)}"
-                ) from None
-            raise _remote_error(e, "read", self._location(key)) from None
-        except (aiohttp.ClientError, TimeoutError) as e:
-            raise _remote_error(e, "read", self._location(key)) from None
+        actual_hash = await self._read_object(key, attempt)
         keys.check_digest(expected_hash, actual_hash, self._location(key))
+
+    async def _read_verified(self, client: Storage, hash_: str) -> bytes:
+        """The bytes of the cache object ``hash_``, read into memory, once their xxh64 digest is
+        ``hash_``; its request and body one attempt, and failures, as ``_download_verified``'s."""
+        key = keys.hash_to_key(self._prefix, hash_)
+
+        async def attempt() -> tuple[bytes, str]:
+            stream = await client.download_stream(
+                self._bucket,
+                key,
+                timeout=self._timeout,  # pyright: ignore[reportArgumentType] - gcloud-aio passes an aiohttp.ClientTimeout through
+            )
+            async with stream:
+                return await _stream_download_to_memory(stream)
+
+        data, actual_hash = await self._read_object(key, attempt)
+        keys.check_digest(hash_, actual_hash, self._location(key))
+        return data
 
     async def exists(self, cache_hash: str) -> bool:
         """Check if hash exists on remote via an object metadata request."""
@@ -535,6 +592,34 @@ class GCSRemote:
             open_client=self._client,
             transfer_one=download_one,
             metric="gcs.download_batch",
+        )
+
+    async def read_batch(
+        self, hashes: list[str], concurrency: int = batch.DEFAULT_CONCURRENCY
+    ) -> tuple[list[TransferResult], dict[str, bytes]]:
+        """Read cache objects whole into memory in parallel, each checked against its hash. A
+        failed read is reported in its result, never raised, except that missing or unusable
+        credentials raise one RemoteConnectionError before any read starts."""
+        return await batch.read_batch(
+            hashes,
+            concurrency,
+            open_client=self._client,
+            read_one=self._read_verified,
+            metric="gcs.read_batch",
+        )
+
+    async def object_sizes(
+        self, hashes: list[str], concurrency: int = batch.DEFAULT_CONCURRENCY
+    ) -> dict[str, int | None]:
+        """The size of each cache object of ``hashes``, from one metadata request each, None for
+        one the bucket lacks (``batch.object_sizes``)."""
+        return await batch.object_sizes(
+            hashes,
+            concurrency,
+            open_client=self._client,
+            size_one=self._size,
+            label="GCS",
+            metric="gcs.object_sizes",
         )
 
     async def _write_row(self, stage_name: str, run_key: str, body: bytes, generation: str) -> bool:

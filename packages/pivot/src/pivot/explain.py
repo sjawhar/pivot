@@ -392,6 +392,7 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
     restored: RestoredTracked | None,
     file_hash_entries: list[FileHashEntry] | None,
     hashed_dirs: dict[str, listing.HashedDirectory] | None,
+    published: cache.Published | None,
 ) -> DependencyHashes:
     """The hash of each of a stage's dependencies, as a stage's decision takes them
     (``decision_inputs.Observer``), in the run and in the prediction walk: ``known``'s for a
@@ -405,7 +406,9 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
     is one of them or lies inside one takes its ``.pvt``'s hash, whatever stands in its place
     on disk (``RestoredTracked.at``).
     ``file_hash_entries``, when given, receives the file-hash entry of every file read, and
-    ``hashed_dirs`` each directory hashed from the disk, by hash, with its listing."""
+    ``hashed_dirs`` each directory hashed from the disk, by hash, with its listing. A
+    prediction's ``published`` hashes the disk as the run's downloads leave it
+    (``stage_files.hash_dependencies``)."""
     pending_deps = {name: ref for name, ref in deps.items() if ref.identity not in known}
     restoring = (
         set[str]()
@@ -426,6 +429,7 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
         store,
         state_db,
         hashed_dirs=hashed_dirs,
+        published=published,
     )
     missing_deps += [types.identity_key(pending_deps[name].identity) for name in restoring]
     if file_hash_entries is not None:

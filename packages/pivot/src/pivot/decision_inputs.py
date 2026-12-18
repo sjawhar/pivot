@@ -277,22 +277,20 @@ def try_skip_via_run_cache(  # noqa: PLR0913 - the row's restore beside how far 
     state_dir: pathlib.Path | None = None,
     claims: ownership.StageClaims | None = None,
     restore: bool = True,
-    foresee: bool = False,
-    downloads: Mapping[str, listing.DirListing] | None = None,
+    published: cache.Published | None = None,
     foreseen: cache.ForeseenRestores | None = None,
     stop: threading.Event | None = None,
 ) -> RunCacheSkipResult | None:
     """Restore all cached outputs from the run-cache row ``entry``: the local one
     (``run_cache_row``) or one read from the remote (``executor.settle``), with ``state_dir``
     the restore's (``stage_files.restore_outputs_to_hashes``). With ``restore`` False, only check
-    that every output can be restored, writing nothing to the workspace or cache, and with
-    ``foresee`` raise what the restore meets before it writes, as reads tell, with what the
-    prediction's earlier restores leave (``foreseen``). ``downloads``, given for a foreseen
-    restore of a remote row, whose objects (each it read by hash among them) the run downloads
-    before it restores, counts an output or a read object held where that download leaves it in
-    the cache (``cache.held_after_download``), and supplies each directory listing the cache
-    lacks (``stage_files.restore_outputs_to_hashes``). Once ``stop`` is set, a wait for an
-    output's restore lock ends with ``exceptions.RunStopped``.
+    that every output can be restored, writing nothing to the workspace or cache, and with a
+    prediction's ``foreseen`` (what its earlier restores leave) raise what the restore meets
+    before it writes, as reads tell. A prediction's ``published`` is what the run's downloads
+    publish into the cache before it restores (``cache.Published``): the read objects' check and
+    the restore read the cache as they leave it (``reads.unavailable``,
+    ``stage_files.restore_outputs_to_hashes``). Once ``stop`` is set, a wait for an output's
+    restore lock ends with ``exceptions.RunStopped``.
 
     No lock records the entry's outputs until one is written (never, under ``--no-commit``), so
     each restore records the ``*.pvt`` members it writes as the stage's (``claims``) first. An
@@ -301,15 +299,7 @@ def try_skip_via_run_cache(  # noqa: PLR0913 - the row's restore beside how far 
     cannot read again.
     """
     entry_reads = entry["reads"] if "reads" in entry else []
-    checked_reads = entry_reads
-    if downloads is not None and store.cache_dir is not None:
-        cache_dir = store.cache_dir
-        checked_reads = [
-            content_hash
-            for content_hash in entry_reads
-            if not cache.held_after_download(cache_dir, content_hash)
-        ]
-    if checked_reads and reads.unavailable(checked_reads, store.cache_dir) is not None:
+    if entry_reads and reads.unavailable(entry_reads, store.cache_dir, published) is not None:
         return None
     output_hashes = row_output_hashes(entry, stage_outs)
     if output_hashes is None:
@@ -322,12 +312,11 @@ def try_skip_via_run_cache(  # noqa: PLR0913 - the row's restore beside how far 
         state_db,
         state_dir=state_dir,
         restore=restore,
-        foresee=foresee,
         report_changes=True,
         file_hash_entries=restored_entries,
         claims=claims,
         recorded_by=listing.RUN_CACHE_ROW_RECORDS,
-        downloads=downloads,
+        published=published,
         foreseen=foreseen,
         stop=stop,
     )
@@ -421,6 +410,7 @@ class Observer:
         remote: RemoteRead | None = None,
         claims: ownership.StageClaims | None = None,
         hashed_dirs: dict[str, listing.HashedDirectory] | None = None,
+        published: cache.Published | None = None,
     ) -> None:
         self.store: store_mod.WorkspaceStore = store
         self.state_db: state.StateDB | None = state_db
@@ -440,6 +430,9 @@ class Observer:
         self.claims: ownership.StageClaims | None = claims
         # Receives each directory dependency hashed from the disk, by hash, with its listing
         self.hashed_dirs: dict[str, listing.HashedDirectory] | None = hashed_dirs
+        # A prediction's view of what the run's downloads publish into the cache: every read of
+        # the cache below consults it, as the run reads the cache those downloads left
+        self.published: cache.Published | None = published
 
     def dependency_hashes(
         self, stage: skip.DecisionStage, lock_data: LockData | None, *, waiting: bool
@@ -469,6 +462,7 @@ class Observer:
             restored=self.restored,
             file_hash_entries=self.file_hash_entries,
             hashed_dirs=self.hashed_dirs,
+            published=self.published,
         )
         hashes = hashed.hashes
         if waiting:
@@ -497,7 +491,7 @@ class Observer:
         )
 
     def unavailable_reads(self, lock_data: LockData) -> UnavailableReads | None:
-        return reads.lock_unavailable(lock_data, self.store.cache_dir)
+        return reads.lock_unavailable(lock_data, self.store.cache_dir, self.published)
 
     def outputs(
         self, stage: skip.DecisionStage, lock_data: LockData
@@ -519,6 +513,7 @@ class Observer:
             report_changes=True,
             file_hash_entries=self.file_hash_entries,
             recorded_by=listing.LOCK_OR_PVT_RECORDS,
+            published=self.published,
         )
 
     def unavailable_outputs_reason(self, unavailable: list[types.ArtifactRef]) -> str:
@@ -543,6 +538,7 @@ class Observer:
             state_dir=self.state_dir,
             claims=self.claims,
             restore=False,
+            published=self.published,
         )
         if checked is None:
             return skip.LocalRow.UNUSABLE
@@ -861,10 +857,12 @@ class Step:
         unreadable_listings: Mapping[ArtifactIdentity, str] | None = None,
         tracked: TrackedFiles = UNTRACKED,
         remote: RemoteRead | None = None,
+        published: cache.Published | None = None,
     ) -> Decided:
         """Open the stage's state database (``open_db``, after the settle's artifact locks, as the
         settle opens it once it holds them), read the stage's lock (``read_lock``), observe the
-        workspace through that database, tracked files as ``tracked`` counts them, and decide the
+        workspace through that database, tracked files as ``tracked`` counts them and the cache
+        as a prediction's ``published`` says the run's downloads leave it, and decide the
         stage on them (``skip.decide``), dependencies taking ``known``'s hashes before the
         disk's. A stage that waits on producers decides with no lock where its lock cannot be
         read: a run reads that lock when it settles the stage, once those producers are current;
@@ -897,6 +895,7 @@ class Step:
             restored=tracked.restored,
             remote=remote,
             hashed_dirs=hashed_dirs,
+            published=published,
         )
         try:
             decision = skip.decide(

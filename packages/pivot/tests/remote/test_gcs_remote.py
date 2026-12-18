@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import pathlib
+import tempfile
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -904,6 +905,44 @@ async def test_download_batch_reports_each_failure_and_never_raises(
     assert cache.get_cache_path(files_dir, good_hash).read_bytes() == b"good"
     assert not cache.get_cache_path(files_dir, corrupt_hash).exists()
     assert not cache.get_cache_path(files_dir, missing_hash).exists()
+
+
+async def test_read_batch_reads_into_memory_and_fails_as_download_batch(
+    gcs_remote: gcs.GCSRemote,
+    tmp_path: pathlib.Path,
+    gcs_client: gcloud_storage.Storage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """read_batch reads each object whole into memory, checked against its hash, where no
+    temporary directory can be made (``tempfile``'s directory is a file): a corrupt or missing
+    object fails with the result download_batch gives it, and the others still arrive."""
+    good, corrupt, missing = _helper_hash(b"good"), _helper_hash(b"expected"), "0123456789abcdef"
+    await _put(gcs_client, gcs_remote, good, b"good")
+    await _put(gcs_client, gcs_remote, corrupt, b"corrupt")
+    hashes = [good, corrupt, missing]
+    downloaded = await gcs_remote.download_batch(
+        [(h, cache.get_cache_path(tmp_path / "files", h)) for h in hashes], readonly=True
+    )
+    not_a_directory = tmp_path / "unusable-tmpdir"
+    not_a_directory.write_text("")
+    monkeypatch.setattr(tempfile, "tempdir", str(not_a_directory))
+
+    results, read = await gcs_remote.read_batch(hashes, concurrency=2)
+
+    assert results == downloaded
+    assert [result["success"] for result in results] == [True, False, False]
+    assert read == {good: b"good"}
+
+
+async def test_object_sizes_names_each_size_and_none_for_an_object_the_bucket_lacks(
+    gcs_remote: gcs.GCSRemote, gcs_client: gcloud_storage.Storage
+) -> None:
+    """object_sizes gives each object's size from its metadata, and None for one the bucket
+    lacks."""
+    present, missing = _helper_hash(b"twelve bytes"), "0123456789abcdef"
+    await _put(gcs_client, gcs_remote, present, b"twelve bytes")
+
+    assert await gcs_remote.object_sizes([present, missing]) == {present: 12, missing: None}
 
 
 async def test_download_batch_shares_one_http_session(

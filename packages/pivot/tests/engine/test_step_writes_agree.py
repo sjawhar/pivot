@@ -1070,8 +1070,10 @@ def test_each_step_ends_as_the_runs_under_each_read_fault(
     """Under ``fault``, made at each path a mode reads (or, for a read-only mount, touches) in its
     steps, each stage and mapped stage the run reaches ends alike in the dry run, status and,
     for a stage that reads no stage's output, ``pivot commit``'s step (the module docstring).
-    Each fault of ``_ROW_RESTORE_FAULTS`` fails test/_helper_remote's step after its decision
-    from the remote's row at one path at least."""
+    Each fault of ``_ROW_RESTORE_FAULTS``, each one a fault of ``start_faults._FAULTS``, fails
+    test/_helper_remote's step after its decision from the remote's row at one path at least."""
+    unknown = _ROW_RESTORE_FAULTS - set(start_faults._FAULTS)
+    assert unknown == set(), f"{sorted(unknown)} are no faults of start_faults._FAULTS"
     project = baseline.project
     cases = _helper_cases(project, baseline.fault_free, fault)
     departures = list[str]()

@@ -4,14 +4,15 @@
 ``RemoteRef`` names the remote a command reads run-cache rows from or sends them to.
 ``fetch_row`` reads a stage's row and brings into the local cache every object it names, for the
 worker to restore the stage from (``executor.worker``); ``lookup_row`` reads and checks the row
-the same way and downloads nothing into the cache, for the walk of ``pivot status``, the dry runs
-and ``pivot pull`` (``status.walk_run_cache``), a prediction of the run foreseeing each download
-into the cache ``fetch_row`` makes (``_staging_miss``), and ``fetch_hit`` brings into the cache the
-objects of a row the walk found, for ``pivot pull`` to file it; ``describe_miss`` says why a row
-could not restore it. ``stage_row`` reads what a push of a stage sends, from its lock and its
-local row, and ``push_stage`` (``push_row``) sends it: the objects first, then the row,
-create-only; ``preview_stage`` says what that push would name, sending only reads, for its dry
-run. Both decide a row already at the key by one rule (``_existing_row``).
+the same way and downloads nothing into the cache, reading the listings it needs into memory,
+for the walk of ``pivot status``, the dry runs and ``pivot pull`` (``status.walk_run_cache``), a
+prediction of the run foreseeing each download into the cache ``fetch_row`` makes
+(``_staging_miss``), and ``fetch_hit`` brings into the cache the objects of a row the walk found,
+for ``pivot pull`` to file it; ``describe_miss`` says why a row could not restore it.
+``stage_row`` reads what a push of a stage sends, from its lock and its local row, and
+``push_stage`` (``push_row``) sends it: the objects first, then the row, create-only;
+``preview_stage`` says what that push would name, sending only reads and writing nothing, for
+its dry run. Both decide a row already at the key by one rule (``_existing_row``).
 """
 
 from __future__ import annotations
@@ -21,7 +22,6 @@ import json
 import math
 import os
 import pathlib
-import tempfile
 from typing import TYPE_CHECKING, Literal, NamedTuple, cast
 
 import yaml
@@ -250,11 +250,17 @@ async def _download(
     jobs: int,
 ) -> RowMiss | None:
     """Download a row's objects, ``jobs`` at once; report a connection failure before other
-    transfer failures."""
+    transfer failures (``_transfer_miss``)."""
     try:
         results = await _download_batch(remote, hashes, files_dir, jobs, downloaded=downloaded)
     except exceptions.RemoteError as e:
         return _request_miss(e)
+    return _transfer_miss(results)
+
+
+def _transfer_miss(results: list[types.TransferResult]) -> RowMiss | None:
+    """The miss of a batch whose transfers gave ``results``: the first connection failure, else
+    the first failure, in their order (``unreachable`` or ``error``); None when none failed."""
     first = None
     for result in results:
         if result["success"]:
@@ -333,6 +339,18 @@ async def _read_entry(
     return _row_entry(body, [types.identity_key(ref.identity) for ref in stage_outs])
 
 
+def _unreadable_listing(record: types.DirHash, error: Exception) -> RowMiss:
+    """The miss of a row the listing of whose directory at ``record`` cannot be read: ``error``
+    says why."""
+    return RowMiss(
+        "object_corrupt",
+        safe_detail(
+            f"the listing {record['hash']} of a directory the row names cannot be "
+            + f"read: {exceptions.describe_error(error)}"
+        ),
+    )
+
+
 def _members(record: types.DirHash, files_dir: pathlib.Path) -> listing.DirListing | RowMiss:
     """The listing of a directory a row names, at ``record``, from the object root
     ``files_dir``; or why it cannot be read. Hash, count and size refusals name the run-cache
@@ -340,71 +358,151 @@ def _members(record: types.DirHash, files_dir: pathlib.Path) -> listing.DirListi
     try:
         return listing.read(None, record, files_dir, recorded_by=listing.RUN_CACHE_ROW_RECORDS)
     except (exceptions.CorruptListingError, exceptions.ListingMissingError) as e:
-        return RowMiss(
-            "object_corrupt",
-            safe_detail(
-                f"the listing {record['hash']} of a directory the row names cannot be "
-                + f"read: {exceptions.describe_error(e)}"
-            ),
-        )
+        return _unreadable_listing(record, e)
 
 
-async def _checked_row(
+def _members_read(record: types.DirHash, data: bytes) -> listing.DirListing | RowMiss:
+    """The listing of a directory a row names, at ``record``, from ``data``, its bytes read into
+    memory; or why it cannot be read. Checked, and refused, as ``_members`` checks and names the
+    same bytes as the cache object at ``record``'s hash, where the run's read downloads them."""
+    source = f"cache object {record['hash']}"
+    try:
+        checked = listing.check(data, record, source, recorded_by=listing.RUN_CACHE_ROW_RECORDS)
+        return listing.parse(checked, record, source, recorded_by=listing.RUN_CACHE_ROW_RECORDS)
+    except exceptions.CorruptListingError as e:
+        return _unreadable_listing(record, e)
+
+
+class _Listed(NamedTuple):
+    """A row read up to its directories' listings (``_listed_row``)."""
+
+    entry: run_history.RunCacheEntry
+    named: set[str]  # each object it names that is known without its directories' listings
+    records: list[types.DirHash]  # each directory whose files its listing names
+    lacking: list[str]  # each of those listings the cache lacks, all on the remote, sorted
+
+
+async def _listed_row(
     remote: protocol.RemoteStorage,
     stage_name: str,
     run_key: str,
     stage_outs: list[types.ArtifactRef],
     cache_dir: pathlib.Path,
-    *,
-    listings_dir: pathlib.Path,
-    downloaded: list[str],
     jobs: int,
-    listings: dict[str, listing.DirListing] | None = None,
-    foresee: bool = False,
-) -> tuple[RowHit, list[str]] | RowMiss:
-    """The row of ``stage_name`` at ``run_key`` (its 64-hex run key) on ``remote``, checked for a
-    restore into the cache at ``cache_dir`` (the object root), with every object it names.
-
-    The row must parse (``parse_row``) and name exactly the stage's outputs, ``stage_outs``
-    (``_read_entry``). Each directory's listing is read first, as a directory's members are known
-    only from it: each one the cache lacks is downloaded into the object root ``listings_dir``,
-    appended to ``downloaded`` and, when ``listings`` is given, put in it by its hash; each is
-    checked against its record (``_members``). Then the remote must hold every other object the
-    row names that the cache lacks. In each step the remote is asked for every object the cache
-    lacks (``_held``) before any is downloaded; each existence check and download sends ``jobs``
-    requests at once. With ``foresee``, the listings' download into the cache, which a run's read
-    makes, is foreseen: what staging each there meets is the miss (``_staging_miss``), and a
-    listing at whose path in the cache an entry stands is read there, as that download keeps the
-    entry. Returns the hit and the non-listing objects the cache lacked that the remote
-    confirmed, or the miss that names why the row restores nothing (``no_row`` when the remote
-    holds no row at the key)."""
+) -> _Listed | RowMiss:
+    """The row of ``stage_name`` at ``run_key`` on ``remote``, which must parse
+    (``parse_row``) and name exactly the stage's outputs, ``stage_outs`` (``_read_entry``), with
+    each of its directories' listings the cache at ``cache_dir`` (the object root) lacks, once
+    the remote itself says it holds every one (``_held``, ``jobs`` requests at once); else the
+    miss (``no_row`` when the remote holds no row at the key)."""
     read = await _read_entry(remote, stage_name, run_key, stage_outs)
     if isinstance(read, RowMiss):
         return read
     entry, named, records = read
-    listing_hashes = sorted({record["hash"] for record in records})
-    lacking = await _held(remote, listing_hashes, cache_dir, jobs)
+    lacking = await _held(remote, sorted({record["hash"] for record in records}), cache_dir, jobs)
     if isinstance(lacking, RowMiss):
         return lacking
-    miss = _staging_miss(lacking, cache_dir) if foresee else None
-    if miss is None:
-        miss = await _download(remote, lacking, listings_dir, downloaded, jobs)
-    if miss is not None:
-        return miss
-    for record in records:
-        remote_listing = record["hash"] in lacking and not (
-            foresee and os.path.lexists(cache.get_cache_path(cache_dir, record["hash"]))
-        )
-        members = _members(record, listings_dir if remote_listing else cache_dir)
+    return _Listed(entry, named, records, lacking)
+
+
+async def _checked_files(  # noqa: PLR0913 - the row so far, the stores, and its listings' bytes
+    remote: protocol.RemoteStorage,
+    run_key: str,
+    listed: _Listed,
+    cache_dir: pathlib.Path,
+    jobs: int,
+    *,
+    held: Mapping[str, bytes],
+    listings: dict[str, listing.DirListing] | None,
+) -> tuple[RowHit, list[str]] | RowMiss:
+    """``listed``, the row at ``run_key`` (its 64-hex run key) read up to its listings, checked
+    for a restore into the cache at ``cache_dir`` (the object root) with every object it names.
+
+    Each directory's listing is checked against its record first, as a directory's members are
+    known only from it: from ``held`` (bytes read into memory, by hash) where it holds them
+    (``_members_read``), each one put in ``listings`` by its hash when that is given; else from
+    the cache (``_members``). Then the remote must hold every other object the row names that
+    the cache lacks (``_held``, ``jobs`` requests at once). Returns the hit and the non-listing
+    objects the cache lacked that the remote confirmed, or the miss that names why the row
+    restores nothing."""
+    named = listed.named
+    for record in listed.records:
+        data = held.get(record["hash"])
+        members = _members(record, cache_dir) if data is None else _members_read(record, data)
         if isinstance(members, RowMiss):
             return members
-        if remote_listing and listings is not None:
+        if data is not None and listings is not None:
             listings[record["hash"]] = members
         named.update(member["hash"] for member in members["files"])
-    held = await _held(remote, sorted(named.difference(listing_hashes)), cache_dir, jobs)
-    if isinstance(held, RowMiss):
-        return held
-    return RowHit(run_key, entry, sorted(named)), held
+    listing_hashes = {record["hash"] for record in listed.records}
+    lacking = await _held(remote, sorted(named.difference(listing_hashes)), cache_dir, jobs)
+    if isinstance(lacking, RowMiss):
+        return lacking
+    return RowHit(run_key, listed.entry, sorted(named)), lacking
+
+
+async def _read_listings(
+    remote: protocol.RemoteStorage,
+    lacking: list[str],
+    cache_dir: pathlib.Path,
+    jobs: int,
+    *,
+    foresee: bool,
+) -> tuple[dict[str, bytes], RowMiss | None]:
+    """Read into memory each listing of ``lacking`` (``read_batch``, ``jobs`` at once) that the
+    run's read downloads into the cache at ``cache_dir`` (the object root, ``_download``): the
+    bytes of each one read that such a download leaves in the cache, by hash, and the miss that
+    download meets (``_transfer_miss``), or None.
+
+    With ``foresee``, a prediction of that download, a listing whose staging in the cache meets a
+    problem (``cache.staging_problem``) is not read, and fails as the download of it fails; and
+    one at whose path in the cache an entry stands is read, and not held, as the download keeps
+    that entry."""
+    problems = dict[str, OSError]()
+    if foresee:
+        for content_hash in lacking:
+            problem = cache.staging_problem(cache.get_cache_path(cache_dir, content_hash))
+            if problem is not None:
+                problems[content_hash] = problem
+    fetching = [content_hash for content_hash in lacking if content_hash not in problems]
+    results, read = list[types.TransferResult](), dict[str, bytes]()
+    if fetching:
+        try:
+            results, read = await remote.read_batch(fetching, concurrency=jobs)
+        except exceptions.RemoteError as e:
+            return {}, _request_miss(e)
+    by_hash = {result["hash"]: result for result in results}
+    miss = _transfer_miss(
+        [
+            types.TransferResult(
+                hash=content_hash,
+                success=False,
+                error=exceptions.describe_error(problems[content_hash]),
+            )
+            if content_hash in problems
+            else by_hash[content_hash]
+            for content_hash in lacking
+        ]
+    )
+    held = {
+        content_hash: data
+        for content_hash, data in read.items()
+        if not (foresee and os.path.lexists(cache.get_cache_path(cache_dir, content_hash)))
+    }
+    return held, miss
+
+
+def _decoded_rest(held: Mapping[str, bytes], listings: dict[str, listing.DirListing]) -> None:
+    """Put in ``listings`` each listing of ``held`` (bytes read into memory, by hash) that it
+    lacks and whose bytes decode: those a row's check refused for its record or did not reach,
+    which the run's read leaves in the cache all the same."""
+    for content_hash, data in held.items():
+        if content_hash in listings:
+            continue
+        try:
+            listings[content_hash] = listing.decode(data)
+        except exceptions.CorruptListingError:
+            continue
 
 
 async def fetch_row(
@@ -420,14 +518,15 @@ async def fetch_row(
     into the cache at ``cache_dir`` (the object root) every object it names, so the stage, whose
     outputs are ``stage_outs``, can be restored from it.
 
-    The row is read and checked as ``lookup_row`` checks it (``_checked_row``), each directory's
-    listing the cache lacks downloaded into the cache; then the exact list of other objects that
-    checked read confirmed on the remote is downloaded (``_download``). Each batch sends the
-    backends' default number of requests at once (``batch.DEFAULT_CONCURRENCY``). Returns the
-    hit, or the miss that names why the row restores nothing (``no_row`` when the remote holds no
-    row at the key), and each object downloaded into the cache, in order, the listings first, a
-    miss's too. Once ``stop`` is set, the read's requests are cancelled and it raises
-    ``exceptions.RunStopped``: a row read can wait out a remote's timeouts and retries.
+    The row is read and checked as ``lookup_row`` checks it (``_listed_row``,
+    ``_checked_files``), each directory's listing the cache lacks downloaded into the cache before
+    its check; then the exact list of other objects that checked read confirmed on the remote is
+    downloaded (``_download``). Each batch sends the backends' default number of requests at once
+    (``batch.DEFAULT_CONCURRENCY``). Returns the hit, or the miss that names why the row restores
+    nothing (``no_row`` when the remote holds no row at the key), and each object downloaded into
+    the cache, in order, the listings first, a miss's too. Once ``stop`` is set, the read's
+    requests are cancelled and it raises ``exceptions.RunStopped``: a row read can wait out a
+    remote's timeouts and retries.
     """
     fetching = _fetch_row(remote, stage_name, run_key, stage_outs, cache_dir)
     if stop is None:
@@ -457,20 +556,20 @@ async def _fetch_row(
 ) -> tuple[RowHit | RowMiss, list[str]]:
     """``fetch_row``'s read, which nothing stops."""
     downloaded = list[str]()
-    checked = await _checked_row(
-        remote,
-        stage_name,
-        run_key,
-        stage_outs,
-        cache_dir,
-        listings_dir=cache_dir,
-        downloaded=downloaded,
-        jobs=batch.DEFAULT_CONCURRENCY,
+    jobs = batch.DEFAULT_CONCURRENCY
+    listed = await _listed_row(remote, stage_name, run_key, stage_outs, cache_dir, jobs)
+    if isinstance(listed, RowMiss):
+        return listed, downloaded
+    miss = await _download(remote, listed.lacking, cache_dir, downloaded, jobs)
+    if miss is not None:
+        return miss, downloaded
+    checked = await _checked_files(
+        remote, run_key, listed, cache_dir, jobs, held=dict[str, bytes](), listings=None
     )
     if isinstance(checked, RowMiss):
         return checked, downloaded
     hit, to_download = checked
-    miss = await _download(remote, to_download, cache_dir, downloaded, batch.DEFAULT_CONCURRENCY)
+    miss = await _download(remote, to_download, cache_dir, downloaded, jobs)
     return (hit if miss is None else miss), downloaded
 
 
@@ -486,27 +585,30 @@ async def lookup_row(
     foresee: bool = False,
 ) -> RowHit | RowMiss:
     """Whether the row of ``stage_name`` at ``run_key`` on ``remote`` could restore the stage: the
-    row read and checked as ``fetch_row`` reads it (``_checked_row``, ``jobs`` requests at once:
-    a pull's limit, else the backends' default), downloading nothing into the cache at
-    ``cache_dir`` (the object root). Each directory's listing the cache lacks is downloaded into a
-    temporary directory instead, and given to ``listings`` (by its hash); no other object is
-    downloaded. With ``foresee``, a prediction of the run's read, each download that read makes
-    into the cache is foreseen, the listings' and then the other objects', and what staging an
-    object there meets is the miss, as ``fetch_row`` names it (``_staging_miss``). Returns the
-    hit, or the miss, as ``fetch_row`` does."""
-    with tempfile.TemporaryDirectory() as scratch:
-        checked = await _checked_row(
-            remote,
-            stage_name,
-            run_key,
-            stage_outs,
-            cache_dir,
-            listings_dir=pathlib.Path(scratch),
-            downloaded=[],
-            jobs=jobs,
-            listings=listings,
-            foresee=foresee,
+    row read and checked as ``fetch_row`` reads it (``_listed_row``, ``_checked_files``, ``jobs``
+    requests at once: a pull's limit, else the backends' default), writing nothing to disk.
+
+    Each directory's listing the cache at ``cache_dir`` (the object root) lacks is read from the
+    remote into memory (``_read_listings``) and checked as the run checks it in the cache; no
+    other object is fetched. ``listings`` gets, by hash, each listing so read that the run's read
+    leaves in the cache and whose bytes decode, also where the row misses after they came. With
+    ``foresee``, a prediction of the run's read, each download that read makes into the cache is
+    foreseen, the listings' and then the other objects', and what staging an object there meets
+    is the miss, as ``fetch_row`` names it (``_staging_miss``). Returns the hit, or the miss, as
+    ``fetch_row`` does."""
+    listed = await _listed_row(remote, stage_name, run_key, stage_outs, cache_dir, jobs)
+    if isinstance(listed, RowMiss):
+        return listed
+    held, miss = await _read_listings(remote, listed.lacking, cache_dir, jobs, foresee=foresee)
+    checked = (
+        miss
+        if miss is not None
+        else await _checked_files(
+            remote, run_key, listed, cache_dir, jobs, held=held, listings=listings
         )
+    )
+    if listings is not None:
+        _decoded_rest(held, listings)
     if isinstance(checked, RowMiss):
         return checked
     hit, to_download = checked
@@ -831,13 +933,26 @@ class _Repair(NamedTuple):
     lost: list[str]
 
 
-async def _download_repair_listings(
-    remote: protocol.RemoteStorage, hashes: list[str], files_dir: pathlib.Path, jobs: int
-) -> str | None:
-    """Download listings for repair into the object root ``files_dir`` and name the first
-    failure in batch order."""
+async def _fetch_repair_listings(
+    remote: protocol.RemoteStorage,
+    hashes: list[str],
+    cache_dir: pathlib.Path,
+    jobs: int,
+    *,
+    download: bool,
+) -> dict[str, bytes] | str:
+    """Bring the listings ``hashes`` from the remote for a repair, ``jobs`` at once, each checked
+    against its hash: with ``download`` (a push), downloaded into the cache at ``cache_dir`` (the
+    object root), none held; else (its dry run) read into memory (``read_batch``), each one's
+    bytes held by its hash. Returns what is held, or names the first failure in batch order."""
+    if not hashes:
+        return dict[str, bytes]()
+    held = dict[str, bytes]()
     try:
-        results = await _download_batch(remote, hashes, files_dir, jobs)
+        if download:
+            results = await _download_batch(remote, hashes, cache_dir, jobs)
+        else:
+            results, held = await remote.read_batch(hashes, concurrency=jobs)
     except exceptions.RemoteError as e:
         why = exceptions.describe_error(e)
         return safe_detail(f"the row's directory listings could not be downloaded: {why}")
@@ -845,7 +960,7 @@ async def _download_repair_listings(
         if not result["success"]:
             error = result["error"] if "error" in result else "the download failed"
             return safe_detail(f"listing {result['hash']} could not be downloaded: {error}")
-    return None
+    return held
 
 
 async def _repair(  # noqa: PLR0913 - the row's objects, the stores, and what the push confirmed
@@ -856,7 +971,7 @@ async def _repair(  # noqa: PLR0913 - the row's objects, the stores, and what th
     jobs: int,
     confirmed: set[str],
     *,
-    listings_dir: pathlib.Path,
+    download: bool,
     local: Mapping[str, bytes],
 ) -> _Repair | str:
     """What a push sends again of another writer's row, sending nothing itself: each object the
@@ -866,14 +981,14 @@ async def _repair(  # noqa: PLR0913 - the row's objects, the stores, and what th
 
     A listing of ``local`` (by hash, its bytes) is one the push stores in the cache from its
     committed file before its row step, which its dry run leaves out of the cache
-    (``blobs.blob_hashes``): it counts as the cache's, is never asked of the remote, and is put
-    from those bytes in the object root ``listings_dir``. A directory's files are read from its
-    listing in the cache or there, else from the remote's, downloaded into ``listings_dir``
-    (``_download_repair_listings``, with hash verification); each listing is checked against the
-    row's record of its directory as a restore checks it (``_members``), one of ``confirmed``
-    too. A push passes its cache as ``listings_dir`` and nothing in ``local``; its dry run a
-    temporary directory and the listings it left out. Returns what to send and what remains
-    lost, or why the check failed."""
+    (``blobs.blob_hashes``): it counts as the cache's and is never asked of the remote. A
+    directory's files are read from its listing in the cache or ``local``, else from the
+    remote's (``_fetch_repair_listings``, with hash verification): with ``download`` (a push)
+    downloaded into the cache, else (its dry run) read into memory, writing nothing. Each listing
+    is checked against the row's record of its directory as a restore checks it (``_members``,
+    ``_members_read``), one of ``confirmed`` too. A push passes nothing in ``local``; its dry run
+    the listings it left out. Returns what to send and what remains lost, or why the check
+    failed."""
     recorded = sorted({record["hash"] for record in listings})
     remote_listings = uncached(
         cache_dir, [content_hash for content_hash in recorded if content_hash not in local]
@@ -886,22 +1001,21 @@ async def _repair(  # noqa: PLR0913 - the row's objects, the stores, and what th
     )
     if isinstance(lost, str):
         return lost
-    failure = await _download_repair_listings(
+    fetched = await _fetch_repair_listings(
         remote,
         [content_hash for content_hash in remote_listings if content_hash not in lost],
-        listings_dir,
+        cache_dir,
         jobs,
+        download=download,
     )
-    if failure is not None:
-        return failure
-    for content_hash in recorded:
-        if content_hash in local:
-            listing.store_object(listings_dir, content_hash, local[content_hash])
+    if isinstance(fetched, str):
+        return fetched
+    held = {**local, **fetched}
     for record in listings:
         if record["hash"] in lost:
             continue
-        aside = record["hash"] in local or record["hash"] in remote_listings
-        members = _members(record, listings_dir if aside else cache_dir)
+        data = held.get(record["hash"])
+        members = _members(record, cache_dir) if data is None else _members_read(record, data)
         if isinstance(members, RowMiss):
             return members.detail
         named.update(member["hash"] for member in members["files"])
@@ -953,7 +1067,7 @@ async def _existing_row(  # noqa: PLR0913 - both rows, the stores, and what the 
     jobs: int,
     sent: int,
     *,
-    listings_dir: pathlib.Path,
+    download: bool,
     local: Mapping[str, bytes],
 ) -> RowPush | _Repair | None:
     """What a push of the row ``body``, which names the outputs ``declared``, does about the row
@@ -964,7 +1078,7 @@ async def _existing_row(  # noqa: PLR0913 - both rows, the stores, and what the 
     reads them (``_row_entry``): a row no restore reads (it does not parse, it names other
     outputs than the stage declares, or its objects cannot be named) is left (``unreadable``),
     naming the command that deletes it. Any other has its objects checked (``_repair``, with
-    ``confirmed``, ``listings_dir`` and ``local`` as there): what the push sends again and what
+    ``confirmed``, ``download`` and ``local`` as there): what the push sends again and what
     remains lost, which the push replaces, or the ``failed`` push that names why the check
     failed."""
     if existing == body:
@@ -980,7 +1094,7 @@ async def _existing_row(  # noqa: PLR0913 - both rows, the stores, and what the 
         listings,
         jobs,
         confirmed,
-        listings_dir=listings_dir,
+        download=download,
         local=local,
     )
     if isinstance(repair, str):
@@ -1053,7 +1167,7 @@ async def push_row(
                 confirmed,
                 jobs,
                 len(sent),
-                listings_dir=cache_dir,
+                download=True,
                 local=dict[str, bytes](),
             )
             if isinstance(decided, RowPush):
@@ -1134,9 +1248,9 @@ async def preview_stage(
     push, the row at its key is read, its bytes alone (``get_run_cache_body``): a failed read is
     named as the push names it (``_unread_row``); no row there is one the push creates; a row
     there is decided as the push decides it (``_existing_row``), each directory listing it names
-    that the cache lacks taken from ``unstored`` or downloaded from the remote into a temporary
-    directory, which is removed. It predicts no failure of a later upload or write, and no row
-    another writer writes in the meantime."""
+    that the cache lacks taken from ``unstored`` or read from the remote into memory, writing
+    nothing to disk. It predicts no failure of a later upload or write, and no row another writer
+    writes in the meantime."""
     if isinstance(row, RowPush):
         return row
     uploads = await stage_object_uploads(remote, cache_dir, row.objects, jobs, unstored=unstored)
@@ -1152,20 +1266,19 @@ async def preview_stage(
         return _unread_row(remote, url, 0, e)
     if existing is None:
         return None
-    with tempfile.TemporaryDirectory() as scratch:
-        decided = await _existing_row(
-            remote,
-            cache_dir,
-            url,
-            existing,
-            run_history.serialize_to_bytes(row.entry),
-            [output["path"] for output in row.entry["output_hashes"]],
-            set(row.objects),
-            jobs,
-            0,
-            listings_dir=pathlib.Path(scratch),
-            local=unstored,
-        )
+    decided = await _existing_row(
+        remote,
+        cache_dir,
+        url,
+        existing,
+        run_history.serialize_to_bytes(row.entry),
+        [output["path"] for output in row.entry["output_hashes"]],
+        set(row.objects),
+        jobs,
+        0,
+        download=False,
+        local=unstored,
+    )
     return decided if isinstance(decided, RowPush) else None
 
 

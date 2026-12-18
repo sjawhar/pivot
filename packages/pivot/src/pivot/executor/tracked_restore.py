@@ -26,6 +26,7 @@ from pivot.storage import cache, ownership, track
 
 if TYPE_CHECKING:
     import os
+    from collections.abc import Mapping
 
     from pivot.storage import listing
 
@@ -178,7 +179,7 @@ def check_tracked(
     checkout_modes: list[cache.CheckoutMode],
     *,
     state_dir: pathlib.Path,
-    links_refused: bool,
+    links_refused: Mapping[str, str],
     tolerate_failed: bool = True,
 ) -> Check:
     """How ``restore_tracked`` ends for missing tracked path ``path``, restored from the cache
@@ -221,10 +222,14 @@ def check_tracked(
     write. A whole tree linked as it is gives each file the bit of the tree's own file (a
     private copy where its object's bit differs) and refuses nothing.
 
-    With ``links_refused`` (``naming.register_refuses_links``: the run's registration refuses
-    links into the cache), the restore checks every object out as ``cache.refused_link_modes``
-    says: with COPY alone, opening each one, or, with no COPY among ``checkout_modes``, it
-    refuses where it reaches a link (``_check_refusing``).
+    ``links_refused`` holds the caches whose links the run's registration refuses this process
+    (``engine.start.Start.links_refused``, ``cache.unregistered_roots``). The restore reads it
+    for each tree and object it would link, by its real path, as the run's restore does
+    (``cache.links_refused``): with COPY among the modes it copies such a one, so it takes no
+    whole tree in such a cache; with none, it refuses where it reaches such a link
+    (``cache.link_refusal``, naming the tree or object and the path as the run does): a whole
+    tree once the directory that holds the path exists or can be made, else at that file of a
+    restore file by file (``cache.link_checkout_problem``).
 
     The restore holds a lock file of its own in ``state_dir/locks`` (``cache.restore_lock``),
     which it makes there: where the nearest entry at or above that directory is not a directory
@@ -235,14 +240,13 @@ def check_tracked(
     where the restore cannot write the path or its lock, the refusal ``_write_failure`` gives.
 
     Raises:
-        CacheError: With ``links_refused`` and no COPY among ``checkout_modes``, the refusal
-            the restore raises where it reaches a link (``_check_refusing``); without
-            ``tolerate_failed``, the refusal of a path the restore cannot write
-            (``_write_failure``).
-        CacheModeCollisionError: Without ``links_refused`` and with no COPY among
-            ``checkout_modes``, the refusal the restore raises where it would link a file to a
-            cache object whose owner execute bit is not the one its record holds
-            (``_check_linking``), before it opens that object or any later one.
+        CacheError: With no COPY among ``checkout_modes``, the refusal the restore raises where
+            it reaches a link into a cache of ``links_refused``; without ``tolerate_failed``,
+            the refusal of a path the restore cannot write (``_write_failure``).
+        CacheModeCollisionError: With no COPY among ``checkout_modes``, the refusal the restore
+            raises where it would link a file to a cache object whose owner execute bit is not
+            the one its record holds (``_check_linking``), before it opens that object or any
+            later one.
     """
     if tolerate_failed and _occupied(path):
         return Check(Outcome.FAILED, set())
@@ -253,24 +257,26 @@ def check_tracked(
     failed = _write_failure(path, tolerate_failed=tolerate_failed, at=state_dir / "locks")
     if failed is not None:
         return failed
-    modes = checkout_modes
-    if links_refused:
-        copied = cache.refused_link_modes(checkout_modes)
-        if copied is None:
-            return _check_refusing(
-                path, source, cache_root, checkout_modes, tolerate_failed=tolerate_failed
-            )
-        modes = copied
     try:
         failed = _tree_start_failure(
-            path, source, cache_dir, modes, tolerate_failed=tolerate_failed
+            path, source, cache_dir, checkout_modes, links_refused, tolerate_failed=tolerate_failed
         )
         if failed is not None:
             return failed
-        tree = _linked_tree(source, cache_dir, modes)
+        tree = _linked_tree(source, cache_dir, checkout_modes, links_refused)
+        if tree is not None and (refusal := cache.link_refusal(tree, path, links_refused)):
+            # The restore makes the directory that holds the path, then refuses the tree's link
+            if not path.parent.is_dir():
+                failed = _write_failure(path, tolerate_failed=tolerate_failed)
+                if failed is not None:
+                    return failed
+            raise refusal
         if tree is None:
             absent = cache.missing_linked_objects(
-                source.hash, source.members, cache_dir, readable=cache.CheckoutMode.COPY in modes
+                source.hash,
+                source.members,
+                cache_dir,
+                readable=cache.CheckoutMode.COPY in checkout_modes,
             )
         elif state_dir_mod.nearest_entry_problem(path.parent) is not None:
             # The tree's link into a directory it cannot write in fails: the restore then looks
@@ -284,8 +290,10 @@ def check_tracked(
         return _failed(path, e, tolerate_failed=tolerate_failed)
     if absent:
         return Check(Outcome.ABSENT, set())
-    if tree is None and cache.CheckoutMode.COPY not in modes:
-        return _check_linking(path, source, cache_dir, tolerate_failed=tolerate_failed)
+    if tree is None and cache.CheckoutMode.COPY not in checkout_modes:
+        return _check_linking(
+            path, source, cache_dir, links_refused, tolerate_failed=tolerate_failed
+        )
     failed = _write_failure(path, tolerate_failed=tolerate_failed)
     if failed is not None:
         return failed
@@ -294,15 +302,24 @@ def check_tracked(
 
 
 def _linked_tree(
-    source: _Source, cache_dir: pathlib.Path, checkout_modes: list[cache.CheckoutMode]
+    source: _Source,
+    cache_dir: pathlib.Path,
+    checkout_modes: list[cache.CheckoutMode],
+    links_refused: Mapping[str, str],
 ) -> pathlib.Path | None:
     """The cache's whole tree of the directory ``source`` restores that a restore with
     ``checkout_modes`` links as it is (``cache.linked_tree``, its files stat'd as a restore that
-    records what it writes finds them), else None, as for a file."""
+    records what it writes finds them, with ``links_refused`` as the restore reads it), else
+    None, as for a file."""
     if not types.is_dir_hash(source.hash) or source.members is None:
         return None
     return cache.linked_tree(
-        source.hash, source.members, cache_dir, checkout_modes, stat_files=True
+        source.hash,
+        source.members,
+        cache_dir,
+        checkout_modes,
+        stat_files=True,
+        refused=links_refused,
     )
 
 
@@ -313,47 +330,57 @@ def links_tree(
     cache_root: pathlib.Path,
     checkout_modes: list[cache.CheckoutMode],
     *,
-    links_refused: bool,
+    links_refused: Mapping[str, str],
 ) -> bool:
     """Whether a restore of missing tracked directory ``path`` (``record``, listed as
     ``members``) from the cache ``cache_root`` with ``checkout_modes`` links the cache's whole
     tree of it as it is, making the path a symlink to that tree, as ``check_tracked`` finds it
     for a directory it brings back (``Check.linked``): for a caller that decides by its own rule
     which paths it restores (``cli.helpers.restorable_tracked_files``). With ``links_refused``
-    (``naming.register_refuses_links``) the restore checks out as ``cache.refused_link_modes``
-    says, and with no COPY among the modes it refuses the link. Raises the ``OSError`` of the
-    tree's lookup, as the restore meets it."""
-    modes = cache.refused_link_modes(checkout_modes) if links_refused else checkout_modes
-    if modes is None:
-        return False
-    tree = _linked_tree(_Source(record, members), cache_root / "files", modes)
-    # A link into a directory the restore cannot write in fails, and no tree is linked there
-    return tree is not None and state_dir_mod.nearest_entry_problem(path.parent) is None
+    (``naming.register_refuses_links``) it reads each tree as ``check_tracked`` does: a tree in
+    such a cache is copied file by file with COPY among the modes, and its link refused with
+    none. Raises the ``OSError`` of the tree's lookup, as the restore meets it."""
+    tree = _linked_tree(
+        _Source(record, members), cache_root / "files", checkout_modes, links_refused
+    )
+    # A refused link, or a link into a directory the restore cannot write in, links no tree
+    return (
+        tree is not None
+        and cache.link_refusal(tree, path, links_refused) is None
+        and state_dir_mod.nearest_entry_problem(path.parent) is None
+    )
 
 
 def _check_linking(
-    path: pathlib.Path, source: _Source, cache_dir: pathlib.Path, *, tolerate_failed: bool
+    path: pathlib.Path,
+    source: _Source,
+    cache_dir: pathlib.Path,
+    links_refused: Mapping[str, str],
+    *,
+    tolerate_failed: bool,
 ) -> Check:
     """``check_tracked`` where the run's restore of missing tracked path ``path`` from
     ``source`` links each file by itself from ``cache_dir``, with no COPY among its checkout
-    modes and links allowed: it looks each object up and stats its owner execute bit before it
-    opens it through the link (``cache.link_checkout_problem``). The first absence leaves the
-    path absent with no warning; the first file whose bit is not the one its record holds
-    refuses the restore. Neither opens that object or a later one. An ``OSError`` of a lookup,
-    stat or open fails the restore, with its warning, before any later file is read.
+    modes: it looks each object up, refuses a link into a cache of ``links_refused`` and stats
+    the owner execute bit of any other before it opens it through the link
+    (``cache.link_checkout_problem``). The first absence leaves the path absent with no
+    warning; the first refused link, or file whose bit is not the one its record holds, refuses
+    the restore. Neither opens that object or a later one. An ``OSError`` of a lookup, stat or
+    open fails the restore, with its warning, before any later file is read.
 
     A file's restore makes the directory that holds the path before it checks its object out;
     a directory's restore stages the directory beside the path before it checks its first
     file out. Each fails first where it cannot write there (``_write_failure``). A file whose
-    directory exists is refused at a collision before its restore creates the staged link
-    there, the first write it makes in that directory, so that write is checked after the
-    collision. The restore opens the object through the link once it is made
+    directory exists is refused at a refused link or a collision before its restore creates the
+    staged link there, the first write it makes in that directory, so that write is checked
+    after them. The restore opens the object through the link once it is made
     (``cache._fstat_staged``), and this opens it before that write check: where the open and
     the write would both fail, the prediction and the run both fail with a warning, but the two
     warnings may name different errors.
 
     Raises:
-        CacheModeCollisionError: The restore reaches a file whose object's bit collides.
+        CacheError: The restore reaches a refused link, or a file whose object's bit collides
+            (``CacheModeCollisionError``).
     """
     at_path = source.members is None and path.parent.is_dir()
     if not at_path:
@@ -361,7 +388,9 @@ def _check_linking(
         if failed is not None:
             return failed
     try:
-        problem = cache.link_checkout_problem(path, source.hash, source.members, cache_dir)
+        problem = cache.link_checkout_problem(
+            path, source.hash, source.members, cache_dir, links_refused
+        )
     except OSError as e:
         return _failed(path, e, tolerate_failed=tolerate_failed)
     if isinstance(problem, str):
@@ -375,96 +404,26 @@ def _check_linking(
     return Check(Outcome.RESTORED, _created_inside(source.members))
 
 
-def _check_refusing(
-    path: pathlib.Path,
-    source: _Source,
-    cache_root: pathlib.Path,
-    checkout_modes: list[cache.CheckoutMode],
-    *,
-    tolerate_failed: bool,
-) -> Check:
-    """``check_tracked`` where the run's restore of missing tracked path ``path`` from
-    ``source`` refuses every link into the cache ``cache_root`` and has no COPY among
-    ``checkout_modes`` (``cache.refused_link_modes``): it refuses where it reaches a link, and
-    only there, opening no object.
-
-    A file's restore links its object, and a directory's restore that links the cache's whole
-    tree (``cache.linked_tree``, as a restore that records what it writes finds it) links that
-    tree: each makes the directory that holds the path and refuses before it writes there, so it
-    refuses once that directory exists or can be made, and fails, with a warning, where it
-    cannot. A file's restore first looks up its object (one the cache lacks makes it absent); a
-    directory's restore that starts from the cache's whole tree (``cache.restore_tree``) makes
-    that directory before it reads the tree or looks up any member's object, so it fails there
-    first, whatever it would then find (``_tree_start_failure``). Any other directory's
-    restore, one from a whole tree whose files it cannot stat included (it falls back to
-    restoring file by file), looks each member's object up one by one
-    (``cache.missing_linked_objects``; one the cache lacks makes it absent) before it reaches a
-    link, and stages the directory beside the path, as ``_write_failure`` checks, before it
-    links its first file and refuses; a listing that holds no file links nothing, so that
-    restore brings the directory back.
-
-    The refusal names the path and the cache's object store, not what the run's names: the
-    object or the tree it links, or, for a directory restored file by file, that file and its
-    object. The agreement tests compare only the words before those.
-
-    Raises:
-        CacheError: The restore reaches a link.
-    """
-    cache_dir = cache_root / "files"
-    try:
-        failed = _tree_start_failure(
-            path, source, cache_dir, checkout_modes, tolerate_failed=tolerate_failed
-        )
-        if failed is not None:
-            return failed
-        tree = _linked_tree(source, cache_dir, checkout_modes)
-        # The restore links a whole tree as it is, looking up no object of it. Any other one
-        # looks up each object it links before it reaches a link
-        absent = (
-            []
-            if tree is not None
-            else cache.missing_linked_objects(source.hash, source.members, cache_dir)
-        )
-    except OSError as e:
-        return _failed(path, e, tolerate_failed=tolerate_failed)
-    if absent:
-        return Check(Outcome.ABSENT, set())
-    members = source.members
-    if members is None or tree is not None:
-        # A restore that links the file or the whole tree makes the directory that holds the
-        # path and links before it writes there
-        if not path.parent.is_dir():
-            failed = _write_failure(path, tolerate_failed=tolerate_failed)
-            if failed is not None:
-                return failed
-        raise cache.unregistered_link_error(cache_dir, path, cache_root)
-    # Any other stages the directory beside the path, then links its first file
-    failed = _write_failure(path, tolerate_failed=tolerate_failed)
-    if failed is not None:
-        return failed
-    if members["files"]:
-        raise cache.unregistered_link_error(cache_dir, path, cache_root)
-    return Check(Outcome.RESTORED, _created_inside(members))
-
-
 def _tree_start_failure(
     path: pathlib.Path,
     source: _Source,
     cache_dir: pathlib.Path,
     checkout_modes: list[cache.CheckoutMode],
+    links_refused: Mapping[str, str],
     *,
     tolerate_failed: bool,
 ) -> Check | None:
     """``Outcome.FAILED`` where the restore of missing tracked directory ``path`` from
     ``source`` with ``checkout_modes``, the modes its checkout uses, starts from the cache's
-    whole tree of it (``cache.restore_tree``) and cannot make the directory that holds ``path``
+    whole tree of it (``cache.restore_tree``, with ``links_refused`` as it reads them) and cannot
+    make the directory that holds ``path``
     (``_write_failure``), else None. That restore makes the directory before it reads the tree
     or looks up any member's object, so it fails there whatever it would then find. An
     ``OSError`` of the tree's lookup is raised, as the restore meets it there."""
     if (
         not types.is_dir_hash(source.hash)
         or path.parent.is_dir()
-        or cache.restore_tree(source.hash, cache_dir, checkout_modes) is None
+        or cache.restore_tree(source.hash, cache_dir, checkout_modes, links_refused) is None
     ):
         return None
     return _write_failure(path, tolerate_failed=tolerate_failed)

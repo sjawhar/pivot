@@ -91,14 +91,15 @@ def acquire_problem(lock_dir: pathlib.Path, requests: list[LockRequest]) -> OSEr
     if problem is not None:
         return OSError(problem.errno, problem.strerror, os.fspath(lock_dir))
     for key in sorted({request["key"] for request in requests}):
-        problem = _open_problem(lock_path(lock_dir, key))
+        problem = open_problem(lock_path(lock_dir, key))
         if problem is not None:
             return problem
     return None
 
 
-def _open_problem(path: pathlib.Path) -> OSError | None:
-    """The error ``LocalFlockLockService.acquire_many``'s open of ``path`` meets, as reads tell,
+def open_problem(path: pathlib.Path) -> OSError | None:
+    """The error an open of the lock file ``path`` to read and write, made where none is (mode
+    0o644, ``LocalFlockLockService.acquire_many``, ``cache.restore_lock``), meets, as reads tell,
     in the kernel's order: the walk to it, then a directory or a socket there, then a read-only
     filesystem, then this user's access; a new file needs its directory's."""
     try:

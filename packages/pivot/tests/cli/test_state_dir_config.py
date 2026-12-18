@@ -583,8 +583,8 @@ def test_import_normalizes_or_ignores_source_state_dir(
         assert resolved["stage"] == "test/writes_state"
 
 
-# The source config `/source` gives at HEAD, as a parse of it names the file.
-_SOURCE_CONFIG = ".pivot/config.yaml at commit HEAD of /source"
+# The commit `/source` was locked at, which each read of it after resolving its ref is given.
+_SOURCE_COMMIT = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 
 def _helper_ignored_warning(shown: str) -> str:
@@ -617,12 +617,15 @@ def test_import_ignores_a_source_state_dir_that_is_not_a_repo_path(
     """0.5.2 read every source's locks from `.pivot`; an unusable value is reported, not refused.
     Text is shown as the path it is meant to be, and any other value by its kind."""
     source_config = config_io.parse_config_yaml(
-        f"core:\n  state_dir: {value}\n".encode(), "source config", file_at_commit=_SOURCE_CONFIG
+        f"core:\n  state_dir: {value}\n".encode(),
+        "source config",
+        path=".pivot/config.yaml of /source",
+        commit=_SOURCE_COMMIT,
     )
 
     with caplog.at_level(logging.WARNING, logger="pivot.import_artifact"):
         state_dir = import_artifact._remote_state_dir(
-            "/source", "HEAD", cast("dict[str, object]", source_config)
+            "/source", _SOURCE_COMMIT, cast("dict[str, object]", source_config)
         )
 
     assert state_dir == ".pivot"
@@ -646,7 +649,7 @@ def test_import_reads_pivot_when_the_source_names_no_state_dir(
     """A source config that names no state directory has its locks read from `.pivot`, with no
     warning."""
     with caplog.at_level(logging.WARNING, logger="pivot.import_artifact"):
-        state_dir = import_artifact._remote_state_dir("/source", "HEAD", source_config)
+        state_dir = import_artifact._remote_state_dir("/source", _SOURCE_COMMIT, source_config)
 
     assert state_dir == ".pivot"
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
@@ -672,7 +675,12 @@ def _helper_alias_chain_state_dir(calls: list[str]) -> dict[str, object]:
     text = helpers.doubling_alias_chain(18, _CREDENTIAL_TEXT) + "core:\n  state_dir: *l17\n"
     return cast(
         "dict[str, object]",
-        config_io.parse_config_yaml(text.encode(), "source config", file_at_commit=_SOURCE_CONFIG),
+        config_io.parse_config_yaml(
+            text.encode(),
+            "source config",
+            path=".pivot/config.yaml of /source",
+            commit=_SOURCE_COMMIT,
+        ),
     )
 
 
@@ -713,7 +721,7 @@ def test_import_names_a_source_state_dir_that_is_not_text_by_its_kind(
     calls = list[str]()
 
     with caplog.at_level(logging.WARNING, logger="pivot.import_artifact"):
-        found = import_artifact._remote_state_dir("/source", "HEAD", source_config(calls))
+        found = import_artifact._remote_state_dir("/source", _SOURCE_COMMIT, source_config(calls))
 
     assert found == state_dir
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == warnings

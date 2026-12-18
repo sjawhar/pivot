@@ -24,6 +24,19 @@ import xxhash
 import yaml
 
 _PIVOT = str(pathlib.Path(sys.executable).parent / "pivot")
+# `python -c _UNUSABLE_TMPDIR_PROBE <path> <pivot argument>...` runs pivot's CLI with ``tempfile``'s
+# directory at <path>, a file, so no temporary directory can be made, as a full or unusable
+# TMPDIR leaves it; an environment variable alone cannot, since ``tempfile`` falls back to /tmp
+_UNUSABLE_TMPDIR_PROBE = """\
+import sys
+import tempfile
+
+tempfile.tempdir = sys.argv.pop(1)
+
+from pivot import cli
+
+cli.cli()
+"""
 
 _PIPELINE = """\
 import pivot
@@ -627,7 +640,8 @@ def test_pull_dry_run_counts_the_files_of_a_listing_only_the_remote_holds(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
     """In a clone without a tracked directory's committed listing, the pull fetches the listing
-    from the remote and then the files it names. The dry run counts both, as the pull does."""
+    from the remote and then the files it names. The dry run counts both, as the pull does, also
+    where no temporary directory can be made: it reads the listing into memory."""
     root = _project(tmp_path / "source")
     env, _, bucket = _helper_remote(root, moto_services["s3"])
     (root / "store").mkdir()
@@ -639,8 +653,19 @@ def test_pull_dry_run_counts_the_files_of_a_listing_only_the_remote_holds(
     _helper_git(root, "commit", "-qm", "track store")
     clone = _helper_clone(tmp_path, root, env, bucket)
     (clone / "store.pvt.listing").unlink()  # as if the listing was never committed
+    not_a_directory = tmp_path / "unusable-tmpdir"
+    not_a_directory.write_text("")
 
-    dry_run = _pivot(clone, "pull", "--dry-run", "store", env=env)
+    dry_run = subprocess.run(
+        [sys.executable, "-c", _UNUSABLE_TMPDIR_PROBE, str(not_a_directory)]
+        + ["pull", "--dry-run", "store"],
+        cwd=clone,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
     pulled = _pivot(clone, "pull", "store", env=env)
 
     assert dry_run.returncode == 0, dry_run.stdout + dry_run.stderr

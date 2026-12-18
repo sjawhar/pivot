@@ -42,7 +42,6 @@ input it is hashed whole.
 from __future__ import annotations
 
 import contextlib
-import functools
 import logging
 import os
 import pathlib
@@ -281,6 +280,7 @@ class IgnoreFilter:
         directory_str = self._normalize_path(directory)
         patterns = self._snapshot()
         if not patterns or self._is_protected(directory_str):
+            self._directory_kept(directory_str)
             return None
         at_root = directory_str == "."
         # A line over the star-run limit is matched here by its ``input_match``, which errs
@@ -295,6 +295,7 @@ class IgnoreFilter:
         if excluding is not None:
             self._warn_ignored_directory(directory_str, excluding)
             return None
+        self._directory_kept(directory_str)
 
         text_prefix = "" if at_root else directory_str + "/"
         prefix = b"" if at_root else _encode(directory_str) + b"/"
@@ -307,6 +308,13 @@ class IgnoreFilter:
 
         return ignored
 
+    def _directory_kept(self, directory: str) -> None:
+        """A check found ``directory`` not ignored: forget the warning given before that
+        .pivotignore ignored it (``_warn_ignored_directory``), so a pattern that ignores it again
+        is named again."""
+        if self._project_root is not None:
+            read_warnings.forget(logger, self._project_root / directory)
+
     def invalidate(self) -> None:
         """Force reload of patterns on next access."""
         with self._lock:
@@ -315,7 +323,10 @@ class IgnoreFilter:
 
     def _warn_ignored_directory(self, directory: str, excluding: _Pattern) -> None:
         """Warn that .pivotignore ignores the input directory ``directory``, so its hash keeps
-        every file, once per process while .pivotignore is unchanged on disk."""
+        every file, once per process while .pivotignore is unchanged on disk, and again after a
+        check found the directory kept (``_directory_kept``). The warning is keyed on the
+        directory, with .pivotignore's state, apart from the warnings a read of .pivotignore
+        gives, which a read that gives none forgets (``_load_ignore_file``)."""
         if self._project_root is None:
             return
         with self._lock:
@@ -335,10 +346,7 @@ class IgnoreFilter:
                 + "Narrow the pattern to name only files inside it."
             )
         read_warnings.warn_once(
-            logger,
-            self._project_root / ".pivotignore",
-            -1 if mtime_ns is None else mtime_ns,
-            message,
+            logger, self._project_root / directory, -1 if mtime_ns is None else mtime_ns, message
         )
 
     def _snapshot(self) -> tuple[_Pattern, ...]:
@@ -420,12 +428,19 @@ class IgnoreFilter:
         return original.endswith("/")
 
 
+# The check of whether an ignore file can be read, keying its read failure apart from the
+# warnings about its lines (``read_warnings.warn_once``).
+_READ_CHECK = "read"
+
+
 def _load_ignore_file(
     path: pathlib.Path, source_name: str
 ) -> tuple[tuple[_Pattern, ...], int | None]:
     """The patterns of the ignore file at ``path`` and its ``st_mtime_ns`` (from fstat, so the
     two agree). Each warning about the file is given once per process while it is unchanged on
-    disk (``read_warnings.warn_once``), however many filters read it.
+    disk (``read_warnings.warn_once``), however many filters read it; a read that finds the file
+    readable, absent, or with no pattern to name, shows the problem named before gone, so it is
+    named again if it comes back.
 
     The file is read as bytes, as git reads it, so no content can make it fail: a byte that is
     not UTF-8 matches the same byte in a name.
@@ -435,15 +450,30 @@ def _load_ignore_file(
             data = f.read()
             mtime_ns = os.fstat(f.fileno()).st_mtime_ns
     except FileNotFoundError:
+        read_warnings.forget(logger, path, _READ_CHECK)
+        read_warnings.forget(logger, path)
         return (), None
     except OSError as e:
         read_warnings.warn_once(
-            logger, path, read_warnings.mtime_ns(path), f"Failed to read {source_name}: {e}"
+            logger,
+            path,
+            read_warnings.mtime_ns(path),
+            f"Failed to read {source_name}: {e}",
+            check=_READ_CHECK,
         )
         return (), None
-    return _parse(
-        data, source_name, functools.partial(read_warnings.warn_once, logger, path, mtime_ns)
-    ), mtime_ns
+    read_warnings.forget(logger, path, _READ_CHECK)
+    warned = False
+
+    def warn(message: str) -> None:
+        nonlocal warned
+        warned = True
+        read_warnings.warn_once(logger, path, mtime_ns, message)
+
+    patterns = _parse(data, source_name, warn)
+    if not warned:
+        read_warnings.forget(logger, path)
+    return patterns, mtime_ns
 
 
 def _parse(data: bytes, source_name: str, warn: Callable[[str], None]) -> tuple[_Pattern, ...]:

@@ -1513,11 +1513,17 @@ def open_readonly(
 
 def open_state_database(state_dir: pathlib.Path, *, writes: bool) -> None:
     """The start's open of the state database in ``state_dir``, which the start's state-directory
-    check found there for this user to write, or able to be made (``state_dir.start_refusal``):
-    with ``writes``, the open to write, which makes the state directory
-    (``state_dir.make_state_dir``) and the database where there are none. Any other failure of
-    the open is the run's alone.
+    check found there or able to be made (``state_dir.start_refusal``): in both modes, the read
+    that tells whether this user can write a database that is there
+    (``state_dir.database_write_problem``); with ``writes``, the open to write, which makes the
+    state directory (``state_dir.make_state_dir``) and the database where there are none. Any
+    other failure of the open is the run's alone.
+
+    Raises:
+        PermissionError: This user cannot write the database that is there.
     """
+    if (problem := state_dir_mod.database_write_problem(state_dir)) is not None:
+        raise problem
     if writes:
         StateDB(state_dir).close()
         return

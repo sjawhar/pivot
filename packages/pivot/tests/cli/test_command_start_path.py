@@ -743,12 +743,9 @@ _CASES = [
 
 @pytest.fixture
 def remote(moto_services: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> str:
-    """A fresh bucket on the in-process moto server, as the URL of a remote that this process's
-    environment reaches."""
-    made = helpers.s3_bucket(moto_services["s3"])
-    for name, value in made.remote.env.items():
-        monkeypatch.setenv(name, value)
-    return made.remote.url
+    """A fresh bucket on the in-process moto server (``helpers.reached_s3_bucket``), as the URL
+    of a remote that this process's environment reaches."""
+    return helpers.reached_s3_bucket(moto_services["s3"], monkeypatch).remote.url
 
 
 @pytest.mark.parametrize("mode", _MODES)
