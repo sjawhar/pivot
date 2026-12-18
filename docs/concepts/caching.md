@@ -469,6 +469,11 @@ differences:
 - A command-line usage error is outside this rule.
 - A prediction confirms a remote object without reading its bytes, so only
   `pivot repro` finds a remote object whose bytes fail their hash.
+- Stages with no order between them settle at the same time in the run. Where one
+  such stage's remote-row download brings an object that another reads by hash,
+  the run's outcome for the reader can depend on which settles first; a
+  prediction gives the outcome of the execution order, as it does where a
+  failing stage ends a fail-fast run before a mapped stage expands.
 
 The first stage a run sends to a worker starts its worker pool, which first
 refuses a project file that would hide a module its workers import. A prediction

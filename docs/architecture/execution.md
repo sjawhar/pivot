@@ -973,12 +973,21 @@ the cache, foreseeing each download `fetch_row` makes there: where staging an
 object in the cache would fail, the prediction names the run's miss (`object …
 could not be downloaded: …`) and the stage runs; an object whose path in the
 cache another entry holds stays missing, as the download keeps that entry.
-A walk keeps what the run's downloads put in the cache (`storage.cache.Published`): each
-object and listing a row it read names, from that stage on, and the remote index entries a
-restore from a row records. Every later read of the cache in the walk counts them, as the run
-reads the cache its earlier downloads left: hashing a symlink checkout's link to such an object
-(whose size a listing records, else the remote's size read gives), an output's or a read
-object's presence, a listing the cache lacks, and the index.
+A walk keeps what the run's downloads put in the cache (`storage.cache.Published`): from the
+stage whose row it read on, each object and listing that row's download lands, a miss's
+included (each transfer of the run's batch stands alone), and, once that stage's step
+succeeds, the remote index entries its restore records. A later walk of the same command
+takes these on where it reaches that stage. Each later read that decides a stage counts them,
+as the run reads the cache its earlier downloads left: hashing a symlink checkout's link to
+such an object (whose size a listing records, else the remote's size read gives), an output's
+or a read object's presence, a listing the cache lacks, and the index. The row read itself
+(`lookup_row`) does not: it reads again from the remote each listing of its row that the
+cache lacks, whatever an earlier row's read brought, so it repeats that request, with the
+same outcome. The walk applies an earlier stage's download before it decides a later one,
+which is the run's order for a stage's ancestors, and for every stage when one worker runs
+them (`max_workers: 1`); with more workers the run settles stages the DAG does not order at
+the same time, so whether one of them finds another's download in the cache is the run's own
+race.
 Execution uses `fetch_row` and verifies downloaded objects before the
 coordinator restores them.
 

@@ -271,8 +271,8 @@ Run-cache rows pushed to 'origin': 2 created, 0 already on the remote, 0 repaire
 ```
 
 In another clone, see which stages the remote's rows restore (nothing is restored and nothing from the
-remote enters the cache: a directory listing the cache lacks is read from the remote into a temporary
-directory), then restore them:
+remote enters the cache or is written to disk: a directory listing the cache lacks is read from the
+remote into memory), then restore them:
 
 ```bash
 pivot status --remote-run-cache
@@ -362,8 +362,8 @@ never read
   stage's objects, counting a committed listing the push would store in the cache as the
   cache's, then reads the row already at the stage's key, its bytes alone, and checks it as the
   push checks it. A directory listing that row names and the cache lacks is taken from such a
-  committed listing, else read from the remote when the remote holds it, through a temporary
-  directory that it removes; each listing is checked against the row's file count and size for
+  committed listing, else read from the remote into memory when the remote holds it, writing
+  nothing to disk; each listing is checked against the row's file count and size for
   its directory. It names on stderr each stage the push would name, in the same words, and exits
   1 where the push would fail; a row the push would leave `unreadable` is named and does not
   fail it. It does not foresee an upload or a write failing later, or another writer changing
