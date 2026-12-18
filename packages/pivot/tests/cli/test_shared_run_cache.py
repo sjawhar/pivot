@@ -607,7 +607,13 @@ def test_predictions_of_an_instance_its_remote_expansion_lacks_agree_with_the_ru
         f"{dry.stdout}{dry.stderr}\n--- --explain\n{explain.stdout}{explain.stderr}"
         + f"\n--- the run\n{ran.stdout}{ran.stderr}"
     )
-    found = keep_going_agreement.disagreements(dry, ran, roots=(made.b,), mapped=("p/cut",))
+    found = keep_going_agreement.disagreements(
+        dry,
+        ran,
+        roots=(made.b,),
+        mapped=("p/cut",),
+        producers=keep_going_agreement.discovered_producers(made.b),
+    )
     assert found == [], f"{found}\n{shown}"
     outcomes = _outcomes(ran.stdout)
     assert (ran.returncode, outcomes["p/plan"], outcomes["p/pick"]) == (

@@ -16,7 +16,7 @@ import shlex
 import typing
 from collections.abc import Callable, Iterator, Mapping
 
-from pivot import config_files, exceptions, project
+from pivot import config_files, exceptions, project, read_warnings
 
 if typing.TYPE_CHECKING:
     from pivot.storage.lock import DirectoryRecord
@@ -29,10 +29,6 @@ logger = logging.getLogger(__name__)
 class StateDirWarnings(typing.TypedDict):
     """What one invocation has already reported about the state directory."""
 
-    # Global config files whose ignored core.state_dir was reported.
-    ignored_global: set[pathlib.Path]
-    # Project config files whose unusable state directory was reported.
-    unusable: set[pathlib.Path]
     # Configured state directories whose 0.5.2 lock layout was reported.
     legacy: set[pathlib.Path]
     # Effective cache directories reported as overlapping the stage-lock directory.
@@ -129,7 +125,7 @@ class StateDirInvocation(typing.TypedDict):
     # None under --quiet and for a worker's stage: these warnings stay silent.
     reported: StateDirWarnings | None
     # A library entry point's record (``entry_invocation``): it reports only a path that cannot
-    # become a directory, once per pipeline load (``report_unusable_path_to_library``).
+    # become a directory, at its pipeline's load (``report_unusable_path_to_library``).
     library: bool
     # What ordering a stage's two locks needs, kept for the whole record
     # (``lock.resolve_stage_lock_path``).
@@ -389,10 +385,13 @@ def _state_dir_or_default(
     if isinstance(resolution, pathlib.Path):
         return resolution
     config_path = root / ".pivot" / "config.yaml"
-    reported = _reported()
-    if warn and reported is not None and config_path not in reported["unusable"]:
-        reported["unusable"].add(config_path)
-        logger.warning(_unusable_message(root, resolution))
+    if warn and _reported() is not None:
+        read_warnings.warn_once(
+            logger,
+            config_path,
+            read_warnings.mtime_ns(config_path),
+            _unusable_message(root, resolution),
+        )
     return root / ".pivot"
 
 
@@ -411,14 +410,15 @@ def _unusable_message(
 
 
 def report_unusable_path_to_library(root: pathlib.Path, resolution: StateDirResolution) -> None:
-    """Warn a library caller, at each pipeline load, that the configured path cannot be used.
+    """Warn a library caller, at a pipeline load, that the configured path cannot be used: once
+    per process while ``<root>/.pivot/config.yaml`` is unchanged on disk.
 
     The pipeline keeps the outcome its load decided: its runs and the commands that decide them
     fall back to ``.pivot`` or refuse as ``pivot repro`` does (``start_refusal``), and a run of
     it refuses once the path can be used (``discovery.require_current_state_dirs``), so the
-    caller gets the warning a command prints, once per load: where the run refuses, the one line
-    it refuses with, as no ``.pivot`` is used. Silent under a CLI invocation, which reports it
-    once per command, and in a worker.
+    caller gets the warning a command prints: where the run refuses, the one line it refuses
+    with, as no ``.pivot`` is used. Silent under a CLI invocation, which reports it itself, and
+    in a worker.
     """
     invocation = _invocation.get()
     if (
@@ -427,10 +427,14 @@ def report_unusable_path_to_library(root: pathlib.Path, resolution: StateDirReso
         and isinstance(resolution, exceptions.StateDirTargetError)
     ):
         refusal = start_refusal(root)
-        logger.warning(
+        config_path = root / ".pivot" / "config.yaml"
+        read_warnings.warn_once(
+            logger,
+            config_path,
+            read_warnings.mtime_ns(config_path),
             _unusable_message(root, resolution)
             if refusal is None
-            else exceptions.describe_error(refusal)
+            else exceptions.describe_error(refusal),
         )
 
 
@@ -768,13 +772,12 @@ def begin_invocation(
     the outcome for a path that cannot be used included, so the worker reads every state file
     where its Pivot process does. A ``core.state_dir`` edited during a ``--watch`` session
     reaches a worker only through the reload the edit starts, whose pipeline resolves it again.
-    With ``report``, each state-directory problem is warned once; without it,
-    none is, except that a ``library`` record reports an unusable path at each pipeline load.
+    With ``report``, each state-directory problem is warned once (one about a config file once
+    per process while that file is unchanged on disk); without it, none is, except that a
+    ``library`` record reports an unusable path at its pipeline's load.
     """
     reported = (
         StateDirWarnings(
-            ignored_global=set[pathlib.Path](),
-            unusable=set[pathlib.Path](),
             legacy=set[pathlib.Path](),
             cache_stage_overlap=set[tuple[pathlib.Path, pathlib.Path]](),
             unignored_caches=set[pathlib.Path](),
@@ -837,9 +840,10 @@ def entry_invocation(
     load decided, so its fingerprints and its runs use the directory its stages' locks are in,
     or refuse as ``pivot repro`` does, and read no config. A CLI invocation, or an entry point
     already in progress, holds the record for the whole call, and this leaves it alone. The
-    record reports one thing: each pipeline loaded under it warns once when the path
-    ``core.state_dir`` names cannot be used (``report_unusable_path_to_library``), as a command
-    would; a library caller's other state-directory warnings stay silent.
+    record reports one thing: a pipeline loaded under it warns when the path ``core.state_dir``
+    names cannot be used (``report_unusable_path_to_library``), as a command would, once per
+    process while the config file is unchanged; a library caller's other state-directory
+    warnings stay silent.
 
     Yields the record's resolutions by project root, so the caller can keep them.
     """
@@ -887,26 +891,28 @@ def ignored_global_state_dir_message(
 
 
 def warn_if_global_state_dir_ignored(root: pathlib.Path, *, shadowed: bool) -> None:
-    """Log, once per invocation, that the global config's ``core.state_dir`` is ignored.
+    """Log that the global config's ``core.state_dir`` is ignored, once per process while the
+    global config file is unchanged on disk.
 
     Silent outside an invocation that reports (``begin_invocation``). ``shadowed`` says the
     project sets its own value. The global file is read only to decide whether to warn: when it
     cannot be read, this says nothing, and reporting that stays with the normal config load.
     """
-    reported = _reported()
-    if reported is None:
+    if _reported() is None:
         return
     global_path = config_files.get_global_config_path()
-    if global_path in reported["ignored_global"]:
-        return
     try:
         present, _ = config_files.read_config_file_value(global_path, "core.state_dir")
     except (exceptions.ConfigError, UnicodeDecodeError):
         return
     if not present:
         return
-    reported["ignored_global"].add(global_path)
-    logger.warning(ignored_global_state_dir_message(global_path, root, shadowed=shadowed))
+    read_warnings.warn_once(
+        logger,
+        global_path,
+        read_warnings.mtime_ns(global_path),
+        ignored_global_state_dir_message(global_path, root, shadowed=shadowed),
+    )
 
 
 def report_ignored_global_state_dir() -> bool:

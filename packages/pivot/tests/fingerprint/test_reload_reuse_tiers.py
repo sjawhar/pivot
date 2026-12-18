@@ -442,7 +442,7 @@ def test_no_fingerprint_loader_source_trust_precedes_every_reuse_tier(
 
 def test_current_untrusted_source_keeps_explain_diffs_and_vetoes_pull_recovery() -> None:
     marked = {"self:stage": "aaa", f"{skip.UNREADABLE_SOURCE_KEY_PREFIX}helper": ""}
-    no_lock = skip.check_stage(None, marked, {}, {}, [], explain=True)
+    no_lock = skip.check_stage(None, marked, {}, {}, [])
     assert no_lock["changed"] is True
     assert source_races.run_cache_reached(marked, None) is False
 
@@ -460,7 +460,6 @@ def test_current_untrusted_source_keeps_explain_diffs_and_vetoes_pull_recovery()
         {"alpha": 2},
         {},
         [pivot_types.ArtifactIdentity("s", "other")],
-        explain=True,
         unavailable_reads=pivot_types.UnavailableReads(reason="read object missing", pullable=True),
     )
     assert explained["changed"] is True
@@ -474,7 +473,6 @@ def test_current_untrusted_source_keeps_explain_diffs_and_vetoes_pull_recovery()
         {"alpha": 1},
         {},
         [pivot_types.ArtifactIdentity("s", "out")],
-        explain=True,
         unavailable_reads=pivot_types.UnavailableReads(reason="read object missing", pullable=True),
     )
     assert same_state["changed"] is True

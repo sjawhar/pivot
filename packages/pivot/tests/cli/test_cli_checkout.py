@@ -1114,22 +1114,27 @@ def test_checkout_pvt_without_pipeline(
         assert "no pipeline" not in result.output.lower()
 
 
-def test_a_second_checkout_in_one_process_warns_again_about_an_unreadable_pvt(
+def test_a_second_checkout_in_one_process_warns_again_about_an_unreadable_pvt_once_it_changes(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
-    """Two `pivot checkout` commands run in one process, as an embedder or a test does. Each
-    says once that it skips `junk.pvt`: what one command printed does not silence the next."""
+    """`pivot checkout` commands run in one process, as an embedder or a test does: the first
+    says once that it skips `junk.pvt`, a second says nothing more while the file is unchanged on
+    disk, and a third, once it changed, says it again."""
     with isolated_pivot_dir(runner, tmp_path):
         pathlib.Path(".pivot", "cache", "files").mkdir(parents=True)
-        pathlib.Path("junk.pvt").write_text("not a pvt\n")
+        junk = pathlib.Path("junk.pvt")
+        junk.write_text("not a pvt\n")
+        os.utime(junk, ns=(1_000_000_000, 1_000_000_000))
 
         outputs = [runner.invoke(cli.cli, ["checkout"]).output for _ in range(2)]
+        os.utime(junk, ns=(2_000_000_000, 2_000_000_000))
+        outputs.append(runner.invoke(cli.cli, ["checkout"]).output)
 
     skipped = [
         [line for line in out.splitlines() if "Skipping" in line and "junk.pvt" in line]
         for out in outputs
     ]
-    assert [len(lines) for lines in skipped] == [1, 1], outputs
+    assert [len(lines) for lines in skipped] == [1, 0, 1], outputs
 
 
 def test_checkout_all_without_pipeline(

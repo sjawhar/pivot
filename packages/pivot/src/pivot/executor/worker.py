@@ -1296,11 +1296,7 @@ def _execute_stage(
                         StateChange(kind=OutputMessageKind.STATE, stage=stage_name, state="running")
                     )
                 with stage_io.PIVOT_IO:
-                    lock_data = production_lock.read(
-                        cache_dir=store.cache_dir,
-                        warn_old_format=False,
-                        warn_newer_format=False,
-                    )
+                    lock_data = production_lock.read(cache_dir=store.cache_dir, warn=False)
 
                 with _open_state_db(state_dir) as state_db:
                     # The *.pvt files the stage claims in its outputs: its lock's, and its

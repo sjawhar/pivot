@@ -29,9 +29,6 @@ if TYPE_CHECKING:
 from pivot import display, exceptions, names, project
 from pivot.cli import decorators as cli_decorators
 
-_WARNED_CONTEXT_KEY = "_pivot_warned"
-"""The key of a command's ``warned_in_context`` set in its click context object."""
-
 
 class NoPipelineError(exceptions.PivotError):
     """Raised when no Pipeline is available in context."""
@@ -573,23 +570,6 @@ def restorable_tracked_files(
     return RestorableTracked(files, frozenset(linked))
 
 
-def warned_in_context() -> set[str]:
-    """The warnings about ``.pvt`` files this command has printed, kept in its click context
-    (``track.discover_pvt_files``' ``warned``): a pull and the checkout it runs, or a status and
-    the pull count it shows, discover the files twice and say each thing they skip once. A new
-    command starts with none; outside a command the set is a new one each time."""
-    ctx = click.get_current_context(silent=True)
-    if ctx is None:
-        return set[str]()
-    if ctx.obj is None:
-        ctx.obj = {}
-    obj = cast("dict[str, Any]", ctx.obj)
-    warned = obj.get(_WARNED_CONTEXT_KEY)
-    if not isinstance(warned, set):
-        warned = obj[_WARNED_CONTEXT_KEY] = set[str]()
-    return cast("set[str]", warned)
-
-
 def _json_default(obj: Any) -> Any:  # noqa: ANN401 - json.dumps default requires Any
     """Handle non-standard JSON types in JSONL output."""
     if isinstance(obj, enum.Enum):
@@ -697,6 +677,33 @@ _REMOTE_KEYS_IN_A_SESSION = (
 )
 
 
+class _RemoteMode(enum.Enum):
+    """How a mode of `pivot repro` takes the remote options (``_remote_mode``); a prediction's
+    value is its option, as its messages name it."""
+
+    SESSION = "session"
+    """A --watch, --serve or --tui session, with --dry-run or --explain too: neither remote."""
+    DRY_RUN = "--dry-run"
+    """--dry-run outside a session: it reads the remote's rows and pushes nothing."""
+    EXPLAIN = "--explain"
+    """--explain outside a session, with --dry-run too: as ``DRY_RUN``."""
+    RUN = "run"
+    """A one-shot run: it reads the remote's rows and pushes each stage it finishes."""
+
+
+def _remote_mode(
+    *, watch: bool, serve: bool, tui: bool, dry_run: bool, explain: bool
+) -> _RemoteMode:
+    """The mode of `pivot repro`'s flags, as the remote options read it."""
+    if watch or serve or tui:
+        return _RemoteMode.SESSION
+    if explain:
+        return _RemoteMode.EXPLAIN
+    if dry_run:
+        return _RemoteMode.DRY_RUN
+    return _RemoteMode.RUN
+
+
 def refuse_remote_options(  # noqa: PLR0913 - one flag per mode that decides
     remote_run_cache: bool | None,
     push: bool | None,
@@ -711,14 +718,14 @@ def refuse_remote_options(  # noqa: PLR0913 - one flag per mode that decides
     --serve or --tui session takes neither ``--remote-run-cache`` nor ``--push``, with --dry-run
     or --explain too; else --dry-run and --explain finish no stage, so they take no ``--push``.
     """
-    if watch or serve or tui:
-        if remote_run_cache or push:
-            raise click.UsageError(_REMOTE_OPTIONS_IN_A_SESSION)
-        return
-    if (dry_run or explain) and push:
-        option = "--explain" if explain else "--dry-run"
-        why = "it finishes no stage" if explain else "a dry run finishes no stage"
-        raise click.UsageError(f"--push cannot be used with {option}: {why}")
+    mode = _remote_mode(watch=watch, serve=serve, tui=tui, dry_run=dry_run, explain=explain)
+    if mode is _RemoteMode.SESSION and (remote_run_cache or push):
+        raise click.UsageError(_REMOTE_OPTIONS_IN_A_SESSION)
+    if mode in (_RemoteMode.DRY_RUN, _RemoteMode.EXPLAIN) and push:
+        why = (
+            "it finishes no stage" if mode is _RemoteMode.EXPLAIN else "a dry run finishes no stage"
+        )
+        raise click.UsageError(f"--push cannot be used with {mode.value}: {why}")
 
 
 def repro_remote_refs(  # noqa: PLR0913 - one flag per mode that decides
@@ -745,21 +752,24 @@ def repro_remote_refs(  # noqa: PLR0913 - one flag per mode that decides
     sessions, get the remote they read rows from."""
     from pivot import config
 
-    if watch or serve or tui:
-        if (remote_run_cache is None and config.get_remote_run_cache()) or (
-            push is None and config.get_remote_push_on_repro()
-        ):
-            click.echo(_REMOTE_KEYS_IN_A_SESSION, err=True)
-        return None, None
-    if dry_run or explain:
-        run_cache_remote = remote_run_cache_ref(remote_run_cache)
-        if push_ref(push) is not None:
-            option = "--explain" if explain else "--dry-run"
-            click.echo(
-                f"remote.push_on_repro does not apply to {option}: it pushes nothing", err=True
-            )
-        return run_cache_remote, None
-    return remote_run_cache_ref(remote_run_cache), push_ref(push)
+    mode = _remote_mode(watch=watch, serve=serve, tui=tui, dry_run=dry_run, explain=explain)
+    match mode:
+        case _RemoteMode.SESSION:
+            if (remote_run_cache is None and config.get_remote_run_cache()) or (
+                push is None and config.get_remote_push_on_repro()
+            ):
+                click.echo(_REMOTE_KEYS_IN_A_SESSION, err=True)
+            return None, None
+        case _RemoteMode.DRY_RUN | _RemoteMode.EXPLAIN:
+            run_cache_remote = remote_run_cache_ref(remote_run_cache)
+            if push_ref(push) is not None:
+                click.echo(
+                    f"remote.push_on_repro does not apply to {mode.value}: it pushes nothing",
+                    err=True,
+                )
+            return run_cache_remote, None
+        case _RemoteMode.RUN:
+            return remote_run_cache_ref(remote_run_cache), push_ref(push)
 
 
 def row_pushes_line(head: str, pushes: Iterable[RowPush], *, not_committed: bool) -> str:

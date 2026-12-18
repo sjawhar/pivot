@@ -2060,12 +2060,13 @@ def test_memo_vouched_directory_still_skips_a_pvt_whose_path_leaves_the_project(
     outside = tmp_path / "outside"
     outside.mkdir()
     (memo_project / "c" / "link").symlink_to(outside)
-    track.write_pvt_file(
-        memo_project / "c" / "escape.csv.pvt",
-        track.PvtData(path="link/escape.csv", hash="0" * 16, size=1),
-    )
+    escape = memo_project / "c" / "escape.csv.pvt"
+    track.write_pvt_file(escape, track.PvtData(path="link/escape.csv", hash="0" * 16, size=1))
     _helper_settle(monkeypatch)
     _helper_record(memo_project)
+    # The walk that recorded the memo named the .pvt already, and a .pvt is named once while it
+    # is unchanged on disk: with another mtime, only the warm walk's read of it names it now.
+    os.utime(escape, ns=(1_000_000_000, 1_000_000_000))
     caplog.set_level(logging.WARNING, logger=track.logger.name)
     caplog.clear()
 

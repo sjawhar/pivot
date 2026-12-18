@@ -1,5 +1,6 @@
 import collections.abc
 import copy
+import logging
 import os
 import pathlib
 import stat
@@ -9,7 +10,6 @@ from typing import Any
 
 import pytest
 import ruamel.yaml.comments
-import ruamel.yaml.error
 
 from pivot import config_files, exceptions, project
 from pivot.config import io, models
@@ -213,10 +213,16 @@ def test_parse_yaml_marks_an_error_in_bytes_or_text_by_line_and_column_alone(
     assert [part for part in ("wJalr", "K7MDENG", "foo: ") if part in printed] == [], printed
 
 
-def test_parse_yaml_warns_of_an_anchor_given_twice_in_bytes_by_line_and_column_alone() -> None:
+def _helper_anchor_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [record.getMessage() for record in caplog.records if record.name == "pivot.config_files"]
+
+
+def test_parse_yaml_warns_of_an_anchor_given_twice_in_bytes_by_line_and_column_alone(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """An anchor that bytes give twice warns once, its name by the config key rule and each
     occurrence by its line and column, showing no line of the stream."""
-    with pytest.warns(ruamel.yaml.error.ReusedAnchorWarning) as caught:
+    with caplog.at_level(logging.WARNING, logger="pivot.config_files"):
         data = config_files.parse_yaml(
             b"a: &s3://u:wJalr/K7MDENG@bucket/x 1\nb: &s3://u:wJalr/K7MDENG@bucket/x 2\n",
             "remote config",
@@ -224,11 +230,36 @@ def test_parse_yaml_warns_of_an_anchor_given_twice_in_bytes_by_line_and_column_a
         )
 
     assert data == {"a": 1, "b": 2}
-    assert [str(warning.message) for warning in caught] == [
+    assert _helper_anchor_warnings(caplog) == [
         "\nfound duplicate anchor 's3://***'\n"
         + 'first occurrence   in "<file>", line 1, column 4\n'
         + 'second occurrence   in "<file>", line 2, column 4'
     ]
+
+
+def test_a_config_file_that_gives_an_anchor_twice_warns_once_until_it_changes(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Reads of a config file that gives one anchor twice warn once while the file is unchanged
+    on disk, however many readers read it (`status` reads each file more than once), and again
+    once it changes, as a long-lived process reads it."""
+    path = tmp_path / "config.yaml"
+    path.write_bytes(b"a: &plain 1\nb: &plain 2\n")
+    os.utime(path, ns=(1_000_000_000, 1_000_000_000))
+
+    with caplog.at_level(logging.WARNING, logger="pivot.config_files"):
+        for _ in range(2):
+            assert config_files.load_yaml(path, as_dict=True) == {"a": 1, "b": 2}
+        once = _helper_anchor_warnings(caplog)
+        os.utime(path, ns=(2_000_000_000, 2_000_000_000))
+        config_files.load_yaml(path, as_dict=True)
+
+    assert once == [
+        "\nfound duplicate anchor 'plain'\n"
+        + f'first occurrence   in "{path}", line 1, column 4\n'
+        + f'second occurrence   in "{path}", line 2, column 4'
+    ]
+    assert _helper_anchor_warnings(caplog) == once * 2
 
 
 @pytest.mark.parametrize(
@@ -239,7 +270,7 @@ def test_parse_yaml_warns_of_an_anchor_given_twice_in_bytes_by_line_and_column_a
     ],
 )
 def test_parse_yaml_shows_an_anchor_name_escaped_once(
-    name: str, shown: str, absent: tuple[str, ...]
+    caplog: pytest.LogCaptureFixture, name: str, shown: str, absent: tuple[str, ...]
 ) -> None:
     r"""The error for an undefined alias and the warning for an anchor given twice show the
     anchor's name by the config key rule, a control character escaped once, quoted as Python
@@ -248,11 +279,11 @@ def test_parse_yaml_shows_an_anchor_name_escaped_once(
     them, and a URL up to `://`, its password, host and path hidden."""
     with pytest.raises(exceptions.ConfigError) as raised:
         config_files.parse_yaml(f"a: *{name}\n", "src", as_dict=False)
-    with pytest.warns(ruamel.yaml.error.ReusedAnchorWarning) as caught:
+    with caplog.at_level(logging.WARNING, logger="pivot.config_files"):
         config_files.parse_yaml(f"x: &{name} 1\ny: &{name} 2\n", "src", as_dict=False)
 
     error = str(raised.value)
-    warned = [str(warning.message) for warning in caught]
+    warned = _helper_anchor_warnings(caplog)
     assert error == (
         f"Invalid YAML in src: found undefined alias {shown}\n" + '  in "<file>", line 1, column 4'
     )

@@ -4,6 +4,7 @@ import os
 import pathlib
 import sys
 import threading
+import types
 from collections.abc import Callable
 from typing import Any
 
@@ -12,9 +13,10 @@ import ruamel.yaml.composer
 import ruamel.yaml.constructor
 from tests import helpers
 
-from pivot import depth_bound, fingerprint, import_origin, loaded_source, project
+from pivot import depth_bound, fingerprint, gc_guard, import_origin, loaded_source, project
 from pivot import state_dir as state_dir_mod
 from pivot.config import io as config_io
+from pivot.config import models as config_models
 from pivot.storage import state
 
 # Each case arranges one handler that catches more than `RecursionError` on the fingerprint path,
@@ -191,6 +193,16 @@ def _arrange_config_merge(
     return _helper_unsafe_config(tmp_path, monkeypatch, calls, config_io, "_merged")
 
 
+def _arrange_config_checkout_mode(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, calls: list[str]
+) -> _Arranged:
+    """The setting, where validating a checkout mode of the merged configuration reaches the
+    bound, inside the handler of `config.models._checkout_mode_item`."""
+    guard = types.SimpleNamespace(pause_gc=gc_guard.pause_gc)
+    monkeypatch.setattr(config_models, "gc_guard", guard)
+    return _helper_unsafe_config(tmp_path, monkeypatch, calls, guard, "pause_gc")
+
+
 def _arrange_by_name_mark(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, calls: list[str]
 ) -> _Arranged:
@@ -266,6 +278,7 @@ def _helper_assert_met_again_at_a_fixed_depth(arranged: _Arranged, calls: list[s
         pytest.param(_arrange_config_composition, id="config_compose_document"),
         pytest.param(_arrange_config_construction, id="config_construct_object"),
         pytest.param(_arrange_config_merge, id="config_refusing_too_deep"),
+        pytest.param(_arrange_config_checkout_mode, id="config_checkout_mode_item"),
         pytest.param(_arrange_by_name_mark, id="fingerprinted_by_name"),
         pytest.param(_arrange_producing_state_dir, id="producing_state_dir"),
     ],

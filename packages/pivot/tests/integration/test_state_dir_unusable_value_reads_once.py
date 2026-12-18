@@ -40,10 +40,10 @@ def main() -> None:
     parse = config_files.parse_yaml
     parses = [0]
 
-    def counted(stream, source, *, as_dict):
+    def counted(stream, source, **options):
         if pathlib.Path(str(source)).name == "config.yaml":
             parses[0] += 1
-        return parse(stream, source, as_dict=as_dict)
+        return parse(stream, source, **options)
 
     config_files.parse_yaml = counted
     code = 0

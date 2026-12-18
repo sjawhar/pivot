@@ -400,30 +400,26 @@ def decide(  # noqa: PLR0913 - the stage and its observations beside where its p
             dep_hashes=hashes,
         )
 
-    compared = lock_data
-    if waits_on and lock_data is not None:
-        # A dependency whose producer is not current has no hash yet (``Observer``'s
-        # ``dependency_hashes``): no change of it is known, and ``waits_on`` names its producer
-        unknown = {ref.identity for ref in stage.deps.values()} - hashes.keys()
-        compared = lock_data.copy()
-        compared["dep_hashes"] = {
-            identity: hash_info
-            for identity, hash_info in lock_data["dep_hashes"].items()
-            if identity not in unknown
-        }
-    changes = check_stage(
-        compared,
-        stage.fingerprint,
-        params,
-        hashes,
-        [out.identity for out in stage.outs],
-        explain=True,
-        force=force,
-        unavailable_reads=None
-        if force or waits_on or lock_data is None
-        else observer.unavailable_reads(lock_data),
-    )
     if waits_on:
+        compared = lock_data
+        if lock_data is not None:
+            # A dependency whose producer is not current has no hash yet (``Observer``'s
+            # ``dependency_hashes``): no change of it is known, and ``waits_on`` names its producer
+            unknown = {ref.identity for ref in stage.deps.values()} - hashes.keys()
+            compared = lock_data.copy()
+            compared["dep_hashes"] = {
+                identity: hash_info
+                for identity, hash_info in lock_data["dep_hashes"].items()
+                if identity not in unknown
+            }
+        changes = check_stage(
+            compared,
+            stage.fingerprint,
+            params,
+            hashes,
+            [out.identity for out in stage.outs],
+            force=force,
+        )
         recovery = _waiting_recovery(stage, lock_data, changes, observer)
         return make_decision(
             stage.name,
@@ -437,6 +433,17 @@ def decide(  # noqa: PLR0913 - the stage and its observations beside where its p
             changes=changes,
             recovery=recovery if set(waits_on) <= set(recovering) else None,
         )
+    changes = check_stage(
+        lock_data,
+        stage.fingerprint,
+        params,
+        hashes,
+        [out.identity for out in stage.outs],
+        force=force,
+        unavailable_reads=None
+        if force or lock_data is None
+        else observer.unavailable_reads(lock_data),
+    )
     assert run_key is not None, "known inputs have a run key"
     if force:
         return make_decision(
@@ -699,14 +706,12 @@ def check_stage(
     dep_hashes: dict[ArtifactIdentity, HashInfo],
     out_paths: list[ArtifactIdentity],
     *,
-    explain: bool = False,
     force: bool = False,
     unavailable_reads: UnavailableReads | None = None,
 ) -> ChangeDecision:
-    """The lock comparison of the one skip decision, ``decide``, which is its one caller.
-
-    When explain=False, short-circuits at first detected change.
-    When explain=True (``decide``), evaluates all comparisons exhaustively.
+    """The lock comparison of the one skip decision, ``decide``, which is its one caller. Against
+    a lock it makes every comparison, and its decision carries the code, param and dependency
+    changes it found.
 
     A lock with a rerun mark (its run executed code its fingerprint does not describe) never
     matches, and names why (``rerun_mark_reason``). A current fingerprint with such a mark (its
@@ -727,31 +732,9 @@ def check_stage(
     """
     current_mark = rerun_mark_reason(fingerprint, current=True)
     marked_reason = rerun_mark_reason(lock_data["code_manifest"]) if lock_data is not None else None
-    if force and not explain and current_mark is None:
-        return ChangeDecision(changed=True, reason="forced")
-
     if lock_data is None:
         return ChangeDecision(changed=True, reason=current_mark or "No previous run")
 
-    # Fast path: cheap dict equality, no detailed diffs or path conversion.
-    if not explain:
-        if current_mark is not None:
-            return ChangeDecision(changed=True, reason=current_mark)
-        if lock_data["code_manifest"] != fingerprint:
-            return ChangeDecision(changed=True, reason=marked_reason or "Code changed")
-        if not params_equal(lock_data["params"], params):
-            return ChangeDecision(changed=True, reason="Params changed")
-        if not _dep_hashes_match(lock_data["dep_hashes"], dep_hashes):
-            return ChangeDecision(changed=True, reason="Input dependencies changed")
-        if sorted(lock_data["output_hashes"].keys()) != sorted(out_paths):
-            return ChangeDecision(changed=True, reason="Output paths changed")
-        if unavailable_reads is not None:
-            return _unavailable_reads_decision(unavailable_reads)
-        if records_no_executable_bits(lock_data):
-            return ChangeDecision(changed=True, reason=NO_EXECUTABLE_BITS_REASON)
-        return ChangeDecision(changed=False, reason="")
-
-    # Explain path: full diffs for all categories.
     code_changes = diff_code_manifests(lock_data["code_manifest"], fingerprint)
     param_changes = diff_params(lock_data["params"], params)
     dep_changes = diff_dep_hashes(lock_data["dep_hashes"], dep_hashes)
@@ -947,12 +930,6 @@ def diff_dep_hashes(
                     )
                 )
     return changes
-
-
-def _dep_hashes_match(
-    old: dict[ArtifactIdentity, HashInfo], new: dict[ArtifactIdentity, HashInfo]
-) -> bool:
-    return old.keys() == new.keys() and all(_records_match(old[key], new[key]) for key in old)
 
 
 def _records_match(old: HashInfo, new: HashInfo) -> bool:

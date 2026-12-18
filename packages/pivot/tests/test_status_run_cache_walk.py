@@ -1,7 +1,9 @@
 """The walk of the run-cache tiers that `pivot status`, `status --explain`, `repro --explain` and
 `repro --dry-run` take under `--remote-run-cache` (``status.walk_run_cache``): the in-process rows
 of Table C (C1-C23), L11 (`pivot pull --remote-run-cache` of a mapped stage whose listing it
-fetches to expand it walks each producer once), and the renderings inventory.
+fetches to expand it walks each producer once), and the renderings inventory; and the table of a
+stage whose step fails after its decision, from its lock or from a remote row, on every surface
+(``test_a_step_that_fails_after_its_decision_ends_alike_on_every_surface``).
 
 Each test runs in this process. A project here is the chain of ``test_shared_run_cache``
 (p/first -> p/second -> p/third over in.txt), or a project of its own, with one remote, ``origin``,
@@ -18,20 +20,28 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
+import functools
 import json
+import os
 import re
 import shutil
-from typing import TYPE_CHECKING, Any
+import subprocess
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
+import anyio
 import pytest
 import xxhash
 import yaml
 
-from pivot import cli, discovery, skip, status, types
+from pivot import api, cli, discovery, registry, skip, status, types
+from pivot.engine import agent_rpc
+from pivot.engine import engine as engine_mod
 from pivot.engine import graph as engine_graph
 from pivot.remote import keys, run_cache, storage
 from pivot.storage import cache, listing, lock, state
 from tests import conftest, helpers, xxh64_forge
+from tests.cli import keep_going_agreement
 from tests.cli import test_remote_run_cache_options as options
 from tests.cli import test_shared_run_cache as shared
 from tests.remote import test_remote_run_cache as restores
@@ -39,7 +49,7 @@ from tests.remote import test_run_cache_rows as rows
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import Callable, Iterable, Iterator, Mapping
 
     import click.testing
     import networkx as nx
@@ -1761,25 +1771,9 @@ def test_walk_hits_count_as_current_for_quiet_and_suggestions(
 # =============================================================================
 
 
-def _labelled(text: str) -> dict[str, dict[str, str]]:
-    """Each stage's explanation in ``text``, by stage: the value of each ``<label>: <value>``
-    line from its ``Stage: <stage>`` heading to the next stage's heading, by label."""
-    blocks = dict[str, dict[str, str]]()
-    block = dict[str, str]()
-    for line in text.splitlines():
-        label, separator, value = line.strip().partition(": ")
-        if not separator:
-            continue
-        if label == "Stage":
-            block = blocks.setdefault(value, {})
-        else:
-            block[label] = value
-    return blocks
-
-
 def _explain_text(result: click.testing.Result, pushed: Mapping[str, str]) -> None:
     """The explanations' text, which the console writes to stderr (``console.Console``)."""
-    explained = _labelled(result.stderr)
+    explained = helpers.explained_stages(result.stderr)
     for stage in _CHAIN:
         block = explained.get(stage, {})
         assert {label: block.get(label) for label in ("Status", "Run key", "Reason")} == {
@@ -1881,3 +1875,720 @@ def test_every_explanation_surface_names_a_remote_hit(
         result = _invoke(runner, *argv, "--remote-run-cache")
 
     check(result, _pushed_keys(bucket))
+
+
+# =============================================================================
+# A step that fails after its decision, on every surface
+# =============================================================================
+
+
+class _Arranged(NamedTuple):
+    """A project of the table, arranged (``_Input.arrange``)."""
+
+    root: pathlib.Path
+    named: str | None
+    """The path the error of the producer's failing step names; None where none fails."""
+    remote: bool
+    """Whether the project has a remote, whose rows a command reads with ``--remote-run-cache``."""
+
+
+@contextlib.contextmanager
+def _edited_producer(
+    fault: Callable[[pathlib.Path, pytest.MonkeyPatch], str],
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    url: str,
+) -> Iterator[_Arranged]:
+    """``helpers.edited_producer``'s project, with no remote, under ``fault``, which makes the
+    restore of p/make's locked output fail after its decision."""
+    del url
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        helpers.edited_producer(runner, root)
+        yield _Arranged(root, fault(root, monkeypatch), remote=False)
+
+
+@contextlib.contextmanager
+def _remote_clone(  # noqa: PLR0913 - the clone's project beside the fixtures
+    pipeline: str | None,
+    files: Mapping[str, str],
+    arrange: Callable[[pathlib.Path, pathlib.Path, pytest.MonkeyPatch], str | None],
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    url: str,
+) -> Iterator[_Arranged]:
+    """Clone B of ``pipeline`` with ``files`` (``_clone``), after clone A pushed it, under
+    ``arrange`` (given clone A, clone B and ``monkeypatch``)."""
+    clone_a = _pushed_clone(runner, tmp_path, url, pipeline, files)
+    with _clone(runner, tmp_path, url, pipeline, files) as root:
+        yield _Arranged(root, arrange(clone_a, root, monkeypatch), remote=True)
+
+
+def _copy_cache(clone_a: pathlib.Path, root: pathlib.Path) -> None:
+    """Give the clone at ``root`` every object, and every listing, of clone A's cache."""
+    shutil.copytree(clone_a / ".pivot" / "cache", root / ".pivot" / "cache", dirs_exist_ok=True)
+
+
+def _read_only_output(
+    clone_a: pathlib.Path, root: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> str:
+    """Make p/first's output directory a read-only mount, so the restore of its row raises
+    EROFS: the run downloads the row's objects first, which clone B's cache lacks. The path the
+    error names."""
+    del clone_a
+    output_dir = root / "data" / "p"
+    output_dir.mkdir(parents=True)
+    helpers.mount_read_only(monkeypatch, output_dir)
+    return str(output_dir / "first.txt")
+
+
+def _read_only_output_with_cached_objects(
+    clone_a: pathlib.Path, root: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> str:
+    """``_read_only_output``, with clone A's cache in clone B, so the restore downloads nothing."""
+    _copy_cache(clone_a, root)
+    return _read_only_output(clone_a, root, monkeypatch)
+
+
+def _unrecorded_empty_directory(
+    clone_a: pathlib.Path, root: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Give clone B clone A's cache, and p/plan's output as clone A's run wrote it with an empty
+    directory the row's listing does not record, which a restore of the row would delete: the
+    run's restore refuses the row, so the run forgets it and decides again, and no step fails."""
+    del monkeypatch
+    _copy_cache(clone_a, root)
+    pipeline, _ = _loaded(root)
+    output = helpers.get_output_path("p/plan", pipeline=pipeline)
+    shutil.copytree(clone_a / output.relative_to(root), output)
+    (output / "unrecorded").mkdir()
+
+
+def _readlink_failing(
+    real: Callable[..., str | bytes],
+    link: str,
+    path: str | os.PathLike[str],
+    *,
+    dir_fd: int | None = None,
+) -> str | bytes:
+    """``real``'s ``os.readlink``, failing with EIO for ``link``, a link Pivot then cannot
+    classify."""
+    if dir_fd is None and os.path.abspath(path) == link:
+        raise OSError(errno.EIO, os.strerror(errno.EIO), os.fspath(path))
+    return real(path, dir_fd=dir_fd)
+
+
+def _unclassifiable_link(
+    clone_a: pathlib.Path, root: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> str:
+    """Put in p/plan's output directory a link Pivot cannot classify (its read fails with EIO),
+    so the restore of the row raises ``UnreadableLinkError``. The link's path."""
+    del clone_a
+    pipeline, _ = _loaded(root)
+    output = helpers.get_output_path("p/plan", pipeline=pipeline)
+    output.mkdir(parents=True)
+    link = output / "a.yaml"
+    link.symlink_to(root / "data" / "raw" / "plan.yaml")
+    monkeypatch.setattr(
+        os, "readlink", functools.partial(_readlink_failing, os.readlink, str(link))
+    )
+    return str(link)
+
+
+class _Command(NamedTuple):
+    """A command of the table, as a project runs it."""
+
+    argv: tuple[str, ...]
+    rows: bool
+    """Whether it reads the remote's rows: given ``--remote-run-cache`` in a project with a
+    remote. `pivot run`, `verify` and the RPC `explain` read none."""
+    targets: bool = False
+    """Whether it names each stage (no mapped stage) as a target, as `pivot run` takes them."""
+
+
+_KEPT_GOING = _Command(("repro", "--all", "--keep-going", "--jsonl"), rows=True)
+_REPRO = _Command(("repro", "--jsonl"), rows=True)
+_RUN = _Command(("run", "--jsonl"), rows=False, targets=True)
+
+
+class _Producer(NamedTuple):
+    """What the run decides for the producer of an input: its outcome and source, and whether
+    its step then fails with the input's error."""
+
+    outcome: str
+    source: str | None
+    fails: bool
+
+
+class _Input(NamedTuple):
+    """A row of the table: a project and what the run decides there."""
+
+    arrange: Callable[
+        [click.testing.CliRunner, pathlib.Path, pytest.MonkeyPatch, str],
+        contextlib.AbstractContextManager[_Arranged],
+    ]
+    producer: str
+    waiting: Mapping[str, tuple[str, ...]]
+    """Each stage and mapped stage below the producer, with the stages it waits on."""
+    mapped: tuple[str, ...]
+    """The mapped stages among ``waiting``."""
+    with_rows: _Producer
+    """The producer's decision where the command reads the remote's rows."""
+    without_rows: _Producer
+    """The producer's decision where the command reads none."""
+    runs: tuple[_Command, ...]
+    """The runs, in their order: each but the last changes nothing in the project."""
+
+
+# Restored from its lock, whose restore fails after the decision
+_RESTORE_FAILS = _Producer("restore", "local", fails=True)
+# Restored from the remote's row, whose restore fails after the decision
+_ROW_FAILS = _Producer("run_cache", "remote", fails=True)
+# Run: no lock, no local row, and no row read or kept
+_RUNS = _Producer("run", None, fails=False)
+
+_CHAIN_WAITING = {"p/second": ("p/first",), "p/third": ("p/second",)}
+_TREE_WAITING = {"p/pick": ("p/plan",), "p/cut": ("p/plan",)}
+
+# Each input of finding 4 (a matching lock whose restore fails), D (a remote row a prediction
+# passed whatever its restore met) and E (a remote row whose step fails after its decision)
+_INPUTS = [
+    pytest.param(
+        _Input(
+            functools.partial(_edited_producer, helpers.unreadable_object),
+            "p/make",
+            {"p/use": ("p/make",)},
+            (),
+            _RESTORE_FAILS,
+            _RESTORE_FAILS,
+            (_KEPT_GOING, _REPRO, _RUN),
+        ),
+        id="unreadable-object",
+        marks=pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-0 object"),
+    ),
+    pytest.param(
+        _Input(
+            functools.partial(_edited_producer, helpers.read_only_output_directory),
+            "p/make",
+            {"p/use": ("p/make",)},
+            (),
+            _RESTORE_FAILS,
+            _RESTORE_FAILS,
+            (_KEPT_GOING, _REPRO, _RUN),
+        ),
+        id="read-only-mount",
+    ),
+    pytest.param(
+        _Input(
+            functools.partial(_remote_clone, None, _IN_FILES, _read_only_output),
+            "p/first",
+            _CHAIN_WAITING,
+            (),
+            _ROW_FAILS,
+            _RUNS,
+            (_KEPT_GOING, _REPRO, _RUN),
+        ),
+        id="remote-row-read-only-output",
+    ),
+    pytest.param(
+        _Input(
+            functools.partial(
+                _remote_clone, _TREE_PIPELINE, _TREE_FILES, _unrecorded_empty_directory
+            ),
+            "p/plan",
+            _TREE_WAITING,
+            ("p/cut",),
+            _RUNS,
+            _RUNS,
+            (_KEPT_GOING,),
+        ),
+        id="remote-row-unrecorded-empty-directory",
+    ),
+    pytest.param(
+        _Input(
+            functools.partial(_remote_clone, _TREE_PIPELINE, _TREE_FILES, _unclassifiable_link),
+            "p/plan",
+            _TREE_WAITING,
+            ("p/cut",),
+            _ROW_FAILS,
+            _RUNS,
+            (_KEPT_GOING, _REPRO, _RUN),
+        ),
+        id="remote-row-unclassifiable-link",
+    ),
+    pytest.param(
+        _Input(
+            functools.partial(
+                _remote_clone, None, _IN_FILES, _read_only_output_with_cached_objects
+            ),
+            "p/first",
+            _CHAIN_WAITING,
+            (),
+            _ROW_FAILS,
+            _RUNS,
+            (_KEPT_GOING, _REPRO, _RUN),
+        ),
+        id="remote-row-read-only-output-objects-cached",
+    ),
+]
+
+
+# What a surface does not show of a stage
+_UNSHOWN: Any = ...
+
+
+class _Said(NamedTuple):
+    """What one surface says of one stage, ``_UNSHOWN`` for what it does not show."""
+
+    outcome: object = _UNSHOWN
+    run_key: object = _UNSHOWN
+    source: object = _UNSHOWN
+    reason: object = _UNSHOWN
+    current: object = _UNSHOWN
+    """Whether it counts the stage as current: cached, not stale and not failed."""
+    waits_on: object = _UNSHOWN
+
+
+class _Asked(NamedTuple):
+    """What a surface is asked in one project of the table."""
+
+    runner: click.testing.CliRunner
+    pipeline: PipelineLike
+    remote: bool
+    stages: tuple[str, ...]
+    """Each stage, but the mapped stages, in the order a run takes them."""
+    mapped: tuple[str, ...]
+
+    def argv(self, command: _Command) -> list[str]:
+        """``command`` as this project runs it."""
+        flag = ["--remote-run-cache"] if command.rows and self.remote else []
+        return [*command.argv, *flag, *(self.stages if command.targets else ())]
+
+
+class _Shown(NamedTuple):
+    """What one surface showed: what it says of each stage it names, its counts, and the result
+    of its command."""
+
+    stages: dict[str, _Said]
+    counts: dict[str, int] | None
+    result: click.testing.Result | None
+
+
+def _invoked(asked: _Asked, command: _Command, exit_code: int = 0) -> click.testing.Result:
+    result = asked.runner.invoke(cli.cli, asked.argv(command))
+    assert result.exit_code == exit_code, (command, result.output)
+    return result
+
+
+def _source(row: Mapping[str, Any], command: _Command, asked: _Asked) -> object:
+    """The source a JSON row names, which a command shows only with ``--remote-run-cache``."""
+    if not (command.rows and asked.remote):
+        return _UNSHOWN
+    return row["source"] if "source" in row else None
+
+
+def _decided_surface(asked: _Asked) -> _Shown:
+    """``pivot.api.stage_decisions``, reading the remote's rows where the project has one."""
+    rows = api.stage_decisions(asked.pipeline, remote_run_cache=asked.remote)
+    stages = {
+        row["stage"]: _Said(
+            row["outcome"], row["run_key"], row["source"], row["reason"], waits_on=row["waits_on"]
+        )
+        for row in rows
+    }
+    return _Shown(stages, None, None)
+
+
+def _status_json_surface(asked: _Asked, explain: tuple[str, ...] = ()) -> _Shown:
+    """`pivot status --json`, or with ``explain`` its `--explain --json`: a mapped stage not yet
+    expanded names no stage in ``upstream_stale``. Under ``--explain`` each row's ``will_run``
+    says what its ``status`` says."""
+    command = _Command(("status", "--json", *explain), rows=True)
+    stages = dict[str, _Said]()
+    for row in json.loads(_invoked(asked, command).stdout)["stages"]:
+        current: object = row["status"] == "cached"
+        if "will_run" in row and row["will_run"] is current:
+            current = f"status {row['status']} beside will_run {row['will_run']}"
+        stages[row["name"]] = _Said(
+            row["outcome"],
+            row["run_key"],
+            _source(row, command, asked),
+            row["reason"],
+            current,
+            _UNSHOWN if row["status"] == "not_expanded" else row["upstream_stale"],
+        )
+    return _Shown(stages, None, None)
+
+
+def _status_text_surface(asked: _Asked) -> _Shown:
+    """`pivot status`'s Pipeline Status section: each stage's icon (the check mark of a cached
+    stage) and reason, its counts, and how many stages its note names in the remote run cache."""
+    section = helpers.pipeline_section(_invoked(asked, _Command(("status",), rows=True)).stdout)
+    stages = {
+        name: _Said(reason=line.reason, current=line.icon == "\u2713")
+        for name, line in section.stages.items()
+    }
+    hits = [re.match(r"\s*\u21e3 (\d+) ", note) for note in section.notes]
+    in_remote = sum(int(hit[1]) for hit in hits if hit is not None)
+    return _Shown(stages, {**section.counts, "in the remote run cache": in_remote}, None)
+
+
+def _explain_text_surface(asked: _Asked, command: _Command) -> _Shown:
+    """``command`` with ``--explain``: each stage's run key and reason, and its summary."""
+    result = _invoked(asked, command._replace(argv=(*command.argv, "--explain")))
+    stages = {
+        name: _Said(
+            run_key=block["Run key"] if "Run key" in block else None, reason=block["Reason"]
+        )
+        for name, block in helpers.explained_stages(result.stderr).items()
+    }
+    return _Shown(stages, helpers.explain_summary(result.stderr), None)
+
+
+def _dry_run_surface(asked: _Asked, command: _Command) -> _Shown:
+    """The JSON document of ``command``, a dry run."""
+    result = _invoked(asked, command)
+    stages = {
+        name: _Said(
+            row["outcome"],
+            row["run_key"],
+            _source(row, command, asked),
+            row["reason"],
+            not row["would_run"],
+            _UNSHOWN,
+        )
+        for name, row in json.loads(result.stdout)["stages"].items()
+    }
+    return _Shown(stages, None, result)
+
+
+async def _rpc_explained(
+    pipeline: PipelineLike, stages: Iterable[str]
+) -> dict[str, types.StageExplanation]:
+    """Each of ``stages`` as the RPC `explain` query of a session serving ``pipeline`` answers
+    it, in this process, by stage."""
+    async with engine_mod.Engine(pipeline=pipeline) as served:
+        handler = agent_rpc.AgentRpcHandler(engine=served)
+        return {
+            stage: cast(
+                "types.StageExplanation", await handler.handle_query("explain", {"stage": stage})
+            )
+            for stage in stages
+        }
+
+
+def _rpc_surface(asked: _Asked) -> _Shown:
+    """The RPC `explain` answer of each stage, each mapped stage and its instance of key a. The
+    serving session reads no remote row and names no source."""
+    names = (*asked.stages, *asked.mapped, *(f"{name}@a" for name in asked.mapped))
+    answered = anyio.run(_rpc_explained, asked.pipeline, names)
+    stages = {
+        name: _Said(
+            answer["outcome"] if "outcome" in answer else None,
+            answer["run_key"] if "run_key" in answer else None,
+            _UNSHOWN,
+            answer["reason"],
+            not answer["will_run"],
+            answer["waits_on"] if "waits_on" in answer else None,
+        )
+        for name, answer in answered.items()
+    }
+    return _Shown(stages, None, None)
+
+
+def _verify_surface(asked: _Asked) -> _Shown:
+    """`pivot verify --json`, which fails: whether it passes each stage, and its reason."""
+    verified = json.loads(_invoked(asked, _Command(("verify", "--json"), rows=False), 1).stdout)
+    stages = {
+        row["name"]: _Said(reason=row["reason"], current=row["status"] == "passed")
+        for row in verified["stages"]
+    }
+    return _Shown(stages, {"passed": int(verified["passed"])}, None)
+
+
+def _pull_surface(asked: _Asked) -> _Shown:
+    """`pivot pull --remote-run-cache`: the counts of its row line, and why it fetches no row of
+    each stage it names."""
+    lines = _invoked(asked, _Command(("pull",), rows=True)).stdout.splitlines()
+    (counted,) = [line for line in lines if line.startswith("Run-cache rows from ")]
+    counts = {label: int(number) for number, label in re.findall(r"(\d+) ([a-z ]+)", counted)}
+    named = (re.fullmatch(r"  (\S+): (.*)", line) for line in lines)
+    stages = {found[1]: _Said(reason=found[2]) for found in named if found is not None}
+    return _Shown(stages, counts, None)
+
+
+class _Surface(NamedTuple):
+    """A surface of the table: how it is read, whether it reads the remote's rows, which stages
+    it names (``"stages"``, ``"mapped"``, ``"instances"``), and its counts for an input."""
+
+    read: Callable[[_Asked], _Shown]
+    rows: bool
+    names: tuple[str, ...]
+    counts: Callable[[_Input], dict[str, int]] | None = None
+    remote_only: bool = False
+
+
+def _plain(case: _Input) -> list[str]:
+    """The stages of ``case``'s project, no mapped stage among them, in the order a run takes
+    them."""
+    return [case.producer, *(name for name in case.waiting if name not in case.mapped)]
+
+
+def _status_counts(case: _Input) -> dict[str, int]:
+    """`pivot status`'s counts in ``case``'s project: no stage is current, and the remote run
+    cache resolves none."""
+    stages = len(_plain(case))
+    return {"stages": stages, "cached": 0, "stale": stages, "in the remote run cache": 0}
+
+
+def _summary(case: _Input) -> dict[str, int]:
+    """An explanations' summary in ``case``'s project: every stage will run, and each mapped
+    stage is not yet expanded."""
+    shown = {"will run": len(_plain(case)), "unchanged": 0}
+    return shown | ({"not yet expanded": len(case.mapped)} if case.mapped else {})
+
+
+def _run_summary(case: _Input) -> dict[str, int]:
+    """`pivot run --explain`'s summary in ``case``'s project, which names no mapped stage."""
+    return {"will run": len(_plain(case)), "unchanged": 0}
+
+
+def _verify_counts(case: _Input) -> dict[str, int]:
+    """`pivot verify` passes no project of the table."""
+    del case
+    return {"passed": 0}
+
+
+def _pull_counts(case: _Input) -> dict[str, int]:
+    """`pivot pull --remote-run-cache` fetches no row: each stage has no lock and none it can
+    fetch."""
+    return {"fetched": 0, "without a row": len(_plain(case)), "failed": 0}
+
+
+_EVERY = ("stages", "mapped")
+_LEFT_OUT = _Command((*helpers.DRY_RUN_KEEP_GOING,), rows=True)
+
+
+_SURFACES = {
+    "stage_decisions": _Surface(_decided_surface, True, _EVERY),
+    "status --json": _Surface(_status_json_surface, True, _EVERY),
+    "status --explain --json": _Surface(
+        functools.partial(_status_json_surface, explain=("--explain",)), True, _EVERY
+    ),
+    "status": _Surface(_status_text_surface, True, _EVERY, _status_counts),
+    "status --explain": _Surface(
+        functools.partial(_explain_text_surface, command=_Command(("status",), rows=True)),
+        True,
+        _EVERY,
+        _summary,
+    ),
+    "repro --explain": _Surface(
+        functools.partial(_explain_text_surface, command=_Command(("repro",), rows=True)),
+        True,
+        _EVERY,
+        _summary,
+    ),
+    "run --explain": _Surface(
+        functools.partial(
+            _explain_text_surface, command=_Command(("run",), rows=False, targets=True)
+        ),
+        False,
+        ("stages",),
+        _run_summary,
+    ),
+    "repro --dry-run --json": _Surface(
+        functools.partial(
+            _dry_run_surface, command=_Command(("repro", "--dry-run", "--json"), rows=True)
+        ),
+        True,
+        _EVERY,
+    ),
+    "run --dry-run --json": _Surface(
+        functools.partial(
+            _dry_run_surface,
+            command=_Command(("run", "--dry-run", "--json"), rows=False, targets=True),
+        ),
+        False,
+        ("stages",),
+    ),
+    "the leave-out dry run": _Surface(
+        functools.partial(_dry_run_surface, command=_LEFT_OUT), True, _EVERY
+    ),
+    "the RPC explain": _Surface(_rpc_surface, False, ("stages", "mapped", "instances")),
+    "verify": _Surface(_verify_surface, False, _EVERY, _verify_counts),
+    "pull --remote-run-cache": _Surface(
+        _pull_surface, True, ("stages",), _pull_counts, remote_only=True
+    ),
+}
+
+
+def _named(case: _Input, names: tuple[str, ...]) -> list[str]:
+    """The stages a surface that names ``names`` names in ``case``'s project."""
+    found = list[str]()
+    for kind in names:
+        match kind:
+            case "stages":
+                found += _plain(case)
+            case "mapped":
+                found += case.mapped
+            case _:
+                found += [f"{name}@a" for name in case.mapped]
+    return found
+
+
+def _expected(
+    case: _Input, name: str, decided: _Producer, run_key: str
+) -> tuple[_Said, list[str], bool | None]:
+    """What every surface says of stage ``name`` (an instance as its mapped stage), where the
+    producer is decided ``decided`` at ``run_key``: its fields, the stages its reason names, and
+    whether its reason names the arranged error (None for a stage below the producer, whose
+    reason may give why the producer is not current)."""
+    stage = registry.template_of(name, case.mapped) or name
+    if stage == case.producer:
+        said = _Said(decided.outcome, run_key, decided.source, current=False, waits_on=[])
+        return said, [], decided.fails
+    waits_on = list(case.waiting[stage])
+    return _Said("waits", None, None, current=False, waits_on=waits_on), waits_on, None
+
+
+def _surface_departures(
+    case: _Input, arranged: _Arranged, label: str, shown: _Shown, run_key: str
+) -> list[str]:
+    """Each way surface ``label``'s ``shown`` departs from the row ``case`` gives it."""
+    surface = _SURFACES[label]
+    decided = case.with_rows if surface.rows and arranged.remote else case.without_rows
+    names = _named(case, surface.names)
+    found = list[str]()
+    if sorted(shown.stages) != sorted(names):
+        found.append(f"{label} names {sorted(shown.stages)}, not {sorted(names)}")
+    if surface.counts is not None and shown.counts != surface.counts(case):
+        found.append(f"{label} counts {shown.counts}, not {surface.counts(case)}")
+    for name in names:
+        said = shown.stages.get(name)
+        if said is None:
+            continue
+        expected, waited, names_error = _expected(case, name, decided, run_key)
+        for field in _Said._fields:
+            value = getattr(said, field)
+            if field != "reason" and value is not _UNSHOWN and value != getattr(expected, field):
+                found.append(
+                    f"{label}: {name}'s {field} is {value!r}, not {getattr(expected, field)!r}"
+                )
+        if said.reason is _UNSHOWN:
+            continue
+        reason = str(said.reason)
+        found += [
+            f"{label}: {name}'s reason names no {each}: {reason!r}"
+            for each in waited
+            if each not in reason
+        ]
+        if names_error is True and str(arranged.named) not in reason:
+            found.append(f"{label}: {name}'s reason names no {arranged.named}: {reason!r}")
+        if names_error is False and arranged.named is not None and arranged.named in reason:
+            found.append(f"{label}: {name}'s reason names {arranged.named}: {reason!r}")
+    return found
+
+
+def _run_departures(
+    case: _Input, arranged: _Arranged, command: _Command, result: click.testing.Result, run_key: str
+) -> list[str]:
+    """Each way ``result``, the run ``command``, departs from the row ``case`` gives it: it ends
+    the producer as decided, failing it with the error where its step fails, and blocks each
+    stage below it there, else blocks none."""
+    decided = case.with_rows if command.rows and arranged.remote else case.without_rows
+    completed = helpers.completed_stages(result.stdout)
+    label = " ".join(command.argv)
+    made = completed[case.producer] if case.producer in completed else {}
+    ended = {field: made[field] if field in made else None for field in ("status", "outcome")}
+    expected = {"status": "failed" if decided.fails else "ran", "outcome": decided.outcome}
+    found = [f"{label}: {case.producer} ends {ended}, not {expected}"] if ended != expected else []
+    if "run_key" not in made or made["run_key"] != run_key:
+        found.append(f"{label}: {case.producer}'s run key is not {run_key}: {made}")
+    if decided.fails and str(arranged.named) not in str(made["reason"] if "reason" in made else ""):
+        found.append(f"{label}: {case.producer}'s reason names no {arranged.named}: {made}")
+    if result.exit_code != int(decided.fails):
+        found.append(f"{label} exits {result.exit_code}\n{result.output}")
+    for name in case.waiting:
+        event = completed[name] if name in completed else None
+        blocked = event is not None and event["status"] == "blocked" and "outcome" not in event
+        if decided.fails and not blocked:
+            found.append(f"{label} does not block {name}: {event}")
+        if not decided.fails and event is not None and event["status"] == "blocked":
+            found.append(f"{label} blocks {name}: {event}")
+    return found
+
+
+def _completed(
+    argv: Iterable[str], result: click.testing.Result
+) -> subprocess.CompletedProcess[str]:
+    """``result`` of ``argv``, a command run in this process, as the installed `pivot`'s."""
+    return subprocess.CompletedProcess(list(argv), result.exit_code, result.stdout, result.stderr)
+
+
+def _read_surfaces(asked: _Asked) -> dict[str, _Shown]:
+    """What each surface shows in ``asked``'s project, but the pull in a project with no remote."""
+    return {
+        label: surface.read(asked)
+        for label, surface in _SURFACES.items()
+        if asked.remote or not surface.remote_only
+    }
+
+
+def _key_departures(
+    asked: _Asked, bucket: shared._Bucket, producer: str, run_key: str
+) -> list[str]:
+    """In a project with a remote, ``producer``'s ``run_key`` is the key of its row there."""
+    if not asked.remote:
+        return []
+    pushed = _pushed_keys(bucket)[producer]
+    return [] if pushed == run_key else [f"the run key {run_key} is not the remote's {pushed}"]
+
+
+@pytest.mark.parametrize("case", _INPUTS)
+def test_a_step_that_fails_after_its_decision_ends_alike_on_every_surface(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bucket: shared._Bucket,
+    case: _Input,
+) -> None:
+    """The table of a step that fails after its decision: each input (``_INPUTS``) on each
+    surface (``_SURFACES``), then its runs (``_Input.runs``). Each surface names the producer
+    with the outcome, run key and source the run decides, and the error its step fails with,
+    where it fails, or no such error; each stage and mapped stage below it waits on the stages
+    above it, with no run key; every surface counts each stage as not current, where it counts
+    one that cannot run (a stage whose step failed is not current). A surface that reads no
+    remote row decides the producer as the run that reads none (``_Input.without_rows``). Each
+    run fails the producer with that error and blocks the stages below it, or runs it and blocks
+    none; the leave-out dry run agrees with its run (``keep_going_agreement.disagreements``)."""
+    with case.arrange(runner, tmp_path, monkeypatch, bucket.remote.url) as arranged:
+        pipeline, all_stages = _loaded(arranged.root)
+        asked = _Asked(
+            runner,
+            pipeline,
+            arranged.remote,
+            tuple(_plain(case)),
+            case.mapped,
+        )
+        assert set(all_stages) == set(asked.stages), all_stages
+        shown = _read_surfaces(asked)
+        producers = keep_going_agreement.discovered_producers(arranged.root)
+        runs = [runner.invoke(cli.cli, asked.argv(command)) for command in case.runs]
+
+    run_key = str(helpers.completed_stages(runs[0].stdout)[case.producer]["run_key"])
+    found = _key_departures(asked, bucket, case.producer, run_key)
+    for label, seen in shown.items():
+        found += _surface_departures(case, arranged, label, seen, run_key)
+    for command, result in zip(case.runs, runs, strict=True):
+        found += _run_departures(case, arranged, command, result, run_key)
+    left_out = shown["the leave-out dry run"].result
+    assert left_out is not None, "the leave-out dry run keeps its result"
+    found += keep_going_agreement.disagreements(
+        _completed(asked.argv(_LEFT_OUT), left_out),
+        _completed(asked.argv(_KEPT_GOING), runs[0]),
+        roots=(arranged.root,),
+        mapped=case.mapped,
+        producers=producers,
+    )
+    assert found == [], "\n".join(found)

@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import contextlib
 import enum
-import functools
 import logging
 import operator
 import os
@@ -34,7 +33,7 @@ from typing import TYPE_CHECKING, NamedTuple, NewType, TypedDict, cast
 
 import xxhash
 
-from pivot import display, exceptions
+from pivot import display, exceptions, read_warnings
 from pivot.storage import cache
 from pivot.types import ArtifactIdentity, DirHash, DirManifestEntry
 
@@ -406,14 +405,16 @@ class OnStale(enum.Enum):
     """Refuse it at once, for ``pivot verify``: a fresh clone has no cache to fall back on."""
 
 
-@functools.cache
-def _warn_stale(problem: str) -> None:
-    """Warn once per process for each committed listing a read had to pass over, naming what
-    puts it right."""
-    logger.warning(
-        "%s; using the cache's copy of that listing. %s",
-        problem,
-        exceptions.CorruptListingError.REMEDY,
+def _warn_stale(source: pathlib.Path | str, problem: str) -> None:
+    """Warn about the committed listing at ``source`` that a read had to pass over, naming what
+    puts it right, once per process while that file is unchanged on disk; a file at a git
+    revision (``source`` given as text) never changes."""
+    read_warnings.warn_once(
+        logger,
+        source,
+        0 if isinstance(source, str) else read_warnings.mtime_ns(source),
+        f"{problem}; using the cache's copy of that listing. "
+        + exceptions.CorruptListingError.REMEDY,
     )
 
 
@@ -551,7 +552,8 @@ def _resolve(
     if cached is not None:
         if problem is not None:
             if notice:
-                _warn_stale(str(problem))
+                assert source is not None, "only a named file gives a problem"
+                _warn_stale(source, str(problem))
             else:
                 logger.debug("%s; using the cache's copy of that listing", problem)
         return cached.data, f"cache object {record['hash']}"

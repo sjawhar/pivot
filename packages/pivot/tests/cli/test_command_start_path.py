@@ -208,8 +208,9 @@ _EXEMPT = frozenset(
 # Each (caller, callee) whose calls are exempt where that caller makes them: the serve session's
 # RPC source's check of the socket path as it adopts the command's claim, the same claim of the
 # session's control socket, not a step on the run's path to its stages; and the state directory
-# a serve session makes for its socket before its first run's start, a write that comes after
-# the state-directory check every surface makes first
+# a serve session or an interactive watch session (`--watch --tui`) makes for its socket before
+# its first run's start, part of that claim, a write that comes after the state-directory check
+# every surface makes first
 _EXEMPT_CALLS = frozenset(
     {
         (
@@ -217,6 +218,7 @@ _EXEMPT_CALLS = frozenset(
             inspect.unwrap(agent_rpc._check_path).__code__,
         ),
         (repro._run_serve_mode.__code__, state_dir.ensure_state_dir.__code__),
+        (repro._run_watch_mode.__code__, state_dir.ensure_state_dir.__code__),
     }
 )
 _REFUSALS = (
@@ -791,9 +793,10 @@ def test_each_prediction_takes_its_runs_steps_to_the_start(
     package), and the serve session's RPC source's check of the socket path as it adopts that
     claim (`agent_rpc._check_path`, where `agent_rpc.AgentRpcSource.run` calls it): the
     session's claim of its control socket is not a step on the run's path to its stages; the
-    state directory a serve session makes for that socket (`state_dir.ensure_state_dir`, where
-    `repro._run_serve_mode` calls it), which it writes after the state-directory check that
-    every surface makes first; a watch or serve session's startup snapshot
+    state directory a serve session or an interactive watch session makes for that socket
+    (`state_dir.ensure_state_dir`, where `repro._run_serve_mode` and `repro._run_watch_mode`
+    call it), which it writes after the state-directory check that every surface makes first; a
+    watch or serve session's startup snapshot
     (`engine.Engine._fingerprint_watched_stages`, with `start.snapshot_error`, which it runs for
     each stage in a worker thread, and `start.params_error`), which refuses nothing: an error
     leaves the session logging and waiting for a reload. A prediction takes that snapshot as

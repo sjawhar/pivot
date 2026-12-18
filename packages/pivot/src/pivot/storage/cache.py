@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, NewType, TypedDict
 import lmdb
 import xxhash
 
-from pivot import config, exceptions, gc_guard, ignore, metrics
+from pivot import config, exceptions, gc_guard, ignore, metrics, read_warnings
 from pivot import state_dir as state_dir_mod
 from pivot.config import CheckoutMode as CheckoutMode
 from pivot.storage import listing, regular_file
@@ -50,9 +50,9 @@ _RESTORE_TEMP_PREFIX = ".pivot_restore_"
 _BACKUP_TEMP_PREFIX = ".pivot_backup_"
 _RESTORE_LOCK_PREFIX = ".pivot_restore_lock_"
 _RESTORE_TEMP_MAX_AGE = 3600  # 1 hour
-# How often a wait for a restore lock that a stop flag can end tries the lock again: another
-# thread's flag cannot end a blocking flock.
-_RESTORE_LOCK_POLL_SECONDS = 0.1
+# How often a wait for a lock that a stop flag can end tries the lock again: another thread's flag
+# cannot end a blocking flock.
+_LOCK_POLL_SECONDS = 0.1
 
 
 def _restore_target_token(target_path: pathlib.Path) -> str:
@@ -110,28 +110,27 @@ def restore_lock(
     token = _restore_target_token(path)
     lock_fd = os.open(_get_lock_path(path, state_dir, token=token), os.O_CREAT | os.O_RDWR, 0o644)
     try:
-        _take_restore_lock(lock_fd, path, stop)
+        take_flock(lock_fd, fcntl.LOCK_EX, stop, f"the restore lock of {path}")
         yield token
     finally:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         os.close(lock_fd)
 
 
-def _take_restore_lock(fd: int, path: pathlib.Path, stop: threading.Event | None) -> None:
-    """Take ``fd``'s flock exclusive, the restore lock of ``path``, waiting while another
-    restore holds it; once ``stop`` is set, the wait ends with ``exceptions.RunStopped``."""
+def take_flock(fd: int, operation: int, stop: threading.Event | None, lock: str) -> None:
+    """Take ``fd``'s flock ``operation`` (``fcntl.LOCK_SH`` or ``fcntl.LOCK_EX``), waiting while
+    another holder keeps it from being taken; once ``stop`` is set, the wait ends with
+    ``exceptions.RunStopped``, which names ``lock``."""
     if stop is None:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fcntl.flock(fd, operation)
         return
     while True:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, operation | fcntl.LOCK_NB)
             return
         except BlockingIOError:
-            if stop.wait(_RESTORE_LOCK_POLL_SECONDS):
-                raise exceptions.RunStopped(
-                    f"stopped while waiting for the restore lock of {path}"
-                ) from None
+            if stop.wait(_LOCK_POLL_SECONDS):
+                raise exceptions.RunStopped(f"stopped while waiting for {lock}") from None
 
 
 def atomic_write_file(
@@ -1217,6 +1216,79 @@ def staged_cache_file(cache_path: pathlib.Path) -> Generator[pathlib.Path]:
             yield staged
         finally:
             staged.unlink(missing_ok=True)
+
+
+def staging_problem(cache_path: pathlib.Path) -> OSError | None:
+    """The error ``staged_cache_file(cache_path)`` meets before its file holds anything, as reads
+    tell, or None: making the prefix directory (``config.make_dirs``, ``_made_dirs_problem``);
+    opening its lock (``_open_cache_lock``), made where none is, symlinks followed, read-only
+    where this user cannot write it, in the kernel's order: the walk to it, a directory or a
+    socket there, a read-only filesystem, then this user's access; the sweep's read of the
+    directory where the lock records no sweep within ``_CACHE_SWEEP_INTERVAL`` (a new one records
+    none); then the temporary file, named by the directory, as its own name is random. A
+    download into the cache stages each object it brings so (``remote.keys.atomic_download``),
+    and a prediction, which downloads nothing, ends where and as the download ends. What only the
+    attempt tells (a full disk, an I/O error, a lock another process holds, which skips the
+    sweep) is the download's alone."""
+    prefix_dir = cache_path.parent
+    problem = _made_dirs_problem(prefix_dir)
+    if problem is not None:
+        return problem
+    lock_path = prefix_dir / _PREFIX_LOCK
+    try:
+        found = os.stat(lock_path)
+    except FileNotFoundError:
+        if os.path.lexists(lock_path):
+            # A symlink to nothing: the exclusive create finds the name taken, and the open
+            # through it finds nothing
+            return _os_error(errno.ENOENT, lock_path)
+        number = state_dir_mod.creation_errno(prefix_dir)
+        if number is not None:
+            return _os_error(number, lock_path)
+        swept = 0.0
+    except OSError as error:
+        return error
+    else:
+        if stat.S_ISDIR(found.st_mode):
+            return _os_error(errno.EISDIR, lock_path)
+        if stat.S_ISSOCK(found.st_mode):
+            return _os_error(errno.ENXIO, lock_path)
+        if stat.S_ISREG(found.st_mode) and state_dir_mod.on_read_only(lock_path):
+            return _os_error(errno.EROFS, lock_path)
+        if not os.access(lock_path, os.R_OK):
+            return _os_error(errno.EACCES, lock_path)
+        swept = found.st_mtime
+    if (
+        time.time() - swept >= _CACHE_SWEEP_INTERVAL
+        and os.path.isdir(prefix_dir)
+        and not os.access(prefix_dir, os.R_OK)
+    ):
+        return _os_error(errno.EACCES, prefix_dir)
+    number = state_dir_mod.creation_errno(prefix_dir)
+    return None if number is None else _os_error(number, prefix_dir)
+
+
+def _made_dirs_problem(directory: pathlib.Path) -> OSError | None:
+    """The error ``config.make_dirs(directory)`` meets, as reads tell, or None:
+    ``Path.mkdir`` with ``parents`` and ``exist_ok``, which makes each missing directory from the
+    nearest that exists and names the one it fails at. An entry there other than a directory,
+    symlinks followed, is EEXIST; a walk to it that fails (a file or a symlink loop on the way, a
+    directory this user cannot search) fails its make alike."""
+    try:
+        os.lstat(directory)
+    except FileNotFoundError:
+        parent = directory.parent
+        if not os.path.isdir(parent):
+            return _made_dirs_problem(parent)
+        number = state_dir_mod.creation_errno(parent)
+        return None if number is None else _os_error(number, directory)
+    except OSError as error:
+        return error
+    return None if os.path.isdir(directory) else _os_error(errno.EEXIST, directory)
+
+
+def _os_error(number: int, path: pathlib.Path) -> OSError:
+    return OSError(number, os.strerror(number), str(path))
 
 
 def copy_to_cache(
@@ -2704,7 +2776,10 @@ def store_hashed_output(
 
 
 def restore_problem(
-    path: pathlib.Path, output_hash: HashInfo, cache_dir: pathlib.Path
+    path: pathlib.Path,
+    output_hash: HashInfo,
+    cache_dir: pathlib.Path,
+    writable: set[pathlib.Path] | None = None,
 ) -> OSError | None:
     """The error ``restore_from_cache`` of ``output_hash`` at ``path`` meets, as reads tell, or
     None: a filesystem mounted read-only at ``path`` (``state_dir.on_read_only``), where the
@@ -2716,16 +2791,27 @@ def restore_problem(
     restore checks these before it writes, whose staged entries take random names, so a
     prediction, which restores nothing, ends where and as the restore ends. An entry already at
     ``path`` in a directory this user cannot write is left to the restore, which makes that
-    directory writable to replace it."""
+    directory writable to replace it.
+
+    ``writable``, given by a prediction, holds each directory its earlier restores make writable,
+    in which this user can then write; where this restore meets nothing, it gains the directory
+    this restore makes writable: the directory of a single file's entry at ``path`` that lacks
+    the owner's write bit and that this user cannot write (``_checkout_from_cache``), which
+    stays writable for the rest of the run."""
     if state_dir_mod.on_read_only(path):
         return OSError(errno.EROFS, os.strerror(errno.EROFS), str(path))
     problem = state_dir_mod.make_problem(path.parent)
     if problem is not None:
         return problem
+    directory = path.parent
+    replaced = os.path.lexists(path)
     if (
-        not os.path.lexists(path)
-        and os.path.isdir(path.parent)
-        and not os.access(path.parent, os.W_OK | os.X_OK)
+        not replaced
+        and os.path.isdir(directory)
+        and not (
+            (directory in (writable or ()) or os.access(directory, os.W_OK))
+            and os.access(directory, os.X_OK)
+        )
     ):
         return OSError(errno.EACCES, os.strerror(errno.EACCES), str(path))
     if "nfiles" in output_hash:
@@ -2733,6 +2819,13 @@ def restore_problem(
     cache_path = resolve_cache_object_path(cache_dir, output_hash["hash"])
     if cache_path is not None and not os.access(cache_path, os.R_OK):
         return OSError(errno.EACCES, os.strerror(errno.EACCES), str(cache_path))
+    if (
+        writable is not None
+        and replaced
+        and not os.stat(directory).st_mode & stat.S_IWUSR
+        and not os.access(directory, os.W_OK)
+    ):
+        writable.add(directory)
     return None
 
 
@@ -2971,11 +3064,13 @@ def _restore_directory_from_cache(
         # This is the same content check as _store_directory, but a restore never repairs.
         # A tree that does not match its canonical marker is restored file by file when its
         # individual objects are available.
-        logger.warning(
-            "Cache tree %s does not match its canonical listing marker, or cannot be read; "
-            + "a restore never repairs it, restoring %s file by file",
-            cache_dir_path,
-            path,
+        marker = _tree_layout_marker(cache_dir_path)
+        read_warnings.warn_once(
+            logger,
+            marker,
+            read_warnings.mtime_ns(marker),
+            f"Cache tree {cache_dir_path} does not match its canonical listing marker, or cannot "
+            + f"be read; a restore never repairs it, restoring {path} file by file",
         )
         cache_dir_path = None
         for entry in members["files"]:

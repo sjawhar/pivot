@@ -851,9 +851,8 @@ def run_cache_reached(manifest: dict[str, str], lock: LockData | None) -> bool:
 
 def assert_reuse(manifest: dict[str, str], *, reusable: bool) -> None:
     lock = LockData(code_manifest=manifest, params={}, dep_hashes={}, output_hashes={})
-    for with_diffs in (False, True):
-        decision = skip.check_stage(lock, dict(manifest), {}, {}, [], explain=with_diffs)
-        assert decision["changed"] is not reusable
+    decision = skip.check_stage(lock, dict(manifest), {}, {}, [])
+    assert decision["changed"] is not reusable
     assert run_cache_reached(manifest, None) is reusable
     if not reusable:
         assert run_cache_reached(manifest, lock) is False

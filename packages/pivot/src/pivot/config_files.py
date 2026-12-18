@@ -1,25 +1,40 @@
 import contextlib
+import contextvars
+import functools
 import io
 import itertools
+import logging
+import os
 import pathlib
-import warnings
-from collections.abc import Generator, Iterator
+from collections.abc import Callable, Generator, Iterator
 from typing import Any, BinaryIO, TextIO, TypeIs, cast, override
 
 import ruamel.yaml
 import ruamel.yaml.comments
 import ruamel.yaml.composer
 import ruamel.yaml.constructor
-import ruamel.yaml.error
 import ruamel.yaml.events
 import ruamel.yaml.nodes
 
 # A leaf outside the `pivot.config` package: of pivot it imports only modules that import no config
 # module, so `pivot.state_dir` reads config files without loading `pivot.config`, and the merged
 # config in `pivot.config.io` imports `pivot.state_dir` without an import cycle.
-from pivot import depth_bound, display, exceptions, gc_guard
+from pivot import depth_bound, display, exceptions, gc_guard, read_warnings
+
+logger = logging.getLogger(__name__)
 
 NOT_FOUND: object = object()
+
+
+def _warn_reused_anchor(message: str) -> None:
+    logger.warning("%s", message)
+
+
+# How the parse under way names an anchor its stream gives again (``parse_yaml``); None names
+# none. The composer that finds one is built by ruamel, which passes it nothing of the caller's.
+_name_reused_anchor: contextvars.ContextVar[Callable[[str], None] | None] = contextvars.ContextVar(
+    "config_files_name_reused_anchor", default=None
+)
 
 # YAML's tags for text, the tag `!!str` writes, for a merge key (`<<`), for an ordered map
 # (`!!omap`) and for pairs (`!!pairs`)
@@ -116,13 +131,15 @@ class _ConfigComposer(ruamel.yaml.composer.Composer):
                 )
             if target.end_mark is None:
                 raise _HoldsItselfError
-        elif event.anchor is not None and event.anchor in self.anchors:
-            warnings.warn(
+        elif (
+            event.anchor is not None
+            and event.anchor in self.anchors
+            and (name_reused_anchor := _name_reused_anchor.get()) is not None
+        ):
+            name_reused_anchor(
                 f"\nfound duplicate anchor {display.config_key_repr(event.anchor)}\n"
                 + f"first occurrence {self.anchors[event.anchor].start_mark}\n"
-                + f"second occurrence {event.start_mark}",
-                ruamel.yaml.error.ReusedAnchorWarning,
-                stacklevel=2,
+                + f"second occurrence {event.start_mark}"
             )
         return super().compose_node(parent, index)
 
@@ -460,7 +477,13 @@ def key_text(key: object) -> str | None:
     return None
 
 
-def parse_yaml(stream: str | bytes | TextIO, source: object, *, as_dict: bool) -> Any:
+def parse_yaml(
+    stream: str | bytes | TextIO,
+    source: object,
+    *,
+    as_dict: bool,
+    name_reused_anchor: Callable[[str], None] | None = _warn_reused_anchor,
+) -> Any:
     """Parse config YAML as ``config set`` writes it (YAML 1.2), with 0.5.2's error message.
 
     A key tagged ``!!str`` is read as its text (``_ConfigConstructor``). A key a mapping, a set or
@@ -478,6 +501,11 @@ def parse_yaml(stream: str | bytes | TextIO, source: object, *, as_dict: bool) -
     points at for text and bytes, which can show a value or a hidden part of a name, and only
     the line and column for a file.
 
+    Each anchor the stream gives again is named, in ruamel's words, to ``name_reused_anchor``:
+    a warning each parse gives by default; once per process while the file is unchanged on disk
+    for a config file (``load_yaml``); never with None, as for a read-back of the text a write is
+    about to put in a file whose own read named them.
+
     ``as_dict`` returns a plain dict (``{}`` for an empty document) and raises a ConfigError for
     a document whose top level is not a mapping; otherwise the document is returned as parsed.
     """
@@ -488,12 +516,15 @@ def parse_yaml(stream: str | bytes | TextIO, source: object, *, as_dict: bool) -
         readable = io.StringIO(stream)
     else:
         readable = stream
+    token = _name_reused_anchor.set(name_reused_anchor)
     try:
         data = _config_yaml().load(readable)
     except _HoldsItselfError as e:
         raise exceptions.ConfigError(f"Invalid config in {source}: {e}") from e
     except ruamel.yaml.YAMLError as e:
         raise exceptions.ConfigError(f"Invalid YAML in {source}: {e}") from e
+    finally:
+        _name_reused_anchor.reset(token)
     if as_dict:
         return {} if data is None else dict(require_mapping(data, source))
     return data
@@ -520,11 +551,15 @@ def _opened(path: pathlib.Path) -> Generator[TextIO | None]:
 
 
 def load_yaml(path: pathlib.Path, *, as_dict: bool) -> Any:
-    """Load YAML config with error handling."""
+    """Load YAML config with error handling; each anchor the file gives again is named once per
+    process while the file is unchanged on disk (``read_warnings.warn_once``)."""
     with _opened(path) as f:
         if f is None:
             return {} if as_dict else None
-        return parse_yaml(f, path, as_dict=as_dict)
+        name_reused_anchor = functools.partial(
+            read_warnings.warn_once, logger, path, os.fstat(f.fileno()).st_mtime_ns
+        )
+        return parse_yaml(f, path, as_dict=as_dict, name_reused_anchor=name_reused_anchor)
 
 
 def not_utf8_error(path: pathlib.Path) -> exceptions.ConfigError:

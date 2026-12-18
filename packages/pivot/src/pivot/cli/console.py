@@ -44,11 +44,13 @@ def _format_change_value(value: object, *, key: object, stage_name: str) -> str:
 
 class ExplainRowKind(NamedTuple):
     """How ``Console.explain_row`` shows a row that is no stage's explanation: its status label
-    and color, and the words ``Console.explain_summary`` counts such rows with."""
+    and color, the words ``Console.explain_summary`` counts such rows with, and the label of a
+    row of this kind whose outcome is ``waits``, where that differs from its label."""
 
     label: str
     color: str
     counted: str
+    waits_label: str | None = None
 
 
 class ExplainRow(NamedTuple):
@@ -239,13 +241,12 @@ class Console:
 
     def explain_row(self, row: ExplainRow) -> None:
         """Print ``row``: its name, its status label in its kind's color, and its reason. The
-        label is its kind's, except that a mapped stage not yet expanded whose outcome is
-        ``waits`` shows ``WAITS``, as a stage that waits does (``explain_stage``)."""
-        from pivot.cli import status as status_cli
-
+        label is its kind's ``waits_label`` where it has one and the row's outcome is ``waits``,
+        else its kind's ``label``."""
         self._echo(f"\nStage: {self._color(display.escape_control(row.name), 'bold')}")
-        waits = row.kind == status_cli.NOT_EXPANDED_ROW and row.outcome == "waits"
-        label = "WAITS" if waits else row.kind.label
+        label = row.kind.label
+        if row.outcome == "waits" and row.kind.waits_label is not None:
+            label = row.kind.waits_label
         self._echo(f"  Status: {self._color(label, row.kind.color)}")
         self._echo(f"  Reason: {display.terminal_message(row.reason)}")
 

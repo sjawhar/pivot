@@ -4,7 +4,7 @@ import contextlib
 import dataclasses
 import functools
 import logging
-from typing import TYPE_CHECKING, Any, NamedTuple, final
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, final
 
 from pivot import decision_inputs, exceptions, reads, run_history, skip, stage_io, types
 from pivot import state_dir as state_dir_mod
@@ -25,7 +25,7 @@ from pivot.types import (
 if TYPE_CHECKING:
     import pathlib
     import threading
-    from collections.abc import Callable, Collection
+    from collections.abc import Callable, Collection, Mapping
 
     from pivot import explain
     from pivot.storage import lock
@@ -177,9 +177,9 @@ def settle_stage(  # noqa: PLR0913 - the run's shared state each settle reads be
             store=store,
             producers=producers,
             state_dbs=dbs,
-            remote=remote,
-            remote_unreachable=remote_unreachable,
-            stop=stop,
+            rows=None
+            if remote is None or store.cache_dir is None
+            else _RemoteRows(remote, remote_unreachable, store.cache_dir, stop),
         )
         try:
             return one.step.run(one.settle, one.failed)
@@ -205,24 +205,30 @@ def foresee_stage(  # noqa: PLR0913 - the walk's sources beside the stage's step
     resolved: explain.ResolvedListingLookup | None,
     state_dbs: decision_inputs.StateDBs,
     tracked: decision_inputs.TrackedFiles,
-    lookup: decision_inputs.RemoteRead | None,
+    rows: RowReads | None,
+    listings: Mapping[str, listing.DirListing],
+    writable: set[pathlib.Path],
     no_commit: bool,
 ) -> tuple[skip.Decision, decision_inputs.Decided | None]:
     """The run's settle of ``step``'s stage (``settle_stage``) as a prediction of the run takes
     it: the same sequence, each write foreseen (``StepWrites``), so the stage fails where and as
     the run's settle fails it, writing nothing; each error the settle fails it with is raised, for
-    the step's error rule to name the stage's (``decision_inputs.Step.run``). It decides once,
-    under its foreseen READ, where the run decides again under WRITE for what another process
-    wrote between the two; a prediction takes and lets go of no lock. Its dependencies take the
-    hashes of ``producers``' decided results, of the ``selected`` producers alone where given, a
-    listing of one a row resolves read through ``resolved`` (``open_step``); its decision reads
-    ``state_dbs``, counts tracked files as ``tracked`` does, and reads the remote's rows through
-    ``lookup``, which downloads nothing. ``no_commit`` is the run's ``--no-commit``, under which no
-    lock is written. Returns the decision, and what it read (None where the params refused the
-    stage before any lock, as the run refuses them)."""
+    the step's error rule to name the stage's (``decision_inputs.Step.run``). It decides where
+    the run decides, under its READ and again under its WRITE, though a prediction takes and lets
+    go of no lock. Its dependencies take the hashes of ``producers``' decided results, of the
+    ``selected`` producers alone where given, a listing of one a row resolves read through
+    ``resolved`` (``open_step``); its decision reads ``state_dbs``, counts tracked files as
+    ``tracked`` does, and reads the remote's rows through ``rows``, which downloads nothing:
+    a foreseen restore of a remote row counts each object the cache lacks as held where the
+    run's download leaves it in the cache, and takes each directory listing the cache lacks from
+    ``listings``, by directory hash. ``writable`` holds each directory the prediction's earlier
+    restores make writable, which the run's restores leave writable for the rest of the run, and
+    gains the ones this stage's make writable. ``no_commit`` is the run's ``--no-commit``, under
+    which no lock is written. Returns the decision, and what it read (None where the params
+    refused the stage before any lock, as the run refuses them)."""
     one = _Settle(
         step=step,
-        writes=StepWrites(None),
+        writes=StepWrites(None, writable),
         prepare=prepare,
         no_commit=no_commit,
         store=store,
@@ -231,7 +237,8 @@ def foresee_stage(  # noqa: PLR0913 - the walk's sources beside the stage's step
         selected=selected,
         resolved=resolved,
         tracked=tracked,
-        lookup=lookup,
+        rows=rows,
+        listings=listings,
     )
     return one.settle().decision, one.decided
 
@@ -267,11 +274,16 @@ class StepWrites:
     error, a change between the read and the write) is the run's alone. A foreseen artifact lock
     holds nothing and waits for no other process. A foreseen naming unit takes no lock: the
     prediction foresaw the registration it makes at its start (``naming.check_use``). A foreseen
-    restore of a remote row's outputs passes where the cache lacks their objects, which only the
-    run downloads. A membership record fails no stage, so none is foreseen."""
+    restore of a remote row's outputs counts each object the cache lacks as held where the run's
+    download, which comes before its restore, leaves it in the cache, and checks the rest as the
+    run's restore meets it. A foreseen restore reads and keeps in ``writable`` each directory the
+    prediction's restores make writable to replace an entry there, as the run's stay writable
+    (``cache.restore_problem``); ``pivot commit``'s step, which foresees no restore, gives none.
+    A membership record fails no stage, so none is foreseen."""
 
-    def __init__(self, run: RunWrites | None) -> None:
+    def __init__(self, run: RunWrites | None, writable: set[pathlib.Path] | None = None) -> None:
         self.run: RunWrites | None = run
+        self.writable: set[pathlib.Path] | None = writable
 
     def make_state_dir(self, state_dir: pathlib.Path) -> None:
         """Make the stage's state directory, where its lock and records go
@@ -331,7 +343,8 @@ class StepWrites:
     ) -> bool:
         """Restore each of ``outs`` the workspace lacks or holds edited from the cache, the
         project registered in it first (``stage_files.restore_outputs_to_hashes``, ``register``):
-        whether every output is available. Foreseen: ``restore_outputs_to_hashes``' ``foresee``."""
+        whether every output is available. Foreseen: ``restore_outputs_to_hashes``' ``foresee``,
+        with ``writable``."""
         if self.run is None:
             return stage_files.restore_outputs_to_hashes(
                 store,
@@ -342,6 +355,7 @@ class StepWrites:
                 restore=False,
                 foresee=True,
                 claims=claims,
+                writable=self.writable,
             )
         run = self.run
         return stage_files.restore_outputs_to_hashes(
@@ -375,7 +389,7 @@ class StepWrites:
             run.cache_dir, project=(run.project_root, run.project_state_dir), stop=run.stop
         )
 
-    def restore_row(
+    def restore_row(  # noqa: PLR0913 - the row and its outputs beside the stage's claims
         self,
         row: skip.RowFound,
         outs: list[types.ArtifactRef],
@@ -383,10 +397,12 @@ class StepWrites:
         state_db: state.StateDB | None,
         *,
         claims: ownership.StageClaims,
+        listings: Mapping[str, listing.DirListing],
     ) -> decision_inputs.RunCacheSkipResult | None:
         """Restore ``row``'s outputs (``decision_inputs.try_skip_via_run_cache``), None where it
-        cannot. Foreseen: its ``foresee``, a remote row whose objects the cache lacks passing with
-        the row's outputs."""
+        cannot. Foreseen: its ``foresee``, with ``writable``, a remote row's objects the cache
+        lacks counting as held where the run's download leaves them in the cache, each directory
+        listing the cache lacks taken from ``listings``."""
         if self.run is not None:
             return decision_inputs.try_skip_via_run_cache(
                 row.entry,
@@ -397,17 +413,17 @@ class StepWrites:
                 claims=claims,
                 stop=self.run.stop,
             )
-        restored = decision_inputs.try_skip_via_run_cache(
-            row.entry, outs, store, state_db, claims=claims, restore=False, foresee=True
+        return decision_inputs.try_skip_via_run_cache(
+            row.entry,
+            outs,
+            store,
+            state_db,
+            claims=claims,
+            restore=False,
+            foresee=True,
+            downloads=listings if row.source == "remote" else None,
+            writable=self.writable,
         )
-        if restored is None and row.source == "remote":
-            return decision_inputs.RunCacheSkipResult(
-                output_hashes=row.output_hashes,
-                outputs_restored=False,
-                file_hash_entries=[],
-                reads=row.reads,
-            )
-        return restored
 
     def write_lock(  # noqa: PLR0913 - the row's restore beside the lock it writes
         self,
@@ -534,19 +550,33 @@ def open_step(  # noqa: PLR0913 - where the stage's producers stand beside its s
     return Opened(prepared, known, unreadable, skip.effective_params(stage, force=step.force))
 
 
+class RowReads(Protocol):
+    """Where a settle reads its stage's rows on a remote: the run's remote, whose read downloads
+    what a row names (``_RemoteRows``), or a prediction's, which downloads nothing."""
+
+    def row(
+        self, stage: skip.DecisionStage, run_key: str
+    ) -> tuple[run_cache.RowHit | run_cache.RowMiss | None, list[str]]:
+        """The row of ``stage`` at ``run_key`` (``decision_inputs.RemoteRead``), read at most once
+        for a run key."""
+        ...
+
+    def forget(self, stage_name: str, run_key: str) -> None:
+        """Read the row of ``stage_name`` at ``run_key`` as none from now on: its restore failed."""
+        ...
+
+
 class _RemoteRows:
-    """A settle's reads of its stage's row on the run's remote (``run_cache.fetch_row``), at most
+    """A settle's reads of its stage's rows on the run's remote (``run_cache.fetch_row``), at most
     one for a run key, and what they found."""
 
     def __init__(
         self,
-        stage: skip.DecisionStage,
         remote: run_cache.RemoteRef,
         unreachable: threading.Event,
         objects_root: pathlib.Path,
         stop: threading.Event | None,
     ) -> None:
-        self._stage: skip.DecisionStage = stage
         self._remote: run_cache.RemoteRef = remote
         self._unreachable: threading.Event = unreachable
         self._objects_root: pathlib.Path = objects_root
@@ -554,7 +584,9 @@ class _RemoteRows:
         self._read: dict[str, tuple[run_cache.RowHit | run_cache.RowMiss | None, list[str]]] = {}
         self.unreachable_miss: str | None = None  # the line of this settle's unreachable finding
 
-    def _fetch(self, run_key: str) -> tuple[run_cache.RowHit | run_cache.RowMiss | None, list[str]]:
+    def row(
+        self, stage: skip.DecisionStage, run_key: str
+    ) -> tuple[run_cache.RowHit | run_cache.RowMiss | None, list[str]]:
         """The row at ``run_key`` and the objects its read downloaded: read once for a run key,
         and not at all once a settle of the run found the remote unreachable. An unreachable
         finding sets the run's flag at once."""
@@ -565,34 +597,21 @@ class _RemoteRows:
         storage = protocol.open_remote(self._remote.url)
         found, fetched = reads.run_async(
             lambda: run_cache.fetch_row(
-                storage,
-                self._stage.name,
-                run_key,
-                self._stage.outs,
-                self._objects_root,
-                stop=self._stop,
+                storage, stage.name, run_key, stage.outs, self._objects_root, stop=self._stop
             )
         )
         if isinstance(found, run_cache.RowMiss) and found.kind == "unreachable":
             self._unreachable.set()
-            self.unreachable_miss = self.describe(run_key, found)
+            self.unreachable_miss = self.describe(stage.name, run_key, found)
         self._read[run_key] = (found, fetched)
         return found, fetched
 
-    def row(
-        self, stage: skip.DecisionStage, run_key: str
-    ) -> tuple[run_cache.RowHit | run_cache.RowMiss | None, list[str]]:
-        """The decision's read of the remote's row (``decision_inputs.RemoteRead``) for
-        ``stage``, the stage this reads for."""
-        assert stage.name == self._stage.name, "a settle reads its own stage's rows"
-        return self._fetch(run_key)
-
-    def forget(self, run_key: str) -> None:
-        """Read the row at ``run_key`` as none from now on: its restore failed."""
+    def forget(self, stage_name: str, run_key: str) -> None:
+        del stage_name
         self._read[run_key] = (None, [])
 
-    def describe(self, run_key: str, miss: run_cache.RowMiss) -> str:
-        return run_cache.describe_miss(self._stage.name, self._remote, run_key, miss)
+    def describe(self, stage_name: str, run_key: str, miss: run_cache.RowMiss) -> str:
+        return run_cache.describe_miss(stage_name, self._remote, run_key, miss)
 
     def fetched_writes(self, fetched: list[str]) -> DeferredWrites:
         """The remote index entries for the objects a restore from this remote's row downloaded
@@ -626,15 +645,14 @@ class _Settle:
     selected: Collection[str] | None = None
     resolved: explain.ResolvedListingLookup | None = None
     tracked: decision_inputs.TrackedFiles = decision_inputs.UNTRACKED
-    # The decision under WRITE reads a remote's rows through the run's remote, whose read
-    # downloads each object a row names (``_RemoteRows``), or through a prediction's lookup,
-    # which downloads none
-    remote: run_cache.RemoteRef | None = None
-    remote_unreachable: threading.Event | None = None
-    lookup: decision_inputs.RemoteRead | None = None
-    stop: threading.Event | None = None
+    # Where the decision under WRITE reads the remote's rows (none: no remote), and, for a
+    # prediction's foreseen restore of a remote row, each listing the cache lacks, by directory
+    # hash, which the run's read downloads
+    rows: RowReads | None = None
+    listings: Mapping[str, listing.DirListing] = dataclasses.field(
+        default_factory=dict[str, listing.DirListing]
+    )
     opened: Opened | None = None
-    rows: _RemoteRows | None = None
     decided: decision_inputs.Decided | None = None
     """The last decision and what it read."""
 
@@ -668,23 +686,16 @@ class _Settle:
             resolved=self.resolved,
         )
         stage = opened.prepared.stage
-        if self.remote is not None and self.store.cache_dir is not None:
-            assert self.remote_unreachable is not None, "a run's remote has its unreachable flag"
-            self.rows = _RemoteRows(
-                stage, self.remote, self.remote_unreachable, self.store.cache_dir, self.stop
-            )
         if isinstance(opened.params, skip.Decision):
             self.step.tell(opened.params)
             return self._settled(
                 opened.params, self._result(opened.params, StageStatus.FAILED, DeferredWrites())
             )
-        # The run decides again under WRITE, since another process can write between its READ
-        # and its WRITE. A prediction holds neither lock, so its decision under READ stands for
-        # both, reading the remote's rows the run reads under WRITE: it reads the stage's lock
-        # once, and names each warning of that read once.
-        foresee = self.writes.run is None
+        # Another process can write between the READ and the WRITE, so the decision under WRITE
+        # reads the stage's lock again; a remote's row is read only there, since it only turns a
+        # run into a run-cache restore, and both go on to WRITE
         with self._locked(artifact_lock.LockMode.READ):
-            decided = self._decide(self._state_db, read_remote=foresee)
+            decided = self._decide(self._state_db, read_remote=False)
             if decided.decision.outcome in ("skip", "cannot_run"):
                 result = self._apply(decided)
                 assert result is not None, "a skip or a refusal always applies"
@@ -695,9 +706,8 @@ class _Settle:
             held = self._locked(artifact_lock.LockMode.WRITE)
             # The first decision under WRITE, and one more when what the first found to apply was
             # gone when it applied it (a row a prune removed, a remote row the restore cannot use)
-            for attempt in range(2):
-                if attempt or not foresee:
-                    decided = self._decide(functools.partial(self._reader, known), read_remote=True)
+            for _ in range(2):
+                decided = self._decide(functools.partial(self._reader, known), read_remote=True)
                 to_worker = skip.runs_in_a_worker(decided.decision.outcome)
                 result = None if to_worker else self._apply(decided)
                 if result is not None:
@@ -761,9 +771,7 @@ class _Settle:
         disk's through the file-hash cache; with ``read_remote``, a key with no local row reads
         the remote's row."""
         assert self.opened is not None, "the settle opens its step first"
-        remote = None
-        if read_remote:
-            remote = self.lookup if self.rows is None else self.rows.row
+        remote = self.rows.row if read_remote and self.rows is not None else None
         self.decided = self.step.decide(
             self.stage,
             open_db,
@@ -846,16 +854,18 @@ class _Settle:
                 and decision_inputs.run_cache_row(state_db, stage.name, input_hash) != row.entry
             ):
                 return None
-            restored = self.writes.restore_row(row, stage.outs, self.store, state_db, claims=claims)
+            restored = self.writes.restore_row(
+                row, stage.outs, self.store, state_db, claims=claims, listings=self.listings
+            )
             if restored is None:
                 if row.source == "remote" and self.rows is not None:
-                    self.rows.forget(decision.run_key)
+                    self.rows.forget(stage.name, decision.run_key)
                 return None
             entries.extend(restored["file_hash_entries"])
             fetched = (
-                DeferredWrites()
-                if row.source == "local" or self.rows is None
-                else self.rows.fetched_writes(row.fetched)
+                self.rows.fetched_writes(row.fetched)
+                if row.source == "remote" and isinstance(self.rows, _RemoteRows)
+                else DeferredWrites()
             )
             if self.no_commit:
                 # Nothing is committed. The coordinator keeps the record of the outputs restored
@@ -964,18 +974,19 @@ class _Settle:
     ) -> Settled:
         """What the settle did; ``decided``, the decision a cached ``result`` applied, gives the
         stage's decided result to the stages that read its outputs."""
+        rows = self.rows if isinstance(self.rows, _RemoteRows) else None
         remote_miss = None
-        if self.rows is not None:
+        if rows is not None:
             if decision.miss is not None and decision.run_key is not None:
-                remote_miss = self.rows.describe(decision.run_key, decision.miss)
+                remote_miss = rows.describe(self.step.name, decision.run_key, decision.miss)
             else:
-                remote_miss = self.rows.unreachable_miss
+                remote_miss = rows.unreachable_miss
         return Settled(
             decision=decision,
             result=result,
             held=held,
             remote_miss=remote_miss,
-            remote_unreachable=self.rows is not None and self.rows.unreachable_miss is not None,
+            remote_unreachable=rows is not None and rows.unreachable_miss is not None,
             file_hash_entries=[] if file_hash_entries is None else file_hash_entries,
             code=None if self.opened is None else self.opened.prepared.code,
             produced=None

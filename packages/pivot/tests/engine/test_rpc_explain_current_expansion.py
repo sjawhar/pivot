@@ -11,6 +11,7 @@ from pivot.engine import sources
 from pivot.engine.agent_rpc import AgentRpcHandler
 from pivot.engine.engine import Engine
 from pivot.types import StageExplanation
+from tests import helpers
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -149,3 +150,58 @@ def test_explain_of_a_mapped_stage_its_expansion_refuses_names_it_as_stage_decis
         row["run_key"],
         row["waits_on"],
     ), answer
+
+
+def _helper_fail_restore(root: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Edit by hand the output of `p/_helper_cut@a`, whose lock matches, so a run restores it,
+    and make its directory a read-only mount (``helpers.mount_read_only``), so that restore
+    fails after its decision. The output's path, which the restore's error names."""
+    with api.project_scope(root):
+        expanded = _helper_pipeline(root)
+        api.stage_decisions(expanded)
+        output = helpers.get_output_path(f"{_CUT}@a", pipeline=expanded)
+    output.unlink()  # the run's output can be a read-only link of its cache object
+    output.write_text("edited by hand\n")
+    helpers.mount_read_only(monkeypatch, output.parent)
+    return output
+
+
+def test_explain_of_a_mapped_stage_counts_an_instance_whose_restore_fails_as_one_that_runs(
+    set_project_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The session's run expanded `p/_helper_cut` over a and b. Then `p/_helper_cut@a` is
+    decided ``restore`` and its restore fails (``_helper_fail_restore``), so the run fails it, as
+    it fails a stage that cannot run. `explain` of the mapped stage counts it among the instances
+    that would run, naming it with the error, where `p/_helper_cut@b` is current; `explain` of
+    the instance says it will run, keeping its outcome and run key."""
+    root = set_project_root
+    monkeypatch.chdir(root)
+    (root / "data" / "raw").mkdir(parents=True)
+    (root / "data" / "raw" / "plan.yaml").write_text("a: 1\nb: 2\n")
+
+    async def _explain() -> tuple[Path, StageExplanation, StageExplanation]:
+        async with Engine(pipeline=_helper_pipeline(root)) as session:
+            await _run(session, None)
+            output = _helper_fail_restore(root, monkeypatch)
+            handler = AgentRpcHandler(engine=session)
+            template = await handler.handle_query("explain", {"stage": _CUT})
+            instance = await handler.handle_query("explain", {"stage": f"{_CUT}@a"})
+            return output, cast("StageExplanation", template), cast("StageExplanation", instance)
+
+    output, answer, instance = anyio.run(_explain)
+    with api.project_scope(root):
+        decided = {row["stage"]: row for row in api.stage_decisions(_helper_pipeline(root))}
+
+    failed = decided[f"{_CUT}@a"]
+    assert (failed["outcome"], decided[f"{_CUT}@b"]["outcome"]) == ("restore", "skip"), decided
+    assert str(output) in failed["reason"], failed
+    assert (answer["will_run"], answer["reason"]) == (
+        True,
+        f"Expanded into 2 stages; would run: {_CUT}@a ({failed['reason']})",
+    ), answer
+    assert "outcome" in instance and "run_key" in instance, instance
+    assert (instance["will_run"], instance["outcome"], instance["run_key"]) == (
+        True,
+        "restore",
+        failed["run_key"],
+    ), instance

@@ -651,6 +651,80 @@ def test_read_pvt_file_reads_an_old_directory_pvt_as_its_listing_record_warning_
     assert [path.name for path in tmp_path.iterdir()] == ["images.pvt"]
 
 
+def _helper_touch(path: pathlib.Path, seconds: int) -> None:
+    """Give ``path`` the mtime ``seconds``, as an edit of it does."""
+    os.utime(path, ns=(seconds * 1_000_000_000, seconds * 1_000_000_000))
+
+
+def _helper_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        record.getMessage() for record in caplog.records if record.name == "pivot.storage.track"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("beside", "named"),
+    [
+        pytest.param({}, ("images.pvt",), id="old-format"),
+        pytest.param(
+            {"images.pvt.listing": _LISTING},
+            ("images.pvt", "images.pvt.listing"),
+            id="stale-listing-beside-it",
+        ),
+    ],
+)
+def test_an_old_directory_pvt_is_named_once_until_it_changes_on_disk(
+    tmp_path: pathlib.Path,
+    caplog: pytest.LogCaptureFixture,
+    beside: dict[str, bytes],
+    named: tuple[str, ...],
+) -> None:
+    """Reads of an older pivot's directory .pvt, alone or with a listing this pivot wrote before
+    beside it, name it once while it is unchanged on disk, and again once it changes, as a
+    long-lived process reads it."""
+    pvt_path = tmp_path / "images.pvt"
+    pvt_path.write_text(_OLD_PVT)
+    for name, data in beside.items():
+        (tmp_path / name).write_bytes(data)
+    _helper_touch(pvt_path, 1)
+
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.track"):
+        for _ in range(2):
+            track.read_pvt_file(pvt_path)
+        once = _helper_warnings(caplog)
+        _helper_touch(pvt_path, 2)
+        for _ in range(2):
+            track.read_pvt_file(pvt_path)
+
+    assert len(once) == 1, once
+    warnings = _helper_warnings(caplog)
+    assert len(warnings) == 2, warnings
+    assert all(name in warning for name in named for warning in warnings), warnings
+
+
+def test_discover_pvt_files_names_a_skipped_pvt_once_until_it_changes_on_disk(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A .pvt discovery leaves out is named once across two discoveries, as a pull and the
+    checkout it runs discover, and again once it changes on disk."""
+    pvt_path = tmp_path / "broken.csv.pvt"
+    pvt_path.write_text("path: [unclosed\n")
+    _helper_touch(pvt_path, 1)
+
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.track"):
+        for _ in range(2):
+            assert track.discover_pvt_files(tmp_path) == {}
+        once = _helper_warnings(caplog)
+        _helper_touch(pvt_path, 2)
+        for _ in range(2):
+            track.discover_pvt_files(tmp_path)
+
+    assert len(once) == 1, once
+    warnings = _helper_warnings(caplog)
+    assert len(warnings) == 2, warnings
+    assert all(str(pvt_path) in warning for warning in warnings), warnings
+
+
 def test_tracked_members_of_an_old_directory_pvt_are_the_files_it_lists(
     tmp_path: pathlib.Path,
 ) -> None:

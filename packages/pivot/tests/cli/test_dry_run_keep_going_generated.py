@@ -512,6 +512,13 @@ def _report(
     )
 
 
+def _producers(project: Project) -> dict[str, frozenset[str]]:
+    """Each stage and mapped stage of ``project``, by name, with the stages and mapped stages
+    whose outputs it reads: the stages among its reads, and the one it is mapped over."""
+    names = frozenset(item.name for item in project.stages)
+    return {item.name: frozenset({*item.reads, item.over}) & names for item in project.stages}
+
+
 @pytest.mark.parametrize("seed", _seeds())
 def test_dry_run_keep_going_agrees_with_the_run_on_generated_projects(
     seed: int,
@@ -539,7 +546,9 @@ def test_dry_run_keep_going_agrees_with_the_run_on_generated_projects(
 
     mapped = {item.name for item in case.project.stages if item.kind in ("mapped", "chained")}
     found = [
-        *keep_going_agreement.disagreements(dry, ran, roots=roots, mapped=mapped),
+        *keep_going_agreement.disagreements(
+            dry, ran, roots=roots, mapped=mapped, producers=_producers(case.project)
+        ),
         *keep_going_agreement.replay_disagreements(
             dry,
             ran,

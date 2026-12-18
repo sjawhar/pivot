@@ -134,6 +134,8 @@ def _settled(  # noqa: PLR0913 - the stage's parts beside the run's force
         sources_token="",
         sources=None,
         declared_code_files=(),
+        unsafe_fingerprint=False,
+        read_submodules=(),
     )
     request = settle.SettleRequest(
         prepare=functools.partial(decision_inputs.Prepared, stage, code),

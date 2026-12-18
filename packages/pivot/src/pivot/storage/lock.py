@@ -20,7 +20,6 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import errno
-import functools
 import logging
 import os
 import pathlib
@@ -33,7 +32,7 @@ from typing import TYPE_CHECKING, NamedTuple, cast, final, override
 
 import yaml
 
-from pivot import exceptions, gc_guard, path_policy, yaml_config
+from pivot import display, exceptions, gc_guard, path_policy, read_warnings, yaml_config
 from pivot import state_dir as state_dir_mod
 from pivot.storage import cache, listing
 from pivot.types import (
@@ -862,26 +861,6 @@ def _is_old_format(data: object) -> bool:
     return version is not None and version < SCHEMA_VERSION
 
 
-@functools.cache
-def _warn_format_once(path: str, mtime_ns: int, older: bool) -> None:
-    """Warn once per process for each lock in another pivot's format, as it is on disk
-    (``mtime_ns``)."""
-    del mtime_ns
-    if older:
-        logger.warning(
-            "%s was written by an older pivot; pivot reads it as it is, and writes it in this "
-            + "pivot's format, with a listing file beside it for each directory it records, the "
-            + "next time its stage's lock is written",
-            path,
-        )
-    else:
-        logger.warning(
-            "%s was written by a newer pivot; this pivot cannot read it and reads it as missing, "
-            + "so its stage is decided afresh and no pull fetches what it records",
-            path,
-        )
-
-
 class CommittedLock(NamedTuple):
     """A lock read from git history or from another repository, and the listings of the
     directory outputs an older pivot recorded inside it (by output key)."""
@@ -1342,8 +1321,9 @@ class StageLock:
         self._read_path = self.path
         self._source_known = False
 
-    def _load(self) -> object | None:
-        """The current lock's parsed YAML, or None when it is absent or unparseable."""
+    def _load(self, *, warn: bool) -> object | None:
+        """The current lock's parsed YAML, or None when it is absent or unparseable (named with
+        ``warn``)."""
         read_path, self._read_stages_dir, ordered = _resolve_stage_lock(
             self.stages_dir, self.stage_name
         )
@@ -1357,16 +1337,19 @@ class StageLock:
         except FileNotFoundError:
             return None  # Normal case - lock doesn't exist yet
         except (UnicodeDecodeError, yaml.YAMLError) as e:
-            logger.warning("Failed to parse lock file %s: %s", read_path, e)
+            if warn:
+                self._warn("Failed to parse lock file %s: %s", read_path, e)
             return None
         except RecursionError:
-            logger.warning("Failed to parse lock file %s: YAML is nested too deep", read_path)
+            if warn:
+                self._warn("Failed to parse lock file %s: YAML is nested too deep", read_path)
             return None
 
     def read(
         self,
         *,
         cache_dir: pathlib.Path | None = None,
+        warn: bool = True,
         warn_old_format: bool = True,
         warn_newer_format: bool = True,
     ) -> LockData | None:
@@ -1377,27 +1360,36 @@ class StageLock:
         at ``cache_dir`` (``listing.store_object``), where every listing read finds it, since no
         listing file is committed beside such a lock. Nothing reruns or restores differently
         because of the format alone; the stage's next lock write writes this format. A lock a
-        newer pivot wrote is read as missing. ``warn_old_format`` and ``warn_newer_format`` log
-        each, once per process for each such lock. A worker reads without either, since the
-        process that dispatched the stage has already warned; an untargeted pull's walk over
-        every lock file (``remote.sync._pull_hashes``) reads without the older one, which names
-        a lock write that walk never makes.
+        newer pivot wrote is read as missing. A read names each lock that does not parse, is
+        nested too deep or names an unsafe path, and, with ``warn_old_format`` and
+        ``warn_newer_format``, one in another pivot's format, once per process while the file
+        is unchanged on disk (``_warn``). Without ``warn`` it names none: a worker reads so,
+        since its coordinator's settle read the lock first and named each. A membership read
+        and ``pivot.output_hash`` read without either format warning, and an untargeted pull's
+        walk over every lock file (``remote.sync._pull_hashes``) without the older one, which
+        names a lock write that walk never makes.
         """
-        data = self._load()
+        data = self._load(warn=warn)
         if data is None:
             return None
         checked = _check_lock(data)
         error = checked.error
         if error is not None:
             if checked.newer:
-                if warn_newer_format:
-                    self._warn_format(older=False)
+                if warn and warn_newer_format:
+                    self._warn(
+                        "%s was written by a newer pivot; this pivot cannot read it and reads it "
+                        + "as missing, so its stage is decided afresh and no pull fetches what it "
+                        + "records",
+                        self._read_path,
+                    )
             elif isinstance(error, UnsafeLockPath):
-                logger.warning(
-                    "Lock file %s failed validation: %s; treating it as missing",
-                    self.path,
-                    error,
-                )
+                if warn:
+                    self._warn(
+                        "Lock file %s failed validation: %s; treating it as missing",
+                        self.path,
+                        error,
+                    )
             else:
                 logger.debug(
                     "Lock file %s failed validation at %s; treating it as missing",
@@ -1407,8 +1399,13 @@ class StageLock:
             return None
         converted = checked.converted
         if converted is not None:
-            if warn_old_format:
-                self._warn_format(older=True)
+            if warn and warn_old_format:
+                self._warn(
+                    "%s was written by an older pivot; pivot reads it as it is, and writes it in "
+                    + "this pivot's format, with a listing file beside it for each directory it "
+                    + "records, the next time its stage's lock is written",
+                    self._read_path,
+                )
             if cache_dir is not None:
                 for directory_hash, listing_data in converted.listing_bytes.items():
                     try:
@@ -1422,12 +1419,15 @@ class StageLock:
             result["older_format"] = True
         return result
 
-    def _warn_format(self, *, older: bool) -> None:
-        try:
-            mtime_ns = self._read_path.stat().st_mtime_ns
-        except FileNotFoundError:
-            return
-        _warn_format_once(str(self._read_path), mtime_ns, older)
+    def _warn(self, template: str, *args: object) -> None:
+        """Warn ``template % args`` about the lock the last read took, once per process while
+        that file is unchanged on disk (``read_warnings.warn_once``)."""
+        read_warnings.warn_once(
+            logger,
+            self._read_path,
+            read_warnings.mtime_ns(self._read_path),
+            display.percent_message(template, args),
+        )
 
     def output_listing_path(self, identity: ArtifactIdentity) -> pathlib.Path:
         """Where the listing of this stage's directory output is committed, beside the lock the

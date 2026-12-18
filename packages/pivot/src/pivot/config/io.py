@@ -7,7 +7,6 @@ import os
 import pathlib
 import secrets
 import stat
-import warnings
 from collections.abc import Generator, Iterable
 from typing import TYPE_CHECKING, Any, NamedTuple, cast, get_origin, override
 
@@ -15,7 +14,6 @@ import pydantic
 import ruamel.yaml
 import ruamel.yaml.comments
 import ruamel.yaml.emitter
-import ruamel.yaml.error
 import ruamel.yaml.events
 import ruamel.yaml.nodes
 import ruamel.yaml.representer
@@ -181,10 +179,8 @@ def _yaml_text(
 
 
 def _read_back(text: str, path: pathlib.Path) -> object:
-    """The file's original read already reported each reused-anchor warning."""
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", ruamel.yaml.error.ReusedAnchorWarning)
-        return config_files.parse_yaml(text, path, as_dict=False)
+    """The file's original read already named each anchor it gives again."""
+    return config_files.parse_yaml(text, path, as_dict=False, name_reused_anchor=None)
 
 
 def _written_text(path: pathlib.Path, data: dict[str, Any], header: str) -> str:

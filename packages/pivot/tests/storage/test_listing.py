@@ -217,14 +217,16 @@ def test_a_listing_that_does_not_match_its_record_falls_back_to_the_cache_object
     tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A shared input listing a later run moved on, or a lock reverted without its listing,
-    reads the immutable cache object at the record's hash, warning once; `pivot verify` reads
-    strictly, since a fresh clone has no cache to fall back on."""
+    reads the immutable cache object at the record's hash, warning once while the listing file is
+    unchanged on disk and again once it changes; `pivot verify` reads strictly, since a fresh
+    clone has no cache to fall back on."""
     old_data = f"{_A} 1 - a.txt\n".encode()
     record = _helper_record(old_data, size=1, nfiles=1)
     cache_dir = tmp_path / "files"
     committed = tmp_path / "=inputs" / "data.listing"
     committed.parent.mkdir()
     committed.write_bytes(f"{_A} 1 - b.txt\n".encode())
+    os.utime(committed, ns=(1_000_000_000, 1_000_000_000))
 
     with pytest.raises(exceptions.CorruptListingError, match=r"data\.listing"):
         listing.read(committed, record, cache_dir)
@@ -233,12 +235,16 @@ def test_a_listing_that_does_not_match_its_record_falls_back_to_the_cache_object
     with caplog.at_level(logging.WARNING):
         first = listing.read(committed, record, cache_dir)
         second = listing.read(committed, record, cache_dir)
+        once = [r.getMessage() for r in caplog.records if "data.listing" in r.getMessage()]
+        os.utime(committed, ns=(2_000_000_000, 2_000_000_000))
+        listing.read(committed, record, cache_dir)
     with pytest.raises(exceptions.CorruptListingError, match=r"data\.listing"):
         listing.read(committed, record, cache_dir, on_stale=listing.OnStale.REFUSE)
 
     assert first == second == listing.decode(old_data)
+    assert len(once) == 1, once
     warnings = [r.getMessage() for r in caplog.records if "data.listing" in r.getMessage()]
-    assert len(warnings) == 1, warnings
+    assert len(warnings) == 2, warnings
 
 
 def test_store_object_refuses_bytes_that_do_not_hash_to_the_directory_hash(

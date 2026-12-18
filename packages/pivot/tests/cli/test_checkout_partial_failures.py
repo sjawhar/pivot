@@ -336,9 +336,10 @@ def _helper_reader_baseline(
             + f"  p/cut: would fail ({reason})\n"
         )
     if command == "status":
+        # `track` named the damaged .pvt in this process (``_helper_reader_project``), and a
+        # warning about a .pvt is given once while it is unchanged on disk
         return 0, (
-            f"Skipping {pathlib.Path.cwd() / 'data/d/damaged.pvt'}: field 'hash' is not a string\n"
-            + "Pipeline Status\n  No stages registered\n\nTracked Files\n"
+            "Pipeline Status\n  No stages registered\n\nTracked Files\n"
             + "  1 files: 1 clean, 0 modified\n\n"
         )
     if command == "repro":

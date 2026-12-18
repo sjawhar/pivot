@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import errno
 import fcntl
-import functools
 import logging
 import os
 import pathlib
@@ -14,7 +13,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, TypedDict, T
 
 import yaml
 
-from pivot import config, exceptions, gc_guard, project, types
+from pivot import config, exceptions, gc_guard, project, read_warnings, types
 from pivot.storage import cache, listing, mounts, regular_file
 
 logger = logging.getLogger(__name__)
@@ -150,9 +149,9 @@ def pvt_field_error(data: Mapping[str, object]) -> str | None:
     return None
 
 
-@functools.cache
 def _warn_old_format(pvt_path: pathlib.Path) -> None:
-    """Warn once per process about an older directory record and how to rename or convert it."""
+    """Warn about an older directory record and how to rename or convert it, once per process
+    while the ``.pvt`` is unchanged on disk."""
     data_name = _data_filename(pvt_path)
     if data_name is None:
         advice = (
@@ -165,27 +164,27 @@ def _warn_old_format(pvt_path: pathlib.Path) -> None:
             f"Run `pivot track --force {repair_path}` to convert it to a .pvt "
             + "and a committed .pvt.listing file"
         )
-    logger.warning(
-        "%s was written by an older pivot, with its files listed inside it; pivot reads that "
-        + "list as the directory's listing. %s",
-        os.path.relpath(pvt_path),
-        advice,
+    read_warnings.warn_once(
+        logger,
+        pvt_path,
+        read_warnings.mtime_ns(pvt_path),
+        f"{os.path.relpath(pvt_path)} was written by an older pivot, with its files listed "
+        + f"inside it; pivot reads that list as the directory's listing. {advice}",
     )
 
 
-@functools.cache
 def _warn_stale_listing(pvt_path: pathlib.Path) -> None:
-    """Warn once per process for each directory .pvt an older pivot wrote over this pivot's,
-    leaving this pivot's ``.pvt.listing`` beside it, naming that file and the command that
-    removes it."""
+    """Warn about a directory .pvt an older pivot wrote over this pivot's, leaving this pivot's
+    ``.pvt.listing`` beside it, naming that file and the command that removes it, once per
+    process while the ``.pvt`` is unchanged on disk."""
     stale = os.path.relpath(listing.tracked_listing_path(pvt_path))
-    logger.warning(
-        "%s was written by an older pivot, with its files listed inside it, and pivot reads "
-        + "that list; %s beside it is a listing this pivot wrote before, which no .pvt "
-        + "records now. Remove it with `git rm %s`",
-        os.path.relpath(pvt_path),
-        stale,
-        shlex.quote(stale),
+    read_warnings.warn_once(
+        logger,
+        pvt_path,
+        read_warnings.mtime_ns(pvt_path),
+        f"{os.path.relpath(pvt_path)} was written by an older pivot, with its files listed "
+        + f"inside it, and pivot reads that list; {stale} beside it is a listing this pivot "
+        + f"wrote before, which no .pvt records now. Remove it with `git rm {shlex.quote(stale)}`",
     )
 
 
@@ -293,9 +292,10 @@ def _load_pvt(
     pvt_path: pathlib.Path,
 ) -> tuple[PvtData, listing.DirListing | None] | str | None:
     """A .pvt file's data and, for an older pivot's directory .pvt, its inline listing (with
-    one warning per process saying how to convert it, or how to remove a stale ``.pvt.listing``
-    beside it); None if missing, invalid, or insecure; the reason a restore cannot use it when
-    its fields are read but refused (``parse_pvt``), for a caller to name.
+    one warning saying how to convert it, or how to remove a stale ``.pvt.listing`` beside it,
+    once per process while the .pvt is unchanged on disk); None if missing, invalid, or
+    insecure; the reason a restore cannot use it when its fields are read but refused
+    (``parse_pvt``), for a caller to name.
     """
     try:
         with open(pvt_path) as f, gc_guard.pause_gc():
@@ -698,14 +698,12 @@ def _walk(
     return candidates, listings
 
 
-def _warn_skipped(message: str, warned: set[str] | None) -> None:
-    """Warn with ``message``, which names a ``.pvt`` discovery leaves out and why, unless it is
-    in ``warned``, the messages this command already printed; add it there."""
-    if warned is not None:
-        if message in warned:
-            return
-        warned.add(message)
-    logger.warning(message)
+def _warn_skipped(pvt_path: pathlib.Path, message: str) -> None:
+    """Warn with ``message``, which names the ``.pvt`` at ``pvt_path`` that discovery leaves out
+    and why, once per process while that file is unchanged on disk: a command that discovers
+    twice (a pull names what to fetch, then its checkout restores), and a long-lived process
+    that runs many commands, say it once, and again once the file changes."""
+    read_warnings.warn_once(logger, pvt_path, read_warnings.mtime_ns(pvt_path), message)
 
 
 def _read_pvt_files(
@@ -713,7 +711,6 @@ def _read_pvt_files(
     root: pathlib.Path,
     skip: PvtSkip | None,
     unreadable: list[tuple[pathlib.Path, str]] | None = None,
-    warned: set[str] | None = None,
 ) -> dict[str, PvtData]:
     result = dict[str, PvtData]()
     for pvt_path in candidates:
@@ -727,11 +724,11 @@ def _read_pvt_files(
             reason = parsed if isinstance(parsed, str) else "invalid or unreadable tracking data"
             if unreadable is not None:
                 unreadable.append((pvt_path, reason))
-            _warn_skipped(f"Skipping {pvt_path}: {reason}", warned)
+            _warn_skipped(pvt_path, f"Skipping {pvt_path}: {reason}")
             continue
         data_path, warning = restore_target(pvt_path, data["path"], root)
         if warning is not None:
-            _warn_skipped(warning, warned)
+            _warn_skipped(pvt_path, warning)
         if data_path is not None:
             result[str(project.normalize_path(data_path))] = data
     return result
@@ -1020,7 +1017,6 @@ def discover_pvt_files(
     *,
     skip: PvtSkip | None = None,
     unreadable: list[tuple[pathlib.Path, str]] | None = None,
-    warned: set[str] | None = None,
 ) -> dict[str, PvtData]:
     """Find readable .pvt tracking sidecars under root, returning {data_path: PvtData}.
 
@@ -1030,18 +1026,16 @@ def discover_pvt_files(
     (``discover_pvt_files_and_update_memo``). A .pvt whose ``path:``
     names no file, or a file outside the project, is left out with a warning, so no command it
     feeds writes there (see ``restore_target``). ``skip`` receives None for unreadable files.
-    Those left out are warned about and optionally collected in ``unreadable``; the command's
-    ownership checks or ``refuse_unreadable_pvt_files`` decide whether they block its operation.
-    ``warned`` holds the warnings the command already printed: a command that discovers twice
-    (a pull names what to fetch, then its checkout restores) passes one set to both, and says
-    each thing it leaves out once.
+    Those left out are warned about, each once while its file is unchanged (``_warn_skipped``),
+    and optionally collected in ``unreadable``; the command's ownership checks or
+    ``refuse_unreadable_pvt_files`` decide whether they block its operation.
     """
     mount_table = mounts.read_mounts()
     fd, memo = _open_memo(mount_table, write=False)
     if fd is not None:
         os.close(fd)
     candidates, _ = _walk(root, _trusted_listings(memo, root), mount_table, record=False)
-    return _read_pvt_files(candidates, root, skip, unreadable, warned)
+    return _read_pvt_files(candidates, root, skip, unreadable)
 
 
 def discover_pvt_files_and_update_memo(

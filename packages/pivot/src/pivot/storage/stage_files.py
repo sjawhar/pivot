@@ -5,7 +5,7 @@ import os
 import pathlib
 from typing import TYPE_CHECKING, Literal, NamedTuple, overload
 
-from pivot import exceptions, metrics, types
+from pivot import exceptions, metrics, read_warnings, types
 from pivot.storage import cache, listing, ownership, track
 from pivot.types import FileHashEntry, HashInfo, LockData, is_dir_hash
 
@@ -92,6 +92,39 @@ def stage_claims(
     )
 
 
+def _listing_file(
+    store: store_mod.WorkspaceStore,
+    listing_lock: lock.StageLock | None,
+    ref: types.ArtifactRef,
+    record: types.DirHash,
+) -> pathlib.Path:
+    """The file a read of directory output ``ref``'s listing at ``record`` takes first: its
+    committed file beside ``listing_lock``, else the cache's object."""
+    if listing_lock is not None:
+        return listing_lock.output_listing_path(ref.identity)
+    assert store.cache_dir is not None, "a listing that cannot be read is read from a cache"
+    return cache.get_cache_path(store.cache_dir, record["hash"])
+
+
+def _downloaded(
+    cache_dir: pathlib.Path | None, output_hash: HashInfo, members: listing.DirListing | None
+) -> bool:
+    """Whether the run's download of a remote run-cache row leaves the cache at ``cache_dir``
+    holding each object of the output ``output_hash`` (a directory's files, by ``members``): one
+    the cache holds, or one it lacks where nothing stands at its path, as the download publishes
+    an object only there (``cache.publish_cache_object`` keeps what stands there)."""
+    if cache_dir is None:
+        return False
+    hashes = (
+        [output_hash["hash"]] if members is None else [entry["hash"] for entry in members["files"]]
+    )
+    return all(
+        not os.path.lexists(cache.get_cache_path(cache_dir, content_hash))
+        or cache.resolve_cache_object_path(cache_dir, content_hash) is not None
+        for content_hash in hashes
+    )
+
+
 @overload
 def restore_outputs_to_hashes(
     store: store_mod.WorkspaceStore,
@@ -108,6 +141,8 @@ def restore_outputs_to_hashes(
     claims: ownership.StageClaims | None = None,
     register: Callable[[], None] | None = None,
     recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
+    downloads: Mapping[str, listing.DirListing] | None = None,
+    writable: set[pathlib.Path] | None = None,
     stop: threading.Event | None = None,
 ) -> bool: ...
 
@@ -128,11 +163,13 @@ def restore_outputs_to_hashes(
     claims: ownership.StageClaims | None = None,
     register: Callable[[], None] | None = None,
     recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
+    downloads: Mapping[str, listing.DirListing] | None = None,
+    writable: set[pathlib.Path] | None = None,
     stop: threading.Event | None = None,
 ) -> OutputRestoreResult: ...
 
 
-def restore_outputs_to_hashes(
+def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside how far it goes
     store: store_mod.WorkspaceStore,
     outs: list[types.ArtifactRef],
     output_hashes: dict[types.ArtifactIdentity, HashInfo],
@@ -147,6 +184,8 @@ def restore_outputs_to_hashes(
     claims: ownership.StageClaims | None = None,
     register: Callable[[], None] | None = None,
     recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
+    downloads: Mapping[str, listing.DirListing] | None = None,
+    writable: set[pathlib.Path] | None = None,
     stop: threading.Event | None = None,
 ) -> bool | OutputRestoreResult:
     """Verify outputs match their recorded records and restore cacheable mismatches. A single
@@ -167,9 +206,15 @@ def restore_outputs_to_hashes(
     for a run-cache row's records, a lock's or a ``.pvt``'s words by default. Reads through
     ``listing_lock`` keep a lock's words. With ``restore`` off, ``foresee`` raises what the
     restore of each output it would restore meets before it writes, as reads tell
-    (``store.WorkspaceStore.restore_problem``): a prediction of the restore ends as it ends. Once
-    ``stop`` is set, a restore's wait for an output's restore lock ends with
-    ``exceptions.RunStopped``.
+    (``store.WorkspaceStore.restore_problem``): a prediction of the restore ends as it ends;
+    ``writable``, where given, holds each directory the prediction's earlier restores make
+    writable, and gains the ones these make writable. ``downloads``, given for a foreseen restore
+    of a remote run-cache row, whose objects the run downloads into the cache before it
+    restores, counts an output held whose objects the download leaves in the cache
+    (``_downloaded``), and supplies each directory listing the cache lacks, by directory hash.
+    Once ``stop`` is set, a restore's wait for an output's restore lock ends with
+    ``exceptions.RunStopped``. A listing that cannot be restored from is named once while the
+    file the read took first is unchanged on disk (``read_warnings.warn_once``).
     """
     unavailable = list[types.ArtifactRef]()
     empty_dirs_unrecorded = list[types.ArtifactRef]()
@@ -214,8 +259,13 @@ def restore_outputs_to_hashes(
                     pass
                 except exceptions.CorruptListingError as e:
                     # The output cannot be restored from this listing: the stage runs, which
-                    # rewrites it.
-                    logger.warning("%s", e.with_remedy())
+                    # rewrites it
+                    listed = _listing_file(store, listing_lock, ref, expected_hash)
+                    read_warnings.warn_once(
+                        logger, listed, read_warnings.mtime_ns(listed), e.with_remedy()
+                    )
+                if members is None and downloads is not None:
+                    members = downloads.get(expected_hash["hash"])
             if (
                 members is not None
                 and actual_listing is not None
@@ -227,11 +277,14 @@ def restore_outputs_to_hashes(
                 continue
             if (members is not None or not is_dir_hash(expected_hash)) and (
                 store.cache_contains(ref, expected_hash, members)
+                or (downloads is not None and _downloaded(store.cache_dir, expected_hash, members))
             ):
                 to_restore.append(ref)
                 if not restore:
                     if foresee:
-                        store.restore_problem(ref, expected_hash, members=members, claims=claims)
+                        store.restore_problem(
+                            ref, expected_hash, members=members, claims=claims, writable=writable
+                        )
                     continue
                 restored = list[tuple[pathlib.Path, os.stat_result, str]]()
                 if register is not None:

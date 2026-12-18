@@ -14,7 +14,9 @@ import os
 import re
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
-from pivot import expansion, registry, skip, status
+import pytest
+
+from pivot import discovery, expansion, project, registry, skip, status
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -106,7 +108,8 @@ class _Outcome(NamedTuple):
 
     stage: str
     status: str
-    """"ran", "skipped" (including restores), "failed", "blocked", or its other status."""
+    """"ran", "skipped" (a stage decided skip, restore or run_cache that the run did not fail),
+    "failed", "blocked", or its other status."""
     reason: str
     outcome: str | None
     """The outcome of the run's decision; None for a stage the run did not decide
@@ -114,11 +117,16 @@ class _Outcome(NamedTuple):
     run_key: str | None
 
 
+# The outcomes of a stage the run settles without running it. A step of such a stage that fails
+# after its decision fails it with that step's error, the outcome kept
+_KEPT = ("skip", "restore", "run_cache")
+
+
 def _outcome(event: Mapping[str, Any], mapped: Collection[str]) -> _Outcome:
     if not _decided(event, mapped):
         return _Outcome(event["stage"], event["status"], event["reason"], None, None)
     outcome: str = event["outcome"]
-    did = "skipped" if outcome in ("skip", "restore", "run_cache") else event["status"]
+    did = "skipped" if outcome in _KEPT and event["status"] != "failed" else event["status"]
     return _Outcome(event["stage"], did, event["reason"], outcome, event["run_key"])
 
 
@@ -205,52 +213,79 @@ def _stop_disagreements(
     ]
 
 
-def _waited_on_agrees(row: _Row, rows: Mapping[str, _Row], statuses: Mapping[str, str]) -> bool:
-    """Whether each stage ``row``, a row that waits after a stage upstream, waits on (at least
-    one) is one the run ran first, as the dry run says (``statuses``, what the run did with each
-    stage): a stage whose row says it would run, which the run ran, or a stage whose row waits
-    too, which the run ran or skipped. A stage the dry run decides to skip or restore gives the
-    stages below it its result, so none waits on it."""
+class _Upstream(NamedTuple):
+    """What the dry run and the run say of the stages a row waits on (``_waited_on_agrees``)."""
+
+    rows: Mapping[str, _Row]
+    statuses: Mapping[str, str]
+    """What the run did with each stage (``_Outcome.status``), by name."""
+    producers: Mapping[str, Collection[str]]
+    """Each stage and mapped stage, by name, with the stages and mapped stages whose outputs it
+    reads."""
+    mapped: Collection[str]
+
+
+def _waited_on_agrees(name: str, row: _Row, status: str, upstream: _Upstream) -> bool:
+    """Whether the stages that ``row``, the row of stage ``name`` that waits after stages
+    upstream, waits on (at least one) agree with what the run did with the stage (``status``)
+    and with them (``upstream``). Each is a direct producer of the stage (an instance of a
+    mapped stage named by its mapped stage on both sides). For a stage the run ran or skipped,
+    each is one the run ran first: a stage whose row says it would run, which the run ran, or a
+    stage whose row waits too, which the run ran or skipped. A stage the dry run decides to skip
+    or restore and whose step does not fail gives the stages below it its result, so none waits
+    on it. For a stage the run blocked, each is one the dry run found not current, a stage whose
+    row would run, waits or would fail, or one decided to skip or restore whose step the run
+    failed; and the run failed or blocked one of them."""
     waited = _waited_on(row.reason)
-    return waited != [] and all(
-        name in rows
-        and name in statuses
-        and (
-            (rows[name].outcome, statuses[name]) == ("run", "ran")
-            or (rows[name].outcome == "waits" and statuses[name] in _RUN_OR_SKIPPED)
-        )
-        for name in waited
+    producers = upstream.producers[registry.template_of(name, upstream.mapped) or name]
+    statuses = upstream.statuses
+    if not waited or not all(
+        each in upstream.rows
+        and each in statuses
+        and (registry.template_of(each, upstream.mapped) or each) in producers
+        for each in waited
+    ):
+        return False
+    outcomes = {each: upstream.rows[each].outcome for each in waited}
+    if status == "blocked":
+        return all(
+            outcomes[each] in ("run", "waits", "cannot_run") or statuses[each] == "failed"
+            for each in waited
+        ) and any(statuses[each] in ("failed", "blocked") for each in waited)
+    return status in _RUN_OR_SKIPPED and all(
+        (outcomes[each], statuses[each]) == ("run", "ran")
+        or (outcomes[each] == "waits" and statuses[each] in _RUN_OR_SKIPPED)
+        for each in waited
     )
 
 
 def _stage_agrees(
+    name: str,
     row: _Row,
     outcomes: Sequence[_Outcome],
     roots: Sequence[pathlib.Path],
-    rows: Mapping[str, _Row],
-    statuses: Mapping[str, str],
+    upstream: _Upstream,
 ) -> bool:
-    """Whether ``row`` names what the run did with its stage, which is no mapped stage
+    """Whether ``row`` names what the run did with stage ``name``, which is no mapped stage
     (``outcomes``, the run's one event of it): the run's outcome and run key with no
-    `waits_on`, and, for `cannot_run`, a stage the run fails, the run's reason; or, for a stage
-    the run runs or skips, `waits` after stages upstream the run ran first
-    (``_waited_on_agrees``), with no run key and no `waits_on`. What the run did with such a
-    stage its replay checks (``replay_disagreements``). A stage the run reports no decision for
-    (it blocks or cancels it) has no row that agrees."""
-    if len(outcomes) != 1 or outcomes[0].outcome is None:
+    `waits_on`, and the run's reason for a stage the run fails without running it (`cannot_run`,
+    or a step that fails after a skip, restore or run_cache decision); or `waits` after stages
+    upstream, with no run key and no `waits_on`, for a stage the run runs, skips or blocks
+    (``_waited_on_agrees``). What the run did with a waiting stage it runs or skips its replay
+    checks (``replay_disagreements``). A stage the run cancels has no row that agrees."""
+    if len(outcomes) != 1:
         return False
     (outcome,) = outcomes
     if (row.outcome, row.run_key, row.waits_on) == (outcome.outcome, outcome.run_key, None):
-        return outcome.outcome != "cannot_run" or (
-            outcome.status == "failed"
-            and _normal(row.reason, roots) == _normal(outcome.reason, roots)
-        )
-    return (
-        (row.kind, row.outcome, row.run_key, row.waits_on)
-        == ("after upstream", "waits", None, None)
-        and outcome.status in _RUN_OR_SKIPPED
-        and _waited_on_agrees(row, rows, statuses)
-    )
+        if outcome.status == "failed" and outcome.outcome != "run":
+            return _normal(row.reason, roots) == _normal(outcome.reason, roots)
+        return outcome.outcome != "cannot_run"
+    return (row.kind, row.outcome, row.run_key, row.waits_on) == (
+        "after upstream",
+        "waits",
+        None,
+        None,
+    ) and _waited_on_agrees(name, row, outcome.status, upstream)
 
 
 def _mapped_agrees(
@@ -304,12 +339,13 @@ def _row_disagreements(
     *,
     mapped: Collection[str],
     roots: Sequence[pathlib.Path],
+    producers: Mapping[str, Collection[str]],
 ) -> list[str]:
     """The keys of the dry run's `stages` are the stages the run runs, skips, fails or blocks;
     the row of a mapped stage (of ``mapped``) that the dry run does not expand stands for the
     instances the run adds, and a left-out stage is absent from both. Each row's outcome, run
     key and `waits_on` are what the run did with the stage of its name: ``_stage_agrees`` for a
-    stage, ``_mapped_agrees`` for a mapped stage."""
+    stage, with ``producers`` (``disagreements``), ``_mapped_agrees`` for a mapped stage."""
     shown = set(mapped).intersection(rows)
     by_row = dict[str, list[_Outcome]]()
     for outcome in completed:
@@ -317,6 +353,7 @@ def _row_disagreements(
         by_row.setdefault(key, []).append(outcome)
     unproduced = {outcome.stage for outcome in completed if outcome.status in ("failed", "blocked")}
     statuses = {outcome.stage: outcome.status for outcome in completed}
+    upstream = _Upstream(rows, statuses, producers, mapped)
     found = list[str]()
     if rows.keys() != by_row.keys():
         found.append(
@@ -330,7 +367,7 @@ def _row_disagreements(
         agrees = (
             _mapped_agrees(row, name, outcomes, unproduced, roots)
             if name in mapped
-            else _stage_agrees(row, outcomes, roots, rows, statuses)
+            else _stage_agrees(name, row, outcomes, roots, upstream)
         )
         if not agrees:
             found.append(
@@ -395,8 +432,10 @@ def _exit_disagreements(
 ) -> list[str]:
     """The dry run's exit code is non-zero exactly when its stderr has an `Error:` line, a
     target it leaves out, and is 1 then. The run exits 1 exactly when the dry run does, a row
-    would fail, or the run fails a mapped stage the dry run shows as not yet expanded, whose
-    failure the dry run need not predict (``_UNEXPANDED``); it exits 0 otherwise."""
+    would fail, the run fails a stage whose step fails after a skip, restore or run_cache
+    decision (its row names that error, ``_stage_agrees``), or the run fails a mapped stage the
+    dry run shows as not yet expanded, whose failure the dry run need not predict
+    (``_UNEXPANDED``); it exits 0 otherwise."""
     found = list[str]()
     has_error = bool(_error(dry.stderr, ()))
     if (dry.returncode != 0) != has_error or dry.returncode not in (0, 1):
@@ -406,13 +445,38 @@ def _exit_disagreements(
         )
     not_expanded = _not_expanded(rows)
     refused = any(row.kind == "would fail" for row in rows.values())
+    failed_steps = any(
+        outcome.status == "failed" and outcome.outcome in _KEPT for outcome in completed
+    )
     unpredicted = any(
         outcome.status == "failed" and outcome.stage in not_expanded for outcome in completed
     )
-    expected = 1 if dry.returncode != 0 or refused or unpredicted else 0
+    expected = 1 if dry.returncode != 0 or refused or failed_steps or unpredicted else 0
     if ran.returncode != expected:
         found.append(f"the run's exit code: {ran.returncode}, expected {expected}")
     return found
+
+
+def discovered_producers(root: pathlib.Path) -> dict[str, frozenset[str]]:
+    """Each stage and mapped stage of the pipelines of the project at root ``root``, discovered
+    in this process as `pivot repro --all` discovers them, by name, with the stages and mapped
+    stages whose outputs it reads: a mapped stage's are those of the stage it declares
+    (``registry.MapTemplate``'s ``info``), whose mapped dependency reads the directory it is
+    mapped over or the mapped stage it is chained to."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(project, "_project_root_cache", root)
+        pipeline = discovery.discover_pipeline(
+            project_root=root, all_pipelines=True, strict_all=True
+        )
+    assert pipeline is not None, f"{root} defines a pipeline"
+    infos = {name: pipeline.get_stage(name) for name in pipeline.list_stages()} | {
+        name: pipeline.get_template(name)["info"] for name in pipeline.list_templates()
+    }
+    names = frozenset(infos)
+    return {
+        name: frozenset(ref.identity.producer for ref in info["deps"].values()) & names
+        for name, info in infos.items()
+    }
 
 
 def disagreements(
@@ -421,10 +485,13 @@ def disagreements(
     *,
     roots: Sequence[pathlib.Path],
     mapped: Collection[str],
+    producers: Mapping[str, Collection[str]],
 ) -> list[str]:
     """Each way the leave-out dry run ``dry`` and the `--jsonl` run ``ran`` of one tree (copies
-    at ``roots``, whose mapped stages are ``mapped``) disagree, each named, rule by rule: their
-    stderr (``_stderr_disagreements``); a dry run that stops before its document
+    at ``roots``, whose mapped stages are ``mapped``; ``producers`` gives each stage and mapped
+    stage, by name, the stages and mapped stages whose outputs it reads, as
+    ``discovered_producers`` gives them) disagree, each named, rule by rule: their stderr
+    (``_stderr_disagreements``); a dry run that stops before its document
     (``_stop_disagreements``); else a row or a `stage_complete` event that leaves out the
     outcome or run key it must name (``_field_disagreements``), and once each names them, the
     rows, each stage's outcome, run key and `waits_on` among them (``_row_disagreements``), a
@@ -445,7 +512,7 @@ def disagreements(
     outcomes = [_outcome(event, mapped) for event in completed]
     return [
         *found,
-        *_row_disagreements(rows, outcomes, mapped=mapped, roots=roots),
+        *_row_disagreements(rows, outcomes, mapped=mapped, roots=roots, producers=producers),
         *_producer_disagreements(rows),
         *_removal_disagreements(document, events, rows),
         *_exit_disagreements(dry, ran, rows, outcomes),

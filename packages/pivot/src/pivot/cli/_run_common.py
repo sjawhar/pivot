@@ -61,6 +61,7 @@ if TYPE_CHECKING:
     from pivot.engine.types import OutputEvent, StageCompleted
     from pivot.executor import ExecutionSummary
     from pivot.registry import PipelineLike
+    from pivot.status import WalkResult
 
 
 logger = logging.getLogger(__name__)
@@ -470,15 +471,13 @@ def validate_display_mode(tui_flag: bool, as_json: bool) -> None:
         raise click.ClickException("--tui and --jsonl are mutually exclusive")
 
 
-def resolve_on_error(fail_fast: bool, keep_going: bool) -> OnError:
-    """Resolve --fail-fast / --keep-going flags to OnError enum.
-
-    Validates mutual exclusion, a usage error (exit 2), and returns the appropriate enum value.
-    Default (neither flag) is fail-fast.
-    """
-    if fail_fast and keep_going:
+def resolve_on_error(fail_fast: bool, keep_going: bool, *, explain: bool = False) -> OnError:
+    """The run's ``OnError`` of --fail-fast and --keep-going: keep-going with --keep-going alone,
+    else fail-fast (the default). The pair is a usage error (exit 2), except with
+    ``explain`` (``pivot repro --explain``), which takes it as the run that fails fast."""
+    if fail_fast and keep_going and not explain:
         raise click.UsageError("--fail-fast and --keep-going are mutually exclusive")
-    return OnError.KEEP_GOING if keep_going else OnError.FAIL
+    return OnError.KEEP_GOING if keep_going and not fail_fast else OnError.FAIL
 
 
 class PlannedRun(NamedTuple):
@@ -595,8 +594,10 @@ def output_dry_run(
     removals: Mapping[str, str],
     *,
     as_json: bool,
+    walked: WalkResult,
 ) -> None:
-    """Render run and repro predictions as one JSON document or plain text."""
+    """Render run and repro predictions as one JSON document or plain text. A stage the run does
+    not take as current (``status.WalkResult.current``) would run, or fail where its step failed."""
     from pivot.cli import status as status_cli
 
     if not (explanations or rows or removals):
@@ -609,7 +610,7 @@ def output_dry_run(
         stages = dict[str, DryRunJsonStageOutput]()
         for explanation in explanations:
             stage = DryRunJsonStageOutput(
-                would_run=explanation["will_run"],
+                would_run=not walked.current(explanation),
                 reason=display.redact_url_credentials(explanation["reason"]),
             )
             if "outcome" in explanation:
@@ -648,9 +649,9 @@ def output_dry_run(
         shown = (
             words[explanation["outcome"]]
             if "outcome" in explanation
-            else "would run"
-            if explanation["will_run"]
             else "would skip"
+            if walked.current(explanation)
+            else "would run"
         )
         name = display.escape_control(explanation["stage_name"])
         reason = display.terminal_message(explanation["reason"])
@@ -692,14 +693,20 @@ def output_prediction(explained: Explained, *, explain: bool, as_json: bool, qui
                     for row in status_mod.orphaned_status(pipeline, explained.orphans)
                 ),
             ],
-            failed=(),
+            will_run=sum(1 for exp in explained.explanations if not explained.walked.current(exp)),
         )
     elif not quiet or as_json:
         removals = {
             instance: expansion.orphan_reason(pipeline, stage)
             for instance, stage in explained.orphans.items()
         }
-        output_dry_run(explained.explanations, explained.rows, removals, as_json=as_json)
+        output_dry_run(
+            explained.explanations,
+            explained.rows,
+            removals,
+            as_json=as_json,
+            walked=explained.walked,
+        )
     if explained.left_out_targets:
         raise exceptions.TargetsLeftOutError(explained.left_out_targets)
 

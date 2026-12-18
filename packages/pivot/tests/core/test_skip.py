@@ -76,11 +76,11 @@ def test_no_lock_data_returns_changed() -> None:
 
 
 # =============================================================================
-# Fast mode: short-circuit behavior
+# The reason of each kind of change
 # =============================================================================
 
 
-def test_fast_code_changed() -> None:
+def test_code_changed() -> None:
     lock_data = _helper_make_lock_data()
     result = skip.check_stage(
         lock_data=lock_data,
@@ -93,7 +93,7 @@ def test_fast_code_changed() -> None:
     assert "Code changed" in result["reason"]
 
 
-def test_fast_params_changed() -> None:
+def test_params_changed() -> None:
     lock_data = _helper_make_lock_data()
     result = skip.check_stage(
         lock_data=lock_data,
@@ -106,7 +106,7 @@ def test_fast_params_changed() -> None:
     assert "Params changed" in result["reason"]
 
 
-def test_fast_deps_changed() -> None:
+def test_deps_changed() -> None:
     lock_data = _helper_make_lock_data()
     result = skip.check_stage(
         lock_data=lock_data,
@@ -119,7 +119,7 @@ def test_fast_deps_changed() -> None:
     assert "dependencies changed" in result["reason"]
 
 
-def test_fast_out_paths_changed() -> None:
+def test_out_paths_changed() -> None:
     lock_data = _helper_make_lock_data()
     result = skip.check_stage(
         lock_data=lock_data,
@@ -132,39 +132,12 @@ def test_fast_out_paths_changed() -> None:
     assert "Output paths changed" in result["reason"]
 
 
-def test_fast_nothing_changed() -> None:
-    lock_data = _helper_make_lock_data()
-    result = skip.check_stage(
-        lock_data=lock_data,
-        fingerprint={"func:main": "abc123"},
-        params={"lr": 0.01},
-        dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
-        out_paths=[_id("stage", "output")],
-    )
-    assert result["changed"] is False
-    assert result["reason"] == ""
-
-
-def test_fast_force_returns_changed() -> None:
-    lock_data = _helper_make_lock_data()
-    result = skip.check_stage(
-        lock_data=lock_data,
-        fingerprint={"func:main": "abc123"},
-        params={"lr": 0.01},
-        dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
-        out_paths=[_id("stage", "output")],
-        force=True,
-    )
-    assert result["changed"] is True
-    assert "forced" in result["reason"]
-
-
 # =============================================================================
-# Explain mode: exhaustive comparisons
+# The changes of each kind, each comparison made
 # =============================================================================
 
 
-def test_explain_returns_all_changes() -> None:
+def test_returns_all_changes() -> None:
     lock_data = _helper_make_lock_data()
     result = skip.check_stage(
         lock_data=lock_data,
@@ -172,7 +145,6 @@ def test_explain_returns_all_changes() -> None:
         params={"lr": 0.99},
         dep_hashes={_id("input"): FileHash(hash="DIFFERENT", isexec=False)},
         out_paths=[_id("stage", "output")],
-        explain=True,
     )
     assert result["changed"] is True
     assert len(result.get("code_changes", [])) > 0
@@ -180,7 +152,7 @@ def test_explain_returns_all_changes() -> None:
     assert len(result.get("dep_changes", [])) > 0
 
 
-def test_explain_nothing_changed() -> None:
+def test_nothing_changed_reports_no_change() -> None:
     lock_data = _helper_make_lock_data()
     result = skip.check_stage(
         lock_data=lock_data,
@@ -188,7 +160,6 @@ def test_explain_nothing_changed() -> None:
         params={"lr": 0.01},
         dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
         out_paths=[_id("stage", "output")],
-        explain=True,
     )
     assert result["changed"] is False
     assert result.get("code_changes", []) == []
@@ -196,7 +167,7 @@ def test_explain_nothing_changed() -> None:
     assert result.get("dep_changes", []) == []
 
 
-def test_explain_force_with_no_changes() -> None:
+def test_force_with_no_changes() -> None:
     lock_data = _helper_make_lock_data()
     result = skip.check_stage(
         lock_data=lock_data,
@@ -204,7 +175,6 @@ def test_explain_force_with_no_changes() -> None:
         params={"lr": 0.01},
         dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
         out_paths=[_id("stage", "output")],
-        explain=True,
         force=True,
     )
     assert result["changed"] is True
@@ -212,25 +182,6 @@ def test_explain_force_with_no_changes() -> None:
     assert result.get("code_changes") == []
     assert result.get("param_changes") == []
     assert result.get("dep_changes") == []
-
-
-# =============================================================================
-# Short-circuit verification: fast mode doesn't populate detail fields
-# =============================================================================
-
-
-def test_fast_mode_no_detail_fields_on_short_circuit() -> None:
-    lock_data = _helper_make_lock_data()
-    result = skip.check_stage(
-        lock_data=lock_data,
-        fingerprint={"func:main": "DIFFERENT"},
-        params={"lr": 0.01},
-        dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
-        out_paths=[_id("stage", "output")],
-    )
-    assert result["changed"] is True
-    assert result.get("param_changes") is None
-    assert result.get("dep_changes") is None
 
 
 # =============================================================================
@@ -249,7 +200,6 @@ def test_new_dep_added() -> None:
             _id("extra"): FileHash(hash="hash_b", isexec=False),
         },
         out_paths=[_id("stage", "output")],
-        explain=True,
     )
     assert result["changed"] is True
     dep_changes = result.get("dep_changes", [])
@@ -265,7 +215,6 @@ def test_dep_removed() -> None:
         params={"lr": 0.01},
         dep_hashes={},
         out_paths=[_id("stage", "output")],
-        explain=True,
     )
     assert result["changed"] is True
     dep_changes = result.get("dep_changes", [])
@@ -281,7 +230,6 @@ def test_code_function_added() -> None:
         params={"lr": 0.01},
         dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
         out_paths=[_id("stage", "output")],
-        explain=True,
     )
     assert result["changed"] is True
     code_changes = result.get("code_changes", [])
@@ -302,7 +250,6 @@ def test_group_dep_detects_added_key() -> None:
         params={"lr": 0.01},
         dep_hashes={_id("group"): DirHash(hash="group_hash_with_y", size=2, nfiles=2)},
         out_paths=[_id("stage", "output")],
-        explain=True,
     )
     assert result["changed"] is True
     dep_changes = result.get("dep_changes", [])
@@ -321,7 +268,6 @@ def test_group_dep_detects_accessed_key_change() -> None:
         params={"lr": 0.01},
         dep_hashes={_id("group"): DirHash(hash="group_hash_changed", size=1, nfiles=1)},
         out_paths=[_id("stage", "output")],
-        explain=True,
     )
     assert result["changed"] is True
     dep_changes = result.get("dep_changes", [])
@@ -413,7 +359,6 @@ def test_check_stage_identity_keyed_dep_change_detected() -> None:
         params={},
         dep_hashes={_id("input"): FileHash(hash="CHANGED", isexec=False)},
         out_paths=[_id("stage", "out")],
-        explain=True,
     )
     assert result["changed"] is True
     dep_changes = result.get("dep_changes", [])
@@ -421,7 +366,7 @@ def test_check_stage_identity_keyed_dep_change_detected() -> None:
     assert dep_changes[0]["identity"] == _id("input")
 
 
-def test_explain_reports_output_paths_change_as_stale() -> None:
+def test_output_paths_change_is_stale() -> None:
     """Status must call a stage stale when only its declared outputs changed, as repro does."""
     lock_data = _helper_make_lock_data(
         output_hashes={_id("stage", "old"): FileHash(hash="h", isexec=False)}
@@ -432,13 +377,12 @@ def test_explain_reports_output_paths_change_as_stale() -> None:
         params={"lr": 0.01},
         dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
         out_paths=[_id("stage", "new")],
-        explain=True,
     )
     assert result["changed"] is True
     assert result["reason"] == "Output paths changed"
 
 
-def test_explain_reports_added_and_removed_params() -> None:
+def test_added_and_removed_params_are_reported() -> None:
     """A param that appears or disappears is a change, not only a param whose value moved."""
     lock_data = _helper_make_lock_data(params={"lr": 0.01, "old_only": 1})
     result = skip.check_stage(
@@ -447,15 +391,14 @@ def test_explain_reports_added_and_removed_params() -> None:
         params={"lr": 0.01, "new_only": 2},
         dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
         out_paths=[_id("stage", "output")],
-        explain=True,
     )
     assert result["changed"] is True
-    assert "param_changes" in result, "explain=True must report param changes"
+    assert "param_changes" in result, "the comparison must report param changes"
     changes = {c["key"]: c["change_type"] for c in result["param_changes"]}
     assert changes == {"new_only": "added", "old_only": "removed"}
 
 
-def test_explain_unchanged_stage_has_empty_reason() -> None:
+def test_unchanged_stage_has_empty_reason() -> None:
     """Callers print their own 'unchanged' label only when the reason is empty."""
     result = skip.check_stage(
         lock_data=_helper_make_lock_data(),
@@ -463,7 +406,6 @@ def test_explain_unchanged_stage_has_empty_reason() -> None:
         params={"lr": 0.01},
         dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
         out_paths=[_id("stage", "output")],
-        explain=True,
     )
     assert result["changed"] is False
     assert result["reason"] == ""
@@ -557,11 +499,10 @@ def test_marked_lock_reruns_with_its_reason(mark: str, reason: str) -> None:
         output_hashes={},
     )
 
-    for explain in (False, True):
-        decision = skip.check_stage(lock_data, fingerprint, {}, {}, [], explain=explain)
+    decision = skip.check_stage(lock_data, fingerprint, {}, {}, [])
 
-        assert decision["changed"] is True
-        assert decision["reason"] == reason
+    assert decision["changed"] is True
+    assert decision["reason"] == reason
 
 
 # =============================================================================
@@ -579,8 +520,7 @@ _UNSEEN = UnavailableReads(
 )
 
 
-@pytest.mark.parametrize("explain", [False, True])
-def test_a_current_lock_whose_read_objects_are_unavailable_is_changed(explain: bool) -> None:
+def test_a_current_lock_whose_read_objects_are_unavailable_is_changed() -> None:
     lock_data = _helper_make_lock_data()
 
     decision = skip.check_stage(
@@ -589,7 +529,6 @@ def test_a_current_lock_whose_read_objects_are_unavailable_is_changed(explain: b
         params={"lr": 0.01},
         dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
         out_paths=[_id("stage", "output")],
-        explain=explain,
         unavailable_reads=_UNAVAILABLE,
     )
 
@@ -598,8 +537,7 @@ def test_a_current_lock_whose_read_objects_are_unavailable_is_changed(explain: b
     assert "recovery" not in decision, "with no remote to pull from, only a run recovers it"
 
 
-@pytest.mark.parametrize("explain", [False, True])
-def test_read_objects_a_remote_may_hold_are_recovered_by_pull(explain: bool) -> None:
+def test_read_objects_a_remote_may_hold_are_recovered_by_pull() -> None:
     """The decision says, in a field and not in its reason's text, that `pivot pull` brings the
     stage up to date: `pivot status` suggests it from that field."""
     lock_data = _helper_make_lock_data()
@@ -610,7 +548,6 @@ def test_read_objects_a_remote_may_hold_are_recovered_by_pull(explain: bool) -> 
         params={"lr": 0.01},
         dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
         out_paths=[_id("stage", "output")],
-        explain=explain,
         unavailable_reads=_UNSEEN,
     )
 
@@ -619,10 +556,9 @@ def test_read_objects_a_remote_may_hold_are_recovered_by_pull(explain: bool) -> 
     assert "recovery" in decision and decision["recovery"] is Recovery.PULL_READS, decision
 
 
-@pytest.mark.parametrize("explain", [False, True])
 @pytest.mark.parametrize("unavailable", [_UNAVAILABLE, _UNSEEN], ids=["no-remote", "unseen"])
 def test_a_code_change_is_named_before_unavailable_read_objects(
-    explain: bool, unavailable: UnavailableReads
+    unavailable: UnavailableReads,
 ) -> None:
     lock_data = _helper_make_lock_data()
 
@@ -632,7 +568,6 @@ def test_a_code_change_is_named_before_unavailable_read_objects(
         params={"lr": 0.01},
         dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
         out_paths=[_id("stage", "output")],
-        explain=explain,
         unavailable_reads=unavailable,
     )
 
@@ -719,53 +654,21 @@ def _helper_read_lock(
     return stage_lock.read()
 
 
-@pytest.mark.parametrize(
-    ("explain", "expected"),
-    [
-        pytest.param(False, ChangeDecision(changed=True, reason=_NO_BITS_REASON), id="fast"),
-        pytest.param(
-            True,
-            ChangeDecision(
-                changed=True,
-                reason=_NO_BITS_REASON,
-                code_changes=[],
-                param_changes=[],
-                dep_changes=[],
-            ),
-            id="explain",
-        ),
-    ],
-)
-def test_check_stage_changes_a_lock_without_executable_bits(
-    tmp_path: pathlib.Path, explain: bool, expected: ChangeDecision
-) -> None:
+def test_check_stage_changes_a_lock_without_executable_bits(tmp_path: pathlib.Path) -> None:
     """A lock Pivot 0.14.0 wrote records a single file by its hash alone, so it cannot say whether
     that file had its executable bit. Such a lock is changed, with a reason that says so, though
     its code, params and outputs all match: here the lock of a stage with no dependency and one
     single-file output."""
     lock_data = _helper_read_lock(tmp_path, _helper_lock_file([], [_FILE_OUT_ENTRY]))
 
-    decision = skip.check_stage(lock_data, _MANIFEST, _PARAMS, {}, [_OUTPUT], explain=explain)
+    decision = skip.check_stage(lock_data, _MANIFEST, _PARAMS, {}, [_OUTPUT])
 
-    assert decision == expected
+    assert decision == ChangeDecision(
+        changed=True, reason=_NO_BITS_REASON, code_changes=[], param_changes=[], dep_changes=[]
+    )
 
 
-@pytest.mark.parametrize(
-    ("explain", "expected"),
-    [
-        pytest.param(False, ChangeDecision(changed=False, reason=""), id="fast"),
-        pytest.param(
-            True,
-            ChangeDecision(
-                changed=False, reason="", code_changes=[], param_changes=[], dep_changes=[]
-            ),
-            id="explain",
-        ),
-    ],
-)
-def test_check_stage_keeps_a_directory_only_lock_without_bits(
-    tmp_path: pathlib.Path, explain: bool, expected: ChangeDecision
-) -> None:
+def test_check_stage_keeps_a_directory_only_lock_without_bits(tmp_path: pathlib.Path) -> None:
     """A lock that records only directories names no single file: each member's bit is in its
     directory's listing. So the lock Pivot 0.14.0 wrote for such a stage stays unchanged."""
     lock_data = _helper_read_lock(
@@ -778,10 +681,11 @@ def test_check_stage_keeps_a_directory_only_lock_without_bits(
         _PARAMS,
         {_DIRECTORY_DEP: DirHash(hash=_DEP_HASH, size=3, nfiles=1)},
         [_OUTPUT],
-        explain=explain,
     )
 
-    assert decision == expected
+    assert decision == ChangeDecision(
+        changed=False, reason="", code_changes=[], param_changes=[], dep_changes=[]
+    )
 
 
 def test_diff_dep_hashes_reports_a_bit_only_change() -> None:
@@ -942,19 +846,17 @@ _REASON_ROWS = [
 ]
 
 
-@pytest.mark.parametrize("explain", [False, True], ids=["fast", "explain"])
 @pytest.mark.parametrize("row", _REASON_ROWS)
 def test_check_stage_reason_for_a_lock_without_bits(
-    tmp_path: pathlib.Path, row: _ReasonRow, explain: bool
+    tmp_path: pathlib.Path, row: _ReasonRow
 ) -> None:
     """A lock Pivot 0.14.0 wrote (its single files recorded with no executable bit), against
-    each row of the order ``check_stage`` keeps, with nothing else differing, on the fast path
-    and on the explain path. A reason the stage has without the bits wins: ``--force``, no
-    previous run, code or a rerun mark, params, a dependency's bytes, output paths and objects
-    its run read that are unavailable. The lock's own reason applies only when none does. A lock
-    with bits is unchanged unless something changed, an owner bit included. A file dependency
-    whose bit is unknown on either side compares by its bytes alone: the same bytes are no
-    dependency change, other bytes are one."""
+    each row of the order ``check_stage`` keeps, with nothing else differing. A reason the stage
+    has without the bits wins: ``--force``, no previous run, code or a rerun mark, params, a
+    dependency's bytes, output paths and objects its run read that are unavailable. The lock's
+    own reason applies only when none does. A lock with bits is unchanged unless something
+    changed, an owner bit included. A file dependency whose bit is unknown on either side
+    compares by its bytes alone: the same bytes are no dependency change, other bytes are one."""
     lock_data = _helper_read_lock(tmp_path, row.lock)
 
     decision = skip.check_stage(
@@ -963,7 +865,6 @@ def test_check_stage_reason_for_a_lock_without_bits(
         row.params,
         row.dep_hashes,
         list(row.out_paths),
-        explain=explain,
         force=row.force,
         unavailable_reads=row.unavailable_reads,
     )
@@ -1783,13 +1684,14 @@ def test_decide_declines_an_owner_bit_change_of_a_dependency(
         ("run_cache", "remote", False),
     ],
 )
-def test_a_step_that_fails_after_a_decision_shows_stale_as_that_outcome_does(
+def test_a_step_that_fails_after_a_decision_keeps_its_outcome_and_run_key(
     outcome: DecisionOutcome, source: Literal["local", "remote"] | None, will_run: bool
 ) -> None:
     """A step that fails after its decision returned keeps that decision's outcome, source and
     run key (``decision_inputs.failed_decision``), its explanation naming them as ``decide``'s
-    does, with the error as its reason, and shows the stage stale exactly when that outcome
-    does (``skip.will_run``)."""
+    does, with the error as its reason. Its ``will_run`` stays the outcome's (``skip.will_run``):
+    a status view counts the stage stale because its step failed (``failed`` of
+    ``status.explanations_to_status``), not because of its outcome."""
     first = RuntimeError("first")
     after = decision_inputs.failed_decision("s", first, None)._replace(
         outcome=outcome, source=source, run_key="0123456789abcdef"

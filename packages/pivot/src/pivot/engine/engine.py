@@ -3284,7 +3284,7 @@ class Engine:
             if result["status"] == StageStatus.RAN and "output_hashes" in result:
                 scope.decided_results().record(
                     stage_name,
-                    decision_inputs.decided_result(None, ran=result["output_hashes"]),
+                    decision_inputs.ran_result(result["output_hashes"]),
                     lock.get_stages_dir(
                         registry.get_stage_state_dir(self._get_stage(stage_name), scope.state_dir)
                     ),

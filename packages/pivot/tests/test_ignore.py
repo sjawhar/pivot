@@ -240,12 +240,19 @@ def test_unusual_patterns_do_not_crash(tmp_path: pathlib.Path) -> None:
     assert filter_instance.is_ignored("data.txt")
 
 
+def _helper_touch(path: pathlib.Path, seconds: int) -> None:
+    """Give ``path`` the mtime ``seconds``, as an edit of it does."""
+    os.utime(path, ns=(seconds * 1_000_000_000, seconds * 1_000_000_000))
+
+
 def test_file_read_error_logs_warning(
     tmp_path: pathlib.Path, caplog: LogCaptureFixture, mocker: MockerFixture
 ) -> None:
-    """File read errors should log a warning and continue."""
+    """A .pivotignore that cannot be read is named once while it is unchanged on disk, however
+    many filters read it how many times, and again once it changes; no pattern is loaded."""
     pivotignore = tmp_path / ".pivotignore"
     pivotignore.write_text("*.log\n")
+    _helper_touch(pivotignore, 1)
 
     # Make file unreadable by mocking open to raise
     original_open = open
@@ -257,11 +264,16 @@ def test_file_read_error_logs_warning(
 
     mocker.patch("builtins.open", side_effect=mock_open)
 
-    with caplog.at_level("WARNING"):
-        filter_instance = ignore.IgnoreFilter(project_root=tmp_path)
+    with caplog.at_level("WARNING", logger="pivot.ignore"):
+        filters = [ignore.IgnoreFilter(project_root=tmp_path) for _ in range(2)]
+        ignored = [each.is_ignored("app.log") for each in filters for _ in range(2)]
+        once = [record.getMessage() for record in caplog.records]
+        _helper_touch(pivotignore, 2)
+        filters[0].is_ignored("app.log")
 
-    # Should handle gracefully
-    assert not filter_instance.is_ignored("app.log")  # No patterns loaded
+    assert ignored == [False] * 4, "no pattern is loaded"
+    assert once == ["Failed to read .pivotignore: Access denied"]
+    assert [record.getMessage() for record in caplog.records] == once * 2
 
 
 # =============================================================================
@@ -356,16 +368,24 @@ def test_trailing_backslash_is_part_of_a_file_name(tmp_path: pathlib.Path) -> No
 def test_pattern_ending_in_a_lone_backslash_is_skipped_as_in_gitignore(
     tmp_path: pathlib.Path, caplog: LogCaptureFixture
 ) -> None:
-    """gitignore never matches a pattern ending in a lone backslash; Pivot skips it and warns."""
+    """gitignore never matches a pattern ending in a lone backslash; Pivot skips it and warns,
+    once while the file is unchanged on disk, however many filters read it, and again once it
+    changes."""
     pivotignore = tmp_path / ".pivotignore"
     pivotignore.write_text("build\\\n")
+    _helper_touch(pivotignore, 1)
 
-    filter_instance = ignore.IgnoreFilter(project_root=tmp_path)
-    with caplog.at_level("WARNING"):
-        ignored = filter_instance.is_ignored("build/x.txt")
+    with caplog.at_level("WARNING", logger="pivot.ignore"):
+        ignored = [
+            ignore.IgnoreFilter(project_root=tmp_path).is_ignored("build/x.txt") for _ in range(2)
+        ]
+        once = caplog.text.count("Invalid pattern on line 1 of .pivotignore: 'build\\'")
+        _helper_touch(pivotignore, 2)
+        ignore.IgnoreFilter(project_root=tmp_path).is_ignored("build/x.txt")
 
-    assert not ignored
-    assert "Invalid pattern on line 1 of .pivotignore: 'build\\'" in caplog.text
+    assert ignored == [False, False]
+    assert once == 1, caplog.text
+    assert caplog.text.count("Invalid pattern on line 1 of .pivotignore: 'build\\'") == 2
 
 
 def test_gitignore_backslash_escapes_are_kept_in_patterns(
@@ -633,19 +653,26 @@ def test_member_filter_is_none_for_an_ignored_directory_and_warns_once(
     tmp_path: pathlib.Path, caplog: LogCaptureFixture, directory: str
 ) -> None:
     """Leaving out every file of an input would hide every change to it, so a directory that
-    .pivotignore ignores (itself or a directory above it) keeps every file, with one warning."""
+    .pivotignore ignores (itself or a directory above it) keeps every file, with one warning
+    while .pivotignore is unchanged on disk, however many filters (one each store) ask, and
+    again once it changes."""
     (tmp_path / ".pivotignore").write_text("*.pyc\nbuild/\n")
+    _helper_touch(tmp_path / ".pivotignore", 1)
     filter_instance = ignore.IgnoreFilter(project_root=tmp_path)
 
     with caplog.at_level("WARNING", logger="pivot.ignore"):
         first = filter_instance.member_filter(directory)
         second = filter_instance.member_filter(directory)
+        third = ignore.IgnoreFilter(project_root=tmp_path).member_filter(directory)
+        once = [record.getMessage() for record in caplog.records]
+        _helper_touch(tmp_path / ".pivotignore", 2)
+        filter_instance.member_filter(directory)
 
-    assert (first, second) == (None, None)
-    warnings = [record.getMessage() for record in caplog.records]
-    assert len(warnings) == 1, warnings
-    assert f"Input directory {directory} is ignored by .pivotignore" in warnings[0]
-    assert "'build/' at .pivotignore:2" in warnings[0]
+    assert (first, second, third) == (None, None, None)
+    assert len(once) == 1, once
+    assert f"Input directory {directory} is ignored by .pivotignore" in once[0]
+    assert "'build/' at .pivotignore:2" in once[0]
+    assert [record.getMessage() for record in caplog.records] == once * 2
 
 
 def test_member_filter_never_ignores_a_protected_path(tmp_path: pathlib.Path) -> None:

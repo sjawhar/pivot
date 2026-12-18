@@ -873,9 +873,9 @@ _URL_ANCHOR_HIDDEN = ("wJalr", "K7MDENG", "bucket/x")
 
 
 def _helper_anchor_warning(shown: str, path: pathlib.Path, first: int, second: int) -> str:
-    """The CLI warning payload for the anchor whose quoted name is ``shown`` that the file at
+    """The CLI warning line for the anchor whose quoted name is ``shown`` that the file at
     ``path`` gives again at line ``second`` after line ``first``, with payload newlines escaped
-    and Python's final newline real."""
+    and the line's own final newline real."""
     return (
         f"\\x0afound duplicate anchor {shown}\\x0a"
         + f'first occurrence   in "{path}", line {first}, column 4\\x0a'

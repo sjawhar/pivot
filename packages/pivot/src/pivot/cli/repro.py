@@ -176,13 +176,6 @@ def _get_explanations(  # noqa: PLR0913 - the run's options, each shown as the r
     )
 
 
-def _on_error(*, fail_fast: bool, keep_going: bool) -> OnError:
-    """The run's ``OnError``: keep-going with --keep-going alone, else fail-fast. --fail-fast with
-    --keep-going is a usage error outside --explain (``_usage_errors``), and --explain takes the
-    pair as the run that fails fast."""
-    return OnError.KEEP_GOING if keep_going and not fail_fast else OnError.FAIL
-
-
 def _usage_errors(  # noqa: PLR0913 - the options that make a usage error
     *,
     all_pipelines: bool,
@@ -215,9 +208,7 @@ def _usage_errors(  # noqa: PLR0913 - the options that make a usage error
         dry_run=dry_run,
         explain=explain,
     )
-    if not explain:
-        _run_common.resolve_on_error(fail_fast, keep_going)
-    on_error = _on_error(fail_fast=fail_fast, keep_going=keep_going)
+    on_error = _run_common.resolve_on_error(fail_fast, keep_going, explain=explain)
     if allow_missing and engine_graph.is_leave_out_mode(
         all_pipelines=all_pipelines, on_error=on_error, watching=watch
     ):
@@ -1248,7 +1239,7 @@ def repro(
         raise click.ClickException("--serve requires --watch mode")
     if debounce_from_cli and not watch:
         raise click.ClickException("--debounce requires --watch mode")
-    on_error = _on_error(fail_fast=fail_fast, keep_going=keep_going)
+    on_error = _run_common.resolve_on_error(fail_fast, keep_going, explain=explain)
 
     # A pipeline with no stage runs nothing: refused in text mode, while in JSON mode the run and
     # its dry run each report that empty run

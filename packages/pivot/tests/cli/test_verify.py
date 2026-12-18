@@ -11,7 +11,6 @@ import pytest
 from pivot import cli, compose, exceptions, executor, project
 from pivot.storage import cache, listing, lock, track
 from tests import conftest, helpers
-from tests import test_status as status_tests
 from tests.cli import map_removal_project
 
 if TYPE_CHECKING:
@@ -708,7 +707,7 @@ def test_verify_allow_missing_preserves_remote_error_subclass(
 # =============================================================================
 
 
-@pytest.mark.parametrize("fault", status_tests.RESTORE_FAULTS)
+@pytest.mark.parametrize("fault", helpers.RESTORE_FAULTS)
 def test_verify_fails_a_stage_whose_restore_fails_with_its_error_and_the_stage_below_it(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
@@ -720,7 +719,7 @@ def test_verify_fails_a_stage_whose_restore_fails_with_its_error_and_the_stage_b
     output's directory is a read-only mount. The run fails p/make with that error. `pivot verify`
     fails p/make with that error, though its outcome is restore, and p/use, which waits on it."""
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
-        status_tests._helper_edited_producer(runner, root)
+        helpers.edited_producer(runner, root)
         named = fault(root, monkeypatch)
 
         result = runner.invoke(cli.cli, ["verify", "--json"])

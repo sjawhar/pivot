@@ -402,7 +402,7 @@ class WorkspaceStore:
         records the ones ``output_hash`` writes that the stage's lock does not list before the
         restore writes them. ``recorded`` and ``stop`` are as ``cache.restore_from_cache`` says.
         """
-        checked = self._restore_target(ref, output_hash, members, claims)
+        checked = self._restore_target(ref, output_hash, members, claims, None)
         if checked is None:
             return False
         output_path, target, members = checked
@@ -434,13 +434,15 @@ class WorkspaceStore:
         *,
         members: listing.DirListing | None = None,
         claims: ownership.StageClaims | None = None,
+        writable: set[pathlib.Path] | None = None,
     ) -> None:
         """Raise what ``restore_from_cache`` of ``ref`` meets before it writes anything, as reads
         tell: a prediction, which restores nothing, ends where and as the restore ends. The
         refusal of a control path or of a user's file in the output (``_output_target``,
         ``ownership.refuse_output_replacements``), then what the restore's writes meet that a
-        read tells (``cache.restore_problem``)."""
-        self._restore_target(ref, output_hash, members, claims)
+        read tells (``cache.restore_problem``, which reads and keeps the directories the
+        prediction's earlier restores make writable in ``writable``)."""
+        self._restore_target(ref, output_hash, members, claims, writable)
 
     def _restore_target(
         self,
@@ -448,6 +450,7 @@ class WorkspaceStore:
         output_hash: types.HashInfo,
         members: listing.DirListing | None,
         claims: ownership.StageClaims | None,
+        writable: set[pathlib.Path] | None,
     ) -> _RestoreTarget | None:
         """The checks a restore of ``ref`` makes before it writes, all reads (``restore_problem``),
         and what it restores; None where it restores nothing: no cache, a metric, a directory
@@ -473,7 +476,7 @@ class WorkspaceStore:
                 path, claims, restored=output_hash, restored_members=members
             ),
         )
-        problem = cache.restore_problem(output_path, output_hash, self._cache_dir)
+        problem = cache.restore_problem(output_path, output_hash, self._cache_dir, writable)
         if problem is not None:
             raise problem
         return _RestoreTarget(output_path, target, members)

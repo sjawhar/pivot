@@ -660,9 +660,9 @@ class UnavailableReads(TypedDict):
 class ChangeDecision(TypedDict, total=False):
     """Result of skip detection check_stage().
 
-    In fast mode (explain=False), detail fields are omitted (not present).
-    In explain mode (explain=True), they contain the full diff information.
-    `recovery` is present when the stage is changed only for a reason `pivot pull` repairs.
+    The detail fields hold the changes found against the stage's lock: ``check_stage`` gives all
+    three where there is a lock and none where there is not. `recovery` is present when the stage
+    is changed only for a reason `pivot pull` repairs.
     """
 
     changed: Required[bool]

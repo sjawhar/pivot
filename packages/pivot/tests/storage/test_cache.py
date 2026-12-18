@@ -3,6 +3,7 @@ from __future__ import annotations
 import concurrent.futures
 import errno
 import fcntl
+import functools
 import logging
 import mmap
 import multiprocessing
@@ -696,6 +697,49 @@ def test_restore_directory_from_cache(tmp_path: pathlib.Path) -> None:
 
     assert restored is True
     assert (test_dir / "file.txt").exists()
+
+
+def _helper_restore_again(
+    path: pathlib.Path, output_hash: HashInfo, cache_dir: pathlib.Path
+) -> bool:
+    """Remove the output at ``path`` and restore it from the cache through its tree."""
+    cache.remove_output(path)
+    return cache.restore_from_cache(
+        path, output_hash, cache_dir, checkout_mode=cache.CheckoutMode.SYMLINK
+    )
+
+
+def _helper_tree_warnings(caplog: pytest.LogCaptureFixture, tree: pathlib.Path) -> list[str]:
+    return [record.getMessage() for record in caplog.records if str(tree) in record.getMessage()]
+
+
+def test_a_restore_names_a_tree_whose_marker_holds_another_listing_once_until_it_changes(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A restore that passes over a whole-directory tree, whose marker holds the bytes of another
+    listing, for the tree's files restores them one by one and names the tree once while its
+    marker is unchanged on disk, however many restores read it, and again once it changes."""
+    test_dir = tmp_path / "mydir"
+    test_dir.mkdir()
+    (test_dir / "file.txt").write_text("content")
+    cache_dir = tmp_path / "cache"
+    output_hash = cache.save_to_cache(test_dir, cache_dir, checkout_mode=cache.CheckoutMode.SYMLINK)
+    assert is_dir_hash(output_hash)
+    tree = cache.tree_path(cache_dir, output_hash["hash"])
+    helpers.mark_for_another_listing(tree)
+    marker = tree.with_name(tree.name + cache.TREE_MARKER_SUFFIXES[0])
+    os.utime(marker, ns=(1_000_000_000, 1_000_000_000))
+
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.cache"):
+        restored = [_helper_restore_again(test_dir, output_hash, cache_dir) for _ in range(2)]
+        once = _helper_tree_warnings(caplog, tree)
+        os.utime(marker, ns=(2_000_000_000, 2_000_000_000))
+        restored.append(_helper_restore_again(test_dir, output_hash, cache_dir))
+
+    assert restored == [True] * 3
+    assert (test_dir / "file.txt").read_text() == "content"
+    assert len(once) == 1, once
+    assert _helper_tree_warnings(caplog, tree) == once * 2
 
 
 def test_restore_directory_hardlink_mode(tmp_path: pathlib.Path) -> None:
@@ -5100,3 +5144,107 @@ def test_walk_artifact_members_stack_allowed_directory_keeps_members(
         cache.walk_artifact_members(str(root), "", None, files, dirs, [])
         assert [name for name, _ in files] == ["a/" * depth + "leaf.txt"]
         assert len(dirs) == depth
+
+
+# =============================================================================
+# What staging an object in the cache meets, foreseen
+# =============================================================================
+
+
+def _helper_object_path(tmp_path: pathlib.Path) -> pathlib.Path:
+    """Where the cache whose object root is ``tmp_path/cache/files``, made with no prefix
+    directory in it, keeps an object."""
+    files = tmp_path / "cache" / "files"
+    files.mkdir(parents=True)
+    return cache.get_cache_path(files, "a7661f1db14d7e65")
+
+
+def _helper_object_root_replaced(kind: str, path: pathlib.Path) -> None:
+    """An entry of ``kind`` (``helpers.occupy``) in place of the object root above ``path``."""
+    files = path.parent.parent
+    files.rmdir()
+    helpers.occupy(files, kind)
+
+
+def _helper_lock_occupied(kind: str, path: pathlib.Path) -> None:
+    """``path``'s prefix directory made, with an entry of ``kind`` (``helpers.occupy``) at its
+    lock's path."""
+    path.parent.mkdir()
+    helpers.occupy(path.parent / cache.PREFIX_LOCK, kind)
+
+
+def _helper_unreadable_lock(path: pathlib.Path) -> None:
+    _helper_lock_occupied("regular_file", path)
+    (path.parent / cache.PREFIX_LOCK).chmod(0)
+
+
+def _helper_unreadable_prefix(path: pathlib.Path) -> None:
+    """``path``'s prefix directory made with no lock and no read bit: the new lock records no
+    sweep, so staging sweeps the directory first, and its read of the directory fails."""
+    path.parent.mkdir()
+    path.parent.chmod(0o300)
+
+
+_STAGING_FAULTS: dict[str, Callable[[pathlib.Path], object]] = {
+    "nothing": lambda _: None,
+    "a file at the prefix": lambda path: helpers.occupy(path.parent, "regular_file"),
+    "a symlink loop at the prefix": lambda path: helpers.occupy(path.parent, "symlink_loop"),
+    "a file at the object root": functools.partial(_helper_object_root_replaced, "regular_file"),
+    "a symlink loop at the object root": functools.partial(
+        _helper_object_root_replaced, "symlink_loop"
+    ),
+    "an object root this user cannot write": lambda path: path.parent.parent.chmod(0o555),
+    "a directory at the lock": functools.partial(_helper_lock_occupied, "directory"),
+    "a socket at the lock": functools.partial(_helper_lock_occupied, "socket"),
+    "a symlink to nothing at the lock": functools.partial(
+        _helper_lock_occupied, "dangling_symlink"
+    ),
+    "a lock this user cannot read": _helper_unreadable_lock,
+    "a prefix this user cannot read": _helper_unreadable_prefix,
+}
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the faults deny")
+@pytest.mark.parametrize("fault", list(_STAGING_FAULTS))
+def test_staging_problem_is_the_error_staging_the_object_meets(
+    tmp_path: pathlib.Path, fault: str
+) -> None:
+    """A download into the cache stages each object it brings (``staged_cache_file``), and a
+    prediction, which downloads nothing, foresees what that staging meets (``staging_problem``):
+    the same error, naming the same path, and none where the staging succeeds."""
+    path = _helper_object_path(tmp_path)
+    _STAGING_FAULTS[fault](path)
+
+    foreseen = cache.staging_problem(path)
+    met: OSError | None = None
+    try:
+        with cache.staged_cache_file(path):
+            pass
+    except OSError as error:
+        met = error
+
+    assert [
+        None if error is None else (error.errno, str(error.filename)) for error in (foreseen, met)
+    ] == [None if met is None else (met.errno, str(met.filename))] * 2
+    assert (met is None) == (fault == "nothing"), met
+
+
+def test_staging_problem_on_a_read_only_mount_names_the_lock(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a filesystem mounted read-only, staging an object fails at the open of its prefix
+    directory's lock, which it makes where none is: EROFS, naming the lock, whether one is there
+    or not."""
+    path = _helper_object_path(tmp_path)
+    path.parent.mkdir()
+    helpers.mount_read_only(monkeypatch, path.parent.parent)
+    lock_path = path.parent / cache.PREFIX_LOCK
+
+    absent = cache.staging_problem(path)
+    lock_path.write_text("")
+    present = cache.staging_problem(path)
+
+    assert [
+        None if problem is None else (problem.errno, problem.filename)
+        for problem in (absent, present)
+    ] == [(errno.EROFS, str(lock_path))] * 2

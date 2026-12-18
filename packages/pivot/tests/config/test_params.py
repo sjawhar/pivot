@@ -1623,6 +1623,8 @@ def test_settle_of_a_deep_param_annotation_fails_naming_stage_and_parameter(
         sources_token="",
         sources=None,
         declared_code_files=(),
+        unsafe_fingerprint=False,
+        read_submodules=(),
     )
     request = settle.SettleRequest(
         prepare=functools.partial(decision_inputs.Prepared, params_stage, code),

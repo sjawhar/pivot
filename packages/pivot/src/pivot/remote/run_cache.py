@@ -5,7 +5,8 @@
 ``fetch_row`` reads a stage's row and brings into the local cache every object it names, for the
 worker to restore the stage from (``executor.worker``); ``lookup_row`` reads and checks the row
 the same way and downloads nothing into the cache, for the walk of ``pivot status``, the dry runs
-and ``pivot pull`` (``status.walk_run_cache``), and ``fetch_hit`` brings into the cache the
+and ``pivot pull`` (``status.walk_run_cache``), a prediction of the run foreseeing each download
+into the cache ``fetch_row`` makes (``_staging_miss``), and ``fetch_hit`` brings into the cache the
 objects of a row the walk found, for ``pivot pull`` to file it; ``describe_miss`` says why a row
 could not restore it. ``stage_row`` reads what a push of a stage sends, from its lock and its
 local row, and ``push_stage`` (``push_row``) sends it: the objects first, then the row,
@@ -18,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import os
 import pathlib
 import tempfile
 from typing import TYPE_CHECKING, Literal, NamedTuple, cast
@@ -265,10 +267,25 @@ async def _download(
     if first is None:
         return None
     error = first["error"] if "error" in first else "the download failed"
-    return RowMiss(
-        "unreachable" if "connection_failed" in first else "error",
-        safe_detail(f"object {first['hash']} could not be downloaded: {error}"),
+    return _not_downloaded(
+        "unreachable" if "connection_failed" in first else "error", first["hash"], error
     )
+
+
+def _not_downloaded(kind: MissKind, content_hash: str, error: str) -> RowMiss:
+    """The miss of a row one of whose objects, ``content_hash``, could not be downloaded."""
+    return RowMiss(kind, safe_detail(f"object {content_hash} could not be downloaded: {error}"))
+
+
+def _staging_miss(hashes: list[str], files_dir: pathlib.Path) -> RowMiss | None:
+    """The miss ``_download`` of ``hashes`` into the object root ``files_dir`` meets staging each
+    object there before its bytes arrive, as reads tell (``cache.staging_problem``), or None:
+    the first object's, in their order, as ``_download`` names the first that failed."""
+    for content_hash in hashes:
+        problem = cache.staging_problem(cache.get_cache_path(files_dir, content_hash))
+        if problem is not None:
+            return _not_downloaded("error", content_hash, exceptions.describe_error(problem))
+    return None
 
 
 def _row_entry(
@@ -343,6 +360,7 @@ async def _checked_row(
     downloaded: list[str],
     jobs: int,
     listings: dict[str, listing.DirListing] | None = None,
+    foresee: bool = False,
 ) -> tuple[RowHit, list[str]] | RowMiss:
     """The row of ``stage_name`` at ``run_key`` (its 64-hex run key) on ``remote``, checked for a
     restore into the cache at ``cache_dir`` (the object root), with every object it names.
@@ -354,9 +372,12 @@ async def _checked_row(
     checked against its record (``_members``). Then the remote must hold every other object the
     row names that the cache lacks. In each step the remote is asked for every object the cache
     lacks (``_held``) before any is downloaded; each existence check and download sends ``jobs``
-    requests at once. Returns the hit and the non-listing objects the cache lacked that the
-    remote confirmed, or the miss that names why the row restores nothing (``no_row`` when the
-    remote holds no row at the key)."""
+    requests at once. With ``foresee``, the listings' download into the cache, which a run's read
+    makes, is foreseen: what staging each there meets is the miss (``_staging_miss``), and a
+    listing at whose path in the cache an entry stands is read there, as that download keeps the
+    entry. Returns the hit and the non-listing objects the cache lacked that the remote
+    confirmed, or the miss that names why the row restores nothing (``no_row`` when the remote
+    holds no row at the key)."""
     read = await _read_entry(remote, stage_name, run_key, stage_outs)
     if isinstance(read, RowMiss):
         return read
@@ -365,11 +386,15 @@ async def _checked_row(
     lacking = await _held(remote, listing_hashes, cache_dir, jobs)
     if isinstance(lacking, RowMiss):
         return lacking
-    miss = await _download(remote, lacking, listings_dir, downloaded, jobs)
+    miss = _staging_miss(lacking, cache_dir) if foresee else None
+    if miss is None:
+        miss = await _download(remote, lacking, listings_dir, downloaded, jobs)
     if miss is not None:
         return miss
     for record in records:
-        remote_listing = record["hash"] in lacking
+        remote_listing = record["hash"] in lacking and not (
+            foresee and os.path.lexists(cache.get_cache_path(cache_dir, record["hash"]))
+        )
         members = _members(record, listings_dir if remote_listing else cache_dir)
         if isinstance(members, RowMiss):
             return members
@@ -458,13 +483,17 @@ async def lookup_row(
     *,
     jobs: int = batch.DEFAULT_CONCURRENCY,
     listings: dict[str, listing.DirListing] | None = None,
+    foresee: bool = False,
 ) -> RowHit | RowMiss:
     """Whether the row of ``stage_name`` at ``run_key`` on ``remote`` could restore the stage: the
     row read and checked as ``fetch_row`` reads it (``_checked_row``, ``jobs`` requests at once:
     a pull's limit, else the backends' default), downloading nothing into the cache at
     ``cache_dir`` (the object root). Each directory's listing the cache lacks is downloaded into a
     temporary directory instead, and given to ``listings`` (by its hash); no other object is
-    downloaded. Returns the hit, or the miss, as ``fetch_row`` does."""
+    downloaded. With ``foresee``, a prediction of the run's read, each download that read makes
+    into the cache is foreseen, the listings' and then the other objects', and what staging an
+    object there meets is the miss, as ``fetch_row`` names it (``_staging_miss``). Returns the
+    hit, or the miss, as ``fetch_row`` does."""
     with tempfile.TemporaryDirectory() as scratch:
         checked = await _checked_row(
             remote,
@@ -476,10 +505,13 @@ async def lookup_row(
             downloaded=[],
             jobs=jobs,
             listings=listings,
+            foresee=foresee,
         )
     if isinstance(checked, RowMiss):
         return checked
-    return checked[0]
+    hit, to_download = checked
+    miss = _staging_miss(to_download, cache_dir) if foresee else None
+    return hit if miss is None else miss
 
 
 async def fetch_hit(

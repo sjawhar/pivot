@@ -466,12 +466,7 @@ def checkout(
                 import_sidecars[str(project.normalize_path(target))] = path
         return own
 
-    tracked_files = track.discover_pvt_files(
-        project_root,
-        skip=skip,
-        unreadable=unreadable,
-        warned=cli_helpers.warned_in_context(),
-    )
+    tracked_files = track.discover_pvt_files(project_root, skip=skip, unreadable=unreadable)
 
     # Get stage output info from lock files (cached outputs only), each mapped stage expanded
     # into its instances when its producer is current, as a run would expand it. A checkout with

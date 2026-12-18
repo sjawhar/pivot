@@ -478,6 +478,7 @@ def run(
                 # one list
                 orphans=dict[str, str]() if no_commit else started.old_instances,
                 left_out_targets=started.left_out_targets,
+                walked=walked,
             ),
             explain=explain,
             as_json=as_json,

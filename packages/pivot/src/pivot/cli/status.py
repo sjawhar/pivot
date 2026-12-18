@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import collections
+import contextlib
 import functools
+import logging
 import sys
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -33,14 +35,16 @@ from pivot.types import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Collection, Iterator, Sequence
 
     from pivot.engine.start import Start
     from pivot.registry import PipelineLike
     from pivot.remote.run_cache import RemoteRef
 
 
-NOT_EXPANDED_ROW = console.ExplainRowKind("NOT YET EXPANDED", "cyan", "not yet expanded")
+NOT_EXPANDED_ROW = console.ExplainRowKind(
+    "NOT YET EXPANDED", "cyan", "not yet expanded", waits_label="WAITS"
+)
 """A mapped stage (``Pipeline.map``) not yet expanded, with what it waits for."""
 REFUSED_ROW = console.ExplainRowKind("WILL FAIL", "red", "will fail")
 """A mapped stage the run refuses to expand: it fails the stage with the reason and runs none
@@ -88,6 +92,23 @@ class Explained(NamedTuple):
     """Each orphaned instance the run would remove, mapped to its stage or mapped stage."""
     left_out_targets: dict[str, exceptions.DependencyNotFoundError]
     """Each target the run leaves out (leave-out mode), as given, with its cause."""
+    walked: status_mod.WalkResult
+    """The walk that decided ``explanations``: a stage the run does not take as current
+    (``status.WalkResult.current``) would run, or fail, where its step failed."""
+
+
+@contextlib.contextmanager
+def _warnings_held_back() -> Iterator[None]:
+    """Hold back each warning pivot logs inside the block, which ``pivot``'s loggers take ERROR
+    as their level for, so a walk that only feeds `pivot status`'s reports names no lock or
+    listing again, and none of a stage the command does not show."""
+    logger = logging.getLogger("pivot")
+    level = logger.level
+    logger.setLevel(max(level, logging.ERROR))
+    try:
+        yield
+    finally:
+        logger.setLevel(level)
 
 
 def _refused_upstream(
@@ -173,6 +194,7 @@ def explained(  # noqa: PLR0913 - the run's options beside its start
         rows=explain_rows(result, pipeline),
         orphans=status_mod.orphaned_instances(pipeline, result, removing),
         left_out_targets=started.left_out_targets,
+        walked=walked,
     )
 
 
@@ -293,19 +315,20 @@ def status(  # noqa: PLR0913 - one value per option
         # The orphan and lock-file reports take every mapped stage's expansion, whatever the
         # targets: a file of a mapped stage the targets' walk leaves out is no orphan otherwise.
         # That walk keeps what the targets' walk settled and reads no remote, and it warns about
-        # nothing: the targets' walk named each warning of the stages shown once.
+        # nothing (``_warnings_held_back``): the targets' walk named each warning of the stages
+        # shown once, and a stage outside the targets is not shown.
         reported = expansion_result
         if resolved is not None:
-            _, everything = status_mod.walk_decisions(
-                pipeline,
-                None,
-                None,
-                None,
-                single_stage=False,
-                force=False,
-                warn=False,
-                known=walked.settled(),
-            )
+            with _warnings_held_back():
+                _, everything = status_mod.walk_decisions(
+                    pipeline,
+                    None,
+                    None,
+                    None,
+                    single_stage=False,
+                    force=False,
+                    known=walked.settled(),
+                )
             reported = everything.mapped
         all_stages = cli_helpers.get_all_stages()
         not_expanded = status_mod.not_expanded_status(pipeline, expansion_result)
@@ -325,7 +348,9 @@ def status(  # noqa: PLR0913 - one value per option
             ],
         )
         if orphans:
-            removing = set(cli_helpers.run_removing_stages(given_targets))
+            # A run's plan and walk, for its promise alone: it warns about nothing either
+            with _warnings_held_back():
+                removing = set(cli_helpers.run_removing_stages(given_targets))
             orphans = {instance: owner for instance, owner in orphans.items() if owner in removing}
         orphaned = status_mod.orphaned_status(pipeline, orphans)
         orphaned_locks = status_mod.find_orphaned_lock_files(
@@ -335,9 +360,7 @@ def status(  # noqa: PLR0913 - one value per option
         if explain:
             pipeline_explanations = explanations
         else:
-            pipeline_status = status_mod.explanations_to_status(
-                explanations, failed=walked.errors.keys()
-            )
+            pipeline_status = status_mod.explanations_to_status(explanations, walked=walked)
 
     if show_tracked:
         # Show progress bar only on TTY and not in quiet/JSON mode
@@ -363,7 +386,6 @@ def status(  # noqa: PLR0913 - one value per option
                 project_root,
                 on_progress,
                 skip=skip,
-                warned=cli_helpers.warned_in_context(),
                 refuse_unreadable=tracked_only,
             )
         finally:
@@ -391,12 +413,10 @@ def status(  # noqa: PLR0913 - one value per option
     if check_imports:
         import_statuses = status_mod.get_import_status(project_root, skip=skip)
 
-    # Compute counts once for suggestions and output; a stage whose step failed, which the run
-    # fails, counts stale whatever outcome it keeps, as its status row does
+    # Compute counts once for suggestions and output; a stage the run does not take as current
+    # counts stale, as its status row does
     if explain and pipeline_explanations:
-        stale_count = sum(
-            1 for e in pipeline_explanations if e["will_run"] or e["stage_name"] in walked.errors
-        )
+        stale_count = sum(1 for e in pipeline_explanations if not walked.current(e))
         recoveries = [e["recovery"] for e in pipeline_explanations if "recovery" in e]
     else:
         stale_count = sum(1 for s in pipeline_status if s["status"] == PipelineStatus.STALE)
@@ -450,7 +470,7 @@ def status(  # noqa: PLR0913 - one value per option
                 show_stages,
                 show_tracked,
                 show_remote,
-                failed=walked.errors.keys(),
+                walked=walked,
             )
         else:
             _output_json(
@@ -486,7 +506,7 @@ def status(  # noqa: PLR0913 - one value per option
                         for row in orphaned
                     ),
                 ],
-                failed=walked.errors.keys(),
+                will_run=stale_count,
             )
         else:
             _output_text(
@@ -549,10 +569,10 @@ def _output_explain_json(
     show_tracked: bool,
     show_remote: bool,
     *,
-    failed: Collection[str],
+    walked: status_mod.WalkResult,
 ) -> None:
-    """Output status with detailed explanations as JSON. A stage whose step failed (``failed``)
-    is stale, as a cannot_run stage is, whatever outcome it keeps."""
+    """Output status with detailed explanations as JSON. A stage the run does not take as
+    current (``status.WalkResult.current`` of ``walked``) is stale, whatever outcome it keeps."""
     data = ExplainOutput()
 
     if show_stages:
@@ -561,7 +581,7 @@ def _output_explain_json(
         for exp in explanations:
             stage_data = ExplainStageJson(
                 name=exp["stage_name"],
-                status="stale" if exp["will_run"] or exp["stage_name"] in failed else "cached",
+                status="cached" if walked.current(exp) else "stale",
                 reason=display.redact_url_credentials(exp["reason"]),
                 will_run=exp["will_run"],
                 is_forced=exp["is_forced"],
@@ -687,13 +707,13 @@ def output_explain_text(
     show_tracked: bool = False,
     *,
     rows: Sequence[console.ExplainRow] = (),
-    failed: Collection[str],
+    will_run: int,
 ) -> None:
     """Output detailed stage explanations as formatted text, then each of ``rows`` (a mapped
     stage, ``Pipeline.map``, or an instance of one) in its order, then a summary that counts
-    them by kind, in the order the kinds first come. A stage of ``failed``, whose step failed,
-    counts among those that will run, as a cannot_run stage does: `pivot status` passes them,
-    and a run's prediction, whose count follows each outcome, passes none."""
+    ``will_run`` of the explanations among those that will run, the rest unchanged, and the rows
+    by kind, in the order the kinds first come. `pivot status` counts each stage the run does not
+    take as current (``status.WalkResult.current``), a run's prediction each by its outcome."""
     sections_printed = 0
 
     # Always show stage explanations section
@@ -708,7 +728,6 @@ def output_explain_text(
             con.explain_row(row)
             counts[row.kind] += 1
 
-        will_run = sum(1 for e in explanations if e["will_run"] or e["stage_name"] in failed)
         con.explain_summary(will_run, len(explanations) - will_run, counts)
     sections_printed += 1
 
@@ -732,8 +751,8 @@ def output_explain_text(
 
 def _print_pipeline_section(pipeline_status: list[PipelineStatusInfo], verbose: bool) -> None:
     """Print pipeline status section. A mapped stage not yet expanded, and an orphaned instance
-    of one, is always shown. Under ``--remote-run-cache``, the stages the remote's run-cache rows
-    resolve are named after the counts."""
+    of one, is always shown. Under ``--remote-run-cache``, the cached stages the remote's
+    run-cache rows resolve are named after the counts; a stale one, whose step failed, is not."""
     click.echo("Pipeline Status")
 
     if not pipeline_status:
@@ -745,7 +764,11 @@ def _print_pipeline_section(pipeline_status: list[PipelineStatusInfo], verbose: 
     total = len(pipeline_status) - not_expanded - orphaned
     stale = sum(1 for s in pipeline_status if s["status"] == PipelineStatus.STALE)
     click.echo(f"  {total} stages: {total - stale} cached, {stale} stale")
-    remote_hits = [s["name"] for s in pipeline_status if types.is_remote_hit(s)]
+    remote_hits = [
+        s["name"]
+        for s in pipeline_status
+        if s["status"] == PipelineStatus.CACHED and types.is_remote_hit(s)
+    ]
     if remote_hits:
         names = ", ".join(display.escape_control(name) for name in remote_hits)
         click.echo(f"  \u21e3 {len(remote_hits)} stages in the remote run cache: {names}")

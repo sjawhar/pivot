@@ -146,12 +146,12 @@ def _decided_explanation(
         explanation["waits_on"] = decided.waits_on
         return explanation
     if template == stage:
+        instances = [
+            status_mod.shown_explanation(walked, name, remote)
+            for name in walked.mapped["expanded"][stage]
+        ]
         return _template_explanation(
-            stage,
-            [
-                status_mod.shown_explanation(walked, name, remote)
-                for name in walked.mapped["expanded"][stage]
-            ],
+            stage, instances, [exp for exp in instances if not walked.current(exp)]
         )
     return status_mod.shown_explanation(walked, stage, remote)
 
@@ -230,10 +230,12 @@ def _not_expanded_explanation(stage: str, reason: str) -> StageExplanation:
     )
 
 
-def _template_explanation(template: str, explanations: list[StageExplanation]) -> StageExplanation:
-    """A template's explanation from its instances': it would run when one would, and its reason
-    names each of those with its own reason."""
-    running = [exp for exp in explanations if exp["will_run"]]
+def _template_explanation(
+    template: str, explanations: list[StageExplanation], running: list[StageExplanation]
+) -> StageExplanation:
+    """A template's explanation from its instances' (``explanations``): it would run when the
+    run does not take one as current (``running``, ``status.WalkResult.current``), as for one
+    that cannot run, and its reason names each of those with its own reason."""
     noun = "stage" if len(explanations) == 1 else "stages"
     reason = f"Expanded into {len(explanations)} {noun}; " + (
         "would run: " + ", ".join(f"{exp['stage_name']} ({exp['reason']})" for exp in running)

@@ -347,9 +347,11 @@ def _not_fetched(stage: str, explanation: StageExplanation) -> str:
 def _unlocked_rows(unlocked: _Unlocked) -> Iterator[tuple[str, run_cache.RowHit | None]]:
     """Each stage of ``unlocked``, in its order, with the remote's row the walk resolves it from,
     as the walk read it at its run key (``WalkResult.hits``); None for a stage the walk resolves
-    from no remote row, whose reason ``_not_fetched`` gives."""
+    from no remote row, or that the run does not take as current (``WalkResult.current``: its
+    step failed after the row was read), whose reason ``_not_fetched`` gives."""
     for stage in unlocked.stages:
-        if types.is_remote_hit(unlocked.explained[stage]):
+        explanation = unlocked.explained[stage]
+        if unlocked.walked.current(explanation) and types.is_remote_hit(explanation):
             yield stage, unlocked.walked.hits[stage]
         else:
             yield stage, None
@@ -498,7 +500,6 @@ def untargeted_pull_count(
         remote_name,
         all_stages=cli_helpers.get_all_stages() if pipeline is not None else None,
         listed=listed,
-        warned=cli_helpers.warned_in_context(),
     )
     return result["transferred"]
 
@@ -991,8 +992,6 @@ def pull(  # noqa: PLR0913 - one value per option
             all_stages=all_stages,
             templates=templates,
             prefetched=prefetched,
-            # the checkout below discovers the .pvt files again and says nothing twice
-            warned=cli_helpers.warned_in_context(),
         )
 
     if not quiet:

@@ -1,6 +1,8 @@
 """Test helpers shared by test modules: pipelines built with the compositional API or written as
 pipeline.py text, tracked files with no data or removed once tracked, a cache's whole-directory
-trees and a cache register on a read-only mount, git projects that the installed `pivot` runs in,
+trees, a directory or a cache register as a read-only mount, a committed producer and consumer
+whose producer's restore then fails, the explanations' text, its summary and `pivot status`'s
+Pipeline Status section read by field, git projects that the installed `pivot` runs in,
 the output of `pivot repro --jsonl` and its restore warnings, the dry run and the run of `pivot
 repro --all --keep-going`, the CLI's logging set up in this process and put back, sockets, a call
 that must not wait on a FIFO or a lock, an entry of each kind where a path belongs, a cache object
@@ -63,7 +65,7 @@ from pivot import (
 )
 from pivot import names as stage_names
 from pivot.executor import settle, worker
-from pivot.storage import cache, listing, naming, state, store, track
+from pivot.storage import cache, listing, lock, naming, state, store, track
 from pivot.storage import mounts as mounts_module
 from tests import shell_isolation
 
@@ -220,33 +222,186 @@ def cache_whole_tree_lacking(root: pathlib.Path, tracked: pathlib.Path, relpath:
     return member_hash
 
 
+def _statvfs_read_only(
+    real: Callable[[str | os.PathLike[str]], os.statvfs_result],
+    mount: str,
+    path: str | os.PathLike[str],
+) -> os.statvfs_result:
+    """``real``'s figures for ``path``, with ``ST_RDONLY`` at or below ``mount``."""
+    found = real(path)
+    resolved = os.path.realpath(path)
+    if resolved != mount and not resolved.startswith(mount + os.sep):
+        return found
+    return os.statvfs_result((*found[:8], found.f_flag | os.ST_RDONLY, *found[9:]))
+
+
+def mount_read_only(monkeypatch: pytest.MonkeyPatch, mount: pathlib.Path) -> None:
+    """Make the directory ``mount`` behave, in this process, as a filesystem mounted read-only
+    there, which this user cannot make: ``os.statvfs`` at or below it reports ``ST_RDONLY``
+    beside its real figures."""
+    monkeypatch.setattr(
+        os, "statvfs", functools.partial(_statvfs_read_only, os.statvfs, os.path.realpath(mount))
+    )
+
+
 def register_on_a_read_only_mount(
     monkeypatch: pytest.MonkeyPatch, cache_root: pathlib.Path
 ) -> None:
     """Make the register of the cache at ``cache_root`` behave, in this process, as on a
-    filesystem mounted read-only, which this user cannot make: opening a naming lock file there
+    filesystem mounted read-only (``mount_read_only``): opening a naming lock file there also
     fails with EROFS, as it does on such a mount (``naming.naming_unit`` then refuses this
-    process's links into the cache), and ``os.statvfs`` of the register reports ``ST_RDONLY``
-    beside its real figures. The links a registration refuses go to a table of this test's
-    own."""
-    register = os.path.realpath(naming.register_root(cache_root))
+    process's links into the cache). The links a registration refuses go to a table of this
+    test's own."""
+    register = naming.register_root(cache_root)
     real_open_cache_lock = cache.open_cache_lock
-    real_statvfs = os.statvfs
+    resolved = os.path.realpath(register)
 
     def open_cache_lock(path: pathlib.Path, *, dir_fd: int | None = None) -> int:
-        if dir_fd is None and os.path.realpath(path.parent) == register:
+        if dir_fd is None and os.path.realpath(path.parent) == resolved:
             raise OSError(errno.EROFS, os.strerror(errno.EROFS), str(path))
         return real_open_cache_lock(path, dir_fd=dir_fd)
 
-    def statvfs(path: str | os.PathLike[str]) -> os.statvfs_result:
-        found = real_statvfs(path)
-        if os.path.realpath(path) != register:
-            return found
-        return os.statvfs_result((*found[:8], found.f_flag | os.ST_RDONLY, *found[9:]))
-
     monkeypatch.setattr(cache, "_UNREGISTERED_ROOTS", dict[str, str]())
     monkeypatch.setattr(cache, "open_cache_lock", open_cache_lock)
-    monkeypatch.setattr(os, "statvfs", statvfs)
+    mount_read_only(monkeypatch, register)
+
+
+# p/make writes the file p/use reads
+MAKE_USE_PIPELINE = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def make(text: str) -> str:
+    return text.upper()
+
+
+@stage
+def use(made: str) -> str:
+    return made + "!"
+
+
+with Pipeline("p") as pipeline:
+    use(make(pipeline.input("in.txt")))
+"""
+
+
+def edited_producer(runner: click.testing.CliRunner, root: pathlib.Path) -> None:
+    """``MAKE_USE_PIPELINE`` at project root ``root``, both stages committed (`pivot commit`,
+    which runs nothing) over the outputs their run writes, then p/make's output edited by hand:
+    p/make's lock matches, so a run restores that output from the cache, and p/use's lock
+    matches p/make's lock."""
+    (root / "pipeline.py").write_text(MAKE_USE_PIPELINE)
+    for relative, text in (
+        ("data/raw/in.txt", "text"),
+        ("data/p/make.txt", "TEXT"),
+        ("data/p/use.txt", "TEXT!"),
+    ):
+        (root / relative).parent.mkdir(parents=True, exist_ok=True)
+        (root / relative).write_text(text)
+    committed = runner.invoke(cli.cli, ["commit"])
+    assert committed.exit_code == 0, committed.output
+    made = root / "data" / "p" / "make.txt"
+    made.unlink()  # the committed output can be a read-only link of its cache object
+    made.write_text("HAND EDITED")
+
+
+def unreadable_object(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Take this user's read of the cache object of p/make's locked output in
+    ``edited_producer``'s project at ``root``, which every checkout mode opens to restore it.
+    The path the restore's error names."""
+    del monkeypatch
+    cache_dir = root / ".pivot" / "cache" / "files"
+    lock_data = lock.StageLock("p/make", lock.get_stages_dir(root / ".pivot")).read(
+        cache_dir=cache_dir
+    )
+    assert lock_data is not None, "p/make is committed"
+    (locked,) = lock_data["output_hashes"].values()
+    held = cache.get_cache_path(cache_dir, locked["hash"])
+    held.chmod(0)
+    return str(held)
+
+
+def read_only_output_directory(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Make p/make's output directory in ``edited_producer``'s project at ``root`` a read-only
+    mount (``mount_read_only``), whose ``ST_RDONLY`` the restore reads before it writes. The
+    path the restore's error names."""
+    mount_read_only(monkeypatch, root / "data" / "p")
+    return str(root / "data" / "p" / "make.txt")
+
+
+# Each way p/make's restore in ``edited_producer``'s project fails after its decision, by
+# project root: the path its error names
+RESTORE_FAULTS = [
+    pytest.param(
+        unreadable_object,
+        id="unreadable-object",
+        marks=pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-0 object"),
+    ),
+    pytest.param(read_only_output_directory, id="read-only-mount"),
+]
+
+
+def explained_stages(stderr: str) -> dict[str, dict[str, str]]:
+    """Each stage's explanation in ``stderr`` (``console.Console.explain_stage``), by stage: the
+    value of each ``  <label>: <value>`` line under its ``Stage: <stage>`` heading, by label."""
+    blocks = dict[str, dict[str, str]]()
+    block = dict[str, str]()
+    for line in stderr.splitlines():
+        if line.startswith("Stage: "):
+            block = blocks.setdefault(line.removeprefix("Stage: "), {})
+        elif line.startswith("  ") and ": " in line:
+            label, _, value = line.strip().partition(": ")
+            block.setdefault(label, value)
+    return blocks
+
+
+def explain_summary(stderr: str) -> dict[str, int]:
+    """The counts of the one summary line of explanations' text in ``stderr``
+    (``console.Console.explain_summary``), by what each counts (``will run``, ``unchanged``)."""
+    (line,) = [line for line in stderr.splitlines() if line.startswith("Summary: ")]
+    counted = (part.split(" ", 1) for part in line.removeprefix("Summary: ").split(", "))
+    return {label: int(number) for number, label in counted}
+
+
+class StatusLine(typing.NamedTuple):
+    """A stage's line in the Pipeline Status section of `pivot status`'s text."""
+
+    icon: str
+    reason: str
+
+
+_STATUS_LINE = re.compile(r"  (?P<icon>\S) (?P<name>\S+) +(?P<reason>.*)")
+
+
+class PipelineSection(typing.NamedTuple):
+    """The Pipeline Status section of `pivot status`'s text (``pipeline_section``)."""
+
+    counts: dict[str, int]
+    """The counts of its first line, by what each counts (``stages``, ``cached``, ``stale``)."""
+    notes: list[str]
+    """Each line between its first line and its first blank line."""
+    stages: dict[str, StatusLine]
+    """Each stage line below its first blank line, by stage name."""
+
+
+def pipeline_section(stdout: str) -> PipelineSection:
+    """The Pipeline Status section of `pivot status`'s text ``stdout``, read by field."""
+    lines = stdout.splitlines()
+    section = list[str]()
+    for line in lines[lines.index("Pipeline Status") + 1 :]:
+        if line and not line.startswith("  "):
+            break
+        section.append(line)
+    counts = {label: int(number) for number, label in re.findall(r"(\d+) (\w+)", section[0])}
+    blank = section.index("")
+    shown = (_STATUS_LINE.fullmatch(line) for line in section[blank + 1 :])
+    stages = {
+        found["name"]: StatusLine(found["icon"], found["reason"])
+        for found in shown
+        if found is not None
+    }
+    return PipelineSection(counts, section[1:blank], stages)
 
 
 # The line `TrackedFileMissingError` ends with when a file it lists overlaps a stage output
@@ -1652,6 +1807,8 @@ def _helper_prepared(info: worker.WorkerStageInfo, stage_name: str) -> decision_
         sources_token=info["loaded_sources_token"],
         sources=info["loaded_sources"] if "loaded_sources" in info else None,
         declared_code_files=info["declared_code_files"],
+        unsafe_fingerprint=info["unsafe_fingerprint"],
+        read_submodules=(),
     )
     stage = skip.DecisionStage(
         name=stage_name,

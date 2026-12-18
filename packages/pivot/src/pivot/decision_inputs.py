@@ -5,7 +5,7 @@ import dataclasses
 import inspect
 import pathlib
 import threading
-from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict, overload
+from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
 
 from pivot import exceptions, explain, loaded_source, reads, registry, run_history, skip, types
 from pivot.remote import run_cache
@@ -45,10 +45,10 @@ class StageCode(NamedTuple):
     """Those records, where the worker's own token is another."""
     declared_code_files: tuple[str, ...]
     """A ``@no_fingerprint`` stage's declared code files, as spelled; none for any other."""
-    unsafe_fingerprint: bool = False
+    unsafe_fingerprint: bool
     """Whether unsafe fingerprinting let a refusal of this fingerprint pass, as
     ``worker.WorkerStageInfo.unsafe_fingerprint`` sends it."""
-    read_submodules: tuple[str, ...] = ()
+    read_submodules: tuple[str, ...]
     """The submodules the stage reads through their packages, which the coordinator sends with it
     (``executor.core.add_sent_submodules``)."""
 
@@ -268,7 +268,7 @@ def row_output_hashes(
     return output_hashes
 
 
-def try_skip_via_run_cache(
+def try_skip_via_run_cache(  # noqa: PLR0913 - the row's restore beside how far it goes
     entry: run_history.RunCacheEntry,
     stage_outs: list[types.ArtifactRef],
     store: store_mod.WorkspaceStore,
@@ -278,14 +278,20 @@ def try_skip_via_run_cache(
     claims: ownership.StageClaims | None = None,
     restore: bool = True,
     foresee: bool = False,
+    downloads: Mapping[str, listing.DirListing] | None = None,
+    writable: set[pathlib.Path] | None = None,
     stop: threading.Event | None = None,
 ) -> RunCacheSkipResult | None:
     """Restore all cached outputs from the run-cache row ``entry``: the local one
     (``run_cache_row``) or one read from the remote (``executor.settle``), with ``state_dir``
     the restore's (``stage_files.restore_outputs_to_hashes``). With ``restore`` False, only check
     that every output can be restored, writing nothing to the workspace or cache, and with
-    ``foresee`` raise what the restore meets before it writes, as reads tell. Once ``stop`` is
-    set, a wait for an output's restore lock ends with ``exceptions.RunStopped``.
+    ``foresee`` raise what the restore meets before it writes, as reads tell, reading and keeping
+    in ``writable`` the directories the prediction's restores make writable. ``downloads``, given
+    for a foreseen restore of a remote row, whose objects the run downloads before it restores,
+    counts an output held whose objects that download leaves in the cache, and supplies each
+    directory listing the cache lacks (``stage_files.restore_outputs_to_hashes``). Once ``stop``
+    is set, a wait for an output's restore lock ends with ``exceptions.RunStopped``.
 
     No lock records the entry's outputs until one is written (never, under ``--no-commit``), so
     each restore records the ``*.pvt`` members it writes as the stage's (``claims``) first. An
@@ -293,7 +299,11 @@ def try_skip_via_run_cache(
     used: the lock written from it would record objects the stage cannot read again.
     """
     entry_reads = entry["reads"] if "reads" in entry else []
-    if entry_reads and reads.unavailable(entry_reads, store.cache_dir) is not None:
+    if (
+        downloads is None
+        and entry_reads
+        and reads.unavailable(entry_reads, store.cache_dir) is not None
+    ):
         return None
     output_hashes = row_output_hashes(entry, stage_outs)
     if output_hashes is None:
@@ -311,6 +321,8 @@ def try_skip_via_run_cache(
         file_hash_entries=restored_entries,
         claims=claims,
         recorded_by=listing.RUN_CACHE_ROW_RECORDS,
+        downloads=downloads,
+        writable=writable,
         stop=stop,
     )
     if not restoration.available:
@@ -656,36 +668,24 @@ class Producers:
         return hashes
 
 
-@overload
 def decided_result(
-    lock_data: LockData | None, *, row_lock: LockData | None = None, ran: Mapping[str, HashInfo]
-) -> Produced: ...
-
-
-@overload
-def decided_result(
-    lock_data: LockData | None, *, row_lock: LockData | None = None, ran: None = None
-) -> Produced | None: ...
-
-
-def decided_result(
-    lock_data: LockData | None,
-    *,
-    row_lock: LockData | None = None,
-    ran: Mapping[str, HashInfo] | None = None,
+    lock_data: LockData | None, *, row_lock: LockData | None = None
 ) -> Produced | None:
-    """The decided result a stage gives the stages that read its outputs (``Producers.record``):
-    the one rule the run's settle, the run's completion of a stage a worker ran and the
-    prediction walk follow. Where it ran, its result's output hashes (``ran``, by output key),
-    beside no lock, as its worker wrote that lock in its own process; else, where a run-cache row
+    """The decided result a stage gives the stages that read its outputs (``Producers.record``),
+    by the one rule the run's settle and the prediction walk follow: where a run-cache row
     resolves it, the lock that row's restore writes (``row_lock``); else its lock
-    (``lock_data``), where it skips or is restored. None where it has none of them."""
-    if ran is not None:
-        return Produced(
-            {types.identity_from_key(key): hash_info for key, hash_info in ran.items()}, None
-        )
+    (``lock_data``), where it skips or is restored. None where it has neither."""
     given = lock_data if row_lock is None else row_lock
     return None if given is None else Produced(given["output_hashes"], given)
+
+
+def ran_result(output_hashes: Mapping[str, HashInfo]) -> Produced:
+    """The decided result a stage a worker ran gives the stages that read its outputs
+    (``Producers.record``): its result's output hashes, by output key, beside no lock, as its
+    worker wrote that lock in its own process."""
+    return Produced(
+        {types.identity_from_key(key): hash_info for key, hash_info in output_hashes.items()}, None
+    )
 
 
 class Decided(NamedTuple):
@@ -713,25 +713,15 @@ def failed_decision(
     where no decision had returned, else the outcome, source and run key of ``after``, the last
     one; its reason is the error's (``failed_reason``). The run fails the stage whatever its
     outcome (``failed_result``)."""
-    if after is None:
-        return skip.make_decision(
-            stage_name,
-            "cannot_run",
-            failed_reason(error),
-            force=False,
-            run_key=None,
-            params=None,
-            dep_hashes={},
-        )
     return skip.make_decision(
         stage_name,
-        after.outcome,
+        "cannot_run" if after is None else after.outcome,
         failed_reason(error),
         force=False,
-        run_key=after.run_key,
+        run_key=None if after is None else after.run_key,
         params=None,
         dep_hashes={},
-        source=after.source,
+        source=None if after is None else after.source,
     )
 
 

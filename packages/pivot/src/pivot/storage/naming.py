@@ -1429,28 +1429,6 @@ def _rotation_problem(*nonces: pathlib.Path) -> OSError | None:
     return None
 
 
-# How often a wait for the naming lock that a stop flag can end tries the lock again: another
-# thread's flag cannot end a blocking flock.
-_LOCK_POLL_SECONDS = 0.1
-
-
-def _take_shared(fd: int, stop: threading.Event | None) -> None:
-    """Take ``fd``'s flock shared, waiting while a collection holds it exclusively; once ``stop``
-    is set, the wait ends with ``exceptions.RunStopped``."""
-    if stop is None:
-        fcntl.flock(fd, fcntl.LOCK_SH)
-        return
-    while True:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            return
-        except BlockingIOError:
-            if stop.wait(_LOCK_POLL_SECONDS):
-                raise exceptions.RunStopped(
-                    "stopped while waiting for the cache's naming lock"
-                ) from None
-
-
 @final
 class _RegistrationWrites:
     """Each write point of a naming unit and its registration (``_enter_unit``, ``_register``),
@@ -1500,8 +1478,8 @@ class _RegistrationWrites:
             return
         ts_fd, nm_fd = self._locks[ts_path], self._locks[nm_path]
         try:
-            _take_shared(ts_fd, self._stop)
-            _take_shared(nm_fd, self._stop)
+            cache.take_flock(ts_fd, fcntl.LOCK_SH, self._stop, "the cache's naming lock")
+            cache.take_flock(nm_fd, fcntl.LOCK_SH, self._stop, "the cache's naming lock")
             fcntl.flock(ts_fd, fcntl.LOCK_UN)
         except OSError as e:
             if e.errno not in cache.NO_FLOCK_ERRNO:

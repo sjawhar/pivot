@@ -2667,7 +2667,13 @@ def _helper_decision(
 
 # The code a stand-in settle says its stage's decision compared
 _HELPER_CODE = decision_inputs.StageCode(
-    manifest={}, effective={}, sources_token="", sources=None, declared_code_files=()
+    manifest={},
+    effective={},
+    sources_token="",
+    sources=None,
+    declared_code_files=(),
+    unsafe_fingerprint=False,
+    read_submodules=(),
 )
 
 

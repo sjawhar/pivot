@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import functools
 import json
 import os
 import shutil
@@ -10,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 import lmdb
 import pytest
 
-from pivot import api, cli, config, discovery, exceptions, executor, registry, status
+from pivot import cli, config, discovery, exceptions, executor, registry, status
 from pivot.engine import graph as engine_graph
 from pivot.engine import start
 from pivot.executor import core as executor_core
@@ -21,7 +20,6 @@ from pivot.storage import state as state_mod
 from pivot.types import (
     OnError,
     Recovery,
-    StageDecision,
     TrackedFileInfo,
     TrackedFileStatus,
 )
@@ -94,7 +92,7 @@ def _helper_status(
         pipeline, targets, targets, None, single_stage=False, force=False
     )
     return status.explanations_to_status(
-        status.explanations_shown(pipeline, walked, targets, None), failed=walked.errors.keys()
+        status.explanations_shown(pipeline, walked, targets, None), walked=walked
     )
 
 
@@ -1025,93 +1023,6 @@ def test_walk_plan_takes_no_default_for_whether_it_saves_file_hashes(
 # A stage whose step fails
 # =============================================================================
 
-# p/make writes the file p/use reads
-_MAKE_USE_PIPELINE = """\
-from pivot import Pipeline, stage
-
-
-@stage
-def make(text: str) -> str:
-    return text.upper()
-
-
-@stage
-def use(made: str) -> str:
-    return made + "!"
-
-
-with Pipeline("p") as pipeline:
-    use(make(pipeline.input("in.txt")))
-"""
-
-
-def _helper_edited_producer(runner: click.testing.CliRunner, root: pathlib.Path) -> None:
-    """``_MAKE_USE_PIPELINE`` at ``root``, both stages committed (`pivot commit`, which runs
-    nothing) over the outputs their run writes, then p/make's output edited by hand: p/make's
-    lock matches, so a run restores that output from the cache, and p/use's lock matches
-    p/make's lock."""
-    (root / "pipeline.py").write_text(_MAKE_USE_PIPELINE)
-    for relative, text in (
-        ("data/raw/in.txt", "text"),
-        ("data/p/make.txt", "TEXT"),
-        ("data/p/use.txt", "TEXT!"),
-    ):
-        (root / relative).parent.mkdir(parents=True, exist_ok=True)
-        (root / relative).write_text(text)
-    committed = runner.invoke(cli.cli, ["commit"])
-    assert committed.exit_code == 0, committed.output
-    made = root / "data" / "p" / "make.txt"
-    made.unlink()  # the committed output can be a read-only link of its cache object
-    made.write_text("HAND EDITED")
-
-
-def _helper_unreadable_object(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> str:
-    """Take this user's read of the cache object of p/make's locked output, which every checkout
-    mode opens to restore it. The path the restore's error names."""
-    del monkeypatch
-    cache_dir = root / ".pivot" / "cache" / "files"
-    lock_data = lock.StageLock("p/make", lock.get_stages_dir(root / ".pivot")).read(
-        cache_dir=cache_dir
-    )
-    assert lock_data is not None, "p/make is committed"
-    (locked,) = lock_data["output_hashes"].values()
-    held = cache.get_cache_path(cache_dir, locked["hash"])
-    held.chmod(0)
-    return str(held)
-
-
-def _helper_statvfs(
-    real: Callable[[str | os.PathLike[str]], os.statvfs_result],
-    mount: str,
-    path: str | os.PathLike[str],
-) -> os.statvfs_result:
-    """``real``'s figures for ``path``, with ``ST_RDONLY`` at or below ``mount``."""
-    found = real(path)
-    resolved = os.path.realpath(path)
-    if resolved != mount and not resolved.startswith(mount + os.sep):
-        return found
-    return os.statvfs_result((*found[:8], found.f_flag | os.ST_RDONLY, *found[9:]))
-
-
-def _helper_read_only_mount(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> str:
-    """Make p/make's output directory behave, in this process, as a filesystem mounted read-only
-    there, which this user cannot make: ``os.statvfs`` at or below it reports ``ST_RDONLY``,
-    which the restore reads before it writes. The path the restore's error names."""
-    mount = os.path.realpath(root / "data" / "p")
-    monkeypatch.setattr(os, "statvfs", functools.partial(_helper_statvfs, os.statvfs, mount))
-    return str(root / "data" / "p" / "make.txt")
-
-
-# Each way p/make's restore fails after its decision, by project root: the path its error names
-RESTORE_FAULTS = [
-    pytest.param(
-        _helper_unreadable_object,
-        id="unreadable-object",
-        marks=pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-0 object"),
-    ),
-    pytest.param(_helper_read_only_mount, id="read-only-mount"),
-]
-
 
 def _helper_document(runner: click.testing.CliRunner, *argv: str) -> dict[str, Any]:
     result = runner.invoke(cli.cli, list(argv))
@@ -1119,86 +1030,7 @@ def _helper_document(runner: click.testing.CliRunner, *argv: str) -> dict[str, A
     return json.loads(result.stdout)
 
 
-def _helper_labelled(stderr: str) -> dict[str, dict[str, str]]:
-    """Each stage's explanation in ``stderr`` (``console.Console.explain_stage``), by stage: the
-    value of each ``  <label>: <value>`` line under its ``Stage: <stage>`` heading, by label."""
-    blocks = dict[str, dict[str, str]]()
-    block = dict[str, str]()
-    for line in stderr.splitlines():
-        if line.startswith("Stage: "):
-            block = blocks.setdefault(line.removeprefix("Stage: "), {})
-        elif line.startswith("  ") and ": " in line:
-            label, _, value = line.strip().partition(": ")
-            block.setdefault(label, value)
-    return blocks
-
-
-def _helper_explained(runner: click.testing.CliRunner, *argv: str) -> dict[str, str]:
-    """The status line each stage's explanation gives (``_helper_labelled``), by stage."""
-    result = runner.invoke(cli.cli, [*argv, "--explain"])
-    assert result.exit_code == 0, result.output
-    return {stage: block["Status"] for stage, block in _helper_labelled(result.stderr).items()}
-
-
-@pytest.mark.parametrize("fault", RESTORE_FAULTS)
-def test_a_producer_whose_restore_fails_fails_alone_and_its_consumer_waits_on_every_surface(
-    runner: click.testing.CliRunner,
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    fault: Callable[[pathlib.Path, pytest.MonkeyPatch], str],
-) -> None:
-    """p/make is decided ``restore`` (its output edited by hand), and its restore then fails:
-    this user cannot read the cache object of its locked version, or its output's directory is
-    a read-only mount. `pivot repro` fails p/make with the restore's error, keeping that
-    outcome and its run key, and blocks p/use. Each prediction names p/make as the run does, with
-    the local source a restore has, and p/use waiting on p/make, whose outputs it takes nothing
-    of: `stage_decisions`, `pivot status`, its `--explain`, `repro --dry-run` and `--explain`."""
-    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
-        _helper_edited_producer(runner, root)
-        named = fault(root, monkeypatch)
-        pipeline = discovery.discover_pipeline(root)
-        assert pipeline is not None, "the project defines a pipeline"
-        decided = {row["stage"]: row for row in api.stage_decisions(pipeline)}
-        shown = _helper_document(runner, "status", "--json")["stages"]
-        explained = _helper_document(runner, "status", "--explain", "--json")["stages"]
-        dry = _helper_document(runner, "repro", "--dry-run", "--json")["stages"]
-        statuses = [_helper_explained(runner, command) for command in ("status", "repro")]
-        ran = runner.invoke(cli.cli, ["repro", "--jsonl"])
-
-    completed = helpers.completed_stages(ran.stdout)
-    made = completed["p/make"]
-    assert (ran.exit_code, made["status"], made["outcome"]) == (1, "failed", "restore"), ran.output
-    reason = made["reason"]
-    run_key = made["run_key"]
-    assert isinstance(reason, str) and named in reason, reason
-    assert isinstance(run_key, str) and len(run_key) == 64, made
-    assert completed["p/use"]["status"] == "blocked", completed
-    assert decided["p/make"] == StageDecision(
-        stage="p/make",
-        outcome="restore",
-        source="local",
-        reason=reason,
-        run_key=run_key,
-        waits_on=[],
-    )
-    used = decided["p/use"]
-    assert (used["outcome"], used["run_key"], used["waits_on"]) == ("waits", None, ["p/make"])
-    for rows in (shown, explained):
-        by_name = {row["name"]: row for row in rows}
-        assert (by_name["p/make"]["outcome"], by_name["p/make"]["run_key"]) == ("restore", run_key)
-        assert by_name["p/make"]["reason"] == reason
-        assert (by_name["p/use"]["outcome"], by_name["p/use"]["run_key"]) == ("waits", None)
-        assert by_name["p/use"]["upstream_stale"] == ["p/make"]
-    assert {name: (row["outcome"], row["run_key"]) for name, row in dry.items()} == {
-        "p/make": ("restore", run_key),
-        "p/use": ("waits", None),
-    }
-    assert dry["p/make"]["reason"] == reason
-    for status_lines in statuses:
-        assert status_lines == {"p/make": "RESTORE", "p/use": "WAITS"}, status_lines
-
-
-# ``_MAKE_USE_PIPELINE`` with p/alone beside it, over an input of its own
+# ``helpers.MAKE_USE_PIPELINE`` with p/alone beside it, over an input of its own
 _MAKE_USE_ALONE_PIPELINE = """\
 from pivot import Pipeline, stage
 
@@ -1225,7 +1057,7 @@ with Pipeline("p") as pipeline:
 
 
 def _helper_alone_cannot_run(runner: click.testing.CliRunner, root: pathlib.Path) -> None:
-    """Add p/alone to ``_helper_edited_producer``'s project, committed over the output its run
+    """Add p/alone to ``helpers.edited_producer``'s project, committed over the output its run
     writes, then take its input away: it is decided ``cannot_run`` (a missing dependency), and
     no step of it fails."""
     (root / "pipeline.py").write_text(_MAKE_USE_ALONE_PIPELINE)
@@ -1236,7 +1068,7 @@ def _helper_alone_cannot_run(runner: click.testing.CliRunner, root: pathlib.Path
     (root / "data" / "raw" / "alone.txt").unlink()
 
 
-@pytest.mark.parametrize("fault", RESTORE_FAULTS)
+@pytest.mark.parametrize("fault", helpers.RESTORE_FAULTS)
 def test_every_status_view_counts_a_stage_whose_restore_fails_where_a_cannot_run_stage_counts(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
@@ -1249,7 +1081,7 @@ def test_every_status_view_counts_a_stage_whose_restore_fails_where_a_cannot_run
     among those that will run, and in the suggestions' count), while its own line keeps its
     outcome, run key and the error as its reason. p/use, which waits on p/make, is stale too."""
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
-        _helper_edited_producer(runner, root)
+        helpers.edited_producer(runner, root)
         _helper_alone_cannot_run(runner, root)
         named = fault(root, monkeypatch)
         shown = _helper_document(runner, "status", "--stages-only", "--json")
@@ -1267,14 +1099,15 @@ def test_every_status_view_counts_a_stage_whose_restore_fails_where_a_cannot_run
         assert (by_name["p/use"]["status"], by_name["p/use"]["outcome"]) == ("stale", "waits")
     assert explained["suggestions"] == shown["suggestions"], (explained, shown)
     assert text.exit_code == 0, text.output
-    lines = text.stdout.splitlines()
-    assert "  3 stages: 0 cached, 3 stale" in lines, text.stdout
-    shown_lines = {line.split()[1]: line for line in lines if len(line.split()) > 1}
-    assert shown_lines["p/make"].split()[0] == shown_lines["p/alone"].split()[0], text.stdout
-    assert named in shown_lines["p/make"], text.stdout
+    section = helpers.pipeline_section(text.stdout)
+    assert section.counts == {"stages": 3, "cached": 0, "stale": 3}, text.stdout
+    assert section.stages["p/make"].icon == section.stages["p/alone"].icon, text.stdout
+    assert named in section.stages["p/make"].reason, text.stdout
     assert explained_text.exit_code == 0, explained_text.output
-    assert "Summary: 3 will run, 0 unchanged" in explained_text.stderr.splitlines()
-    blocks = _helper_labelled(explained_text.stderr)
+    assert helpers.explain_summary(explained_text.stderr) == {"will run": 3, "unchanged": 0}, (
+        explained_text.stderr
+    )
+    blocks = helpers.explained_stages(explained_text.stderr)
     assert (blocks["p/make"]["Status"], blocks["p/alone"]["Status"]) == ("RESTORE", "WILL FAIL")
     assert named in blocks["p/make"]["Reason"], explained_text.stderr
 
@@ -1293,7 +1126,7 @@ def _helper_failed_lock(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> 
     "fail",
     [
         pytest.param(
-            _helper_unreadable_object,
+            helpers.unreadable_object,
             id="after-its-decision",
             marks=pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-0 object"),
         ),
@@ -1311,7 +1144,7 @@ def test_a_consumer_of_a_failed_producer_names_no_change_of_the_input_it_waits_f
     no hash until p/make is current, so p/use's explanation names no change of it, where it named
     it removed, and ``waits_on`` names p/make."""
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
-        _helper_edited_producer(runner, root)
+        helpers.edited_producer(runner, root)
         named = fail(root, monkeypatch)
         explained = _helper_document(runner, "status", "--explain", "--json")["stages"]
 
@@ -1329,7 +1162,7 @@ def test_status_of_a_target_names_a_failed_step_once(
     reports. p/make's lock is a directory, so its step fails, and the warning that names that
     lock appears once: the second walk warns about nothing."""
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
-        _helper_edited_producer(runner, root)
+        helpers.edited_producer(runner, root)
         lock_path = lock.StageLock("p/make", lock.get_stages_dir(root / ".pivot")).path
         lock_path.unlink()
         lock_path.mkdir()

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import posixpath
 import sys
 import threading
@@ -1738,6 +1739,102 @@ def test_stage_lock_load_and_committed_deep_yaml_under_safeloader(
         assert lock._LockFile(stage_lock.path, identity).committed() is None
     deep_input_support.assert_no_generic_report(caplog.text)
     assert stage_lock.path.read_bytes() == content
+
+
+def _helper_unsafe_lock(output_path: str) -> str:
+    """A current-schema lock whose output path is not project-relative."""
+    return yaml.safe_dump(
+        {
+            "schema_version": lock.SCHEMA_VERSION,
+            "code_manifest": {"self:stage": "h"},
+            "params": {},
+            "deps": [],
+            "outs": [{**_OUT, "path": output_path}],
+        }
+    )
+
+
+def _helper_rewrite(path: Path, text: str) -> None:
+    """Write ``text`` at ``path`` with a modification time a second past the old one, so the
+    file reads as changed whatever the file system's time resolution."""
+    mtime_ns = path.stat().st_mtime_ns + 1_000_000_000
+    path.write_text(text)
+    os.utime(path, ns=(mtime_ns, mtime_ns))
+
+
+# Each warning a lock read gives: the lock as first written, as written again, and what the
+# warning says
+_WARNED_LOCKS = [
+    pytest.param("deps: [unclosed\n", "outs: {unclosed\n", "Failed to parse", id="does-not-parse"),
+    pytest.param(
+        recursion_gc_cases._helper_storage_yaml(550),
+        recursion_gc_cases._helper_storage_yaml(551),
+        "YAML is nested too deep",
+        id="nested-too-deep",
+    ),
+    pytest.param(
+        _helper_unsafe_lock("/tmp/output.txt"),
+        _helper_unsafe_lock("/tmp/other.txt"),
+        "failed validation",
+        id="unsafe-path",
+    ),
+]
+
+
+@pytest.mark.parametrize(("first", "second", "named"), _WARNED_LOCKS)
+def test_a_lock_read_names_each_warning_once_until_the_lock_changes_on_disk(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    first: str,
+    second: str,
+    named: str,
+) -> None:
+    """The run and each prediction read a stage's lock under READ and again under WRITE, and a
+    watch, serve or API process reads it again at each call: a warning names the lock once
+    while the file is unchanged on disk, and once more after it changes."""
+    monkeypatch.setattr(yaml_config, "Loader", yaml.SafeLoader)
+    stage_lock = lock.StageLock("p/stage", tmp_path)
+    stage_lock.path.parent.mkdir(parents=True)
+    stage_lock.path.write_text(first)
+
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.lock"):
+        assert stage_lock.read() is None
+        assert stage_lock.read() is None
+        _helper_rewrite(stage_lock.path, second)
+        assert stage_lock.read() is None
+        assert stage_lock.read() is None
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == 2, messages
+    assert all(str(stage_lock.path) in message and named in message for message in messages)
+
+
+@pytest.mark.parametrize(("first", "second", "named"), _WARNED_LOCKS)
+def test_a_lock_read_without_warn_names_nothing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    first: str,
+    second: str,
+    named: str,
+) -> None:
+    """A worker reads its stage's lock after its coordinator's settle named each warning of it:
+    that read names none, and a later read that warns still names the lock."""
+    del second
+    monkeypatch.setattr(yaml_config, "Loader", yaml.SafeLoader)
+    stage_lock = lock.StageLock("p/stage", tmp_path)
+    stage_lock.path.parent.mkdir(parents=True)
+    stage_lock.path.write_text(first)
+
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.lock"):
+        assert stage_lock.read(warn=False) is None
+        silent = list(caplog.records)
+        assert stage_lock.read() is None
+
+    assert silent == [], silent
+    (record,) = caplog.records
+    assert named in record.getMessage()
 
 
 def test_stage_lock_stack_allowed_yaml_reads_nested_params(

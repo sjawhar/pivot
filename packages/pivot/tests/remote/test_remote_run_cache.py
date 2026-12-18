@@ -39,6 +39,7 @@ import dataclasses
 import functools
 import inspect
 import json
+import os
 import pathlib
 import re
 import shutil
@@ -1075,6 +1076,62 @@ def test_fetch_row_downloads_only_the_objects_its_checked_read_confirmed(
     assert checked == [[remote_file]], "bulk_exists was asked only for the uncached file"
     assert downloaded == [remote_file]
     assert _downloaded(calls) == [remote_file]
+
+
+def _helper_lock_a_directory(path: pathlib.Path) -> None:
+    path.parent.mkdir()
+    helpers.occupy(path.parent / cache.PREFIX_LOCK, "directory")
+
+
+def _helper_fifo_at_the_object(path: pathlib.Path) -> None:
+    path.parent.mkdir()
+    helpers.occupy(path, "fifo")
+
+
+# Each fault made where a read of a row downloads an object into the cache, at the object's path
+_DOWNLOAD_FAULTS: dict[str, Callable[[pathlib.Path], object]] = {
+    "a file at the prefix": lambda path: helpers.occupy(path.parent, "regular_file"),
+    "a symlink loop at the prefix": lambda path: helpers.occupy(path.parent, "symlink_loop"),
+    "an object root this user cannot write": lambda path: path.parent.parent.chmod(0o555),
+    "a directory at the prefix's lock": _helper_lock_a_directory,
+    "a FIFO at the object": _helper_fifo_at_the_object,
+}
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes into any directory")
+@pytest.mark.parametrize("stage", [_SHOUT, _TREE], ids=["file", "directory"])
+@pytest.mark.parametrize("fault", list(_DOWNLOAD_FAULTS))
+def test_a_foreseen_lookup_ends_as_the_fetch_under_each_cache_fault(
+    remote: _Remote,
+    clone_a: _Clone,
+    clone_b: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+    stage: _Stage,
+    fault: str,
+) -> None:
+    """A prediction reads a row downloading nothing into the cache (``lookup_row``, with
+    ``foresee``), and meets each fault where the run's read (``fetch_row``) downloads its first
+    object into the cache, a file or a directory's listing, as that read meets it: the same
+    miss, naming the same error, or the same hit where the download keeps what stands at the
+    object's path and the restore then finds no object. A lookup that does not foresee the
+    downloads finds a hit."""
+    ran = _ran(clone_a, output_queue, stage)
+    assert _push_row(remote, clone_a, ran).outcome == "created"
+    outs = _info(clone_b, stage)["outs"]
+    (output,) = ran.entry["output_hashes"]
+    _DOWNLOAD_FAULTS[fault](cache.get_cache_path(clone_b.files, output["hash"]))
+
+    looked_up = asyncio.run(run_cache.lookup_row(remote, _STAGE, ran.key, outs, clone_b.files))
+    foreseen = asyncio.run(
+        run_cache.lookup_row(remote, _STAGE, ran.key, outs, clone_b.files, foresee=True)
+    )
+    fetched, _ = asyncio.run(run_cache.fetch_row(remote, _STAGE, ran.key, outs, clone_b.files))
+
+    assert isinstance(looked_up, run_cache.RowHit), looked_up
+    assert foreseen == fetched
+    assert isinstance(fetched, run_cache.RowHit) == (
+        fault == "a FIFO at the object" and stage is _SHOUT
+    ), fetched
 
 
 def test_a_remote_row_brings_the_objects_its_run_read(

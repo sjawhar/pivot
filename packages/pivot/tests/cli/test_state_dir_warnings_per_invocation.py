@@ -1,8 +1,9 @@
-"""State-directory warnings are counted per CLI invocation, not per process.
+"""`config get core.state_dir`, run in-process more than once, names an ignored global value
+once per process while the global config file is unchanged on disk.
 
 Embedders drive the CLI in one process (`pivot.cli.main`, `tests/integration/inproc_serve.py`).
-Each invocation that uses the state directory prints its warning once, and `-q` silences it, no
-matter what an earlier invocation in the same process did.
+An invocation warns only when no earlier one printed the warning for the file as it is now;
+`-q` prints nothing, so it marks nothing given.
 """
 
 from __future__ import annotations
@@ -55,14 +56,18 @@ def _warnings_per_invocation(
 
 
 @pytest.mark.usefixtures("project_with_global_state_dir")
-def test_each_invocation_warns_once(capsys: pytest.CaptureFixture[str]) -> None:
+def test_a_repeated_invocation_does_not_warn_again(capsys: pytest.CaptureFixture[str]) -> None:
     steps = [("config", "get", "core.state_dir"), ("config", "get", "core.state_dir")]
 
-    assert _warnings_per_invocation(capsys, steps) == [1, 1]
+    assert _warnings_per_invocation(capsys, steps) == [1, 0]
 
 
 @pytest.mark.usefixtures("project_with_global_state_dir")
-def test_quiet_silences_a_later_invocation(capsys: pytest.CaptureFixture[str]) -> None:
-    steps = [("config", "get", "core.max_workers"), ("-q", "config", "get", "core.state_dir")]
+def test_quiet_silences_its_own_invocation_only(capsys: pytest.CaptureFixture[str]) -> None:
+    steps = [
+        ("config", "get", "core.max_workers"),
+        ("-q", "config", "get", "core.state_dir"),
+        ("config", "get", "core.state_dir"),
+    ]
 
-    assert _warnings_per_invocation(capsys, steps) == [0, 0]
+    assert _warnings_per_invocation(capsys, steps) == [0, 0, 1]

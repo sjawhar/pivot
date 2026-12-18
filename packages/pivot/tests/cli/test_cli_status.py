@@ -5,8 +5,10 @@ import functools
 import io
 import itertools
 import json
+import logging
 import os
 import pathlib
+import re
 import stat
 import subprocess
 import sys
@@ -18,15 +20,15 @@ import pytest
 import yaml
 
 from conftest import isolated_pivot_dir
-from pivot import cli, compose, import_artifact, project, types, yaml_config
+from pivot import api, cli, compose, discovery, import_artifact, project, types, yaml_config
 from pivot import status as status_mod
 from pivot.cli import console
-from pivot.storage import cache, state, track
+from pivot.storage import cache, lock, state, track
 from pivot.types import RemoteSyncInfo
 from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import Callable, Iterable, Iterator, Mapping
 
     import click.testing
     from pytest_mock import MockerFixture
@@ -2334,3 +2336,254 @@ def test_console_explanation_keeps_repr_boundary() -> None:
     stream = io.StringIO()
     console.Console(stream=stream, color=False).explain_stage(explanation)
     assert f"Old: {'[' * depth}1{']' * depth}" in stream.getvalue()
+
+
+# =============================================================================
+# Each warning of a lock or a listing, once per command
+# =============================================================================
+
+# Three stages, each over an input of its own; p/tree writes a directory
+_WARNED_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, stage
+
+
+@stage
+def broken(text: str) -> str:
+    return text.upper()
+
+
+@stage
+def tree(text: str) -> Annotated[dict[str, str], directory]:
+    return {"a.txt": text}
+
+
+@stage
+def alone(text: str) -> str:
+    return text
+
+
+with Pipeline("p") as pipeline:
+    broken(pipeline.input("broken.txt"))
+    tree(pipeline.input("tree.txt"))
+    alone(pipeline.input("alone.txt"))
+"""
+
+
+class _Warned(NamedTuple):
+    """What ``_helper_warned_project`` broke: each file a decision reads and warns about."""
+
+    broken: pathlib.Path
+    """p/broken's lock, which holds YAML that does not parse."""
+    listing: pathlib.Path
+    """p/tree's committed listing, which does not hash to its record."""
+    alone: pathlib.Path
+    """p/alone's lock, which holds YAML that does not parse."""
+
+
+def _helper_warned_project(runner: click.testing.CliRunner, root: pathlib.Path) -> _Warned:
+    """``_WARNED_PIPELINE`` at ``root``, each stage committed (`pivot commit`, which runs
+    nothing) over the output its run writes. Then p/broken's and p/alone's locks hold YAML that
+    does not parse and their inputs are edited, so no run-cache row is at their keys; and
+    p/tree's output is edited and its committed listing does not hash to its record, with no
+    copy in the cache. Each stage is decided ``run``, and each of its decisions reads its lock,
+    and p/tree's its listing."""
+    (root / "pipeline.py").write_text(_WARNED_PIPELINE)
+    for name in ("broken", "tree", "alone"):
+        (root / "data" / "raw").mkdir(parents=True, exist_ok=True)
+        (root / "data" / "raw" / f"{name}.txt").write_text(name)
+    pipeline = discovery.discover_pipeline(root)
+    assert pipeline is not None, "the project defines a pipeline"
+    for stage in ("p/broken", "p/alone"):
+        output = helpers.get_output_path(stage, pipeline=pipeline)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(stage)
+    tree = helpers.get_output_path("p/tree", pipeline=pipeline)
+    tree.mkdir(parents=True)
+    (tree / "a.txt").write_text("tree")
+    committed = runner.invoke(cli.cli, ["commit"])
+    assert committed.exit_code == 0, committed.output
+    stages_dir = lock.get_stages_dir(root / ".pivot")
+    locks = {stage: lock.StageLock(stage, stages_dir).path for stage in ("p/broken", "p/alone")}
+    for stage, text in (("p/broken", "outs: [unclosed\n"), ("p/alone", "deps: {unclosed\n")):
+        locks[stage].write_text(text)
+        (root / "data" / "raw" / f"{stage.removeprefix('p/')}.txt").write_text("edited")
+    tree_lock = lock.StageLock("p/tree", stages_dir)
+    files = root / ".pivot" / "cache" / "files"
+    lock_data = tree_lock.read(cache_dir=files)
+    assert lock_data is not None, "p/tree is committed"
+    ((identity, record),) = lock_data["output_hashes"].items()
+    assert types.is_dir_hash(record), "p/tree records a directory"
+    listed = tree_lock.output_listing_path(identity)
+    listed.unlink()
+    listed.write_bytes(b"not a listing\n")
+    cache.get_cache_path(files, record["hash"]).unlink(missing_ok=True)
+    member = tree / "a.txt"
+    member.unlink()  # the committed member can be a read-only link of its cache object
+    member.write_text("edited")
+    return _Warned(locks["p/broken"], listed, locks["p/alone"])
+
+
+def _helper_rewrite(path: pathlib.Path, data: bytes) -> None:
+    """Put ``data`` at ``path`` with a modification time a second past the old one, so the file
+    reads as changed whatever the file system's time resolution."""
+    mtime_ns = path.stat().st_mtime_ns + 1_000_000_000
+    path.unlink()
+    path.write_bytes(data)
+    os.utime(path, ns=(mtime_ns, mtime_ns))
+
+
+def _helper_naming(lines: Iterable[str], path: pathlib.Path) -> int:
+    """How many of ``lines`` name ``path``."""
+    return sum(1 for line in lines if str(path) in line)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        pytest.param(["status"], id="status"),
+        pytest.param(["status", "--json"], id="status-json"),
+        pytest.param(["status", "--explain"], id="status-explain"),
+        pytest.param(["status", "--explain", "--json"], id="status-explain-json"),
+        pytest.param(["repro", "--dry-run"], id="repro-dry-run"),
+        pytest.param(["repro", "--dry-run", "--json"], id="repro-dry-run-json"),
+        pytest.param(["repro", "--explain"], id="repro-explain"),
+        pytest.param(["run", "--dry-run", "p/broken", "p/tree", "p/alone"], id="run-dry-run"),
+        pytest.param(["run", "--explain", "p/broken", "p/tree", "p/alone"], id="run-explain"),
+        pytest.param(["verify"], id="verify"),
+        pytest.param(["repro"], id="repro"),
+    ],
+)
+def test_each_command_names_a_lock_that_does_not_parse_and_a_corrupt_listing_once(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, argv: list[str]
+) -> None:
+    """The run decides each stage under READ and again under WRITE, and its worker reads the
+    stage's lock once more; each prediction takes the run's own decisions. So each reads
+    p/broken's lock and p/tree's listing more than once (``_helper_warned_project``), and each
+    command names each of them once."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        warned = _helper_warned_project(runner, root)
+
+        result = runner.invoke(cli.cli, argv)
+
+    assert result.exception is None or isinstance(result.exception, SystemExit), result.output
+    lines = result.stderr.splitlines()
+    assert _helper_naming(lines, warned.broken) == 1, result.stderr
+    assert _helper_naming(lines, warned.listing) == 1, result.stderr
+
+
+def _helper_named_by_decisions(
+    pipeline: compose.Pipeline, caplog: pytest.LogCaptureFixture, warned: _Warned
+) -> tuple[int, int]:
+    """How many warnings one ``stage_decisions`` of ``_helper_warned_project``'s pipeline logs
+    that name p/broken's lock, and how many that name p/tree's listing."""
+    caplog.clear()
+    decided = {row["stage"]: row["outcome"] for row in api.stage_decisions(pipeline)}
+    assert decided == {"p/broken": "run", "p/tree": "run", "p/alone": "run"}
+    messages = [record.getMessage() for record in caplog.records]
+    return _helper_naming(messages, warned.broken), _helper_naming(messages, warned.listing)
+
+
+def test_a_long_lived_caller_is_told_of_a_lock_or_listing_again_once_it_changes(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A process that predicts again and again (an API caller, as a watch or serve session)
+    names p/broken's lock and p/tree's listing at its first ``stage_decisions``, not at a
+    second while they are unchanged on disk, and again once each changes."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        warned = _helper_warned_project(runner, root)
+        pipeline = discovery.discover_pipeline(root)
+        assert isinstance(pipeline, compose.Pipeline), "the project defines a pipeline"
+        with caplog.at_level(logging.WARNING, logger="pivot"):
+            first = _helper_named_by_decisions(pipeline, caplog, warned)
+            unchanged = _helper_named_by_decisions(pipeline, caplog, warned)
+            _helper_rewrite(warned.broken, b"params: [still unclosed\n")
+            _helper_rewrite(warned.listing, b"still not a listing\n")
+            changed = _helper_named_by_decisions(pipeline, caplog, warned)
+
+    assert (first, unchanged, changed) == ((1, 1), (0, 0), (1, 1))
+
+
+def test_status_of_a_target_names_no_warning_its_report_walk_finds(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """`pivot status p/broken` walks the target, then the whole pipeline for its orphan and
+    lock-file reports. p/broken's lock does not parse and no run-cache row is at its key, so
+    both walks decide it and read that lock; p/tree's listing and p/alone's lock, outside the
+    target, only the second walk reads. The command names p/broken's lock once, and neither of
+    the others, of stages it does not show."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        warned = _helper_warned_project(runner, root)
+
+        result = runner.invoke(cli.cli, ["status", "--json", "p/broken"])
+
+    assert result.exit_code == 0, result.output
+    stages = json.loads(result.stdout)["stages"]
+    assert [(stage["name"], stage["outcome"]) for stage in stages] == [("p/broken", "run")]
+    lines = result.stderr.splitlines()
+    assert _helper_naming(lines, warned.broken) == 1, result.stderr
+    assert _helper_naming(lines, warned.listing) == 0, result.stderr
+    assert _helper_naming(lines, warned.alone) == 0, result.stderr
+
+
+@pytest.mark.parametrize("fault", helpers.RESTORE_FAULTS)
+def test_status_explain_json_says_a_stage_whose_restore_fails_will_run(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: Callable[[pathlib.Path, pytest.MonkeyPatch], str],
+) -> None:
+    """p/make is decided ``restore`` and its restore fails (``helpers.RESTORE_FAULTS``), so the
+    run fails it, as it fails a stage that cannot run. `status --explain --json` says p/make
+    will run beside its stale status, keeping its outcome and run key, as it says of p/use,
+    which waits on it."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        helpers.edited_producer(runner, root)
+        fault(root, monkeypatch)
+
+        result = runner.invoke(cli.cli, ["status", "--explain", "--json"])
+
+    assert result.exit_code == 0, result.output
+    rows = {row["name"]: row for row in json.loads(result.stdout)["stages"]}
+    assert {
+        name: (rows[name]["outcome"], rows[name]["status"], rows[name]["will_run"])
+        for name in ("p/make", "p/use")
+    } == {"p/make": ("restore", "stale", True), "p/use": ("waits", "stale", True)}, rows
+    assert isinstance(rows["p/make"]["run_key"], str), rows["p/make"]
+
+
+def _helper_status_colour(text: str) -> str:
+    """The escape codes that open the label of the one ``Status:`` line of ``text``."""
+    (codes,) = re.findall(r"Status: ((?:\x1b\[[0-9;]*m)+)", text)
+    return codes
+
+
+@pytest.mark.parametrize("fault", helpers.RESTORE_FAULTS)
+def test_explain_text_colours_a_stage_whose_restore_fails_as_one_that_will_run(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: Callable[[pathlib.Path, pytest.MonkeyPatch], str],
+) -> None:
+    """In colour, the explanation of p/make, whose restore fails (``helpers.RESTORE_FAULTS``),
+    shows its Status label in the colour of a stage that will run, as p/use's, which waits on
+    it, and keeps its RESTORE label."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        helpers.edited_producer(runner, root)
+        fault(root, monkeypatch)
+        pipeline = discovery.discover_pipeline(root)
+        assert pipeline is not None, "the project defines a pipeline"
+        _, walked = status_mod.walk_decisions(
+            pipeline, None, None, None, single_stage=False, force=False
+        )
+
+    texts = dict[str, str]()
+    for stage in ("p/make", "p/use"):
+        stream = io.StringIO()
+        console.Console(stream=stream, color=True).explain_stage(
+            status_mod.shown_explanation(walked, stage, None)
+        )
+        texts[stage] = stream.getvalue()
+    assert "RESTORE" in texts["p/make"], texts["p/make"]
+    assert _helper_status_colour(texts["p/make"]) == _helper_status_colour(texts["p/use"]), texts

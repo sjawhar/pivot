@@ -19,7 +19,7 @@ from pivot.storage import listing, lock, track
 from pivot.types import HashInfo, LockData, PipelineStatus, PipelineStatusInfo, is_dir_hash
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection
+    from collections.abc import Callable
 
     from pivot.remote import protocol
 
@@ -374,34 +374,26 @@ def _create_remote_if_needed(allow_missing: bool) -> protocol.RemoteStorage | No
 
 def _status_from_explanations(
     explanations: list[types.StageExplanation],
-    failed: Collection[str],
+    walked: status_mod.WalkResult,
     *,
     allow_missing: bool = False,
 ) -> list[PipelineStatusInfo]:
     """Convert rich explanations to verification status, retaining changed dep identities. A
-    stage whose step failed (``failed``, ``status.WalkResult.errors``) is stale with its error,
-    whatever outcome it keeps: the run fails it."""
+    stage the run does not take as current (``status.WalkResult.current`` of ``walked``) is
+    stale, one whose step failed with its error, whatever outcome it keeps: the run fails it."""
     statuses = list[PipelineStatusInfo]()
     for explanation in explanations:
         assert "outcome" in explanation, "verify consumes walked stage decisions"
         reason = explanation["reason"]
-        if explanation["stage_name"] in failed:
-            statuses.append(
-                PipelineStatusInfo(
-                    name=explanation["stage_name"],
-                    status=PipelineStatus.STALE,
-                    reason=reason,
-                    upstream_stale=explanation["upstream_stale"],
-                )
-            )
-            continue
-        current = explanation["outcome"] in ("skip", "restore") or (
+        walked_current = walked.current(explanation)
+        resolved_by_row = walked_current and explanation["outcome"] == "run_cache"
+        current = (walked_current and explanation["outcome"] in ("skip", "restore")) or (
             allow_missing
             and explanation["outcome"] == "run"
             and "recovery" in explanation
             and explanation["recovery"] in (types.Recovery.PULL_OUTPUTS, types.Recovery.PULL_READS)
         )
-        if explanation["outcome"] == "run_cache":
+        if resolved_by_row:
             # A row restores the stage and replaces its lock: say what the lock does not match
             reason = skip_mod.lock_change_reason(explanation) or reason
         if reason == "Input dependencies changed" and explanation["dep_changes"]:
@@ -409,7 +401,7 @@ def _status_from_explanations(
                 types.identity_key(change["identity"]) for change in explanation["dep_changes"]
             )
             reason = f"{reason}: {changed}"
-        if explanation["outcome"] == "run_cache":
+        if resolved_by_row:
             reason = f"Lock does not match: {reason}"
         statuses.append(
             PipelineStatusInfo(
@@ -634,9 +626,7 @@ def verify(
     # Rich explanations, so lock-only dependency mismatches identify the producer artifact in
     # verification output
     explanations = status_mod.explanations_shown(pipeline, walked, resolved, None)
-    pipeline_status = _status_from_explanations(
-        explanations, walked.errors.keys(), allow_missing=allow_missing
-    )
+    pipeline_status = _status_from_explanations(explanations, walked, allow_missing=allow_missing)
 
     if not pipeline_status:
         raise click.ClickException("No stages to verify.")

@@ -8,8 +8,10 @@ stage (``expansion.plan_reached``, ``expansion.add_instances``), and status's si
 Each mode runs on a copy of its own of one project (``_helper_project``, made once for the module
 with the modes' fault-free run, ``baseline``): every stage committed, a mapped stage expanded
 over a producer's directory output and its instances committed, a stage reading that output
-whole, one reading a tracked directory and an untracked one, and one whose lock is another
-input's while a local run-cache row holds its current input's outputs. The modes:
+whole, one reading a tracked directory and an untracked one, one whose lock is another input's
+while a local run-cache row holds its current input's outputs, and one whose only record is a
+row on the project's remote, whose objects the local cache lacks. Every mode but commit reads
+that remote's rows (``remote.run_cache``). The modes:
 
 - the run (``_helper_run_mode``): ``start.plan`` with its writes, then each stage of its order
   settled as the engine settles it (``settle.settle_stage``) and completed as the engine
@@ -57,18 +59,23 @@ from typing import TYPE_CHECKING, Annotated, Any, NamedTuple, override
 
 import click.testing
 import pytest
+import yaml
 
 from conftest import restore_owner_access
 from pivot import cli, compose, config, decision_inputs, expansion, loaders, registry
 from pivot import state_dir as state_dir_mod
 from pivot import status as status_mod
+from pivot.cli import helpers as cli_helpers
 from pivot.engine import engine as engine_mod
 from pivot.engine import start
 from pivot.executor import commit, settle
+from pivot.remote import protocol
+from pivot.remote import sync as transfer
 from pivot.storage import cache, lock
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
-from pivot.types import OnError, StageStatus
+from pivot.types import DeferredWrites, OnError, StageStatus
+from tests.cli import test_shared_run_cache as shared
 from tests.engine import test_start_writes_agree as start_faults
 
 if TYPE_CHECKING:
@@ -76,6 +83,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable
 
     from pivot import skip
+    from pivot.remote import run_cache
 
 _INPUT = "data/raw/input.txt"
 _IMAGES = "data/raw/images"
@@ -87,6 +95,8 @@ _PRODUCER = "test/_helper_plan"
 _MAPPED = "test/_helper_cut"
 _WHOLE = "test/_helper_whole"
 _ROW_STAGE = "test/_helper_row"
+_REMOTE_INPUT = "data/raw/remote.txt"
+_REMOTE_STAGE = "test/_helper_remote"
 
 
 @compose.stage
@@ -121,12 +131,17 @@ def _helper_row(raw: str) -> str:
     return raw.upper()
 
 
+@compose.stage
+def _helper_remote(raw: str) -> str:
+    return raw.upper()
+
+
 def _helper_pipeline(root: pathlib.Path) -> compose.Pipeline:
     """The project's pipeline: test/_helper_read reads the tracked file ``_INPUT``,
     test/_helper_tree the tracked directory ``_IMAGES`` and the untracked one ``_FRAMES``,
     test/_helper_plan writes one file for each entry of ``_PLAN`` into its directory output,
-    which test/_helper_cut is mapped over and test/_helper_whole reads whole, and
-    test/_helper_row reads ``_ROW``."""
+    which test/_helper_cut is mapped over and test/_helper_whole reads whole,
+    test/_helper_row reads ``_ROW``, and test/_helper_remote reads ``_REMOTE_INPUT``."""
     with compose.Pipeline("test", root=root) as pipeline:
         _helper_read(pipeline.input(_INPUT, path=_INPUT, t=str))
         _helper_tree(
@@ -137,6 +152,7 @@ def _helper_pipeline(root: pathlib.Path) -> compose.Pipeline:
         _helper_cut(pipeline.map(planned))
         _helper_whole(planned)
         _helper_row(pipeline.input(_ROW, path=_ROW, t=str))
+        _helper_remote(pipeline.input(_REMOTE_INPUT, path=_REMOTE_INPUT, t=str))
     return pipeline
 
 
@@ -162,13 +178,14 @@ def _helper_write_outputs(
             path.write_text(f"{name} {text}")
 
 
-def _helper_project(root: pathlib.Path) -> pathlib.Path:
+def _helper_project(root: pathlib.Path, url: str) -> pathlib.Path:
     """The project the faults are made in: ``_INPUT`` and ``_IMAGES`` tracked with the real
     ``pivot track``, every stage's outputs written and committed (``commit.commit_stages``),
     test/_helper_cut expanded over the keys a and b and its instances committed, then
     test/_helper_row committed again on another input and its first input put back, so its lock
-    is the second input's and the local run-cache row of the first restores it. Each stage is
-    fingerprinted here, so every mode starts the fingerprint step equally warm
+    is the second input's and the local run-cache row of the first restores it, and
+    test/_helper_remote kept only on the remote at ``url`` (``_helper_only_on_the_remote``). Each
+    stage is fingerprinted here, so every mode starts the fingerprint step equally warm
     (``start_faults._helper_project``)."""
     root.mkdir()
     (root / ".pivot").mkdir()
@@ -182,6 +199,7 @@ def _helper_project(root: pathlib.Path) -> pathlib.Path:
     (root / _FRAMES / "two.png").write_text("two")
     (root / _PLAN).write_text("a: 1\nb: 2\n")
     (root / _ROW).write_text("first")
+    (root / _REMOTE_INPUT).write_text("remote")
     root = root.resolve()
     with start_faults._helper_in(root):
         tracked = click.testing.CliRunner().invoke(cli.cli, ["track", _INPUT, _IMAGES])
@@ -205,7 +223,49 @@ def _helper_project(root: pathlib.Path) -> pathlib.Path:
         committed, failed = commit.commit_stages(pipeline, [_ROW_STAGE])
         assert (committed, failed) == ([_ROW_STAGE], []), committed
         (root / _ROW).write_text("first")
+        _helper_only_on_the_remote(root, pipeline, url)
     return root
+
+
+def _helper_only_on_the_remote(root: pathlib.Path, pipeline: compose.Pipeline, url: str) -> None:
+    """Push test/_helper_remote's objects and run-cache row to the remote at ``url``
+    (``transfer.push``, as `pivot push --remote-run-cache` pushes them), then remove its lock,
+    its local row, its output's cache object and its output: only the remote's row restores it,
+    and the run downloads that row's objects first. The project's config names that remote as
+    the one whose rows every command reads (``remote.run_cache``)."""
+    cache_dir = config.get_cache_dir()
+    stage_lock = lock.StageLock(_REMOTE_STAGE, lock.get_stages_dir(root / ".pivot"))
+    locked = stage_lock.read(cache_dir=cache_dir / "files")
+    assert locked is not None, f"{_REMOTE_STAGE} is committed"
+    with state_mod.StateDB(config.get_state_dir()) as db:
+        pushed = transfer.push(
+            cache_dir,
+            config.get_state_dir(),
+            protocol.open_remote(url),
+            db,
+            "origin",
+            [_REMOTE_STAGE],
+            all_stages={name: pipeline.get_stage(name) for name in pipeline.list_stages()},
+            templates={name: pipeline.get_template(name) for name in pipeline.list_templates()},
+            run_cache=True,
+        )
+        assert "rows" in pushed, pushed
+        assert pushed["rows"][_REMOTE_STAGE].outcome == "created", pushed
+        keys = [key for key, _ in db.list_run_cache_rows() if key.startswith(f"{_REMOTE_STAGE}:")]
+        db.apply_deferred_writes(
+            _REMOTE_STAGE,
+            DeferredWrites(run_cache_delete_input_hashes=[key.rpartition(":")[2] for key in keys]),
+        )
+    (output,) = locked["output_hashes"].values()
+    cache.get_cache_path(cache_dir / "files", output["hash"]).unlink()
+    stage_lock.path.unlink()
+    workspace = store_mod.WorkspaceStore(
+        project_root=root, pipeline_name=pipeline.name, input_bindings=pipeline.input_bindings
+    )
+    workspace.resolve_display_path(pipeline.get_stage(_REMOTE_STAGE)["outs"][0]).unlink()
+    (root / ".pivot" / "config.yaml").write_text(
+        yaml.safe_dump({"remotes": {"origin": url}, "remote": {"run_cache": True, "retries": 0}})
+    )
 
 
 # =============================================================================
@@ -392,9 +452,13 @@ def _helper_raised(error: BaseException, recorder: _StepRecorder) -> start_fault
 
 
 def _helper_decided(
-    outcome: object, reason: str, run_key: object, recorder: _StepRecorder
+    outcome: object,
+    reason: str,
+    run_key: object,
+    waits_on: Iterable[str],
+    recorder: _StepRecorder,
 ) -> tuple[object, ...]:
-    return ("decided", outcome, _helper_text(reason, recorder), run_key)
+    return ("decided", outcome, _helper_text(reason, recorder), run_key, tuple(waits_on))
 
 
 def _helper_begin(
@@ -480,17 +544,21 @@ def _helper_expand(
 
 
 def _helper_settle_all(
-    root: pathlib.Path, pipeline: compose.Pipeline, started: start.Start, recorder: _StepRecorder
+    root: pathlib.Path,
+    pipeline: compose.Pipeline,
+    started: start.Start,
+    recorder: _StepRecorder,
+    remote: run_cache.RemoteRef | None,
 ) -> tuple[dict[str, tuple[object, ...]], tuple[str, str] | None]:
     """The run's steps after its start, as the engine takes them
     (``Engine._orchestrate_execution``): each stage of the plan's order settled in the
-    coordinator (``settle.settle_stage``) with the run's shared databases and producers, and
-    completed as the engine completes it (``_helper_complete``), a region; each mapped stage
-    expanded once its producer is cached (``_helper_expand``), its instances settled after it.
-    The settle of a stage that must run sends it to no worker here, so no stage that reads its
-    outputs is reached, nor one that reads a failed stage's: each stage settles that
-    ``--keep-going`` would settle. Each stage and mapped stage reached, by name, and the error
-    that ended the run, if one did."""
+    coordinator (``settle.settle_stage``) with the run's shared databases and producers, reading
+    ``remote``'s rows, and completed as the engine completes it (``_helper_complete``), a region;
+    each mapped stage expanded once its producer is cached (``_helper_expand``), its instances
+    settled after it. The settle of a stage that must run sends it to no worker here, so no stage
+    that reads its outputs is reached, nor one that reads a failed stage's: each stage settles
+    that ``--keep-going`` would settle. Each stage and mapped stage reached, by name, and the
+    error that ended the run, if one did."""
     default_state_dir = config.locate_state_dir()
     cache_dir = root / _CACHE
     spec = store_mod.StoreSpec(
@@ -557,7 +625,7 @@ def _helper_settle_all(
                     name,
                     request,
                     cache_dir,
-                    remote=None,
+                    remote=remote,
                     remote_unreachable=threading.Event(),
                     producers=producers,
                     read_dbs=state_dbs,
@@ -570,7 +638,7 @@ def _helper_settle_all(
                 settled.held.release()
             decision = settled.decision
             ended[name] = _helper_decided(
-                decision.outcome, decision.reason, decision.run_key, recorder
+                decision.outcome, decision.reason, decision.run_key, decision.waits_on, recorder
             )
             if settled.result is None or settled.result["status"] != StageStatus.CACHED:
                 continue
@@ -591,14 +659,22 @@ def _helper_settle_all(
     return ended, None
 
 
-def _helper_run_mode(root: pathlib.Path, recorder: _StepRecorder) -> _Ended:
-    """The run: its start with its writes, then its steps (``_helper_settle_all``)."""
-    pipeline = _helper_pipeline(root)
+def _helper_run_mode(
+    root: pathlib.Path,
+    recorder: _StepRecorder,
+    *,
+    pipeline_at: Callable[[pathlib.Path], compose.Pipeline] = _helper_pipeline,
+) -> _Ended:
+    """The run of the pipeline ``pipeline_at`` gives at ``root``: its start with its writes,
+    then its steps (``_helper_settle_all``), reading the rows of the remote the project's config
+    names (``cli_helpers.remote_run_cache_ref``), where it names one."""
+    pipeline = pipeline_at(root)
+    remote = cli_helpers.remote_run_cache_ref(None)
     with state_dir_mod.entry_invocation(pipeline.resolved_state_dirs):
         outcome, started, error = _helper_begin(root, pipeline, recorder, writes=True)
         if started is None:
             return _Ended(outcome, {}, None, error)
-        stages, raised = _helper_settle_all(root, pipeline, started, recorder)
+        stages, raised = _helper_settle_all(root, pipeline, started, recorder, remote)
     return _Ended(outcome, stages, raised)
 
 
@@ -611,6 +687,7 @@ def _helper_walked(
             explanation["outcome"] if "outcome" in explanation else None,
             explanation["reason"],
             explanation["run_key"] if "run_key" in explanation else None,
+            explanation["waits_on"] if "waits_on" in explanation else (),
             recorder,
         )
         for name, explanation in walked.explanations.items()
@@ -623,17 +700,24 @@ def _helper_walked(
     return stages
 
 
-def _helper_dry_mode(root: pathlib.Path, recorder: _StepRecorder) -> _Ended:
-    """``pivot repro --dry-run``: the start without writes, the walk of its plan, which writes
-    nothing (``status.walk_plan``), and the check of the orphans the run would remove
+def _helper_dry_mode(
+    root: pathlib.Path,
+    recorder: _StepRecorder,
+    *,
+    pipeline_at: Callable[[pathlib.Path], compose.Pipeline] = _helper_pipeline,
+) -> _Ended:
+    """``pivot repro --dry-run`` of the pipeline ``pipeline_at`` gives at ``root``: the start
+    without writes, the walk of its plan, which writes nothing (``status.walk_plan``), reading
+    the rows of the remote the run reads, and the check of the orphans the run would remove
     (``status.orphaned_instances``, as ``cli.status.explained`` asks it)."""
-    pipeline = _helper_pipeline(root)
+    pipeline = pipeline_at(root)
+    remote = cli_helpers.remote_run_cache_ref(None)
     with state_dir_mod.entry_invocation(pipeline.resolved_state_dirs):
         outcome, started, error = _helper_begin(root, pipeline, recorder, writes=False)
         if started is None:
             return _Ended(outcome, {}, None, error)
         try:
-            walked = status_mod.walk_plan(pipeline, started, None, force=False, writes=False)
+            walked = status_mod.walk_plan(pipeline, started, remote, force=False, writes=False)
             stages = _helper_walked(walked, recorder)
             status_mod.orphaned_instances(pipeline, walked.mapped, started.execution_order)
         except Exception as raised:  # noqa: BLE001 - an error that ends it is compared whole
@@ -641,16 +725,22 @@ def _helper_dry_mode(root: pathlib.Path, recorder: _StepRecorder) -> _Ended:
     return _Ended(outcome, stages, None)
 
 
-def _helper_status_mode(root: pathlib.Path, recorder: _StepRecorder) -> _Ended:
-    """``pivot.api.stage_decisions``: the walk of status's silent start
-    (``status.stage_decisions``), each row by name as ``_helper_settle_all`` names it, a mapped
-    stage it expanded by its instances' rows."""
-    pipeline = _helper_pipeline(root)
+def _helper_status_mode(
+    root: pathlib.Path,
+    recorder: _StepRecorder,
+    *,
+    pipeline_at: Callable[[pathlib.Path], compose.Pipeline] = _helper_pipeline,
+) -> _Ended:
+    """``pivot.api.stage_decisions`` of the pipeline ``pipeline_at`` gives at ``root``: the walk
+    of status's silent start (``status.stage_decisions``), reading the rows of the remote the
+    project's config names, each row by name as ``_helper_settle_all`` names it, a mapped stage
+    it expanded by its instances' rows."""
+    pipeline = pipeline_at(root)
     templates = pipeline.list_templates()
     recorder.stepping = True
     try:
         rows = status_mod.stage_decisions(
-            pipeline, None, single_stage=False, force=False, remote_run_cache=False
+            pipeline, None, single_stage=False, force=False, remote_run_cache=None
         )
     except Exception as error:  # noqa: BLE001 - its refusal is compared whole
         return _Ended(_helper_raised(error, recorder), {}, None, error)
@@ -661,7 +751,7 @@ def _helper_status_mode(root: pathlib.Path, recorder: _StepRecorder) -> _Ended:
             stages[row["stage"]] = (kind, _helper_text(row["reason"], recorder))
         else:
             stages[row["stage"]] = _helper_decided(
-                row["outcome"], row["reason"], row["run_key"], recorder
+                row["outcome"], row["reason"], row["run_key"], row["waits_on"], recorder
             )
     for name in templates:
         if name not in stages:
@@ -772,17 +862,22 @@ def _helper_mode(
 def _helper_sources(pipeline: compose.Pipeline) -> set[str]:
     """The stages that read no stage's output: ``pivot commit`` hashes the same disk for them
     that the run's settle reads, where a stage that reads a producer's outputs takes its
-    producer's decided result in the run and the disk in a commit."""
+    producer's decided result in the run and the disk in a commit. But test/_helper_remote,
+    whose outputs the run restores from the remote's row, which a commit never reads."""
     stages = pipeline.list_stages()
-    return {name for name in stages if not _helper_producers(pipeline.get_stage(name), stages)}
+    return {
+        name
+        for name in stages
+        if name != _REMOTE_STAGE and not _helper_producers(pipeline.get_stage(name), stages)
+    }
 
 
 def _helper_as_committed(decided: tuple[object, ...]) -> tuple[object, ...]:
     """What ``pivot commit``'s step gives a stage the run's settle decided as ``decided``."""
     match decided:
-        case ("decided", "cannot_run", reason, _):
+        case ("decided", "cannot_run", reason, _, _):
             return ("refused", reason)
-        case ("decided", "skip" | "restore", _, _):
+        case ("decided", "skip" | "restore", _, _, _):
             return ("left",)
         case _:
             return ("recorded",)
@@ -895,23 +990,26 @@ def _helper_cases(project: pathlib.Path, fault_free: _Compared, fault: str) -> l
 
 def _helper_fault_free(project: pathlib.Path, scratch: pathlib.Path) -> _Compared:
     """The modes without a fault: they agree, every stage the run reaches is cached, the mapped
-    stage expands over the keys a and b, and test/_helper_row is restored from its row."""
+    stage expands over the keys a and b, test/_helper_row is restored from its local row and
+    test/_helper_remote from the remote's row."""
     compared = _helper_compare(project, scratch)
     assert compared.departures == [], "\n".join(compared.departures)
     stages = compared.run.ended.stages
     assert stages[_MAPPED] == ("expanded", (f"{_MAPPED}@a", f"{_MAPPED}@b")), stages
     outcomes = {name: ended[1] for name, ended in stages.items() if ended[0] == "decided"}
-    assert outcomes.pop(_ROW_STAGE) == "run_cache", stages
+    assert (outcomes.pop(_ROW_STAGE), outcomes.pop(_REMOTE_STAGE)) == ("run_cache",) * 2, stages
     assert set(outcomes.values()) == {"skip"}, stages
     assert {_WHOLE, f"{_MAPPED}@a", f"{_MAPPED}@b"} <= outcomes.keys(), stages
     return compared
 
 
 class _Baseline(NamedTuple):
-    """The project the faults are made in, and the modes without a fault on copies of it."""
+    """The project the faults are made in, the modes without a fault on copies of it, and the
+    remote that holds test/_helper_remote's row."""
 
     project: pathlib.Path
     fault_free: _Compared
+    remote: shared._Remote
 
 
 @pytest.fixture(scope="module")
@@ -925,17 +1023,25 @@ def baseline_store(
 
 
 @pytest.fixture
-def baseline(baseline_store: tuple[pathlib.Path, list[_Baseline]]) -> _Baseline:
+def baseline(
+    baseline_store: tuple[pathlib.Path, list[_Baseline]],
+    moto_services: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> _Baseline:
     """``_helper_project`` and the modes without a fault (``_helper_fault_free``), made once for
-    the module, by the first test that asks for them; each test makes its faults on copies of the
-    project in a directory of its own. A test's own fixtures make it, not a module-scoped one:
-    conftest records this module's rewritten source for each test
-    (``_record_assertion_rewritten_test_source``), and before that record pivot trusts none of
-    the stages defined here, so it would reuse none."""
+    the module, by the first test that asks for them, with its remote a fresh bucket on the
+    in-process moto server, which this process's environment reaches for the test; each test
+    makes its faults on copies of the project in a directory of its own. A test's own fixtures
+    make it, not a module-scoped one: conftest records this module's rewritten source for each
+    test (``_record_assertion_rewritten_test_source``), and before that record pivot trusts none
+    of the stages defined here, so it would reuse none."""
     root, made = baseline_store
+    remote = made[0].remote if made else shared._s3_bucket(moto_services["s3"]).remote
+    for name, value in remote.env.items():
+        monkeypatch.setenv(name, value)
     if not made:
-        project = _helper_project(root / "project")
-        made.append(_Baseline(project, _helper_fault_free(project, root)))
+        project = _helper_project(root / "project", remote.url)
+        made.append(_Baseline(project, _helper_fault_free(project, root), remote))
     return made[0]
 
 
@@ -978,7 +1084,7 @@ def test_a_fault_only_the_write_tells_is_the_runs_own_in_its_steps(
     restore's output, the lock a row restore writes, the completion's database): each is the
     run's own failure, recorded in ``own``, and the dry run and status, which make no such
     write, end as they end without it."""
-    project, fault_free = baseline
+    project, fault_free = baseline.project, baseline.fault_free
     own = dict[tuple[str, str], _Ended]()
     for relative in sorted(fault_free.run.recorder.step_writes):
         for number in sorted(start_faults._WRITE_ONLY):
@@ -1073,59 +1179,6 @@ def _helper_mounted_made(where: pathlib.Path) -> tuple[str, ...]:
     return (str(_helper_made(where).parent.relative_to(where)),)
 
 
-def _helper_make_use_run(root: pathlib.Path, recorder: _StepRecorder) -> _Ended:
-    """The run of ``_helper_make_use_pipeline``, as ``_helper_run_mode``'s."""
-    pipeline = _helper_make_use_pipeline(root)
-    with state_dir_mod.entry_invocation(pipeline.resolved_state_dirs):
-        outcome, started, error = _helper_begin(root, pipeline, recorder, writes=True)
-        if started is None:
-            return _Ended(outcome, {}, None, error)
-        stages, raised = _helper_settle_all(root, pipeline, started, recorder)
-    return _Ended(outcome, stages, raised)
-
-
-def _helper_make_use_dry(root: pathlib.Path, recorder: _StepRecorder) -> _Ended:
-    """The dry run of ``_helper_make_use_pipeline``, as ``_helper_dry_mode``'s, each stage
-    with the producers it waits on."""
-    pipeline = _helper_make_use_pipeline(root)
-    with state_dir_mod.entry_invocation(pipeline.resolved_state_dirs):
-        outcome, started, error = _helper_begin(root, pipeline, recorder, writes=False)
-        if started is None:
-            return _Ended(outcome, {}, None, error)
-        walked = status_mod.walk_plan(pipeline, started, None, force=False, writes=False)
-    stages = {
-        name: (
-            *_helper_decided(
-                explanation["outcome"] if "outcome" in explanation else None,
-                explanation["reason"],
-                explanation["run_key"] if "run_key" in explanation else None,
-                recorder,
-            ),
-            tuple(explanation["waits_on"] if "waits_on" in explanation else ()),
-        )
-        for name, explanation in walked.explanations.items()
-    }
-    return _Ended(outcome, stages, None)
-
-
-def _helper_make_use_status(root: pathlib.Path, recorder: _StepRecorder) -> _Ended:
-    """``status.stage_decisions`` of ``_helper_make_use_pipeline``, as ``_helper_status_mode``'s,
-    each stage with the producers it waits on."""
-    pipeline = _helper_make_use_pipeline(root)
-    recorder.stepping = True
-    rows = status_mod.stage_decisions(
-        pipeline, None, single_stage=False, force=False, remote_run_cache=False
-    )
-    stages = {
-        row["stage"]: (
-            *_helper_decided(row["outcome"], row["reason"], row["run_key"], recorder),
-            tuple(row["waits_on"]),
-        )
-        for row in rows
-    }
-    return _Ended(start_faults._Outcome("decided", ()), stages, None)
-
-
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
 @pytest.mark.parametrize(
     ("fault", "number"),
@@ -1144,24 +1197,42 @@ def test_a_producer_whose_restore_fails_after_its_decision_ends_alike_with_its_c
     blocked. The dry run, which writes nothing, and status end test/_helper_make alike, with the
     same error, and name test/_helper_use waiting on it, with no run key."""
     project = _helper_make_use_project(tmp_path / "project")
+    made = _helper_make_use_pipeline
 
-    run = _helper_mode(project, tmp_path / "run", _helper_make_use_run, fault=fault)
-    dry = _helper_mode(project, tmp_path / "dry", _helper_make_use_dry, fault=fault)
-    status = _helper_mode(project, tmp_path / "status", _helper_make_use_status, fault=fault)
+    run = _helper_mode(
+        project,
+        tmp_path / "run",
+        functools.partial(_helper_run_mode, pipeline_at=made),
+        fault=fault,
+    )
+    dry = _helper_mode(
+        project,
+        tmp_path / "dry",
+        functools.partial(_helper_dry_mode, pipeline_at=made),
+        fault=fault,
+    )
+    status = _helper_mode(
+        project,
+        tmp_path / "status",
+        functools.partial(_helper_status_mode, pipeline_at=made),
+        fault=fault,
+    )
 
     ran = run.ended.stages
     assert run.ended.raised is None, run.ended
     assert list(ran) == [_MAKE], ran
-    kind, outcome, _, run_key = ran[_MAKE]
-    assert (kind, outcome) == ("decided", "restore"), ran
+    kind, outcome, _, run_key, waits_on = ran[_MAKE]
+    assert (kind, outcome, waits_on) == ("decided", "restore", ()), ran
     assert isinstance(run_key, str), ran
     (failed,) = run.recorder.failures.items()
     assert failed[0] == _MAKE, run.recorder.failures
     assert isinstance(failed[1], OSError) and failed[1].errno == number, failed
     assert not dry.recorder.writes, dry.recorder.writes
+    assert (dry.ended.start, dry.ended.raised) == (run.ended.start, None), dry.ended
+    assert status.ended.start == start_faults._Outcome("decided", ()), status.ended
     for predicted in (dry, status):
         stages = predicted.ended.stages
-        assert stages[_MAKE] == (*ran[_MAKE], ()), stages
+        assert stages[_MAKE] == ran[_MAKE], stages
         assert (stages[_USE][1], stages[_USE][3], stages[_USE][4]) == ("waits", None, (_MAKE,))
 
 
@@ -1200,7 +1271,7 @@ def _helper_silent_departures(run: _Ran, status: _Ran) -> list[str]:
     error = run.ended.error
     if error is not None:
         reason = _helper_text(decision_inputs.failed_reason(error), run.recorder)
-        named = ("decided", "cannot_run", reason, None)
+        named = ("decided", "cannot_run", reason, None, ())
         if named in status.ended.stages.values():
             return []
     return [f"run {run.ended.start}, status {status.ended.start} {status.ended.stages}"]
