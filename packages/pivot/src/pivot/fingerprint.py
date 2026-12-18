@@ -2421,7 +2421,6 @@ def _shared_key_message(entry: str, holders: list[_Held], reached: list[_Node]) 
 
 
 def _quoted(keys: list[str]) -> str:
-    """`keys`, each quoted, the last after "and"."""
     quoted = [f"'{key}'" for key in keys]
     return quoted[0] if len(quoted) == 1 else f"{', '.join(quoted[:-1])} and {quoted[-1]}"
 
@@ -2430,8 +2429,7 @@ def _shared_key_fix(
     holders: list[_Held], names: set[str], reached: list[_Node]
 ) -> tuple[_SharedKeyAdvice, str]:
     """The fix for `holders`, whose writes are built from keys that hold `names`, and the note
-    that explains it (`_shared_key_message`). The first rule that holds decides: keys of
-    different names, the owners, a wrapper, then the objects' own definitions."""
+    that explains it (`_shared_key_message`)."""
     if len(names) > 1:
         # Writes built from keys of different names meet only in the entry's text.
         return _SharedKeyAdvice.RENAME, ""
@@ -2439,8 +2437,9 @@ def _shared_key_fix(
     if owners:
         advice = _definitions_advice(owners)
         return advice, display.compose(
-            "They belong to {count} objects under the key {key}, {where}.\n",
+            "They belong to {count} objects under the {noun} {key}, {where}.\n",
             count=len(owners),
+            noun="key" if len(owner_keys) == 1 else "keys",
             key=_quoted(owner_keys),
             where=_owners_text(owners, advice),
         )
@@ -2512,8 +2511,7 @@ def _definitions_advice(objects: list[Any]) -> _SharedKeyAdvice:
 
 
 def _owners_text(owners: list[Any], advice: _SharedKeyAdvice) -> str:
-    """Where `owners` are defined, for a refusal whose fix `advice` they decide: classes with no
-    source line, the one definition they all claim, or each."""
+    """Where `owners` are defined, for a refusal whose fix `advice` they decide."""
     if advice is _SharedKeyAdvice.CLASS_STATEMENT:
         return "which have no source line"
     if advice is _SharedKeyAdvice.OWN_DEFINITION:
@@ -2534,11 +2532,12 @@ def _wraps_through_a_cell(holders: list[_Held]) -> bool:
         for steps, child in held.node.children:
             if len(steps) != 1 or not steps[0].startswith("c:"):
                 continue
-            if _holder_of(child.obj) is not held.holder and id(_holder_of(child.obj)) in wrapped:
-                return True
-            if type(child.obj) is _LRU_CACHE_TYPE and any(
-                inner == ("wr",) and id(_holder_of(below.obj)) in wrapped
-                for inner, below in child.children
+            targets = [child]
+            if type(child.obj) is _LRU_CACHE_TYPE:
+                targets += [below for inner, below in child.children if inner == ("wr",)]
+            if any(
+                _holder_of(target.obj) is not held.holder and id(_holder_of(target.obj)) in wrapped
+                for target in targets
             ):
                 return True
     return False

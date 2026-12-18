@@ -1625,8 +1625,8 @@ def test_a_function_and_a_module_from_one_file_under_one_name_are_renamed(
 
 class _Case(typing.NamedTuple):
     """A refused fixture of the refusal's case table and what its error says: the keys its header
-    names, each object's definition, the opening words of its note (None for no note) and its
-    fix; `files` are written into the project first."""
+    names, each object's definition, its note line (None for no note) and its fix; `files` are
+    written into the project first."""
 
     source: str
     keys: tuple[str, ...]
@@ -1637,7 +1637,6 @@ class _Case(typing.NamedTuple):
 
 
 _OWNERS = "They belong to "
-_TWO_CLAIM_ONE = "The 2 objects claim one definition, "
 
 
 def _refused_case(
@@ -1646,7 +1645,7 @@ def _refused_case(
     return _Case(_REFUSED[case][0], keys, definitions, note, fix)
 
 
-_CASES = {
+_TABLE_CASES = {
     "row1-defined-twice": _refused_case(
         "row1-defined-twice",
         ("func:pipeline._helper",),
@@ -1658,7 +1657,7 @@ _CASES = {
         "row10-factory-class-methods",
         ("func:pipeline._make.<locals>.C.method",),
         ("pipeline.py:5", "pipeline.py:5", "pipeline.py:5"),
-        _OWNERS,
+        "They belong to 3 objects under the key 'class:pipeline._make.<locals>.C', which all claim one definition, pipeline.py:4.",
         _OWN_DEFINITION,
     ),
     "row11-class-defined-twice": _refused_case(
@@ -1686,14 +1685,14 @@ _CASES = {
         "row16-factory-dataclass",
         ("class:pipeline._make.<locals>.D",),
         ("pipeline.py:6", "pipeline.py:6"),
-        _TWO_CLAIM_ONE,
+        "The 2 objects claim one definition, pipeline.py:6.",
         _OWN_DEFINITION,
     ),
     "row17-bound-methods-of-a-class-defined-twice": _refused_case(
         "row17-bound-methods-of-a-class-defined-twice",
         ("func:pipeline.Config.build",),
         ("pipeline.py:4", "pipeline.py:11"),
-        _OWNERS,
+        "They belong to 2 objects under the key 'class:pipeline.Config', defined at pipeline.py:3, pipeline.py:10.",
         _RENAME,
     ),
     "row17-bound-methods-of-a-function-defined-twice": _refused_case(
@@ -1707,7 +1706,7 @@ _CASES = {
         "row25-closures-held-by-a-class-defined-twice",
         ("func:pipeline.Config.OP",),
         ("pipeline.py:4", "pipeline.py:4"),
-        _OWNERS,
+        "They belong to 2 objects under the key 'class:pipeline.Config', defined at pipeline.py:9, pipeline.py:14.",
         _RENAME,
     ),
     "row26-wrapper-without-wraps": _refused_case(
@@ -1735,14 +1734,14 @@ _CASES = {
         "row27-closures-held-by-a-function-defined-twice",
         ("func:pipeline._helper.fn",),
         ("pipeline.py:4", "pipeline.py:4"),
-        _OWNERS,
+        "They belong to 2 objects under the key 'func:pipeline._helper', defined at pipeline.py:9, pipeline.py:14.",
         _RENAME,
     ),
     "row27-closures-held-by-bound-methods-of-a-function-defined-twice": _refused_case(
         "row27-closures-held-by-bound-methods-of-a-function-defined-twice",
         ("func:pipeline._helper.fn",),
         ("pipeline.py:4", "pipeline.py:4"),
-        _OWNERS,
+        "They belong to 2 objects under the key 'func:pipeline._helper', defined at pipeline.py:11, pipeline.py:16.",
         _RENAME,
     ),
     "row28-classes-made-without-a-class-statement": _refused_case(
@@ -1770,14 +1769,14 @@ _CASES = {
         "closures-of-factory-classes-beside-a-bound-method",
         ("func:pipeline._make.<locals>.C.OP",),
         ("pipeline.py:4", "pipeline.py:4"),
-        _OWNERS,
+        "They belong to 2 objects under the key 'class:pipeline._make.<locals>.C', which all claim one definition, pipeline.py:12.",
         _OWN_DEFINITION,
     ),
     "closures-of-factory-classes-under-bound-methods": _refused_case(
         "closures-of-factory-classes-under-bound-methods",
         ("func:pipeline._make.<locals>.C.OP",),
         ("pipeline.py:6", "pipeline.py:6"),
-        _OWNERS,
+        "They belong to 2 objects under the key 'class:pipeline._make.<locals>.C', which all claim one definition, pipeline.py:12.",
         _OWN_DEFINITION,
     ),
     "a-function-holding-a-module-of-its-own-name": _refused_case(
@@ -1798,21 +1797,21 @@ _CASES = {
         "a-closure-and-a-class-of-classes-defined-twice",
         ("class:pipeline.Config.OP", "func:pipeline.Config.OP"),
         ("pipeline.py:4", "pipeline.py:15"),
-        _OWNERS,
+        "They belong to 2 objects under the key 'class:pipeline.Config', defined at pipeline.py:9, pipeline.py:14.",
         _RENAME,
     ),
     "row23-closures-under-classes-made-by-type": _refused_case(
         "row23-closures-under-classes-made-by-type",
         ("func:pipeline.Cfg.OP",),
         ("pipeline.py:4", "pipeline.py:4"),
-        _OWNERS,
+        "They belong to 2 objects under the key 'class:pipeline.Cfg', which have no source line.",
         _CLASS_STATEMENT,
     ),
     "row24-lru-cache-wrappers-of-one-function": _refused_case(
         "row24-lru-cache-wrappers-of-one-function",
         ("func:pipeline.g",),
         ("pipeline.py:5", "pipeline.py:5"),
-        _TWO_CLAIM_ONE,
+        "The 2 objects claim one definition, pipeline.py:5.",
         _OWN_DEFINITION,
     ),
     "two-modules-with-files": _Case(
@@ -1847,6 +1846,101 @@ _CASES = {
         ("pipeline.py:3", "pipeline.py:8"),
         None,
         _RENAME,
+    ),
+    "one-file-loaded-as-two-modules": _Case(
+        _helper_source(
+            'str(A.LR) + ":" + str(B.LR)',
+            _LOAD_AS_CONFIG,
+            'A = _load("cfg_f.py")\nB = _load("cfg_f.py")\nB.LR = 2',
+        ),
+        ("module:config",),
+        ("cfg_f.py:1", "cfg_f.py:1"),
+        None,
+        _RENAME,
+        (("cfg_f.py", "LR = 1\n"),),
+    ),
+    "keys-of-different-names": _Case(
+        _helper_source(
+            'str(_FIRST.func(4.0)) + ":" + str(P(4.0))',
+            """
+            import functools
+            import math
+
+            class P:
+                func = math.sqrt
+
+            _FIRST = P
+            P = functools.partial(math.floor)
+            """,
+        ),
+        ("class:pipeline.P", "module:pipeline"),
+        ("pipeline.py:6", "pipeline.py:13"),
+        None,
+        _RENAME,
+    ),
+    "a-closure-that-memoizes-itself-defined-twice": _Case(
+        _helper_source(
+            'str(_FIRST()) + ":" + str(c())',
+            """
+            import functools
+
+            def c(x=1):
+                return x
+
+            _FIRST = c
+
+            def make():
+                def solve(x=2):
+                    return x if x <= 2 else memo(x - 1)
+
+                memo = functools.lru_cache(maxsize=None)(solve)
+                return solve
+
+            c = make()
+            """,
+        ),
+        ("func:pipeline.c",),
+        ("pipeline.py:5", "pipeline.py:11"),
+        None,
+        _RENAME,
+    ),
+    "owners-under-two-keys": _Case(
+        _helper_source(
+            'str(_FIRST.OP()) + ":" + str(Config())',
+            _FACTORY_CLOSURE,
+            """
+            class Config:
+                OP = make(1)
+
+            _FIRST = Config
+
+            def Config(OP=make(2)):
+                return OP()
+            """,
+        ),
+        ("func:pipeline.Config.OP",),
+        ("pipeline.py:4", "pipeline.py:4"),
+        "They belong to 2 objects under the keys 'class:pipeline.Config' and "
+        + "'func:pipeline.Config', defined at pipeline.py:9, pipeline.py:14.",
+        _RENAME,
+    ),
+}
+
+
+def _renamed(case: _Case, names: dict[str, str]) -> _Case:
+    """`case` with its globals renamed by `names`, so that the walk reaches its objects in
+    another order."""
+    pattern = r"\b(" + "|".join(re.escape(name) for name in names) + r")\b"
+    return case._replace(source=re.sub(pattern, lambda found: names[found[1]], case.source))
+
+
+_CASES = _TABLE_CASES | {
+    "row10-factory-class-methods-reached-in-another-order": _renamed(
+        _TABLE_CASES["row10-factory-class-methods"], {"A": "Z", "B": "Y"}
+    ),
+    "a-closure-and-a-class-of-classes-defined-twice-reached-in-another-order": _renamed(
+        _TABLE_CASES["a-closure-and-a-class-of-classes-defined-twice"],
+        {"_FIRST": "Z_FIRST", "_SECOND_OP": "A_SECOND"},
     ),
 }
 
@@ -1891,10 +1985,7 @@ def test_each_case_of_the_refusal_names_its_keys_definitions_and_fix(
     keys, definitions, note, fix = _helper_refusal_parts(str(raised.value))
     assert keys == case.keys, raised.value
     assert definitions == sorted(case.definitions), raised.value
-    if case.note is None:
-        assert note is None, raised.value
-    else:
-        assert note is not None and note.startswith(case.note), raised.value
+    assert note == case.note, raised.value
     assert fix == case.fix, raised.value
 
 

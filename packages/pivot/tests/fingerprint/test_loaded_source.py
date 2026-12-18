@@ -684,30 +684,27 @@ def test_a_function_with_other_container_defaults_keeps_an_unchanged_preloaded_f
     assert other_manifest != original_manifest
 
 
-@pytest.mark.parametrize(
-    ("text", "other_text", "entry"),
-    [
-        pytest.param(
-            "def value(x=1):\n    return x\n",
-            "def value(x=2):\n    return x\n",
-            "x",
-            id="scalar-defaults",
-        ),
-        pytest.param(
-            'def value(keys=["a"]):\n    return keys\n',
-            'def value(keys=["b"]):\n    return keys\n',
-            "keys",
-            id="literal-beside-recorded",
-        ),
-    ],
-)
-def test_a_stage_reaching_a_preloaded_files_function_and_other_text_with_another_default_is_refused(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, text: str, other_text: str, entry: str
-) -> None:
-    """The file's own function and one compiled from other text under its file name and first
-    line take one manifest key and claim one definition. A stage that reaches both, whose
-    defaults differ, is refused, as any two objects under one key whose values differ are; the
-    error names the one place both claim and gives the fix for objects of one definition."""
+_OTHER_TEXT_DEFAULTS = [
+    pytest.param(
+        "def value(x=1):\n    return x\n",
+        "def value(x=2):\n    return x\n",
+        "x",
+        id="scalar-defaults",
+    ),
+    pytest.param(
+        'def value(keys=["a"]):\n    return keys\n',
+        'def value(keys=["b"]):\n    return keys\n',
+        "keys",
+        id="literal-beside-recorded",
+    ),
+]
+
+
+def _stage_reaching_both_texts(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, text: str, other_text: str
+) -> tuple[types.ModuleType, Callable[[], object]]:
+    """The module of a preloaded file whose namespace also holds `value` compiled from
+    `other_text`, and a stage that reaches the file's `value` and the other one."""
     module, original, other, _ = _record_preloaded_file_beside_other_text(
         tmp_path / "preloaded.py", monkeypatch, text, other_text, "value"
     )
@@ -717,6 +714,18 @@ def test_a_stage_reaching_a_preloaded_files_function_and_other_text_with_another
         monkeypatch,
         b"from reload_bridge import FILES, OTHER\n\n\ndef stage():\n    return FILES(), OTHER()\n",
     )
+    return module, stage
+
+
+@pytest.mark.parametrize(("text", "other_text", "entry"), _OTHER_TEXT_DEFAULTS)
+def test_a_stage_reaching_a_preloaded_files_function_and_other_text_with_another_default_is_refused(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, text: str, other_text: str, entry: str
+) -> None:
+    """The file's own function and one compiled from other text under its file name and first
+    line take one manifest key and claim one definition. A stage that reaches both, whose
+    defaults differ, is refused, as any two objects under one key whose values differ are; the
+    error names the one place both claim and gives the fix for objects of one definition."""
+    module, stage = _stage_reaching_both_texts(tmp_path, monkeypatch, text, other_text)
     name = f"{module.__name__}.value"
     place = f"{tmp_path / 'preloaded.py'}:1"
     default = f"the default of parameter '{entry}'"
@@ -739,6 +748,27 @@ def test_a_stage_reaching_a_preloaded_files_function_and_other_text_with_another
         + "so an output made with the old values could come back.\n"
         + "To suppress: set core.unsafe_fingerprinting=true or PIVOT_UNSAFE_FINGERPRINTING=1"
     )
+
+
+@pytest.mark.parametrize(("text", "other_text", "entry"), _OTHER_TEXT_DEFAULTS)
+def test_a_stage_reaching_a_preloaded_files_function_and_other_text_warns_under_unsafe_fingerprinting(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    text: str,
+    other_text: str,
+    entry: str,
+) -> None:
+    """Under `core.unsafe_fingerprinting` the same stage is fingerprinted and its refusal is a
+    warning: building the error raises nothing of its own."""
+    module, stage = _stage_reaching_both_texts(tmp_path, monkeypatch, text, other_text)
+    monkeypatch.setenv("PIVOT_UNSAFE_FINGERPRINTING", "1")
+
+    with caplog.at_level(logging.WARNING):
+        source_races.fingerprint_stage(stage)
+
+    refusal = f"differ in entry 'default:{module.__name__}.value.{entry}'"
+    assert any(refusal in record.getMessage() for record in caplog.records), caplog.text
 
 
 @pytest.mark.parametrize(
