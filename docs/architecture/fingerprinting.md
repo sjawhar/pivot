@@ -1441,41 +1441,42 @@ The fingerprint manifest uses prefixed keys to distinguish different types of tr
 ## Objects That Share a Manifest Key
 
 A node's key names its object by module and qualified name, or by the binding a stage reaches it
-through, so distinct objects can take one key: a name defined twice in one module, the classes
-one factory makes and their methods, classes made without a class statement, the functions that
-objects under one key hold, a wrapper made without `functools.wraps` that shares its function's
-key, and a function compiled from other text under a preloaded module's file name beside the
-file's own. A manifest keeps one value per entry, so a stage whose objects under one key hold
-different values is refused, a rule of [Design Decisions](../design/decisions.md).
+through, so distinct objects can take one key: a name defined twice in one module, the classes one
+factory makes and their methods, classes made without a class statement, the functions that objects
+under one key hold, a wrapper made without `functools.wraps` that shares its function's key, a
+function compiled from other text under a preloaded module's file name beside the file's own, and
+two modules loaded from two files under one name. A manifest keeps one value per entry, so a stage
+whose objects under one key hold different values is refused, a rule of [Design
+Decisions](../design/decisions.md).
 
 Each value entry is written through `_write_value`, which records an observation beside it: the
-object that holds the value (the node's object, or the class whose attribute a function reads,
-`_value_holder`), the walk path of the write, and the text written. An item an object holds but
-writes no entry for goes through `_write_absence` as an `_Absence`: a default equal to the
-literal its `def` writes, which carries that literal; a default of artifact handles, whose paths
-the registry records; and a `logging.Logger`. Objects meet under one key in two places: inside
-one node, where a key comes from the caller's binding (`const:`, `ext:`, `partial:`) and a
-function reads one attribute of two classes, and at the join, where `_project` unions the nodes
-it reaches. `_project` gathers the observations of every reached node by key and compares those
-of distinct objects (`_same_observation`): written texts by equality, absences by kind, and the
-literals of two literal absences as `equals_literal` compares them, so `{1, 9}` equals `{9, 1}`
-and `(1,)` differs from `(True,)`. A written value never equals an absence. The walk reaches
-only the final definition of an `@overload` function, so its stubs never meet it. The check
-reads only what the walk records and traverses no value.
+object that holds the value (the node's object, or the class or the module whose attribute a
+function reads, `_value_holder`; a bound method's writes are its function's), the walk path of the
+write, and the text written. An item an object holds but writes no entry for goes through
+`_write_absence` as an `_Absence`: a default equal to the literal its `def` writes, which carries
+that literal; a default of artifact handles, whose paths the registry records; and a
+`logging.Logger`. Objects meet under one key in two places: inside one node, where a key comes from
+the caller's binding (`const:`, `ext:`, `partial:`) and a function reads one attribute of two
+classes or two modules, and at the join, where `_project` unions the nodes it reaches. `_project`
+gathers the observations of every reached node by key and compares those of distinct objects
+(`_same_observation`): written texts by equality, absences by kind, and the literals of two literal
+absences as `equals_literal` compares them, so `{1, 9}` equals `{9, 1}` and `(1,)` differs from
+`(True,)`. A written value never equals an absence. The walk reaches only the final definition of an
+`@overload` function, so its stubs never meet it. The check reads only what the walk records and
+traverses no value.
 
 A difference is a downgradable refusal (`_shared_key_message`), reported with the stage's other
-refusals. It names the key, the entry and each object, sorted by file and line, with its
-definition (file and first line; a class made without a class statement has none, and a wrapper
-with no code of its own, such as an `lru_cache` wrapper, takes its function's) and the path the
-stage reached it through. Its fix follows what made the objects share the key: where their key
-lies under the key of a class or a function that distinct objects share, as for closures that a
-class defined twice holds, those owners are named and decide; a wrapper that reaches its
-function through a closure cell takes `functools.wraps`; two definitions take a rename; objects
+refusals. It names the key, the entry and each object, sorted by file and line, with its definition
+(file and first line; a module is named by its file, a class made without a class statement has
+none, and a wrapper with no code of its own, such as an `lru_cache` wrapper, takes its function's)
+and the path the stage reached it through. Its fix follows what made the objects share the key:
+where their key lies under the key of a class or a function that distinct objects share, as for
+closures that a class defined twice holds, those owners are named and decide; a wrapper that reaches
+its function through a closure cell takes `functools.wraps`; two definitions take a rename; objects
 of one definition take a definition of their own; classes made without a class statement take a
-class statement each. Under `core.unsafe_fingerprinting` the refusal is a warning and the
-manifest keeps the entries it kept before the check: the last write inside one node, the first
-reached at the join. Manifests cached under a `_CACHE_SCHEMA_VERSION` below 50 hold no such
-check and are not read.
+class statement each. Under `core.unsafe_fingerprinting` the refusal is a warning and the manifest
+keeps the entries it kept before the check: the last write inside one node, the first reached at the
+join. Manifests cached under a `_CACHE_SCHEMA_VERSION` below 50 hold no such check and are not read.
 
 ## Comparison with Other Tools
 

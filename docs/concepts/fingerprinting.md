@@ -421,7 +421,9 @@ under an entry of that key. Two distinct objects can take one key:
   bound to, or their place in a partial's arguments), so they share a key
   only where the class or function that holds them does;
 - a decorator's wrapper made without `functools.wraps`, which shares the key
-  of the function it wraps.
+  of the function it wraps;
+- two modules loaded from two files under one name, as two
+  `importlib.util.spec_from_file_location("config", path)` loads make.
 
 When their values under one entry differ, the manifest could hold only one of
 them, so a change to the other would leave the stage cached with its old

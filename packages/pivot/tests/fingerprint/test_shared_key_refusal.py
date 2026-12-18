@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import logging
 import re
+import sys
 import textwrap
+import types
 from typing import TYPE_CHECKING
 
 import pytest
@@ -492,6 +494,28 @@ _REFUSED = {
         ),
         _DEFAULT_X,
     ),
+    "row17-bound-methods-of-a-class-defined-twice": (
+        _helper_source(
+            'str(B1()) + ":" + str(B2())',
+            """
+            class Config:
+                @classmethod
+                def build(cls, x=1):
+                    return x
+
+            _FIRST = Config
+
+            class Config:
+                @classmethod
+                def build(cls, x=2):
+                    return x
+
+            B1 = _FIRST.build
+            B2 = Config.build
+            """,
+        ),
+        "default:pipeline.Config.build.x",
+    ),
 }
 
 
@@ -954,6 +978,21 @@ _NO_FIX = (
             + _NO_FIX,
             id="row29-lru-cache-functions-defined-twice",
         ),
+        pytest.param(
+            "row17-bound-methods-of-a-class-defined-twice",
+            "2 objects under the manifest key 'func:pipeline.Config.build' differ in entry "
+            + "'default:pipeline.Config.build.x':\n"
+            + "- pipeline.py:4: function pipeline.Config.build, reached through global 'B1' -> the "
+            + "default of parameter 'x'\n"
+            + "- pipeline.py:11: function pipeline.Config.build, reached through global 'B2' "
+            + "-> the default of parameter 'x'\n"
+            + _ONE_VALUE
+            + "They belong to 2 objects under the key 'class:pipeline.Config', defined at "
+            + "pipeline.py:3, pipeline.py:10.\n"
+            + _RENAME
+            + _NO_FIX,
+            id="bound-methods-named-by-their-functions",
+        ),
     ],
 )
 def test_the_refusal_names_each_object_its_reach_and_the_fix_that_fits(
@@ -965,6 +1004,77 @@ def test_the_refusal_names_each_object_its_reach_and_the_fix_that_fits(
     with pytest.raises(exceptions.PivotError) as raised:
         _helper_fingerprint(same_stat_project, monkeypatch, _REFUSED[case][0])
     assert str(raised.value) == _STAGE_FAILED + expected
+
+
+_MODULES = """
+import importlib.util
+import pathlib
+
+def _load(name):
+    path = pathlib.Path(__file__).parent / name
+    spec = importlib.util.spec_from_file_location("config", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+A = _load("cfg_a.py")
+B = _load("cfg_b.py")
+"""
+
+
+@pytest.mark.parametrize(
+    ("returns", "readers", "reaches"),
+    [
+        pytest.param(
+            'str(A.LR) + ":" + str(B.LR)',
+            "",
+            ("global 'A'", "global 'B'"),
+            id="one-function-reads-both",
+        ),
+        pytest.param(
+            'str(_ra()) + ":" + str(_rb())',
+            "def _ra():\n    return A.LR\n\ndef _rb():\n    return B.LR\n",
+            ("global '_ra' -> global 'A'", "global '_rb' -> global 'B'"),
+            id="two-functions-each-read-one",
+        ),
+        pytest.param(
+            'str(A.LR) + ":" + str(_rb())',
+            "import sys\n\nsys.modules['config'] = B\n\n"
+            + "def _rb():\n    from config import LR\n    return LR\n",
+            ("global 'A'", "global '_rb' -> module 'config' its body imports"),
+            id="a-body-import-reads-one",
+        ),
+    ],
+)
+def test_two_modules_loaded_under_one_name_that_differ_refuse_the_stage(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    returns: str,
+    readers: str,
+    reaches: tuple[str, str],
+) -> None:
+    """Two modules loaded from two files under one name hold an attribute that their key's entry
+    records: each module is the object that holds its value, so the stage is refused, naming
+    each module by its file, whether one function reads both, each is read by its own, or one is
+    reached through a body import."""
+    (same_stat_project / "cfg_a.py").write_text("LR = 1\n")
+    (same_stat_project / "cfg_b.py").write_text("LR = 2\n")
+    # The body-import case binds `config` in sys.modules; the patch takes it out again.
+    monkeypatch.setitem(sys.modules, "config", types.ModuleType("config"))
+    source = _helper_source(returns, _MODULES, readers)
+
+    with pytest.raises(exceptions.PivotError) as raised:
+        _helper_fingerprint(same_stat_project, monkeypatch, source)
+
+    assert str(raised.value) == (
+        _STAGE_FAILED
+        + "2 objects under the manifest key 'module:config' differ in entry 'const:config.LR':\n"
+        + f"- cfg_a.py:1: module config, reached through {reaches[0]} -> module attribute 'LR'\n"
+        + f"- cfg_b.py:1: module config, reached through {reaches[1]} -> module attribute 'LR'\n"
+        + _ONE_VALUE
+        + _RENAME
+        + _NO_FIX
+    )
 
 
 @pytest.mark.parametrize(

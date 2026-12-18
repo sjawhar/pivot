@@ -740,8 +740,9 @@ _walk_path: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
     "_walk_path", default=()
 )
 
-# The object whose value a write records when that is not the node being expanded: the class a
-# function reads an attribute of (`_process_class_reads`).
+# The object whose value a write records when that is not the node being expanded: the class or
+# the module a function reads an attribute of (`_process_class_reads`,
+# `_process_module_dependency`).
 _value_holder: contextvars.ContextVar[Any] = contextvars.ContextVar("_value_holder", default=None)
 
 
@@ -2421,6 +2422,8 @@ def _shared_key_message(
 def _code_key(obj: Any, nodes: dict[int, _Node]) -> str:
     """The manifest key `obj`'s code takes (`func:`, `class:`, `loader:`), as its node keys it,
     with no hash of a class with no source."""
+    if isinstance(obj, types.ModuleType):
+        return f"module:{obj.__name__}"
     node = nodes.get(id(obj))
     if node is None:
         return _definition_ref(obj)
@@ -2483,7 +2486,11 @@ def _definition_site(obj: Any) -> tuple[str, int] | None:
     """Where `obj` is defined: its code's file, relative to the project root when inside it, and
     first line. A wrapper with no code of its own (an `lru_cache` wrapper) is defined where the
     function it wraps is, and an instance where its class is; a class with no class statement
-    (`_has_no_source`) has no such place, so None."""
+    (`_has_no_source`) has no such place, so None; a module is defined by its file, from its first
+    line, and one with no file has no such place."""
+    if isinstance(obj, types.ModuleType):
+        filename = getattr(obj, "__file__", None)
+        return (_project_relative(filename), 1) if isinstance(filename, str) else None
     if type(obj) is _LRU_CACHE_TYPE:
         obj = obj.__wrapped__
     if isinstance(obj, types.FunctionType):
@@ -2508,7 +2515,9 @@ def _definition_place(obj: Any) -> str:
 
 def _definition_kind(obj: Any) -> str:
     """What `obj` is, for a refusal: a function or a class by module and qualified name (a class
-    with no class statement says so), else an instance of its class."""
+    with no class statement says so), a module by its name, else an instance of its class."""
+    if isinstance(obj, types.ModuleType):
+        return f"module {obj.__name__}"
     if isinstance(obj, type):
         made = " made without a class statement" if _has_no_source(obj) else ""
         return f"class {_definition_ref(obj)}{made}"
@@ -2916,12 +2925,13 @@ def _write_absence(key: str, absence: _Absence, *steps: str) -> None:
 
 def _observe(node: _Node, key: str, observation: _Observation, steps: tuple[str, ...]) -> None:
     holder = _value_holder.get()
+    if holder is None:
+        holder = node.obj
+    # A bound method's defaults, cells and globals are its function's.
+    if type(holder) is types.MethodType:
+        holder = holder.__func__
     path = _walk_path.get()
-    record = (
-        node.obj if holder is None else holder,
-        (*path, *steps) if steps else path,
-        observation,
-    )
+    record = (holder, (*path, *steps) if steps else path, observation)
     writes = node.observations.get(key)
     if writes is None:
         node.observations[key] = [record]
@@ -3904,16 +3914,20 @@ def _process_body_imports(func: Callable[..., Any], tree: ast.Module) -> None:
             with _walking(imported):
                 step = f"a:{attribute}"
                 _record_read(module, step)
-                with _walking(step):
-                    binding_ref = f"{module.__name__}.{attribute}"
-                    _process_captured_value(
-                        body_import.bound,
-                        binding_ref,
-                        getattr(module, attribute),
-                        func,
-                        stage_name,
-                        chain=body_import.bound,
-                    )
+                holder_token = _value_holder.set(module)
+                try:
+                    with _walking(step):
+                        binding_ref = f"{module.__name__}.{attribute}"
+                        _process_captured_value(
+                            body_import.bound,
+                            binding_ref,
+                            getattr(module, attribute),
+                            func,
+                            stage_name,
+                            chain=body_import.bound,
+                        )
+                finally:
+                    _value_holder.reset(holder_token)
             continue
         target = _body_import_module(body_import.target)
         if target is None:
@@ -8221,15 +8235,19 @@ def _process_module_dependency(
         except AttributeError:
             continue
         binding_ref = f"{module.__name__}.{attribute}"
-        with _walking(step):
-            _process_captured_value(
-                binding_ref,
-                binding_ref,
-                value,
-                func,
-                stage_name,
-                chain=f"{chain}.{attribute}",
-            )
+        holder_token = _value_holder.set(module)
+        try:
+            with _walking(step):
+                _process_captured_value(
+                    binding_ref,
+                    binding_ref,
+                    value,
+                    func,
+                    stage_name,
+                    chain=f"{chain}.{attribute}",
+                )
+        finally:
+            _value_holder.reset(holder_token)
 
 
 def _process_user_submodules(
@@ -8252,15 +8270,19 @@ def _process_user_submodules(
         _record_read(package, step)
         binding_ref = f"{package.__name__}.{attribute}"
         _add_submodule_read(entries, binding_ref)
-        with _walking(step):
-            _process_captured_value(
-                binding_ref,
-                binding_ref,
-                submodule,
-                func,
-                stage_name,
-                chain=f"{chain}.{attribute}",
-            )
+        holder_token = _value_holder.set(package)
+        try:
+            with _walking(step):
+                _process_captured_value(
+                    binding_ref,
+                    binding_ref,
+                    submodule,
+                    func,
+                    stage_name,
+                    chain=f"{chain}.{attribute}",
+                )
+        finally:
+            _value_holder.reset(holder_token)
 
 
 def _user_submodules_read(
