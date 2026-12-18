@@ -2793,7 +2793,11 @@ def test_pvt_files_inside_a_returned_directory_named_like_a_pvt_are_recorded(
         store,
         project_root,
         claims=ownership.StageClaims(
-            locked={}, no_commit={}, recorder=lambda m: recorded.append(dict(m)), cache_dir=None
+            locked={},
+            no_commit={},
+            recorder=lambda m: recorded.append(dict(m)),
+            cache_dir=None,
+            published=cache.Published(None),
         ),
     )
 
@@ -2832,7 +2836,13 @@ def test_output_write_records_a_pvt_member_before_the_file_exists(tmp_path: path
         {tree: {"notes.pvt": "stage notes", "value.txt": "v"}},
         store,
         tmp_path,
-        claims=ownership.StageClaims(locked={}, no_commit={}, recorder=record, cache_dir=None),
+        claims=ownership.StageClaims(
+            locked={},
+            no_commit={},
+            recorder=record,
+            cache_dir=None,
+            published=cache.Published(None),
+        ),
     )
 
     assert written["paths"][tree] == output_path
@@ -2876,7 +2886,13 @@ def test_output_write_stages_a_pvt_member_beside_the_output_never_in_it(
         {tree: {"docs.d": docs}},
         store,
         project_root,
-        claims=ownership.StageClaims(locked={}, no_commit={}, recorder=record, cache_dir=None),
+        claims=ownership.StageClaims(
+            locked={},
+            no_commit={},
+            recorder=record,
+            cache_dir=None,
+            published=cache.Published(None),
+        ),
     )
 
     assert output_at_record == [{"previous.txt": b"previous run"} if previous else None]
@@ -2934,6 +2950,7 @@ def test_output_write_that_cannot_record_a_pvt_member_leaves_no_member(
                 locked={},
                 no_commit={},
                 cache_dir=None,
+                published=cache.Published(None),
                 recorder=functools.partial(
                     ownership.record_members, tmp_path, tmp_path / ".pivot", helpers.WORKER_STAGE
                 ),
@@ -2969,6 +2986,7 @@ def test_member_record_failure_on_a_later_output_leaves_an_earlier_one(
                 locked={},
                 no_commit={},
                 cache_dir=None,
+                published=cache.Published(None),
                 recorder=functools.partial(
                     ownership.record_members, tmp_path, tmp_path / ".pivot", helpers.WORKER_STAGE
                 ),

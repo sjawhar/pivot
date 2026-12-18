@@ -211,7 +211,7 @@ def cache_whole_tree(root: pathlib.Path, tracked: pathlib.Path) -> listing.DirLi
     files = root / ".pivot" / "cache" / "files"
     record = track.read_pvt_file(track.get_pvt_path(tracked))
     assert record is not None
-    members = track.tracked_members(tracked, record, files)
+    members = track.tracked_members(tracked, record, files, published=cache.Published(files))
     twin = root / "twin"
     twin.mkdir()
     for entry in members["files"]:

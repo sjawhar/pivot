@@ -113,7 +113,7 @@ def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can com
     is empty): where it lacks the object, the listing a row's read downloaded stands in for it,
     past a committed file that is missing or refused alike, as in the run (``listing.read``). A
     listing the walk read is checked against the record as the run's read of the cache object
-    checks it (``cache.downloaded_listing``). A listing is read only for a dependency on one of
+    checks it (``listing.read_downloaded``). A listing is read only for a dependency on one of
     its directory's files, once per directory, so a fresh clone needs no pull; ``read``, when
     given, keeps each listing read, so a caller that asks for many stages reads each one once, as
     the run's record of its producers does (``decision_inputs.Producers``). If the listing is
@@ -146,7 +146,10 @@ def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can com
                 committed = lock.committed_listing(producer_lock, committed)
         try:
             if walked is not None and walked.members is not None:
-                found = cache.downloaded_listing(walked.members, record, recorded_by=recorded_by)
+                assert cache_dir is not None, "the walk reads a row's listings into a cache"
+                found = listing.read_downloaded(
+                    walked.members, record, cache_dir, recorded_by=recorded_by
+                )
             else:
                 found = _read_listing(
                     committed, record, cache_dir, read, recorded_by=recorded_by, published=published

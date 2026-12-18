@@ -54,6 +54,7 @@ class _EvictedCacheStore(store_mod.WorkspaceStore):
         claims: ownership.StageClaims | None = None,
         recorded: list[tuple[pathlib.Path, os.stat_result, str]] | None = None,
         stop: threading.Event | None = None,
+        published: cache.Published,
     ) -> bool:
         return False
 

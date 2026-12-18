@@ -87,7 +87,13 @@ def _tracked_expected(
     read_members = None
     if is_dir_hash(output_hash):
         read_members = functools.cache(
-            functools.partial(track.tracked_members, pathlib.Path(data_path), pvt_data, cache_dir)
+            functools.partial(
+                track.tracked_members,
+                pathlib.Path(data_path),
+                pvt_data,
+                cache_dir,
+                published=cache.Published(cache_dir),
+            )
         )
     import_sidecar = None
     if "source" in pvt_data:

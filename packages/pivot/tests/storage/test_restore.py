@@ -1627,7 +1627,11 @@ def test_restore_file_records_pvt_members_before_writing_them(
         replacement=ownership.stage_output(target, "b/tree"),
         restored=output_hash,
         claims=lambda: ownership.StageClaims(
-            locked={}, no_commit={}, recorder=record, cache_dir=None
+            locked={},
+            no_commit={},
+            recorder=record,
+            cache_dir=None,
+            published=cache.Published(None),
         ),
     )
 
@@ -1687,7 +1691,11 @@ def test_swap_refusal_judges_the_moved_entry_and_names_files_under_the_target(
     locked = listing.record_of(locked_members, locked_bytes)
     listing.store_object(files, locked["hash"], locked_bytes)
     claims = ownership.StageClaims(
-        locked={ownership.normalized(output): locked}, no_commit={}, recorder=None, cache_dir=files
+        locked={ownership.normalized(output): locked},
+        no_commit={},
+        recorder=None,
+        cache_dir=files,
+        published=cache.Published(files),
     )
     target = ownership.ForcedRestore(
         replacement=ownership.stage_output(output, "b/tree"), restored=locked, claims=lambda: claims

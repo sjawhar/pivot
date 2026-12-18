@@ -97,7 +97,11 @@ def _source(
     if not types.is_dir_hash(output_hash):
         return _Source(output_hash, None)
     try:
-        return _Source(output_hash, track.tracked_members(path, track_data, cache_dir))
+        # Tracked paths are restored before any stage, so no download precedes this read
+        members = track.tracked_members(
+            path, track_data, cache_dir, published=cache.Published(cache_dir)
+        )
+        return _Source(output_hash, members)
     except exceptions.ListingMissingError:
         return Outcome.ABSENT
     except exceptions.ListingUnavailableError as e:
@@ -174,9 +178,8 @@ def check_tracked(
     cache_root: pathlib.Path,
     checkout_modes: list[cache.CheckoutMode],
     *,
-    state_dir: pathlib.Path,
+    foreseen: cache.ForeseenRestores,
     project_root: pathlib.Path,
-    links_refused: Mapping[str, str],
     tolerate_failed: bool = True,
 ) -> Check:
     """How ``restore_tracked`` ends for missing tracked path ``path``, restored from the cache
@@ -191,7 +194,9 @@ def check_tracked(
     restore's own source (``_source``) must be found (an unavailable listing fails, a missing one
     is absent). Then it foresees ``cache.restore_from_cache`` itself, which ``restore_tracked``
     calls with no check of its own first, in that call's order (``cache.restore_problem``, with
-    ``links_refused``, the restore's lock in ``state_dir`` and the swap check of ``project_root``
+    the caller's ``foreseen``: the caches whose links the run's registration refuses, the
+    restore's lock in its state directory, and the directories the run's restores before this
+    one make writable, which this one's chmods join; and with the swap check of ``project_root``
     that each backup a killed restore left meets): an object the call finds missing where it
     returns False leaves the path absent; an ``OSError`` fails the restore (``_failed``); and a
     refusal (a ``CacheError``: a link into a cache whose links the run's registration refuses,
@@ -213,28 +218,27 @@ def check_tracked(
     )
     if source.members is not None:
         target["restored_members"] = source.members
-    absent = set[str]()
     try:
         problem = cache.restore_problem(
             path,
             source.hash,
             cache_dir,
-            cache.ForeseenRestores(links_refused, set[pathlib.Path](), state_dir),
+            foreseen,
             members=source.members,
             checkout_modes=checkout_modes,
             before_swap=functools.partial(ownership.refuse_swap, project_root, target),
-            absent=absent,
+            held_only=True,
         )
     except OSError as e:
         return _failed(path, e, tolerate_failed=tolerate_failed)
+    if problem is False:
+        return Check(Outcome.ABSENT, set())
     if isinstance(problem, exceptions.CacheError):
         raise problem
     if problem is not None:
         return _failed(path, problem, tolerate_failed=tolerate_failed)
-    if absent:
-        return Check(Outcome.ABSENT, set())
     try:
-        tree = _linked_tree(source, cache_dir, checkout_modes, links_refused)
+        tree = _linked_tree(source, cache_dir, checkout_modes, foreseen.refused)
     except OSError as error:
         return _failed(path, error, tolerate_failed=tolerate_failed)
     return Check(Outcome.RESTORED, _created_inside(source.members), linked=tree is not None)

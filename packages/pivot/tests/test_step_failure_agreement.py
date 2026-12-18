@@ -386,9 +386,9 @@ def _directory_of_another_user(
     """Make p/make's output directory in ``helpers.edited_producer``'s project at ``root`` one
     of mode ``mode`` that another user owns (``helpers.owned_by_another_user``): the restore of
     p/make's locked output replaces the edited file there, which this user cannot do, nor make
-    the directory writable. The path the error names."""
+    the directory writable. The path the error names: that directory."""
     helpers.owned_by_another_user(monkeypatch, root / "data" / "p", mode)
-    return str(root / "data" / "p" / "make.txt")
+    return str(root / "data" / "p")
 
 
 def _hardlink_to_an_executable_object(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> str:

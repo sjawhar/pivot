@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import pathlib
 from collections import defaultdict
 from typing import TYPE_CHECKING
 
@@ -31,6 +30,7 @@ if TYPE_CHECKING:
         Sequence,
     )
     from contextlib import AbstractAsyncContextManager
+    from pathlib import Path
 
     from pivot.remote import protocol
 
@@ -231,7 +231,7 @@ def _failed(hash_: str, error: Exception) -> TransferResult:
     return TransferResult(hash=hash_, success=False, error=exceptions.describe_error(error))
 
 
-async def transfer_batch[C, S](
+async def transfer_batch[C, S: Path | bytes](
     items: list[tuple[str, S]],
     concurrency: int,
     callback: Callable[[int, int, str], None] | None,
@@ -244,8 +244,8 @@ async def transfer_batch[C, S](
     ``source`` is a local file's path, or an upload's bytes held in memory.
 
     A transfer that raises becomes its ``_failed`` result, so one failed file never stops the
-    rest. ``callback(completed, total, name)`` runs after each success, ``name`` the file's
-    name, or the hash of bytes.
+    rest. ``callback(completed, total, name)`` runs after each success, with the transfer's
+    name (``keys.transfer_name``).
     """
     completed = 0
 
@@ -255,9 +255,7 @@ async def transfer_batch[C, S](
         await transfer_one(client, hash_, source)
         completed += 1
         if callback:
-            callback(
-                completed, len(items), source.name if isinstance(source, pathlib.Path) else hash_
-            )
+            callback(completed, len(items), keys.transfer_name(hash_, source))
 
     async def run(client: C) -> list[TransferResult]:
         done = await _each(client, items, concurrency, transfer)

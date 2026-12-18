@@ -101,8 +101,9 @@ class Kind(NamedTuple):
     refusal: tuple[str, str] = ("", "")
     """Of a kind whose run alone refuses at its start (``alone``), the class of the error that
     run raises, and what its message names: the path, stage, key or option the cause changes,
-    with ``{subject}``, ``{stage}``, ``{tracked}`` (the subject's tracked path) and ``{input}``
-    (the input of the subject's stage) filled in, each copy's root read as ``<root>``."""
+    with ``{subject}``, ``{stage}``, ``{tracked}`` (the subject's tracked path),
+    ``{tracked_directory}`` (the directory that holds it) and ``{input}`` (the input of the
+    subject's stage) filled in, each copy's root read as ``<root>``."""
     steps: tuple[Step, ...] = ()
     """The steps of ``engine.start.STEPS`` that refuse it; none for a refusal that no step of
     ``engine.start.plan`` makes."""
@@ -354,7 +355,7 @@ KINDS: Mapping[str, Kind] = {
         ("repro", "start"),
         needs=("checkout-missing",),
         not_root=True,
-        refusal=("builtins.PermissionError", "{tracked}"),
+        refusal=("pivot.storage.cache.UnwritableDirectoryError", "{tracked_directory}"),
         steps=(start._tracked_files,),
     ),
     "register_read_only_copy": Kind(

@@ -471,13 +471,13 @@ def read_keys(  # noqa: PLR0913 - the source and its producer beside where its l
     *,
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path | None,
-    published: cache.Published | None = None,
+    published: cache.Published,
 ) -> list[tuple[str, str]]:
     """The (instance key, file key) of each file of directory output ``source``, by the listing
     ``producer``'s lock (``lock_data``) records for it: the listing committed beside the lock
     that is current (``lock.current_stages_dir``), else the cache's copy as the run's downloads
     leave it, also past a committed listing the read refuses (``listing.read`` with
-    ``published``; None, as in the run, for the cache as it stands).
+    ``published``; the run's is empty).
 
     Raises:
         ListingMissingError: The lock records no such directory, or neither the committed
@@ -592,11 +592,12 @@ def expand_current(
                         locks[producer],
                         default_state_dir=default_state_dir,
                         cache_dir=cache_dir,
-                        published=None,
+                        published=cache.Published(cache_dir),
                         resolved=resolved,
                         workspace=None,
                     ),
                     fetched,
+                    cache_dir,
                 )
             except OSError as error:
                 read = error
@@ -679,7 +680,7 @@ def source_keys(  # noqa: PLR0913 - the source and its producer beside where its
     *,
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path | None,
-    published: cache.Published | None,
+    published: cache.Published,
     resolved: ResolvedListingLookup | None,
     workspace: store_mod.WorkspaceStore | None,
 ) -> SourceKeys:
@@ -688,25 +689,27 @@ def source_keys(  # noqa: PLR0913 - the source and its producer beside where its
     resolved from a row (``resolved``, ``explain.WalkListing``), from the listing the walk read,
     else the cache's object, as a restore of the row reads it, never an older lock's committed
     file; for any other, ``read_keys``. The cache is read as the run's downloads leave it
-    (``published``, the walk's; None, as in the run, for the cache as it stands), so a listing a
-    row's read downloaded stands in for the object the cache lacks, past a committed file that is
-    missing or refused alike. Then ``workspace``. A listing the walk read is checked against the
-    record as the run's read of that cache object checks it (``cache.downloaded_listing``). Or
-    why its templates cannot expand, with the record of a listing that none holds, including the
-    words for hash, count and size refusals: a run-cache row's for a producer the walk resolved
-    from a row, its lock's for any other."""
+    (``published``, the walk's; the run's is empty), so a listing a row's read downloaded stands
+    in for the object the cache lacks, past a committed file that is missing or refused alike.
+    Then ``workspace``. A listing the walk read is checked against the record as the run's read
+    of that cache object checks it (``listing.read_downloaded``). Or why its templates cannot
+    expand, with the record of a listing that none holds, including the words for hash, count
+    and size refusals: a run-cache row's for a producer the walk resolved from a row, its lock's
+    for any other."""
     record = recorded_directory(source, lock_data)
     walked = None if record is None or resolved is None else resolved(source, record["hash"])
     recorded_by = listing.LOCK_OR_PVT_RECORDS if walked is None else listing.RUN_CACHE_ROW_RECORDS
     try:
         if record is not None and walked is not None:
-            members = (
-                cache.downloaded_listing(walked.members, record, recorded_by=recorded_by)
-                if walked.members is not None
-                else listing.read(
+            if walked.members is None:
+                members = listing.read(
                     None, record, cache_dir, recorded_by=recorded_by, published=published
                 )
-            )
+            else:
+                assert cache_dir is not None, "the walk reads a row's listings into a cache"
+                members = listing.read_downloaded(
+                    walked.members, record, cache_dir, recorded_by=recorded_by
+                )
             return SourceKeys(keys_of(members), None)
         return SourceKeys(
             read_keys(
@@ -738,19 +741,27 @@ def source_keys(  # noqa: PLR0913 - the source and its producer beside where its
         return SourceKeys(e, None)
 
 
-def _fetched_keys(read: SourceKeys, fetched: Mapping[str, listing.DirListing] | None) -> SourceKeys:
+def _fetched_keys(
+    read: SourceKeys,
+    fetched: Mapping[str, listing.DirListing] | None,
+    cache_dir: pathlib.Path | None,
+) -> SourceKeys:
     """``read``, or where the listing it names missing is one a pull dry run fetched from the
     remote (``fetched``, by directory hash), that listing's keys, checked against its record as
-    the pull's read of the cache object it downloads checks it (``cache.downloaded_listing``). A
-    pull fetches only a missing listing, so a committed listing ``read`` refused still refuses."""
+    the pull's read of the cache object it downloads under ``cache_dir`` checks it
+    (``listing.read_downloaded``). A pull fetches only a missing listing, so a committed listing
+    ``read`` refused still refuses."""
     missing = read.missing
     members = None if missing is None or fetched is None else fetched.get(missing.record["hash"])
     if missing is None or members is None:
         return read
+    assert cache_dir is not None, "a pull fetches listings into a cache"
     try:
         return SourceKeys(
             keys_of(
-                cache.downloaded_listing(members, missing.record, recorded_by=missing.recorded_by)
+                listing.read_downloaded(
+                    members, missing.record, cache_dir, recorded_by=missing.recorded_by
+                )
             ),
             None,
         )

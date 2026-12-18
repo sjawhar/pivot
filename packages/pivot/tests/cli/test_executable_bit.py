@@ -1236,7 +1236,9 @@ def _missing_tracked(
     if kind == "file":
         isexec, object_hash = record.get("isexec"), record["hash"]
     else:
-        members = track.tracked_members(root / tracked, record, cache_dir)["files"]
+        members = track.tracked_members(
+            root / tracked, record, cache_dir, published=cache.Published(cache_dir)
+        )["files"]
         entry = next(entry for entry in members if entry["relpath"] == "run.sh")
         isexec, object_hash = entry["isexec"], entry["hash"]
     cache_object = cache.get_cache_path(cache_dir, object_hash)

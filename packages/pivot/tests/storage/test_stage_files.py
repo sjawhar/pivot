@@ -203,6 +203,56 @@ def test_a_foreseen_restore_takes_a_downloaded_listing_and_refuses_unrecorded_em
     ]
 
 
+@pytest.mark.parametrize(
+    ("nfiles", "size"), [pytest.param(2, 1, id="nfiles"), pytest.param(1, 2, id="size")]
+)
+def test_a_foreseen_row_restore_checks_a_downloaded_listing_against_the_row_that_reads_it(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture, nfiles: int, size: int
+) -> None:
+    """A row records a directory at the hash of a listing the run's downloads publish, with
+    another file count or size than that listing holds. The run's restore from the row reads
+    the listing from the cache and refuses it against the row's record; a foreseen check, whose
+    cache lacks the listing, reads the downloaded one and refuses it in the same words, and both
+    find the output unavailable."""
+    store, ref, record, stage_lock = _helper_listed_output(tmp_path)
+    members = listing.read(stage_lock.output_listing_path(ref.identity), record, None)
+    row = types.DirHash(hash=record["hash"], size=size, nfiles=nfiles)
+
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.stage_files"):
+        foreseen = stage_files.restore_outputs_to_hashes(
+            store,
+            [ref],
+            {ref.identity: row},
+            None,
+            restore=False,
+            report_changes=True,
+            recorded_by=listing.RUN_CACHE_ROW_RECORDS,
+            published=_helper_published(store, listings={record["hash"]: members}),
+            foreseen=cache.ForeseenRestores({}, set(), tmp_path / ".pivot"),
+        )
+        listing.store_object(
+            tmp_path / ".pivot" / "cache" / "files", record["hash"], listing.encode(members)
+        )
+        ran = stage_files.restore_outputs_to_hashes(
+            store,
+            [ref],
+            {ref.identity: row},
+            None,
+            report_changes=True,
+            recorded_by=listing.RUN_CACHE_ROW_RECORDS,
+            published=cache.Published(store.cache_dir),
+        )
+
+    messages = [r.getMessage() for r in caplog.records if r.name == "pivot.storage.stage_files"]
+    assert [foreseen.unavailable, ran.unavailable] == [[ref], [ref]]
+    assert len(messages) == 2, messages
+    assert messages[0] == messages[1], messages
+    assert messages[0].startswith(
+        f"cache object {record['hash']}: lists 1 files of 1 bytes, but "
+        + f"{listing.RUN_CACHE_ROW_RECORDS} {nfiles} files of {size} bytes. "
+    ), messages
+
+
 def test_a_foreseen_restore_counts_a_downloaded_object_only_where_nothing_stands_at_its_path(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -284,7 +334,7 @@ def test_foreseen_restores_keep_the_directory_an_earlier_restore_makes_writable(
     )
 
     assert kept.to_restore == [replaced, added]
-    assert raised.value.filename == str(store.resolve_display_path(added))
+    assert raised.value.filename == str(directory)
     assert restored is True
     assert [store.resolve_display_path(ref).read_text() for ref in (replaced, added)] == ["a", "b"]
 
@@ -391,8 +441,8 @@ def test_a_replace_in_a_directory_this_user_cannot_make_writable_meets_eacces(
     user cannot write: the run's checkout would make such a directory writable only where the
     owner's write bit is clear and this user owns it (``cache._checkout_from_cache``), so the
     restore's check before it writes (``cache.restore_problem``, ``_chmod_makes_writable``)
-    refuses with EACCES naming the output, and a foreseen restore meets it alike and keeps no
-    directory it makes writable. The checkout's own chmod is never reached."""
+    refuses with EACCES naming the output's directory, and a foreseen restore meets it alike and
+    keeps no directory it makes writable. The checkout's own chmod is never reached."""
     (tmp_path / ".pivot" / "cache" / "files").mkdir(parents=True)
     store = helpers.workspace_store(tmp_path, {})
     assert store.cache_dir is not None
@@ -421,7 +471,7 @@ def test_a_replace_in_a_directory_this_user_cannot_make_writable_meets_eacces(
         )
 
     assert [(error.value.errno, error.value.filename) for error in (foreseen, restored)] == [
-        (errno.EACCES, str(output))
+        (errno.EACCES, str(output.parent))
     ] * 2
     assert writable == set()
     assert output.read_text() == "edited"

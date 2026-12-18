@@ -126,7 +126,7 @@ class WalkResult(NamedTuple):
     """Each listing read from the remote during the walk that the run's read of a row leaves in
     the cache, by directory hash (the walk's row lookup gives them): one a row's check
     took is checked against that row's record; a reader checks one against its own record
-    before it uses it (``cache.Published.listing_after``)."""
+    before it uses it (``listing.read_downloaded``)."""
     misses: dict[str, run_cache.RowMiss]
     """Each stage whose remote row restores nothing for a cause other than there being no row
     (``run_cache.lookup_row``), with that miss."""
@@ -269,11 +269,13 @@ def template_decision(
 
 
 def _row_listings(
-    hit: run_cache.RowHit, downloaded: Mapping[str, listing.DirListing], cache_dir: pathlib.Path
+    hit: run_cache.RowHit,
+    downloaded: Mapping[str, listing.DirListing],
+    published: cache.Published,
 ) -> dict[str, listing.DirListing]:
     """The listing of each directory ``hit`` names, by hash: the one its read downloaded, in
-    ``downloaded``, else the cache's at ``cache_dir`` (the object root), which that read found;
-    one the cache does not give is left out."""
+    ``downloaded``, else the cache's as an earlier download leaves it (``published``), which that
+    read found; one the cache does not give is left out."""
     listings = dict[str, listing.DirListing]()
     for output in hit.entry["output_hashes"]:
         record = run_history.entry_to_output_hash(output)
@@ -283,7 +285,11 @@ def _row_listings(
         if members is None:
             try:
                 members = listing.read(
-                    None, record, cache_dir, recorded_by=listing.RUN_CACHE_ROW_RECORDS
+                    None,
+                    record,
+                    published.cache_dir,
+                    recorded_by=listing.RUN_CACHE_ROW_RECORDS,
+                    published=published,
                 )
             except (exceptions.ListingMissingError, exceptions.CorruptListingError):
                 continue
@@ -315,19 +321,25 @@ def _publish(published: cache.Published, downloads: StageDownloads) -> None:
 
 class RemoteReads(NamedTuple):
     """A walk's reads of its remote beside its rows, which a later walk of the command takes on
-    (``WalkResult.remote_reads``): what its row reader and its size read share. It holds no row
-    reader."""
+    (``WalkResult.remote_reads``): what its row reader, its size read and its byte read share. It
+    holds no row reader."""
 
     remote: run_cache.RemoteRef
     opened: Callable[[], protocol.RemoteStorage]
     """The remote, opened once."""
     jobs: int
     unreachable: threading.Event
-    """Set once a row read found the remote unreachable, or a size read failed: no row or size
-    of it is read after that, as the run reads no more rows from a remote it cannot reach."""
+    """Set once a row read found the remote unreachable, as the run's row read finds it, or a
+    size or byte read failed, reads only a prediction makes: no row, size or bytes of it are read
+    after that."""
     sizes: dict[str, int | None]
     """Each object the size read asked for, with its size, None for one the remote lacks or a
     read that failed."""
+    failures: list[str]
+    """The warning of each size or byte read that failed, once given: a later walk whose warnings
+    the command holds back leaves the command to give it (``cli.status``)."""
+    contents: dict[str, bytes | None]
+    """Each object the byte read asked for, with its bytes, None for a read that failed."""
 
     @classmethod
     def of(cls, remote: run_cache.RemoteRef, jobs: int) -> RemoteReads:
@@ -338,12 +350,28 @@ class RemoteReads(NamedTuple):
             jobs,
             threading.Event(),
             {},
+            [],
+            {},
         )
 
 
+def _remote_failed(remote_reads: RemoteReads, failed: str) -> None:
+    """Name the remote's failed read ``failed`` once, keep it for a later walk whose warnings the
+    command holds back, and set the flag the row reader shares, so the walk reads that remote no
+    more."""
+    remote_reads.unreachable.set()
+    failure = (
+        f"Remote '{remote_reads.remote.name}' "
+        + f"({display.redact_url_credentials(remote_reads.remote.url)}): {failed}. Pivot reads "
+        + "no more run-cache rows from this remote in this run."
+    )
+    remote_reads.failures.append(failure)
+    logger.warning("%s", failure)
+
+
 def _object_sizes(remote_reads: RemoteReads, hashes: list[str]) -> dict[str, int | None]:
-    """Read each object's size once. A failed size batch keeps every row hit the walk found, is
-    named once, and sets the flag the row reader shares, so the walk reads that remote no more."""
+    """Read each object's size once. A failed size batch keeps every row hit the walk found and
+    is named once, and the walk reads that remote no more (``_remote_failed``)."""
     sizes = remote_reads.sizes
     asked = [content_hash for content_hash in hashes if content_hash not in sizes]
     if asked and not remote_reads.unreachable.is_set():
@@ -354,15 +382,64 @@ def _object_sizes(remote_reads: RemoteReads, hashes: list[str]) -> dict[str, int
             sizes.update(reads.run_async(lambda: storage.object_sizes(asked, jobs)))
         except exceptions.RemoteError as error:
             sizes.update(dict.fromkeys(asked))
-            remote_reads.unreachable.set()
-            logger.warning(
-                "Remote '%s' (%s): could not read object sizes: %s. Pivot reads no more "
-                + "run-cache rows from this remote in this run.",
-                remote_reads.remote.name,
-                remote_reads.remote.url,
-                exceptions.describe_error(error),
+            _remote_failed(
+                remote_reads, f"could not read object sizes: {exceptions.describe_error(error)}"
             )
     return {content_hash: sizes.get(content_hash) for content_hash in hashes}
+
+
+class _BytesReading:
+    """The read into memory (``keys.Reading``) of one object's whole bytes, as the run's download
+    of it keeps them."""
+
+    def __init__(self) -> None:
+        self._data: bytearray = bytearray()
+
+    def start(self) -> None:
+        self._data = bytearray()
+
+    def received(self, chunk: bytes) -> None:
+        self._data += chunk
+
+    def result(self) -> bytes:
+        return bytes(self._data)
+
+
+def _object_bytes(remote_reads: RemoteReads, key: str) -> bytes | None:
+    """The bytes of the object ``key``, which a row read downloads in the run, read from the
+    remote into memory once per command (``cache.Published.linked_bytes``); None for a read that
+    fails, which is named once, and the walk reads that remote no more (``_remote_failed``). The
+    row read found the object on the remote, so any failure here is the remote's."""
+    contents = remote_reads.contents
+    if key in contents:
+        return contents[key]
+    if remote_reads.unreachable.is_set():
+        return None
+    storage = remote_reads.opened()
+    try:
+        # A caller of ``stage_decisions`` can hold a running event loop on this thread
+        results, read = reads.run_async(
+            lambda: storage.read_batch({key: _BytesReading()}, concurrency=1)
+        )
+    except exceptions.RemoteError as error:
+        detail = exceptions.describe_error(error)
+    else:
+        if key in read:
+            contents[key] = read[key]
+            return read[key]
+        detail = next((result["error"] for result in results if "error" in result), "no bytes came")
+    contents[key] = None
+    _remote_failed(remote_reads, f"could not read object {key}: {detail}")
+    return None
+
+
+def give_held_back_failures(remote_reads: RemoteReads | None, given: int) -> None:
+    """Give each failed size or byte read of ``remote_reads`` after the first ``given``, which
+    the command gave already: a walk whose warnings it held back met them, and the remote is
+    named once whatever walk met its failure."""
+    if remote_reads is not None:
+        for failure in remote_reads.failures[given:]:
+            logger.warning("%s", failure)
 
 
 class _WalkRows(settle.RowReads):
@@ -417,6 +494,7 @@ class _WalkRows(settle.RowReads):
                 run_key,
                 stage.outs,
                 self._cache_dir,
+                published=self._published,
                 jobs=self._jobs,
                 listings=listings,
                 downloaded=landed,
@@ -428,7 +506,7 @@ class _WalkRows(settle.RowReads):
             landed,
             listings
             if isinstance(found, run_cache.RowMiss)
-            else _row_listings(found, listings, self._cache_dir),
+            else _row_listings(found, listings, self._published),
             [],
         )
         self._downloads[stage.name] = downloads
@@ -785,6 +863,9 @@ class _WalkInputs(NamedTuple):
     tracked: Mapping[str, PvtData] | None
     restorable: Mapping[str, PvtData] | None
     linked: Collection[str]
+    # Each directory the tracked plan's restores make writable (``core.MissingTrackedFiles``),
+    # which the walk's restores find as the run's do
+    writable: Collection[pathlib.Path]
     # The plan's state-directory refusal, which refuses every stage before it reads anything
     # (``start.Start.refusal``)
     refusal: exceptions.ConfigError | OSError | None
@@ -872,6 +953,9 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
             read_sizes=None
             if remote_reads is None
             else functools.partial(_object_sizes, remote_reads),
+            read_object=None
+            if remote_reads is None
+            else functools.partial(_object_bytes, remote_reads),
         )
         walk = _Walk(
             pipeline=pipeline,
@@ -925,7 +1009,7 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
                         project.get_project_root(),
                         config.get_checkout_mode_order(),
                     ),
-                    set[pathlib.Path](),
+                    set(inputs.writable),
                     default_state_dir,
                 ),
             ),
@@ -1025,6 +1109,7 @@ def walk_plan(  # noqa: PLR0913 - the plan beside the run's options
                 tracked=plan.tracked,
                 restorable=plan.found.restorable,
                 linked=plan.found.linked,
+                writable=plan.found.writable,
                 refusal=plan.refusal,
                 links_refused=plan.links_refused,
             ),
@@ -1087,6 +1172,7 @@ def walk_run_cache(  # noqa: PLR0913 - the walk's options
                     tracked=None,
                     restorable=restorable,
                     linked=linked,
+                    writable=(),
                     refusal=None,
                     links_refused=None,
                 ),

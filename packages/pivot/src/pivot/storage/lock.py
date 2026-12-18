@@ -1474,13 +1474,14 @@ class StageLock:
 
     def write_problem(self) -> OSError | None:
         """The error ``write`` meets before it writes anything, as reads tell, or None: a
-        filesystem mounted read-only at the lock (``state_dir.on_read_only``), named by the lock;
-        the error making the lock's directory meets (``state_dir.made_dirs_problem``, as
-        ``cache.atomic_write_file``'s ``config.make_dirs`` meets it); a directory there this user
+        filesystem mounted read-only where the lock's replace lands
+        (``state_dir.entry_on_read_only``), named by the lock; the error making the lock's
+        directory meets (``state_dir.made_dirs_problem``, as ``cache.atomic_write_file``'s
+        ``config.make_dirs`` meets it); a directory there this user
         cannot write in and search, named by the lock. A write's files are staged under random
         names, so ``write`` checks this first, and a prediction of the write, which writes
         nothing, ends with the same error."""
-        if state_dir_mod.on_read_only(self.path):
+        if state_dir_mod.entry_on_read_only(self.path):
             return state_dir_mod.os_error(errno.EROFS, self.path)
         directory = self.path.parent
         problem = state_dir_mod.made_dirs_problem(directory)

@@ -843,8 +843,8 @@ def test_a_restore_that_fails_after_its_decision_keeps_that_decisions_outcome_an
     matches (restore), or its params are back to the values of an earlier run whose local
     run-cache row stands (run_cache). `pivot status --json` names that outcome and a run key.
     `pivot repro --json` decides the same, and the restore fails on the directory: the JSONL
-    `stage_complete` is failed, its reason is the permission error there, and its outcome and
-    run key are the ones `pivot status` named."""
+    `stage_complete` is failed, its reason is the permission error naming that directory, and
+    its outcome and run key are the ones `pivot status` named."""
     if outcome == "restore":
         root = _project(tmp_path, _NEW_FILE_STAGE)
     else:
@@ -873,7 +873,7 @@ def test_a_restore_that_fails_after_its_decision_keeps_that_decisions_outcome_an
         if line.startswith("{") and json.loads(line)["type"] == "stage_complete"
     ]
     assert event["status"] == types.StageStatus.FAILED, event
-    assert event["reason"].startswith(f"{_EACCES}: {output_parent}{os.sep}"), event
+    assert event["reason"] == f"{_EACCES}: {output_parent}", event
     assert (event["outcome"], event["run_key"]) == (outcome, predicted["run_key"]), event
 
 

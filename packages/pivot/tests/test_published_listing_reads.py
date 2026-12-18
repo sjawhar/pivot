@@ -7,8 +7,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from pivot import exceptions, types
-from pivot.storage import cache, listing, lock
+from pivot import exceptions, explain, loaders, types
+from pivot.storage import cache, listing, lock, stage_files
 from tests import helpers
 from tests import test_status_run_cache_walk as walk
 from tests.cli import test_shared_run_cache as shared
@@ -157,6 +157,95 @@ def test_a_read_past_a_refused_committed_listing_takes_no_listing_downloaded_at_
 
     with pytest.raises(exceptions.ListingUnavailableError, match=r"p=out\.listing"):
         listing.read(committed, record, tmp_path / "files", published=published)
+
+
+_RECORD = listing.record_of(_MEMBERS, listing.encode(_MEMBERS))
+
+
+@pytest.mark.parametrize(
+    ("downloaded", "record", "named"),
+    [
+        pytest.param(_OTHER_MEMBERS, _RECORD, "{path}", id="hash"),
+        pytest.param(
+            _MEMBERS,
+            types.DirHash(hash=_RECORD["hash"], size=_RECORD["size"], nfiles=2),
+            "cache object {hash}",
+            id="nfiles",
+        ),
+        pytest.param(
+            _MEMBERS,
+            types.DirHash(hash=_RECORD["hash"], size=10, nfiles=_RECORD["nfiles"]),
+            "cache object {hash}",
+            id="size",
+        ),
+    ],
+)
+def test_a_downloaded_listing_that_does_not_fit_its_record_is_refused_in_the_runs_words(
+    tmp_path: pathlib.Path,
+    caplog: pytest.LogCaptureFixture,
+    downloaded: listing.DirListing,
+    record: types.DirHash,
+    named: str,
+) -> None:
+    """A listing a row's read downloaded at the hash a record names stands in for the cache
+    object that download leaves. Where it does not fit the record (its bytes hash to another
+    value, or it lists another file count or size), a consumer's read of the listing the walk
+    read (``explain.listed_file_hashes``) and an output check's read of the cache as the
+    downloads leave it (``stage_files.restore_outputs_to_hashes``) refuse it in the words the
+    run's read of that cache object gives: a hash refusal names the object's path in the cache,
+    a count or size refusal names the object by its hash."""
+    run_files = tmp_path / "run" / "files"
+    held = cache.get_cache_path(run_files, record["hash"])
+    held.parent.mkdir(parents=True)
+    held.write_bytes(listing.encode(downloaded))
+    with pytest.raises(exceptions.CorruptListingError) as ran:
+        listing.read(None, record, run_files, recorded_by=listing.RUN_CACHE_ROW_RECORDS)
+    root = tmp_path / "predicted"
+    files = root / ".pivot" / "cache" / "files"
+    files.mkdir(parents=True)
+    words = str(ran.value).replace(str(run_files), str(files))
+    published = cache.Published(files)
+    published.add_row(set[str](), {record["hash"]: downloaded})
+    output = helpers.artifact_ref(helpers.WORKER_STAGE, tag=types.ArtifactTag.DIRECTORY)
+    directory = output.identity
+    consumed = types.ArtifactRef(
+        identity=types.directory_file_identity(directory, "a.yaml"),
+        format=loaders.Text(),
+        python_type=str,
+        tag=types.ArtifactTag.DATA,
+        directory=directory,
+    )
+    unreadable = dict[types.ArtifactIdentity, str]()
+
+    explain.listed_file_hashes(
+        {directory: record},
+        {directory.producer: None},
+        [consumed],
+        {directory.producer: root / ".pivot" / "stages"},
+        files,
+        unreadable,
+        resolved=lambda _directory, _hash: explain.WalkListing(downloaded),
+        published=cache.Published(files),
+    )
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.stage_files"):
+        checked = stage_files.restore_outputs_to_hashes(
+            helpers.workspace_store(root, {}),
+            [output],
+            {directory: record},
+            None,
+            restore=False,
+            report_changes=True,
+            recorded_by=listing.RUN_CACHE_ROW_RECORDS,
+            published=published,
+        )
+
+    place = named.format(path=cache.get_cache_path(files, record["hash"]), hash=record["hash"])
+    assert words.startswith(f"{place}: "), words
+    assert unreadable == {consumed.identity: words}
+    assert checked.unavailable == [output]
+    assert [r.getMessage() for r in caplog.records if r.name == "pivot.storage.stage_files"] == [
+        f"{words}. {ran.value.remedy}"
+    ]
 
 
 # =============================================================================

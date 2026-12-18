@@ -37,6 +37,7 @@ if TYPE_CHECKING:
         Mapping,
         Sequence,
     )
+    from io import BufferedIOBase
     from pathlib import Path
 
     from gcloud.aio.storage import Storage, StreamResponse
@@ -144,10 +145,10 @@ def _emulated() -> bool:
     return is_dev
 
 
-def _md5_base64(path: Path) -> str:
-    """The file's MD5 as Cloud Storage reports it in ``md5Hash`` (base64 of the digest)."""
-    with path.open("rb") as f:
-        digest = hashlib.file_digest(f, lambda: hashlib.md5(usedforsecurity=False)).digest()
+def _md5_base64(body: BufferedIOBase) -> str:
+    """The MD5 of ``body``, open at its start, as Cloud Storage reports it in ``md5Hash``
+    (base64 of the digest)."""
+    digest = hashlib.file_digest(body, lambda: hashlib.md5(usedforsecurity=False)).digest()
     return base64.b64encode(digest).decode()
 
 
@@ -451,21 +452,16 @@ class GCSRemote:
         body, a short object) would otherwise count as uploaded.
         """
         key = keys.hash_to_key(self._prefix, hash_)
-        if isinstance(source, bytes):
-            size, md5, sent = len(source), _md5_base64_of(source), "the bytes sent"
-        else:
-            size = source.stat().st_size
-            md5 = await asyncio.to_thread(_md5_base64, source)
-            sent = "the local file"
+        with keys.open_upload(source) as opened:
+            size, sent = opened.size, opened.described
+            md5 = await asyncio.to_thread(_md5_base64, opened.body)
 
         async def send() -> object:
-            with (
-                contextlib.nullcontext(source) if isinstance(source, bytes) else source.open("rb")
-            ) as body:
+            with keys.open_upload(source) as opened:
                 return await client.upload(
                     self._bucket,
                     key,
-                    body,
+                    opened.body,
                     content_type=_OCTET_STREAM,
                     force_resumable_upload=False,
                     timeout=self._timeout,  # pyright: ignore[reportArgumentType] - gcloud-aio passes an aiohttp.ClientTimeout through

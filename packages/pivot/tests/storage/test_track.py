@@ -8,7 +8,7 @@ import xxhash
 import yaml
 
 from pivot import exceptions, types
-from pivot.storage import listing, track
+from pivot.storage import cache, listing, track
 from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support
 
 _A = xxhash.xxh64(b"a").hexdigest()
@@ -600,7 +600,12 @@ def test_tracked_members_are_read_from_the_listing_file_beside_the_pvt(
     track.write_pvt_file(tmp_path / "images.pvt", _RECORD)
     (tmp_path / "images.pvt.listing").write_bytes(_LISTING)
 
-    assert track.tracked_members(tmp_path / "images", _RECORD, cache_dir=None) == _MEMBERS
+    assert (
+        track.tracked_members(
+            tmp_path / "images", _RECORD, cache_dir=None, published=cache.Published(None)
+        )
+        == _MEMBERS
+    )
 
 
 def test_tracked_members_fall_back_to_the_cache_object_at_the_directory_hash(
@@ -614,7 +619,12 @@ def test_tracked_members_fall_back_to_the_cache_object_at_the_directory_hash(
     cache_object.write_bytes(_LISTING)
     track.write_pvt_file(tmp_path / "images.pvt", _RECORD)
 
-    assert track.tracked_members(tmp_path / "images", _RECORD, cache_dir) == _MEMBERS
+    assert (
+        track.tracked_members(
+            tmp_path / "images", _RECORD, cache_dir, published=cache.Published(cache_dir)
+        )
+        == _MEMBERS
+    )
 
 
 def test_tracked_members_refuse_a_listing_file_that_does_not_hash_to_the_pvt(
@@ -625,7 +635,9 @@ def test_tracked_members_refuse_a_listing_file_that_does_not_hash_to_the_pvt(
     (tmp_path / "images.pvt.listing").write_bytes(_LISTING.replace(b"a.txt", b"b.txt"))
 
     with pytest.raises(exceptions.CorruptListingError, match=r"images\.pvt\.listing"):
-        track.tracked_members(tmp_path / "images", _RECORD, cache_dir=None)
+        track.tracked_members(
+            tmp_path / "images", _RECORD, cache_dir=None, published=cache.Published(None)
+        )
 
 
 # Directory .pvt files an older pivot wrote, with the directory's files inline
@@ -795,7 +807,12 @@ def test_tracked_members_of_an_old_directory_pvt_are_the_files_it_lists(
     pvt_data = track.read_pvt_file(pvt_path)
     assert pvt_data is not None
 
-    assert track.tracked_members(tmp_path / "images", pvt_data, cache_dir=None) == _MEMBERS
+    assert (
+        track.tracked_members(
+            tmp_path / "images", pvt_data, cache_dir=None, published=cache.Published(None)
+        )
+        == _MEMBERS
+    )
     assert pvt_path.read_text() == _OLD_PVT, "an old .pvt is never rewritten"
 
 

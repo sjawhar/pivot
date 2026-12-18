@@ -122,6 +122,9 @@ def test_downloaded_ownership_evidence_matches_repro(
     ) as root:
         walk._helper_config(root, bucket.remote.url, cache={"checkout_mode": ["copy"]})
         output = _helper_pending_ownership(runner, root, evidence)
+        dry_run = walk._invoke(runner, "repro", "--dry-run", "--json", "--remote-run-cache")
+        foreseen = json.loads(dry_run.stdout)["stages"]["p/b"]
+        assert "value.txt" not in foreseen["reason"], foreseen
         predicted, ran = walk._helper_every_outcome(runner, root)
 
         assert {stage: outcome for stage, (outcome, _) in ran.items()} == {
@@ -166,6 +169,88 @@ def test_downloaded_ownership_evidence_does_not_claim_an_unlisted_user_sidecar(
         assert (output / "value.txt").read_text() == "old\n"
         assert (output / "user.txt").read_text() == "user\n"
         assert (output / "user.txt.pvt").read_text() == user_sidecar
+
+
+# p/a writes its input's text as a file; p/b writes a directory, as _PIPELINE's p/b does.
+_LINKED_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, stage
+
+
+@stage
+def a(text: str) -> str:
+    return text
+
+
+@stage
+def b(tree: dict[str, str]) -> Annotated[dict[str, str], directory]:
+    return tree
+
+
+with Pipeline("p") as pipeline:
+    a(pipeline.input("a.txt", t=str))
+    b(pipeline.input("b.yaml", t=dict[str, str]))
+"""
+
+# The bytes of an object a sidecar links to, and whether reading them as that sidecar refuses
+# replacing the output named ``b`` beside it.
+_LINKED_OBJECTS = [
+    pytest.param("path: b\nhash: 0123456789abcdef\nsize: 1\n", True, id="names-the-output"),
+    pytest.param(
+        "path: other.txt\nhash: 0123456789abcdef\nsize: 1\n", False, id="names-another-path"
+    ),
+    pytest.param("plain text\n", True, id="not-a-pvt"),
+]
+
+
+def _helper_linked_sidecar(runner: click.testing.CliRunner, root: pathlib.Path) -> pathlib.Path:
+    """Run and push both stages with their rows, then leave only p/a's remote row to restore
+    p/a, whose read downloads p/a's object K, and p/b's output missing with its sidecar
+    `data/p/b.pvt` a symlink to K's path in the cache, dangling until that download. Returns
+    p/b's output."""
+    walk._invoke(runner, "repro", "--push")
+    a_lock = shared._lock_data(root, "p/a")
+    ((identity, record),) = a_lock["output_hashes"].items()
+    assert "output_paths" in a_lock
+    objects = root / ".pivot" / "cache" / "files"
+    (root / a_lock["output_paths"][identity]).unlink()
+    shared._stage_lock_path(root, "p/a").unlink()
+    cache.get_cache_path(objects, record["hash"]).unlink()
+    shutil.rmtree(root / ".pivot" / "state.lmdb")
+    output = root / "data" / "p" / "b"
+    shutil.rmtree(output)
+    sidecar = output.with_name("b.pvt")
+    sidecar.symlink_to(cache.get_cache_path(objects, record["hash"]))
+    assert sidecar.is_symlink() and not sidecar.exists()
+    return output
+
+
+@pytest.mark.parametrize(("text", "refused"), _LINKED_OBJECTS)
+def test_a_sidecar_linked_to_an_object_an_earlier_row_downloads_is_read_as_repro_reads_it(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    bucket: helpers.S3Bucket,
+    text: str,
+    refused: bool,
+) -> None:
+    """p/b's output is missing and its sidecar is a symlink to p/a's object K, which only p/a's
+    remote row brings. The run downloads K with that row, then reads the sidecar through the link
+    before it restores p/b: K's bytes as a .pvt naming p/b's output, or bytes that are no .pvt,
+    refuse the restore, and a .pvt naming another path lets it through. Every prediction reads
+    K's bytes from the remote and agrees: in each outcome, in the dry run's reason for p/b, and
+    in what the run leaves."""
+    files = {"data/raw/a.txt": text, "data/raw/b.yaml": yaml.safe_dump({"value.txt": "v\n"})}
+    with walk._clone(runner, tmp_path, bucket.remote.url, _LINKED_PIPELINE, files) as root:
+        walk._helper_config(root, bucket.remote.url, cache={"checkout_mode": ["copy"]})
+        output = _helper_linked_sidecar(runner, root)
+        dry_run = walk._invoke(runner, "repro", "--dry-run", "--json", "--remote-run-cache")
+        foreseen = json.loads(dry_run.stdout)["stages"]["p/b"]
+        predicted, ran = walk._helper_every_outcome(runner, root)
+
+        walk._helper_assert_every_agrees(predicted, ran)
+        assert ("data/p/b.pvt" in foreseen["reason"]) is refused, foreseen
+        assert output.exists() is not refused
 
 
 @pytest.mark.parametrize("recorded", [None, "abcdef0000000001"], ids=["absent", "mismatched"])
@@ -285,3 +370,141 @@ def test_committed_ownership_listing_precedes_a_downloaded_snapshot(tmp_path: pa
     assert ownership.stage_members(output, claims) == {
         output / "value.txt.pvt": frozenset(["abcdef0000000002"])
     }
+
+
+# =============================================================================
+# A .pvt that is a symlink to an object only an earlier row's read downloads
+# =============================================================================
+
+_LINKED_TRACKER = "path: data.txt\nhash: 0123456789abcdef\nsize: 1\n"
+
+
+def _helper_linked(
+    objects: pathlib.Path, link: pathlib.Path, text: str
+) -> tuple[cache.Published, bytes]:
+    """Make ``link`` a symlink to the cache path of the object holding ``text``, which the cache
+    lacks and an earlier row's read downloads. Returns a prediction's view of that download,
+    which reads the object's bytes from the remote (``read_object``), and those bytes."""
+    data = text.encode()
+    key = xxhash.xxh64(data).hexdigest()
+    link.symlink_to(cache.get_cache_path(objects, key))
+    published = cache.Published(objects, read_object={key: data}.get)
+    published.add_row({key}, {})
+    return published, data
+
+
+def _helper_download(objects: pathlib.Path, data: bytes) -> None:
+    """Put ``data`` in the cache at ``objects`` as the run's download of its object does."""
+    held = cache.get_cache_path(objects, xxhash.xxh64(data).hexdigest())
+    held.parent.mkdir(parents=True, exist_ok=True)
+    held.write_bytes(data)
+
+
+@pytest.mark.parametrize(("text", "refused"), _LINKED_OBJECTS)
+@pytest.mark.usefixtures("set_project_root")
+def test_a_linked_sidecar_is_read_from_the_bytes_the_download_brings(
+    tmp_path: pathlib.Path, text: str, refused: bool
+) -> None:
+    """An output's sidecar is a symlink to an object only an earlier row's read downloads. A
+    prediction reads that object's bytes from the remote and finds what the run finds once the
+    download put the object in the cache: an overlap where they name the output or are no .pvt,
+    none where they name another path."""
+    objects = tmp_path / ".pivot" / "cache" / "files"
+    output = tmp_path / "b"
+    published, data = _helper_linked(objects, tmp_path / "b.pvt", text)
+    replacements = [ownership.stage_output(output, "p/b")]
+
+    foreseen = ownership.find_output_overlaps(tmp_path, replacements, published=published)
+    _helper_download(objects, data)
+    ran = ownership.find_output_overlaps(tmp_path, replacements, published=cache.Published(objects))
+
+    assert foreseen == ran
+    assert bool(ran) is refused
+
+
+@pytest.mark.usefixtures("set_project_root")
+def test_a_linked_pvt_in_an_output_is_refused_in_the_runs_words(tmp_path: pathlib.Path) -> None:
+    """A ``*.pvt`` in an output, no member of it, is a symlink to an object only an earlier row's
+    read downloads. A prediction reads that object's bytes from the remote and refuses replacing
+    the output in the words of the run, which reads the object once the download put it in the
+    cache: naming the path the bytes track."""
+    objects = tmp_path / ".pivot" / "cache" / "files"
+    output = tmp_path / "out"
+    output.mkdir()
+    published, data = _helper_linked(objects, output / "x.pvt", _LINKED_TRACKER)
+    replacements = [ownership.stage_output(output, "p/b")]
+
+    foreseen = ownership.find_output_overlaps(
+        tmp_path, replacements, lambda _path: {}, published=published
+    )
+    _helper_download(objects, data)
+    ran = ownership.find_output_overlaps(
+        tmp_path, replacements, lambda _path: {}, published=cache.Published(objects)
+    )
+
+    words = [str(ownership.ownership_error(tmp_path, overlaps)) for overlaps in (foreseen, ran)]
+    assert words[0] == words[1]
+    assert "tracked path 'out/data.txt' (sidecar 'out/x.pvt')" in words[1], words
+
+
+@pytest.mark.usefixtures("set_project_root")
+def test_a_linked_pvt_member_of_an_output_is_the_stages_as_the_run_reads_it(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A ``*.pvt`` in an output that the stage recorded with an object's content is a symlink to
+    that object, which only an earlier row's read downloads. A prediction reads the link as that
+    object (``cache.Published.link_key``) and counts the file the stage's, as the run does once
+    the download put the object in the cache."""
+    objects = tmp_path / ".pivot" / "cache" / "files"
+    output = tmp_path / "out"
+    output.mkdir()
+    sidecar = output / "x.pvt"
+    published, data = _helper_linked(objects, sidecar, _LINKED_TRACKER)
+    members = {sidecar: frozenset([xxhash.xxh64(data).hexdigest()])}
+    replacements = [ownership.stage_output(output, "p/b")]
+
+    foreseen = ownership.find_output_overlaps(
+        tmp_path, replacements, lambda _path: members, published=published
+    )
+    _helper_download(objects, data)
+    ran = ownership.find_output_overlaps(
+        tmp_path, replacements, lambda _path: members, published=cache.Published(objects)
+    )
+
+    assert foreseen == ran == []
+
+
+def _helper_swap_target(
+    root: pathlib.Path, objects: pathlib.Path, output: pathlib.Path, view: cache.Published
+) -> ownership.ForcedRestore:
+    """The restore of p/b's ``output`` whose stage's claims, which record nothing, read the cache
+    at ``objects`` in ``view``."""
+    claims = ownership.stage_claims(root, {}, None, cache_dir=objects, published=view)
+    return ownership.ForcedRestore(
+        replacement=ownership.stage_output(output, "p/b"), restored=None, claims=lambda: claims
+    )
+
+
+@pytest.mark.usefixtures("set_project_root")
+def test_a_swap_reads_a_linked_sidecar_in_its_stages_view(tmp_path: pathlib.Path) -> None:
+    """The check a restore's swap makes (``ownership.swap_refusal``) reads an output's sidecar
+    that is a symlink to an object only an earlier row's read downloads in the view its stage's
+    claims give: a prediction's claims read the object's bytes from the remote, and a .pvt naming
+    another path blocks nothing, as in the run once the download put the object in the cache."""
+    objects = tmp_path / ".pivot" / "cache" / "files"
+    output = tmp_path / "b"
+    output.mkdir()
+    published, data = _helper_linked(
+        objects, tmp_path / "b.pvt", "path: other.txt\nhash: 0123456789abcdef\nsize: 1\n"
+    )
+
+    foreseen = ownership.swap_refusal(
+        tmp_path, _helper_swap_target(tmp_path, objects, output, published), output
+    )
+    _helper_download(objects, data)
+    ran = ownership.swap_refusal(
+        tmp_path, _helper_swap_target(tmp_path, objects, output, cache.Published(objects)), output
+    )
+
+    assert foreseen is None
+    assert ran is None

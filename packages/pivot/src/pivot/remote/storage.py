@@ -16,7 +16,6 @@ if TYPE_CHECKING:
         AsyncIterator,
         Awaitable,
         Callable,
-        Generator,
         Mapping,
         Sequence,
     )
@@ -241,18 +240,6 @@ async def _read_verified[T](
     return reading.result()
 
 
-def _parts(source: Path | bytes) -> Generator[bytes]:
-    """``source``'s bytes, ``STREAM_CHUNK_SIZE`` at a time: a file read a part at a time, or
-    slices of bytes held in memory."""
-    if isinstance(source, bytes):
-        for start in range(0, len(source), STREAM_CHUNK_SIZE):
-            yield source[start : start + STREAM_CHUNK_SIZE]
-        return
-    with source.open("rb") as f:
-        while chunk := f.read(STREAM_CHUNK_SIZE):
-            yield chunk
-
-
 async def _stream_upload(
     s3: S3Client,
     bucket: str,
@@ -261,20 +248,18 @@ async def _stream_upload(
 ) -> None:
     """Upload a local file, or bytes held in memory, to S3: one ``put_object`` up to
     ``STREAM_CHUNK_SIZE``, a multipart upload above it, so a large file is never read whole."""
-    size = len(source) if isinstance(source, bytes) else source.stat().st_size
+    with keys.open_upload(source) as opened:
+        if opened.size <= STREAM_CHUNK_SIZE:
+            await s3.put_object(Bucket=bucket, Key=key, Body=opened.body.read())
+            return
 
-    if size <= STREAM_CHUNK_SIZE:
-        body = source if isinstance(source, bytes) else source.read_bytes()
-        await s3.put_object(Bucket=bucket, Key=key, Body=body)
-        return
+        # For large files, use multipart upload
+        mpu = await s3.create_multipart_upload(Bucket=bucket, Key=key)
+        upload_id: str = mpu["UploadId"]
+        parts = list[_MultipartPart]()
 
-    # For large files, use multipart upload
-    mpu = await s3.create_multipart_upload(Bucket=bucket, Key=key)
-    upload_id: str = mpu["UploadId"]
-    parts = list[_MultipartPart]()
-
-    try:
-        with contextlib.closing(_parts(source)) as chunks:
+        try:
+            chunks = iter(lambda: opened.body.read(STREAM_CHUNK_SIZE), b"")
             for part_number, chunk in enumerate(chunks, start=1):
                 part_response = await s3.upload_part(
                     Bucket=bucket,
@@ -285,19 +270,19 @@ async def _stream_upload(
                 )
                 parts.append(_MultipartPart(PartNumber=part_number, ETag=part_response["ETag"]))
 
-        await s3.complete_multipart_upload(
-            Bucket=bucket,
-            Key=key,
-            UploadId=upload_id,
-            MultipartUpload={"Parts": parts},  # pyright: ignore[reportArgumentType] - _MultipartPart is compatible with CompletedPartTypeDef
-        )
-    except Exception:
-        try:
-            await s3.abort_multipart_upload(Bucket=bucket, Key=key, UploadId=upload_id)
-        except Exception as abort_error:
-            reason = exceptions.describe_error(abort_error)
-            logger.warning(f"Failed to abort multipart upload {upload_id}: {reason}")
-        raise
+            await s3.complete_multipart_upload(
+                Bucket=bucket,
+                Key=key,
+                UploadId=upload_id,
+                MultipartUpload={"Parts": parts},  # pyright: ignore[reportArgumentType] - _MultipartPart is compatible with CompletedPartTypeDef
+            )
+        except Exception:
+            try:
+                await s3.abort_multipart_upload(Bucket=bucket, Key=key, UploadId=upload_id)
+            except Exception as abort_error:
+                reason = exceptions.describe_error(abort_error)
+                logger.warning(f"Failed to abort multipart upload {upload_id}: {reason}")
+            raise
 
 
 class S3Remote:

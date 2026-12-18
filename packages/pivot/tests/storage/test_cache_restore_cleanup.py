@@ -9,12 +9,15 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from pivot import exceptions
 from pivot.storage import cache, listing, ownership, track
 from pivot.types import HashInfo, is_dir_hash
 
 if TYPE_CHECKING:
     import pathlib
     from collections.abc import Callable
+
+    from pivot.types import FileHash
 
 
 def _helper_cleanup_case(
@@ -56,6 +59,300 @@ def _helper_cleanup_case(
         target["restored_members"] = members
     check = functools.partial(ownership.refuse_swap, root, target)
     return path, record, members, cache_dir, orphan, check
+
+
+def _helper_words(error: object) -> tuple[str, object, str] | None:
+    """What a restore error says: its class, its number and the path it names."""
+    if not isinstance(error, OSError):
+        return None
+    return type(error).__name__, error.errno, str(error.filename)
+
+
+def _helper_restores(
+    path: pathlib.Path,
+    record: HashInfo,
+    cache_dir: pathlib.Path,
+    members: listing.DirListing | None,
+    state_dir: pathlib.Path,
+    check: Callable[[pathlib.Path], None],
+) -> tuple[OSError | exceptions.CacheError | bool | None, OSError | bool]:
+    """The prediction of a COPY restore of ``record`` at ``path``, then the restore itself, or
+    the ``OSError`` it raises."""
+    modes = [cache.CheckoutMode.COPY]
+    problem = cache.restore_problem(
+        path,
+        record,
+        cache_dir,
+        cache.ForeseenRestores({}, set(), state_dir),
+        members=members,
+        checkout_modes=modes,
+        before_swap=check,
+    )
+    try:
+        restored = cache.restore_from_cache(
+            path,
+            record,
+            cache_dir,
+            checkout_modes=modes,
+            state_dir=state_dir,
+            members=members,
+            before_swap=check,
+        )
+    except OSError as error:
+        return problem, error
+    return problem, restored
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root removes a directory whatever its modes")
+@pytest.mark.usefixtures("set_project_root")
+@pytest.mark.parametrize(
+    ("kind", "locked", "mode", "words"),
+    [
+        pytest.param(
+            "directory-staging",
+            ".",
+            0o300,
+            ("PermissionError", errno.EACCES, "."),
+            id="staging-directory-unreadable",
+        ),
+        pytest.param(
+            "directory-staging",
+            "sub",
+            0o000,
+            ("PermissionError", errno.EACCES, "sub"),
+            id="staging-directory-with-an-unreadable-directory",
+        ),
+        pytest.param(
+            "checked-backup",
+            "sub",
+            0o600,
+            ("OSError", errno.ENOTEMPTY, "sub"),
+            id="backup-with-an-unsearchable-directory",
+        ),
+        pytest.param(
+            "single-file",
+            "sub",
+            0o000,
+            ("PermissionError", errno.EACCES, "sub"),
+            id="file-staging-path-with-an-unreadable-directory",
+        ),
+    ],
+)
+def test_restore_foresees_the_removal_of_a_directory_a_killed_restore_left(
+    tmp_path: pathlib.Path,
+    kind: str,
+    locked: str,
+    mode: int,
+    words: tuple[str, int, str],
+) -> None:
+    """A killed restore left a directory where the restore removes its temporaries: its staging
+    directory, a backup its check lets go, or a directory at a file's staging path. The removal
+    (``shutil.rmtree`` with ``_make_writable_and_retry``) cannot open a directory without its
+    read bit (EACCES, never retried); where a directory lacks its search bit, no file in it can
+    be unlinked, so the walk gives up on that directory and its rmdir fails (ENOTEMPTY). The
+    restore fails there, and the prediction names the same error, path and words, read from the
+    same kernel and the same uid."""
+    path, record, members, cache_dir, orphan, check = _helper_cleanup_case(tmp_path, kind)
+    (orphan / locked).mkdir(parents=True, exist_ok=True)
+    (orphan / locked / "left.txt").write_text("left")
+    (orphan / locked).chmod(mode)
+    name, number, named = words
+
+    problem, met = _helper_restores(path, record, cache_dir, members, tmp_path / ".pivot", check)
+
+    assert isinstance(met, OSError), met
+    assert _helper_words(problem) == _helper_words(met) == (name, number, str(orphan / named))
+    assert str(problem) == str(met)
+    assert not path.exists()
+
+
+@pytest.mark.usefixtures("set_project_root")
+def test_restore_removes_a_directory_a_killed_restore_left_where_it_can(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A killed restore's staging directory holds a directory this user may read, search and
+    write: the removal takes it, the restore restores, and the prediction foresees nothing."""
+    path, record, members, cache_dir, orphan, check = _helper_cleanup_case(
+        tmp_path, "directory-staging"
+    )
+    (orphan / "sub").mkdir(parents=True)
+    (orphan / "sub" / "left.txt").write_text("left")
+
+    problem, met = _helper_restores(path, record, cache_dir, members, tmp_path / ".pivot", check)
+
+    assert (problem, met) == (None, True)
+    assert not orphan.exists()
+    assert (path / "cached.txt").read_text() == "cached bytes"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a directory whatever its modes")
+@pytest.mark.usefixtures("set_project_root")
+def test_restore_keeps_a_directory_backup_its_check_refuses_without_foreseeing_its_removal(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A killed restore's backup holds a directory this user cannot read: the backup's check
+    cannot prove it holds no user file, so the restore keeps it, with a warning, and restores.
+    The prediction checks it first too, so it foresees no failure of a removal the restore
+    never makes, where the removal would fail on that directory (EACCES)."""
+    path, record, members, cache_dir, backup, check = _helper_cleanup_case(
+        tmp_path, "checked-backup"
+    )
+    (backup / "locked").mkdir(parents=True)
+    (backup / "locked").chmod(0)
+
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.cache"):
+        problem, met = _helper_restores(
+            path, record, cache_dir, members, tmp_path / ".pivot", check
+        )
+
+    assert (problem, met) == (None, True)
+    assert (backup / "locked").is_dir()
+    assert f"Keeping interrupted restore backup {backup}: " in caplog.text
+    assert (path / "cached.txt").read_text() == "cached bytes"
+
+
+@pytest.mark.usefixtures("set_project_root")
+def test_restore_foresees_a_backup_another_user_left_in_a_group_shared_directory(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The output's directory is shared by group (2775), and another member's restore renamed
+    that member's output aside (0o755) and could not remove it. Its check finds no user file,
+    but the group may not unlink its files, so the walk gives up on it and its rmdir fails
+    (ENOTEMPTY), naming the backup. Without root no test makes another user own an entry, so
+    only the effective uid the prediction reads is another member's; the restore under the real
+    owner removes the backup and restores."""
+    path, record, members, cache_dir, backup, check = _helper_cleanup_case(
+        tmp_path, "checked-backup"
+    )
+    path.parent.chmod(0o2775)
+    backup.mkdir()
+    (backup / "cached.txt").write_text("their bytes")
+    backup.chmod(0o755)
+    state_dir = tmp_path / ".pivot"
+
+    with monkeypatch.context() as other_user:
+        other_user.setattr(os, "geteuid", functools.partial(operator.add, os.geteuid(), 1))
+        problem = cache.restore_problem(
+            path,
+            record,
+            cache_dir,
+            cache.ForeseenRestores({}, set(), state_dir),
+            members=members,
+            checkout_modes=[cache.CheckoutMode.COPY],
+            before_swap=check,
+        )
+    _, met = _helper_restores(path, record, cache_dir, members, state_dir, check)
+
+    assert _helper_words(problem) == ("OSError", errno.ENOTEMPTY, str(backup))
+    assert met is True
+    assert not backup.exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes in a directory whatever its modes")
+@pytest.mark.usefixtures("set_project_root")
+def test_restore_writes_where_its_cleanup_made_its_own_directory_writable(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The output's directory is this user's, its owner write bit clear, the output is gone, and
+    a killed restore's staging file is still there. The removal of that file sets the bit and
+    tries again, so the restore can then stage the output there and restores; the prediction
+    keeps that bit for the rest of the restore and foresees nothing."""
+    path, record, members, cache_dir, orphan, check = _helper_cleanup_case(tmp_path, "single-file")
+    orphan.write_text("interrupted bytes")
+    path.parent.chmod(0o555)
+
+    problem, met = _helper_restores(path, record, cache_dir, members, tmp_path / ".pivot", check)
+
+    assert (problem, met) == (None, True)
+    assert not orphan.exists()
+    assert path.read_text() == "cached bytes"
+
+
+def _helper_saved(root: pathlib.Path, name: str) -> str:
+    """The hash of the object a COPY save of the file ``root/name``, holding its name, puts in
+    the cache at ``root/cache/files``."""
+    source = root / name
+    source.write_text(name)
+    source.chmod(0o644)
+    cache_dir = root / "cache" / "files"
+    return cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)["hash"]
+
+
+def _helper_said(
+    outcome: OSError | exceptions.CacheError | bool | None,
+) -> tuple[str, object, object] | bool | None:
+    """What a restore's outcome or its prediction says: for an ``OSError``, its class, its number
+    and the path it names; for a refusal, its class and message; else the outcome itself."""
+    if isinstance(outcome, OSError):
+        return type(outcome).__name__, outcome.errno, str(outcome.filename)
+    if isinstance(outcome, exceptions.CacheError):
+        return type(outcome).__name__, str(outcome), None
+    return outcome
+
+
+def _helper_ran(restore: Callable[[], bool]) -> tuple[str, object, object] | bool | None:
+    """What ``restore`` says (``_helper_said``): its return, else the error it raises."""
+    try:
+        return _helper_said(restore())
+    except (OSError, exceptions.CacheError) as error:
+        return _helper_said(error)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes in a directory whatever its modes")
+@pytest.mark.usefixtures("set_project_root")
+def test_a_cleanup_s_chmod_stays_for_a_later_restore_after_its_own_restore_is_refused(
+    tmp_path: pathlib.Path,
+) -> None:
+    """``res`` is this user's, mode 0555, and no COPY is among the checkout modes. The restore of
+    ``res/a.bin``, recorded executable over a cache object that is not, first removes the staging
+    file a killed restore left beside it, which sets ``res``'s owner write bit, then refuses the
+    link (``CacheModeCollisionError``). The run keeps that bit, so the restore of the absent
+    ``res/c.txt`` after it stages there and restores. The prediction of both, each as a stage's
+    (its preflight first) through one ``ForeseenRestores``, foresees the same."""
+    cache_dir = tmp_path / "cache" / "files"
+    res = tmp_path / "res"
+    res.mkdir()
+    restores: list[tuple[pathlib.Path, FileHash]] = [
+        (res / "a.bin", {"hash": _helper_saved(tmp_path, "a.bin"), "isexec": True}),
+        (res / "c.txt", {"hash": _helper_saved(tmp_path, "c.txt"), "isexec": False}),
+    ]
+    (res / "a.bin").write_text("edited")
+    orphan = cache.restore_staging_path(res / "a.bin")
+    orphan.write_text("interrupted bytes")
+    res.chmod(0o555)
+    modes = [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.SYMLINK]
+    state_dir = tmp_path / ".pivot"
+    foreseen = cache.ForeseenRestores({}, set(), state_dir)
+
+    predicted = [
+        _helper_said(
+            cache.restore_preflight_problem(path, record, cache_dir, foreseen, checkout_modes=modes)
+            or cache.restore_problem(path, record, cache_dir, foreseen, checkout_modes=modes)
+        )
+        for path, record in restores
+    ]
+    ran = [
+        _helper_ran(
+            functools.partial(
+                cache.restore_from_cache,
+                path,
+                record,
+                cache_dir,
+                checkout_modes=modes,
+                state_dir=state_dir,
+            )
+        )
+        for path, record in restores
+    ]
+
+    refused, restored = ran
+    assert predicted == [refused, None]
+    assert restored is True
+    assert isinstance(refused, tuple)
+    assert refused[0] == "CacheModeCollisionError"
+    assert not orphan.exists()
+    assert (res / "a.bin").read_text() == "edited"
+    assert (res / "c.txt").read_text() == "c.txt"
 
 
 @pytest.mark.usefixtures("set_project_root")

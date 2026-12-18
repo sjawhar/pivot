@@ -479,6 +479,28 @@ class _CachedListing(NamedTuple):
     path: pathlib.Path
 
 
+def _check_cached(
+    data: bytes, record: DirHash, path: pathlib.Path, *, recorded_by: str
+) -> _CachedListing:
+    """``data``, the bytes of the cache's listing object at ``path``, checked against ``record``
+    (``check``, naming ``path`` and ``recorded_by``). Bytes of another hash raise
+    ``CachedListingHashError`` with ``check``'s message."""
+    try:
+        return _CachedListing(check(data, record, path, recorded_by=recorded_by), path)
+    except exceptions.CorruptListingError as e:
+        raise exceptions.CachedListingHashError(str(e)) from e
+
+
+def _downloaded(
+    cache_dir: pathlib.Path, record: DirHash, members: DirListing, *, recorded_by: str
+) -> _CachedListing:
+    """``members``, a listing a remote read downloaded at ``record``'s hash, as the cache object
+    that download puts at its path in the configured cache (``cache.get_cache_path``), checked
+    as the run's read of that object checks it (``_check_cached``)."""
+    path = cache.get_cache_path(cache_dir, record["hash"])
+    return _check_cached(encode(members), record, path, recorded_by=recorded_by)
+
+
 def _read_cached(
     cache_dir: pathlib.Path | None,
     record: DirHash,
@@ -488,10 +510,10 @@ def _read_cached(
     published: cache.Published | None = None,
 ) -> _CachedListing | None:
     """The cache's listing object at ``record``'s hash (``cache.resolve_cache_object_path``),
-    its bytes checked against ``record`` (``check``), or None with no cache or no such object.
-    Where neither the configured nor the legacy cache holds it, the listing a row's read
-    downloaded (``published``, ``cache.Published.listings``) is that object, at its path in the
-    configured cache, as the run reads it once the download put it there.
+    its bytes checked against ``record`` (``_check_cached``), or None with no cache or no such
+    object. Where neither the configured nor the legacy cache holds it, the listing a row's read
+    downloaded (``published``, ``cache.Published.listings``; None answers as an empty one) is
+    that object, as the run reads it once the download put it there (``_downloaded``).
     The lookup's ``OSError`` (a prefix directory this user cannot search) is raised as it is.
     An object that cannot be read raises ``ListingUnavailableError`` from the ``OSError``,
     naming the object and the operating system's reason (``_unreadable_reason``). An object
@@ -504,21 +526,20 @@ def _read_cached(
         downloaded = None if published is None else published.listings.get(record["hash"])
         if downloaded is None:
             return None
-        cached = cache.get_cache_path(cache_dir, record["hash"])
-        data = encode(downloaded)
-    else:
-        try:
-            data = cached.read_bytes()
-        except FileNotFoundError:
-            # Removed since it was found
-            return None
-        except OSError as e:
-            raise exceptions.ListingUnavailableError(_unreadable_reason(cached, e)) from e
+        return _downloaded(cache_dir, record, downloaded, recorded_by=recorded_by)
     try:
-        checked = check(data, record, cached, recorded_by=recorded_by)
-    except exceptions.CorruptListingError as e:
-        raise exceptions.CachedListingHashError(str(e)) from e
-    return _CachedListing(checked, cached)
+        data = cached.read_bytes()
+    except FileNotFoundError:
+        # Removed since it was found
+        return None
+    except OSError as e:
+        raise exceptions.ListingUnavailableError(_unreadable_reason(cached, e)) from e
+    return _check_cached(data, record, cached, recorded_by=recorded_by)
+
+
+def _cache_object_name(record: DirHash) -> str:
+    """How ``parse`` names the cache's listing object at ``record``'s hash, wherever it sits."""
+    return f"cache object {record['hash']}"
 
 
 def _resolve(
@@ -601,7 +622,7 @@ def _resolve(
                 _warn_stale(source, str(problem), commit)
             else:
                 logger.debug("%s; using the cache's copy of that listing", problem)
-        return cached.data, f"cache object {record['hash']}"
+        return cached.data, _cache_object_name(record)
     if problem is not None:
         if cache_dir is None:
             raise problem
@@ -757,9 +778,9 @@ def read(
     published: cache.Published | None = None,
 ) -> DirListing:
     """The listing ``record`` names, by the workspace file at ``committed`` or the cache as the
-    run's downloads leave it (``published``, ``_resolve``), parsed. Each refusal of its hash,
-    count or size names ``recorded_by``, who records the directory: ``LOCK_OR_PVT_RECORDS``, or
-    ``RUN_CACHE_ROW_RECORDS`` for a row's."""
+    run's downloads leave it (``published``, ``_resolve``; None answers as an empty one, the
+    run's), parsed. Each refusal of its hash, count or size names ``recorded_by``, who records
+    the directory: ``LOCK_OR_PVT_RECORDS``, or ``RUN_CACHE_ROW_RECORDS`` for a row's."""
     data, source = _read_located(
         committed,
         record,
@@ -769,6 +790,18 @@ def read(
         published=published,
     )
     return parse(data, record, source, recorded_by=recorded_by)
+
+
+def read_downloaded(
+    members: DirListing, record: DirHash, cache_dir: pathlib.Path, *, recorded_by: str
+) -> DirListing:
+    """``members``, a listing a remote read downloaded at ``record``'s hash, as ``read`` reads
+    the cache object that download leaves under the object root ``cache_dir``: its hash checked
+    by ``_read_cached``'s rule (``_downloaded``, naming the object's path in the cache), then its
+    file count and size by ``parse``, naming the object as ``_resolve`` names it. So each
+    refusal, which names ``recorded_by``, reads as the run's read of that object reads."""
+    cached = _downloaded(cache_dir, record, members, recorded_by=recorded_by)
+    return parse(cached.data, record, _cache_object_name(record), recorded_by=recorded_by)
 
 
 def read_found(

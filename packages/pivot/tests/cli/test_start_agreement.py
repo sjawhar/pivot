@@ -50,6 +50,7 @@ import hashlib
 import json
 import os
 import pathlib
+import posixpath
 import re
 import stat
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
@@ -1081,6 +1082,7 @@ def _alone_problems(
                 subject=cause.subject,
                 stage=stage,
                 tracked=f"<root>/{_TRACKED.get(cause.subject, '')}",
+                tracked_directory=f"<root>/{posixpath.dirname(_TRACKED.get(cause.subject, ''))}",
                 input=_INPUT_OF.get(stage, ""),
             )
             done = seen.before_any_stage and seen.error == error and named in seen.message

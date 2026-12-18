@@ -157,7 +157,8 @@ class WorkspaceStore:
         """Fail before replacing these outputs removes a user's tracked path or `.pvt` sidecar.
 
         Each output's own ``*.pvt`` files are ``ownership.stage_members`` of ``claims`` (the
-        stage's) and of what this run writes there (``returned``).
+        stage's) and of what this run writes there (``returned``), read in the cache as it
+        stands: only a run or a commit writes an output, and the cache holds what it downloaded.
         """
         replacements = list[ownership.Replacement]()
         written = dict[pathlib.Path, ownership.StageMembers]()
@@ -170,6 +171,7 @@ class WorkspaceStore:
             self._project_root,
             replacements,
             lambda path: ownership.stage_members(path, claims, returned=written.get(path)),
+            published=cache.Published(self._cache_dir),
         )
 
     def _write_target(
@@ -265,6 +267,7 @@ class WorkspaceStore:
             self._project_root,
             [ownership.stage_output(ownership.normalized(path), stage) for path in paths],
             lambda path: ownership.stage_members(path, claims),
+            published=cache.Published(self._cache_dir),
         )
         for path in paths:
             self._remove_checked(self._output_target(path, stage, claims, None), path, state_dir)
@@ -384,18 +387,20 @@ class WorkspaceStore:
         claims: ownership.StageClaims | None = None,
         recorded: list[tuple[pathlib.Path, os.stat_result, str]] | None = None,
         stop: threading.Event | None = None,
+        published: cache.Published,
     ) -> bool:
         """Restore ``ref`` from the cache, refusing a user file at the initial and swap checks.
 
         The stage's own ``*.pvt`` files are ``ownership.stage_members`` of ``claims`` and the
         restored hash, whose files a directory's listing names: ``members``, else the cache's
         listing, read once here for the checks and the restore. The checks before any write are
-        ``_restore_target``'s (``cache.restore_preflight_problem``), which a prediction makes too.
+        ``_restore_target``'s (``cache.restore_preflight_problem``), which a prediction makes too,
+        reading the cache as the run's downloads leave it (``published``; the run's is empty).
         ``ownership.record_restored`` records the ones ``output_hash`` writes that the stage's
         lock does not list before the restore writes them. ``recorded`` and ``stop`` are as
         ``cache.restore_from_cache`` says.
         """
-        checked = self._restore_target(ref, output_hash, members, claims, None)
+        checked = self._restore_target(ref, output_hash, members, claims, None, published)
         if checked is None:
             return False
         output_path, target, members = checked
@@ -422,15 +427,17 @@ class WorkspaceStore:
         members: listing.DirListing | None = None,
         claims: ownership.StageClaims | None = None,
         foreseen: cache.ForeseenRestores | None = None,
+        published: cache.Published,
     ) -> None:
         """Raise what ``restore_from_cache`` of ``ref`` meets before it writes anything, as reads
-        tell: a prediction, which restores nothing, ends where and as the restore ends. The
-        refusal of a control path or of a user's file in the output (``_output_target``,
+        tell: a prediction, which restores nothing, ends where and as the restore ends, reading
+        the cache as the run's downloads leave it (``published``). The refusal of a control path
+        or of a user's file in the output (``_output_target``,
         ``ownership.refuse_output_replacements``), the checks the restore makes before it calls
         ``cache.restore_from_cache`` (``cache.restore_preflight_problem``), then, with the
         prediction's ``foreseen``, what that call meets that a read tells
         (``cache.restore_problem``)."""
-        self._restore_target(ref, output_hash, members, claims, foreseen)
+        self._restore_target(ref, output_hash, members, claims, foreseen, published)
 
     def _restore_target(
         self,
@@ -439,11 +446,13 @@ class WorkspaceStore:
         members: listing.DirListing | None,
         claims: ownership.StageClaims | None,
         foreseen: cache.ForeseenRestores | None,
+        published: cache.Published,
     ) -> _RestoreTarget | None:
-        """The checks a restore of ``ref`` makes before it writes, all reads (``restore_problem``):
-        with a prediction's ``foreseen``, also what ``cache.restore_from_cache`` meets after them;
+        """The checks a restore of ``ref`` makes before it writes, all reads (``restore_problem``),
+        each ``.pvt`` read as the run's downloads leave the cache (``published``): with a
+        prediction's ``foreseen``, also what ``cache.restore_from_cache`` meets after them;
         and what it restores; None where it restores nothing: no cache, a metric, a directory
-        whose listing the cache lacks."""
+        whose listing the cache lacks, a restore that returns False."""
         if self._cache_dir is None:
             return None
         if ref.tag is types.ArtifactTag.METRIC:
@@ -464,6 +473,7 @@ class WorkspaceStore:
             lambda path: ownership.stage_members(
                 path, claims, restored=output_hash, restored_members=members
             ),
+            published=published,
         )
 
         problem = cache.restore_preflight_problem(
@@ -479,6 +489,8 @@ class WorkspaceStore:
                 checkout_modes=self._checkout_modes,
                 before_swap=functools.partial(ownership.refuse_swap, self._project_root, target),
             )
+        if problem is False:
+            return None
         if problem is not None:
             raise problem
         return _RestoreTarget(output_path, target, members)

@@ -688,11 +688,12 @@ def _helper_locked(path: pathlib.Path, mode: int) -> Generator[pathlib.Path]:
         path.chmod(before)
 
 
-def _helper_assert_restore_warnings(dry_run: Result, ran: Result, path: pathlib.Path) -> None:
-    """Both attempts report one restore failure for ``path``, with the run's error."""
-    warnings = helpers.restore_warnings(ran.stderr)
-    assert len(warnings) == 1, ran.output
-    assert warnings[0].startswith(f"Cannot restore {path}: "), ran.output
+def _helper_assert_restore_warnings(
+    dry_run: Result, ran: Result, path: pathlib.Path, reason: str
+) -> None:
+    """Both attempts report one restore failure, for ``path``, with the run's error ``reason``."""
+    warnings = [f"Cannot restore {path}: {reason}"]
+    assert helpers.restore_warnings(ran.stderr) == warnings, ran.output
     assert helpers.restore_warnings(dry_run.stderr) == warnings, dry_run.output
 
 
@@ -927,7 +928,7 @@ def test_tracked_keep_going_and_dry_run_keep_going_leave_out_the_reader_of_a_rea
                 + "(path data/raw/locked/cached.txt), which does not exist"
             ],
         )
-        _helper_assert_restore_warnings(dry_run, ran, cached)
+        _helper_assert_restore_warnings(dry_run, ran, cached, f"this user cannot write in {locked}")
         assert not cached.exists()
 
 
@@ -974,8 +975,9 @@ def test_tracked_keep_going_and_dry_run_keep_going_leave_out_the_reader_of_an_un
                 + "(path data/raw/cached.txt), which does not exist"
             ],
         )
-        _helper_assert_restore_warnings(dry_run, ran, cached)
-        assert str(cache_object) in helpers.restore_warnings(ran.stderr)[0], ran.output
+        _helper_assert_restore_warnings(
+            dry_run, ran, cached, f"[Errno 13] Permission denied: '{cache_object}'"
+        )
         assert not cached.exists()
 
 
@@ -1182,42 +1184,42 @@ def _helper_read_only_cache_dry_run_and_run(
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the mode")
 @pytest.mark.parametrize(
-    ("project", "modes", "warns"),
+    ("project", "modes", "warning"),
     [
         pytest.param(
             _helper_unreadable_member,
             _COPY_AMONG_MODES,
-            True,
+            "[Errno 13] Permission denied: '{locked}'",
             id="unreadable_member-copy_among_modes",
         ),
         pytest.param(
             _helper_read_only_parent,
             _COPY_AMONG_MODES,
-            True,
+            "this user cannot write in {locked}",
             id="read_only_parent-copy_among_modes",
         ),
         pytest.param(
             _helper_read_only_parent_without_tree,
             _COPY_AMONG_MODES,
-            True,
+            "this user cannot write in {locked}",
             id="read_only_parent_file_by_file-copy_among_modes",
         ),
         pytest.param(
             _helper_read_only_parent_without_tree,
             _NO_COPY_MODES,
-            True,
+            "this user cannot write in {locked}",
             id="read_only_parent_file_by_file",
         ),
         pytest.param(
             _helper_unstattable_tree_without_member,
             _COPY_AMONG_MODES,
-            False,
+            None,
             id="unstattable_tree_without_member-copy_among_modes",
         ),
         pytest.param(
             _helper_unstattable_tree_without_member,
             _NO_COPY_MODES,
-            False,
+            None,
             id="unstattable_tree_without_member",
         ),
     ],
@@ -1228,13 +1230,14 @@ def test_tracked_keep_going_and_dry_run_keep_going_leave_out_what_a_read_only_ca
     monkeypatch: pytest.MonkeyPatch,
     project: _LockedProject,
     modes: str,
-    warns: bool,
+    warning: str | None,
 ) -> None:
     """An unavailable tracked directory leaves its reader out while the independent stage runs.
 
     The cache register is read-only. The member object is unreadable, the target's parent is
     read-only, or the whole tree is unsearchable and its member object is absent. Both attempts
-    report one restore warning when ``warns`` is true and no restore warning otherwise."""
+    report one restore warning, ``warning`` with the path the project locked, where it is given,
+    and no restore warning otherwise."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         images = cwd / "data" / "raw" / "images"
 
@@ -1243,10 +1246,9 @@ def test_tracked_keep_going_and_dry_run_keep_going_leave_out_what_a_read_only_ca
         )
 
         _helper_assert_only_alpha_runs(dry_run, ran, _IMAGES_SKIPPED)
-        if warns:
+        if warning is not None:
             assert locked is not None
-            _helper_assert_restore_warnings(dry_run, ran, images)
-            assert str(locked) in helpers.restore_warnings(ran.stderr)[0], ran.output
+            _helper_assert_restore_warnings(dry_run, ran, images, warning.format(locked=locked))
         else:
             for result in (dry_run, ran):
                 assert helpers.restore_warnings(result.stderr) == [], result.output
@@ -1388,7 +1390,7 @@ def test_tracked_keep_going_and_dry_run_keep_going_fail_a_tree_restore_that_cann
                 + "(path data/raw/sub/images), which does not exist"
             ],
         )
-        _helper_assert_restore_warnings(dry_run, ran, images)
+        _helper_assert_restore_warnings(dry_run, ran, images, f"this user cannot write in {raw}")
         assert not images.exists()
 
 
@@ -1438,7 +1440,9 @@ def test_tracked_keep_going_and_dry_run_keep_going_refuse_a_file_link_as_the_run
                     + f"(path data/raw/{input_name}), which does not exist"
                 ],
             )
-            _helper_assert_restore_warnings(dry_run, ran, cached)
+            _helper_assert_restore_warnings(
+                dry_run, ran, cached, f"this user cannot write in {locked}"
+            )
         else:
             _helper_assert_both_refuse(dry_run, ran, cached)
         assert not cached.exists()
@@ -2296,7 +2300,7 @@ def test_a_targeted_run_s_checkout_missing_restore_still_stops_on_a_failure(
             locked.chmod(0o755)
 
         refusal = result.stderr[result.stderr.find("Error: ") :]
-        assert str(cached) in refusal, result.output
+        assert refusal == f"Error: Permission denied: {locked}\n", result.output
         for ran in (dry_run, result):
             assert ran.exit_code == 1, ran.output
             assert ran.stderr[ran.stderr.find("Error: ") :] == refusal, ran.output

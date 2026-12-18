@@ -764,7 +764,9 @@ def _read_claims(
             stage_target["state_dir"],
             stage_target["stage_name"],
         ),
-        listing_readers=ownership.lock_listing_readers(stage_lock, lock_data, paths, files_dir),
+        listing_readers=ownership.lock_listing_readers(
+            stage_lock, lock_data, paths, files_dir, published=cache.Published(files_dir)
+        ),
     )
 
 

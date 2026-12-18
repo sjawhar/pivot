@@ -73,7 +73,7 @@ from pivot import (
 )
 from pivot import state_dir as state_dir_mod
 from pivot.executor import admission, tracked_restore, worker
-from pivot.storage import naming, ownership, track
+from pivot.storage import cache, naming, ownership, track
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import OnError, OutputMessage, StageResult, StageStatus
@@ -4508,6 +4508,11 @@ class MissingTrackedFiles(NamedTuple):
     linked: frozenset[str] = frozenset()
     """Each path of ``restorable`` whose restore links the cache's whole tree of the directory
     as it is, a symlink to that tree (``tracked_restore.Check.linked``)."""
+    writable: frozenset[pathlib.Path] = frozenset()
+    """Each directory the plan's restores make writable (``cache.ForeseenRestores.writable``,
+    shared by every ``tracked_restore.check_tracked`` of the plan), as the run's restores leave
+    it for the restores after them: a prediction's foreseen restores start from it. Empty in
+    the run's own result."""
 
 
 def _planned_restores(
@@ -4522,8 +4527,9 @@ def _planned_restores(
     """The plan of the ``--checkout-missing`` restore of each missing tracked path of ``found``,
     in that order, read from the configured cache (``tracked_restore.check_tracked``), with the
     caches whose links the run's registration refuses (``links_refused``): the paths it brings
-    back, and those it does not, with those whose restore fails. It warns as the restore does
-    for each path whose restore fails.
+    back, and those it does not, with those whose restore fails, and the directories the
+    restores make writable, which each later one of them starts from (one
+    ``cache.ForeseenRestores``). It warns as the restore does for each path whose restore fails.
 
     Raises:
         CorruptListingError: A missing directory's listing is corrupt; with
@@ -4542,15 +4548,15 @@ def _planned_restores(
     restorable = dict[str, track.PvtData]()
     restored = dict[str, set[tuple[str, ...]]]()
     linked = set[str]()
+    foreseen = cache.ForeseenRestores(links_refused, set[pathlib.Path](), state_dir)
     for path in found:
         check = tracked_restore.check_tracked(
             pathlib.Path(path),
             tracked_files[path],
             cache_root,
             checkout_modes,
-            state_dir=state_dir,
+            foreseen=foreseen,
             project_root=project_root,
-            links_refused=links_refused,
             tolerate_failed=tolerate_failed_restore,
         )
         if check.outcome is tracked_restore.Outcome.RESTORED:
@@ -4569,4 +4575,5 @@ def _planned_restores(
         restorable={path: restorable[path] for path in sorted(restorable)},
         restored=restored,
         linked=frozenset(linked),
+        writable=frozenset(foreseen.writable),
     )

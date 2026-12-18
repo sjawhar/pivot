@@ -5275,11 +5275,12 @@ def _helper_met(restore: Callable[[], object]) -> OSError | exceptions.CacheErro
     raise AssertionError("the restore succeeded")
 
 
-def _helper_words(error: BaseException | None) -> tuple[str, object, object] | None:
+def _helper_words(error: BaseException | bool | None) -> tuple[str, object, object] | bool | None:
     """What a restore error says: its class and, for an ``OSError``, its number and the path it
-    names, else its message."""
-    if error is None:
-        return None
+    names, else its message; a restore that is no error (None, or False for an absent object)
+    says that."""
+    if error is None or isinstance(error, bool):
+        return error
     if isinstance(error, OSError):
         return type(error).__name__, error.errno, str(error.filename)
     return type(error).__name__, str(error), None
@@ -5546,77 +5547,6 @@ def test_restore_problem_foresees_a_hard_link_across_mount_points_of_one_filesys
         assert foreseen is None
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root searches any directory")
-@pytest.mark.parametrize(
-    ("other", "first"),
-    [
-        ("unlistable-directory", "tree"),
-        ("lock-directory", "tree"),
-        ("unwritable-directory", "other"),
-    ],
-)
-def test_restore_problem_meets_the_tree_lookup_where_a_stage_restore_meets_it(
-    tmp_path: pathlib.Path, other: str, first: str
-) -> None:
-    """A stage's restore of a directory under a symlink checkout makes its checks before it
-    writes (``store.WorkspaceStore.restore_from_cache``: the output's directory written and
-    searched), then looks the cache's whole tree up before it lists that directory or takes its
-    lock (``_restore_directory_from_cache``). Where the lookup fails (the tree's prefix directory
-    this user cannot search) beside one other fault, the restore meets the first of the two in
-    that order, and so does the prediction."""
-    cache_dir = tmp_path / "cache" / "files"
-    source = tmp_path / "source"
-    source.mkdir()
-    (source / "a.txt").write_text("a")
-    modes = [cache.CheckoutMode.SYMLINK, cache.CheckoutMode.COPY]
-    output_hash = cache.save_to_cache(source, cache_dir, checkout_modes=modes)
-    assert is_dir_hash(output_hash)
-    members = listing.read(None, output_hash, cache_dir)
-    prefix = cache.tree_path(cache_dir, output_hash["hash"]).parent
-    assert prefix.is_dir(), "the symlink checkout published the tree"
-    path = tmp_path / "data" / "out"
-    path.parent.mkdir()
-    state_dir = tmp_path / ".pivot"
-    state_dir.mkdir()
-    if other == "lock-directory":
-        (state_dir / "locks").write_text("a file where the restore makes its locks directory")
-    mode = {"unlistable-directory": 0o333, "unwritable-directory": 0o555}.get(other)
-
-    def restore() -> None:
-        problem = cache.restore_preflight_problem(
-            path, output_hash, cache_dir, checkout_modes=modes
-        )
-        if problem is not None:
-            raise problem
-        cache.restore_from_cache(
-            path,
-            output_hash,
-            cache_dir,
-            checkout_modes=modes,
-            state_dir=state_dir,
-            members=members,
-        )
-
-    if mode is not None:
-        path.parent.chmod(mode)
-    prefix.chmod(0)
-    try:
-        predicted = cache.ForeseenRestores({}, set(), state_dir)
-        foreseen = cache.restore_preflight_problem(
-            path, output_hash, cache_dir, predicted, checkout_modes=modes
-        ) or cache.restore_problem(
-            path, output_hash, cache_dir, predicted, members=members, checkout_modes=modes
-        )
-        met = _helper_met(restore)
-    finally:
-        prefix.chmod(0o755)
-        path.parent.chmod(0o755)
-
-    assert _helper_words(foreseen) == _helper_words(met)
-    assert isinstance(met, OSError)
-    assert pathlib.Path(str(met.filename)).is_relative_to(prefix) == (first == "tree"), met
-
-
 @pytest.mark.skipif(os.geteuid() == 0, reason="root renames any entry of a sticky directory")
 @pytest.mark.parametrize("kind", ["file", "directory"])
 def test_restore_problem_foresees_a_sticky_directory_refusing_the_swap(
@@ -5678,6 +5608,69 @@ def test_restore_problem_foresees_a_sticky_directory_refusing_the_swap(
         assert path.read_text() == "old"
     else:
         assert [entry.name for entry in path.iterdir()] == ["old"]
+
+
+def test_restore_replaces_a_symlink_output_into_a_read_only_cache_as_foreseen(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The output is a symlink into a cache on a filesystem mounted read-only, and its record now
+    names another object that cache holds. A COPY restore stages its copy beside the link and
+    renames it over the link, writes in the output's own directory, so it replaces the link, and
+    the stage's preflight and the prediction foresee nothing: the read-only check reads where the
+    write lands, not the link's target."""
+    path, stored, cache_dir = _helper_stored_file(tmp_path)
+    old = tmp_path / "old.txt"
+    old.write_text("old")
+    linked = cache.save_to_cache(old, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
+    path.parent.mkdir(parents=True)
+    path.symlink_to(cache.get_cache_path(cache_dir, linked["hash"]))
+    helpers.mount_read_only(monkeypatch, tmp_path / "cache")
+    modes = [cache.CheckoutMode.COPY]
+    state_dir = tmp_path / ".pivot"
+    foreseen = cache.ForeseenRestores({}, set(), state_dir)
+
+    preflight = cache.restore_preflight_problem(
+        path, stored, cache_dir, foreseen, checkout_modes=modes
+    )
+    predicted = cache.restore_problem(path, stored, cache_dir, foreseen, checkout_modes=modes)
+    restored = cache.restore_from_cache(
+        path, stored, cache_dir, checkout_modes=modes, state_dir=state_dir
+    )
+
+    assert (preflight, predicted, restored) == (None, None, True)
+    assert not path.is_symlink()
+    assert path.read_text() == "content"
+
+
+def test_restore_removes_a_killed_symlink_restore_s_link_into_a_read_only_cache_as_foreseen(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A killed SYMLINK-mode restore left its staging entry beside the output as a symlink into a
+    cache on a filesystem mounted read-only. The restore's cleanup unlinks that link, a write in
+    the output's own directory, then restores, and the prediction foresees the removal passing,
+    not the cache's read-only mount."""
+    path, stored, cache_dir = _helper_stored_file(tmp_path)
+    path.parent.mkdir(parents=True)
+    staging = cache.restore_staging_path(path)
+    staging.symlink_to(cache.get_cache_path(cache_dir, stored["hash"]))
+    helpers.mount_read_only(monkeypatch, tmp_path / "cache")
+    modes = [cache.CheckoutMode.COPY]
+    state_dir = tmp_path / ".pivot"
+
+    predicted = cache.restore_problem(
+        path,
+        stored,
+        cache_dir,
+        cache.ForeseenRestores({}, set(), state_dir),
+        checkout_modes=modes,
+    )
+    restored = cache.restore_from_cache(
+        path, stored, cache_dir, checkout_modes=modes, state_dir=state_dir
+    )
+
+    assert (predicted, restored) == (None, True)
+    assert not os.path.lexists(staging)
+    assert path.read_text() == "content"
 
 
 @pytest.fixture

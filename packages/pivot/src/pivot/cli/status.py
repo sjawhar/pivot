@@ -333,11 +333,14 @@ def status(  # noqa: PLR0913 - one value per option
     if show_stages and pipeline is not None:
         # The orphan and lock-file reports take every mapped stage's expansion, whatever the
         # targets: a file of a mapped stage the targets' walk leaves out is no orphan otherwise.
-        # That walk keeps what the targets' walk settled and reads no remote, and it warns about
-        # nothing (``_warnings_held_back``): the targets' walk named each warning of the stages
-        # shown once, and a stage outside the targets is not shown.
+        # That walk keeps what the targets' walk settled and reads no remote row, and it warns
+        # about nothing (``_warnings_held_back``): the targets' walk named each warning of the
+        # stages shown once, and a stage outside the targets is not shown. A remote size read it
+        # takes on from the targets' walk can still fail, and that remote is named once.
         reported = expansion_result
         if resolved is not None:
+            reads = walked.remote_reads
+            given = 0 if reads is None else len(reads.failures)
             with _warnings_held_back():
                 _, everything = status_mod.walk_decisions(
                     pipeline,
@@ -348,6 +351,7 @@ def status(  # noqa: PLR0913 - one value per option
                     force=False,
                     known=walked.settled(),
                 )
+            status_mod.give_held_back_failures(reads, given)
             reported = everything.mapped
         all_stages = cli_helpers.get_all_stages()
         not_expanded = status_mod.not_expanded_status(pipeline, expansion_result)

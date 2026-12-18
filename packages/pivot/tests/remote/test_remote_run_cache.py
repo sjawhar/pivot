@@ -1028,7 +1028,13 @@ def test_a_lookup_reads_a_directory_listing_the_cache_holds_from_the_cache(
 
     hit = asyncio.run(
         run_cache.lookup_row(
-            remote, _STAGE, first.key, info["outs"], clone_a.files, listings=listings
+            remote,
+            _STAGE,
+            first.key,
+            info["outs"],
+            clone_a.files,
+            published=cache.Published(clone_a.files),
+            listings=listings,
         )
     )
 
@@ -1072,6 +1078,7 @@ def test_a_lookup_without_a_usable_temporary_directory_reads_its_listing_into_me
             first.key,
             outs,
             clone_b.files,
+            published=cache.Published(clone_b.files),
             listings=listings,
             foresee=foresee,
             downloaded=foreseen,
@@ -1209,6 +1216,7 @@ def test_a_lookup_that_misses_gives_each_listing_the_fetch_brings_into_the_cache
             ran.key,
             outs,
             clone_b.files,
+            published=cache.Published(clone_b.files),
             listings=listings,
             foresee=True,
             downloaded=foreseen,
@@ -1610,7 +1618,11 @@ def test_a_foreseen_lookup_ends_as_the_fetch_under_each_cache_fault(
     _DOWNLOAD_FAULTS[fault](cache.get_cache_path(clone_b.files, output["hash"]))
     foreseen_downloads = list[str]()
 
-    looked_up = asyncio.run(run_cache.lookup_row(remote, _STAGE, ran.key, outs, clone_b.files))
+    looked_up = asyncio.run(
+        run_cache.lookup_row(
+            remote, _STAGE, ran.key, outs, clone_b.files, published=cache.Published(clone_b.files)
+        )
+    )
     foreseen = asyncio.run(
         run_cache.lookup_row(
             remote,
@@ -1618,6 +1630,7 @@ def test_a_foreseen_lookup_ends_as_the_fetch_under_each_cache_fault(
             ran.key,
             outs,
             clone_b.files,
+            published=cache.Published(clone_b.files),
             foresee=True,
             downloaded=foreseen_downloads,
         )
@@ -1829,9 +1842,17 @@ def test_a_remote_row_with_an_inline_directory_is_a_named_unreadable_miss(
     detail = f"the row cannot be read: the directory {path} lists its files inline"
     miss = run_cache.RowMiss("unreadable", detail)
 
-    assert (
-        asyncio.run(run_cache.lookup_row(remote, _STAGE, key, info["outs"], clone_b.files)) == miss
+    looked_up = asyncio.run(
+        run_cache.lookup_row(
+            remote,
+            _STAGE,
+            key,
+            info["outs"],
+            clone_b.files,
+            published=cache.Published(clone_b.files),
+        )
     )
+    assert looked_up == miss
     assert asyncio.run(run_cache.fetch_row(remote, _STAGE, key, info["outs"], clone_b.files)) == (
         miss,
         [],
@@ -2301,7 +2322,16 @@ def test_a_row_over_the_size_limit_is_unreadable(
     limit = keys.MAX_ROW_BYTES
     _put_row(remote, key, b" " * (limit + 1))
 
-    hit = asyncio.run(run_cache.lookup_row(remote, _STAGE, key, info["outs"], clone_b.files))
+    hit = asyncio.run(
+        run_cache.lookup_row(
+            remote,
+            _STAGE,
+            key,
+            info["outs"],
+            clone_b.files,
+            published=cache.Published(clone_b.files),
+        )
+    )
     result, settled = _execute(clone_b, info, output_queue, remote=_ref(remote))
 
     detail = (
@@ -2895,7 +2925,11 @@ def test_a_remote_that_never_answers_a_row_read_is_unreachable(
         fetched, downloaded = asyncio.run(
             run_cache.fetch_row(remote, _STAGE, "0" * 64, outs, clone.files)
         )
-        looked_up = asyncio.run(run_cache.lookup_row(remote, _STAGE, "0" * 64, outs, clone.files))
+        looked_up = asyncio.run(
+            run_cache.lookup_row(
+                remote, _STAGE, "0" * 64, outs, clone.files, published=cache.Published(clone.files)
+            )
+        )
 
     assert downloaded == []
     for miss in (fetched, looked_up):
@@ -3776,7 +3810,14 @@ def test_a_push_leaves_a_row_for_other_outputs_and_names_it(
     _put_row(remote, ran.key, body)
     info = _info(clone_a)
     restore = asyncio.run(
-        run_cache.lookup_row(remote, _STAGE, ran.key, info["outs"], clone_a.files)
+        run_cache.lookup_row(
+            remote,
+            _STAGE,
+            ran.key,
+            info["outs"],
+            clone_a.files,
+            published=cache.Published(clone_a.files),
+        )
     )
     assert isinstance(restore, run_cache.RowMiss)
     assert restore.kind == "other_outputs", "no restore reads the row"
@@ -4484,3 +4525,119 @@ def test_a_push_with_nothing_to_push_prints_its_row_line(
     )
     assert result.stdout.splitlines() == ["No files to push", row_line]
     assert _row_names(remote) == []
+
+
+# =============================================================================
+# A prediction's row read reads the cache as the run's earlier row reads leave it
+# =============================================================================
+
+
+def _helper_as_run(row: dict[str, Any]) -> bytes:
+    """``row`` as the run filed it."""
+    return _json(row)
+
+
+def _helper_one_file_more(row: dict[str, Any]) -> bytes:
+    """``row`` with its one directory recorded with one file more than its listing lists: the
+    listing arrives, then fails the row's file count."""
+    (output,) = row["output_hashes"]
+    return _with_output(row, nfiles=output["nfiles"] + 1)
+
+
+def _helper_objects_asked(calls: list[_Call]) -> set[str]:
+    """Each object whose existence (``bulk_exists``, ``exists``) or bytes (``_downloaded``) a
+    call asked the remote for."""
+    asked = set(_downloaded(calls))
+    for call in calls:
+        if call.method == "bulk_exists":
+            asked.update(call.arguments["hashes"])
+        elif call.method == "exists":
+            asked.add(call.arguments["cache_hash"])
+    return asked
+
+
+@pytest.mark.parametrize(
+    "first_row",
+    [
+        pytest.param(_helper_as_run, id="first-hit"),
+        pytest.param(_helper_one_file_more, id="first-miss"),
+    ],
+)
+def test_a_prediction_reads_a_listing_an_earlier_row_read_brings_in_as_the_run_does(
+    remote: _Remote,
+    clone_a: _Clone,
+    clone_b: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+    mocker: MockerFixture,
+    first_row: Callable[[dict[str, Any]], bytes],
+) -> None:
+    """Two stages' rows name one directory listing, which clone B's cache lacks. A prediction
+    reads the first stage's row (``lookup_row`` with ``foresee``): it reads the listing in, and
+    the row then hits, or misses on its directory's file count. What that read downloads goes
+    into the prediction's model of the cache (``cache.Published``), as the walk puts it there.
+    Its read of the second stage's row then takes the listing from that model: it asks the
+    remote nothing about the listing and names no download of it, and it ends and downloads as
+    the run's read of the second row (``fetch_row``) does after its read of the first."""
+    twin = _Stage(_tree, [helpers.artifact_ref(_TWIN, tag=types.ArtifactTag.DIRECTORY)])
+    twin_info = _info(clone_a, twin)
+    pushed = _push(
+        remote,
+        clone_a,
+        twin_info,
+        _produce(clone_a, twin_info, output_queue, _TWIN),
+        stage_name=_TWIN,
+    )
+    first_info = _info(clone_a, _TREE)
+    first_entry = _row(_produce(clone_a, first_info, output_queue))
+    assert _objects(first_entry, clone_a) == pushed.objects, "both rows name one listing"
+    first_key = _run_key(clone_a, first_info)
+    _put_row(remote, first_key, first_row(json.loads(run_history.serialize_to_bytes(first_entry))))
+    (directory,) = pushed.entry["output_hashes"]
+    outs = _info(clone_b, _TREE)["outs"]
+    twin_outs = _info(clone_b, twin)["outs"]
+    published = cache.Published(clone_b.files)
+    first_listings = dict[str, listing.DirListing]()
+    first_landed = list[str]()
+    asyncio.run(
+        run_cache.lookup_row(
+            remote,
+            _STAGE,
+            first_key,
+            outs,
+            clone_b.files,
+            published=published,
+            listings=first_listings,
+            foresee=True,
+            downloaded=first_landed,
+        )
+    )
+    published.add_row(first_landed, first_listings)
+    calls = _record(mocker, remote)
+    landed = list[str]()
+
+    foreseen = asyncio.run(
+        run_cache.lookup_row(
+            remote,
+            _TWIN,
+            pushed.key,
+            twin_outs,
+            clone_b.files,
+            published=published,
+            foresee=True,
+            downloaded=landed,
+        )
+    )
+    asked = _helper_objects_asked(calls)
+    _, first_downloaded = asyncio.run(
+        run_cache.fetch_row(remote, _STAGE, first_key, outs, clone_b.files)
+    )
+    fetched, downloaded = asyncio.run(
+        run_cache.fetch_row(remote, _TWIN, pushed.key, twin_outs, clone_b.files)
+    )
+
+    assert first_downloaded == first_landed
+    assert directory["hash"] in first_downloaded, "the run's first row read brings the listing"
+    assert directory["hash"] not in asked, "the second lookup asks nothing about the listing"
+    assert directory["hash"] not in landed
+    assert foreseen == fetched
+    assert landed == downloaded

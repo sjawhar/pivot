@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import io
 import logging
 import os
 import pathlib
@@ -9,7 +10,16 @@ import shlex
 import stat
 import struct
 import time
-from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, TypedDict, TypeGuard, cast
+from typing import (
+    TYPE_CHECKING,
+    Literal,
+    NamedTuple,
+    NotRequired,
+    TextIO,
+    TypedDict,
+    TypeGuard,
+    cast,
+)
 
 import yaml
 
@@ -306,13 +316,33 @@ def _load_pvt(
     (``parse_pvt``), for a caller to name.
     """
     try:
-        with open(pvt_path) as f, gc_guard.pause_gc():
-            data: object = yaml.load(f, Loader=_Loader)
-    except (FileNotFoundError, PermissionError, UnicodeDecodeError, yaml.YAMLError):
+        with open(pvt_path) as f:
+            loaded = _read_yaml(f)
+    except (FileNotFoundError, PermissionError):
+        return None
+    return _parsed_pvt(loaded, pvt_path)
+
+
+def _read_yaml(stream: TextIO) -> tuple[object] | str | None:
+    """The YAML document ``stream`` gives, alone in a tuple; None where its text does not decode
+    or parse; the reason it is refused where it nests too deep."""
+    try:
+        with gc_guard.pause_gc():
+            return (yaml.load(stream, Loader=_Loader),)
+    except (UnicodeDecodeError, yaml.YAMLError):
         return None
     except RecursionError:
         return "YAML is nested too deep"
-    parsed = parse_pvt(data)
+
+
+def _parsed_pvt(
+    loaded: tuple[object] | str | None, pvt_path: pathlib.Path
+) -> tuple[PvtData, listing.DirListing | None] | str | None:
+    """``_load_pvt``'s answer for the .pvt at ``pvt_path`` whose YAML read gave ``loaded``
+    (``_read_yaml``)."""
+    if not isinstance(loaded, tuple):
+        return loaded
+    parsed = parse_pvt(loaded[0])
     if isinstance(parsed, tuple) and parsed[1] is not None:
         if listing.tracked_listing_path(pvt_path).exists():
             _warn_stale_listing(pvt_path)
@@ -327,6 +357,13 @@ def _load_pvt(
 def read_pvt_file(pvt_path: pathlib.Path) -> PvtData | None:
     """Read .pvt manifest file; returns None if missing, invalid, or insecure."""
     parsed = _load_pvt(pvt_path)
+    return parsed[0] if isinstance(parsed, tuple) else None
+
+
+def read_pvt_bytes(data: bytes, pvt_path: pathlib.Path) -> PvtData | None:
+    """``read_pvt_file`` of the .pvt at ``pvt_path`` once it holds ``data``: decoded as ``open``
+    decodes that file (the locale's encoding, universal newlines), then read and checked alike."""
+    parsed = _parsed_pvt(_read_yaml(io.TextIOWrapper(io.BytesIO(data))), pvt_path)
     return parsed[0] if isinstance(parsed, tuple) else None
 
 
@@ -798,7 +835,9 @@ def refuse_unreadable_pvt_files(
                 break
             if data_path not in member_names:
                 try:
-                    members = tracked_members(directory, data, cache_dir)
+                    members = tracked_members(
+                        directory, data, cache_dir, published=cache.Published(cache_dir)
+                    )
                 except OSError as error:
                     if listing_errors is None:
                         raise
@@ -1121,7 +1160,7 @@ def tracked_members(
     cache_dir: pathlib.Path | None,
     *,
     on_stale: listing.OnStale = listing.OnStale.WARN,
-    published: cache.Published | None = None,
+    published: cache.Published,
 ) -> listing.DirListing:
     """A tracked directory's listing: for a .pvt an older pivot wrote, the listing it holds
     inline (a ``<path>.pvt.listing`` beside it is a stale one of this pivot's, and is named in

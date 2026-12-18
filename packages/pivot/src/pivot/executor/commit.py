@@ -218,6 +218,7 @@ def _commit_stages(
                 run_record,
                 project_root,
                 stage_lock=production_lock,
+                published=cache.Published(store.cache_dir),
             )
 
             # 5. Hash and publish every output before the naming unit, so a large output's

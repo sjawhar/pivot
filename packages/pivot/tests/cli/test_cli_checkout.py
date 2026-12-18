@@ -286,7 +286,9 @@ def test_checkout_tracked_directory_keeps_empty_dirs(
         assert pvt_data is not None
         record = track.pvt_to_hash_info(pvt_data)
         assert types.is_dir_hash(record)
-        members = track.tracked_members(data_dir, pvt_data, cache_dir)
+        members = track.tracked_members(
+            data_dir, pvt_data, cache_dir, published=cache.Published(cache_dir)
+        )
         assert members["empty_dirs"] == ["empty", "raw/unsorted"]
         assert cache.cached_listing(cache_dir, record) == members
 
@@ -432,7 +434,9 @@ def test_checkout_mode_collision_renders_tip_and_names_real_path(
         pvt_data = track.read_pvt_file(pathlib.Path("tools.pvt"))
         assert pvt_data is not None
         cache_dir = pathlib.Path(".pivot") / "cache" / "files"
-        members = track.tracked_members(data_dir, pvt_data, cache_dir)
+        members = track.tracked_members(
+            data_dir, pvt_data, cache_dir, published=cache.Published(cache_dir)
+        )
         entry_hash = next(
             entry["hash"] for entry in members["files"] if entry["relpath"] == "run.sh"
         )

@@ -347,11 +347,12 @@ def test_a_restore_that_cannot_write_leaves_its_path_missing_in_leave_out_mode_o
     nearest existing directory above it, ``locked``, is read-only, cannot be restored, as a read
     tells (``cache.restore_problem``, as for a stage's output). The restore plans first
     (``tracked_restore.check_tracked``), so the dry run's view and the leave-out restore
-    (tolerate_missing) both leave it missing with the same one warning naming the entry the
-    restore cannot make or write (the file in ``locked``, or the directory ``sub`` it would make
-    there), and neither tries the write; outside leave-out mode both raise that error. The
-    nested case's .pvt names ``sub/cached.csv``, whose directory ``sub`` does not exist. Once
-    ``locked`` is writable, the path is restorable and the restore brings it back."""
+    (tolerate_missing) both leave it missing with the same one warning, which names ``locked``,
+    the directory this user cannot write in, not the file or the directory ``sub`` the restore
+    would make there, which does not exist; neither tries the write, and outside leave-out mode
+    both raise that error (EACCES). The nested case's .pvt names ``sub/cached.csv``, whose
+    directory ``sub`` does not exist. Once ``locked`` is writable, the path is restorable and the
+    restore brings it back."""
     locked = pipeline_dir / "locked"
     locked.mkdir()
     (locked / "cached.csv").write_text("cached data")
@@ -383,8 +384,8 @@ def test_a_restore_that_cannot_write_leaves_its_path_missing_in_leave_out_mode_o
     assert found == executor_core.MissingTrackedFiles(
         missing=_failed(data_file), restorable={}, restored={}
     )
-    assert predicted.value.filename == str(locked / "sub" if nested else data_file)
-    assert dry_run_warnings == [f"Cannot restore {data_file}: {predicted.value}"]
+    assert (predicted.value.errno, predicted.value.filename) == (errno.EACCES, str(locked))
+    assert dry_run_warnings == [f"Cannot restore {data_file}: this user cannot write in {locked}"]
     assert missing == _failed(data_file)
     assert run_warnings == dry_run_warnings
     assert str(refused.value) == str(predicted.value)
@@ -392,6 +393,64 @@ def test_a_restore_that_cannot_write_leaves_its_path_missing_in_leave_out_mode_o
     assert list(writable.restorable) == [str(data_file)]
     assert _restored(pipeline_dir) == _NONE_MISSING
     assert data_file.read_text() == "cached data"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes in a read-only directory")
+def test_a_tracked_restore_s_chmod_carries_to_the_tracked_restores_after_it(
+    pipeline_dir: pathlib.Path, runner: click.testing.CliRunner
+) -> None:
+    """``data`` is this user's, mode 0555. Tracked ``data/a.csv`` is missing with a symlink to
+    nothing in its place, which its restore replaces, so the restore sets ``data``'s owner write
+    bit and keeps it (``cache._checkout_from_cache``); tracked ``data/b.csv``, missing with
+    nothing in its place, is restored after it, in the directory the first one made writable.
+    The plans of the two, through one ``cache.ForeseenRestores``, bring both back, as the run's
+    restores in that order do. The pre-flight's plan, in whichever order it finds them, gives
+    ``data`` as a directory its restores make writable, which the restores after them start
+    from."""
+    data = pipeline_dir / "data"
+    data.mkdir()
+    for name in ("a.csv", "b.csv"):
+        (data / name).write_text(name)
+        helpers.track_then_remove(runner, pipeline_dir, f"data/{name}")
+    paths = [data / "a.csv", data / "b.csv"]
+    records = [track.read_pvt_file(track.get_pvt_path(path)) for path in paths]
+    paths[0].symlink_to(pipeline_dir / "nowhere")
+    state_dir = pipeline_dir / ".pivot"
+    foreseen = cache.ForeseenRestores({}, set(), state_dir)
+    data.chmod(0o555)
+    try:
+        found = _predicted(pipeline_dir)
+        predicted = [
+            tracked_restore.check_tracked(
+                path,
+                record,
+                state_dir / "cache",
+                config.get_checkout_mode_order(),
+                foreseen=foreseen,
+                project_root=pipeline_dir,
+            ).outcome
+            for path, record in zip(paths, records, strict=True)
+            if record is not None
+        ]
+        ran = [
+            tracked_restore.restore_tracked(
+                path,
+                record,
+                state_dir / "cache" / "files",
+                pipeline_dir,
+                state_dir,
+                [],
+                tolerate_missing=True,
+            )
+            for path, record in zip(paths, records, strict=True)
+            if record is not None
+        ]
+    finally:
+        data.chmod(0o755)
+
+    assert found.writable == frozenset({data})
+    assert predicted == ran == [tracked_restore.Outcome.RESTORED] * 2
+    assert [path.read_text() for path in paths] == ["a.csv", "b.csv"]
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a cache object whatever its mode")
@@ -425,7 +484,9 @@ def test_a_restore_that_cannot_read_its_cache_object_leaves_its_path_missing_in_
     object_hash = (
         record["hash"]
         if kind == "file"
-        else track.tracked_members(data_path, record, cache_dir)["files"][0]["hash"]
+        else track.tracked_members(
+            data_path, record, cache_dir, published=cache.Published(cache_dir)
+        )["files"][0]["hash"]
     )
     cache_object = cache.get_cache_path(cache_dir, object_hash)
     locked = cache_object if unreadable == "object" else cache_object.parent
@@ -488,7 +549,9 @@ def test_a_link_only_restore_refuses_an_unreadable_object_before_opening_it(
     object_hash = (
         record["hash"]
         if kind == "file"
-        else track.tracked_members(data_path, record, cache_dir)["files"][0]["hash"]
+        else track.tracked_members(
+            data_path, record, cache_dir, published=cache.Published(cache_dir)
+        )["files"][0]["hash"]
     )
     cache_object = cache.get_cache_path(cache_dir, object_hash)
     mode = stat.S_IMODE(cache_object.stat().st_mode)
@@ -605,9 +668,8 @@ def test_a_predicted_restore_refuses_a_link_where_the_run_refuses_it(
             record,
             cache_root,
             [config.CheckoutMode.HARDLINK],
-            state_dir=state_dir,
+            foreseen=cache.ForeseenRestores(roots, set(), state_dir),
             project_root=pipeline_dir,
-            links_refused=roots,
             tolerate_failed=False,
         )
 
@@ -753,7 +815,7 @@ def test_an_invalid_tree_meets_the_restore_lock_before_its_missing_member(
     images, record, _ = _tracked_images(runner, pipeline_dir, cached_listing=True)
     state_dir = pipeline_dir / ".pivot"
     cache_dir = state_dir / "cache" / "files"
-    members = track.tracked_members(images, record, cache_dir)
+    members = track.tracked_members(images, record, cache_dir, published=cache.Published(cache_dir))
     tree = cache.tree_path(cache_dir, record["hash"])
     tree.mkdir(parents=True)
     shutil.copyfile(cache.get_cache_path(cache_dir, members["files"][0]["hash"]), tree / "a.jpg")
@@ -810,9 +872,8 @@ def test_a_missing_file_object_is_absent_before_the_restore_lock(
             record,
             state_dir / "cache",
             config.get_checkout_mode_order(),
-            state_dir=state_dir,
+            foreseen=cache.ForeseenRestores({}, set(), state_dir),
             project_root=pipeline_dir,
-            links_refused={},
             tolerate_failed=False,
         )
     with _caught_warnings(caplog) as direct_warnings:
@@ -855,7 +916,7 @@ def test_a_tree_link_a_read_only_directory_refuses_falls_back_to_an_absent_membe
     stored = cache.save_to_cache(scratch, cache_dir, checkout_mode=cache.CheckoutMode.SYMLINK)
     assert stored["hash"] == record["hash"]
     cache.remove_output(scratch)
-    members = track.tracked_members(images, record, cache_dir)
+    members = track.tracked_members(images, record, cache_dir, published=cache.Published(cache_dir))
     cache.get_cache_path(cache_dir, members["files"][0]["hash"]).unlink()
 
     data.chmod(0o555)
@@ -866,9 +927,8 @@ def test_a_tree_link_a_read_only_directory_refuses_falls_back_to_an_absent_membe
                 record,
                 state_dir / "cache",
                 config.get_checkout_mode_order(),
-                state_dir=state_dir,
+                foreseen=cache.ForeseenRestores({}, set(), state_dir),
                 project_root=pipeline_dir,
-                links_refused={},
                 tolerate_failed=False,
             )
         with _caught_warnings(caplog) as direct_warnings:

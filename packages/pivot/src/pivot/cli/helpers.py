@@ -546,7 +546,9 @@ def restorable_tracked_files(
                 files[path] = data
             continue
         try:
-            members = track_mod.tracked_members(pathlib.Path(path), data, cache_dir)
+            members = track_mod.tracked_members(
+                pathlib.Path(path), data, cache_dir, published=cache_mod.Published(cache_dir)
+            )
         except (exceptions.ListingMissingError, exceptions.CorruptListingError):
             continue
         except OSError as error:

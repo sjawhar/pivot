@@ -1015,6 +1015,14 @@ def on_read_only(path: pathlib.Path) -> bool:
             path = path.parent
 
 
+def entry_on_read_only(path: pathlib.Path) -> bool:
+    """Whether a write that replaces or removes the entry at ``path`` (an unlink, a rename onto
+    it, a new entry beside it) lands on a filesystem mounted read-only here: for a symlink, the
+    directory that holds the link, never the link's target, since such a write changes the
+    directory alone; for any other entry, ``on_read_only``'s answer."""
+    return on_read_only(path.parent if path.is_symlink() else path)
+
+
 def creation_errno(directory: pathlib.Path) -> int | None:
     """The error number a new entry in ``directory``, or below it, meets, as a read tells: a
     filesystem mounted read-only, which the kernel answers first (``EROFS``), or a nearest

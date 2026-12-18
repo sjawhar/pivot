@@ -25,7 +25,7 @@ from pivot.types import (
     OutEntry,
     StorageLockData,
 )
-from tests import deep_input_support, recursion_gc_cases, recursion_gc_support, xxh64_forge
+from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support, xxh64_forge
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -1920,3 +1920,26 @@ def test_write_problem_foresees_a_symlink_to_nothing_on_the_way_as_the_write_mee
         str(met.value.filename),
     )
     assert met.value.errno == errno.EEXIST
+
+
+def test_write_problem_checks_a_symlinked_lock_where_its_replace_lands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lock that is a symlink into a filesystem mounted read-only: the write replaces the link
+    in the stages directory, which is writable, and never writes the link's target, so the
+    prediction of the write (``write_problem``) foresees no EROFS either."""
+    mounted = tmp_path / "mounted"
+    mounted.mkdir()
+    target = mounted / "stage.lock"
+    target.write_text("elsewhere\n")
+    stage_lock = lock.StageLock("p/stage", tmp_path / ".pivot" / "stages")
+    stage_lock.path.parent.mkdir(parents=True)
+    stage_lock.path.symlink_to(target)
+    helpers.mount_read_only(monkeypatch, mounted)
+
+    foreseen = stage_lock.write_problem()
+    stage_lock.write(LockData(code_manifest={}, params={}, dep_hashes={}, output_hashes={}))
+
+    assert foreseen is None
+    assert not stage_lock.path.is_symlink()
+    assert target.read_text() == "elsewhere\n"

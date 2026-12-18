@@ -2606,7 +2606,7 @@ def test_a_directory_output_edited_in_a_directory_this_user_cannot_write_fails_a
     """p/tree's directory output holds an edited file, in a directory this user cannot write: a
     directory restore stages its replacement beside the output and makes no directory writable,
     so `pivot repro` fails the stage, writing nothing, and `pivot status` says so first, with the
-    run's own reason, naming the output."""
+    run's own reason, naming the directory it cannot write in."""
     root, home = helpers.git_project(tmp_path)
     (root / "pipeline.py").write_text(_TREE_PIPELINE)
     (root / "data" / "raw").mkdir(parents=True)
@@ -2620,7 +2620,7 @@ def test_a_directory_output_edited_in_a_directory_this_user_cannot_write_fails_a
     status = helpers.run_pivot(root, home, "status", "--json")
     ran = helpers.run_pivot(root, home, "repro", "--jsonl")
 
-    reason = f"Permission denied: {output}"
+    reason = f"Permission denied: {output.parent}"
     ((row),) = json.loads(status.stdout)["stages"]
     assert (row["status"], row["outcome"], row["reason"]) == ("stale", "restore", reason), row
     assert ran.returncode == 1, ran.stderr

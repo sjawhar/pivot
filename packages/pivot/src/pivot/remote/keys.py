@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import os
 import re
 import tempfile
@@ -22,7 +23,7 @@ from pivot import config, exceptions
 from pivot.storage import cache, lock
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Iterator
     from pathlib import Path
 
 _HEX_PATTERN = re.compile(r"[a-f0-9]{16}")
@@ -33,6 +34,32 @@ _RUN_KEY_PATTERN = re.compile(r"[a-f0-9]{64}")
 # and otherwise as soon as one byte past it has come (``read_row_body``). A row names a stage's
 # outputs and reads, so a larger object at a row's key is no row this pivot wrote.
 MAX_ROW_BYTES = 16 * 1024 * 1024
+
+
+class UploadSource(NamedTuple):
+    """An upload's source open for reading from its start (``open_upload``)."""
+
+    body: io.BufferedIOBase
+    size: int
+    described: str
+    """How an error names what was sent: the local file, or the bytes sent from memory."""
+
+
+@contextlib.contextmanager
+def open_upload(source: Path | bytes) -> Iterator[UploadSource]:
+    """``source``, a local file or bytes held in memory, open for reading from its start through
+    one interface, so every backend sends both the same way."""
+    if isinstance(source, bytes):
+        yield UploadSource(io.BytesIO(source), len(source), "the bytes sent")
+        return
+    with source.open("rb") as body:
+        yield UploadSource(body, os.fstat(body.fileno()).st_size, "the local file")
+
+
+def transfer_name(hash_: str, local: Path | bytes) -> str:
+    """A transfer's name in its progress: its local file's name, or ``hash_`` for bytes sent from
+    memory."""
+    return hash_ if isinstance(local, bytes) else local.name
 
 
 def validate_hash(cache_hash: str) -> None:

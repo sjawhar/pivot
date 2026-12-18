@@ -15,7 +15,7 @@ from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
 from pivot.remote import config as remote_config
 from pivot.remote import sync as transfer
-from pivot.storage import listing, lock, track
+from pivot.storage import cache, listing, lock, track
 from pivot.types import HashInfo, LockData, PipelineStatus, PipelineStatusInfo, is_dir_hash
 
 if TYPE_CHECKING:
@@ -98,7 +98,13 @@ def _check_tracked_listing(
     if pvt_data is None or "nfiles" not in pvt_data:
         return
     try:
-        track.tracked_members(data_path, pvt_data, files_dir, on_stale=listing.OnStale.REFUSE)
+        track.tracked_members(
+            data_path,
+            pvt_data,
+            files_dir,
+            on_stale=listing.OnStale.REFUSE,
+            published=cache.Published(files_dir),
+        )
     except exceptions.ListingMissingError:
         return
 
@@ -157,7 +163,11 @@ def _tracked_input_objects(
             continue
         try:
             members = track.tracked_members(
-                pathlib.Path(data_path), pvt_data, files_dir, on_stale=listing.OnStale.REFUSE
+                pathlib.Path(data_path),
+                pvt_data,
+                files_dir,
+                on_stale=listing.OnStale.REFUSE,
+                published=cache.Published(files_dir),
             )
         except exceptions.ListingMissingError:
             continue

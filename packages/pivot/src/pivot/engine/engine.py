@@ -74,7 +74,7 @@ from pivot.engine.types import (
 from pivot.executor import core as executor_core
 from pivot.executor import settle, worker
 from pivot.remote import protocol, run_cache
-from pivot.storage import artifact_lock, lock, ownership
+from pivot.storage import artifact_lock, cache, lock, ownership
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import (
@@ -570,7 +570,7 @@ def _read_map_keys(
             lock_data,
             default_state_dir=default_state_dir,
             cache_dir=files_dir,
-            published=None,
+            published=cache.Published(files_dir),
             resolved=None,
             workspace=map_run.store if map_run.no_commit else None,
         )
@@ -651,6 +651,7 @@ def _remove_orphan(
                     for path, hash_ in record["pvt_members"].items()
                 }
             )
+            published = cache.Published(files_dir)
             claims = ownership.stage_claims(
                 project_root,
                 {
@@ -661,8 +662,9 @@ def _remove_orphan(
                 combined,
                 cache_dir=files_dir,
                 listing_readers=ownership.lock_listing_readers(
-                    stage_lock, lock_data, committed_paths, files_dir
+                    stage_lock, lock_data, committed_paths, files_dir, published=published
                 ),
+                published=published,
             )
             store.remove_outputs(instance, paths, claims, state_dir=state_dir)
             for directory in records:
@@ -728,6 +730,7 @@ def _remove_orphans(
                 expansion.stage_lock(producer, default_state_dir).read(cache_dir=files_dir),
                 default_state_dir=default_state_dir,
                 cache_dir=files_dir,
+                published=cache.Published(files_dir),
             )
         except exceptions.PivotError as exc:
             _logger.warning(

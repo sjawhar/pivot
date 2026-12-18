@@ -74,11 +74,12 @@ def stage_claims(
     recorder: ownership.MemberRecorder | None = None,
     *,
     stage_lock: lock.StageLock,
-    published: cache.Published | None = None,
+    published: cache.Published,
 ) -> ownership.StageClaims:
     """The stage's claims on the ``*.pvt`` files in its workspace outputs
     (``ownership.StageClaims``), from its lock (``stage_lock``, which read ``lock_data``; a
-    directory's members from the listing committed beside it) and its ``nocommit:`` record."""
+    directory's members from the listing committed beside it) and its ``nocommit:`` record, read
+    in the cache as the run's downloads leave it (``published``; the run's is empty)."""
     locked = lock_data["output_hashes"] if lock_data is not None else {}
     paths = {out.identity: store.resolve_display_path(out) for out in outs}
     return ownership.stage_claims(
@@ -98,9 +99,8 @@ class _ListingOnce:
     """The listing of directory output ``ref`` at ``record`` as the run reads it once its
     downloads ran, read at most once: its committed file beside ``listing_lock``, else the
     cache's object as those downloads leave it, also past a committed file the read refuses
-    (``listing.read`` with ``published``); with no lock, the cache's object, whose hash, count
-    and size refusals name ``recorded_by``, else the one a row's read downloaded
-    (``cache.Published.listing_after``). An output check's hash reads it for the size of an
+    (``listing.read`` with ``published``). Hash, count and size refusals name a lock's words with
+    a ``listing_lock``, else ``recorded_by``. An output check's hash reads it for the size of an
     object a link names (``read``), its restore for its members (``members``), which names a
     listing that cannot be restored from (the stage runs, which rewrites it) once while the file
     the read took first is unchanged on disk (``read_warnings.warn_once``). A read that takes
@@ -121,7 +121,9 @@ class _ListingOnce:
             None if listing_lock is None else listing_lock.output_listing_path(ref.identity)
         )
         self._record: types.DirHash = record
-        self._recorded_by: str = recorded_by
+        self._recorded_by: str = (
+            recorded_by if listing_lock is None else listing.LOCK_OR_PVT_RECORDS
+        )
         self._published: cache.Published = published
         self._found: tuple[listing.DirListing | None, exceptions.CorruptListingError | None] | None
         self._found = None
@@ -133,21 +135,16 @@ class _ListingOnce:
         return self._found[0]
 
     def _take(self) -> tuple[listing.DirListing | None, exceptions.CorruptListingError | None]:
-        committed = self._committed
         try:
-            if committed is None:
-                found = self._published.listing_after(
-                    self._store.cached_listing(self._record, recorded_by=self._recorded_by),
-                    self._record,
-                    recorded_by=self._recorded_by,
-                )
-            else:
-                try:
-                    found = listing.read(
-                        committed, self._record, self._store.cache_dir, published=self._published
-                    )
-                except exceptions.ListingMissingError:
-                    found = None
+            found = listing.read(
+                self._committed,
+                self._record,
+                self._store.cache_dir,
+                recorded_by=self._recorded_by,
+                published=self._published,
+            )
+        except exceptions.ListingMissingError:
+            found = None
         except exceptions.CorruptListingError as e:
             return None, e
         return found, None
@@ -301,7 +298,7 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
     (``cache.Published``; the run's is empty): the check hashes an output as they leave it, with
     the listing it compares with read first for the size of an object a link names, asks the
     cache whether it holds an output's objects (``store.WorkspaceStore.cache_contains``), and
-    reads a listing the cache lacks from them, checked against its record (``_listing``). Once
+    reads a listing the cache lacks from them, checked against its record (``_ListingOnce``). Once
     ``stop`` is set, a restore's wait for an output's restore lock ends with
     ``exceptions.RunStopped``. A listing that cannot be restored from is named once while the
     file the read took first is unchanged on disk (``_ListingOnce``).
@@ -346,7 +343,12 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
                 if not restore:
                     if foreseen is not None:
                         store.restore_problem(
-                            ref, expected_hash, members=members, claims=claims, foreseen=foreseen
+                            ref,
+                            expected_hash,
+                            members=members,
+                            claims=claims,
+                            foreseen=foreseen,
+                            published=published,
                         )
                     continue
                 restored = list[tuple[pathlib.Path, os.stat_result, str]]()
@@ -361,6 +363,7 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
                     recorded=restored,
                     claims=claims,
                     stop=stop,
+                    published=published,
                 ):
                     outputs_restored = True
                     if file_hash_entries is not None:

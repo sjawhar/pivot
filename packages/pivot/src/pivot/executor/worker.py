@@ -1312,6 +1312,7 @@ def _execute_stage(
                             ownership.record_members, project_root, state_dir, stage_name
                         ),
                         stage_lock=production_lock,
+                        published=cache.Published(store.cache_dir),
                     )
                     hashed_dirs = dict[str, listing.HashedDirectory]()
                     dep_hashes, missing, unreadable, file_hash_entries = (
@@ -2697,6 +2698,7 @@ def _prepare_incremental_inputs(
             state_dir=project_state_dir,
             checkout_modes=[config.CheckoutMode.COPY],
             claims=claims,
+            published=cache.Published(store.cache_dir),
         ):
             raise exceptions.CacheRestoreError(
                 f"Cache missing for incremental output '{types.identity_key(identity)}'. "

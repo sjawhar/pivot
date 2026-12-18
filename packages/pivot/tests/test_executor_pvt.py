@@ -742,7 +742,9 @@ def test_the_predicted_pre_flight_says_what_the_cache_restores_and_restores_noth
         helpers.track_then_remove(runner, pipeline_dir, name)
     broken_pvt = track.read_pvt_file(track.get_pvt_path(broken_dir))
     assert broken_pvt is not None
-    lost = track.tracked_members(broken_dir, broken_pvt, cache_dir)["files"][0]["hash"]
+    lost = track.tracked_members(
+        broken_dir, broken_pvt, cache_dir, published=cache.Published(cache_dir)
+    )["files"][0]["hash"]
     cache.get_cache_path(cache_dir, lost).unlink()
     uncached_file = pipeline_dir / "uncached.csv"
     helpers.track_without_data(uncached_file)

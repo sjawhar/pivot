@@ -2760,9 +2760,11 @@ def test_a_later_walk_publishes_a_kept_stages_downloads_where_it_reaches_that_st
     p/z` walks p/z's closure, then the whole pipeline again for its orphan and lock-file reports
     (``cli.status``): that second walk takes p/z's row read on where it reaches p/z, so it
     decides p/b as the run does, leaves p/cut unexpanded, and reports no lock file of p/cut.
-    The command's own reports agree with the run: `pivot status p/z` shows no orphan row and no
-    lock file, and the run, which expands p/cut once p/b ran, leaves p/cut@c to the next run that
-    expands p/cut, so a status after it names p/cut@c an orphaned instance and no lock file."""
+    The command's lock-file report agrees with the run: `pivot status p/z` reports no lock file
+    of p/cut@c, and the run, which expands p/cut once p/b ran, leaves p/cut@c to the next run
+    that expands p/cut, so a status after it names p/cut@c an orphaned instance and no lock
+    file. (`pivot status p/z` shows no orphan row of p/cut whatever the walk decides: a run of
+    p/z does not reach p/cut.)"""
     url = bucket.remote.url
     with _clone(runner, tmp_path, url, _KEPT_LATER_PIPELINE, _TREE_FILES) as root:
         _helper_config(root, url)
@@ -2804,8 +2806,6 @@ def test_a_later_walk_publishes_a_kept_stages_downloads_where_it_reaches_that_st
     assert _helper_outcome(everything.explanations["p/b"]) == completed["p/b"]["outcome"]
     assert "p/cut" not in everything.mapped["expanded"]
     assert not [path for path in reported if "cut@c" in path], reported
-    statuses = {row["name"]: row["status"] for row in json.loads(shown.stdout)["stages"]}
-    assert [name for name, value in statuses.items() if value == "orphaned"] == [], statuses
     assert kept, "the run that expands p/cut leaves its orphaned instance to the next run"
     after_statuses = {row["name"]: row["status"] for row in json.loads(after.stdout)["stages"]}
     assert after_statuses["p/cut@c"] == "orphaned", after_statuses
@@ -2907,6 +2907,48 @@ def test_a_size_batch_failure_does_not_blame_the_first_object(
     assert "reads no more run-cache rows" in warning
 
 
+@pytest.mark.parametrize("fails", [False, True], ids=["read", "failed"])
+def test_the_walks_byte_read_reads_an_object_once_and_names_a_failure_once(
+    mocker: MockerFixture, caplog: pytest.LogCaptureFixture, fails: bool
+) -> None:
+    """The walk reads a linked ``.pvt``'s object from the remote once per command. A failed read
+    gives no bytes, is named once, and stops every later read of that remote, a size read
+    included."""
+    key, other = "1" * 16, "2" * 16
+    remote = mocker.Mock(spec=storage.S3Remote)
+
+    async def read_batch(
+        readings: dict[str, keys.Reading[bytes]], concurrency: int
+    ) -> tuple[list[types.TransferResult], dict[str, bytes]]:
+        if fails:
+            raise exceptions.RemoteConnectionError("cannot read the object")
+        (reading,) = readings.values()
+        reading.start()
+        reading.received(b"path: out\n")
+        return [types.TransferResult(hash=key, success=True)], {key: reading.result()}
+
+    remote.read_batch = mocker.AsyncMock(side_effect=read_batch)
+    remote.object_sizes = mocker.AsyncMock(return_value={other: 3})
+    mocker.patch("pivot.remote.protocol.open_remote", return_value=remote)
+    remote_reads = status.RemoteReads.of(run_cache.RemoteRef("origin", "s3://bucket/cache"), 1)
+
+    first = status._object_bytes(remote_reads, key)
+    again = status._object_bytes(remote_reads, key)
+    sized = status._object_sizes(remote_reads, [other])
+
+    remote.read_batch.assert_awaited_once()
+    warnings = [record.getMessage() for record in caplog.records]
+    if fails:
+        assert (first, again, sized) == (None, None, {other: None})
+        remote.object_sizes.assert_not_awaited()
+        assert len(warnings) == 1, warnings
+        assert "cannot read the object" in warnings[0]
+        assert remote_reads.failures == warnings
+    else:
+        assert (first, again, sized) == (b"path: out\n", b"path: out\n", {other: 3})
+        assert warnings == []
+
+
 @pytest.mark.parametrize(
     ("error_type", "detail"),
     [
@@ -2949,6 +2991,34 @@ def test_a_failed_size_read_keeps_earlier_hits_and_ends_the_walks_remote_reads(
     assert "size" in failures[0]
     assert "remote run cache miss" not in failures[0]
     assert "stage runs" not in failures[0]
+    assert "reads no more run-cache rows" in failures[0]
+
+
+@pytest.mark.parametrize("target", ["p/first", "p/also"])
+def test_a_size_failure_is_named_once_whichever_walk_of_status_meets_it(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    bucket: helpers.S3Bucket,
+    mocker: MockerFixture,
+    target: str,
+) -> None:
+    """`pivot status <target>` walks the target's closure, then the whole pipeline again for its
+    orphan and lock-file reports with its warnings held back, taking the first walk's size read
+    on (``cli.status``). p/first's closure sizes nothing, so only that second walk asks for p/use's
+    link and meets the failure; p/also's closure asks first. Either way stderr names the remote's
+    failure once."""
+    url = bucket.remote.url
+    with _helper_linked_beside(runner, tmp_path, url):
+        sized = mocker.patch.object(
+            storage.S3Remote,
+            "object_sizes",
+            side_effect=exceptions.RemoteConnectionError("cannot read object metadata"),
+        )
+        shown = _invoke(runner, "status", target, "--remote-run-cache")
+
+    assert sized.call_count == 1
+    failures = [line for line in shown.stderr.splitlines() if "cannot read object metadata" in line]
+    assert len(failures) == 1, shown.stderr
     assert "reads no more run-cache rows" in failures[0]
 
 

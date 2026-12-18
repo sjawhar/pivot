@@ -65,7 +65,9 @@ def _tracked_blobs(
     """The cache objects of a tracked file or directory."""
     return blobs.blob_hashes(
         track.pvt_to_hash_info(pvt_data),
-        lambda _record: track.tracked_members(data_path, pvt_data, files_dir),
+        lambda _record: track.tracked_members(
+            data_path, pvt_data, files_dir, published=cache.Published(files_dir)
+        ),
         files_dir,
         require_members=require_members,
         unlisted=unlisted,
@@ -802,8 +804,8 @@ async def _push_async(
     run_cache: bool = False,
 ) -> PushSummary:
     """The objects (``_push_objects``), then, with ``run_cache``, the rows (``_push_rows``):
-    a directory listing the cache lacks is read from its committed file once, into one mapping
-    both steps send it from, and never stored in the cache."""
+    a directory listing the cache lacks is read from its committed file into memory, into one
+    mapping both steps send it from, and never stored in the cache."""
     jobs = jobs if jobs is not None else config.get_remote_jobs()
     unstored = dict[str, bytes]()
     objects = await _push_objects(
@@ -894,7 +896,8 @@ def push_dry_run(
     It asks the remote itself about every object, as ``push`` does (``_plan_push``). The row step
     asks the remote itself too, as ``push``'s does, and reads the row already at each stage's key.
     A directory listing the cache lacks is read from its committed file into memory, as ``push``
-    reads the listing it sends from memory, and counts as one it would upload; the row step
+    reads the listing it sends from memory, and counts as one it would upload unless the remote
+    holds it; the row step
     checks a row that names it with those bytes. Reading a lock an older pivot wrote stores the
     listings it holds inline in the cache, creating the cache directory when there is none, as
     every command that reads such a lock does.
