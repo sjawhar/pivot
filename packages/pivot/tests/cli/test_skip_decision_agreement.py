@@ -314,14 +314,17 @@ def _seed_project(
 
 class _Seeds:
     """The projects this module starts tests from: each built once (``_seed_project``), the
-    first time a test asks for it, and copied for each test."""
+    first time a test asks for it, and copied for each test; and the prediction of a seeded
+    project, held to its run, made once for the tests that share it (``agreed``)."""
 
     _base: pathlib.Path
     _seeded: dict[tuple[str, bool, bool], tuple[pathlib.Path, dict[str, str]]]
+    _agreed: dict[str, dict[str, dict[str, Seen]]]
 
     def __init__(self, base: pathlib.Path) -> None:
         self._base = base
         self._seeded = dict[tuple[str, bool, bool], tuple[pathlib.Path, dict[str, str]]]()
+        self._agreed = dict[str, dict[str, dict[str, Seen]]]()
 
     def copy(
         self,
@@ -342,6 +345,20 @@ class _Seeds:
         root = directory / source.name
         shutil.copytree(source, root, symlinks=True)
         return root, dict(run_keys)
+
+    def agreed(self, name: str) -> dict[str, dict[str, Seen]]:
+        """Every surface's prediction (``_prediction``) of the seeded project ``name`` names,
+        made once, the first time a test asks for it, on a copy of its own, and held to the run
+        of a copy of that copy (``_compare_copy``)."""
+        if name not in self._agreed:
+            # Each attempt copies into a directory of its own: after one that failed, the next
+            # test that asks meets that failure again, not the copy it left
+            attempt = pathlib.Path(tempfile.mkdtemp(dir=self._base, prefix=f"agreed-{name}-"))
+            root, _ = self.copy(attempt, name)
+            predicted = _prediction(root)
+            _compare_copy(predicted)
+            self._agreed[name] = predicted
+        return self._agreed[name]
 
 
 @pytest.fixture(scope="module")
@@ -792,11 +809,28 @@ def test_a_matching_lock_with_every_output_on_disk_is_skip(
     assert_agree(predicted, _run(root))
 
 
-def test_an_output_edited_by_hand_is_restore(tmp_path: pathlib.Path, seeds: _Seeds) -> None:
+def _helper_other_bytes(output: pathlib.Path) -> None:
+    output.write_text("other")
+
+
+def _helper_left_missing(output: pathlib.Path) -> None:
+    """Leave ``output``, which the test removed, missing."""
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        pytest.param(_helper_other_bytes, id="edited_by_hand"),
+        pytest.param(_helper_left_missing, id="missing"),
+    ],
+)
+def test_an_output_edited_by_hand_or_missing_from_disk_is_restore(
+    tmp_path: pathlib.Path, seeds: _Seeds, make: Callable[[pathlib.Path], None]
+) -> None:
     root, _ = seeds.copy(tmp_path)
     output = root / "data/test/value.txt"
     output.unlink()
-    output.write_text("hand edited")
+    make(output)
     predicted = _prediction(root)
     _outcome(predicted, {"test/value": "restore"})
     _reason(predicted, "test/value", "restore outputs from cache")
@@ -806,17 +840,6 @@ def test_an_output_edited_by_hand_is_restore(tmp_path: pathlib.Path, seeds: _See
     assert re.findall(
         r"^  Status: (.+)$", predicted.commands["explain_text"].stderr, re.MULTILINE
     ) == ["RESTORE"]
-
-
-def test_an_output_missing_from_disk_is_restore(tmp_path: pathlib.Path, seeds: _Seeds) -> None:
-    root, _ = seeds.copy(tmp_path)
-    output = root / "data/test/value.txt"
-    output.unlink()
-    predicted = _prediction(root)
-    _outcome(predicted, {"test/value": "restore"})
-    _reason(predicted, "test/value", "restore outputs from cache")
-    assert_agree(predicted, _run(root))
-    assert output.read_text() == "a"
 
 
 def test_an_output_on_neither_disk_nor_cache_is_run(tmp_path: pathlib.Path, seeds: _Seeds) -> None:
@@ -838,14 +861,6 @@ def test_dry_run_allow_missing_with_an_output_on_neither_disk_nor_cache_is_run(
     predicted = _prediction(root, extra=("--allow-missing",))
     _outcome(predicted, {"test/value": "run"})
     assert_agree(predicted, _run(root))
-
-
-def _helper_other_bytes(output: pathlib.Path) -> None:
-    output.write_text("other")
-
-
-def _helper_left_missing(output: pathlib.Path) -> None:
-    """Leave ``output``, which the test removed, missing."""
 
 
 @pytest.mark.parametrize(
@@ -1052,6 +1067,31 @@ def _missing_read_project(base: pathlib.Path, endpoint: str) -> tuple[pathlib.Pa
     return cold, remote
 
 
+def _helper_index_nothing(root: pathlib.Path, remote: shared._Remote) -> None:
+    """Leave the remote index of the clone at ``root`` empty."""
+
+
+def _helper_index_for_another_url(root: pathlib.Path, remote: shared._Remote) -> None:
+    """Record in the remote index of the clone at ``root`` the object test/read reads, for a URL
+    other than ``remote``'s."""
+    _index_read_object(root, remote.url + "-other")
+
+
+def _helper_index_for_the_remote(root: pathlib.Path, remote: shared._Remote) -> None:
+    """Record in the remote index of the clone at ``root`` the object test/read reads, for
+    ``remote``'s URL."""
+    _index_read_object(root, remote.url)
+
+
+def _index_read_object(root: pathlib.Path, url: str) -> None:
+    """Record in the remote index of the clone at ``root`` the object test/read reads, for the
+    remote origin at ``url``."""
+    pin = (root / "data/raw/pin.txt").read_text()
+    with state.StateDB(root / ".pivot") as db:
+        db.remote_set_url("origin", url)
+        db.remote_hashes_add("origin", [pin])
+
+
 class _Chain(NamedTuple):
     """A chain project as ``_chain_project`` built it under ``base``: its clones, their bucket,
     the run key of each stage clone A ran, and the bucket's objects after its push, by key."""
@@ -1103,17 +1143,20 @@ class _RemoteSeeds:
             tmp_path / made.home.relative_to(built.base),
             tmp_path / made.a.relative_to(built.base),
             tmp_path / made.b.relative_to(built.base),
-            made.log,
+            tmp_path / made.log.relative_to(built.base),
         )
         return copied, built.bucket, dict(built.run_keys)
 
     def missing_read(
-        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, index: str
+        self,
+        tmp_path: pathlib.Path,
+        monkeypatch: pytest.MonkeyPatch,
+        index: Callable[[pathlib.Path, shared._Remote], None],
     ) -> tuple[pathlib.Path, shared._Remote]:
         """A copy in ``tmp_path`` of the fresh clone ``_missing_read_project`` makes, whose
-        remote this process's environment reaches, and that remote. ``index``: the clone's
-        remote index records the object test/read reads for the remote's URL ("indexed"), for
-        another URL ("other_url"), or holds nothing ("absent")."""
+        remote this process's environment reaches, and that remote. ``index`` sets up the copy's
+        remote index for that remote (``_helper_index_nothing``, ``_helper_index_for_the_remote``,
+        ``_helper_index_for_another_url``)."""
         if self._missing_read is None:
             self._missing_read = _missing_read_project(self._base / "missing-read", self._endpoint)
         cold, remote = self._missing_read
@@ -1121,13 +1164,7 @@ class _RemoteSeeds:
             monkeypatch.setenv(variable, value)
         copied = tmp_path / "fresh"
         shutil.copytree(cold, copied, symlinks=True)
-        if index != "absent":
-            pin = (copied / "data/raw/pin.txt").read_text()
-            with state.StateDB(copied / ".pivot") as db:
-                db.remote_set_url(
-                    "origin", remote.url if index == "indexed" else remote.url + "-other"
-                )
-                db.remote_hashes_add("origin", [pin])
+        index(copied, remote)
         return copied, remote
 
 
@@ -1862,18 +1899,24 @@ def test_a_restart_proof_is_cannot_run_and_refused_before_any_stage(
     _assert_refused(predicted, "test/grow", reason)
 
 
-@pytest.mark.parametrize("index_state", ["absent", "other_url"])
+@pytest.mark.parametrize(
+    "index",
+    [
+        pytest.param(_helper_index_nothing, id="absent"),
+        pytest.param(_helper_index_for_another_url, id="other_url"),
+    ],
+)
 def test_absent_objects_read_by_hash_are_run(
     tmp_path: pathlib.Path,
     remote_seeds: _RemoteSeeds,
     monkeypatch: pytest.MonkeyPatch,
-    index_state: str,
+    index: Callable[[pathlib.Path, shared._Remote], None],
 ) -> None:
     """The fresh clone's cache lacks the object test/read read by hash, and no remote index entry
     records it for the remote's URL: every surface runs the stage, and each that shows a recovery
     names `pivot pull`. That check asks the remote nothing: while every surface predicts, the
     remote sees one request, the leave-out run's read of the object, which the run makes too."""
-    root, remote = remote_seeds.missing_read(tmp_path, monkeypatch, index_state)
+    root, remote = remote_seeds.missing_read(tmp_path, monkeypatch, index)
     pin = (root / "data/raw/pin.txt").read_text()
     bucket = urllib.parse.urlsplit(remote.url).netloc
     read = f"GET /{bucket}/{keys.hash_to_key(shared._PREFIX, pin)} HTTP/1.1"
@@ -1894,7 +1937,7 @@ def test_absent_objects_read_by_hash_are_run(
 def test_dry_run_allow_missing_with_absent_objects_read_by_hash_is_run(
     tmp_path: pathlib.Path, remote_seeds: _RemoteSeeds, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    root, _ = remote_seeds.missing_read(tmp_path, monkeypatch, "absent")
+    root, _ = remote_seeds.missing_read(tmp_path, monkeypatch, _helper_index_nothing)
     predicted = _prediction(root, extra=("--allow-missing",))
     _outcome(predicted, {"test/read": "run"})
     assert_agree(predicted, _run(root))
@@ -1905,7 +1948,7 @@ def test_read_objects_known_on_the_current_remote_are_skip(
     remote_seeds: _RemoteSeeds,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    root, _ = remote_seeds.missing_read(tmp_path, monkeypatch, "indexed")
+    root, _ = remote_seeds.missing_read(tmp_path, monkeypatch, _helper_index_for_the_remote)
     # A read of the object through the resetting endpoint fails at its first reset, not after
     # retries that outlast the command's timeout
     helpers.ok(_cli(root, "config", "set", "remote.retries", "0"))
@@ -2185,6 +2228,26 @@ def _lock_files(root: pathlib.Path) -> dict[pathlib.Path, bytes]:
     return {path: path.read_bytes() for path in (root / ".pivot" / "stages").rglob("*.lock")}
 
 
+# The records a command that reads the workspace saves as it reads: the file-hash cache, which
+# storage/AGENTS.md asks every command but a run's predictions to fill, and the fingerprint
+# caches. Each spares a later read; no decision depends on them.
+_READ_CACHES = (state._HASH_PREFIX, state._INODE_PREFIX, state._FP_PREFIX, state._SM_PREFIX)
+
+
+def _project_state(root: pathlib.Path) -> dict[str, bytes]:
+    """What a command that only reads leaves as it found in the project at ``root``: the bytes
+    of each project file (``params_tests._helper_project_files``), its locks among them, by
+    path, and each record of its state database outside the caches a read fills
+    (``_READ_CACHES``), by ``state.lmdb`` and the record's key."""
+    with state.StateDB(root / ".pivot", readonly=True) as db:
+        records = {
+            f"state.lmdb {key!r}": value
+            for key, value in db.iter_prefix(b"")
+            if not key.startswith(_READ_CACHES)
+        }
+    return {**params_tests._helper_project_files(root), **records}
+
+
 def _assert_commit_locks(
     root: pathlib.Path, run_keys: Mapping[str, str | None], outputs: Mapping[str, str]
 ) -> None:
@@ -2220,7 +2283,7 @@ def test_commit_with_no_stage_named_commits_what_the_decision_does_not_skip_or_r
         "test/value@row": "run_cache",
     }
     expected = {row["stage"] for row in rows if row["outcome"] not in ("skip", "restore")}
-    _compare_copy(_prediction(root))
+    seeds.agreed("commit")
     with tempfile.TemporaryDirectory(dir=root.parent) as scratch:
         copied = pathlib.Path(scratch) / "project"
         shutil.copytree(root, copied, symlinks=True)
@@ -2255,8 +2318,11 @@ def test_commit_commits_a_stage_with_a_no_commit_record(
 
 
 def test_verify_passes_only_skip_and_restore(tmp_path: pathlib.Path, seeds: _Seeds) -> None:
+    """`pivot verify` passes each stage every surface predicts skip or restore and fails each
+    other, and leaves the project as it was (``_project_state``): its files, locks among them,
+    and each record of its state database but the caches a read fills."""
     root, _ = seeds.copy(tmp_path, "commit")
-    predicted = _prediction(root)
+    predicted = seeds.agreed("commit")
     _outcome(
         predicted,
         {
@@ -2267,6 +2333,7 @@ def test_verify_passes_only_skip_and_restore(tmp_path: pathlib.Path, seeds: _See
             "test/value@row": "run_cache",
         },
     )
+    before = _project_state(root)
     for target, passes in (
         ("test/value@skip", True),
         ("test/value@restore", True),
@@ -2279,7 +2346,10 @@ def test_verify_passes_only_skip_and_restore(tmp_path: pathlib.Path, seeds: _See
         assert [(row["name"], row["status"]) for row in json.loads(proc.stdout)["stages"]] == [
             (target, "passed" if passes else "failed")
         ]
-    assert_agree(predicted, _run(root))
+    after = _project_state(root)
+    assert {
+        name for name in before.keys() | after.keys() if before.get(name) != after.get(name)
+    } == set(), "verify writes nothing but the caches a read fills"
 
 
 def test_verify_allow_missing_passes_outputs_only_on_the_remote(
