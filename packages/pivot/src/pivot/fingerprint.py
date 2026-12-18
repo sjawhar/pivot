@@ -2357,14 +2357,22 @@ def _shared_key_message(
 ) -> str:
     """The refusal of value entry `entry`, under which `holders` (distinct objects, each with the
     path to the node that observed it and the steps of the write in that node) hold different
-    values: each object's definition and reach, sorted by file and line, what owns them where
-    that decides the fix, and the fix. It prints no value."""
+    values: the key the objects share, or each object's key where their keys differ, each
+    object's definition and reach, sorted by file and line, what owns them where that decides the
+    fix, and the fix. It prints no value."""
     nodes = dict[int, _Node]()
     for node in reached:
         nodes.setdefault(id(_holder_of(node.obj)), node)
     objects = [holder for holder, _, _, _ in holders]
-    key = _code_key(objects[0], nodes)
-    owners = _shared_key_owners(key.partition(":")[2], reached)
+    keys = sorted({_code_key(holder, nodes) for holder in objects})
+    if len(keys) == 1:
+        under = f"under the manifest key '{keys[0]}'"
+        owners = _shared_key_owners(keys[0].partition(":")[2], reached)
+    else:
+        # Objects of different keys meet only in the value entry, so no key above theirs owns them.
+        quoted = [f"'{key}'" for key in keys]
+        under = f"with the manifest keys {', '.join(quoted[:-1])} and {quoted[-1]}"
+        owners = list[Any]()
     rows = sorted(
         (
             (_definition_site(holder) or ("", 0), _reach_words((*path, *steps)), holder)
@@ -2402,7 +2410,7 @@ def _shared_key_message(
                 place=_definition_place(objects[0]),
             )
     return display.compose(
-        "{prefix}{count} objects under the manifest key '{key}' differ in entry '{entry}':\n"
+        "{prefix}{count} objects {under} differ in entry '{entry}':\n"
         + "{objects}\n"
         + "Pivot records one value under a key, so a change to another object's value could "
         + "leave the stage cached with its old output.\n"
@@ -2412,7 +2420,7 @@ def _shared_key_message(
         + "so an output made with the old values could come back.\n{suppression}",
         prefix=_stage_prefix(),
         count=len(objects),
-        key=key,
+        under=under,
         entry=entry,
         objects=display.join("\n", lines),
         note=note,

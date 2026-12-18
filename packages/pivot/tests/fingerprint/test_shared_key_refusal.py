@@ -1201,8 +1201,8 @@ def test_a_function_that_holds_a_module_in_a_cell_is_no_wrapper(
     same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A function of one `config` module that holds another `config` module in a closure cell
-    reads `LR` from each: the two objects are refused, and the fix is a rename, since the cell
-    holds no function the first one wraps."""
+    reads `LR` from each: the two objects are refused, the error names each one's own key, and
+    the fix is a rename, since the cell holds no function the first one wraps."""
     (same_stat_project / "cfg_c.py").write_text(
         "LR = 1\n\n\ndef make(m):\n    def get():\n        return LR + m.LR\n\n    return get\n"
     )
@@ -1233,7 +1233,8 @@ def test_a_function_that_holds_a_module_in_a_cell_is_no_wrapper(
 
     assert str(raised.value) == (
         _STAGE_FAILED
-        + "2 objects under the manifest key 'func:pipeline.G' differ in entry 'const:config.LR':\n"
+        + "2 objects with the manifest keys 'func:pipeline.G' and 'module:config' differ in entry "
+        + "'const:config.LR':\n"
         + "- cfg_c.py:5: function config.make.<locals>.get, reached through global 'G' -> global "
         + "'LR'\n"
         + "- cfg_d.py:1: module config, reached through global 'G' -> closure variable 'm' -> "
