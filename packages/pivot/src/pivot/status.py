@@ -125,7 +125,7 @@ class WalkResult(NamedTuple):
     (``decision_inputs.restored_lock_data``)."""
     listings: dict[str, listing.DirListing]
     """Each listing read from the remote during the walk that the run's read of a row leaves in
-    the cache, by directory hash (``run_cache.lookup_row``'s ``listings``): one a row's check
+    the cache, by directory hash (the walk's row lookup gives them): one a row's check
     took is checked against that row's record; a reader checks one against its own record
     before it uses it (``cache.Published.listing_after``)."""
     misses: dict[str, run_cache.RowMiss]
@@ -298,14 +298,14 @@ class StageDownloads(NamedTuple):
 
     run_key: str
     objects: list[str]
-    """Each object the read downloads into the cache (``run_cache.lookup_row``'s
-    ``downloaded``), a miss's too."""
+    """Each object the read downloads into the cache, as the walk's row lookup reports it, a
+    miss's too."""
     listings: dict[str, listing.DirListing]
     """The listing of each directory such a read takes, by hash: one it downloaded, or, for a
     hit, one the cache gave (``_row_listings``)."""
     indexed: list[RemoteHashes]
     """The remote index entries the run's coordinator records for the stage's restore from the
-    row, once its step succeeded (``settle.RowReads.fetched_writes``)."""
+    row, once its step succeeded (the row reader's ``fetched_writes``)."""
 
 
 def _publish(published: cache.Published, stage_name: str, downloads: StageDownloads) -> None:
