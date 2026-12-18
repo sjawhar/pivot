@@ -474,6 +474,10 @@ differences:
   the run's outcome for the reader can depend on which settles first; a
   prediction gives the outcome of the execution order, as it does where a
   failing stage ends a fail-fast run before a mapped stage expands.
+- A run that pushes as it goes (`pivot repro --push`, or `remote.push_on_repro`)
+  can let a later stage's remote-row read find objects that an earlier stage's
+  push uploaded, so that stage restores where it would otherwise run; a
+  prediction pushes nothing.
 
 The first stage a run sends to a worker starts its worker pool, which first
 refuses a project file that would hide a module its workers import. A prediction
