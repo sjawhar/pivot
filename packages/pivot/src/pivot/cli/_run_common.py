@@ -579,9 +579,10 @@ class DryRunJsonStageOutput(TypedDict):
 
 
 class DryRunJsonOutput(TypedDict):
-    """JSON output for pivot run --dry-run --json. ``would_remove`` maps each orphaned instance
-    the run would remove, whose key left its producer's listing or which a stage keeps from when
-    it was mapped, to why; absent when the run would remove none."""
+    """JSON output for pivot run --dry-run --json. ``would_remove`` maps each instance no plan
+    holds that the run removes, whose key left its producer's listing or which a stage keeps from
+    when it was mapped, as the walk decides each removal (``status.removed_instances``), to why;
+    absent when the run would remove none."""
 
     stages: dict[str, DryRunJsonStageOutput]
     would_remove: NotRequired[dict[str, str]]

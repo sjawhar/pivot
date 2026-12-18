@@ -531,6 +531,76 @@ def test_checkout_stage_output_by_path(
         assert _PROCESS_OUT.read_text() == "processed output"
 
 
+# p/plan writes the directory data/p/plan; p/cut is mapped over it, one instance per file
+_MAPPED_PLAN_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, stage
+
+
+@stage
+def plan() -> Annotated[dict[str, str], directory]:
+    return {"a.txt": "a", "b.txt": "b"}
+
+
+@stage
+def cut(entry: str) -> str:
+    return entry + "!"
+
+
+with Pipeline("p") as pipeline:
+    cut(pipeline.map(plan()))
+"""
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes into any directory")
+def test_checkout_expands_a_mapped_stage_over_a_directory_a_tracked_restore_lets_it_restore(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """data/p is this user's, with its owner write bit clear. The tracked data/p/raw.csv is
+    missing, a dangling symlink in its place; p/plan's directory output data/p/plan is gone, its
+    lock matching, and so are the outputs of p/cut's instances. An untargeted `pivot checkout`
+    restores raw.csv before any stage output: a file restore that replaces an entry, so it makes
+    data/p writable, and p/plan's restore can then make its directory there. Its expansion takes
+    that bit (``cli_helpers.restorable_tracked_files``' ``writable``), finds p/plan current,
+    expands p/cut and restores each instance's output, as the run after it would: that run then
+    has nothing to do, and `pivot status --json` gives each stage the run's outcome."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "pipeline.py").write_text(_MAPPED_PLAN_PIPELINE)
+        folder = root / "data" / "p"
+        folder.mkdir(parents=True)
+        tracked = folder / "raw.csv"
+        tracked.write_text("x,y\n1,2\n")
+        result = runner.invoke(cli.cli, ["track", "data/p/raw.csv"])
+        assert result.exit_code == 0, result.output
+        result = runner.invoke(cli.cli, ["repro"])
+        assert result.exit_code == 0, result.output
+        instances = [folder / f"cut@{key}.txt" for key in ("a", "b")]
+        assert [instance.read_text() for instance in instances] == ["a!", "b!"]
+        tracked.unlink()
+        tracked.symlink_to("gone.csv")
+        shutil.rmtree(folder / "plan")
+        for instance in instances:
+            instance.unlink()
+        folder.chmod(0o555)
+
+        checked_out = runner.invoke(cli.cli, ["checkout"])
+        restored = [path.is_file() for path in (tracked, *instances)]
+        shown = runner.invoke(cli.cli, ["status", "--json"])
+        ran = runner.invoke(cli.cli, ["repro", "--jsonl"])
+
+    assert checked_out.exit_code == 0, checked_out.output
+    assert restored == [True, True, True], checked_out.output
+    assert ran.exit_code == 0, ran.output
+    ran_outcomes = {
+        stage: event["outcome"] for stage, event in helpers.completed_stages(ran.stdout).items()
+    }
+    assert ran_outcomes == dict.fromkeys(("p/plan", "p/cut@a", "p/cut@b"), "skip"), ran.stdout
+    assert shown.exit_code == 0, shown.output
+    shown_outcomes = {row["name"]: row["outcome"] for row in json.loads(shown.stdout)["stages"]}
+    assert {stage: shown_outcomes.get(stage) for stage in ran_outcomes} == ran_outcomes
+
+
 # =============================================================================
 # Checkout Mode Tests
 # =============================================================================

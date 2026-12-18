@@ -192,11 +192,11 @@ def explained(  # noqa: PLR0913 - the run's options beside its start
     reaches it, with ``remote``'s rows too when given; each stage's explanation in the order
     ``status.explanations_shown`` gives; a row for each mapped stage the walk left unexpanded
     (``explain_rows``), one whose expansion lacks an instance the targets name among them, which
-    the run fails; each orphaned instance the run would remove, mapped to its stage or mapped
-    stage (``status.orphaned_instances``), of each stage and mapped stage of the order that can
-    lose one by the walk's expansion (``cli_helpers.removing_stages``), none when it commits
-    nothing; and each target the run leaves out. Outside a watch session (``watching``), it
-    refuses where the run refuses to start its workers (``cli_helpers.refuse_as_the_pool_start``).
+    the run fails; each instance no plan holds that the run removes, as the walk decides its
+    removals, mapped to its stage or mapped stage (``status.removed_instances``), none when it
+    commits nothing; and each target the run leaves out. Outside a watch session (``watching``),
+    it refuses where the run refuses to start its workers
+    (``cli_helpers.refuse_as_the_pool_start``).
     """
     pipeline = cli_helpers.get_pipeline()
     walked = status_mod.walk_plan(
@@ -205,13 +205,10 @@ def explained(  # noqa: PLR0913 - the run's options beside its start
     if not watching:
         cli_helpers.refuse_as_the_pool_start(pipeline, walked)
     result = walked.mapped
-    removing = (
-        [] if started.no_commit else cli_helpers.removing_stages(result, started.execution_order)
-    )
     return Explained(
         explanations=status_mod.explanations_shown(pipeline, walked, targets, remote),
         rows=explain_rows(result, pipeline),
-        orphans=status_mod.orphaned_instances(pipeline, result, removing),
+        orphans=status_mod.removed_instances(pipeline, walked),
         left_out_targets=started.left_out_targets,
     )
 
@@ -335,8 +332,8 @@ def status(  # noqa: PLR0913 - one value per option
         # targets: a file of a mapped stage the targets' walk leaves out is no orphan otherwise.
         # That walk keeps what the targets' walk settled and reads no remote row, and it warns
         # about nothing (``_warnings_held_back``): the targets' walk named each warning of the
-        # stages shown once, and a stage outside the targets is not shown. A remote size read it
-        # takes on from the targets' walk can still fail, and that remote is named once.
+        # stages shown once, and a stage outside the targets is not shown. A remote size or byte
+        # read it takes on from the targets' walk can still fail, and that remote is named once.
         reported = expansion_result
         if resolved is not None:
             reads = walked.remote_reads
@@ -356,12 +353,11 @@ def status(  # noqa: PLR0913 - one value per option
         all_stages = cli_helpers.get_all_stages()
         not_expanded = status_mod.not_expanded_status(pipeline, expansion_result)
         unexpanded_rows = explain_rows(expansion_result, pipeline)
-        # An instance whose key left its producer's listing, or that a stage keeps from when it
-        # was mapped: of each stage and mapped stage a run of the same targets reaches and does
-        # not refuse to expand, by that run's own plan and its walk, and none where that run
-        # refuses before any stage (``cli_helpers.run_removing_stages``, asked only when there is
-        # one to promise). The lock-file report counts every other old instance, so neither
-        # report hides one.
+        # An instance no plan holds that a run of the same targets removes, by that run's own
+        # plan and its walk, which decides each removal as the run does, and none where that run
+        # refuses before any stage (``cli_helpers.run_removed_instances``, asked only where an
+        # orphan is there to decide on). The lock-file report counts every other old instance,
+        # one whose removal the run refuses included, so neither report hides one.
         templates = pipeline.list_templates()
         orphans = status_mod.orphaned_instances(
             pipeline,
@@ -374,8 +370,7 @@ def status(  # noqa: PLR0913 - one value per option
         if orphans:
             # A run's plan and walk, for its promise alone: it warns about nothing either
             with _warnings_held_back():
-                removing = set(cli_helpers.run_removing_stages(given_targets))
-            orphans = {instance: owner for instance, owner in orphans.items() if owner in removing}
+                orphans = cli_helpers.run_removed_instances(given_targets)
         orphaned = status_mod.orphaned_status(pipeline, orphans)
         orphaned_locks = status_mod.find_orphaned_lock_files(
             all_stages, pipeline, orphans, reported

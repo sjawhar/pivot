@@ -4525,11 +4525,12 @@ def _planned_restores(
     links_refused: Mapping[str, str],
 ) -> MissingTrackedFiles:
     """The plan of the ``--checkout-missing`` restore of each missing tracked path of ``found``,
-    in that order, read from the configured cache (``tracked_restore.check_tracked``), with the
-    caches whose links the run's registration refuses (``links_refused``): the paths it brings
-    back, and those it does not, with those whose restore fails, and the directories the
-    restores make writable, which each later one of them starts from (one
-    ``cache.ForeseenRestores``). It warns as the restore does for each path whose restore fails.
+    in sorted order, the order in which the run restores those it brings back (``_restored``),
+    read from the configured cache (``tracked_restore.check_tracked``), with the caches whose
+    links the run's registration refuses (``links_refused``): the paths it brings back, and those
+    it does not, with those whose restore fails, and the directories the restores make writable,
+    which each later one of them starts from (one ``cache.ForeseenRestores``, which only a path
+    that comes back adds to). It warns as the restore does for each path whose restore fails.
 
     Raises:
         CorruptListingError: A missing directory's listing is corrupt; with
@@ -4549,7 +4550,7 @@ def _planned_restores(
     restored = dict[str, set[tuple[str, ...]]]()
     linked = set[str]()
     foreseen = cache.ForeseenRestores(links_refused, set[pathlib.Path](), state_dir)
-    for path in found:
+    for path in sorted(found):
         check = tracked_restore.check_tracked(
             pathlib.Path(path),
             tracked_files[path],
@@ -4570,9 +4571,9 @@ def _planned_restores(
             failed.add(path)
     return MissingTrackedFiles(
         missing=ownership.MissingTracked(
-            paths=sorted(missing), failed=frozenset(failed), checkout_attempted=True
+            paths=missing, failed=frozenset(failed), checkout_attempted=True
         ),
-        restorable={path: restorable[path] for path in sorted(restorable)},
+        restorable=restorable,
         restored=restored,
         linked=frozenset(linked),
         writable=frozenset(foreseen.writable),

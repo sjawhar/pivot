@@ -2629,6 +2629,85 @@ def test_a_directory_output_edited_in_a_directory_this_user_cannot_write_fails_a
     assert (output / "a.txt").read_text() == "edited"
 
 
+# p/keep writes a file and p/plan a directory, both in data/p, from one input; p/cut is mapped
+# over p/plan's directory, and p/keep comes first in the order
+_KEPT_RESTORE_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, stage
+
+
+@stage
+def keep(text: str) -> str:
+    return text
+
+
+@stage
+def plan(text: str) -> Annotated[dict[str, str], directory]:
+    return {"a.txt": text, "b.txt": text}
+
+
+@stage
+def cut(entry: str) -> str:
+    return entry + "!"
+
+
+with Pipeline("p") as pipeline:
+    text = pipeline.input("input.txt", t=str)
+    keep(text)
+    cut(pipeline.map(plan(text)))
+"""
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes into any directory")
+def test_status_of_a_target_reports_from_the_expansion_its_kept_restore_lets_the_run_make(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """data/p is this user's, with its owner write bit clear. p/keep's output there was edited
+    by hand, so its restore replaces that entry and makes data/p writable; p/plan, outside
+    p/keep's closure and after it in the order, lost its directory output there; p/cut is mapped
+    over it, with an old instance p/cut@c whose key p/plan's listing lacks. With one worker,
+    `pivot repro` restores p/keep, then p/plan, and expands p/cut to the keys of p/plan's listing.
+    `pivot status p/keep` walks p/keep's closure, then the whole pipeline again for its orphan
+    and lock-file reports (``cli.status``), keeping p/keep's decision and the bit its restore
+    sets (``status._apply``): that walk restores p/plan and expands p/cut as the run does, so the
+    lock-file report names the lock of each instance the run's expansion leaves out, which a run
+    of p/keep keeps, and no instance is an orphan that run removes."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "pipeline.py").write_text(_KEPT_RESTORE_PIPELINE)
+        (root / ".pivot" / "config.yaml").write_text("core:\n  max_workers: 1\n")
+        _write_input(root, "hello")
+        result = runner.invoke(cli.cli, ["repro"])
+        assert result.exit_code == 0, result.output
+        stages = lock.get_stages_dir(root / ".pivot")
+        instances = ("p/cut@a", "p/cut@b", "p/cut@c")
+        lock.StageLock("p/cut@c", stages).path.write_bytes(
+            lock.StageLock("p/cut@a", stages).path.read_bytes()
+        )
+        folder = root / "data" / "p"
+        (folder / "keep.txt").unlink()
+        (folder / "keep.txt").write_text("edited")
+        shutil.rmtree(folder / "plan")
+        folder.chmod(0o555)
+
+        shown = runner.invoke(cli.cli, ["status", "p/keep", "--json"])
+        ran = runner.invoke(cli.cli, ["repro", "--jsonl"])
+
+    completed = helpers.completed_stages(ran.stdout)
+    outcomes = (completed["p/keep"]["outcome"], completed["p/plan"]["outcome"])
+    assert outcomes == ("restore", "restore"), ran.output
+    (expanded,) = [
+        event for event in helpers.jsonl_events(ran.stdout) if event["type"] == "stages_expanded"
+    ]
+    left_out = sorted(set(instances).difference(expanded["stages"]))
+    assert left_out == ["p/cut@c"], expanded
+    assert shown.exit_code == 0, shown.output
+    document = json.loads(shown.stdout)
+    assert [row["name"] for row in document["stages"] if row["status"] == "orphaned"] == []
+    lock_reports = [line for line in document.get("suggestions", []) if "lock" in line]
+    assert lock_reports == [map_removal_project.removed_stage_report(len(left_out))], lock_reports
+
+
 # p/cut is mapped over p/plan's directory; p/build and p/final over p/cut's and p/build's instances
 _REFUSED_CHAIN_PIPELINE = """\
 from typing import Annotated

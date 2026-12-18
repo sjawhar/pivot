@@ -507,7 +507,9 @@ def restore_file(
         target = target.copy()
         target["restored_members"] = members
     if target["claims"] is not None and output_hash is not None:
-        ownership.record_restored(target["claims"], dest_path, output_hash, members)
+        ownership.record_restored(
+            target["claims"], dest_path, output_hash, members, cache_dir=cache_dir / "files"
+        )
 
     state_dir = state_dir or config.locate_state_dir()
     try:

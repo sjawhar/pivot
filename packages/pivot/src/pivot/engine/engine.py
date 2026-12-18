@@ -74,7 +74,7 @@ from pivot.engine.types import (
 from pivot.executor import core as executor_core
 from pivot.executor import settle, worker
 from pivot.remote import protocol, run_cache
-from pivot.storage import artifact_lock, cache, lock, ownership
+from pivot.storage import artifact_lock, cache, lock
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import (
@@ -579,6 +579,38 @@ def _read_map_keys(
     return found.keys
 
 
+def _hold_locks(
+    lock_dir: pathlib.Path,
+    requests: list[artifact_lock.LockRequest],
+    *,
+    stop: threading.Event | None,
+) -> artifact_lock.LockHandle:
+    """The artifact locks of ``requests`` in ``lock_dir``, taken for a removal of instances no
+    plan holds (``expansion.Hold``); once ``stop``, the run's, is set, the wait for them ends
+    with ``exceptions.RunStopped``."""
+    return artifact_lock.LocalFlockLockService(lock_dir).acquire_many(requests, stop=stop)
+
+
+def _apply_removal(
+    store: store_mod.WorkspaceStore,
+    instance: str,
+    state_dir: pathlib.Path,
+    removal: expansion.OrphanRemoval,
+) -> None:
+    """Delete what ``removal`` of ``instance``, whose stage keeps its state in ``state_dir``,
+    names: its outputs (``WorkspaceStore.remove_outputs``, which checks each again just before
+    it removes it), then every ``nocommit:`` record, then its listings, restart proof and lock,
+    the lock last (``lock.remove_stage_files``), so a removal cut short leaves what names the
+    instance to the next run. The cache keeps every object."""
+    store.remove_outputs(instance, removal.paths, removal.claims, state_dir=state_dir)
+    for directory in removal.record_dirs:
+        with state_mod.StateDB(directory) as state_db:
+            state_db.apply_deferred_writes(
+                instance, types.DeferredWrites(clear_no_commit_record=True)
+            )
+    lock.remove_stage_files(removal.files)
+
+
 def _remove_orphan(
     info: RegistryStageInfo,
     instance: str,
@@ -590,97 +622,24 @@ def _remove_orphan(
     default_state_dir: pathlib.Path,
     stop: threading.Event | None = None,
 ) -> bool:
-    """Remove ``instance``, an instance of ``info``'s stage, that no plan holds: one whose key
-    left the plan of a mapped stage (``info`` the template's), or one a stage that is no longer
-    mapped keeps from when it was (``why`` says which, for the warning). Its outputs go at the
-    paths its lock and `nocommit:` record prove it wrote (``expansion.orphan_outputs``), then
-    every `nocommit:` record, then its listings, restart proof and lock, the lock last
-    (``lock.remove_stage_files``), so a removal cut short leaves what names the instance to the
-    next run. The cache keeps every object.
-
-    It holds WRITE on the instance's outputs, the lock a run writing them holds, so a run of an
-    older plan still writing the instance finishes first and the outputs it wrote go too. Under
-    that lock it reads the lock and the records of every state directory again, and keeps the
-    instance when they no longer name ``info``'s stage (``expansion.recorded_instance_of``): a
-    ``--no-commit`` run of a variant of the same name, between the scan and the lock, makes
-    these files that variant's. It lists the instance's files under the lock too, so a lock or
-    listing written since the scan goes with them. An output holding a user's file
-    (``WorkspaceStore.remove_outputs`` refuses before it removes anything), a legacy record with
-    no paths, or a file that cannot be removed keeps the instance, with a warning; returns
-    whether it went. Once ``stop``, the run's, is set, the wait for WRITE ends with
-    ``exceptions.RunStopped``, which passes, and the instance stays.
-    """
-    of = info["name"]
+    """Remove ``instance``, an instance of ``info``'s stage that no plan holds, by the decision
+    each prediction takes too (``expansion.orphan_removal``: ``why`` says which kind, for the
+    warning), holding WRITE on its outputs (``_hold_locks``) while it decides and deletes
+    (``_apply_removal``); return whether it went. Once ``stop``, the run's, is set, the wait for
+    WRITE ends with ``exceptions.RunStopped``, which passes, and the instance stays."""
     state_dir = registry.get_stage_state_dir(info, default_state_dir)
-    stage_lock = lock.StageLock(instance, lock.get_stages_dir(state_dir))
-    record_dirs = state_dir_mod.readable_state_dirs(state_dir)
-
-    try:
-        before = expansion.instance_records(stage_lock, record_dirs, cache_dir=files_dir)
-        outputs = expansion.orphan_outputs(instance, before.lock_data, before.records.values())
-        requests = [
-            artifact_lock.LockRequest(
-                key=types.identity_key(identity), mode=artifact_lock.LockMode.WRITE
-            )
-            for identity in outputs
-        ]
-        service = artifact_lock.LocalFlockLockService(state_dir / "locks")
-        with service.acquire_many(requests, stop=stop):
-            found = expansion.instance_records(stage_lock, record_dirs, cache_dir=files_dir)
-            lock_data, records = found.lock_data, found.records
-            if found.membership != of:
-                _logger.info(
-                    "Keeping '%s', %s: what it records now names no instance of '%s'",
-                    instance,
-                    why,
-                    of,
-                )
-                return False
-            outputs = expansion.orphan_outputs(instance, lock_data, records.values())
-            paths = [project_root / path for recorded in outputs.values() for path in recorded]
-            committed_paths = dict[types.ArtifactIdentity, pathlib.Path]()
-            if lock_data is not None and "output_paths" in lock_data:
-                for identity, path in lock_data["output_paths"].items():
-                    if identity in outputs:
-                        committed_paths[identity] = project_root / path
-            combined = types.NoCommitRecord(
-                pvt_members={
-                    path: hash_
-                    for record in records.values()
-                    if "pvt_members" in record
-                    for path, hash_ in record["pvt_members"].items()
-                }
-            )
-            published = cache.Published(files_dir)
-            claims = ownership.stage_claims(
-                project_root,
-                {
-                    path: lock_data["output_hashes"][identity]
-                    for identity, path in committed_paths.items()
-                    if lock_data is not None
-                },
-                combined,
-                cache_dir=files_dir,
-                listing_readers=ownership.lock_listing_readers(
-                    stage_lock, lock_data, committed_paths, files_dir, published=published
-                ),
-                published=published,
-            )
-            store.remove_outputs(instance, paths, claims, state_dir=state_dir)
-            for directory in records:
-                with state_mod.StateDB(directory) as state_db:
-                    state_db.apply_deferred_writes(
-                        instance, types.DeferredWrites(clear_no_commit_record=True)
-                    )
-            lock.remove_stage_files(
-                expansion.instance_files([info], default_state_dir=default_state_dir).get(
-                    instance, []
-                )
-            )
-    except (exceptions.PivotError, state_mod.StateDBError, OSError) as exc:
-        _logger.warning("Cannot remove '%s', %s: %s", instance, why, exc)
-        return False
-    return True
+    removal = expansion.orphan_removal(
+        info,
+        instance,
+        why,
+        hold=functools.partial(_hold_locks, stop=stop),
+        apply=functools.partial(_apply_removal, store, instance, state_dir),
+        project_root=project_root,
+        cache_dir=files_dir,
+        default_state_dir=default_state_dir,
+        published=cache.Published(files_dir),
+    )
+    return removal is not None
 
 
 def _remove_orphans(
@@ -690,81 +649,60 @@ def _remove_orphans(
     *,
     stop: threading.Event | None = None,
 ) -> list[str]:
-    """Remove each instance of ``template`` whose key is neither among ``keys``, the listing
-    this run expanded it from, nor in its producer's listing as it stands now
-    (``expansion.orphaned_instances``, ``_remove_orphan``); return those removed, sorted.
-
-    The producer's listing is read again holding READ on its directory, the lock a run writing
-    it holds, and kept until every removal ends: another run that wrote the producer since this
-    one read it may have brought a key back, and none can while the lock is held. A lock or
-    listing that cannot be read then removes nothing, with a warning: this read decides removal
-    alone, after the template has expanded. Once ``stop``, the run's, is set, a wait for that
-    lock or for one removal's ends the removals (``exceptions.RunStopped``): those made before
-    it are returned, and the rest stay for a later run.
+    """Remove each instance of ``template`` the expansion over ``keys``, the listing this run
+    expanded it from, removes (``expansion.orphans_to_remove``, ``_remove_orphan``), holding READ
+    on its producer's directory from the read of the producer's listing as it stands now
+    (``expansion.current_keys``) until every removal ends; return those removed, sorted. Once
+    ``stop``, the run's, is set, a wait for that lock or for one removal's ends the removals
+    (``exceptions.RunStopped``): those made before it are returned, and the rest stay for a later
+    run.
     """
     name = template["info"]["name"]
     default_state_dir = map_run.default_state_dir
     files_dir = map_run.cache_dir / "files"
-    planned = {f"{name}@{key}" for key, _ in keys}
-    if not expansion.orphaned_instances(
-        template, planned, default_state_dir=default_state_dir, cache_dir=files_dir
-    ):
-        return []
     source = template["source"]
     producer = map_run.all_stages[source.producer]
     output = next(out for out in producer["outs"] if out.identity == source)
-    service = artifact_lock.LocalFlockLockService(
-        registry.get_stage_state_dir(producer, default_state_dir) / "locks"
-    )
-    requests = artifact_lock.expand_lock_requests({"source": output}, [], map_run.project_root)
-    try:
-        held = service.acquire_many(requests, stop=stop)
-    except exceptions.RunStopped:
-        return []
     removed = list[str]()
-    with held:
-        try:
-            current = expansion.read_keys(
+    try:
+        with expansion.orphans_to_remove(
+            template,
+            expansion.listed_instances(name, keys),
+            functools.partial(
+                expansion.current_keys,
                 source,
                 producer,
-                expansion.stage_lock(producer, default_state_dir).read(cache_dir=files_dir),
                 default_state_dir=default_state_dir,
                 cache_dir=files_dir,
-                published=cache.Published(files_dir),
-            )
-        except exceptions.PivotError as exc:
-            _logger.warning(
-                "Cannot remove the instances of '%s' whose key left the plan: %s",
-                name,
-                expansion.refusal_reason(source, exc),
-            )
-            return []
-        except OSError as exc:
-            _logger.warning(
-                "Cannot remove the instances of '%s' whose key left the plan: %s",
-                name,
-                expansion.lookup_refusal_reason(source.producer, exc),
-            )
-            return []
-        keep = planned | {f"{name}@{key}" for key, _ in current}
-        for instance in expansion.orphaned_instances(
-            template, keep, default_state_dir=default_state_dir, cache_dir=files_dir
-        ):
-            try:
-                gone = _remove_orphan(
-                    template["info"],
-                    instance,
-                    "whose key left the plan",
-                    store=map_run.store,
-                    project_root=map_run.project_root,
-                    files_dir=files_dir,
-                    default_state_dir=default_state_dir,
-                    stop=stop,
-                )
-            except exceptions.RunStopped:
-                break
-            if gone:
-                removed.append(instance)
+            ),
+            no_commit=map_run.no_commit,
+            default_state_dir=default_state_dir,
+            cache_dir=files_dir,
+            hold=functools.partial(
+                _hold_locks,
+                registry.get_stage_state_dir(producer, default_state_dir) / "locks",
+                artifact_lock.expand_lock_requests({"source": output}, [], map_run.project_root),
+                stop=stop,
+            ),
+        ) as orphans:
+            for instance in orphans:
+                try:
+                    gone = _remove_orphan(
+                        template["info"],
+                        instance,
+                        expansion.KEY_LEFT_THE_PLAN,
+                        store=map_run.store,
+                        project_root=map_run.project_root,
+                        files_dir=files_dir,
+                        default_state_dir=default_state_dir,
+                        stop=stop,
+                    )
+                except exceptions.RunStopped:
+                    break
+                if gone:
+                    removed.append(instance)
+    except exceptions.RunStopped:
+        return []
     return removed
 
 
@@ -779,17 +717,18 @@ def _remove_old_instances(
     stop: threading.Event | None = None,
 ) -> dict[str, list[str]]:
     """Remove each instance of ``old`` (``start.Start.old_instances``: each instance a stage of
-    the run keeps from when it was mapped, with that stage of ``stages``; ``_remove_orphan``);
-    return those removed by stage, each sorted. Once ``stop``, the run's, is set, a removal's
-    wait for its lock ends the removals (``exceptions.RunStopped``): those made before it are
-    returned, and the rest stay for a later run."""
+    the run keeps from when it was mapped, with that stage of ``stages``, none where the run
+    commits nothing; ``_remove_orphan``); return those removed by stage, each sorted. Once
+    ``stop``, the run's, is set, a removal's wait for its lock ends the removals
+    (``exceptions.RunStopped``): those made before it are returned, and the rest stay for a later
+    run."""
     removed = dict[str, list[str]]()
     for instance, stage in old.items():
         try:
             gone = _remove_orphan(
                 stages[stage],
                 instance,
-                f"an instance of '{stage}', which is no longer mapped",
+                expansion.no_longer_mapped(stage),
                 store=store,
                 project_root=project_root,
                 files_dir=files_dir,
@@ -2109,6 +2048,13 @@ class Engine:
         async with self._emit_lock:
             await self._send_run_end(run_id)
 
+    def session_targets(self) -> list[str] | None:
+        """The stages the session's runs take, None for every stage: a targeted session's
+        targets the loaded pipeline still holds (``_current_targets``)."""
+        if self._session_targets is None:
+            return None
+        return self._current_targets(self._session_targets)
+
     def _current_targets(self, names: list[str]) -> list[str]:
         """The names of ``names`` the loaded pipeline still holds, in their order.
 
@@ -2347,6 +2293,7 @@ class Engine:
                 fingerprinting=self._fingerprinting,
                 awaiting_inputs=self._missing_dependency_run is not None,
                 on_inputs_met=_inputs_met,
+                no_commit=no_commit,
             )
         except start_mod.StartInvalid as invalid:
             await _end_the_wait_for_inputs()
@@ -2504,9 +2451,8 @@ class Engine:
                 tasks.start_soon(self._stop_when_cancelled, run_over)
                 try:
                     # The instances a stage of the run keeps from when it was mapped go before any
-                    # stage starts, unless the run commits nothing: a --no-commit run commits no
-                    # lock, so it removes none, as it removes no orphan of a mapped stage
-                    if not no_commit:
+                    # stage starts (none where the run commits nothing, ``start.plan``)
+                    if started.old_instances:
                         removed = await anyio.to_thread.run_sync(
                             lambda: _remove_old_instances(
                                 started.old_instances,
@@ -3429,18 +3375,16 @@ class Engine:
             return
 
         # The instances whose key left the producer's listing go, whichever keys the run's
-        # targets name; a --no-commit run commits no lock, so it removes none
-        removed = list[str]()
-        if not map_run.no_commit:
-            removed = await anyio.to_thread.run_sync(
-                functools.partial(
-                    _remove_orphans,
-                    template,
-                    map_run.keys[source],
-                    map_run,
-                    stop=self._settle_stop,
-                )
+        # targets name
+        removed = await anyio.to_thread.run_sync(
+            functools.partial(
+                _remove_orphans,
+                template,
+                map_run.keys[source],
+                map_run,
+                stop=self._settle_stop,
             )
+        )
 
         infos = {stage: pipeline.get_stage(stage) for stage in added}
         map_run.all_stages.update(infos)

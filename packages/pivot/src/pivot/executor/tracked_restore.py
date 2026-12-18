@@ -196,13 +196,15 @@ def check_tracked(
     calls with no check of its own first, in that call's order (``cache.restore_problem``, with
     the caller's ``foreseen``: the caches whose links the run's registration refuses, the
     restore's lock in its state directory, and the directories the run's restores before this
-    one make writable, which this one's chmods join; and with the swap check of ``project_root``
-    that each backup a killed restore left meets): an object the call finds missing where it
-    returns False leaves the path absent; an ``OSError`` fails the restore (``_failed``); and a
-    refusal (a ``CacheError``: a link into a cache whose links the run's registration refuses,
-    with no COPY among ``checkout_modes``, or a link to an object whose owner execute bit is not
-    the one its record holds) is raised, as the restore raises it. ``Check.linked`` says whether
-    the restore links the cache's whole tree of a directory as it is (``_linked_tree``).
+    one make writable; and with the swap check of ``project_root`` that each backup a killed
+    restore left meets): an object the call finds missing where it returns False leaves the path
+    absent; an ``OSError`` fails the restore (``_failed``); and a refusal (a ``CacheError``: a link
+    into a cache whose links the run's registration refuses, with no COPY among
+    ``checkout_modes``, or a link to an object whose owner execute bit is not the one its record
+    holds) is raised, as the restore raises it. The call is foreseen on a copy of
+    ``foreseen.writable``, which this path's chmods join only where it comes back
+    (``Outcome.RESTORED``): the run attempts no other path. ``Check.linked`` says whether the
+    restore links the cache's whole tree of a directory as it is (``_linked_tree``).
 
     Raises:
         CacheError: The refusal the restore raises (``cache.restore_problem``).
@@ -218,12 +220,13 @@ def check_tracked(
     )
     if source.members is not None:
         target["restored_members"] = source.members
+    trial = foreseen._replace(writable=set(foreseen.writable))
     try:
         problem = cache.restore_problem(
             path,
             source.hash,
             cache_dir,
-            foreseen,
+            trial,
             members=source.members,
             checkout_modes=checkout_modes,
             before_swap=functools.partial(ownership.refuse_swap, project_root, target),
@@ -241,6 +244,7 @@ def check_tracked(
         tree = _linked_tree(source, cache_dir, checkout_modes, foreseen.refused)
     except OSError as error:
         return _failed(path, error, tolerate_failed=tolerate_failed)
+    foreseen.writable.update(trial.writable)
     return Check(Outcome.RESTORED, _created_inside(source.members), linked=tree is not None)
 
 

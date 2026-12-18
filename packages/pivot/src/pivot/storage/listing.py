@@ -492,13 +492,23 @@ def _check_cached(
 
 
 def _downloaded(
-    cache_dir: pathlib.Path, record: DirHash, members: DirListing, *, recorded_by: str
+    cache_dir: pathlib.Path, record: DirHash, data: bytes, *, recorded_by: str
 ) -> _CachedListing:
-    """``members``, a listing a remote read downloaded at ``record``'s hash, as the cache object
+    """``data``, the bytes a remote read downloaded at ``record``'s hash, as the cache object
     that download puts at its path in the configured cache (``cache.get_cache_path``), checked
     as the run's read of that object checks it (``_check_cached``)."""
     path = cache.get_cache_path(cache_dir, record["hash"])
-    return _check_cached(encode(members), record, path, recorded_by=recorded_by)
+    return _check_cached(data, record, path, recorded_by=recorded_by)
+
+
+def _downloaded_bytes(published: cache.Published, directory_hash: str) -> bytes | None:
+    """The bytes the run's downloads put at ``directory_hash`` in the cache, which lacks that
+    object now, as ``published`` foresees them: the listing a row's read downloaded
+    (``cache.Published.listings``), else the bytes of any object a download publishes there,
+    read from the remote (``cache.Published.object_bytes``), such as an empty file at an empty
+    directory's hash; None where no download puts one there or those bytes cannot be read."""
+    members = published.listings.get(directory_hash)
+    return encode(members) if members is not None else published.object_bytes(directory_hash)
 
 
 def _read_cached(
@@ -511,9 +521,9 @@ def _read_cached(
 ) -> _CachedListing | None:
     """The cache's listing object at ``record``'s hash (``cache.resolve_cache_object_path``),
     its bytes checked against ``record`` (``_check_cached``), or None with no cache or no such
-    object. Where neither the configured nor the legacy cache holds it, the listing a row's read
-    downloaded (``published``, ``cache.Published.listings``; None answers as an empty one) is
-    that object, as the run reads it once the download put it there (``_downloaded``).
+    object. Where neither the configured nor the legacy cache holds it, what the run's downloads
+    put there (``published``, ``_downloaded_bytes``; None answers as an empty one) is that
+    object, as the run reads it once the download put it there (``_downloaded``).
     The lookup's ``OSError`` (a prefix directory this user cannot search) is raised as it is.
     An object that cannot be read raises ``ListingUnavailableError`` from the ``OSError``,
     naming the object and the operating system's reason (``_unreadable_reason``). An object
@@ -523,7 +533,7 @@ def _read_cached(
         return None
     cached = cache.resolve_cache_object_path(cache_dir, record["hash"], notice=notice)
     if cached is None:
-        downloaded = None if published is None else published.listings.get(record["hash"])
+        downloaded = None if published is None else _downloaded_bytes(published, record["hash"])
         if downloaded is None:
             return None
         return _downloaded(cache_dir, record, downloaded, recorded_by=recorded_by)
@@ -569,12 +579,12 @@ def _resolve(
     and the lock. Only when the cache lacks that object too is the committed file refused.
 
     ``published`` is what the run's downloads put into the cache before this read
-    (``cache.Published``; the run's is empty). Where the cache lacks the object, the listing a
-    row's read downloaded stands in for it (``_read_cached``): a committed file that is missing
-    or passed over gives way to it, with the same warning, as it gives way to that cache object
-    in the run. Committed bytes that hash to ``record`` are compared with the cache's own object
-    only: a downloaded listing sits at its own hash, so it could differ from them only by an
-    XXH64 collision.
+    (``cache.Published``; the run's is empty). Where the cache lacks the object, what a row's
+    read downloaded at its hash stands in for it (``_read_cached``): a committed file that is
+    missing or passed over gives way to it, with the same warning, as it gives way to that cache
+    object in the run. Committed bytes that hash to ``record`` are compared with the cache's own
+    object only: a downloaded object sits at its own hash, so it could differ from them only by
+    an XXH64 collision.
 
     ``dangling_target`` is the target ``os.readlink`` gave for a symlink at ``source`` whose
     target does not exist. Such a link gives no bytes, as when no file is there: it is never a
@@ -800,7 +810,7 @@ def read_downloaded(
     by ``_read_cached``'s rule (``_downloaded``, naming the object's path in the cache), then its
     file count and size by ``parse``, naming the object as ``_resolve`` names it. So each
     refusal, which names ``recorded_by``, reads as the run's read of that object reads."""
-    cached = _downloaded(cache_dir, record, members, recorded_by=recorded_by)
+    cached = _downloaded(cache_dir, record, encode(members), recorded_by=recorded_by)
     return parse(cached.data, record, _cache_object_name(record), recorded_by=recorded_by)
 
 

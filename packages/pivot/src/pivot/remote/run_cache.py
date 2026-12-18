@@ -416,17 +416,16 @@ class _ListingReading:
             (record["nfiles"], record["size"]): record for record in records
         }
         self._recorded_by: str = recorded_by
-        self._data: bytearray = bytearray()
+        self._bytes: keys.BytesReading = keys.BytesReading()
 
     def start(self) -> None:
-        self._data = bytearray()
+        self._bytes.start()
 
     def received(self, chunk: bytes) -> None:
-        self._data += chunk
+        self._bytes.received(chunk)
 
     def result(self) -> ListingRead:
-        data = bytes(self._data)
-        self._data = bytearray()
+        data = self._bytes.result()
         checked = {
             key: _parsed(record, data, self._recorded_by) for key, record in self._records.items()
         }

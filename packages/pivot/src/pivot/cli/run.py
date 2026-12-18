@@ -474,9 +474,9 @@ def run(
                 ),
                 rows=[],
                 # The run expands no mapped stage, so it removes no instance whose key left a
-                # listing: only those its stages keep from when they were mapped, its start's
-                # one list
-                orphans=dict[str, str]() if no_commit else started.old_instances,
+                # listing: only those its stages keep from when they were mapped, as its walk
+                # decides each removal
+                orphans=status_mod.removed_instances(pipeline, walked),
                 left_out_targets=started.left_out_targets,
             ),
             explain=explain,

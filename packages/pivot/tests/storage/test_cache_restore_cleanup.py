@@ -3,7 +3,6 @@ from __future__ import annotations
 import errno
 import functools
 import logging
-import operator
 import os
 from typing import TYPE_CHECKING
 
@@ -12,6 +11,7 @@ import pytest
 from pivot import exceptions
 from pivot.storage import cache, listing, ownership, track
 from pivot.types import HashInfo, is_dir_hash
+from tests import helpers
 
 if TYPE_CHECKING:
     import pathlib
@@ -216,22 +216,22 @@ def test_restore_foresees_a_backup_another_user_left_in_a_group_shared_directory
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The output's directory is shared by group (2775), and another member's restore renamed
-    that member's output aside (0o755) and could not remove it. Its check finds no user file,
-    but the group may not unlink its files, so the walk gives up on it and its rmdir fails
-    (ENOTEMPTY), naming the backup. Without root no test makes another user own an entry, so
-    only the effective uid the prediction reads is another member's; the restore under the real
-    owner removes the backup and restores."""
+    that member's output aside and could not remove it: the backup is that member's (0o755), so
+    this user may not unlink its files. Its check finds no user file, but the walk gives up on it
+    and its rmdir fails (ENOTEMPTY), naming the backup. Without root no test makes another user
+    own an entry, so only what the prediction reads is another member's: the backup's owner
+    (``os.stat``) and its write permission (``os.access``); the restore under the real owner
+    removes the backup and restores."""
     path, record, members, cache_dir, backup, check = _helper_cleanup_case(
         tmp_path, "checked-backup"
     )
     path.parent.chmod(0o2775)
     backup.mkdir()
     (backup / "cached.txt").write_text("their bytes")
-    backup.chmod(0o755)
     state_dir = tmp_path / ".pivot"
 
     with monkeypatch.context() as other_user:
-        other_user.setattr(os, "geteuid", functools.partial(operator.add, os.geteuid(), 1))
+        helpers.owned_by_another_user(other_user, backup, 0o755)
         problem = cache.restore_problem(
             path,
             record,
@@ -370,16 +370,17 @@ def test_restore_predicts_sticky_cleanup_before_checkout(
     """In a sticky directory, a restore removes the temporary a killed restore left (after its
     lock, before its checkout); where neither this user nor the directory's owner owns that
     entry, the kernel refuses the removal with EPERM naming the entry, and the prediction names
-    it so. Without root no test makes another user own an entry, so only the effective uid the
-    prediction reads is another user's; the cleanup traversal, the backup's ownership check and
-    the restore under the real owner stay real."""
+    it so. Without root no test makes another user own an entry, so only the owners the
+    prediction reads are another user's (``os.stat`` of the directory, ``os.lstat`` of the
+    entry); the cleanup traversal, the backup's ownership check and the restore under the real
+    owner stay real."""
     path, record, members, cache_dir, orphan, check = _helper_cleanup_case(tmp_path, kind)
     orphan.write_text("interrupted bytes")
     state_dir = tmp_path / ".pivot"
     modes = [cache.CheckoutMode.COPY]
 
     with monkeypatch.context() as other_user:
-        other_user.setattr(os, "geteuid", functools.partial(operator.add, os.geteuid(), 1))
+        helpers.stat_names_another_owner(other_user, path.parent, orphan)
         problem = cache.restore_problem(
             path,
             record,
@@ -434,7 +435,7 @@ def test_restore_checks_its_lock_before_sticky_cleanup(
     lock_dir.write_text("not a directory")
 
     with monkeypatch.context() as other_user:
-        other_user.setattr(os, "geteuid", functools.partial(operator.add, os.geteuid(), 1))
+        helpers.stat_names_another_owner(other_user, path.parent, orphan)
         problem = cache.restore_problem(
             path,
             record,
@@ -483,7 +484,7 @@ def test_restore_keeps_user_backup_before_predicting_its_sticky_removal(
 
     with caplog.at_level(logging.WARNING, logger="pivot.storage.cache"):
         with monkeypatch.context() as other_user:
-            other_user.setattr(os, "geteuid", functools.partial(operator.add, os.geteuid(), 1))
+            helpers.stat_names_another_owner(other_user, path.parent, backup)
             problem = cache.restore_problem(
                 path,
                 record,
@@ -514,4 +515,81 @@ def test_restore_keeps_user_backup_before_predicting_its_sticky_removal(
     assert len(kept) == 1, kept
     assert kept[0].startswith(f"Keeping interrupted restore backup {backup}: "), kept
     assert "out.pvt" in kept[0], kept
+    assert (path / "cached.txt").read_text() == "cached bytes"
+
+
+@pytest.mark.usefixtures("set_project_root")
+def test_restore_reads_the_write_permission_the_kernel_grants_not_the_mode_bits(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The output's directory grants this user write and search, as ``os.access`` reads them (as
+    an access control list entry would grant them), while its mode bits refuse that write: they
+    name another owner, and neither the group's bits nor the others' give write (0o755). A killed
+    restore's staging file is still there: the restore unlinks it and restores, and the
+    prediction, the stage's preflight then the predictor, reads each permission as the restore's
+    own checks read it (``removal.writable``) and foresees nothing. Without root no test makes
+    another user own an entry, so only the owner the prediction reads is another user's."""
+    path, record, members, cache_dir, orphan, check = _helper_cleanup_case(tmp_path, "single-file")
+    orphan.write_text("interrupted bytes")
+    path.parent.chmod(0o755)
+    state_dir = tmp_path / ".pivot"
+    modes = [cache.CheckoutMode.COPY]
+    foreseen = cache.ForeseenRestores({}, set(), state_dir)
+
+    with monkeypatch.context() as other_owner:
+        helpers.stat_names_another_owner(other_owner, path.parent)
+        preflight = cache.restore_preflight_problem(
+            path, record, cache_dir, foreseen, checkout_modes=modes
+        )
+        problem = cache.restore_problem(
+            path,
+            record,
+            cache_dir,
+            foreseen,
+            members=members,
+            checkout_modes=modes,
+            before_swap=check,
+        )
+    _, met = _helper_restores(path, record, cache_dir, members, state_dir, check)
+
+    assert (preflight, problem, met) == (None, None, True)
+    assert not orphan.exists()
+    assert path.read_text() == "cached bytes"
+
+
+@pytest.mark.usefixtures("set_project_root")
+def test_restore_foresees_a_sticky_refusal_of_a_directory_another_user_left(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In a sticky directory another user owns, another user's killed restore left its staging
+    directory, holding a file, which grants this user no write: the removal cannot unlink that
+    file, then the kernel refuses the removal of the directory (EPERM, named by it, before the
+    directory's emptiness), and the prediction names that refusal so. Without root no test makes
+    another user own an entry, so only what the prediction reads is another user's: the owners
+    (``os.stat``, ``os.lstat``) and the staging directory's write (``os.access``); the restore
+    under the real owner removes it and restores."""
+    path, record, members, cache_dir, orphan, check = _helper_cleanup_case(
+        tmp_path, "directory-staging"
+    )
+    orphan.mkdir()
+    (orphan / "left.txt").write_text("left")
+    state_dir = tmp_path / ".pivot"
+
+    with monkeypatch.context() as other_user:
+        helpers.owned_by_another_user(other_user, orphan, 0o755)
+        helpers.stat_names_another_owner(other_user, path.parent, orphan)
+        problem = cache.restore_problem(
+            path,
+            record,
+            cache_dir,
+            cache.ForeseenRestores({}, set(), state_dir),
+            members=members,
+            checkout_modes=[cache.CheckoutMode.COPY],
+            before_swap=check,
+        )
+    _, met = _helper_restores(path, record, cache_dir, members, state_dir, check)
+
+    assert _helper_words(problem) == ("PermissionError", errno.EPERM, str(orphan))
+    assert met is True
+    assert not orphan.exists()
     assert (path / "cached.txt").read_text() == "cached bytes"

@@ -258,19 +258,38 @@ class WorkspaceStore:
         state_dir: pathlib.Path,
     ) -> None:
         """Remove the outputs at ``paths`` of ``stage``, a stage that no longer exists (an
-        instance of a mapped stage whose key left its plan), from the workspace. Refuses before
-        it removes any of them if that would remove a user's file (``refuse_output_replacements``,
-        each path's own ``*.pvt`` files being ``ownership.stage_members`` of ``claims``); each is
-        checked again just before it is removed, as ``prepare_output`` checks it, under the
-        path's restore lock in ``state_dir``. The cache keeps every object."""
-        ownership.refuse_output_replacements(
-            self._project_root,
-            [ownership.stage_output(ownership.normalized(path), stage) for path in paths],
-            lambda path: ownership.stage_members(path, claims),
-            published=cache.Published(self._cache_dir),
-        )
+        instance no plan holds), from the workspace, in order, each checked just before it is
+        removed as ``prepare_output`` checks it (each path's own ``*.pvt`` files being
+        ``ownership.stage_members`` of ``claims``), under the path's restore lock in
+        ``state_dir``. Its caller refuses first, before any removal, where one would remove a
+        user's file (``expansion.orphan_removal``). The cache keeps every object."""
         for path in paths:
             self._remove_checked(self._output_target(path, stage, claims, None), path, state_dir)
+
+    def remove_outputs_problem(
+        self,
+        stage: str,
+        paths: list[pathlib.Path],
+        claims: ownership.StageClaims | None,
+        *,
+        foreseen: cache.ForeseenRestores,
+        removed: list[pathlib.Path],
+    ) -> OSError | None:
+        """The error ``remove_outputs`` of ``paths`` raises, as reads tell, or None: each path's
+        removal in order, with its check (``cache.remove_output_problem``), each chmod it makes
+        kept in ``foreseen.writable`` and each entry it deletes before it fails in ``removed``.
+        A check's refusal is raised, as ``remove_outputs`` raises it."""
+        for path in paths:
+            target = self._output_target(path, stage, claims, None)
+            problem = cache.remove_output_problem(
+                path,
+                functools.partial(ownership.refuse_swap, self._project_root, target),
+                foreseen,
+                removed,
+            )
+            if problem is not None:
+                return problem
+        return None
 
     def _remove_checked(
         self,
@@ -404,9 +423,11 @@ class WorkspaceStore:
         if checked is None:
             return False
         output_path, target, members = checked
-        if claims is not None:
-            ownership.record_restored(lambda: claims, output_path, output_hash, members)
         assert self._cache_dir is not None, "a restore target has a cache"
+        if claims is not None:
+            ownership.record_restored(
+                lambda: claims, output_path, output_hash, members, cache_dir=self._cache_dir
+            )
         return cache.restore_from_cache(
             output_path,
             output_hash,
@@ -452,7 +473,7 @@ class WorkspaceStore:
         each ``.pvt`` read as the run's downloads leave the cache (``published``): with a
         prediction's ``foreseen``, also what ``cache.restore_from_cache`` meets after them;
         and what it restores; None where it restores nothing: no cache, a metric, a directory
-        whose listing the cache lacks, a restore that returns False."""
+        whose listing the cache lacks."""
         if self._cache_dir is None:
             return None
         if ref.tag is types.ArtifactTag.METRIC:
@@ -489,8 +510,6 @@ class WorkspaceStore:
                 checkout_modes=self._checkout_modes,
                 before_swap=functools.partial(ownership.refuse_swap, self._project_root, target),
             )
-        if problem is False:
-            return None
         if problem is not None:
             raise problem
         return _RestoreTarget(output_path, target, members)

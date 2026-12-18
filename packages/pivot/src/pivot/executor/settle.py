@@ -219,7 +219,8 @@ def foresee_stage(  # noqa: PLR0913 - the walk's sources beside the stage's step
     under its WRITE, though a prediction takes and lets go of no lock. Its dependencies take the
     hashes of ``producers``' decided results, of the ``selected`` producers alone where given, a
     listing of one a row resolves read through ``resolved`` (``open_step``); its decision reads
-    ``state_dbs``, counts tracked files as ``tracked`` does, and reads the remote's rows through
+    ``state_dbs``, counts tracked files as ``tracked`` does, reads its dependencies as the run's
+    removals so far leave them (``Foresight.removed``), and reads the remote's rows through
     ``rows``, which downloads nothing. ``no_commit`` is the run's ``--no-commit``, under which no
     lock is written. Returns the decision, what it read (None where the params refused the
     stage before any lock, as the run refuses them), and the result the settle applied, with the
@@ -236,6 +237,7 @@ def foresee_stage(  # noqa: PLR0913 - the walk's sources beside the stage's step
         selected=selected,
         resolved=resolved,
         tracked=tracked,
+        removed=foresight.removed,
         rows=rows,
     )
     settled = one.settle()
@@ -244,14 +246,19 @@ def foresee_stage(  # noqa: PLR0913 - the walk's sources beside the stage's step
 
 class Foresight(NamedTuple):
     """What a prediction's reads and foreseen writes read beside the disk (``StepWrites``,
-    ``decision_inputs.Step.decide``): one for each walk, as what the run's downloads and writes do
-    stays for the rest of the run."""
+    ``decision_inputs.Step.decide``): one for each walk, as what the run's downloads, writes and
+    removals do stays for the rest of the run."""
 
     published: cache.Published
     """What the run's downloads put into the cache before each read the walk foresees: the
     remote rows the walk read, from the stage that read each on (``status._Downloads``)."""
     restores: cache.ForeseenRestores
     """What the walk's foreseen restores leave for its later ones (``cache.restore_problem``)."""
+    removed: set[pathlib.Path]
+    """Each workspace path the run's removals of instances no plan holds have deleted before the
+    stage the walk reaches: those its start makes, then those of each mapped stage it expanded
+    (``expansion.orphan_removal``), which a decision reads its dependencies through
+    (``explain.dependency_hashes``)."""
 
 
 class RunWrites(NamedTuple):
@@ -718,6 +725,9 @@ class _Settle:
     selected: Collection[str] | None = None
     resolved: explain.ResolvedListingLookup | None = None
     tracked: decision_inputs.TrackedFiles = decision_inputs.UNTRACKED
+    # The paths the run's removals so far deleted, which a prediction's decisions read their
+    # dependencies through (``Foresight.removed``); the run's settle reads the disk they left
+    removed: Collection[pathlib.Path] = ()
     rows: RowReads | None = None  # where the decision under WRITE reads the remote's rows
     opened: Opened | None = None
     decided: decision_inputs.Decided | None = None
@@ -840,6 +850,7 @@ class _Settle:
             unreadable_listings=self.opened.unreadable,
             tracked=self.tracked,
             remote=remote,
+            removed=self.removed,
             published=self.writes.published,
         )
         return self.decided

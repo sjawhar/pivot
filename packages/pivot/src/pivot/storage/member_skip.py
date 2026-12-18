@@ -173,7 +173,8 @@ def own_member_skip(
         loaded = [output for output in path.parents if output in outputs]
         if loaded:
             return any(
-                ownership.is_stage_member(path, data, members_of(output), path) for output in loaded
+                ownership.is_stage_member(path, data, members_of(output), path, cache_dir)
+                for output in loaded
             )
         other = recorded()
         # A --no-commit member counts while it holds what the stage wrote, whether or not it
@@ -186,7 +187,7 @@ def own_member_skip(
         ):
             return True
         return any(
-            ownership.is_stage_member(path, data, other.members_of(output), path)
+            ownership.is_stage_member(path, data, other.members_of(output), path, cache_dir)
             for output in path.parents
             if output in other.outputs
         )

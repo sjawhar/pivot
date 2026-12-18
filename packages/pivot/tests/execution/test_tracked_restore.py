@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import functools
 import logging
 import os
 import pathlib
 import shutil
 import stat
 import tempfile
+import time
 from typing import TYPE_CHECKING
 
 import pytest
@@ -25,7 +27,7 @@ from pivot.types import OnError
 from tests import helpers
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Mapping
+    from collections.abc import Callable, Generator, Mapping
 
     import click.testing
 
@@ -88,6 +90,22 @@ def _refused(root: pathlib.Path) -> executor_core.MissingTrackedFiles:
     return executor_core.verify_tracked_files(
         root, writes=True, checkout_missing=True, links_refused=helpers.links_refused(root)
     )
+
+
+def _helper_reverse_found(
+    real: Callable[..., dict[str, track.PvtData]], *args: object, **kwargs: object
+) -> dict[str, track.PvtData]:
+    """``real``'s tracked files, listed in reverse sorted order."""
+    return dict(sorted(real(*args, **kwargs).items(), reverse=True))
+
+
+def _helper_found_in_reverse(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the pre-flight find the tracked files in reverse sorted order, as a filesystem's
+    directory order may list them: a test cannot choose that order."""
+    for name in ("discover_pvt_files", "discover_pvt_files_and_update_memo"):
+        monkeypatch.setattr(
+            track, name, functools.partial(_helper_reverse_found, getattr(track, name))
+        )
 
 
 @contextlib.contextmanager
@@ -397,60 +415,157 @@ def test_a_restore_that_cannot_write_leaves_its_path_missing_in_leave_out_mode_o
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root writes in a read-only directory")
 def test_a_tracked_restore_s_chmod_carries_to_the_tracked_restores_after_it(
-    pipeline_dir: pathlib.Path, runner: click.testing.CliRunner
+    pipeline_dir: pathlib.Path, runner: click.testing.CliRunner, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``data`` is this user's, mode 0555. Tracked ``data/a.csv`` is missing with a symlink to
     nothing in its place, which its restore replaces, so the restore sets ``data``'s owner write
     bit and keeps it (``cache._checkout_from_cache``); tracked ``data/b.csv``, missing with
-    nothing in its place, is restored after it, in the directory the first one made writable.
-    The plans of the two, through one ``cache.ForeseenRestores``, bring both back, as the run's
-    restores in that order do. The pre-flight's plan, in whichever order it finds them, gives
-    ``data`` as a directory its restores make writable, which the restores after them start
-    from."""
+    nothing in its place, is restored after it, in sorted order, in the directory the first one
+    made writable. The pre-flight's plan, which the run follows and each prediction reads,
+    checks them in that order whatever order it finds them in, through one
+    ``cache.ForeseenRestores``: it brings both back, as the run does, and gives ``data`` as a
+    directory its restores make writable, which the restores after them start from."""
     data = pipeline_dir / "data"
     data.mkdir()
     for name in ("a.csv", "b.csv"):
         (data / name).write_text(name)
         helpers.track_then_remove(runner, pipeline_dir, f"data/{name}")
-    paths = [data / "a.csv", data / "b.csv"]
-    records = [track.read_pvt_file(track.get_pvt_path(path)) for path in paths]
-    paths[0].symlink_to(pipeline_dir / "nowhere")
-    state_dir = pipeline_dir / ".pivot"
-    foreseen = cache.ForeseenRestores({}, set(), state_dir)
+    (data / "a.csv").symlink_to(pipeline_dir / "nowhere")
+    _helper_found_in_reverse(monkeypatch)
     data.chmod(0o555)
     try:
         found = _predicted(pipeline_dir)
-        predicted = [
-            tracked_restore.check_tracked(
-                path,
-                record,
-                state_dir / "cache",
-                config.get_checkout_mode_order(),
-                foreseen=foreseen,
-                project_root=pipeline_dir,
-            ).outcome
-            for path, record in zip(paths, records, strict=True)
-            if record is not None
-        ]
-        ran = [
-            tracked_restore.restore_tracked(
-                path,
-                record,
-                state_dir / "cache" / "files",
-                pipeline_dir,
-                state_dir,
-                [],
-                tolerate_missing=True,
-            )
-            for path, record in zip(paths, records, strict=True)
-            if record is not None
-        ]
+        missing = _restored(pipeline_dir)
     finally:
         data.chmod(0o755)
 
+    assert list(found.restorable) == [str(data / "a.csv"), str(data / "b.csv")]
     assert found.writable == frozenset({data})
-    assert predicted == ran == [tracked_restore.Outcome.RESTORED] * 2
-    assert [path.read_text() for path in paths] == ["a.csv", "b.csv"]
+    assert found.missing == missing == _NONE_MISSING
+    assert [(data / name).read_text() for name in ("a.csv", "b.csv")] == ["a.csv", "b.csv"]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes in a read-only directory")
+def test_a_tracked_restore_s_chmod_reaches_no_tracked_restore_before_it(
+    pipeline_dir: pathlib.Path,
+    runner: click.testing.CliRunner,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``data`` is this user's, mode 0555. Tracked ``data/b.csv`` is missing with a symlink to
+    nothing in its place, which its restore replaces, setting ``data``'s owner write bit; tracked
+    ``data/a.csv`` is missing with nothing in its place. The run restores in sorted order, so
+    ``a.csv``'s restore, before that bit is set, cannot write in ``data``, and ``b.csv`` comes
+    back. The pre-flight's plan checks them in that order, though it finds ``b.csv`` first, and
+    agrees: the run leaves ``a.csv`` missing with one warning, and each prediction does too."""
+    data = pipeline_dir / "data"
+    data.mkdir()
+    for name in ("a.csv", "b.csv"):
+        (data / name).write_text(name)
+        helpers.track_then_remove(runner, pipeline_dir, f"data/{name}")
+    (data / "b.csv").symlink_to(pipeline_dir / "nowhere")
+    _helper_found_in_reverse(monkeypatch)
+    data.chmod(0o555)
+    try:
+        with _caught_warnings(caplog) as predicted_warnings:
+            found = _predicted(pipeline_dir)
+        with _caught_warnings(caplog) as run_warnings:
+            missing = _restored(pipeline_dir)
+    finally:
+        data.chmod(0o755)
+
+    assert list(found.restorable) == [str(data / "b.csv")]
+    assert found.missing == missing == _failed(data / "a.csv")
+    assert (
+        predicted_warnings
+        == run_warnings
+        == [f"Cannot restore {data / 'a.csv'}: this user cannot write in {data}"]
+    )
+    assert not os.path.lexists(data / "a.csv")
+    assert (data / "b.csv").read_text() == "b.csv"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a directory whatever its mode")
+def test_a_failed_tracked_restore_s_chmod_reaches_no_later_tracked_restore(
+    pipeline_dir: pathlib.Path, runner: click.testing.CliRunner, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``data`` is this user's, mode 0555. Tracked directory ``data/a`` is missing, and a killed
+    restore of it left its staging directory at mode 0o000: the restore's removal of it would set
+    ``data``'s owner write bit, then cannot open it and fails. Tracked file ``data/b.txt`` is
+    missing with nothing in its place. The run attempts no restore its plan fails, so ``data``
+    stays read-only and ``b.txt``'s restore cannot write there. The plan, which keeps a failed
+    path's chmods from the restores after it, agrees, and so does each prediction."""
+    data = pipeline_dir / "data"
+    (data / "a").mkdir(parents=True)
+    (data / "a" / "x.txt").write_text("x")
+    helpers.track_then_remove(runner, pipeline_dir, "data/a")
+    (data / "b.txt").write_text("b")
+    helpers.track_then_remove(runner, pipeline_dir, "data/b.txt")
+    orphan = data / f".pivot_restore_{cache._restore_target_token(data / 'a')}.d1"
+    orphan.mkdir()
+    orphan.chmod(0)
+    data.chmod(0o555)
+    try:
+        with _caught_warnings(caplog) as predicted_warnings:
+            found = _predicted(pipeline_dir)
+        with _caught_warnings(caplog) as run_warnings:
+            missing = _restored(pipeline_dir)
+        mode = stat.S_IMODE(data.stat().st_mode)
+    finally:
+        data.chmod(0o755)
+        orphan.chmod(0o755)
+
+    both = [str(data / "a"), str(data / "b.txt")]
+    assert (
+        found.missing
+        == missing
+        == ownership.MissingTracked(paths=both, failed=frozenset(both), checkout_attempted=True)
+    )
+    assert (found.restorable, found.writable) == ({}, frozenset())
+    assert (
+        predicted_warnings
+        == run_warnings
+        == [
+            f"Cannot restore {data / 'a'}: [Errno 13] Permission denied: {orphan!r}",
+            f"Cannot restore {data / 'b.txt'}: this user cannot write in {data}",
+        ]
+    )
+    assert mode == 0o555
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes in a read-only directory")
+def test_a_tracked_directory_restore_writes_where_its_stale_temporaries_removal_made_it_writable(
+    pipeline_dir: pathlib.Path, runner: click.testing.CliRunner, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``data`` is this user's, mode 0555, and holds a restore temporary older than an hour, an
+    empty directory. Tracked directory ``data/images`` is missing. Its restore first removes that
+    temporary, which sets ``data``'s owner write bit, then stages the directory there and restores
+    it. The plan, which foresees that removal's chmods (``cache._stale_cleanup_writable``),
+    agrees, and so does each prediction."""
+    data = pipeline_dir / "data"
+    images = data / "images"
+    images.mkdir(parents=True)
+    (images / "a.jpg").write_bytes(b"image1")
+    helpers.track_then_remove(runner, pipeline_dir, "data/images")
+    stale = data / ".pivot_restore_stale"
+    stale.mkdir()
+    old = time.time() - 2 * 3600
+    os.utime(stale, (old, old))
+    data.chmod(0o555)
+    try:
+        with _caught_warnings(caplog) as predicted_warnings:
+            found = _predicted(pipeline_dir)
+        with _caught_warnings(caplog) as run_warnings:
+            missing = _restored(pipeline_dir)
+    finally:
+        data.chmod(0o755)
+
+    assert list(found.restorable) == [str(images)]
+    assert found.writable == frozenset({data})
+    assert missing == _NONE_MISSING
+    assert predicted_warnings == run_warnings == []
+    assert not stale.exists()
+    assert (images / "a.jpg").read_bytes() == b"image1"
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a cache object whatever its mode")

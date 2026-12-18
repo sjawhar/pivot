@@ -909,6 +909,52 @@ def test_tracked_keep_going_and_dry_run_keep_going_name_a_failed_restore_over_an
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root writes in a read-only directory")
+def test_tracked_keep_going_and_dry_run_keep_going_restore_an_output_after_a_tracked_chmod(
+    runner: CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """data/alpha is this user's, mode 0o555. Tracked data/alpha/raw.csv is missing with a
+    symlink to nothing in its place, which its --checkout-missing restore replaces, so that
+    restore sets data/alpha's owner write bit and keeps it; alpha/stage_a's output
+    data/alpha/stage_a.txt is gone and its lock matches. The run restores the tracked file, then
+    restores alpha/stage_a's output in the directory the tracked restore made writable. The dry
+    run foresees the same: its stage restores start from the tracked restores' write bits
+    (``MissingTrackedFiles.writable``)."""
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        helpers.write_pipeline(cwd, "alpha", helpers.one_stage_pipeline_code("alpha", "stage_a"))
+        made = runner.invoke(cli.cli, ["repro", "--all"])
+        assert made.exit_code == 0, made.output
+        alpha = cwd / "data" / "alpha"
+        output = alpha / "stage_a.txt"
+        raw = alpha / "raw.csv"
+        raw.write_text("raw bytes")
+        tracking = runner.invoke(cli.cli, ["track", "data/alpha/raw.csv"])
+        assert tracking.exit_code == 0, tracking.output
+        raw.unlink()
+        raw.symlink_to(cwd / "nowhere")
+        output.unlink()
+
+        with _helper_locked(alpha, 0o555):
+            dry_run, ran = _helper_checkout_missing_dry_run_and_run(runner)
+
+        assert dry_run.exit_code == 0, dry_run.output
+        assert json.loads(dry_run.stdout) == {
+            "stages": {
+                "alpha/stage_a": {
+                    "would_run": False,
+                    "reason": "restore outputs from cache",
+                    "outcome": "restore",
+                    "run_key": helpers.run_keys(ran.stdout)["alpha/stage_a"],
+                }
+            }
+        }, dry_run.output
+        assert ran.exit_code == 0, ran.output
+        assert helpers.stage_statuses(ran.stdout) == {"alpha/stage_a": "cached"}, ran.output
+        assert helpers.restore_warnings(dry_run.stderr + ran.stderr) == []
+        assert raw.read_text() == "raw bytes"
+        assert output.is_file()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes in a read-only directory")
 def test_tracked_keep_going_and_dry_run_keep_going_leave_out_the_reader_of_a_read_only_path(
     runner: CliRunner, tmp_path: pathlib.Path
 ) -> None:

@@ -1346,11 +1346,12 @@ def test_a_run_waits_for_an_rpc_explain_reading_the_stages(
         stage: str,
         template: str | None,
         remote: run_cache.RemoteRef | None,
+        targets: list[str] | None,
     ) -> StageExplanation:
         reading.set()
         release.wait(timeout=30)
         walked.append(walking.list_stages())
-        explanation = walk(fingerprinting, walking, stage, template, remote)
+        explanation = walk(fingerprinting, walking, stage, template, remote, targets)
         read.set()
         return explanation
 

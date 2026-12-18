@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from pivot.engine.engine import Engine
     from pivot.registry import PipelineLike, RegistryStageInfo
     from pivot.remote.run_cache import RemoteRef
+    from pivot.status import WalkResult
 
 __all__ = ["explain", "stage_info", "unknown_run_stages"]
 
@@ -75,8 +76,8 @@ def stage_info(engine: Engine, pipeline: PipelineLike, stage: str) -> RegistrySt
 async def explain(engine: Engine, pipeline: PipelineLike, stage: str) -> StageExplanation:
     """Why ``stage`` would run in a run of the serving session, as ``pivot status --explain``
     says it with that session's remote (``_session_remote``), decided afresh on a copy of the
-    registry (``_decided_explanation``), as the serving session's next run decides it from the
-    start.
+    registry (``_decided_explanation``), as the serving session's next run, of its targets
+    (``Engine.session_targets``), decides it from the start.
 
     Raises:
         ValueError: ``stage`` names no stage, template or instance; an instance whose key the
@@ -104,38 +105,55 @@ async def explain(engine: Engine, pipeline: PipelineLike, stage: str) -> StageEx
                 stage,
                 template,
                 _session_remote(engine),
+                engine.session_targets(),
             )
         )
 
 
-def _decided_explanation(
+def _decided_explanation(  # noqa: PLR0913 - the stage beside the session's walk of it
     fingerprinting: threading.Lock,
     pipeline: PipelineLike,
     stage: str,
     template: str | None,
     remote: RemoteRef | None,
+    targets: list[str] | None,
 ) -> StageExplanation:
     """``stage``'s explanation from the walk of ``pipeline``, a copy no other reader sees, with
     ``remote``'s rows: a stage's or an instance's, as decided; an expanded template's, by its
     instances; else the outcome and reason ``status.template_decision`` gives ``template``. The
-    walk holds ``fingerprinting`` (``Engine.fingerprinting``) around each fingerprint: the copy
-    shares each stage's entry with the registry whose stages a run's settles fingerprint. It
-    holds it no longer, so a settle never waits on the walk's hashing or row reads.
+    walk is of the session's run, of ``targets`` (None: every stage), since a stage that run
+    settles before ``stage`` can change what ``stage`` reads (a directory its restore makes
+    writable, an instance an expansion removes); a stage outside that run is explained by the
+    walk of its own run. The walk holds ``fingerprinting`` (``Engine.fingerprinting``) around
+    each fingerprint: the copy shares each stage's entry with the registry whose stages a run's
+    settles fingerprint. It holds it no longer, so a settle never waits on the walk's hashing or
+    row reads.
     """
     # The walk's module imports the remote clients, which the engine's own import never needs:
     # a project module that shadows one of their imports fails only the command that reads one
     from pivot import status as status_mod
 
-    try:
+    def walk(names: list[str] | None, resolved: list[str] | None) -> status_mod.WalkResult:
         _, walked = status_mod.walk_decisions(
             pipeline,
-            [stage],
-            [stage],
+            names,
+            resolved,
             remote,
             single_stage=False,
             force=False,
             fingerprinting=fingerprinting,
         )
+        return walked
+
+    try:
+        walked = walk(
+            targets,
+            None
+            if targets is None
+            else status_mod.decision_targets(pipeline, targets, single_stage=False),
+        )
+        if not _decides(walked, stage, template):
+            walked = walk([stage], [stage])
     except exceptions.StageNotFoundError as unknown:
         raise ValueError(unknown.format_user_message()) from None
     if template is not None and template not in walked.mapped["expanded"]:
@@ -154,6 +172,18 @@ def _decided_explanation(
             stage, instances, [exp for exp in instances if exp["will_run"]]
         )
     return status_mod.shown_explanation(walked, stage, remote)
+
+
+def _decides(walked: WalkResult, stage: str, template: str | None) -> bool:
+    """Whether ``walked`` explains ``stage``: decides it, or, for a mapped stage or one of its
+    instances, holds that mapped stage expanded, an instance it expanded into, or unexpanded."""
+    if stage in walked.explanations:
+        return True
+    if template is None:
+        return False
+    if template in walked.mapped["expanded"]:
+        return stage == template
+    return template in walked.mapped["not_expanded"]
 
 
 def _session_remote(engine: Engine) -> RemoteRef | None:

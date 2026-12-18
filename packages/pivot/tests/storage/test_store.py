@@ -8,6 +8,7 @@ import os
 import pathlib
 import pickle
 import stat
+import time
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -1118,6 +1119,53 @@ def test_a_stage_restore_into_a_directory_it_cannot_write_names_that_directory(
         (str(error.value), error.value.errno, error.value.filename) for error in (foreseen, met)
     ] == [expected, expected]
     assert not output_path.exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes in any directory")
+def test_a_stage_directory_restore_writes_where_its_stale_temporaries_removal_made_it_writable(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A stage's directory output is gone; its directory is this user's, read-only, and holds a
+    restore temporary older than an hour, an empty directory. The restore removes that temporary
+    first, which sets the directory's owner write bit, then stages the output there and restores
+    it. Its checks before it writes read that chmod (``cache.restore_preflight_problem``), and so
+    does the prediction, so neither refuses."""
+    cache_dir = tmp_path / "cache" / "files"
+    modes = [config.CheckoutMode.COPY]
+    workspace_store = store.WorkspaceStore(
+        tmp_path, "pipe", {}, cache_dir=cache_dir, checkout_modes=modes
+    )
+    ref = _helper_ref("stage", None, types.ArtifactTag.DIRECTORY, loaders.PathOnly())
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "a.txt").write_text("a")
+    output_hash = cache.save_to_cache(source, cache_dir, checkout_modes=modes)
+    data = tmp_path / "data"
+    data.mkdir()
+    stale = data / ".pivot_restore_stale"
+    stale.mkdir()
+    old = time.time() - 2 * 3600
+    os.utime(stale, (old, old))
+    state_dir = tmp_path / ".pivot"
+    published = cache.Published(workspace_store.cache_dir)
+
+    data.chmod(0o555)
+    try:
+        workspace_store.restore_problem(
+            ref,
+            output_hash,
+            foreseen=cache.ForeseenRestores({}, set(), state_dir),
+            published=published,
+        )
+        restored = workspace_store.restore_from_cache(
+            ref, output_hash, state_dir=state_dir, published=published
+        )
+    finally:
+        data.chmod(0o755)
+
+    assert restored is True
+    assert not stale.exists()
+    assert (tmp_path / store.relative_output_path(ref) / "a.txt").read_text() == "a"
 
 
 def test_metadata_controls_use_the_layout_captured_for_the_cache_key(

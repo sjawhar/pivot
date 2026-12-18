@@ -492,12 +492,13 @@ def checkout(
                 listing_errors=listing_errors,
             )
             if not targets and pipeline.list_templates()
-            else cli_helpers.RestorableTracked({}, frozenset())
+            else cli_helpers.RestorableTracked({}, frozenset(), frozenset())
         )
         source_errors = dict[types.ArtifactIdentity, OSError]()
         result, _ = cli_helpers.expand_mapped_stages(
             restorable=restorable.files,
             linked=restorable.linked,
+            writable=restorable.writable,
             listing_errors=source_errors,
             pullable=True,
         )

@@ -303,15 +303,16 @@ def test_a_tracked_file_in_an_old_instance_keeps_that_instance_whole(
     for instance in ("p/pack@a", "p/pack@c"):
         assert map_removal_project.instance_files(root, instance) == [], instance
         assert not map_removal_project.outputs(root, instance).exists(), instance
-    assert map_removal_project.status_rows(root, home)["p/pack@b"] == "orphaned"
+    assert "p/pack@b" not in map_removal_project.status_rows(root, home)
 
 
-def test_an_instance_lock_recording_another_path_is_listed_and_kept_with_a_warning(
+def test_an_instance_lock_recording_another_path_is_kept_with_a_warning_and_not_listed(
     tmp_path: pathlib.Path,
 ) -> None:
     """`p/count@b`'s lock names `p/count` in `instance_of`, so it is an old instance of it, but
-    it records an output path no instance of `p/count` writes: `pivot status` lists it with the
-    others, and the run that removes them refuses it, saying why, and keeps its files."""
+    it records an output path no instance of `p/count` writes: the run that removes the others
+    refuses it, saying why, and keeps its files, so `pivot status` lists the others alone and
+    counts its lock among the files of removed stages."""
     root, home = map_removal_project.project(tmp_path, map_removal_project.MAPPED)
     lock_path = root / ".pivot" / "stages" / "p" / "count@b.lock"
     assert "instance_of: p/count\n" in lock_path.read_text()
@@ -324,11 +325,12 @@ def test_an_instance_lock_recording_another_path_is_listed_and_kept_with_a_warni
     text = map_removal_project.ok(helpers.run_pivot(root, home, "status", "--stages-only"))
     ran = map_removal_project.ok(helpers.run_pivot(root, home, "repro"))
 
-    assert {name for name, status in rows.items() if status == "orphaned"} == set(
-        map_removal_project.OLD_COUNTS
-    )
-    assert "3 orphaned instances" in text, text
-    assert "orphaned lock or listing" not in text, text
+    assert {name for name, status in rows.items() if status == "orphaned"} == {
+        "p/count@a",
+        "p/count@c",
+    }
+    assert "2 orphaned instances" in text, text
+    assert map_removal_project.removed_stage_report(1) in text, text
     assert (
         "Cannot remove 'p/count@b', an instance of 'p/count', which is no longer mapped: its "
         + "record has the output path 'data/p/other.yaml', which no output of it can have"

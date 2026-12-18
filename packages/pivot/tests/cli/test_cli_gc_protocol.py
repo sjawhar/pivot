@@ -33,7 +33,7 @@ import xxhash
 import yaml
 
 from pivot import run_history, types
-from pivot.storage import cache, gc, listing, lock, naming, state, track
+from pivot.storage import cache, gc, listing, lock, naming, removal, state, track
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -1926,7 +1926,7 @@ def test_pivot_gc_refuses_a_directory_whose_listing_is_gone(tmp_path: pathlib.Pa
     )
     assert committed.is_file(), committed
     committed.unlink()
-    cache.clear_path(cache.get_cache_path(objects, record["hash"]))
+    removal.clear_path(cache.get_cache_path(objects, record["hash"]))
     dead = _publish(objects, tmp_path, "named by nothing\n")
 
     refused = _run(root, "gc", "--yes", "--grace-hours", "0")
@@ -2023,7 +2023,7 @@ def test_pivot_gc_reads_a_committed_listing_the_cache_no_longer_holds(
         lock.get_stages_dir(root / ".pivot"), types.ArtifactIdentity("shadow/split", None)
     )
     assert committed.is_file(), committed
-    cache.clear_path(cache.get_cache_path(objects, record["hash"]))
+    removal.clear_path(cache.get_cache_path(objects, record["hash"]))
     dead = _publish(objects, tmp_path, "named by nothing\n")
 
     collected = _run(root, "gc", "--yes", "--grace-hours", "0")
@@ -2116,7 +2116,7 @@ def _git(root: pathlib.Path, *args: str, check: bool = True) -> subprocess.Compl
 
 def _fill_images(images: pathlib.Path, tag: str) -> None:
     if images.exists():
-        cache.clear_path(images)
+        removal.clear_path(images)
     images.mkdir(parents=True)
     for name in ("a", "b"):
         (images / f"{name}-{tag}.bin").write_bytes(f"{name} image bytes for {tag}\n".encode() * 50)
@@ -2212,7 +2212,7 @@ def test_pivot_gc_keeps_a_tracked_inputs_files_that_pivotignore_names(
     assert filtered, "the stage's lock records its directory input by a listing"
     assert all("grade.cpython-312.pyc" not in path.read_text() for path in filtered), filtered
     assert pyc_object.exists(), "track cached the .pyc"
-    cache.clear_path(tracked)  # nothing but the records names the object now: no workspace link
+    removal.clear_path(tracked)  # nothing but the records names the object now: no workspace link
 
     collected = _run(root, "gc", "--yes", "--grace-hours", "0")
 
@@ -3579,7 +3579,7 @@ def test_a_prefix_removed_and_made_again_after_the_plan_follows_no_link(
     try:
         _wait_for(gate / "paused", proc, timeout=120)
         old_inode = prefix.stat().st_ino
-        cache.clear_path(prefix)
+        removal.clear_path(prefix)
         reused = False
         for attempt in range(4000):
             candidate = s1 / f"made-{attempt}"
@@ -3725,7 +3725,7 @@ def test_a_view_that_sees_the_cache_read_only_never_links_from_it(
     v1 = {path.relative_to(p): path.read_bytes() for path in _files_under(p / name)}
     keys = {cache.hash_file(p / rel)[0] for rel in v1}
     if kind == "file":
-        cache.clear_path(p / name)
+        removal.clear_path(p / name)
         (p / name).write_text("notes v2\n")
     else:
         _fill_images(p / name, "v2")
@@ -3968,7 +3968,7 @@ def test_a_collection_lists_the_trees_under_its_own_cache_root(tmp_path: pathlib
     moved = c1 / "trees" / first.parent.name / first.name
     moved.parent.mkdir(parents=True)
     shutil.copytree(first, moved, symlinks=True)
-    cache.clear_path(first)
+    removal.clear_path(first)
 
     collected = _run(b, "gc", "--yes", "--grace-hours", "0")
 

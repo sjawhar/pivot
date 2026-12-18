@@ -318,6 +318,22 @@ def owned_by_another_user(
     )
 
 
+def stat_names_another_owner(monkeypatch: pytest.MonkeyPatch, *paths: pathlib.Path) -> None:
+    """Make ``os.stat`` and ``os.lstat`` of exactly ``paths``, in this process, name another user
+    as their owner, which this user cannot make; their modes and what ``os.access`` grants stay
+    as they are. A sticky directory refuses to let this user remove or rename an entry that
+    neither it nor the directory's owner owns (``removal.swap_problem`` reads both owners, the
+    entry's through ``os.lstat``), while this user may still write in the directory: a test of
+    that refusal fakes both owners and no write refusal, which ``owned_by_another_user`` would
+    add."""
+    for path in paths:
+        target = os.path.abspath(path)
+        for name in ("stat", "lstat"):
+            monkeypatch.setattr(
+                os, name, functools.partial(_stat_owned_by_another, getattr(os, name), target)
+            )
+
+
 def register_on_a_read_only_mount(
     monkeypatch: pytest.MonkeyPatch, cache_root: pathlib.Path
 ) -> None:

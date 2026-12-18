@@ -569,9 +569,15 @@ async def restore_groups(
     state_dir: pathlib.Path | None,
     batch: state.FileHashBatch | None,
 ) -> list[RestoreOutcome]:
-    """Restore every group's targets together, counting progress over all of them, and return
-    what each did: the failure of each target in ``errors`` first, then each group's outcomes in
-    group order."""
+    """Restore each group's targets together, the groups in order, counting progress over all
+    of them, and return what each did: the failure of each target in ``errors`` first, then each
+    group's outcomes in group order. Every expected per-target failure is an outcome, so a group
+    that fails a target still lets the next group start; an unexpected exception propagates.
+
+    An untargeted checkout's tracked files come before its stage outputs: a tracked restore can
+    make a directory writable that a stage output's restore then writes in, as the run after a
+    checkout finds it, and the checkout's expansion of the mapped stages foresees those bits
+    (``cli.helpers.RestorableTracked.writable``)."""
     combined_total = sum(len(group.files) for group in groups)
     shared_completed = 0
 
@@ -581,11 +587,10 @@ async def restore_groups(
         if callback:
             callback(shared_completed, combined_total, filename)
 
-    # Both groups report every expected per-target failure in their outcomes, so neither can
-    # cancel the other before the summary. An unexpected exception still propagates.
-    results = await asyncio.gather(
-        *(
-            _checkout_files_async(
+    results = list[list[RestoreOutcome]]()
+    for group in groups:
+        results.append(
+            await _checkout_files_async(
                 group.files,
                 cache_dir,
                 checkout_modes,
@@ -596,8 +601,6 @@ async def restore_groups(
                 targets=group.targets,
                 batch=batch,
             )
-            for group in groups
         )
-    )
     failed = [_listing_failure(path, error) for path, error in errors.items()]
     return failed + [outcome for outcomes in results for outcome in outcomes]

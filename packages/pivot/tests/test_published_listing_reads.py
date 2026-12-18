@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -12,6 +13,7 @@ from pivot.storage import cache, listing, lock, stage_files
 from tests import helpers
 from tests import test_status_run_cache_walk as walk
 from tests.cli import test_shared_run_cache as shared
+from tests.remote import test_remote_run_cache as restores
 
 if TYPE_CHECKING:
     import pathlib
@@ -248,6 +250,68 @@ def test_a_downloaded_listing_that_does_not_fit_its_record_is_refused_in_the_run
     ]
 
 
+def _helper_downloaded_object(files: pathlib.Path, data: bytes) -> cache.Published:
+    """A prediction's view of an earlier row's read that downloaded the object holding ``data``
+    into the cache at ``files``, which lacks it: an object, not a listing, whose bytes the view
+    reads from the remote (``read_object``)."""
+    key = listing.digest(data)
+    published = cache.Published(files, read_object={key: data}.get)
+    published.add_row({key}, {})
+    return published
+
+
+def _helper_publish(files: pathlib.Path, data: bytes) -> None:
+    """Put ``data`` in the cache at ``files`` as the run's download of its object does."""
+    held = cache.get_cache_path(files, listing.digest(data))
+    held.parent.mkdir(parents=True, exist_ok=True)
+    held.write_bytes(data)
+
+
+def test_an_empty_file_object_downloaded_at_an_empty_listings_hash_reads_as_no_files(
+    tmp_path: pathlib.Path,
+) -> None:
+    """An empty file and an empty directory's listing are the same bytes, one object at one
+    hash. Where an earlier row's read downloads that object as a file, which the view counts as
+    an object and holds no listing of, a read of the empty directory takes the object's bytes
+    from the remote and reads a listing of no files, as the run's read of the cache object the
+    download left does."""
+    files = tmp_path / "files"
+    empty = listing.DirListing(files=[], empty_dirs=[])
+    record = listing.record_of(empty, b"")
+    published = _helper_downloaded_object(files, b"")
+
+    foreseen = listing.read(
+        None, record, files, recorded_by=listing.RUN_CACHE_ROW_RECORDS, published=published
+    )
+    _helper_publish(files, b"")
+    ran = listing.read(None, record, files, recorded_by=listing.RUN_CACHE_ROW_RECORDS)
+
+    assert foreseen == ran == empty
+
+
+def test_an_undecodable_object_downloaded_at_a_listings_hash_is_refused_in_the_runs_words(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A row records a directory at the hash of an object an earlier row's read downloads, whose
+    bytes are no listing. A read of that directory takes the object's bytes from the remote and
+    refuses them as the run refuses the cache object the download left, in the same words."""
+    files = tmp_path / "files"
+    data = b"not a listing\n"
+    record = types.DirHash(hash=listing.digest(data), size=0, nfiles=0)
+    published = _helper_downloaded_object(files, data)
+
+    with pytest.raises(exceptions.ListingRecordMismatchError) as foreseen:
+        listing.read(
+            None, record, files, recorded_by=listing.RUN_CACHE_ROW_RECORDS, published=published
+        )
+    _helper_publish(files, data)
+    with pytest.raises(exceptions.ListingRecordMismatchError) as ran:
+        listing.read(None, record, files, recorded_by=listing.RUN_CACHE_ROW_RECORDS)
+
+    assert str(foreseen.value) == str(ran.value)
+    assert str(ran.value).startswith(f"cache object {record['hash']}: "), ran.value
+
+
 # =============================================================================
 # Every prediction against the run: a consumer, an output check and an expansion past a
 # refused committed listing
@@ -345,3 +409,128 @@ def test_a_refused_committed_listing_gives_way_to_the_listing_an_earlier_row_dow
     assert downloaded, "the run's read of p/left's row downloads H's listing"
     assert {stage: outcome for stage, (outcome, _) in ran.items()} == outcomes
     walk._helper_assert_every_agrees(predicted, ran)
+
+
+# =============================================================================
+# A directory's listing an earlier row downloaded as a file object of the same bytes
+# =============================================================================
+
+# p/a writes an empty file; p/b, which reads it, writes a directory of one file.
+_EMPTY_FILE_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, loaders, stage
+
+
+@stage
+def a(text: str) -> str:
+    return ""
+
+
+@stage
+def b(
+    first: str,
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {"x.yaml": {"value": len(first)}}
+
+
+with Pipeline("p") as pipeline:
+    b(a(pipeline.input("a.txt", t=str)))
+"""
+
+_NOT_A_LISTING = b"not a listing\n"
+# _EMPTY_FILE_PIPELINE with p/a writing _NOT_A_LISTING, bytes that are no listing
+_NOT_A_LISTING_PIPELINE = _EMPTY_FILE_PIPELINE.replace('return ""', 'return "not a listing\\n"')
+# Each stage's outcome where the run restores p/b from its row
+_BOTH_RESTORED = {"p/a": "run_cache", "p/b": "run_cache"}
+
+
+def _helper_keep_row(bucket: helpers.S3Bucket, row_key: str, object_hash: str) -> None:
+    """Leave the row at ``row_key`` as its run pushed it."""
+    del bucket, row_key, object_hash
+
+
+def _helper_directory_row_at(bucket: helpers.S3Bucket, row_key: str, object_hash: str) -> None:
+    """Make the row at ``row_key`` record its directory output as a directory of no files at
+    ``object_hash``, p/a's file object: an empty directory where that file is empty, whose
+    listing is those bytes, as a stage cannot return an empty directory (``stage_def``); a
+    directory whose listing does not decode where the file holds other bytes."""
+    body = bucket.client.get_object(Bucket=bucket.name, Key=row_key)["Body"].read()
+    entry = json.loads(body)
+    (output,) = entry["output_hashes"]
+    recorded = {**output, "hash": object_hash, "nfiles": 0, "size": 0}
+    bucket.client.put_object(
+        Bucket=bucket.name, Key=row_key, Body=restores._json({**entry, "output_hashes": [recorded]})
+    )
+
+
+@pytest.mark.parametrize(
+    ("pipeline", "written", "edit", "outcomes", "named"),
+    [
+        pytest.param(
+            _EMPTY_FILE_PIPELINE,
+            b"",
+            _helper_directory_row_at,
+            _BOTH_RESTORED,
+            walk._REMOTE_REASON,
+            id="empty-directory-row",
+        ),
+        pytest.param(
+            _EMPTY_FILE_PIPELINE,
+            b"",
+            _helper_keep_row,
+            _BOTH_RESTORED,
+            walk._REMOTE_REASON,
+            id="row-as-pushed",
+        ),
+        pytest.param(
+            _NOT_A_LISTING_PIPELINE,
+            _NOT_A_LISTING,
+            _helper_directory_row_at,
+            {"p/a": "run_cache", "p/b": "run"},
+            f"cache object {listing.digest(_NOT_A_LISTING)}: line 1: expected 4 fields",
+            id="undecodable-listing-row",
+        ),
+    ],
+)
+def test_a_directory_whose_listing_an_earlier_row_downloaded_as_a_file_is_read_as_the_run_reads_it(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    bucket: helpers.S3Bucket,
+    pipeline: str,
+    written: bytes,
+    edit: Callable[[helpers.S3Bucket, str, str], None],
+    outcomes: dict[str, str],
+    named: str,
+) -> None:
+    """p/a writes a file; p/b reads it. One clone runs and pushes both rows, and p/b's row may
+    record its directory as one of no files at p/a's object's hash. A fresh clone reads both rows
+    with one worker: the run's read of p/a's row downloads that object, and p/b's read finds it
+    in the cache and reads it as p/b's listing. Where the file is empty, its bytes are an empty
+    directory's listing, and the run restores p/b from its row; where they hash to that object
+    but do not decode, the run refuses p/b's row as a corrupt listing, naming the object, and
+    runs p/b. Every prediction reads that object's bytes from the remote at p/b's lookup and
+    gives each stage the run's outcome, run key and reason, and names no listing missing; with
+    the row as pushed, every surface agrees too."""
+    url = bucket.remote.url
+    files = {"data/raw/a.txt": "a"}
+    with walk._clone(runner, tmp_path, url, pipeline, files) as pushed_root:
+        walk._helper_config(pushed_root, url)
+        pushed = walk._invoke(runner, "repro", "--push", "--jsonl")
+        ((object_hash, _),) = walk._helper_outputs(pushed_root, "p/a").values()
+        row_key = walk._row_key("p/b", helpers.run_keys(pushed.stdout)["p/b"])
+    assert object_hash == listing.digest(written), "p/a's output holds the bytes it writes"
+    edit(bucket, row_key, object_hash)
+    with walk._clone(runner, tmp_path, url, pipeline, files) as root:
+        walk._helper_config(root, url)
+        shown = walk._invoke(runner, "status", "--explain", "--remote-run-cache")
+        predicted, ran = walk._helper_every_outcome(
+            runner, root, fields=("outcome", "run_key", "reason")
+        )
+        left = (root / "data" / "p" / "b").is_dir()
+
+    assert {stage: outcome for stage, (outcome, *_) in ran.items()} == outcomes
+    walk._helper_assert_every_agrees(predicted, ran)
+    assert named in str(ran["p/b"][2]), ran
+    assert "No listing for directory" not in shown.output, shown.output
+    assert left, "the run leaves p/b's directory"

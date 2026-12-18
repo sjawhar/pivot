@@ -180,7 +180,8 @@ def test_an_instance_whose_output_holds_a_tracked_file_is_kept_whole(
     tmp_path: pathlib.Path,
 ) -> None:
     """A file tracked inside a dropped instance's output is the user's: the run keeps that
-    instance whole, says why, and removes the other dropped instances."""
+    instance whole, says why, and removes the other dropped instances; status does not promise
+    the kept one's removal, which the next run refuses again."""
     root, home = map_removal_project.dropped_by_the_producer_alone(tmp_path)
     notes = root / "data" / "p" / "pack@b" / "notes.txt"
     notes.write_text("mine\n")
@@ -194,7 +195,7 @@ def test_an_instance_whose_output_holds_a_tracked_file_is_kept_whole(
     assert notes.read_text() == "mine\n"
     assert map_removal_project.instance_files(root, "p/cut@b") == []
     assert not map_removal_project.outputs(root, "p/cut@b").exists()
-    assert map_removal_project.status_rows(root, home)["p/pack@b"] == "orphaned"
+    assert "p/pack@b" not in map_removal_project.status_rows(root, home)
 
 
 def test_naming_an_orphaned_instance_is_refused_and_removes_nothing(
@@ -354,7 +355,7 @@ def test_a_no_commit_record_with_path_traversal_keeps_the_instance_and_other_fil
     assert {path.name: path.read_bytes() for path in output.iterdir()} == contents
     with state.StateDB(root / ".pivot") as state_db:
         assert state_db.get_no_commit_record("p/pack@b") == record
-    assert map_removal_project.status_rows(root, home)["p/pack@b"] == "orphaned"
+    assert "p/pack@b" not in map_removal_project.status_rows(root, home)
 
 
 def test_a_changed_template_with_a_no_commit_record_removes_only_the_recorded_path(
@@ -411,7 +412,7 @@ def test_a_legacy_no_commit_record_without_paths_is_reported_and_kept(
     tmp_path: pathlib.Path,
 ) -> None:
     """A record from an older run has no paths, so the run cannot prove which current path it
-    owns. It warns, keeps the record and output, and status keeps reporting the orphan."""
+    owns. It warns and keeps the record and output, and status does not promise the removal."""
     root, home = map_removal_project.project(tmp_path, no_commit=True)
     map_removal_project.rewrite_no_commit_record(root / ".pivot", "p/cut@b", {"output_paths": None})
     map_removal_project.write_plan(root, {"a": 1, "c": 3})
@@ -421,7 +422,7 @@ def test_a_legacy_no_commit_record_without_paths_is_reported_and_kept(
     assert "Cannot remove 'p/cut@b', whose key left the plan" in ran, ran
     assert "without paths" in ran, ran
     assert map_removal_project.outputs(root, "p/cut@b").is_file()
-    assert map_removal_project.status_rows(root, home)["p/cut@b"] == "orphaned"
+    assert "p/cut@b" not in map_removal_project.status_rows(root, home)
 
 
 def test_a_refused_incremental_run_promises_no_removal(tmp_path: pathlib.Path) -> None:
@@ -627,6 +628,28 @@ def _instance_lock_unreadable(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pat
     return root, home
 
 
+def _users_file_in_an_orphan(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    """Key b left `p/plan`'s listing, and a file tracked inside `p/pack@b`'s output is the
+    user's: the run removes `p/cut@b` and refuses to remove `p/pack@b`."""
+    root, home = map_removal_project.dropped_by_the_producer_alone(tmp_path)
+    (map_removal_project.outputs(root, "p/pack@b") / "notes.txt").write_text("mine\n")
+    map_removal_project.ok(helpers.run_pivot(root, home, "track", "data/p/pack@b/notes.txt"))
+    return root, home
+
+
+def _orphans_restore_lock_blocked(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    """Key b left `p/plan`'s listing, and a directory stands where the restore lock of
+    `p/pack@b`'s output belongs: the run's removal of that output fails taking its lock, before
+    it deletes anything, so the run keeps `p/pack@b` and removes `p/cut@b`."""
+    root, home = map_removal_project.dropped_by_the_producer_alone(tmp_path)
+    output = map_removal_project.outputs(root, "p/pack@b")
+    token = cache._restore_target_token(output)
+    blocked = root / ".pivot" / "locks" / f".pivot_restore_lock_{token}"
+    blocked.unlink(missing_ok=True)
+    blocked.mkdir(parents=True, exist_ok=True)
+    return root, home
+
+
 def _decided(root: pathlib.Path) -> dict[str, str]:
     """Each stage's outcome as `pivot.api.stage_decisions` names it, of the pipeline at
     ``root`` loaded in this process as a command loads it."""
@@ -668,6 +691,24 @@ def _decided(root: pathlib.Path) -> dict[str, str]:
             "cannot_run",
             id="instance-lock-unreadable",
         ),
+        pytest.param(
+            _users_file_in_an_orphan,
+            (),
+            map_removal_project.DROPPED,
+            ["p/cut@b"],
+            "p/pack@a",
+            "skip",
+            id="removal-refused",
+        ),
+        pytest.param(
+            _orphans_restore_lock_blocked,
+            (),
+            map_removal_project.DROPPED,
+            ["p/cut@b"],
+            "p/pack@a",
+            "skip",
+            id="removal-fails",
+        ),
     ],
 )
 def test_status_promises_an_orphans_removal_exactly_when_the_run_removes_it(
@@ -682,7 +723,9 @@ def test_status_promises_an_orphans_removal_exactly_when_the_run_removes_it(
     """`pivot status --json` lists an orphaned instance exactly when `pivot repro` of the same
     state removes it, and names every stage's outcome as `pivot.api.stage_decisions` does. A lock
     the run cannot read fails that stage alone, test/grow or `p/cut@a`, and the run still removes
-    the orphans of each mapped stage it expands.
+    the orphans of each mapped stage it expands. An orphan whose removal the run refuses, for a
+    user's file, or whose removal fails, at its output's restore lock, stays, and status does not
+    list it.
 
     Status lists the removals of a run that nothing stops early. Under fail-fast, test/grow's
     failure can end the run before test/read expands, as its settle and test/plan's run at once,

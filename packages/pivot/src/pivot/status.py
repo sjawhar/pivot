@@ -38,7 +38,7 @@ from pivot import state_dir as state_dir_mod
 from pivot.engine import graph as engine_graph
 from pivot.engine import start
 from pivot.executor import settle
-from pivot.remote import batch, protocol, run_cache
+from pivot.remote import batch, keys, protocol, run_cache
 from pivot.remote import config as remote_config
 from pivot.remote import sync as transfer
 from pivot.storage import cache, listing, lock, naming, track
@@ -149,13 +149,20 @@ class WalkResult(NamedTuple):
     unprepared: set[str]
     """Each stage of ``errors`` whose step failed preparing it (``decision_inputs.prepare``): its
     fingerprint cannot be computed."""
-    downloads: dict[str, StageDownloads]
-    """Each stage whose remote row the walk read, with what the run's read of that row puts into
-    the cache and the remote index entries a restore from it records once its step succeeds."""
+    effects: dict[str, StageEffects]
+    """Each stage's effects on what a later stage reads, as the walk models them
+    (``StageEffects``): what the run's read of its remote row puts into the cache, the remote
+    index entries a restore from it records once its step succeeds, and each directory its
+    restore makes writable; and each mapped stage's, what its expansion's removal of instances
+    no plan holds deletes and the write bits it sets."""
     remote_reads: RemoteReads | None
-    """The walk's reads of its remote beside its rows: its size read's memo and whether a read
-    found the remote unreachable, which a later walk of the command takes on; None for a walk
-    that read no remote."""
+    """The walk's reads of its remote beside its rows: its size and byte reads' memos, the
+    warning of each such read that failed, and whether a read found the remote unreachable,
+    which a later walk of the command takes on; None for a walk that read no remote."""
+    removed: dict[str, str]
+    """Each instance no plan holds that the run's removals remove, as the walk decided them
+    (``expansion.orphan_removal``), mapped to its mapped stage or the stage no longer mapped
+    that keeps it: the one list every report of a removal names (``removed_instances``)."""
 
     def current(self, explanation: StageExplanation) -> bool:
         """Whether the run takes the stage ``explanation`` explains, as this walk decided it, as
@@ -179,10 +186,12 @@ class WalkResult(NamedTuple):
         command to take as ``known``: each stage this walk decided by its lock, a local row or the
         remote's row (its explanation carries ``source``), and each whose remote row it read and
         could not use (``misses``), with its explanation, lock, hit, miss and restored lock, the
-        listing of each directory that lock records, what its row read put into the cache
-        (``downloads``, which the later walk puts into its own model of the cache where it
-        reaches the stage, as the run's cache holds it from there on), and its error where its
-        step failed after its decision (``errors``); nothing of any other stage. Such a failed
+        listing of each directory that lock records, its effects on later stages (``effects``,
+        which the later walk applies to its own model where it reaches the stage, as the run has
+        them from there on), and its error where its
+        step failed after its decision (``errors``); nothing of any other stage. Each mapped stage
+        it expanded keeps its effects too, the paths its removal deletes, which the later walk
+        applies where it expands that stage in place of deciding that removal again. Such a failed
         stage keeps its ``source`` and no hit (its step failed before the walk kept one), and stays
         not current (``current``): no reader takes a hit of a stage it does not take as current.
         A walk keys a stage, reads its row and calls it cached only with every dependency hash
@@ -217,15 +226,20 @@ class WalkResult(NamedTuple):
             [],
             {name: error for name, error in self.errors.items() if name in kept},
             set[str](),
-            {name: read for name, read in self.downloads.items() if name in kept},
+            {
+                name: effects
+                for name, effects in self.effects.items()
+                if name in kept or name in self.mapped["expanded"]
+            },
             self.remote_reads,
+            dict(self.removed),
         )
 
 
 def no_walk() -> WalkResult:
     """A walk that decided nothing."""
     return WalkResult(
-        {}, {}, {}, {}, {}, {}, expansion.empty_expansion(), [], {}, set[str](), {}, None
+        {}, {}, {}, {}, {}, {}, expansion.empty_expansion(), [], {}, set[str](), {}, None, {}
     )
 
 
@@ -297,9 +311,15 @@ def _row_listings(
     return listings
 
 
-class StageDownloads(NamedTuple):
-    """What the run's read of one stage's remote row puts into the cache, and the remote index
-    entries a restore from that row records once the stage's step succeeds (``_WalkRows``)."""
+class StageEffects(NamedTuple):
+    """What the run's settle of one stage leaves for the stages after it, as a walk models it:
+    what the run's read of the stage's remote row puts into the cache and the remote index
+    entries a restore from that row records once its step succeeds (``_WalkRows``), each
+    directory its restore makes writable (``settle.Foresight.restores``), and, for a mapped
+    stage, the workspace paths its expansion's removal of instances no plan holds deletes
+    (``_Walk.expand``). A later walk of the command applies a kept stage's where it reaches that
+    stage (``_apply``), as the run has them from there on, so each effect the model records is
+    carried the same way."""
 
     objects: list[str]
     """Each object the read downloads into the cache, as the walk's row lookup reports it, a
@@ -310,13 +330,28 @@ class StageDownloads(NamedTuple):
     indexed: list[RemoteHashes]
     """The remote index entries the run's coordinator records for the stage's restore from the
     row, once its step succeeded (the row reader's ``fetched_writes``)."""
+    writable: set[pathlib.Path]
+    """Each directory the stage's foreseen restore made writable, which stays so for the rest of
+    the run (``cache.ForeseenRestores.writable``)."""
+    removed: set[pathlib.Path]
+    """Each workspace path the mapped stage's expansion deletes, removing the instances no plan
+    holds (``expansion.orphans_to_remove``), which stays gone for the rest of the run
+    (``settle.Foresight.removed``)."""
 
 
-def _publish(published: cache.Published, downloads: StageDownloads) -> None:
-    """Put into ``published`` what the row read and restore put into the cache (``downloads``)."""
-    published.add_row(downloads.objects, downloads.listings)
-    for entries in downloads.indexed:
+def _publish(published: cache.Published, effects: StageEffects) -> None:
+    """Put into ``published`` what the row read and restore put into the cache (``effects``)."""
+    published.add_row(effects.objects, effects.listings)
+    for entries in effects.indexed:
         published.add_index(entries)
+
+
+def _apply(foresight: settle.Foresight, effects: StageEffects) -> None:
+    """Apply a stage's ``effects`` an earlier walk modeled to this walk's model, the cache's and
+    the workspace's, where this walk reaches that stage."""
+    _publish(foresight.published, effects)
+    foresight.restores.writable.update(effects.writable)
+    foresight.removed.update(effects.removed)
 
 
 class RemoteReads(NamedTuple):
@@ -330,8 +365,8 @@ class RemoteReads(NamedTuple):
     jobs: int
     unreachable: threading.Event
     """Set once a row read found the remote unreachable, as the run's row read finds it, or a
-    size or byte read failed, reads only a prediction makes: no row, size or bytes of it are read
-    after that."""
+    size or byte read, reads only a prediction makes, found it so (``_read_failed``): no row,
+    size or bytes of it are read after that."""
     sizes: dict[str, int | None]
     """Each object the size read asked for, with its size, None for one the remote lacks or a
     read that failed."""
@@ -355,23 +390,28 @@ class RemoteReads(NamedTuple):
         )
 
 
-def _remote_failed(remote_reads: RemoteReads, failed: str) -> None:
-    """Name the remote's failed read ``failed`` once, keep it for a later walk whose warnings the
-    command holds back, and set the flag the row reader shares, so the walk reads that remote no
-    more."""
-    remote_reads.unreachable.set()
+def _read_failed(remote_reads: RemoteReads, failed: str, *, unreachable: bool) -> None:
+    """Name the remote's failed size or byte read ``failed`` once, and keep it for a later walk
+    whose warnings the command holds back. A read that found the remote ``unreachable``, as the
+    run classifies its own read's failure (``run_cache.request_miss``, a transfer's
+    ``connection_failed``), sets the flag the row reader shares, so the walk reads that remote no
+    more, as the run reads no row after such a failure. Any other failure is that object's
+    alone, as the run takes the same object's failure as that row's ``error`` miss: the remote
+    stays readable."""
     failure = (
         f"Remote '{remote_reads.remote.name}' "
-        + f"({display.redact_url_credentials(remote_reads.remote.url)}): {failed}. Pivot reads "
-        + "no more run-cache rows from this remote in this run."
+        + f"({display.redact_url_credentials(remote_reads.remote.url)}): {failed}."
     )
+    if unreachable:
+        remote_reads.unreachable.set()
+        failure += " Pivot reads no more run-cache rows from this remote in this run."
     remote_reads.failures.append(failure)
     logger.warning("%s", failure)
 
 
 def _object_sizes(remote_reads: RemoteReads, hashes: list[str]) -> dict[str, int | None]:
-    """Read each object's size once. A failed size batch keeps every row hit the walk found and
-    is named once, and the walk reads that remote no more (``_remote_failed``)."""
+    """Read each object's size once. A failed size batch keeps every row hit the walk found,
+    leaves each object it asked for unsized, and is named once (``_read_failed``)."""
     sizes = remote_reads.sizes
     asked = [content_hash for content_hash in hashes if content_hash not in sizes]
     if asked and not remote_reads.unreachable.is_set():
@@ -382,34 +422,18 @@ def _object_sizes(remote_reads: RemoteReads, hashes: list[str]) -> dict[str, int
             sizes.update(reads.run_async(lambda: storage.object_sizes(asked, jobs)))
         except exceptions.RemoteError as error:
             sizes.update(dict.fromkeys(asked))
-            _remote_failed(
-                remote_reads, f"could not read object sizes: {exceptions.describe_error(error)}"
+            _read_failed(
+                remote_reads,
+                f"could not read object sizes: {exceptions.describe_error(error)}",
+                unreachable=run_cache.request_miss(error).kind == "unreachable",
             )
     return {content_hash: sizes.get(content_hash) for content_hash in hashes}
 
 
-class _BytesReading:
-    """The read into memory (``keys.Reading``) of one object's whole bytes, as the run's download
-    of it keeps them."""
-
-    def __init__(self) -> None:
-        self._data: bytearray = bytearray()
-
-    def start(self) -> None:
-        self._data = bytearray()
-
-    def received(self, chunk: bytes) -> None:
-        self._data += chunk
-
-    def result(self) -> bytes:
-        return bytes(self._data)
-
-
 def _object_bytes(remote_reads: RemoteReads, key: str) -> bytes | None:
     """The bytes of the object ``key``, which a row read downloads in the run, read from the
-    remote into memory once per command (``cache.Published.linked_bytes``); None for a read that
-    fails, which is named once, and the walk reads that remote no more (``_remote_failed``). The
-    row read found the object on the remote, so any failure here is the remote's."""
+    remote into memory once per command (``cache.Published.object_bytes``); None for a read that
+    fails, which is named once (``_read_failed``)."""
     contents = remote_reads.contents
     if key in contents:
         return contents[key]
@@ -419,17 +443,20 @@ def _object_bytes(remote_reads: RemoteReads, key: str) -> bytes | None:
     try:
         # A caller of ``stage_decisions`` can hold a running event loop on this thread
         results, read = reads.run_async(
-            lambda: storage.read_batch({key: _BytesReading()}, concurrency=1)
+            lambda: storage.read_batch({key: keys.BytesReading()}, concurrency=1)
         )
     except exceptions.RemoteError as error:
         detail = exceptions.describe_error(error)
+        unreachable = run_cache.request_miss(error).kind == "unreachable"
     else:
         if key in read:
             contents[key] = read[key]
             return read[key]
-        detail = next((result["error"] for result in results if "error" in result), "no bytes came")
+        failed = next((result for result in results if not result["success"]), None)
+        detail = failed["error"] if failed is not None and "error" in failed else "no bytes came"
+        unreachable = failed is not None and "connection_failed" in failed
     contents[key] = None
-    _remote_failed(remote_reads, f"could not read object {key}: {detail}")
+    _read_failed(remote_reads, f"could not read object {key}: {detail}", unreachable=unreachable)
     return None
 
 
@@ -448,8 +475,9 @@ class _WalkRows(settle.RowReads):
     result no miss line. The walk's one writer of its model of the cache (``published``): each
     read puts there what the run's read of that row downloads into the cache, a miss's too, and
     the remote index entries a restore from a row records once the stage's step succeeds
-    (``applied``), as the run's coordinator applies them; each stage's are kept in ``downloads``
-    for a later walk of the command. With ``foresee``, a prediction of the run (``walk_plan``),
+    (``applied``), as the run's coordinator applies them; each stage's are kept in its
+    ``StageEffects`` for a later walk of the command. With ``foresee``, a prediction of the run
+    (``walk_plan``),
     each read foresees the downloads the run's read makes into the cache, and names the miss a
     download there meets as the run names it; the stage-only walk (``walk_run_cache``) does not:
     a pull fetches the rows it finds, and its own download names a failure."""
@@ -463,7 +491,7 @@ class _WalkRows(settle.RowReads):
         *,
         jobs: int,
         listings: dict[str, listing.DirListing],
-        downloads: dict[str, StageDownloads],
+        effects: dict[str, StageEffects],
         published: cache.Published,
         foresee: bool,
     ) -> None:
@@ -474,7 +502,7 @@ class _WalkRows(settle.RowReads):
         # Each directory listing the cache lacks that a row names, read for the walk
         # (``WalkResult.listings``)
         self._listings: dict[str, listing.DirListing] = listings
-        self._downloads: dict[str, StageDownloads] = downloads
+        self._effects: dict[str, StageEffects] = effects
         self._published: cache.Published = published
         self._foresee: bool = foresee
 
@@ -502,15 +530,17 @@ class _WalkRows(settle.RowReads):
             )
         )
         self._listings.update(listings)
-        downloads = StageDownloads(
+        effects = StageEffects(
             landed,
             listings
             if isinstance(found, run_cache.RowMiss)
             else _row_listings(found, listings, self._published),
             [],
+            set[pathlib.Path](),
+            set[pathlib.Path](),
         )
-        self._downloads[stage.name] = downloads
-        _publish(self._published, downloads)
+        self._effects[stage.name] = effects
+        _publish(self._published, effects)
         if isinstance(found, run_cache.RowMiss) and found.kind != "no_row":
             logger.warning("%s", run_cache.describe_miss(stage.name, self._remote, run_key, found))
         return found, landed
@@ -520,11 +550,11 @@ class _WalkRows(settle.RowReads):
         records for ``stage_name``'s result, which it applies only for a stage that succeeds
         (``engine._deferred_writes_to_apply``)."""
         writes = result["deferred_writes"] if "deferred_writes" in result else DeferredWrites()
-        downloads = self._downloads.get(stage_name)
-        if "remote_hashes" not in writes or downloads is None:
+        effects = self._effects.get(stage_name)
+        if "remote_hashes" not in writes or effects is None:
             return
         for entries in writes["remote_hashes"]:
-            downloads.indexed.append(entries)
+            effects.indexed.append(entries)
             self._published.add_index(entries)
 
     @override
@@ -579,10 +609,10 @@ class _Walk:
     pull_current: bool
     # Held around each stage's fingerprint alone, where given (``engine.Engine.fingerprinting``)
     fingerprinting: threading.Lock | None
-    # What an earlier walk of the command kept of each stage's row read (``WalkResult.settled``),
-    # put into ``foresight.published`` where this walk reaches that stage, as the run's cache
-    # holds it from there on
-    carried: dict[str, StageDownloads]
+    # What an earlier walk of the command modeled of each kept stage's effects
+    # (``WalkResult.settled``), applied to this walk's model where it reaches that stage, as the
+    # run has them from there on
+    carried: dict[str, StageEffects]
     # Each source directory's keys, read once so chained mapped stages expand over the same keys
     keys_by_source: dict[ArtifactIdentity, list[tuple[str, str]]] = dataclasses.field(
         default_factory=dict[ArtifactIdentity, list[tuple[str, str]]]
@@ -596,7 +626,7 @@ class _Walk:
             return
         carried = self.carried.pop(stage_name, None)
         if carried is not None:
-            _publish(self.foresight.published, carried)
+            _apply(self.foresight, carried)
         selected = (
             set(self.stage_dag.successors(stage_name))
             if not self.single_stage
@@ -677,11 +707,13 @@ class _Walk:
         own steps (``expansion.plan_reached``, ``expansion.add_instances``) over the plan's
         checks, once its producer is current in this walk, from the producer's lock as the walk
         decided it: the row's lock where a row restores it, else its lock; no older lock is read.
-        Each instance it adds is decided where it stands. A mapped stage over one that is not
+        Then the run's removal of the instances no plan holds (``_remove_orphans``), or, where an
+        earlier walk of the command expanded it, what that walk modeled of it (``_apply``), before
+        each instance it adds is decided where it stands. A mapped stage over one that is not
         expanded (``expansion.upstream_reason``), or whose producer is not current
         (``expansion.waits_reason``), is not expanded, with why; one the steps refuse fails with
-        the run's reason, and where the state-directory check refuses, every mapped stage fails
-        with that refusal."""
+        the run's reason, removing nothing, and where the state-directory check refuses, every
+        mapped stage fails with that refusal."""
         mapped = self.result.mapped
         if self.refusal is not None:
             mapped["not_expanded"][name] = decision_inputs.failed_reason(self.refusal)
@@ -716,6 +748,15 @@ class _Walk:
         assert reached.keys is not None, "an expansion read its source's keys"
         mapped["expanded"][name] = added
         mapped["listed"][name] = expansion.listed_instances(name, reached.keys)
+        carried = self.carried.pop(name, None)
+        if carried is not None:
+            _apply(self.foresight, carried)
+        else:
+            self._remove_orphans(
+                template,
+                mapped["listed"][name],
+                functools.partial(self._source_keys, source, lock_data),
+            )
         infos = {instance: self.pipeline.get_stage(instance) for instance in added}
         self.stages.update(infos)
         engine_graph.add_stages(self.graph, infos)
@@ -746,6 +787,98 @@ class _Walk:
             raise found.keys
         return found.keys
 
+    def _remove_orphans(
+        self,
+        template: registry.MapTemplate,
+        planned: list[str],
+        current: Callable[[], list[tuple[str, str]]],
+    ) -> None:
+        """The run's removal of the instances of ``template`` no plan holds once it expands over
+        ``planned`` (``expansion.orphans_to_remove``), reading the producer's listing again as
+        ``current`` reads it, the producer's lock as the walk decided it, each instance by
+        ``_removal``, whose effects join the template's (``StageEffects``), which a later walk of
+        the command applies in place of deciding the removal again."""
+        files_dir = self.store.cache_dir
+        assert files_dir is not None, "a walk that expands a mapped stage has a cache"
+        info = template["info"]
+        name = info["name"]
+        effects = self.effects_of(name)
+        with expansion.orphans_to_remove(
+            template,
+            planned,
+            current,
+            no_commit=self.no_commit,
+            default_state_dir=self.default_state_dir,
+            cache_dir=files_dir,
+        ) as orphans:
+            for instance in orphans:
+                self._removal(info, instance, expansion.KEY_LEFT_THE_PLAN, name, effects)
+
+    def remove_old_instances(self, old: Mapping[str, str]) -> None:
+        """The run's removal, before any stage, of each instance of ``old``
+        (``start.Start.old_instances``: each instance a stage of the plan keeps from when it was
+        mapped, with that stage; none where the run commits nothing), each by ``_removal``."""
+        for instance, stage in old.items():
+            self._removal(
+                self.stages[stage], instance, expansion.no_longer_mapped(stage), stage, None
+            )
+
+    def _removal(
+        self,
+        info: RegistryStageInfo,
+        instance: str,
+        why: str,
+        owner: str,
+        effects: StageEffects | None,
+    ) -> None:
+        """The run's removal of ``instance``, an instance of ``info``'s stage no plan holds, as
+        the shared decision gives it (``expansion.orphan_removal``: each lock foreseen, each
+        ``*.pvt`` read as the run's downloads so far leave the cache), its deletes foreseen as
+        the run makes them (``_foresee_removal``), writing nothing; where the run removes it, it
+        joins ``WalkResult.removed``, with ``owner``, its mapped stage or stage."""
+        files_dir = self.store.cache_dir
+        assert files_dir is not None, "a walk that removes an instance has a cache"
+        removal = expansion.orphan_removal(
+            info,
+            instance,
+            why,
+            hold=expansion.foreseen_hold,
+            apply=functools.partial(self._foresee_removal, instance, effects),
+            project_root=self.project_root,
+            cache_dir=files_dir,
+            default_state_dir=self.default_state_dir,
+            published=self.foresight.published,
+        )
+        if removal is not None:
+            self.result.removed[instance] = owner
+
+    def _foresee_removal(
+        self, instance: str, effects: StageEffects | None, removal: expansion.OrphanRemoval
+    ) -> None:
+        """The run's deletes of ``removal`` of ``instance``, as reads tell
+        (``WorkspaceStore.remove_outputs_problem``): each entry it deletes before any failure
+        joins the walk's removed paths (``settle.Foresight.removed``), each write bit it sets the
+        walk's (``cache.ForeseenRestores.writable``), both kept, as the run keeps them, whatever
+        it meets next, and both join ``effects``, a mapped stage's, where given. Its first problem
+        is raised, so the shared decision keeps the instance with the run's warning."""
+        writable_before = set(self.foresight.restores.writable)
+        removed = list[pathlib.Path]()
+        try:
+            problem = self.store.remove_outputs_problem(
+                instance,
+                removal.paths,
+                removal.claims,
+                foreseen=self.foresight.restores,
+                removed=removed,
+            )
+        finally:
+            self.foresight.removed.update(removed)
+            if effects is not None:
+                effects.removed.update(removed)
+                effects.writable.update(self.foresight.restores.writable - writable_before)
+        if problem is not None:
+            raise problem
+
     def _decide(
         self,
         step: decision_inputs.Step,
@@ -760,6 +893,7 @@ class _Walk:
         if self.refusal is not None:
             raise self.refusal
         if not waits_on:
+            writable_before = set(self.foresight.restores.writable)
             decision, decided, result = settle.foresee_stage(
                 step,
                 functools.partial(self._prepare_kept, info),
@@ -773,6 +907,9 @@ class _Walk:
                 foresight=self.foresight,
                 no_commit=self.no_commit,
             )
+            made_writable = self.foresight.restores.writable - writable_before
+            if made_writable:
+                self.effects_of(step.name).writable.update(made_writable)
             self._record(step.name, decision, decided)
             # The step succeeded: the run's coordinator applies its result's writes
             if self.rows is not None and result is not None:
@@ -806,10 +943,19 @@ class _Walk:
             unreadable_listings=opened.unreadable,
             tracked=self.tracked,
             remote=None if self.rows is None else self.rows.row,
+            removed=self.foresight.removed,
             published=self.foresight.published,
         )
         self._record(step.name, decided.decision, decided)
         return decided.decision.explanation
+
+    def effects_of(self, stage_name: str) -> StageEffects:
+        """Stage ``stage_name``'s modeled effects (``WalkResult.effects``), recorded from now on."""
+        effects = self.result.effects.get(stage_name)
+        if effects is None:
+            effects = StageEffects([], {}, [], set[pathlib.Path](), set[pathlib.Path]())
+            self.result.effects[stage_name] = effects
+        return effects
 
     def _prepare(self, info: RegistryStageInfo) -> decision_inputs.Prepared:
         """The stage ``info`` registers, prepared as the run prepares it, holding
@@ -873,6 +1019,9 @@ class _WalkInputs(NamedTuple):
     # (``start.Start.links_refused``, empty where the plan refuses); None, the stage-only walk,
     # which no start plans, reads them itself (``naming.register_refuses_links``)
     links_refused: Mapping[str, str] | None
+    # Each instance a stage of the plan keeps from when it was mapped, with that stage, which the
+    # run removes before any stage (``start.Start.old_instances``); none for the stage-only walk
+    old_instances: Mapping[str, str]
 
 
 def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
@@ -942,8 +1091,9 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
                 [],
                 dict(known.errors),
                 set(known.unprepared),
-                dict(known.downloads),
+                dict(known.effects),
                 remote_reads,
+                dict(known.removed),
             )
         )
         read_listings: explain.ReadListings = {}
@@ -995,7 +1145,7 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
                 store.cache_dir,
                 jobs=jobs,
                 listings=result.listings,
-                downloads=result.downloads,
+                effects=result.effects,
                 published=published,
                 foresee=foresee_downloads,
             ),
@@ -1012,6 +1162,7 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
                     set(inputs.writable),
                     default_state_dir,
                 ),
+                set[pathlib.Path](),
             ),
             result=result,
             not_current=set[str](),
@@ -1021,9 +1172,10 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
             targets=targets,
             pull_current=pull_current,
             fingerprinting=fingerprinting,
-            carried={} if known is None else dict(known.downloads),
+            carried={} if known is None else dict(known.effects),
         )
         try:
+            walk.remove_old_instances(inputs.old_instances)
             for name in order:
                 walk.decide(name)
         finally:
@@ -1069,7 +1221,10 @@ def walk_plan(  # noqa: PLR0913 - the plan beside the run's options
     (``decision_inputs.decided_result``: its lock where it skips, the row's lock where a row
     restores it). Each mapped stage expands where the walk reaches it (``_Walk.expand``), its
     instances joining ``plan.graph`` as the run's graph, and its instances are decided where it
-    stands.
+    stands. The run's removals of instances no plan holds, the plan's old instances before any
+    stage (``start.Start.old_instances``) and each expansion's after it, are taken as the run
+    makes them, writing nothing (``expansion.orphan_removal``), and each stage after them reads
+    its dependencies without the paths they delete (``settle.Foresight.removed``).
 
     One readonly database serves each state directory, opened by the first stage that reads it.
     A stage whose lock cannot be read, whose state directory cannot be made, or whose fingerprint
@@ -1112,6 +1267,7 @@ def walk_plan(  # noqa: PLR0913 - the plan beside the run's options
                 writable=plan.found.writable,
                 refusal=plan.refusal,
                 links_refused=plan.links_refused,
+                old_instances=plan.old_instances,
             ),
             remote,
             force=force,
@@ -1141,6 +1297,7 @@ def walk_run_cache(  # noqa: PLR0913 - the walk's options
     jobs: int = batch.DEFAULT_CONCURRENCY,
     restorable: Mapping[str, PvtData] | None = None,
     linked: Collection[str] = (),
+    writable: Collection[pathlib.Path] = (),
     writes: bool = True,
 ) -> WalkResult:
     """``walk_plan``'s walk of ``order``, stages only, for the commands that list or move stages
@@ -1150,7 +1307,8 @@ def walk_run_cache(  # noqa: PLR0913 - the walk's options
     ``known``, what an earlier walk of the same command settled (``WalkResult.settled``), keeps
     those decisions. ``restorable`` holds the missing tracked files a restore brings back, which
     count as present (``walk_plan``), of which it links those of ``linked`` as the cache's whole
-    tree. ``writes`` saves the file hashes the walk read.
+    tree, and ``writable`` the directories those restores make writable, which the stages'
+    restores start from. ``writes`` saves the file hashes the walk read.
     """
     _t = metrics.start()
     try:
@@ -1172,9 +1330,10 @@ def walk_run_cache(  # noqa: PLR0913 - the walk's options
                     tracked=None,
                     restorable=restorable,
                     linked=linked,
-                    writable=(),
+                    writable=writable,
                     refusal=None,
                     links_refused=None,
+                    old_instances={},
                 ),
                 remote,
                 force=force,
@@ -1263,6 +1422,7 @@ def expand_current(  # noqa: PLR0913 - the expansion's options and the walk's re
     pullable: bool = False,
     restorable: Mapping[str, PvtData] | None = None,
     linked: Collection[str] = (),
+    writable: Collection[pathlib.Path] = (),
     listing_errors: dict[ArtifactIdentity, OSError] | None = None,
     writes: bool = True,
 ) -> tuple[expansion.Expansion, WalkResult]:
@@ -1284,9 +1444,10 @@ def expand_current(  # noqa: PLR0913 - the expansion's options and the walk's re
     earlier walk of the same command settled
     (``WalkResult.settled``), keeps those decisions: a pull that expands again once it fetched
     the listings the first expansion lacked reads none of those rows again and asks an
-    unreachable remote no more. ``restorable`` and ``linked``, which only checkout passes, are
-    the missing tracked files its restore brings back (``walk_run_cache``'s), and
-    ``listing_errors`` is ``expansion.expand_current``'s; ``writes`` is ``walk_run_cache``'s.
+    unreachable remote no more. ``restorable``, ``linked`` and ``writable``, which only checkout
+    passes, are the missing tracked files its restore brings back and the directories those
+    restores make writable (``walk_run_cache``'s), and ``listing_errors`` is
+    ``expansion.expand_current``'s; ``writes`` is ``walk_run_cache``'s.
     Returns the expansion and the walk."""
     pipeline.reset_expansions()
     templates = pipeline.list_templates()
@@ -1314,6 +1475,7 @@ def expand_current(  # noqa: PLR0913 - the expansion's options and the walk's re
                     jobs=jobs,
                     restorable=restorable,
                     linked=linked,
+                    writable=writable,
                     writes=writes,
                 )
             enriched = [walked.explanations[name] for name in order]
@@ -1567,15 +1729,15 @@ def not_expanded_status(
 def orphaned_instances(
     pipeline: registry.PipelineLike, result: expansion.Expansion, removing: Iterable[str]
 ) -> dict[str, str]:
-    """Each orphaned instance a run removes, of each stage and template of ``removing``
-    (``cli.helpers.removing_stages``), mapped to that stage or template: for a template
-    ``result`` expanded, each instance whose key left its producer's listing (``Expansion``'s
-    ``listed``) but which still keeps a lock, listing or restart proof, or a ``nocommit:``
-    record, that names the template (``expansion.orphaned_instances``), the next run that
-    expands the template removing it with its outputs; for a stage, each instance it keeps from
-    when it was mapped (``expansion.old_instances``), which the next run of the stage removes. A
-    template not expanded has none, since no plan is known for it. The templates' first, in the
-    order the pipeline holds them, each one's sorted, then the stages', sorted."""
+    """Each orphaned instance a run's removal decides on, of each stage and template of
+    ``removing``, mapped to that stage or template: for a template ``result`` expanded, each
+    instance whose key left its producer's listing (``Expansion``'s ``listed``) but which still
+    keeps a lock, listing or restart proof, or a ``nocommit:`` record, that names the template
+    (``expansion.orphaned_instances``); for a stage, each instance it keeps from when it was
+    mapped (``expansion.old_instances``). The run removes those its removal does not refuse,
+    which a walk names (``removed_instances``). A template not expanded has none, since no plan
+    is known for it. The templates' first, in the order the pipeline holds them, each one's
+    sorted, then the stages', sorted."""
     wanted = set(removing)
     default_state_dir = config.locate_state_dir()
     cache_dir = config.locate_cache_dir() / "files"
@@ -1600,6 +1762,19 @@ def orphaned_instances(
             cache_dir=cache_dir,
         )
     )
+    return found
+
+
+def removed_instances(pipeline: registry.PipelineLike, walked: WalkResult) -> dict[str, str]:
+    """Each instance no plan holds that the run ``walked`` models removes
+    (``WalkResult.removed``), mapped to its mapped stage or stage, as every report of a removal
+    names it (``pivot status``' orphan rows, the dry run's ``would_remove``): the templates'
+    first, in the order the pipeline holds them, each one's sorted, then the stages', sorted."""
+    templates = pipeline.list_templates()
+    found = dict[str, str]()
+    for template in templates:
+        found.update(sorted((i, o) for i, o in walked.removed.items() if o == template))
+    found.update(sorted((i, o) for i, o in walked.removed.items() if o not in templates))
     return found
 
 

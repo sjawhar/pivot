@@ -175,6 +175,25 @@ class Reading[T](Protocol):
         ...
 
 
+class BytesReading:
+    """The read into memory (``Reading``) of one object's whole bytes, as the run's download of
+    it keeps them; ``result`` hands them over and holds them no more."""
+
+    def __init__(self) -> None:
+        self._data: bytearray = bytearray()
+
+    def start(self) -> None:
+        self._data = bytearray()
+
+    def received(self, chunk: bytes) -> None:
+        self._data += chunk
+
+    def result(self) -> bytes:
+        data = bytes(self._data)
+        self._data = bytearray()
+        return data
+
+
 async def stream_to_reading[T](
     read_chunk: Callable[[], Awaitable[bytes]], reading: Reading[T]
 ) -> str:

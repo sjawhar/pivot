@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import functools
 import json
+import os
 import shutil
 from typing import TYPE_CHECKING, Literal
 
@@ -9,7 +10,7 @@ import pytest
 import xxhash
 import yaml
 
-from pivot import types
+from pivot import exceptions, types
 from pivot.storage import cache, listing, ownership, state
 from tests import helpers
 from tests import test_status_run_cache_walk as walk
@@ -17,6 +18,7 @@ from tests.cli import test_shared_run_cache as shared
 
 if TYPE_CHECKING:
     import pathlib
+    from collections.abc import Callable
 
     import click.testing
 
@@ -508,3 +510,72 @@ def test_a_swap_reads_a_linked_sidecar_in_its_stages_view(tmp_path: pathlib.Path
 
     assert foreseen is None
     assert ran is None
+
+
+# A restore's check of ``target`` at the entry it removes: its refusal, or None.
+type _Check = Callable[
+    [pathlib.Path, ownership.ForcedRestore, pathlib.Path], exceptions.OutputOwnershipError | None
+]
+
+
+def _helper_initial_check(
+    root: pathlib.Path, target: ownership.ForcedRestore, entry: pathlib.Path
+) -> exceptions.OutputOwnershipError | None:
+    """The check a restore makes of ``target`` before it writes anything
+    (``ownership.forced_restore_refusal``), which reads the entry at its path."""
+    del entry
+    return ownership.forced_restore_refusal(root, [target])
+
+
+def _helper_swap_check(
+    root: pathlib.Path, target: ownership.ForcedRestore, entry: pathlib.Path
+) -> exceptions.OutputOwnershipError | None:
+    """The check of the entry at ``entry`` that the swap of ``target`` removes
+    (``ownership.swap_refusal``)."""
+    return ownership.swap_refusal(root, target, entry)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file whatever its mode")
+@pytest.mark.parametrize(
+    "check",
+    [
+        pytest.param(_helper_initial_check, id="initial"),
+        pytest.param(_helper_swap_check, id="swap"),
+    ],
+)
+@pytest.mark.usefixtures("set_project_root")
+def test_a_restore_where_no_pvt_stands_reads_no_claims(
+    tmp_path: pathlib.Path, check: _Check
+) -> None:
+    """Stage p/s's ``nocommit:`` record lists a ``.pvt`` under its output b that this user cannot
+    read, so reading p/s's claims raises (``ownership.read_stage_claims``, the reader `pivot
+    checkout` and a revision restore give). A restore of its output a, where no ``*.pvt`` stands,
+    never reads those claims (``ForcedRestore.claims``), so its checks pass, as on main."""
+    state_dir = tmp_path / ".pivot"
+    state_dir.mkdir(exist_ok=True)
+    member = tmp_path / "b" / "x.pvt"
+    member.parent.mkdir()
+    member.write_text("path: x\n")
+    with state.StateDB(state_dir) as state_db:
+        state_db.add_no_commit_pvt_members("p/s", {"b/x.pvt": "0123456789abcdef"})
+    member.chmod(0)
+    output = tmp_path / "a"
+    output.mkdir()
+    (output / "value.txt").write_text("v\n")
+    claims = functools.cache(
+        functools.partial(
+            ownership.read_stage_claims,
+            tmp_path,
+            "p/s",
+            state_dir,
+            {},
+            cache_dir=state_dir / "cache" / "files",
+        )
+    )
+    target = ownership.ForcedRestore(
+        replacement=ownership.stage_output(output, "p/s"), restored=None, claims=claims
+    )
+    with pytest.raises(PermissionError):
+        claims()
+
+    assert check(tmp_path, target, output) is None

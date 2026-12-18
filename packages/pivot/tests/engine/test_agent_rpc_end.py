@@ -609,6 +609,7 @@ class _HeldMethod:
         stage: str,
         _template: object,
         _remote: object,
+        _targets: object,
     ) -> types.StageExplanation:
         self.hold()
         return types.StageExplanation(

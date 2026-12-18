@@ -141,7 +141,8 @@ class ForcedRestore(TypedDict):
     path holds a ``*.pvt``; an error reading it leaves the listing to the cache."""
     claims: Callable[[], StageClaims] | None
     """For a stage output restored to its own path: reads the stage's claims, called only when
-    the path holds a ``*.pvt``."""
+    the path holds a ``*.pvt``, or when a sidecar that may claim it is a symlink that does not
+    read as one, which the claims' view of the cache then reads (``_read_sidecar``)."""
     written: NotRequired[StageMembers]
     """The ``*.pvt`` members a stage is about to write there."""
     metadata_checked: NotRequired[tuple[pathlib.Path, pathlib.Path]]
@@ -182,9 +183,10 @@ def _cached_listing(
     output_hash: types.DirHash, cache_dir: pathlib.Path | None, published: cache.Published
 ) -> listing.DirListing | None:
     """The listing the cache holds for a directory hash (``cache_dir``, else the configured
-    cache) as the run's downloads leave it (``listing.read`` with ``published``), or None when it
-    holds no usable copy: the directory's members are then unknown, so no ``*.pvt`` in it counts
-    as the stage's and each is refused as the user's."""
+    cache, read as it stands: no download precedes a read with no cache directory) as the run's
+    downloads leave it (``listing.read`` with ``published``), or None when it holds no usable
+    copy: the directory's members are then unknown, so no ``*.pvt`` in it counts as the stage's
+    and each is refused as the user's."""
     try:
         files_dir = cache_dir if cache_dir is not None else config.locate_cache_dir() / "files"
         return listing.read(None, output_hash, files_dir, published=published)
@@ -207,8 +209,9 @@ def member_hashes(
     """The ``*.pvt`` files ``output_hash`` puts in ``output_path``, each with its content hash.
 
     Only a directory hash lists files, whatever the output's tag is. Its files are in its
-    listing: ``members`` when the caller has read it, else the cache's copy (``cache_dir``) as
-    the run's downloads leave it (``published``)."""
+    listing: ``members`` when the caller has read it, else the cache's copy (``cache_dir``; None
+    for the configured cache, read as it stands) as the run's downloads leave it
+    (``published``)."""
     if output_hash is None or not types.is_dir_hash(output_hash):
         return {}
     if members is None:
@@ -281,7 +284,7 @@ def stage_members(
     root = normalized(output_path)
     locked = claims["locked"].get(root) if claims is not None else None
     cache_dir = claims["cache_dir"] if claims is not None else None
-    published = claims["published"] if claims is not None else cache.Published(None)
+    published = claims["published"] if claims is not None else cache.Published(cache_dir)
     locked_members = (
         claims["locked_members"](root)
         if claims is not None and locked is not None and "locked_members" in claims
@@ -351,14 +354,21 @@ def record_restored(
     output_path: pathlib.Path,
     restored: types.HashInfo,
     members: listing.DirListing | None = None,
+    *,
+    cache_dir: pathlib.Path | None,
 ) -> None:
     """Record the ``*.pvt`` files restoring ``restored`` writes in ``output_path`` as the stage's,
     before the restore writes them, unless the stage's lock records that hash for the output
     (the lock already lists them). ``members`` is a restored directory's listing when the caller
-    has read it, else the cache's as it stands: a restore is the run's own, which no download
-    precedes here. Reads the claims only when there is a file to record."""
+    has read it, else the listing in the cache at ``cache_dir`` (the object root) as it stands:
+    a restore is the run's own, which no download precedes here. Reads the claims only when
+    there is a file to record."""
     members_written = member_hashes(
-        output_path, restored, members=members, published=cache.Published(None)
+        output_path,
+        restored,
+        members=members,
+        cache_dir=cache_dir,
+        published=cache.Published(cache_dir),
     )
     if not members_written:
         return
@@ -530,11 +540,15 @@ def _lstat_mode(path: str | pathlib.Path) -> int | None:
 
 
 def is_stage_member(
-    pvt_path: pathlib.Path, data: track.PvtData | None, members: StageMembers, located: pathlib.Path
+    pvt_path: pathlib.Path,
+    data: track.PvtData | None,
+    members: StageMembers,
+    located: pathlib.Path,
+    cache_dir: pathlib.Path,
 ) -> bool:
     """Whether the ``*.pvt`` at ``pvt_path``, whose bytes are at ``located``, is a member, read in
-    the cache as it stands (``_is_member``)."""
-    return _is_member(pvt_path, data, members, located, cache.Published(None))
+    the cache at ``cache_dir`` (the object root) as it stands (``_is_member``)."""
+    return _is_member(pvt_path, data, members, located, lambda: cache.Published(cache_dir))
 
 
 def _is_member(
@@ -542,25 +556,26 @@ def _is_member(
     data: track.PvtData | None,
     members: StageMembers,
     located: pathlib.Path,
-    published: cache.Published,
+    view: Callable[[], cache.Published],
 ) -> bool:
     """Whether the ``*.pvt`` at ``pvt_path``, whose bytes are at ``located`` and parse to
     ``data``, is a member: listed, and either unparsed or holding a recorded content as the
-    run's downloads leave it (``_current_hash``)."""
+    run's downloads leave it (``_current_hash`` in the cache ``view`` gives, asked only here)."""
     if pvt_path not in members:
         return False
-    return data is None or _current_hash(located, published) in members[pvt_path]
+    return data is None or _current_hash(located, view()) in members[pvt_path]
 
 
-def _read_sidecar(path: pathlib.Path, published: cache.Published) -> track.PvtData | None:
+def _read_sidecar(path: pathlib.Path, view: Callable[[], cache.Published]) -> track.PvtData | None:
     """The ``.pvt`` at ``path`` as the run reads it once its downloads ran
     (``track.read_pvt_file``): a symlink to an object a download publishes, which the cache
-    lacks now, reads that object's bytes (``cache.Published.linked_bytes``,
-    ``track.read_pvt_bytes``); None where those bytes are not read either."""
+    lacks now, reads that object's bytes (``cache.Published.linked_bytes`` of the cache ``view``
+    gives, asked only for a symlink the plain read could not read; ``track.read_pvt_bytes``);
+    None where those bytes are not read either."""
     data = track.read_pvt_file(path)
-    if data is not None:
+    if data is not None or not path.is_symlink():
         return data
-    linked = published.linked_bytes(path)
+    linked = view().linked_bytes(path)
     return None if linked is None else track.read_pvt_bytes(linked, path)
 
 
@@ -570,11 +585,12 @@ def _find_sidecars(
     output_path: pathlib.Path,
     found: dict[pathlib.Path, OutputOverlap],
     checked: set[str],
-    published: cache.Published,
+    view: Callable[[], cache.Published],
 ) -> None:
     """Add to ``found`` each sidecar that claims ``output_path`` or a directory above it, up to
-    the project root ``root``, read as the run's downloads leave it (``_read_sidecar``); a
-    tracked path's own restore looks at none. ``checked`` holds the paths already looked at."""
+    the project root ``root``, read as the run's downloads leave it in the cache ``view`` gives
+    (``_read_sidecar``); a tracked path's own restore looks at none. ``checked`` holds the paths
+    already looked at."""
     root_prefix = os.path.join(root, "")
     # Normalized absolute strings: is_relative_to is a prefix test, parent is dirname
     current = str(output_path) if replacement["kind"] is not ReplacementKind.TRACKED else root
@@ -585,7 +601,7 @@ def _find_sidecars(
             current_path = pathlib.Path(current)
             pvt_path = track.get_pvt_path(current_path)
             if pvt_path.is_file() or pvt_path.is_symlink():
-                data = _read_sidecar(pvt_path, published)
+                data = _read_sidecar(pvt_path, view)
                 if data is None or pvt_path.parent / data["path"] == current_path:
                     found[pvt_path] = SidecarOverlap(
                         tracked_path=None if data is None else current_path,
@@ -600,12 +616,12 @@ def _find_in_tree(
     replacement: Replacement,
     members_of: Callable[[pathlib.Path], StageMembers] | None,
     found: dict[pathlib.Path, OutputOverlap],
-    published: cache.Published,
+    view: Callable[[], cache.Published],
     moved_to: pathlib.Path | None = None,
 ) -> None:
     """Add to ``found`` each ``*.pvt`` under ``output_path`` that is not one of its members, read
-    as the run's downloads leave it (``_read_sidecar``, ``_is_member``), and each directory there
-    Pivot cannot read.
+    as the run's downloads leave it in the cache ``view`` gives (``_read_sidecar``,
+    ``_is_member``), and each directory there Pivot cannot read.
 
     ``moved_to`` is where the entry at ``output_path`` is now, when a restore has renamed it
     aside to swap the restored one in: the walk reads it there, and still names each file at its
@@ -626,10 +642,10 @@ def _find_in_tree(
                 continue
             located = pathlib.Path(dirpath) / name
             pvt_path = located if moved_to is None else output_path / located.relative_to(moved_to)
-            data = _read_sidecar(located, published)
+            data = _read_sidecar(located, view)
             if members is None:
                 members = members_of(output_path) if members_of is not None else {}
-            if _is_member(pvt_path, data, members, located, published):
+            if _is_member(pvt_path, data, members, located, view):
                 continue
             found[pvt_path] = SidecarOverlap(
                 tracked_path=None if data is None else pvt_path.parent / data["path"],
@@ -679,8 +695,8 @@ def find_output_overlaps(
     checked = set[str]()
     for replacement in replacements:
         output_path = normalized(replacement["path"])
-        _find_sidecars(root, replacement, output_path, found, checked, published)
-        _find_in_tree(output_path, replacement, members_of, found, published)
+        _find_sidecars(root, replacement, output_path, found, checked, lambda: published)
+        _find_in_tree(output_path, replacement, members_of, found, lambda: published)
     return sorted(found.values(), key=overlap_path)
 
 
@@ -815,14 +831,15 @@ def _restore_members(
         case ReplacementKind.TRACKED:
             # A tracked path's own content: what the restore writes and what its sidecar lists now
             current = track.read_pvt_file(track.get_pvt_path(output_path))
+            view = _restore_view(target)
             return _hash_members(
                 output_path,
                 (
                     (target["restored"], _restored_listing(target)),
                     (track.pvt_to_hash_info(current) if current is not None else None, None),
                 ),
-                None,
-                cache.Published(None),
+                view.cache_dir,
+                view,
             )
         case ReplacementKind.DESTINATION:
             return {}
@@ -830,20 +847,22 @@ def _restore_members(
 
 def _restore_view(target: ForcedRestore) -> cache.Published:
     """The cache a restore of ``target`` reads its ``.pvt`` files in: a stage output's as its
-    claims read it (``StageClaims.published``, the decision's in a prediction); the cache as it
-    stands for a tracked path's or a destination's restore, which no download precedes, and for
-    a stage output given no claims: a decision gives its stage's claims to every restore."""
+    claims read it (``StageClaims.published``, the decision's in a prediction). Any other, a
+    tracked path's or a destination's restore, which no download precedes, or a stage output
+    given no claims (a decision gives its stage's claims to every restore), reads the configured
+    cache as it stands, as ``member_hashes`` reads it with no cache directory."""
     claims = target["claims"]
-    if target["replacement"]["kind"] is not ReplacementKind.STAGE_OUTPUT or claims is None:
-        return cache.Published(None)
-    return claims()["published"]
+    if target["replacement"]["kind"] is ReplacementKind.STAGE_OUTPUT and claims is not None:
+        return claims()["published"]
+    return cache.Published(None)
 
 
 def _restore_overlaps(
     project_root: pathlib.Path, target: ForcedRestore, entry: pathlib.Path
 ) -> list[OutputOverlap]:
     """Find user-owned files the restore of ``target`` removes from ``entry``, each ``.pvt``
-    read in the cache as ``_restore_view`` says.
+    read in the cache as ``_restore_view`` says, which reads the stage's claims only where a
+    ``*.pvt`` is found (``ForcedRestore.claims``).
 
     ``entry`` is either the target path before its replacement or the old directory renamed aside
     for its swap. In the latter case, ``moved_to`` makes each reported path read as where it was
@@ -855,17 +874,15 @@ def _restore_overlaps(
     output_path = normalized(replacement["path"])
     location = normalized(entry)
     moved_to = None if location == output_path else location
-    published = _restore_view(target)
+    view = functools.cache(functools.partial(_restore_view, target))
     found = dict[pathlib.Path, OutputOverlap]()
-    _find_sidecars(
-        str(normalized(project_root)), replacement, output_path, found, set[str](), published
-    )
+    _find_sidecars(str(normalized(project_root)), replacement, output_path, found, set[str](), view)
     _find_in_tree(
         output_path,
         replacement,
         functools.partial(_restore_members, target, moved_to=moved_to),
         found,
-        published,
+        view,
         moved_to,
     )
     return sorted(found.values(), key=overlap_path)

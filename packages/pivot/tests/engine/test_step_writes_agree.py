@@ -71,7 +71,7 @@ from pivot.engine import start
 from pivot.executor import commit, settle
 from pivot.remote import protocol
 from pivot.remote import sync as transfer
-from pivot.storage import cache, lock
+from pivot.storage import cache, lock, naming
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import DeferredWrites, OnError, StageStatus
@@ -279,7 +279,8 @@ class _StepRecorder(start_faults._Recorder):
     reads (``step_checked``), each path it reads or writes (``step_touched``) and each path it
     writes (``step_writes``); the error each stage's step failed with (``failures``), each error
     that left a write region (``region_errors``), and each error the start's state-database step
-    refused with (``database_refusals``)."""
+    and its registration in the cache refused with (``database_refusals``,
+    ``registration_refusals``)."""
 
     stepping: bool = False
     step_reads: set[str] = dataclasses.field(default_factory=set[str])
@@ -289,6 +290,9 @@ class _StepRecorder(start_faults._Recorder):
     failures: dict[str, BaseException] = dataclasses.field(default_factory=dict[str, BaseException])
     region_errors: list[BaseException] = dataclasses.field(default_factory=list[BaseException])
     database_refusals: list[BaseException] = dataclasses.field(default_factory=list[BaseException])
+    registration_refusals: list[BaseException] = dataclasses.field(
+        default_factory=list[BaseException]
+    )
 
     @override
     def region(self, function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -380,14 +384,15 @@ def _helper_failed(
     return failed(stage_name, error, after)
 
 
-def _helper_database_step(
-    recorder: _StepRecorder, step: Callable[..., None], *args: Any, **kwargs: Any
-) -> None:
-    """``state.open_state_database``, keeping each error it refuses with."""
+def _helper_refusing_step(
+    refusals: list[BaseException], step: Callable[..., Any], *args: Any, **kwargs: Any
+) -> Any:
+    """A start step (``state.open_state_database``, ``naming.register_use``), keeping in
+    ``refusals`` each error it refuses with."""
     try:
-        step(*args, **kwargs)
+        return step(*args, **kwargs)
     except BaseException as error:
-        recorder.database_refusals.append(error)
+        refusals.append(error)
         raise
 
 
@@ -395,7 +400,7 @@ def _helper_database_step(
 def _helper_recording(recorder: _StepRecorder) -> Generator[None]:
     """``start_faults._recording``, with ``_REGIONS`` and ``_METHOD_REGIONS`` regions of
     ``recorder``, each failed step's error kept (``_helper_failed``) and each refusal of the
-    start's state-database step (``_helper_database_step``)."""
+    start's state-database step and of its registration in the cache (``_helper_refusing_step``)."""
     with start_faults._recording(recorder), pytest.MonkeyPatch.context() as patch:
         for module, name in _REGIONS:
             patch.setattr(module, name, functools.partial(recorder.region, getattr(module, name)))
@@ -409,7 +414,16 @@ def _helper_recording(recorder: _StepRecorder) -> Generator[None]:
         patch.setattr(
             state_mod,
             "open_state_database",
-            functools.partial(_helper_database_step, recorder, state_mod.open_state_database),
+            functools.partial(
+                _helper_refusing_step, recorder.database_refusals, state_mod.open_state_database
+            ),
+        )
+        patch.setattr(
+            naming,
+            "register_use",
+            functools.partial(
+                _helper_refusing_step, recorder.registration_refusals, naming.register_use
+            ),
         )
         yield
 
@@ -707,8 +721,8 @@ def _helper_dry_mode(
 ) -> _Ended:
     """``pivot repro --dry-run`` of the pipeline ``pipeline_at`` gives at ``root``: the start
     without writes, the walk of its plan, which writes nothing (``status.walk_plan``), reading
-    the rows of the remote the run reads, and the check of the orphans the run would remove
-    (``status.orphaned_instances``, as ``cli.status.explained`` asks it)."""
+    the rows of the remote the run reads, and the removals of the instances no plan holds that the
+    run makes (``status.removed_instances``, as ``cli.status.explained`` asks it)."""
     pipeline = pipeline_at(root)
     remote = cli_helpers.remote_run_cache_ref(None)
     with state_dir_mod.entry_invocation(pipeline.resolved_state_dirs):
@@ -718,7 +732,7 @@ def _helper_dry_mode(
         try:
             walked = status_mod.walk_plan(pipeline, started, remote, force=False, writes=False)
             stages = _helper_walked(walked, recorder)
-            status_mod.orphaned_instances(pipeline, walked.mapped, started.execution_order)
+            status_mod.removed_instances(pipeline, walked)
         except Exception as raised:  # noqa: BLE001 - an error that ends it is compared whole
             return _Ended(outcome, {}, _helper_error(raised, recorder))
     return _Ended(outcome, stages, None)
@@ -1324,13 +1338,15 @@ def test_status_starts_silently_as_the_run_starts_under_each_read_fault(
         start_faults._helper_discard(tmp_path / "run", tmp_path / "status")
         error = run.ended.error
         if error is not None and any(
-            error is refusal for refusal in run.recorder.database_refusals
+            error is refusal
+            for refusal in (*run.recorder.database_refusals, *run.recorder.registration_refusals)
         ):
             # Status and stage_decisions take none of the start's refusals, and its
-            # state-database step's is one (an existing database this user cannot write or
-            # read): there they name each stage as `decide` does. A state directory or database
-            # that cannot be made fails at the state-directory check every surface makes first,
-            # which stays compared
+            # state-database step's (an existing database this user cannot write or read) and
+            # its registration in the cache (a cache this user cannot register in) are two:
+            # there they name each stage as `decide` does. A state directory or database that
+            # cannot be made fails at the state-directory check every surface makes first, which
+            # stays compared
             continue
         if run.ended.start.kind != "started":
             refused.append((name, relative))

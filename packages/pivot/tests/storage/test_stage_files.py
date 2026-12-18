@@ -440,7 +440,7 @@ def test_a_replace_in_a_directory_this_user_cannot_make_writable_meets_eacces(
     """An output file that differs from its record, in a directory another user owns and this
     user cannot write: the run's checkout would make such a directory writable only where the
     owner's write bit is clear and this user owns it (``cache._checkout_from_cache``), so the
-    restore's check before it writes (``cache.restore_problem``, ``_chmod_makes_writable``)
+    restore's check before it writes (``cache.restore_problem``, ``removal.chmod_makes_writable``)
     refuses with EACCES naming the output's directory, and a foreseen restore meets it alike and
     keeps no directory it makes writable. The checkout's own chmod is never reached."""
     (tmp_path / ".pivot" / "cache" / "files").mkdir(parents=True)

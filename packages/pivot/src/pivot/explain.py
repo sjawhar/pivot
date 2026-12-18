@@ -335,29 +335,68 @@ class RestoredTracked(NamedTuple):
         )
 
 
+class RemovedPaths(NamedTuple):
+    """The workspace paths the run's removals of instances no plan holds delete before a stage
+    reads its dependencies, as a prediction, which removes nothing, reads its dependencies
+    through them (``dependency_hashes``)."""
+
+    at: pygtrie.Trie[pathlib.Path]
+    """Each such path, keyed by the parts of both its forms: as given, and where its entry stands,
+    its directory resolved, then its name, since a removal deletes the entry, not what a symlink
+    there points to."""
+    entries: pygtrie.Trie[pathlib.Path]
+    """Each such path, keyed by the parts of where its entry stands alone: the hash of a directory
+    follows no symlink below it (``cache.walk_artifact_members``), so it lists a removed entry
+    whose real location lies inside its own."""
+
+    @classmethod
+    def of(cls, removed: Iterable[pathlib.Path]) -> RemovedPaths:
+        """The absolute paths ``removed``."""
+        located = [(path, path_forms.resolved(path.parent) / path.name) for path in removed]
+        return cls(
+            path_forms.parts_trie(
+                (form, path) for path, entry in located for form in (path, entry)
+            ),
+            path_forms.parts_trie((entry, path) for path, entry in located),
+        )
+
+    def deletes(self, dependency: pathlib.Path) -> bool:
+        """Whether the removals delete ``dependency`` (absolute normalized): it is or lies inside
+        a removed path, by its path, by where its entry stands, or by what it resolves to, as a
+        symlink to a removed file then reads nothing."""
+        return (
+            path_forms.enclosing(
+                self.at,
+                dependency,
+                path_forms.resolved(dependency.parent) / dependency.name,
+                path_forms.resolved(dependency),
+            )
+            is not None
+        )
+
+
 def _keeps_every_member(relpath: str, is_dir: bool) -> bool:
     """The ``ignore.MemberFilter`` that leaves out no member."""
     del relpath, is_dir
     return False
 
 
-def _restored_directory_hash(
+def _restored_members(
     ref: types.ArtifactRef,
     store: store_mod.WorkspaceStore,
-    hashed: listing.HashedDirectory,
+    members: listing.DirListing,
     restored: RestoredTracked,
     published: cache.Published,
-) -> HashInfo | None:
-    """The hash ``store.hash_artifact`` gives directory dependency ``ref``, which it hashed from
-    the disk as ``hashed``, once the restore writes each path of ``restored`` that the
-    directory holds: a file at its ``.pvt``'s hash, size and executable bit, a directory with
-    its listing's files and empty directories (``track.tracked_members`` with ``published``).
-    None for a directory that holds none."""
+) -> listing.DirListing | None:
+    """The listing of directory dependency ``ref``, which lists ``members``, once the restore
+    writes each path of ``restored`` that the directory holds: a file at its ``.pvt``'s hash,
+    size and executable bit, a directory with its listing's files and empty directories
+    (``track.tracked_members`` with ``published``). None for a directory that holds none."""
     root = path_forms.resolved(store.checkout(ref)).parts
     if not restored.written.has_subtrie(root):
         return None
-    files = list(hashed["listing"]["files"])
-    empty_dirs = list(hashed["listing"]["empty_dirs"])
+    files = list(members["files"])
+    empty_dirs = list(members["empty_dirs"])
     for parts in restored.written.keys(prefix=root):
         relpath = "/".join(parts[len(root) :])
         path = restored.written[parts]
@@ -374,7 +413,7 @@ def _restored_directory_hash(
                 )
             )
             continue
-        members = track.tracked_members(
+        tracked = track.tracked_members(
             pathlib.Path(path), pvt_data, store.cache_dir, published=published
         )
         files.extend(
@@ -384,14 +423,38 @@ def _restored_directory_hash(
                 size=entry["size"],
                 isexec=entry["isexec"],
             )
-            for entry in members["files"]
+            for entry in tracked["files"]
         )
         # The directory itself, and its empty directories: the listing below names the
         # deepest empty ones (``cache.filter_listing``)
-        empty_dirs += [relpath, *(f"{relpath}/{empty}" for empty in members["empty_dirs"])]
-    merged = listing.DirListing(files=files, empty_dirs=empty_dirs)
-    whole = cache.filter_listing(merged, _keeps_every_member)["record"]
-    return store.recorded_input_hash(ref, whole, lambda: merged)
+        empty_dirs += [relpath, *(f"{relpath}/{empty}" for empty in tracked["empty_dirs"])]
+    return listing.DirListing(files=files, empty_dirs=empty_dirs)
+
+
+def _removed_members(
+    ref: types.ArtifactRef,
+    store: store_mod.WorkspaceStore,
+    members: listing.DirListing,
+    removed: RemovedPaths,
+) -> listing.DirListing | None:
+    """The listing of directory dependency ``ref``, which lists ``members``, once the removals
+    delete each entry of ``removed`` that the directory holds: the entry and every member below
+    it leave the listing, and a directory that held nothing else stays, empty. None for a
+    directory that holds none."""
+    root = path_forms.resolved(store.checkout(ref)).parts
+    if not removed.entries.has_subtrie(root):
+        return None
+    gone = {"/".join(parts[len(root) :]) for parts in removed.entries.keys(prefix=root)}
+    return cache.filter_listing(members, lambda relpath, _is_dir: relpath in gone)["listing"]
+
+
+def _listed_input_hash(
+    ref: types.ArtifactRef, store: store_mod.WorkspaceStore, members: listing.DirListing
+) -> HashInfo:
+    """The hash ``store.hash_artifact`` gives directory dependency ``ref`` holding the tree
+    ``members`` lists: what ``.pivotignore`` leaves of it (``store.recorded_input_hash``)."""
+    whole = cache.filter_listing(members, _keeps_every_member)["record"]
+    return store.recorded_input_hash(ref, whole, lambda: members)
 
 
 class DependencyHashes(NamedTuple):
@@ -416,6 +479,7 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
     tracked_files: dict[str, track.PvtData] | None,
     tracked_trie: pygtrie.Trie[str] | None,
     restored: RestoredTracked | None,
+    removed: Collection[pathlib.Path],
     file_hash_entries: list[FileHashEntry] | None,
     hashed_dirs: dict[str, listing.HashedDirectory] | None,
     published: cache.Published,
@@ -427,10 +491,14 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
     missing on disk, the ``.pvt`` hash of the tracked file of ``tracked_files`` that tracks it,
     else, with ``allow_missing``, the hash ``recorded`` (the stage's lock, None for none) holds.
     With ``restored``, the paths a ``--checkout-missing`` restore brings back, a directory on
-    disk that holds one takes the hash it has once they are restored
-    (``_restored_directory_hash``); ``tracked_files`` then holds them too, so a dependency that
-    is one of them or lies inside one takes its ``.pvt``'s hash, whatever stands in its place
-    on disk (``RestoredTracked.at``).
+    disk that holds one takes the hash it has once they are restored (``_restored_members``);
+    ``tracked_files`` then holds them too, so a dependency that is one of them or lies inside one
+    takes its ``.pvt``'s hash, whatever stands in its place on disk (``RestoredTracked.at``).
+    ``removed`` holds the paths the run's removals of instances no plan holds delete before the
+    stage settles (a prediction's; the run's is empty, as it reads the disk they left): a
+    dependency that is one of them, or lies inside one, is missing (``RemovedPaths.deletes``),
+    and a directory on disk that holds one takes the hash it has once they are gone
+    (``_removed_members``), after the restore's paths, which the run's start restores first.
     ``file_hash_entries``, when given, receives the file-hash entry of every file read, and
     ``hashed_dirs`` each directory hashed from the disk, by hash, with its listing. The disk is
     hashed as the run's downloads leave it (``published``; the run's is empty,
@@ -448,29 +516,53 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
             is not None
         }
     )
-    if hashed_dirs is None and restored is not None:
+    removals = RemovedPaths.of(removed) if removed else None
+    deleted = (
+        []
+        if removals is None
+        else [
+            name
+            for name, ref in pending_deps.items()
+            if name not in restoring
+            and removals.deletes(project.normalize_path(store.checkout(ref)))
+        ]
+    )
+    if hashed_dirs is None and (restored is not None or removals is not None):
         hashed_dirs = dict[str, listing.HashedDirectory]()
     str_hashes, missing_deps, unreadable_deps, dep_entries = stage_files.hash_dependencies(
-        {name: ref for name, ref in pending_deps.items() if name not in restoring},
+        {
+            name: ref
+            for name, ref in pending_deps.items()
+            if name not in restoring and name not in deleted
+        },
         store,
         state_db,
         hashed_dirs=hashed_dirs,
         published=published,
     )
-    missing_deps += [types.identity_key(pending_deps[name].identity) for name in restoring]
+    missing_deps += [
+        types.identity_key(pending_deps[name].identity) for name in [*restoring, *deleted]
+    ]
     if file_hash_entries is not None:
         file_hash_entries.extend(dep_entries)
     dep_hashes = _to_identity_keyed(str_hashes)
-    if restored is not None and hashed_dirs is not None:
+    if hashed_dirs is not None and (restored is not None or removals is not None):
         for ref in pending_deps.values():
             on_disk = dep_hashes.get(ref.identity)
             if on_disk is None or not types.is_dir_hash(on_disk):
                 continue
-            after = _restored_directory_hash(
-                ref, store, hashed_dirs[on_disk["hash"]], restored, published
+            members = hashed_dirs[on_disk["hash"]]["listing"]
+            after = (
+                None
+                if restored is None
+                else _restored_members(ref, store, members, restored, published)
             )
+            if removals is not None:
+                shrunk = _removed_members(ref, store, members if after is None else after, removals)
+                if shrunk is not None:
+                    after = shrunk
             if after is not None:
-                dep_hashes[ref.identity] = after
+                dep_hashes[ref.identity] = _listed_input_hash(ref, store, after)
     for ref in deps.values():
         if ref.identity in known:
             dep_hashes[ref.identity] = known[ref.identity]

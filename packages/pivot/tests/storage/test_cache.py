@@ -22,7 +22,7 @@ import pytest
 import xxhash
 
 from pivot import exceptions, project
-from pivot.storage import cache, listing, mounts, ownership, regular_file, state, track
+from pivot.storage import cache, listing, mounts, ownership, regular_file, removal, state, track
 from pivot.types import DirHash, DirManifestEntry, FileHash, HashInfo, is_dir_hash
 from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support
 
@@ -1380,7 +1380,7 @@ def test_cleanup_preserves_recent_temps(tmp_path: pathlib.Path) -> None:
 
     assert recent_temp.exists()
     # Cleanup
-    cache._clear_path(recent_temp)
+    removal.clear_path(recent_temp)
 
 
 def test_cleanup_skips_symlinks_via_is_dir(tmp_path: pathlib.Path) -> None:
@@ -4308,14 +4308,14 @@ def test_sweep_reports_and_skips_a_temporary_entry_it_cannot_remove(
     prefix = cache_dir / "ab"
     stuck = prefix / f"{cache._CACHE_TEMP_PREFIX}theirs"
     (stuck / "sub").mkdir(parents=True)
-    real_clear = cache._clear_path
+    real_clear = removal.clear_path
 
     def _clear_unless_theirs(path: pathlib.Path) -> None:
         if path == stuck:
             raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path / "sub"))
         real_clear(path)
 
-    monkeypatch.setattr(cache, "_clear_path", _clear_unless_theirs)
+    monkeypatch.setattr(removal, "clear_path", _clear_unless_theirs)
     src = tmp_path / "src"
     hashed = _helper_hashed_tree(src)
 
@@ -4491,7 +4491,7 @@ def test_make_writable_and_retry_makes_parent_writable(tmp_path: pathlib.Path) -
             pathlib.Path(path).unlink()
 
         # The retry should succeed after chmod
-        cache._make_writable_and_retry(mock_unlink, str(test_file), OSError("test"))
+        removal._make_writable_and_retry(mock_unlink, str(test_file), OSError("test"))
         assert not test_file.exists()
     finally:
         # Cleanup
@@ -4514,7 +4514,7 @@ def test_make_writable_and_retry_handles_directory(tmp_path: pathlib.Path) -> No
             pathlib.Path(path).rmdir()
 
         # Should make directory writable and allow rmdir
-        cache._make_writable_and_retry(mock_rmdir, str(ro_dir), OSError("test"))
+        removal._make_writable_and_retry(mock_rmdir, str(ro_dir), OSError("test"))
         assert call_count == 1
         assert not ro_dir.exists()
     finally:
@@ -4534,7 +4534,7 @@ def test_make_writable_and_retry_reraises_the_real_error_for_os_open(
     original = PermissionError("cannot open directory")
     try:
         with pytest.raises(OSError) as excinfo:
-            cache._make_writable_and_retry(os.open, str(unreadable), original)  # pyright: ignore[reportArgumentType] - shutil.rmtree hands os.open here at runtime; the test exercises that mismatch
+            removal._make_writable_and_retry(os.open, str(unreadable), original)  # pyright: ignore[reportArgumentType] - shutil.rmtree hands os.open here at runtime; the test exercises that mismatch
         assert excinfo.value is original
     finally:
         os.chmod(unreadable, 0o755)
@@ -5555,9 +5555,10 @@ def test_restore_problem_foresees_a_sticky_directory_refusing_the_swap(
     """The output's directory is sticky, and another user owns both it and the entry the restore
     replaces: the kernel refuses the restore's rename of its staged file over that entry, or of
     that directory aside (EPERM), so the restore fails, naming the output, not a random staging
-    name, and changes nothing. The prediction foresees that error in the same words. Without root
-    no test makes another user own an entry, so the prediction reads another user's id, and the
-    run's rename meets EPERM."""
+    name, and changes nothing. The prediction foresees that error in the same words. Without
+    root no test makes another user own an entry, so the prediction reads another user as the
+    owner of the directory and of the entry (``os.stat``, ``os.lstat``), and the run's rename
+    meets EPERM."""
     stored: HashInfo
     members = None
     if kind == "file":
@@ -5585,7 +5586,7 @@ def test_restore_problem_foresees_a_sticky_directory_refusing_the_swap(
 
     modes = [cache.CheckoutMode.COPY]
     with monkeypatch.context() as other_user:
-        other_user.setattr(os, "geteuid", lambda: os.getuid() + 1)
+        helpers.stat_names_another_owner(other_user, path.parent, path)
         foreseen = cache.restore_problem(
             path,
             stored,

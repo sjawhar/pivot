@@ -78,8 +78,9 @@ class Start(NamedTuple):
     """What the run checks each template's instances against when it expands it."""
     old_instances: dict[str, str]
     """Each instance a stage of ``stage_order`` keeps from when it was mapped, with that stage
-    (``expansion.old_instances``): the run removes each before any stage, unless it commits
-    nothing, and ``pivot run --dry-run`` names each."""
+    (``expansion.old_instances``): the run removes each before any stage, and ``pivot run
+    --dry-run`` names each; none where the run commits nothing, nor where the plan refuses
+    (``refusal``)."""
     no_commit: bool
     """The run commits nothing (``--no-commit``): its expansion reads a producer's keys from the
     workspace (``expansion.workspace_keys``)."""
@@ -198,8 +199,9 @@ def plan(  # noqa: PLR0913 - the run's options
     (``decision_inputs.Step``), which the run fails alone.
 
     A run that passes every check gets the instances its stages keep from when they were
-    mapped (``Start.old_instances``), the one list it removes and its dry run names.
-    ``no_commit`` is the run's ``--no-commit``, which its expansion reads keys by.
+    mapped (``Start.old_instances``), the one list it removes and its dry run names, none where
+    it commits nothing. ``no_commit`` is the run's ``--no-commit``, which its expansion reads keys
+    by.
 
     ``watching``: a watch or serve session, which reloads where 1 refuses and waits for a
     missing input or an edit where 0, 3's state database, 6, 10 or 11 refuse (``StartInvalid``).
@@ -238,18 +240,7 @@ def plan(  # noqa: PLR0913 - the run's options
         fingerprinting=fingerprinting,
     )
     _take_steps(planning)
-    started = planning.planned()
-    if planning.ended:
-        return started
-    state_dir, cache = planning.located()
-    return started._replace(
-        old_instances=expansion.old_instances(
-            {name: planning.all_stages[name] for name in planning.stage_order},
-            {*pipeline.list_stages(), *planning.templates},
-            default_state_dir=state_dir,
-            cache_dir=cache / "files",
-        )
-    )
+    return _with_old_instances(planning)
 
 
 def decision_plan(
@@ -272,7 +263,9 @@ def decision_plan(
     order, and reads no ``.pvt`` or ``params.yaml``. A template adds the instances the targets
     name and fails on a key no file has, and refuses nothing else
     (``expansion.InstanceChecks.refuses``). No tracked file, missing input, incremental output
-    or resource is checked, and nothing is written or warned about."""
+    or resource is checked, and nothing is written or warned about. It gets the instances its
+    stages keep from when they were mapped, as ``plan`` does, which the run removes before any
+    stage."""
     planning = _Planning(
         pipeline=pipeline,
         stages=stages,
@@ -297,7 +290,25 @@ def decision_plan(
         warn=False,
     )
     _take_steps(planning)
-    return planning.planned()
+    return _with_old_instances(planning)
+
+
+def _with_old_instances(planning: _Planning) -> Start:
+    """The plan ``planning``'s steps made, with the instances its stages keep from when they
+    were mapped (``Start.old_instances``): none where a step ended the start, the plan refuses
+    or the run commits nothing."""
+    started = planning.planned()
+    if planning.ended or planning.refusal is not None or planning.no_commit:
+        return started
+    state_dir, cache = planning.located()
+    return started._replace(
+        old_instances=expansion.old_instances(
+            {name: planning.all_stages[name] for name in planning.stage_order},
+            {*planning.pipeline.list_stages(), *planning.templates},
+            default_state_dir=state_dir,
+            cache_dir=cache / "files",
+        )
+    )
 
 
 @dataclasses.dataclass(slots=True)

@@ -15,11 +15,13 @@ brings (``pivot verify --allow-missing``, the targets of ``pivot pull``, ``fetch
 also counts current a producer whose outputs a pull restores from the remote.
 
 An instance whose key that listing no longer holds is orphaned (``orphaned_instances``): its lock,
-listings and outputs belong to no stage. The run that expands its template removes them
-(``engine``); before it, ``pivot status`` lists the instance and ``pivot repro --dry-run`` names
-it. A template that does not expand removes nothing, since no plan is known for it. An instance
-a stage keeps from when it was mapped is orphaned too, once the pipeline registers that stage
-under the same name with no ``pipeline.map`` (``old_instances``): a run of that stage removes it.
+listings and outputs belong to no stage. The run that expands its template removes them, and each
+prediction of the run decides the stages after it without them, by one decision
+(``orphans_to_remove``, ``orphan_removal``); before it, ``pivot status`` lists the instance and
+``pivot repro --dry-run`` names it. A template that does not expand removes nothing, since no plan
+is known for it. An instance a stage keeps from when it was mapped is orphaned too, once the
+pipeline registers that stage under the same name with no ``pipeline.map`` (``old_instances``): a
+run of that stage removes it before any stage, by the same decision.
 Either way, a leftover is an instance only when its lock and every ``nocommit:`` record of it
 name the mapped stage in ``instance_of``, which every writer of an instance's lock and record
 writes from the registration (``recorded_instance_of``); one that names none, or where they
@@ -28,6 +30,8 @@ disagree, is a removed stage's.
 
 from __future__ import annotations
 
+import contextlib
+import logging
 import os
 import pathlib
 from typing import TYPE_CHECKING, NamedTuple, TypedDict
@@ -45,14 +49,17 @@ from pivot import (
     types,
 )
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, listing, lock, ownership
+from pivot.storage import artifact_lock, cache, listing, lock, ownership
 from pivot.storage import state as state_mod
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 
     from pivot.explain import ResolvedListingLookup
     from pivot.storage import store as store_mod
+
+
+_logger = logging.getLogger(__name__)
 
 
 class MissingListing(NamedTuple):
@@ -497,6 +504,31 @@ def read_keys(  # noqa: PLR0913 - the source and its producer beside where its l
         listing.output_listing_path(lock.current_stages_dir(stages_dir, producer["name"]), source),
     )
     return keys_of(listing.read(committed, record, cache_dir, published=published))
+
+
+def current_keys(
+    source: types.ArtifactIdentity,
+    producer: registry.RegistryStageInfo,
+    *,
+    default_state_dir: pathlib.Path,
+    cache_dir: pathlib.Path,
+) -> list[tuple[str, str]]:
+    """The keys of directory output ``source`` by the lock ``producer`` has now, the cache read
+    as it stands (``read_keys``): what the run reads again before it removes the instances whose
+    key left its plan (``orphans_to_remove``).
+
+    Raises:
+        OSError: The lock or the listing cannot be looked up.
+        PivotError: ``read_keys``' refusals.
+    """
+    return read_keys(
+        source,
+        producer,
+        stage_lock(producer, default_state_dir).read(cache_dir=cache_dir),
+        default_state_dir=default_state_dir,
+        cache_dir=cache_dir,
+        published=cache.Published(cache_dir),
+    )
 
 
 UPSTREAM_NOT_EXPANDED_REASON = "mapped over the instances of '{}', which is not expanded"
@@ -971,7 +1003,7 @@ def _recorded_instances(
     and is an instance of that stage (``recorded_instance_of``), sorted, mapped to that stage. A
     lock or record that cannot be read proves nothing, so its stage's files stay. The removal
     reads each instance's lock, records and files again under the lock it takes on its outputs
-    (``engine._remove_orphan``), so nothing this scan read is passed to it."""
+    (``orphan_removal``), so nothing this scan read is passed to it."""
     infos = list(stages.values())
     files = instance_files(infos, default_state_dir=default_state_dir)
     record_dirs = no_commit_record_dirs(infos, default_state_dir=default_state_dir)
@@ -1003,12 +1035,249 @@ def old_instances(
     sorted, each mapped to that stage: each ``<stage>@<key>`` that keeps a file beside a lock
     (``instance_files``) or has a ``nocommit:`` record (``no_commit_record_dirs``), names no
     stage or template of ``registered`` (the pipeline's), and whose recorded membership names
-    the stage (``recorded_instance_of``). The run removes each (``engine``), refusing one whose
-    records name a path no instance of the stage writes (``orphan_outputs``), and ``pivot
-    status`` and ``pivot repro --dry-run`` name each first, by this one rule."""
+    the stage (``recorded_instance_of``). The run removes each before any stage
+    (``orphan_removal``), refusing one whose records name a path no instance of the stage writes
+    (``orphan_outputs``), and ``pivot status`` and ``pivot repro --dry-run`` name each first, by
+    this one rule."""
     return _recorded_instances(
         stages, registered, default_state_dir=default_state_dir, cache_dir=cache_dir
     )
+
+
+KEY_LEFT_THE_PLAN = "whose key left the plan"
+"""Why an instance of a template goes when its template expands, for a removal's warning."""
+
+
+def no_longer_mapped(stage: str) -> str:
+    """Why an instance that ``stage``, no longer mapped, keeps from when it was goes, for a
+    removal's warning."""
+    return f"an instance of '{stage}', which is no longer mapped"
+
+
+type Hold = Callable[
+    [pathlib.Path, list[artifact_lock.LockRequest]], contextlib.AbstractContextManager[object]
+]
+"""What holds the artifact locks of the requests, in the lock directory, for a removal: the
+run's takes them (``LocalFlockLockService.acquire_many``), a prediction's foresees them
+(``foreseen_hold``)."""
+
+
+def foreseen_hold(
+    lock_dir: pathlib.Path, requests: list[artifact_lock.LockRequest]
+) -> contextlib.nullcontext[None]:
+    """A prediction's ``Hold``: the error taking the locks of ``requests`` in ``lock_dir`` meets,
+    as reads tell (``artifact_lock.acquire_problem``), raised; else nothing held."""
+    problem = artifact_lock.acquire_problem(lock_dir, requests)
+    if problem is not None:
+        raise problem
+    return contextlib.nullcontext()
+
+
+@contextlib.contextmanager
+def orphans_to_remove(  # noqa: PLR0913 - the template and its plan beside where its files are
+    template: registry.MapTemplate,
+    planned: Collection[str],
+    current: Callable[[], list[tuple[str, str]]],
+    *,
+    no_commit: bool,
+    default_state_dir: pathlib.Path,
+    cache_dir: pathlib.Path,
+    hold: Callable[[], contextlib.AbstractContextManager[object]] | None = None,
+) -> Iterator[list[str]]:
+    """The instances of ``template`` the run that expands it removes, sorted, given while
+    ``hold`` is held: each orphaned instance (``orphaned_instances``) whose key is neither among
+    ``planned``, the instances of the keys of the listing it expanded from, nor in its producer's
+    listing as ``current`` reads it then. Each goes, or stays, by ``orphan_removal``. The one
+    rule the run's engine and each prediction's walk follow when a template expands; under
+    ``--no-commit`` (``no_commit``), which commits no lock, none.
+
+    ``current`` reads the producer's listing again, holding ``hold``: the run's READ on the
+    producer's directory, the lock a run writing it holds, kept until the caller's removals end,
+    since another run that wrote the producer since this one read it may have brought a key back;
+    a prediction holds none, and reads the producer's lock as its walk decided it. It is read
+    only where an instance outside ``planned`` is orphaned. A lock or listing it cannot read
+    removes nothing, with a warning: this read decides removal alone, after the template
+    expanded."""
+    name = template["info"]["name"]
+    if no_commit or not orphaned_instances(
+        template, planned, default_state_dir=default_state_dir, cache_dir=cache_dir
+    ):
+        yield []
+        return
+    with contextlib.nullcontext() if hold is None else hold():
+        keys = _current_keys(template, current)
+        yield (
+            []
+            if keys is None
+            else list(
+                orphaned_instances(
+                    template,
+                    {*planned, *listed_instances(name, keys)},
+                    default_state_dir=default_state_dir,
+                    cache_dir=cache_dir,
+                )
+            )
+        )
+
+
+def _current_keys(
+    template: registry.MapTemplate, current: Callable[[], list[tuple[str, str]]]
+) -> list[tuple[str, str]] | None:
+    """The keys ``current`` reads of ``template``'s source; None, with a warning, where its lock
+    or listing cannot be read."""
+    source = template["source"]
+    try:
+        return current()
+    except exceptions.PivotError as error:
+        why = refusal_reason(source, error)
+    except OSError as error:
+        why = lookup_refusal_reason(source.producer, error)
+    _logger.warning(
+        "Cannot remove the instances of '%s' %s: %s",
+        template["info"]["name"],
+        KEY_LEFT_THE_PLAN,
+        why,
+    )
+    return None
+
+
+class OrphanRemoval(NamedTuple):
+    """What the removal of one instance no plan holds deletes (``orphan_removal``)."""
+
+    paths: list[pathlib.Path]
+    """Each workspace path of its outputs, absolute."""
+    claims: ownership.StageClaims
+    """Its claims on the ``*.pvt`` files in those outputs, which the removal's checks take as its
+    own (``ownership.stage_members``)."""
+    record_dirs: list[pathlib.Path]
+    """Each state directory whose ``nocommit:`` record of it goes."""
+    files: list[pathlib.Path]
+    """Its locks, listings and restart proofs, every lock last (``instance_files``)."""
+
+
+def orphan_removal(  # noqa: PLR0913 - the instance beside the run's locks and writes
+    info: registry.RegistryStageInfo,
+    instance: str,
+    why: str,
+    *,
+    hold: Hold,
+    apply: Callable[[OrphanRemoval], None] | None,
+    project_root: pathlib.Path,
+    cache_dir: pathlib.Path,
+    default_state_dir: pathlib.Path,
+    published: cache.Published,
+) -> OrphanRemoval | None:
+    """What the removal of ``instance``, an instance of ``info``'s stage that no plan holds,
+    deletes, handed to ``apply`` (the run's writes; a prediction passes None and writes nothing):
+    one whose key left the plan of a mapped stage (``info`` the template's, ``why``
+    ``KEY_LEFT_THE_PLAN``), or one a stage that is no longer mapped keeps from when it was
+    (``no_longer_mapped``). The one decision the run's engine and each prediction's walk take
+    for each such instance.
+
+    It holds WRITE on the instance's outputs (``hold``), the lock a run writing them holds, so a
+    run of an older plan still writing the instance finishes first and the outputs it wrote go
+    too. Under that lock it reads the lock and the records of every state directory again, and
+    keeps the instance when they no longer name ``info``'s stage (``recorded_instance_of``): a
+    ``--no-commit`` run of a variant of the same name, between the scan and the lock, makes these
+    files that variant's. It lists the instance's files under the lock too, so a lock or listing
+    written since the scan goes with them. Its outputs go at the paths its lock and ``nocommit:``
+    records prove it wrote (``orphan_outputs``). An output holding a user's file
+    (``ownership.refuse_output_replacements``, each output's own ``*.pvt`` files being members of
+    its claims, every ``*.pvt`` read as ``published`` leaves the cache), a legacy record with no
+    paths, a lock or record that cannot be read, a lock ``hold`` cannot take or an error of
+    ``apply`` keeps the instance, with a warning: None. ``exceptions.RunStopped``, which ``hold``
+    raises once the run stops, passes, and the instance stays."""
+    of = info["name"]
+    state_dir = registry.get_stage_state_dir(info, default_state_dir)
+    stage_lock = lock.StageLock(instance, lock.get_stages_dir(state_dir))
+    record_dirs = state_dir_mod.readable_state_dirs(state_dir)
+    try:
+        before = instance_records(stage_lock, record_dirs, cache_dir=cache_dir)
+        requests = [
+            artifact_lock.LockRequest(
+                key=types.identity_key(identity), mode=artifact_lock.LockMode.WRITE
+            )
+            for identity in orphan_outputs(instance, before.lock_data, before.records.values())
+        ]
+        with hold(state_dir / "locks", requests):
+            found = instance_records(stage_lock, record_dirs, cache_dir=cache_dir)
+            if found.membership != of:
+                _logger.info(
+                    "Keeping '%s', %s: what it records now names no instance of '%s'",
+                    instance,
+                    why,
+                    of,
+                )
+                return None
+            removal = _removal_of(
+                instance,
+                stage_lock,
+                found,
+                files=instance_files([info], default_state_dir=default_state_dir).get(instance, []),
+                project_root=project_root,
+                cache_dir=cache_dir,
+                published=published,
+            )
+            if apply is not None:
+                apply(removal)
+            return removal
+    except (exceptions.PivotError, state_mod.StateDBError, OSError) as exc:
+        _logger.warning("Cannot remove '%s', %s: %s", instance, why, exc)
+    return None
+
+
+def _removal_of(  # noqa: PLR0913 - what the instance records beside where its files are
+    instance: str,
+    stage_lock: lock.StageLock,
+    found: InstanceRecords,
+    *,
+    files: list[pathlib.Path],
+    project_root: pathlib.Path,
+    cache_dir: pathlib.Path,
+    published: cache.Published,
+) -> OrphanRemoval:
+    """What removing ``instance``, whose lock is ``stage_lock``, deletes by what it records
+    (``found``), its ``files`` beside its lock among it.
+
+    Raises:
+        ValidationError: A record with no paths, or one no output of it can have
+            (``orphan_outputs``).
+        OutputOwnershipError: An output holds a user's file.
+    """
+    lock_data, records = found.lock_data, found.records
+    outputs = orphan_outputs(instance, lock_data, records.values())
+    paths = [project_root / path for recorded in outputs.values() for path in recorded]
+    committed_paths = dict[types.ArtifactIdentity, pathlib.Path]()
+    locked = dict[pathlib.Path, types.HashInfo]()
+    if lock_data is not None and "output_paths" in lock_data:
+        for identity, path in lock_data["output_paths"].items():
+            if identity in outputs:
+                committed_paths[identity] = project_root / path
+                locked[project_root / path] = lock_data["output_hashes"][identity]
+    claims = ownership.stage_claims(
+        project_root,
+        locked,
+        types.NoCommitRecord(
+            pvt_members={
+                path: hash_
+                for record in records.values()
+                if "pvt_members" in record
+                for path, hash_ in record["pvt_members"].items()
+            }
+        ),
+        cache_dir=cache_dir,
+        listing_readers=ownership.lock_listing_readers(
+            stage_lock, lock_data, committed_paths, cache_dir, published=published
+        ),
+        published=published,
+    )
+    ownership.refuse_output_replacements(
+        project_root,
+        [ownership.stage_output(ownership.normalized(path), instance) for path in paths],
+        lambda path: ownership.stage_members(path, claims),
+        published=published,
+    )
+    return OrphanRemoval(paths, claims, list(records), files)
 
 
 def orphan_reason(pipeline: registry.PipelineLike, stage: str) -> str:
