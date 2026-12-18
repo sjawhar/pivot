@@ -498,7 +498,10 @@ A step that fails after its decision returned (a restore that cannot read the
 cache object of the locked version, an output path on a read-only mount) keeps
 that decision's outcome, run key and `source`, with the error as its reason. The
 run fails the stage and blocks its consumers; every prediction shows each
-consumer as `waits` on it, and `pivot verify` fails it with the error.
+consumer as `waits` on it, and `pivot verify` fails it with the error. Every view
+that counts stages (the status views, the dry run's `would_run`, the `--explain`
+summaries, the RPC answer for a mapped stage) counts it where it counts a
+`cannot_run` stage.
 
 ### Decision order
 

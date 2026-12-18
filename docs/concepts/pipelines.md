@@ -272,7 +272,10 @@ and names every such `.pivot` lock with the command that removes them: `rm -r
 <project>/.pivot/stages` when every lock there is one of them, or `rm` of each one otherwise,
 run before moving any other lock out of `.pivot/stages`.
 
-Each of these warnings reports one cause, once per command. The notice about an ignored global
+Each of these warnings reports one cause, once per command. A warning about a config file (an
+ignored global `core.state_dir`, or a project value or path that cannot be used) is given once
+per process while that file is unchanged on disk, so a long-lived process such as `--watch` or
+a library caller gives it again after the file changes. The notice about an ignored global
 `core.state_dir`, the notice about locks in `.pivot` and the notice about older `.pivot` locks
 report different facts, so a command can print more than one; a project value or path that
 cannot be used is the one exception, as its warning replaces the global notice.

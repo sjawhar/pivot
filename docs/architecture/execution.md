@@ -957,7 +957,7 @@ read-object availability, output checks and row reads to `skip.decide`; it
 chooses no outcome itself. `skip.check_stage` is the lock comparison, called
 only by `decide`.
 
-Predictions always use `status.walk_run_cache`, in producer order, with one
+Predictions walk the run's plan with `status.walk_plan`, in producer order, with one
 read-only StateDB per state directory. A local or remote row contributes its
 restored output hashes to consumers. A stage whose direct producer must run
 gets `waits` and no guessed run key. Single-stage predictions hash inputs
@@ -969,8 +969,12 @@ local row may read the remote; a filed but unusable local row leaves the stage
 to run. `--remote-run-cache` or `remote.run_cache: true` enables remote row
 reads for one-shot `repro` and its predictions. `pivot run` never reads them.
 Predictions use `remote.run_cache.lookup_row` without downloading objects into
-the cache. Execution uses `fetch_row` and verifies downloaded objects before
-the coordinator restores them.
+the cache, foreseeing each download `fetch_row` makes there: where staging an
+object in the cache would fail, the prediction names the run's miss (`object …
+could not be downloaded: …`) and the stage runs; an object whose path in the
+cache another entry holds stays missing, as the download keeps that entry.
+Execution uses `fetch_row` and verifies downloaded objects before the
+coordinator restores them.
 
 A settle reads the remote's row only in its decisions under WRITE: a row only
 turns `run` into `run_cache`, and both go on to WRITE, so the decision under

@@ -531,7 +531,9 @@ JSON adds `outcome` and `run_key` without removing existing fields:
 - `status --json` and `status --explain --json` keep a `stages` array. Each
   decided row includes the two fields after `upstream_stale`, before optional
   `recovery` and `source`. Status remains `cached` for `skip`, `restore` and
-  `run_cache`, and `stale` for `run`, `cannot_run` and `waits`. A mapped stage
+  `run_cache`, and `stale` for `run`, `cannot_run` and `waits`; a stage whose
+  step fails after its decision is `stale` whatever outcome it keeps, as a
+  `cannot_run` stage is. A mapped stage
   not yet expanded keeps `status: "not_expanded"` and its empty
   `upstream_stale` list, and adds `run_key: null` with the outcome
   `pivot.api.stage_decisions` names: `cannot_run` for one the run fails, and
@@ -540,7 +542,8 @@ JSON adds `outcome` and `run_key` without removing existing fields:
 - `repro --dry-run --json` and `run --dry-run --json` print one object whose
   `stages` is a mapping from stage names to objects with `would_run`, `reason`,
   `outcome` and `run_key`, then optional `waits_on` and `source`. `would_run`
-  is true for `run`, `cannot_run` and `waits`; no stage is actually run. A
+  is true for `run`, `cannot_run` and `waits`, and for a stage whose step fails
+  after its decision whatever outcome it keeps; no stage is actually run. A
   mapped stage the run fails has the outcome `cannot_run`, and one blocked
   behind it `waits`, with the `waits_on` that `pivot.api.stage_decisions`
   names; both have a null `run_key`. The optional `would_remove` mapping names
@@ -567,7 +570,7 @@ Commit current workspace state for stages. Hashes deps and outputs on disk, writ
 pivot commit [STAGES...] [OPTIONS]
 ```
 
-Without arguments, commits all stale stages. With stage names, unconditionally commits those stages. Without arguments, a mapped stage whose producer is current but which cannot expand (its producer's lock or listing cannot be read or looked up) fails with the reason, and the command exits 1.
+Without arguments, commits all stale stages. With stage names, unconditionally commits those stages. Without arguments, a mapped stage whose producer is current but which cannot expand (its producer's lock or listing cannot be read or looked up) fails with the reason, and the command exits 1. Without arguments, a stage whose artifact locks cannot be taken (its `locks/` directory or a lock file in it cannot be made or opened) fails with that error, as `pivot repro` fails it, and the command exits 1.
 
 Before it records any stage, `pivot commit` refuses where `pivot repro` refuses before any stage
 on its state directory, with the same one error line: a state directory or state database that
@@ -1452,7 +1455,8 @@ The scoped JSON listing instead names the line where the containing top-level en
 A merged read also refuses a value too deep to show in the config model's refusal message.
 The name of an alias that names no anchor, in
 `found undefined alias '<name>'`, and of an anchor a file gives twice, in the warning
-`found duplicate anchor '<name>'` that a read of that file prints before it goes on, is shown by
+`found duplicate anchor '<name>'` that a read of that file prints before it goes on, once per
+process while the file is unchanged on disk, is shown by
 the key rule too, quoted as Python's `repr()` quotes text, as ruamel does (`"a'b"`), which
 escapes a control character once (`'a\u202eb'` for U+202E). A config
 file in which a mapping or list holds itself through an alias, directly or through other mappings
