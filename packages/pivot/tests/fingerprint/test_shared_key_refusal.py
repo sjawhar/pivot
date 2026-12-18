@@ -773,6 +773,21 @@ _REFUSED = {
         ),
         "default:pipeline.g.cache_parameters",
     ),
+    "row1-second-definition-calls-the-first": (
+        _helper_source(
+            _BOTH,
+            """
+            def _helper(x=1):
+                return x
+
+            _FIRST = _helper
+
+            def _helper(x=2):
+                return _FIRST(x)
+            """,
+        ),
+        _DEFAULT_X,
+    ),
 }
 
 
@@ -1825,6 +1840,13 @@ _CASES = {
         None,
         _RENAME,
         _ONE_FILE_TWICE,
+    ),
+    "row1-second-definition-calls-the-first": _refused_case(
+        "row1-second-definition-calls-the-first",
+        ("func:pipeline._helper",),
+        ("pipeline.py:3", "pipeline.py:8"),
+        None,
+        _RENAME,
     ),
 }
 
