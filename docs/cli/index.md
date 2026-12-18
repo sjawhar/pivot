@@ -522,7 +522,8 @@ One check comes before all of these, in the run and in each surface of the
 decision (the predictions, `pivot status`, `pivot commit`, `pivot verify` and
 `pivot.api.stage_decisions`): where `core.state_dir` cannot be used and no state
 database can be made there, the run refuses before any stage in one line naming
-`core.state_dir` and the cause. Each prediction, `pivot status`, `pivot commit`
+`core.state_dir` and the cause; where the state database is there but this user
+cannot write it, in one line naming the file. Each prediction, `pivot status`, `pivot commit`
 and `pivot verify` refuse with that line, and `stage_decisions` names every
 stage `cannot_run` with it ([State and Cache Layout](../concepts/pipelines.md#state-and-cache-layout)).
 
