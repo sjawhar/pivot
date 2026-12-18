@@ -77,8 +77,8 @@ def commit_stages(
     the pipeline resolved when it loaded (``state_dir.entry_invocation``), so its locks, its
     database writes and its fingerprints use the directory its stages' locks are in. Where a run
     refuses before any stage on that state directory, the commit refuses with the same error
-    before it records any stage (``state_dir.start_refusal``), and so where this user cannot
-    write the state database there (``state.open_state_database``).
+    before it records any stage (``state_dir.start_refusal``), where this user cannot write the
+    state database there included.
     """
     with state_dir_mod.entry_invocation(pipeline.resolved_state_dirs):
         return _commit_stages(
@@ -630,12 +630,7 @@ def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
     run_record = stage_db.get_no_commit_record(step.name)
     if stale_only:
         stage = opened.prepared.stage
-        settle.StepWrites(None).lock(
-            step.state_dir,
-            artifact_lock.expand_lock_requests(
-                stage.deps, stage.outs, step.project_root, outs_mode=artifact_lock.LockMode.READ
-            ),
-        )
+        settle.StepWrites(None).lock(step, stage, artifact_lock.LockMode.READ)
         decided = step.decide(
             stage,
             functools.partial(open_db, step.state_dir),

@@ -61,7 +61,6 @@ if TYPE_CHECKING:
     from pivot.engine.types import OutputEvent, StageCompleted
     from pivot.executor import ExecutionSummary
     from pivot.registry import PipelineLike
-    from pivot.status import WalkResult
 
 
 logger = logging.getLogger(__name__)
@@ -594,10 +593,9 @@ def output_dry_run(
     removals: Mapping[str, str],
     *,
     as_json: bool,
-    walked: WalkResult,
 ) -> None:
-    """Render run and repro predictions as one JSON document or plain text. A stage the run does
-    not take as current (``status.WalkResult.current``) would run, or fail where its step failed."""
+    """Render run and repro predictions as one JSON document or plain text: a stage that will
+    run (``will_run``) would run, or fail where its step failed."""
     from pivot.cli import status as status_cli
 
     if not (explanations or rows or removals):
@@ -610,7 +608,7 @@ def output_dry_run(
         stages = dict[str, DryRunJsonStageOutput]()
         for explanation in explanations:
             stage = DryRunJsonStageOutput(
-                would_run=not walked.current(explanation),
+                would_run=explanation["will_run"],
                 reason=display.redact_url_credentials(explanation["reason"]),
             )
             if "outcome" in explanation:
@@ -649,9 +647,9 @@ def output_dry_run(
         shown = (
             words[explanation["outcome"]]
             if "outcome" in explanation
-            else "would skip"
-            if walked.current(explanation)
             else "would run"
+            if explanation["will_run"]
+            else "would skip"
         )
         name = display.escape_control(explanation["stage_name"])
         reason = display.terminal_message(explanation["reason"])
@@ -693,20 +691,14 @@ def output_prediction(explained: Explained, *, explain: bool, as_json: bool, qui
                     for row in status_mod.orphaned_status(pipeline, explained.orphans)
                 ),
             ],
-            will_run=sum(1 for exp in explained.explanations if not explained.walked.current(exp)),
+            will_run=sum(1 for exp in explained.explanations if exp["will_run"]),
         )
     elif not quiet or as_json:
         removals = {
             instance: expansion.orphan_reason(pipeline, stage)
             for instance, stage in explained.orphans.items()
         }
-        output_dry_run(
-            explained.explanations,
-            explained.rows,
-            removals,
-            as_json=as_json,
-            walked=explained.walked,
-        )
+        output_dry_run(explained.explanations, explained.rows, removals, as_json=as_json)
     if explained.left_out_targets:
         raise exceptions.TargetsLeftOutError(explained.left_out_targets)
 

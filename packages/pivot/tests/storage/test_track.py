@@ -725,6 +725,35 @@ def test_discover_pvt_files_names_a_skipped_pvt_once_until_it_changes_on_disk(
     assert all(str(pvt_path) in warning for warning in warnings), warnings
 
 
+def test_discover_pvt_files_names_a_skip_again_once_a_read_found_it_gone(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A .pvt left out because its path leads out of the project through a symbolic link, then
+    read with the link moved inside (which draws another warning), is named again when the link
+    is moved back out, though the .pvt never changed: the read in between showed that problem
+    gone. Read again with nothing changed, it is not named."""
+    root = tmp_path / "project"
+    (root / "inside").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = root / "link"
+    pvt_path = root / "x.csv.pvt"
+    track.write_pvt_file(pvt_path, track.PvtData(path="link/x.csv", hash="0" * 16, size=1))
+    _helper_touch(pvt_path, 1)
+
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.track"):
+        for target in (outside, outside, root / "inside", outside, outside):
+            link.unlink(missing_ok=True)
+            link.symlink_to(target, target_is_directory=True)
+            assert track.discover_pvt_files(root) == (
+                {str(link / "x.csv"): track.read_pvt_file(pvt_path)} if target != outside else {}
+            )
+
+    warnings = _helper_warnings(caplog)
+    assert ["outside the project root" in warning for warning in warnings] == [True, False, True]
+    assert "is not the .pvt's own name" in warnings[1]
+
+
 def test_tracked_members_of_an_old_directory_pvt_are_the_files_it_lists(
     tmp_path: pathlib.Path,
 ) -> None:

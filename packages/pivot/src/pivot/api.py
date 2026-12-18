@@ -154,7 +154,8 @@ def stage_decisions(
     executes code, ``cannot_run`` names a refusal, and ``waits`` needs its direct producers first.
     Where ``pivot repro`` refuses before any stage on the project's state directory (no state
     database there and none can be made, as for a ``core.state_dir`` path that cannot be a
-    directory), every stage is ``cannot_run`` with that error as its reason.
+    directory, or one there this user cannot write), every stage is ``cannot_run`` with that
+    error as its reason.
     The list includes instances and mapped stages not yet expanded, but no orphaned instance.
     Each row has ``stage``, ``outcome``, ``source``, ``reason``, ``run_key`` and ``waits_on``.
     A run key is the 64-hex key when inputs are known, otherwise None. ``waits_on`` names only
@@ -171,15 +172,16 @@ def stage_decisions(
     selected target. With ``targets=None`` it decides every stage alone, as commit does. It
     reads no remote row. Otherwise ``remote_run_cache=None`` reads ``remote.run_cache``.
 
-    Raises ``PipelineConfigError`` if a fingerprinted source file changed, disappeared or cannot
-    be read on disk, or the state directory moved since load; ``StageNotFoundError`` for targets
-    that name nothing or more than one; ``RemoteError`` for an unusable requested remote; and
-    ``ValueError`` for ``single_stage=True, remote_run_cache=True``. Mapped targets refuse
-    single-stage mode.
+    Raises ``PipelineConfigError`` where the run refuses the pipeline: it or a pipeline it
+    includes sets a ``root=`` other than the project root, a fingerprinted source file changed,
+    disappeared or cannot be read on disk, or the state directory moved since load;
+    ``StageNotFoundError`` for targets that name nothing or more than one; ``RemoteError`` for an
+    unusable requested remote; and ``ValueError`` for ``single_stage=True,
+    remote_run_cache=True``. Mapped targets refuse single-stage mode.
     A value reassigned in the caller's own process, with no source file changed, is not followed.
     A caller that changes code must load the pipeline again; this function never reloads it.
     """
-    from pivot import discovery, status
+    from pivot import discovery, project, status
     from pivot import state_dir as state_dir_mod
 
     if single_stage and remote_run_cache:
@@ -191,6 +193,7 @@ def stage_decisions(
         config_io.project_bound(pipeline.root),
         state_dir_mod.entry_invocation(pipeline.resolved_state_dirs),
     ):
+        discovery.require_project_roots(pipeline, project.get_project_root())
         discovery.require_current_state_dirs(pipeline)
         loaded = discovery.loaded_sources(pipeline)
         decisions = status.stage_decisions(

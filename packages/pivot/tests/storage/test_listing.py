@@ -315,13 +315,37 @@ def test_a_listing_read_with_no_cache_refuses_bytes_that_do_not_hash_as_they_are
     stale = data.replace(b" 1 - ", b" 2 - ")
 
     with pytest.raises(exceptions.CorruptListingError) as without_cache:
-        listing.read_found(stale, "some.listing", record, None)
+        listing.read_found(stale, "some.listing", record, None, commit="c0ffee")
     with pytest.raises(exceptions.ListingUnavailableError) as with_cache:
-        listing.read_found(stale, "some.listing", record, tmp_path / "files")
+        listing.read_found(stale, "some.listing", record, tmp_path / "files", commit="c0ffee")
 
     assert type(without_cache.value) is exceptions.CorruptListingError
     assert str(without_cache.value) == str(with_cache.value)
     assert str(without_cache.value).startswith("some.listing: its bytes hash to ")
+
+
+def test_a_stale_listing_read_at_a_revision_is_named_once_per_commit(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A listing read at a git revision that does not hash to its record, passed over for the
+    cache's copy, is named once for each commit it was read at: the revision as given
+    (``HEAD``) names the file, and the commit keys it, since a symbolic revision moves."""
+    data = f"{_A} 1 - a.txt\n".encode()
+    record = _helper_record(data, size=1, nfiles=1)
+    cache_dir = tmp_path / "files"
+    listing.store_object(cache_dir, record["hash"], data)
+    stale = data.replace(b" 1 - ", b" 2 - ")
+
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.listing"):
+        read = [
+            listing.read_found(stale, "data.listing at HEAD", record, cache_dir, commit=commit)
+            for commit in ("c0ffee", "c0ffee", "decade", "c0ffee")
+        ]
+    warnings = [r.getMessage() for r in caplog.records if "data.listing at HEAD" in r.getMessage()]
+
+    assert read == [listing.decode(data)] * 4
+    assert len(warnings) == 2, warnings
+    assert len(set(warnings)) == 1, warnings
 
 
 def test_write_replaces_a_listing_atomically_and_leaves_identical_bytes_alone(

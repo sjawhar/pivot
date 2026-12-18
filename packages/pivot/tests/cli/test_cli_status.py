@@ -20,12 +20,24 @@ import pytest
 import yaml
 
 from conftest import isolated_pivot_dir
-from pivot import api, cli, compose, discovery, import_artifact, project, types, yaml_config
+from pivot import (
+    api,
+    cli,
+    compose,
+    discovery,
+    exceptions,
+    executor,
+    import_artifact,
+    project,
+    types,
+    yaml_config,
+)
 from pivot import status as status_mod
 from pivot.cli import console
 from pivot.storage import cache, lock, state, track
 from pivot.types import RemoteSyncInfo
 from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support
+from tests.cli import map_removal_project
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -2508,49 +2520,27 @@ def test_a_long_lived_caller_is_told_of_a_lock_or_listing_again_once_it_changes(
 def test_status_of_a_target_names_no_warning_its_report_walk_finds(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
-    """`pivot status p/broken` walks the target, then the whole pipeline for its orphan and
-    lock-file reports. p/broken's lock does not parse and no run-cache row is at its key, so
-    both walks decide it and read that lock; p/tree's listing and p/alone's lock, outside the
-    target, only the second walk reads. The command names p/broken's lock once, and neither of
-    the others, of stages it does not show."""
+    """`pivot status p/broken p/tree` walks the targets, then the whole pipeline for its orphan
+    and lock-file reports. p/broken's lock does not parse, p/tree's listing does not hash to its
+    record, and no run-cache row is at either stage's key, so both walks decide them and read
+    that lock and that listing; p/alone's lock, outside the targets, only the second walk reads.
+    The command names p/broken's lock and p/tree's listing once each, and not p/alone's lock, of
+    a stage it does not show."""
     with isolated_pivot_dir(runner, tmp_path) as root:
         warned = _helper_warned_project(runner, root)
 
-        result = runner.invoke(cli.cli, ["status", "--json", "p/broken"])
+        result = runner.invoke(cli.cli, ["status", "--json", "p/broken", "p/tree"])
 
     assert result.exit_code == 0, result.output
     stages = json.loads(result.stdout)["stages"]
-    assert [(stage["name"], stage["outcome"]) for stage in stages] == [("p/broken", "run")]
+    assert [(stage["name"], stage["outcome"]) for stage in stages] == [
+        ("p/broken", "run"),
+        ("p/tree", "run"),
+    ]
     lines = result.stderr.splitlines()
     assert _helper_naming(lines, warned.broken) == 1, result.stderr
-    assert _helper_naming(lines, warned.listing) == 0, result.stderr
+    assert _helper_naming(lines, warned.listing) == 1, result.stderr
     assert _helper_naming(lines, warned.alone) == 0, result.stderr
-
-
-@pytest.mark.parametrize("fault", helpers.RESTORE_FAULTS)
-def test_status_explain_json_says_a_stage_whose_restore_fails_will_run(
-    runner: click.testing.CliRunner,
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    fault: Callable[[pathlib.Path, pytest.MonkeyPatch], str],
-) -> None:
-    """p/make is decided ``restore`` and its restore fails (``helpers.RESTORE_FAULTS``), so the
-    run fails it, as it fails a stage that cannot run. `status --explain --json` says p/make
-    will run beside its stale status, keeping its outcome and run key, as it says of p/use,
-    which waits on it."""
-    with isolated_pivot_dir(runner, tmp_path) as root:
-        helpers.edited_producer(runner, root)
-        fault(root, monkeypatch)
-
-        result = runner.invoke(cli.cli, ["status", "--explain", "--json"])
-
-    assert result.exit_code == 0, result.output
-    rows = {row["name"]: row for row in json.loads(result.stdout)["stages"]}
-    assert {
-        name: (rows[name]["outcome"], rows[name]["status"], rows[name]["will_run"])
-        for name in ("p/make", "p/use")
-    } == {"p/make": ("restore", "stale", True), "p/use": ("waits", "stale", True)}, rows
-    assert isinstance(rows["p/make"]["run_key"], str), rows["p/make"]
 
 
 def _helper_status_colour(text: str) -> str:
@@ -2587,3 +2577,179 @@ def test_explain_text_colours_a_stage_whose_restore_fails_as_one_that_will_run(
         texts[stage] = stream.getvalue()
     assert "RESTORE" in texts["p/make"], texts["p/make"]
     assert _helper_status_colour(texts["p/make"]) == _helper_status_colour(texts["p/use"]), texts
+
+
+# p/tree writes a directory of two files
+_TREE_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, stage
+
+
+@stage
+def tree(text: str) -> Annotated[dict[str, str], directory]:
+    return {"a.txt": text, "b.txt": text + "b"}
+
+
+with Pipeline("p") as pipeline:
+    tree(pipeline.input("in.txt", t=str))
+"""
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes into any directory")
+def test_a_directory_output_edited_in_a_directory_this_user_cannot_write_fails_as_status_says(
+    tmp_path: pathlib.Path,
+) -> None:
+    """p/tree's directory output holds an edited file, in a directory this user cannot write: a
+    directory restore stages its replacement beside the output and makes no directory writable,
+    so `pivot repro` fails the stage, writing nothing, and `pivot status` says so first, with the
+    run's own reason, naming the output."""
+    root, home = helpers.git_project(tmp_path)
+    (root / "pipeline.py").write_text(_TREE_PIPELINE)
+    (root / "data" / "raw").mkdir(parents=True)
+    (root / "data" / "raw" / "in.txt").write_text("hello")
+    helpers.ok(helpers.run_pivot(root, home, "repro"))
+    output = root / "data" / "p" / "tree"
+    (output / "a.txt").unlink()
+    (output / "a.txt").write_text("edited")
+    output.parent.chmod(0o555)
+
+    status = helpers.run_pivot(root, home, "status", "--json")
+    ran = helpers.run_pivot(root, home, "repro", "--jsonl")
+
+    reason = f"Permission denied: {output}"
+    ((row),) = json.loads(status.stdout)["stages"]
+    assert (row["status"], row["outcome"], row["reason"]) == ("stale", "restore", reason), row
+    assert ran.returncode == 1, ran.stderr
+    completed = helpers.completed_stages(ran.stdout)["p/tree"]
+    assert (completed["status"], completed["reason"]) == ("failed", reason), completed
+    assert (output / "a.txt").read_text() == "edited"
+
+
+# p/cut is mapped over p/plan's directory; p/build and p/final over p/cut's and p/build's instances
+_REFUSED_CHAIN_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, stage
+
+
+@stage
+def plan() -> Annotated[dict[str, str], directory]:
+    return {"a.txt": "a", "b.txt": "b"}
+
+
+@stage
+def cut(entry: str) -> str:
+    return entry
+
+
+@stage
+def build(cut: str) -> str:
+    return cut + "!"
+
+
+@stage
+def final(build: str) -> str:
+    return build + "?"
+
+
+with Pipeline("p") as pipeline:
+    final(build(cut(pipeline.map(plan()))))
+"""
+
+
+def test_status_explain_labels_each_unexpanded_mapped_stage_as_repro_explain_does(
+    tmp_path: pathlib.Path,
+) -> None:
+    """p/plan is current, but its listing is gone from the cache and the committed file holds
+    bytes that are no listing, so the run refuses to expand p/cut and blocks p/build and p/final
+    behind it: `pivot status --explain` shows each of the three with the Status label and Reason
+    that `pivot repro --explain` shows (WILL FAIL with the refusal, WILL BE BLOCKED naming p/cut),
+    not as a mapped stage that waits on its producer."""
+    root, home = helpers.git_project(tmp_path)
+    (root / "pipeline.py").write_text(_REFUSED_CHAIN_PIPELINE)
+    helpers.ok(helpers.run_pivot(root, home, "repro"))
+    map_removal_project.drop_cached_listing(root)
+    (root / ".pivot" / "stages" / "p" / "plan=.listing").write_bytes(b"not a listing\n")
+
+    shown = helpers.explained_stages(helpers.ok(helpers.run_pivot(root, home, "status", "-e")))
+    predicted = helpers.explained_stages(
+        helpers.ok(helpers.run_pivot(root, home, "repro", "--keep-going", "--explain"))
+    )
+
+    assert shown["p/cut"]["Status"] == "WILL FAIL", shown
+    assert shown["p/build"] == {
+        "Status": "WILL BE BLOCKED",
+        "Reason": "upstream 'p/cut' would fail",
+    }
+    for template in ("p/cut", "p/build", "p/final"):
+        assert shown[template] == predicted[template], (shown, predicted)
+
+
+@pytest.mark.parametrize("modes", [["hardlink"], ["hardlink", "symlink"]])
+def test_status_names_the_link_refusal_the_run_meets_restoring_an_edited_output(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    modes: list[str],
+) -> None:
+    """p/make's output was edited by hand, so the run restores it from the cache; the cache is on
+    a mount where this project cannot register, and the checkout modes hold no copy, so the run
+    refuses to link the object and fails p/make: `pivot status` says so first, with the run's
+    reason, and the edited output stays."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        helpers.edited_producer(runner, root)
+        config_path = root / ".pivot" / "config.yaml"
+        config_path.write_text(yaml.safe_dump({"cache": {"checkout_mode": modes}}))
+        helpers.register_on_a_read_only_mount(monkeypatch, root / ".pivot" / "cache")
+
+        shown = runner.invoke(cli.cli, ["status", "--json"])
+        ran = runner.invoke(cli.cli, ["repro", "--jsonl"])
+
+        assert shown.exit_code == 0, shown.output
+        assert ran.exit_code == 1, ran.output
+        rows = {row["name"]: row for row in json.loads(shown.stdout)["stages"]}
+        completed = helpers.completed_stages(ran.stdout)["p/make"]
+        reason = completed["reason"]
+        assert isinstance(reason, str), completed
+        assert completed["status"] == "failed", completed
+        assert "Refusing to link" in reason, completed
+        made = rows["p/make"]
+        assert (made["status"], made["outcome"], made["reason"]) == ("stale", "restore", reason), (
+            made,
+            completed,
+        )
+        assert (root / "data" / "p" / "make.txt").read_text() == "HAND EDITED"
+
+
+def _helper_made_elsewhere() -> str:
+    return "made elsewhere"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes any database")
+def test_stage_decisions_refuses_a_pipeline_included_from_another_root_as_the_run_does(
+    set_project_root: pathlib.Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pipeline included from another root keeps its stage's state in that root's state
+    directory, whose database this user cannot write: a stage of it would record a restore's
+    `*.pvt` members there. The library run refuses such a pipeline before any stage
+    (`executor.run(pipeline=...)`), so `stage_decisions` refuses it with the run's error, naming
+    no stage's outcome."""
+    other = tmp_path_factory.mktemp("other")
+    state.StateDB(other / ".pivot").close()
+    for path in (other / ".pivot" / "state.lmdb").iterdir():
+        path.chmod(0o444)
+    with compose.Pipeline("other", root=other) as included:
+        compose.stage(_helper_made_elsewhere)()
+    pipeline = compose.Pipeline("all", root=set_project_root)
+    pipeline.include(included)
+    monkeypatch.chdir(set_project_root)
+
+    with pytest.raises(exceptions.PipelineConfigError, match=r"sets root=") as ran:
+        executor.run(pipeline=pipeline)
+    with pytest.raises(exceptions.PipelineConfigError) as decided:
+        api.stage_decisions(pipeline)
+
+    assert str(decided.value) == str(ran.value)

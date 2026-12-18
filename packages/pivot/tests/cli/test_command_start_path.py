@@ -24,14 +24,16 @@ import pytest
 import yaml
 
 import pivot
+import pivot_tui.run
 from conftest import isolated_pivot_dir, restore_owner_access
 from pivot import cli, compose, exceptions, project, state_dir
 from pivot.cli import _run_common, repro, run
 from pivot.cli import helpers as cli_helpers
 from pivot.engine import agent_rpc, engine, start
 from pivot.storage import mounts
-from tests.cli import test_shared_run_cache
+from tests import helpers
 from tests.cli import test_skip_decision_agreement as agreement
+from tests.cli import tui_stub_runner
 from tests.engine import test_start_writes_agree as read_faults
 
 if TYPE_CHECKING:
@@ -208,9 +210,8 @@ _EXEMPT = frozenset(
 # Each (caller, callee) whose calls are exempt where that caller makes them: the serve session's
 # RPC source's check of the socket path as it adopts the command's claim, the same claim of the
 # session's control socket, not a step on the run's path to its stages; and the state directory
-# a serve session or an interactive watch session (`--watch --tui`) makes for its socket before
-# its first run's start, part of that claim, a write that comes after the state-directory check
-# every surface makes first
+# a serve session makes for its socket before its first run's start, part of that claim, a write
+# that comes after the state-directory check every surface makes first
 _EXEMPT_CALLS = frozenset(
     {
         (
@@ -218,7 +219,6 @@ _EXEMPT_CALLS = frozenset(
             inspect.unwrap(agent_rpc._check_path).__code__,
         ),
         (repro._run_serve_mode.__code__, state_dir.ensure_state_dir.__code__),
-        (repro._run_watch_mode.__code__, state_dir.ensure_state_dir.__code__),
     }
 )
 _REFUSALS = (
@@ -745,7 +745,7 @@ _CASES = [
 def remote(moto_services: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> str:
     """A fresh bucket on the in-process moto server, as the URL of a remote that this process's
     environment reaches."""
-    made = test_shared_run_cache._s3_bucket(moto_services["s3"])
+    made = helpers.s3_bucket(moto_services["s3"])
     for name, value in made.remote.env.items():
         monkeypatch.setenv(name, value)
     return made.remote.url
@@ -793,10 +793,9 @@ def test_each_prediction_takes_its_runs_steps_to_the_start(
     package), and the serve session's RPC source's check of the socket path as it adopts that
     claim (`agent_rpc._check_path`, where `agent_rpc.AgentRpcSource.run` calls it): the
     session's claim of its control socket is not a step on the run's path to its stages; the
-    state directory a serve session or an interactive watch session makes for that socket
-    (`state_dir.ensure_state_dir`, where `repro._run_serve_mode` and `repro._run_watch_mode`
-    call it), which it writes after the state-directory check that every surface makes first; a
-    watch or serve session's startup snapshot
+    state directory a serve session makes for that socket (`state_dir.ensure_state_dir`, where
+    `repro._run_serve_mode` calls it), which it writes after the state-directory check that
+    every surface makes first; a watch or serve session's startup snapshot
     (`engine.Engine._fingerprint_watched_stages`, with `start.snapshot_error`, which it runs for
     each stage in a worker thread, and `start.params_error`), which refuses nothing: an error
     leaves the session logging and waiting for a reload. A prediction takes that snapshot as
@@ -807,6 +806,13 @@ def test_each_prediction_takes_its_runs_steps_to_the_start(
     (exit 2) are excluded by their class, `--fail-fast` beside `--keep-going` among them:
     `pivot repro --explain` takes that pair (exit 0), as the way it leaves leave-out mode, where
     the run and `--dry-run` refuse it.
+
+    A watch session with its terminal interface (`--watch --tui`) is not traced: what it does
+    before its start that its predictions do not (its stage order, `repro._display_order`; its
+    run of the interface, `_run_common.run_tui_with_engine`; the RPC server's answers to the
+    interface's event poller) is its interactive display, outside the steps. Its refusal is held
+    to its predictions' by outcome
+    (`test_a_tui_watch_session_refuses_a_cycle_as_its_predictions_do`).
 
     The trace does not see a refusal raised in the body of the command or of a call open at
     the start, nor one that a call meets without a `raise` of its own (an `OSError` of an open
@@ -1072,6 +1078,39 @@ def test_a_watch_session_refuses_a_cycle_where_its_first_run_starts(
     assert cycle[0] == 1 and "test/upstream" in cycle[1] and "test/downstream" in cycle[1], cycle
     assert missing_in_session == missing, "the session refused before the start's tracked files"
     assert cycle_in_session == cycle, "the session refused the cycle with another error"
+
+
+def test_a_tui_watch_session_refuses_a_cycle_as_its_predictions_do(
+    mock_discovery: compose.Pipeline,
+    runner: CliRunner,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A watch session with its terminal interface, which the step trace does not follow
+    (`test_each_prediction_takes_its_runs_steps_to_the_start`), refuses a cycle in the stage
+    graph with the exit code and the whole error of each prediction of it: `pivot repro --watch
+    --tui`, its interface a stand-in that waits, with no terminal, until the session's engine
+    ends, and `pivot repro --watch --tui --dry-run` and `--explain`."""
+    _register_chain(mock_discovery)
+    _close_a_cycle(mock_discovery)
+    stand_in = tmp_path_factory.mktemp("tui")
+    monkeypatch.setattr(
+        pivot_tui.run,
+        "PivotApp",
+        functools.partial(
+            tui_stub_runner._StubApp,
+            tui_stub_runner.Stub(wait_for_shutdown=True),
+            stand_in,
+            stand_in / "report.json",
+        ),
+    )
+    command = ["repro", "--watch", "--tui"]
+
+    ran = _refusal(runner.invoke(cli.cli, command))
+
+    assert ran[0] == 1 and ran[1] != "", ran
+    for flag in _PREDICTIONS:
+        assert _refusal(runner.invoke(cli.cli, [*command, flag])) == ran, flag
 
 
 @pytest.mark.parametrize("mode", _MODES)

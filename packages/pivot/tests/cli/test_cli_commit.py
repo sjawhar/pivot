@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import functools
+import hashlib
 import json
 import os
 import pathlib
@@ -17,7 +18,7 @@ import pytest
 import yaml
 
 from conftest import isolated_pivot_dir
-from pivot import api, cli, compose, discovery, executor, run_history, types
+from pivot import api, cli, compose, discovery, executor, types
 from pivot.engine import agent_rpc
 from pivot.engine import engine as engine_mod
 from pivot.storage import artifact_lock, cache, lock, state
@@ -1239,22 +1240,28 @@ def _helper_inputs_key(
     root: pathlib.Path,
     stage: str,
     params: dict[str, object],
-    tag: types.ArtifactTag = types.ArtifactTag.DATA,
+    *,
+    cached: bool = True,
 ) -> str:
-    """The run key (``run_history.stage_run_key``, whose encoding tests/test_run_history.py
-    pins) of inputs built here for ``stage``, a stage of `_DECISIONS_PIPELINE` named for its
-    function, and not taken from the registry or a decision: the fingerprint of its code,
-    ``params``, its one input, data/raw/<function>.txt, by that input's name and the bytes on
-    disk there, and its one output, under the stage's name, with ``tag``."""
+    """The run key of the inputs of ``stage``, a stage of `_DECISIONS_PIPELINE` named for its
+    function, built here from those inputs and not by the code under test: the SHA-256 of the
+    JSON record of a run key (tests/test_run_history.py pins its encoding), holding the
+    fingerprint of the stage's code, ``params``, its one input, data/raw/<function>.txt, by that
+    input's name with the hash and executable bit of the bytes on disk there, and its one output,
+    under the stage's name, restorable from the run cache unless ``cached`` is false."""
     function = stage.rpartition("/")[2]
-    dep = helpers.artifact_ref(f"{function}.txt", tag=types.ArtifactTag.INPUT)
-    return run_history.stage_run_key(
-        pipeline.ensure_fingerprint(stage),
-        params,
-        [dep],
-        {dep.identity: cache.hash_file_record(root / "data" / "raw" / f"{function}.txt")},
-        [helpers.artifact_ref(stage, tag=tag)],
-    )
+    raw = cache.hash_file_record(root / "data" / "raw" / f"{function}.txt")
+    record = {
+        "code_manifest": pipeline.ensure_fingerprint(stage),
+        "deps": [[f"{function}.txt", None, raw["hash"], raw["isexec"]]],
+        "directories": "listing",
+        "files": "isexec",
+        "out_specs": [[stage, cached]],
+        "params": params,
+    }
+    return hashlib.sha256(
+        json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
 
 
 def test_commit_with_no_stage_named_commits_exactly_what_stage_decisions_does_not_skip_or_restore(
@@ -1297,9 +1304,7 @@ def test_commit_with_no_stage_named_commits_exactly_what_stage_decisions_does_no
             "demo/changed": _helper_inputs_key(pipeline, root, "demo/changed", {}),
             "demo/revisited": _helper_inputs_key(pipeline, root, "demo/revisited", {}),
             "demo/recorded": _helper_inputs_key(pipeline, root, "demo/recorded", {"note": ""}),
-            "demo/scored": _helper_inputs_key(
-                pipeline, root, "demo/scored", {}, types.ArtifactTag.METRIC
-            ),
+            "demo/scored": _helper_inputs_key(pipeline, root, "demo/scored", {}, cached=False),
         }
         assert {row["stage"]: row["run_key"] for row in decisions if row["stage"] in committed} == (
             keys

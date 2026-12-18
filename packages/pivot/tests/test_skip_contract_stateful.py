@@ -254,8 +254,7 @@ class SkipContractMachine(stateful.RuleBasedStateMachine):
             self.pipeline, None, None, None, single_stage=False, force=False
         )
         predicted = status.explanations_to_status(
-            status.explanations_shown(self.pipeline, walked, None, None),
-            walked=walked,
+            status.explanations_shown(self.pipeline, walked, None, None)
         )
         stale = {info["name"] for info in predicted if info["status"] == PipelineStatus.STALE}
 

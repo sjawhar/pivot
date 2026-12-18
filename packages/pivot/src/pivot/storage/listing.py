@@ -405,14 +405,22 @@ class OnStale(enum.Enum):
     """Refuse it at once, for ``pivot verify``: a fresh clone has no cache to fall back on."""
 
 
-def _warn_stale(source: pathlib.Path | str, problem: str) -> None:
+def _warn_stale(source: pathlib.Path | str, problem: str, commit: str | None) -> None:
     """Warn about the committed listing at ``source`` that a read had to pass over, naming what
-    puts it right, once per process while that file is unchanged on disk; a file at a git
-    revision (``source`` given as text) never changes."""
+    puts it right, once per process while that file is unchanged on disk. A file read at a git
+    revision (``source`` given as text, which names the revision as given) is keyed on the
+    commit it was read at (``commit``), which never changes, so a revision that moves to another
+    commit (``HEAD``, a branch) is warned about again."""
+    if isinstance(source, str):
+        key: pathlib.Path | str = f"{source} at commit {commit}"
+        state = 0
+    else:
+        key = source
+        state = read_warnings.mtime_ns(source)
     read_warnings.warn_once(
         logger,
-        source,
-        0 if isinstance(source, str) else read_warnings.mtime_ns(source),
+        key,
+        state,
         f"{problem}; using the cache's copy of that listing. "
         + exceptions.CorruptListingError.REMEDY,
     )
@@ -501,19 +509,20 @@ def _resolve(
     problem: exceptions.CorruptListingError | None = None,
     dangling_target: str | None = None,
     recorded_by: str = LOCK_OR_PVT_RECORDS,
+    commit: str | None = None,
 ) -> tuple[CheckedBytes, pathlib.Path | str]:
     """The checked bytes of ``record``'s listing and the name ``parse`` gives where they came
     from, by the one rule every reader follows.
 
     ``found`` is the committed listing's bytes (at ``source``: a workspace file, or a file at
-    a git revision), None when there is none; ``problem`` says why a file there could not be
-    read. Committed bytes that hash to ``record`` are taken, once the cache object at
-    ``record``'s hash, when there is one, is checked to hold the same bytes. Bytes that do not,
-    or a file that cannot be read, are passed over for the cache object, which is checked and
-    never changes (``on_stale`` says whether with a warning, or refuses them at once): a shared
-    input listing that a later run of another stage moved on, a lock reverted without its
-    listing, a merge, or a run interrupted between writing the listing and the lock. Only when
-    the cache lacks that object too is the committed file refused.
+    a git revision, read at the git commit ``commit``), None when there is none; ``problem``
+    says why a file there could not be read. Committed bytes that hash to ``record`` are taken,
+    once the cache object at ``record``'s hash, when there is one, is checked to hold the same
+    bytes. Bytes that do not, or a file that cannot be read, are passed over for the cache
+    object, which is checked and never changes (``on_stale`` says whether with a warning, or
+    refuses them at once): a shared input listing that a later run of another stage moved on, a
+    lock reverted without its listing, a merge, or a run interrupted between writing the listing
+    and the lock. Only when the cache lacks that object too is the committed file refused.
 
     ``dangling_target`` is the target ``os.readlink`` gave for a symlink at ``source`` whose
     target does not exist. Such a link gives no bytes, as when no file is there: it is never a
@@ -553,7 +562,7 @@ def _resolve(
         if problem is not None:
             if notice:
                 assert source is not None, "only a named file gives a problem"
-                _warn_stale(source, str(problem))
+                _warn_stale(source, str(problem), commit)
             else:
                 logger.debug("%s; using the cache's copy of that listing", problem)
         return cached.data, f"cache object {record['hash']}"
@@ -723,13 +732,21 @@ def read_found(
     record: DirHash,
     cache_dir: pathlib.Path | None,
     *,
+    commit: str | None,
     recorded_by: str = LOCK_OR_PVT_RECORDS,
 ) -> DirListing:
-    """The listing ``record`` names, by committed bytes read from elsewhere (``found``, a file
-    at a git revision or in another repository, named ``source``; None when there is none) or
-    the cache (``_resolve``), parsed; hash, count and size refusals name ``recorded_by``."""
+    """The listing ``record`` names, by committed bytes read at a git revision (``found``, the
+    file named ``source`` at ``commit``; None when there is none, and ``commit`` None when the
+    revision names no commit) or the cache (``_resolve``), parsed; hash, count and size
+    refusals name ``recorded_by``."""
     data, where = _resolve(
-        found, source, record, cache_dir, on_stale=OnStale.WARN, recorded_by=recorded_by
+        found,
+        source,
+        record,
+        cache_dir,
+        on_stale=OnStale.WARN,
+        recorded_by=recorded_by,
+        commit=commit,
     )
     return parse(data, record, where, recorded_by=recorded_by)
 

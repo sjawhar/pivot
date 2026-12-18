@@ -45,7 +45,6 @@ from pivot import (
     run_history,
     skip,
     stage_def,
-    status,
     yaml_config,
 )
 from pivot import types as pivot_types
@@ -1242,7 +1241,13 @@ def _helper_prepare_w31a(_path: pathlib.Path) -> _Call:
     content = _helper_storage_yaml(550).encode()
     return functools.partial(
         _helper_with_safeloader,
-        functools.partial(restore._parse_lock_data_from_bytes, content),
+        functools.partial(
+            restore._parse_lock_data_from_bytes,
+            content,
+            rel_path=".pivot/stages/p/s.lock",
+            rev="HEAD",
+            commit="c0ffee",
+        ),
     )
 
 
@@ -1250,7 +1255,13 @@ def _helper_error_w31a(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCas
     return _helper_error(
         functools.partial(
             _helper_with_safeloader,
-            functools.partial(restore._parse_lock_data_from_bytes, b": [\n"),
+            functools.partial(
+                restore._parse_lock_data_from_bytes,
+                b": [\n",
+                rel_path=".pivot/stages/p/s.lock",
+                rev="HEAD",
+                commit="c0ffee",
+            ),
         ),
         (None, None, ""),
     )
@@ -1454,7 +1465,6 @@ def _helper_prepare_w10b_status_explain_json(_path: pathlib.Path) -> _Call:
         True,
         False,
         False,
-        walked=status.no_walk(),
     )
 
 
@@ -1474,7 +1484,6 @@ def _helper_error_w10b_status_explain_json(
             True,
             False,
             False,
-            walked=status.no_walk(),
         ),
         (TypeError, None, "Object of type object is not JSON serializable"),
     )

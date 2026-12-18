@@ -432,17 +432,6 @@ async def _rpc_rows(pipeline: api.PipelineLike, api_stages: list[str]) -> dict[s
 
 
 def _text_rows(text: str) -> dict[str, Seen]:
-    labels = {
-        "SKIP": "skip",
-        "RESTORE": "restore",
-        "RESTORE (local run cache)": "run_cache",
-        "RESTORE (remote run cache)": "run_cache",
-        "WILL RUN": "run",
-        "WILL RUN (forced)": "run",
-        "WILL FAIL": "cannot_run",
-        "WAITS": "waits",
-        "NOT YET EXPANDED": "waits",
-    }
     rows = dict[str, Seen]()
     for block in re.split(r"(?:^|\n)Stage: ", text)[1:]:
         name, _, body = block.partition("\n")
@@ -454,7 +443,9 @@ def _text_rows(text: str) -> dict[str, Seen]:
         key = re.search(r"^  Run key: ([0-9a-f]{64})$", body, re.MULTILINE)
         reason = re.search(r"^  Reason: (.+)$", body, re.MULTILINE)
         rows[name] = Seen(
-            labels[status[1]], key[1] if key else None, _waits(reason[1]) if reason else []
+            helpers.EXPLAINED_OUTCOMES[status[1]],
+            key[1] if key else None,
+            _waits(reason[1]) if reason else [],
         )
     return rows
 
@@ -1016,7 +1007,7 @@ def _chain_project(base: pathlib.Path, endpoint: str, length: int) -> _Chain:
     twice under ``base`` (``shared._clones``) with a fresh bucket on the moto server at
     ``endpoint`` as its remote; clone A ran it and pushed its objects and rows there
     (``shared._run_and_push``)."""
-    bucket = shared._s3_bucket(endpoint)
+    bucket = helpers.s3_bucket(endpoint)
     source = base / "source"
     source.mkdir(parents=True)
     stages = [_helper_read, _helper_tail, _helper_last][:length]
@@ -1037,14 +1028,14 @@ def _chain_project(base: pathlib.Path, endpoint: str, length: int) -> _Chain:
     return _Chain(base, made, bucket, run_keys, objects)
 
 
-def _missing_read_project(base: pathlib.Path, endpoint: str) -> tuple[pathlib.Path, shared._Remote]:
+def _missing_read_project(base: pathlib.Path, endpoint: str) -> tuple[pathlib.Path, helpers.Remote]:
     """The ``hash`` pipeline, whose test/read reads by hash the object of a tracked file, run
     under ``base`` with a fresh bucket on the moto server at ``endpoint`` as its remote, pushed
     there, and committed with that tracked file deleted; and a fresh clone of that commit,
     holding test/read's output alone, with the remote."""
     base.mkdir()
     root = _project(base, "hash")
-    remote = shared._s3_bucket(endpoint).remote
+    remote = helpers.s3_bucket(endpoint).remote
     helpers.ok(_cli(root, "config", "set", "remotes.origin", remote.url))
     helpers.ok(_cli(root, "config", "set", "default_remote", "origin"))
     snapshot = root / "snapshot.txt"
@@ -1067,17 +1058,17 @@ def _missing_read_project(base: pathlib.Path, endpoint: str) -> tuple[pathlib.Pa
     return cold, remote
 
 
-def _helper_index_nothing(root: pathlib.Path, remote: shared._Remote) -> None:
+def _helper_index_nothing(root: pathlib.Path, remote: helpers.Remote) -> None:
     """Leave the remote index of the clone at ``root`` empty."""
 
 
-def _helper_index_for_another_url(root: pathlib.Path, remote: shared._Remote) -> None:
+def _helper_index_for_another_url(root: pathlib.Path, remote: helpers.Remote) -> None:
     """Record in the remote index of the clone at ``root`` the object test/read reads, for a URL
     other than ``remote``'s."""
     _index_read_object(root, remote.url + "-other")
 
 
-def _helper_index_for_the_remote(root: pathlib.Path, remote: shared._Remote) -> None:
+def _helper_index_for_the_remote(root: pathlib.Path, remote: helpers.Remote) -> None:
     """Record in the remote index of the clone at ``root`` the object test/read reads, for
     ``remote``'s URL."""
     _index_read_object(root, remote.url)
@@ -1098,7 +1089,7 @@ class _Chain(NamedTuple):
 
     base: pathlib.Path
     made: shared._Clones
-    bucket: shared._Bucket
+    bucket: helpers.S3Bucket
     run_keys: dict[str, str]
     objects: dict[str, bytes]
 
@@ -1111,7 +1102,7 @@ class _RemoteSeeds:
     _base: pathlib.Path
     _endpoint: str
     _chains: dict[int, _Chain]
-    _missing_read: tuple[pathlib.Path, shared._Remote] | None
+    _missing_read: tuple[pathlib.Path, helpers.Remote] | None
 
     def __init__(self, base: pathlib.Path, endpoint: str) -> None:
         self._base = base
@@ -1121,7 +1112,7 @@ class _RemoteSeeds:
 
     def chain(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, length: int
-    ) -> tuple[shared._Clones, shared._Bucket, dict[str, str]]:
+    ) -> tuple[shared._Clones, helpers.S3Bucket, dict[str, str]]:
         """A copy in ``tmp_path`` of the chain of ``length`` stages (``_chain_project``), whose
         bucket holds again what clone A's push left there, which this process's environment
         reaches; and the run key of each stage clone A ran."""
@@ -1151,8 +1142,8 @@ class _RemoteSeeds:
         self,
         tmp_path: pathlib.Path,
         monkeypatch: pytest.MonkeyPatch,
-        index: Callable[[pathlib.Path, shared._Remote], None],
-    ) -> tuple[pathlib.Path, shared._Remote]:
+        index: Callable[[pathlib.Path, helpers.Remote], None],
+    ) -> tuple[pathlib.Path, helpers.Remote]:
         """A copy in ``tmp_path`` of the fresh clone ``_missing_read_project`` makes, whose
         remote this process's environment reaches, and that remote. ``index`` sets up the copy's
         remote index for that remote (``_helper_index_nothing``, ``_helper_index_for_the_remote``,
@@ -1182,7 +1173,7 @@ def _remote_project(
     *,
     asked: bool = True,
     length: int = 3,
-) -> tuple[shared._Clones, shared._Bucket, dict[str, str]]:
+) -> tuple[shared._Clones, helpers.S3Bucket, dict[str, str]]:
     """The chain of ``length`` stages that clone A ran and pushed (``_RemoteSeeds.chain``),
     with the remote run cache on in clone B where ``asked``."""
     made, bucket, run_keys = remote_seeds.chain(tmp_path, monkeypatch, length)
@@ -1393,11 +1384,11 @@ def _serving[S: http.server.ThreadingHTTPServer](server: S) -> Iterator[S]:
 # How a test spoils p/first's row read: given clone A and B, their bucket, p/first's run key, the
 # test's exit stack and its monkeypatch, it returns the cause each surface names for the miss
 type _RowMiss = Callable[
-    [shared._Clones, shared._Bucket, str, contextlib.ExitStack, pytest.MonkeyPatch], str
+    [shared._Clones, helpers.S3Bucket, str, contextlib.ExitStack, pytest.MonkeyPatch], str
 ]
 
 
-def _helper_put_row(bucket: shared._Bucket, key: str, body: bytes) -> None:
+def _helper_put_row(bucket: helpers.S3Bucket, key: str, body: bytes) -> None:
     """Put ``body`` on the remote as p/first's row at run key ``key``."""
     row_key = keys.run_cache_key(shared._PREFIX, "p/first", key)
     bucket.client.put_object(Bucket=bucket.name, Key=row_key, Body=body)
@@ -1405,7 +1396,7 @@ def _helper_put_row(bucket: shared._Bucket, key: str, body: bytes) -> None:
 
 def _helper_row_not_json(
     made: shared._Clones,
-    bucket: shared._Bucket,
+    bucket: helpers.S3Bucket,
     key: str,
     stack: contextlib.ExitStack,
     monkeypatch: pytest.MonkeyPatch,
@@ -1416,7 +1407,7 @@ def _helper_row_not_json(
 
 def _helper_row_of_other_outputs(
     made: shared._Clones,
-    bucket: shared._Bucket,
+    bucket: helpers.S3Bucket,
     key: str,
     stack: contextlib.ExitStack,
     monkeypatch: pytest.MonkeyPatch,
@@ -1430,7 +1421,7 @@ def _helper_row_of_other_outputs(
 
 def _helper_row_object_missing(
     made: shared._Clones,
-    bucket: shared._Bucket,
+    bucket: helpers.S3Bucket,
     key: str,
     stack: contextlib.ExitStack,
     monkeypatch: pytest.MonkeyPatch,
@@ -1453,7 +1444,7 @@ def _helper_fault_endpoint(
 
 def _helper_row_read_refused(
     made: shared._Clones,
-    bucket: shared._Bucket,
+    bucket: helpers.S3Bucket,
     key: str,
     stack: contextlib.ExitStack,
     monkeypatch: pytest.MonkeyPatch,
@@ -1464,7 +1455,7 @@ def _helper_row_read_refused(
 
 def _helper_row_read_error(
     made: shared._Clones,
-    bucket: shared._Bucket,
+    bucket: helpers.S3Bucket,
     key: str,
     stack: contextlib.ExitStack,
     monkeypatch: pytest.MonkeyPatch,
@@ -1634,7 +1625,7 @@ def test_an_incremental_metric_or_unsafe_stage_with_no_matching_lock_reads_no_ro
                 run_cache_entry=entry,
             ),
         )
-    bucket = shared._s3_bucket(request.getfixturevalue("moto_services")["s3"])
+    bucket = helpers.s3_bucket(request.getfixturevalue("moto_services")["s3"])
     for name, value in bucket.remote.env.items():
         monkeypatch.setenv(name, value)
     bucket.client.put_object(
@@ -1910,7 +1901,7 @@ def test_absent_objects_read_by_hash_are_run(
     tmp_path: pathlib.Path,
     remote_seeds: _RemoteSeeds,
     monkeypatch: pytest.MonkeyPatch,
-    index: Callable[[pathlib.Path, shared._Remote], None],
+    index: Callable[[pathlib.Path, helpers.Remote], None],
 ) -> None:
     """The fresh clone's cache lacks the object test/read read by hash, and no remote index entry
     records it for the remote's URL: every surface runs the stage, and each that shows a recovery

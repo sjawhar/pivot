@@ -10,7 +10,17 @@ from typing import TYPE_CHECKING, NamedTuple
 import click
 import tqdm
 
-from pivot import config, display, exceptions, expansion, gc_guard, project, registry, types
+from pivot import (
+    config,
+    display,
+    exceptions,
+    expansion,
+    gc_guard,
+    project,
+    read_warnings,
+    registry,
+    types,
+)
 from pivot import status as status_mod
 from pivot.cli import completion, console
 from pivot.cli import decorators as cli_decorators
@@ -92,21 +102,21 @@ class Explained(NamedTuple):
     """Each orphaned instance the run would remove, mapped to its stage or mapped stage."""
     left_out_targets: dict[str, exceptions.DependencyNotFoundError]
     """Each target the run leaves out (leave-out mode), as given, with its cause."""
-    walked: status_mod.WalkResult
-    """The walk that decided ``explanations``: a stage the run does not take as current
-    (``status.WalkResult.current``) would run, or fail, where its step failed."""
 
 
 @contextlib.contextmanager
 def _warnings_held_back() -> Iterator[None]:
-    """Hold back each warning pivot logs inside the block, which ``pivot``'s loggers take ERROR
-    as their level for, so a walk that only feeds `pivot status`'s reports names no lock or
-    listing again, and none of a stage the command does not show."""
+    """Hold back each warning pivot logs inside the block, so a walk that only feeds `pivot
+    status`'s reports names no lock or listing again, and none of a stage the command does not
+    show: each read's warning through ``read_warnings.held_back``, whatever level its logger
+    has, and counted as not given, and every other warning through ``pivot``'s loggers, which
+    take ERROR as their level."""
     logger = logging.getLogger("pivot")
     level = logger.level
     logger.setLevel(max(level, logging.ERROR))
     try:
-        yield
+        with read_warnings.held_back():
+            yield
     finally:
         logger.setLevel(level)
 
@@ -194,7 +204,6 @@ def explained(  # noqa: PLR0913 - the run's options beside its start
         rows=explain_rows(result, pipeline),
         orphans=status_mod.orphaned_instances(pipeline, result, removing),
         left_out_targets=started.left_out_targets,
-        walked=walked,
     )
 
 
@@ -305,6 +314,7 @@ def status(  # noqa: PLR0913 - one value per option
     pipeline_status = list[PipelineStatusInfo]()
     pipeline_explanations = list[StageExplanation]()
     not_expanded = list[PipelineStatusInfo]()
+    unexpanded_rows = list[console.ExplainRow]()
     orphaned = list[PipelineStatusInfo]()
     tracked_status = list[TrackedFileInfo]()
     remote_status: RemoteSyncInfo | None = None
@@ -332,6 +342,7 @@ def status(  # noqa: PLR0913 - one value per option
             reported = everything.mapped
         all_stages = cli_helpers.get_all_stages()
         not_expanded = status_mod.not_expanded_status(pipeline, expansion_result)
+        unexpanded_rows = explain_rows(expansion_result, pipeline)
         # An instance whose key left its producer's listing, or that a stage keeps from when it
         # was mapped: of each stage and mapped stage a run of the same targets reaches and does
         # not refuse to expand, by that run's own plan and its walk, and none where that run
@@ -360,7 +371,7 @@ def status(  # noqa: PLR0913 - one value per option
         if explain:
             pipeline_explanations = explanations
         else:
-            pipeline_status = status_mod.explanations_to_status(explanations, walked=walked)
+            pipeline_status = status_mod.explanations_to_status(explanations)
 
     if show_tracked:
         # Show progress bar only on TTY and not in quiet/JSON mode
@@ -413,10 +424,10 @@ def status(  # noqa: PLR0913 - one value per option
     if check_imports:
         import_statuses = status_mod.get_import_status(project_root, skip=skip)
 
-    # Compute counts once for suggestions and output; a stage the run does not take as current
-    # counts stale, as its status row does
+    # Compute counts once for suggestions and output; a stage that will run counts stale, as its
+    # status row does
     if explain and pipeline_explanations:
-        stale_count = sum(1 for e in pipeline_explanations if not walked.current(e))
+        stale_count = sum(1 for e in pipeline_explanations if e["will_run"])
         recoveries = [e["recovery"] for e in pipeline_explanations if "recovery" in e]
     else:
         stale_count = sum(1 for s in pipeline_status if s["status"] == PipelineStatus.STALE)
@@ -470,7 +481,6 @@ def status(  # noqa: PLR0913 - one value per option
                 show_stages,
                 show_tracked,
                 show_remote,
-                walked=walked,
             )
         else:
             _output_json(
@@ -492,15 +502,7 @@ def status(  # noqa: PLR0913 - one value per option
                 suggestions,
                 show_tracked,
                 rows=[
-                    *(
-                        console.ExplainRow(
-                            NOT_EXPANDED_ROW,
-                            row["name"],
-                            row["reason"],
-                            outcome=row["outcome"] if "outcome" in row else None,
-                        )
-                        for row in not_expanded
-                    ),
+                    *unexpanded_rows,
                     *(
                         console.ExplainRow(ORPHANED_ROW, row["name"], row["reason"])
                         for row in orphaned
@@ -568,11 +570,9 @@ def _output_explain_json(
     show_stages: bool,
     show_tracked: bool,
     show_remote: bool,
-    *,
-    walked: status_mod.WalkResult,
 ) -> None:
-    """Output status with detailed explanations as JSON. A stage the run does not take as
-    current (``status.WalkResult.current`` of ``walked``) is stale, whatever outcome it keeps."""
+    """Output status with detailed explanations as JSON. A stage that will run is stale,
+    whatever outcome it keeps."""
     data = ExplainOutput()
 
     if show_stages:
@@ -581,7 +581,7 @@ def _output_explain_json(
         for exp in explanations:
             stage_data = ExplainStageJson(
                 name=exp["stage_name"],
-                status="cached" if walked.current(exp) else "stale",
+                status="stale" if exp["will_run"] else "cached",
                 reason=display.redact_url_credentials(exp["reason"]),
                 will_run=exp["will_run"],
                 is_forced=exp["is_forced"],
@@ -712,8 +712,8 @@ def output_explain_text(
     """Output detailed stage explanations as formatted text, then each of ``rows`` (a mapped
     stage, ``Pipeline.map``, or an instance of one) in its order, then a summary that counts
     ``will_run`` of the explanations among those that will run, the rest unchanged, and the rows
-    by kind, in the order the kinds first come. `pivot status` counts each stage the run does not
-    take as current (``status.WalkResult.current``), a run's prediction each by its outcome."""
+    by kind, in the order the kinds first come. `pivot status` and a run's prediction both count
+    each explanation whose ``will_run`` is set."""
     sections_printed = 0
 
     # Always show stage explanations section

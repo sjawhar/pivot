@@ -91,9 +91,7 @@ def _helper_status(
     _, walked = status.walk_decisions(
         pipeline, targets, targets, None, single_stage=False, force=False
     )
-    return status.explanations_to_status(
-        status.explanations_shown(pipeline, walked, targets, None), walked=walked
-    )
+    return status.explanations_to_status(status.explanations_shown(pipeline, walked, targets, None))
 
 
 # =============================================================================

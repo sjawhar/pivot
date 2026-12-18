@@ -47,7 +47,13 @@ sys.modules[_SHELL_ISOLATION].isolate_from_shell(os.environ)
 isolate_session_home = sys.modules[_SHELL_ISOLATION].isolate_session_home
 isolate_home = sys.modules[_SHELL_ISOLATION].isolate_home
 
-from pivot import discovery, installed_distributions, loaded_source, project  # noqa: E402
+from pivot import (  # noqa: E402
+    discovery,
+    installed_distributions,
+    loaded_source,
+    project,
+    read_warnings,
+)
 from pivot.compose import Pipeline  # noqa: E402
 from pivot.config import io as config_io  # noqa: E402
 from pivot.executor import core as executor_core  # noqa: E402
@@ -277,6 +283,7 @@ def reset_pivot_state(_default_project_root: pathlib.Path) -> Generator[None]:
     project._project_root_cache = _default_project_root
     config_io.clear_config_cache()
     installed_distributions.reset()
+    read_warnings.reset()
     for name in _PIVOT_LOGGERS:
         logging.getLogger(name).handlers.clear()
     yield

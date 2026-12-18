@@ -3,18 +3,15 @@ from __future__ import annotations
 import errno
 import logging
 import os
-from typing import TYPE_CHECKING
+import pathlib
 
 import pytest
 
-from pivot import types
+from pivot import config, decision_inputs, exceptions, run_history, types
 from pivot.storage import cache, listing, lock, stage_files
 from pivot.storage import store as store_mod
 from pivot.types import FileHash, LockData
 from tests import helpers
-
-if TYPE_CHECKING:
-    import pathlib
 
 
 def _helper_rewrite(path: pathlib.Path, data: bytes) -> None:
@@ -227,7 +224,7 @@ def test_foreseen_restores_keep_the_directory_an_earlier_restore_makes_writable(
             restore=False,
             foresee=True,
             report_changes=True,
-            writable=writable,
+            foreseen=None if writable is None else cache.ForeseenRestores(None, writable),
         )
 
     kept = foreseen(set())
@@ -239,3 +236,183 @@ def test_foreseen_restores_keep_the_directory_an_earlier_restore_makes_writable(
     assert raised.value.filename == str(store.resolve_display_path(added))
     assert restored is True
     assert [store.resolve_display_path(ref).read_text() for ref in (replaced, added)] == ["a", "b"]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes into any directory")
+@pytest.mark.parametrize("stop", ["unrecorded empty directory", "unavailable"])
+@pytest.mark.parametrize("fault", ["read-only mount", "replaced in a read-only directory"])
+def test_a_foreseen_restore_stops_at_the_output_the_restore_stops_at(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, stop: str, fault: str
+) -> None:
+    """A remote row's outputs D, a directory, then F, a file: the run's restore stops at D, which
+    holds an empty directory its listing does not record, or whose listing it cannot get, and
+    restores nothing. A foreseen restore stops there too: it meets nothing at F, where a read-only
+    mount would refuse the restore, and keeps no directory F's replace would make writable."""
+    store, directory_ref, record, stage_lock = _helper_listed_output(tmp_path)
+    members = listing.read(stage_lock.output_listing_path(directory_ref.identity), record, None)
+    directory = store.prepare_output(directory_ref)
+    (directory / "a.txt").write_text("a")
+    (directory / "empty").mkdir()
+    file_ref = helpers.artifact_ref("other/stage")
+    file_path = store.prepare_output(file_ref)
+    if fault == "read-only mount":
+        helpers.mount_read_only(monkeypatch, file_path.parent)
+    else:
+        file_path.write_text("edited")
+        file_path.parent.chmod(0o555)
+    writable = set[pathlib.Path]()
+
+    checked = stage_files.restore_outputs_to_hashes(
+        store,
+        [directory_ref, file_ref],
+        {
+            directory_ref.identity: record,
+            file_ref.identity: FileHash(hash="0123456789abcdef", isexec=False),
+        },
+        None,
+        restore=False,
+        foresee=True,
+        report_changes=True,
+        downloads={record["hash"]: members} if stop == "unrecorded empty directory" else {},
+        foreseen=cache.ForeseenRestores(None, writable),
+    )
+
+    assert (checked.available, checked.empty_dirs_unrecorded, checked.unavailable) == (
+        False,
+        [directory_ref] if stop == "unrecorded empty directory" else [],
+        [] if stop == "unrecorded empty directory" else [directory_ref],
+    )
+    assert writable == set()
+
+
+@pytest.mark.parametrize("kind", ["fifo", "directory", "dangling_symlink"])
+def test_a_foreseen_row_restore_refuses_a_read_object_the_download_cannot_publish(
+    set_project_root: pathlib.Path, kind: str
+) -> None:
+    """A remote row whose run read object H by hash: the run downloads H into the cache before it
+    restores, and the download keeps whatever stands at H's path, so where a FIFO, a directory or
+    a symlink to nothing stands there, and the remote index does not record H, the restore finds
+    H unavailable (``reads.unavailable``) and uses no row. A foreseen restore given the downloads
+    refuses the row alike, and takes it where nothing stands at H's path."""
+    (set_project_root / ".pivot" / "cache" / "files").mkdir(parents=True)
+    store = helpers.workspace_store(set_project_root, {})
+    assert store.cache_dir is not None
+    ref = helpers.artifact_ref(helpers.WORKER_STAGE)
+    store.prepare_output(ref)
+    read = "fedcba9876543210"
+    entry = run_history.RunCacheEntry(
+        run_id="the-run",
+        output_hashes=[
+            {"path": types.identity_key(ref.identity), "hash": "0123456789abcdef", "isexec": False}
+        ],
+        reads=[read],
+    )
+
+    def foreseen() -> decision_inputs.RunCacheSkipResult | None:
+        return decision_inputs.try_skip_via_run_cache(
+            entry, [ref], store, None, restore=False, foresee=True, downloads={}
+        )
+
+    free = foreseen()
+    read_path = cache.get_cache_path(store.cache_dir, read)
+    read_path.parent.mkdir()
+    helpers.occupy(read_path, kind)
+    occupied = foreseen()
+
+    assert free is not None
+    assert occupied is None
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes into any directory")
+@pytest.mark.parametrize("mode", [0o755, 0o555], ids=["owner bit set", "owner bit clear"])
+def test_a_replace_in_a_directory_this_user_cannot_make_writable_meets_eacces(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mode: int
+) -> None:
+    """An output file that differs from its record, in a directory another user owns and this
+    user cannot write: the run's restore makes a directory writable only where the owner's write
+    bit is clear and this user owns it (``cache._checkout_from_cache``), so here it meets EACCES
+    naming the output before it writes, and a foreseen restore meets it alike and keeps no
+    directory it makes writable."""
+    (tmp_path / ".pivot" / "cache" / "files").mkdir(parents=True)
+    store = helpers.workspace_store(tmp_path, {})
+    assert store.cache_dir is not None
+    ref = helpers.artifact_ref(helpers.WORKER_STAGE)
+    output = store.prepare_output(ref)
+    output.write_text("recorded")
+    hashes = {ref.identity: cache.save_to_cache(output, store.cache_dir)}
+    output.unlink()
+    output.write_text("edited")
+    helpers.owned_by_another_user(monkeypatch, output.parent, mode)
+    writable = set[pathlib.Path]()
+
+    with pytest.raises(PermissionError) as foreseen:
+        stage_files.restore_outputs_to_hashes(
+            store,
+            [ref],
+            hashes,
+            None,
+            restore=False,
+            foresee=True,
+            foreseen=cache.ForeseenRestores(None, writable),
+        )
+    with pytest.raises(PermissionError) as restored:
+        stage_files.restore_outputs_to_hashes(store, [ref], hashes, None)
+
+    assert [(error.value.errno, error.value.filename) for error in (foreseen, restored)] == [
+        (errno.EACCES, str(output))
+    ] * 2
+    assert writable == set()
+    assert output.read_text() == "edited"
+
+
+@pytest.mark.parametrize("output", ["file", "directory linked whole", "directory file by file"])
+def test_a_foreseen_restore_meets_the_link_refusal_the_run_meets(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, output: str
+) -> None:
+    """Where the run's registration refuses this process's links into the cache (its filesystem
+    is read-only here) and no COPY is among the checkout modes, the run's restore refuses at its
+    first link into the cache (``cache.refuse_unregistered_link``): a file's object, a directory's
+    whole tree where it links the tree as it is, else the directory's first file. A foreseen
+    restore told of that refusal (``cache.ForeseenRestores.refused_root``) meets the same one."""
+    cache_root = tmp_path / ".pivot" / "cache"
+    (cache_root / "files").mkdir(parents=True)
+    modes = [
+        config.CheckoutMode.SYMLINK
+        if output == "directory linked whole"
+        else config.CheckoutMode.HARDLINK
+    ]
+    store = store_mod.WorkspaceStore(
+        project_root=tmp_path,
+        pipeline_name="skip",
+        input_bindings={},
+        cache_dir=cache_root / "files",
+        checkout_modes=modes,
+    )
+    if output == "file":
+        ref = helpers.artifact_ref(helpers.WORKER_STAGE)
+        path = store.prepare_output(ref)
+        path.write_text("a")
+    else:
+        ref = helpers.artifact_ref(helpers.WORKER_STAGE, tag=types.ArtifactTag.DIRECTORY)
+        path = store.prepare_output(ref)
+        (path / "a.txt").write_text("a")
+    hashes = {ref.identity: cache.save_to_cache(path, cache_root / "files", checkout_modes=modes)}
+    cache.remove_output(path)
+
+    with pytest.raises(exceptions.CacheError) as foreseen:
+        stage_files.restore_outputs_to_hashes(
+            store,
+            [ref],
+            hashes,
+            None,
+            restore=False,
+            foresee=True,
+            foreseen=cache.ForeseenRestores(cache_root, set()),
+        )
+    monkeypatch.setattr(cache, "_UNREGISTERED_ROOTS", dict[str, str]())
+    cache.refuse_links_from(cache_root, (cache_root,))
+    with pytest.raises(exceptions.CacheError) as restored:
+        stage_files.restore_outputs_to_hashes(store, [ref], hashes, None)
+
+    assert str(foreseen.value) == str(restored.value)
+    assert str(foreseen.value).startswith("Refusing to link"), foreseen.value

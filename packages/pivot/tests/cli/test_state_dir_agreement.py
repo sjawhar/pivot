@@ -111,6 +111,16 @@ def _unreadable_config(root: pathlib.Path) -> None:
     (root / ".pivot" / "config.yaml").chmod(0)
 
 
+def _unwritable_data_file(root: pathlib.Path) -> None:
+    """`.pivot` holds the state database a run filled, but this user cannot write its data file."""
+    (root / ".pivot" / "state.lmdb" / "data.mdb").chmod(0o444)
+
+
+def _unwritable_lock_file(root: pathlib.Path) -> None:
+    """`.pivot` holds the state database a run filled, but this user cannot write its lock file."""
+    (root / ".pivot" / "state.lmdb" / "lock.mdb").chmod(0o444)
+
+
 def _errors(proc: subprocess.CompletedProcess[str]) -> list[str]:
     return [line for line in proc.stderr.splitlines() if line.startswith("Error: ")]
 
@@ -192,6 +202,50 @@ def test_each_surface_refuses_with_the_run_s_line_where_the_run_refuses(
 
 
 @pytest.mark.parametrize(
+    ("state", "file_name"),
+    [
+        pytest.param(_unwritable_data_file, "data.mdb", id="data-file", marks=_AS_ROOT),
+        pytest.param(_unwritable_lock_file, "lock.mdb", id="lock-file", marks=_AS_ROOT),
+    ],
+)
+def test_each_surface_refuses_with_the_run_s_line_where_this_user_cannot_write_the_database(
+    tmp_path: pathlib.Path,
+    seeds: agreement._Seeds,
+    state: Callable[[pathlib.Path], None],
+    file_name: str,
+) -> None:
+    """The state database is there, but this user cannot write one of its files, so the run
+    refuses before any stage in one line naming that file, though test/a's params changed: every
+    command refuses in just that way, `pivot status --explain` too, `stage_decisions` and the RPC
+    name every stage cannot_run with it and no run key, and commit records no stage."""
+    root, _ = seeds.copy(tmp_path, "chain")
+    agreement._params(root, {"test/a": {"value": "b"}})
+    state(root)
+
+    (error,) = _errors(_refused_by_the_run(root))
+
+    assert error == (
+        "Error: this user cannot open the state database to write: "
+        + str(root / ".pivot" / "state.lmdb" / file_name)
+    ), error
+    _assert_each_command_refuses(root, error)
+    explained = agreement._cli(root, "status", "--explain")
+    assert (explained.returncode, _errors(explained)) == (1, [error]), explained.stderr
+    refused = ("cannot_run", None, list[str](), error.removeprefix("Error: "))
+    rows = agreement._api_rows(root)
+    assert [row["stage"] for row in rows] == _STAGES, rows
+    assert [(row["outcome"], row["run_key"], row["waits_on"], row["reason"]) for row in rows] == [
+        refused
+    ] * len(_STAGES), rows
+    with agreement._loaded(root) as pipeline:
+        rpc = anyio.run(agreement._rpc_rows, pipeline, _STAGES)
+    assert {
+        name: (row["outcome"], row["run_key"], row["waits_on"], row["reason"])
+        for name, row in rpc.items()
+    } == dict.fromkeys(_STAGES, refused), rpc
+
+
+@pytest.mark.parametrize(
     "seeded", [pytest.param(False, id="fresh"), pytest.param(True, id="seeded")]
 )
 @pytest.mark.parametrize(
@@ -236,6 +290,9 @@ def test_a_mapped_stage_is_cannot_run_with_the_run_s_line_where_the_run_refuses(
     [
         pytest.param(_file_in_place, exceptions.StateDirTargetError, id="file-in-place"),
         pytest.param(_without_database, PermissionError, id="without-database", marks=_AS_ROOT),
+        pytest.param(
+            _unwritable_data_file, PermissionError, id="unwritable-database", marks=_AS_ROOT
+        ),
     ],
 )
 def test_a_watch_session_waits_for_an_edit_where_the_run_refuses(

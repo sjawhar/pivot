@@ -48,6 +48,7 @@ import errno
 import functools
 import io
 import os
+import pathlib
 import shutil
 import stat
 from typing import TYPE_CHECKING, Annotated, Any, NamedTuple
@@ -68,7 +69,6 @@ from pivot.types import OnError
 from tests import conftest, helpers
 
 if TYPE_CHECKING:
-    import pathlib
     from collections.abc import Callable, Generator, Iterator
 
 _INPUT = "data/raw/input.txt"
@@ -171,9 +171,24 @@ def _helper_project(root: pathlib.Path) -> pathlib.Path:
 
 
 @pytest.fixture(scope="module")
-def built(tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
-    """``_helper_project``'s project, built once for the tests that start from it."""
-    return _helper_project(tmp_path_factory.mktemp("built") / "project")
+def built_store(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[pathlib.Path, list[pathlib.Path]]:
+    """The module's directory for ``built``, and the project made there once made."""
+    return tmp_path_factory.mktemp("built"), list[pathlib.Path]()
+
+
+@pytest.fixture
+def built(built_store: tuple[pathlib.Path, list[pathlib.Path]]) -> pathlib.Path:
+    """``_helper_project``'s project, made once for the module by the first test that asks for
+    it. A test's own fixtures make it, not a module-scoped one: conftest records this module's
+    rewritten source for each test (``_record_assertion_rewritten_test_source``), and before that
+    record pivot cannot read the source of the stages defined here, so ``_helper_project`` would
+    fingerprint them as unreadable and warm nothing for the modes."""
+    root, made = built_store
+    if not made:
+        made.append(_helper_project(root / "project"))
+    return made[0]
 
 
 def _helper_copy(built: pathlib.Path, root: pathlib.Path) -> pathlib.Path:
@@ -785,6 +800,7 @@ def test_a_prediction_starts_as_the_run_starts_under_each_read_fault(
     """Under each fault a read shows, at each path either mode touches, ``start.plan`` with the
     run's writes and without them ends alike and reads alike, and without them writes nothing
     (the module docstring)."""
+    # A project of its own, not ``built``: these cases run measurably slower on copies of that one
     project = _helper_project(tmp_path / "project")
     fault_free = _helper_compare(project, tmp_path, mode, flags)
     assert fault_free.departures == []
@@ -829,6 +845,7 @@ def test_a_fault_only_the_write_tells_is_the_runs_own(
     failure, recorded in ``own``, and the prediction, which makes no write, ends as it ends
     without it. A lock file this user cannot open is read-visible, so ``permission`` in
     ``_FAULTS`` covers it."""
+    # A project of its own, not ``built``: these cases run measurably slower on copies of that one
     project = _helper_project(tmp_path / "project")
     fault_free = _helper_compare(project, tmp_path, mode, flags)
     assert fault_free.departures == []

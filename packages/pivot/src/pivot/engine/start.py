@@ -151,18 +151,18 @@ def plan(  # noqa: PLR0913 - the run's options
        session shows them, with its pipeline invalid. ``fingerprinting``, where given, is held
        around each stage's fingerprint (``engine.Engine.fingerprinting``).
     1. The pipeline's state directories are the ones it loaded with (``discovery``). Then the
-       state directory: the run refuses where it has no state database and cannot make one, as
-       reads tell (``state_dir.start_refusal``), the one check every command that predicts or
-       decides it makes too. Then the pipeline's source files are the ones it loaded with, and
-       no cache in the project hides one of its workspace paths (``discovery``).
+       state directory: the run refuses where it has no state database and cannot make one, or
+       has one this user cannot write, as reads tell (``state_dir.start_refusal``), the one check
+       every command that predicts or decides it makes too. Then the pipeline's source files are
+       the ones it loaded with, and no cache in the project hides one of its workspace paths
+       (``discovery``).
     2. The registration in ``cache_dir`` (``writes``: ``naming.register_use``; else
        ``naming.check_use``).
     3. The mapped targets: an instance target stands for its template, which adds that instance
        alone (``expansion.mapped_targets``). Then the state database, which the run's settles
-       read and its results write (``state.open_state_database``): in both modes, a database
-       there that this user cannot write refuses; with ``writes``, the open, which makes the
-       state directory and the database, and a cache in the project that has no ignore file is
-       named (``config.get_cache_dir``); without, the same open read-only.
+       read and its results write (``state.open_state_database``): with ``writes``, the open,
+       which makes the state directory and the database, and a cache in the project that has no
+       ignore file is named (``config.get_cache_dir``); without, the same open read-only.
     4. The tracked files (``executor.core.verify_tracked_files``, which restores with
        ``checkout_missing`` and ``writes``), a missing one tolerated in leave-out mode and in a
        run given targets, whose restore keeps stopping on a failure. A tracked path that cannot

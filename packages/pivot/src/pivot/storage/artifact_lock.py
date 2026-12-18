@@ -79,29 +79,22 @@ def lock_path(lock_dir: pathlib.Path, key: str) -> pathlib.Path:
 
 def acquire_problem(lock_dir: pathlib.Path, requests: list[LockRequest]) -> OSError | None:
     """The error taking the artifact locks of ``requests`` in ``lock_dir`` meets, as reads tell,
-    or None: making ``lock_dir`` (``config.make_dirs``), then opening each lock file in the order
-    it takes them, to read and write, made where none is, symlinks followed. The run's
-    ``LocalFlockLockService.acquire_many`` raises it where its make or one of its opens fails, and
-    a prediction, which takes no lock, raises it where its run would take them, so both end with
-    the same error from this one check. A FIFO opened to read and write does not wait; what only
-    the attempt tells (a full disk, an I/O error, a change between the read and the open) is the
-    run's alone."""
-    if not os.path.isdir(lock_dir):
-        if os.path.lexists(lock_dir):
-            # Another settle of the run can make the directory between the two reads
-            if not os.path.isdir(lock_dir):
-                return _error(errno.EEXIST, lock_dir)
-        elif (number := state_dir_mod.creation_errno(lock_dir)) is not None:
-            return _error(number, lock_dir)
+    or None: making ``lock_dir`` (``config.make_dirs``, as ``state_dir.made_dirs_problem``
+    foresees it), named by ``lock_dir`` whichever directory on the way fails, then opening each
+    lock file in the order it takes them, to read and write, made where none is, symlinks
+    followed. The run's ``LocalFlockLockService.acquire_many`` raises it where its make or one of
+    its opens fails, and a prediction, which takes no lock, raises it where its run would take
+    them, so both end with the same error from this one check. A FIFO opened to read and write
+    does not wait; what only the attempt tells (a full disk, an I/O error, a change between the
+    read and the open) is the run's alone."""
+    problem = state_dir_mod.made_dirs_problem(lock_dir)
+    if problem is not None:
+        return OSError(problem.errno, problem.strerror, os.fspath(lock_dir))
     for key in sorted({request["key"] for request in requests}):
         problem = _open_problem(lock_path(lock_dir, key))
         if problem is not None:
             return problem
     return None
-
-
-def _error(number: int, path: pathlib.Path) -> OSError:
-    return OSError(number, os.strerror(number), str(path))
 
 
 def _open_problem(path: pathlib.Path) -> OSError | None:
@@ -112,21 +105,23 @@ def _open_problem(path: pathlib.Path) -> OSError | None:
         mode = os.stat(path).st_mode
     except FileNotFoundError:
         number = state_dir_mod.creation_errno(path.parent)
-        return None if number is None else _error(number, path)
+        return None if number is None else state_dir_mod.os_error(number, path)
     except OSError as error:
         return error
     if stat.S_ISDIR(mode):
-        return _error(errno.EISDIR, path)
+        return state_dir_mod.os_error(errno.EISDIR, path)
     if stat.S_ISSOCK(mode):
-        return _error(errno.ENXIO, path)
+        return state_dir_mod.os_error(errno.ENXIO, path)
     try:
         read_only = state_dir_mod.on_read_only(path)
     except OSError:
         # A filesystem that gives no statfs: no read tells a read-only mount there
         read_only = False
     if read_only:
-        return _error(errno.EROFS, path)
-    return None if os.access(path, os.R_OK | os.W_OK) else _error(errno.EACCES, path)
+        return state_dir_mod.os_error(errno.EROFS, path)
+    return (
+        None if os.access(path, os.R_OK | os.W_OK) else state_dir_mod.os_error(errno.EACCES, path)
+    )
 
 
 # ---------------------------------------------------------------------------

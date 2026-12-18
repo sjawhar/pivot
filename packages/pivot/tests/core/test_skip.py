@@ -152,6 +152,31 @@ def test_returns_all_changes() -> None:
     assert len(result.get("dep_changes", [])) > 0
 
 
+@pytest.mark.parametrize("explain", [True, False])
+def test_check_stage_takes_explain_and_makes_every_comparison(explain: bool) -> None:
+    """A caller outside this repository passes the lock's inputs positionally and ``explain``:
+    either value gives the full comparison, the one ``decide`` reads, with its ``changed``,
+    ``reason`` and ``code_changes``."""
+    lock_data = _helper_make_lock_data()
+    dep_hashes: dict[ArtifactIdentity, HashInfo] = {
+        _id("input"): FileHash(hash="hash_a", isexec=False)
+    }
+    fingerprint, params, out_paths = (
+        {"func:main": "DIFFERENT"},
+        {"lr": 0.99},
+        [_id("stage", "output")],
+    )
+
+    result = skip.check_stage(
+        lock_data, fingerprint, params, dep_hashes, out_paths, explain=explain
+    )
+
+    assert result == skip.check_stage(lock_data, fingerprint, params, dep_hashes, out_paths)
+    assert (result["changed"], result["reason"]) == (True, "Code changed")
+    assert [change["key"] for change in result.get("code_changes", [])] == ["func:main"]
+    assert [change["key"] for change in result.get("param_changes", [])] == ["lr"]
+
+
 def test_nothing_changed_reports_no_change() -> None:
     lock_data = _helper_make_lock_data()
     result = skip.check_stage(

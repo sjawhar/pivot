@@ -443,7 +443,7 @@ def test_the_default_remote_read_turns_no_value_into_text(
     }
 
     with pytest.raises(exceptions.InvalidRemoteURLError) as raised:
-        import_artifact._default_remote_url(_REPO, config_data)
+        import_artifact._default_remote_url(_REPO, "main", config_data)
 
     assert str(raised.value) == f"Invalid remote URL: {kind}. {_FORMAT}"
     assert calls == []
@@ -493,7 +493,7 @@ def test_the_default_remote_read_reads_no_other_remote(
         "default_remote": "origin",
     }
 
-    url = import_artifact._default_remote_url(_REPO, config_data)
+    url = import_artifact._default_remote_url(_REPO, "main", config_data)
 
     assert url == "s3://good/x"
     assert calls == []
@@ -543,7 +543,7 @@ def test_the_default_remote_read_turns_no_key_into_text(
     default remote is found by the text of `default_remote`."""
     calls = list[str]()
 
-    url = import_artifact._default_remote_url(_REPO, config_data(calls))
+    url = import_artifact._default_remote_url(_REPO, "main", config_data(calls))
 
     assert url == "s3://good/x"
     assert calls == []
@@ -1408,3 +1408,90 @@ async def test_read_remote_lock_file_stack_safe_yaml_keeps_lock(
         value = items[0]
     assert value == 1
     assert caplog.messages == []
+
+
+_WARNING_REPO = "https://github.com/org/warned-about"
+# A source config that gives one anchor twice, names its default remote by a number and sets a
+# core.state_dir outside the repository, each read with a warning; and beside two locks an
+# import can use, the first of them with an entry that records no size, one that does not parse
+# and one that holds no lock.
+_WARNING_SOURCE = {
+    ".pivot/config.yaml": (
+        b"remotes:\n  origin: s3://bucket/prefix\ndefault_remote: 5\n"
+        + b"core:\n  state_dir: ../elsewhere\nx: &twice 1\ny: &twice 2\n"
+    ),
+    ".pivot/stages/train.lock": _lock_bytes(
+        outs=[{"key": None, "tag": "data", "hash": "abc1230000000000"}]
+    ),
+    ".pivot/stages/eval.lock": _lock_bytes(
+        outs=[{"key": None, "tag": "data", "hash": "def4560000000000", "size": 4}]
+    ),
+    ".pivot/stages/broken.lock": b"{",
+    ".pivot/stages/odd.lock": b"[]\n",
+}
+# A part of each warning an import of ``train`` from ``_WARNING_SOURCE`` gives.
+_WARNED_ABOUT = (
+    "found duplicate anchor 'twice'",
+    f"default_remote in {_WARNING_REPO} must be a remote name, got an integer",
+    f"Ignoring core.state_dir in .pivot/config.yaml of {_WARNING_REPO}",
+    "Failed to parse lock file for stage 'broken'",
+    "Invalid lock file structure for stage 'odd'",
+    "Lock entry 'train' has no size information",
+)
+
+
+def _helper_serve_warning_source(mocker: MockerFixture, commit: list[str]) -> None:
+    """Serve ``_WARNING_SOURCE``, as the GitHub API does, at the commit ``commit[0]`` names."""
+    locks = [path.rsplit("/", 1)[1] for path in _WARNING_SOURCE if path.endswith(".lock")]
+    mocker.patch(
+        "pivot.import_artifact.github.list_directory",
+        autospec=True,
+        return_value=_github_files(*locks),
+    )
+
+    async def _resolve_ref(*_args: object, **_kwargs: object) -> str:
+        return commit[0]
+
+    mocker.patch(
+        "pivot.import_artifact.github.resolve_ref", autospec=True, side_effect=_resolve_ref
+    )
+
+    async def _read_file(
+        _owner: str, _repo: str, path: str, _ref: str, _token: str | None = None, **_kw: object
+    ) -> bytes:
+        return _WARNING_SOURCE[path]
+
+    mocker.patch("pivot.import_artifact.github.read_file", autospec=True, side_effect=_read_file)
+
+
+def _helper_import(path: str) -> import_artifact.ResolvedImport:
+    return asyncio.run(import_artifact.resolve_remote_path(_WARNING_REPO, path, "main", None))
+
+
+def test_imports_from_one_repository_and_commit_warn_once_about_each_file(
+    mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Imports from one repository at one commit (as `pivot update` makes of its .pvt files,
+    two of them importing ``train``) warn once about each file there that they read past: the
+    anchor its config gives twice, the default remote it names by a number, the core.state_dir
+    outside the repository, the lock that does not parse, the lock that holds no lock and the
+    lock entry that records no size. A file at a commit never changes; an import at another
+    commit reads other files, and warns about them again."""
+    commit = ["deadbeef"]
+    _helper_serve_warning_source(mocker, commit)
+    caplog.set_level(logging.WARNING)
+
+    resolved = [_helper_import(path) for path in ("train", "eval", "train")]
+    once = [record.getMessage() for record in caplog.records]
+    commit[0] = "cafef00d"
+    resolved.append(_helper_import("train"))
+
+    assert [(item["hash"], item["size"], item["rev_lock"]) for item in resolved] == [
+        ("abc1230000000000", 0, "deadbeef"),
+        ("def4560000000000", 4, "deadbeef"),
+        ("abc1230000000000", 0, "deadbeef"),
+        ("abc1230000000000", 0, "cafef00d"),
+    ]
+    assert len(once) == len(_WARNED_ABOUT), once
+    assert [part for part in _WARNED_ABOUT if not any(part in line for line in once)] == []
+    assert [record.getMessage() for record in caplog.records] == once * 2

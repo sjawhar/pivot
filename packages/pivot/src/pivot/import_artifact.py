@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, TypedDict, cast
 
 import yaml
 
-from pivot import config, discovery, display, exceptions, gc_guard, project, types
+from pivot import config, discovery, display, exceptions, gc_guard, project, read_warnings, types
 from pivot.config import io as config_io
 from pivot.remote import config as remote_config
 from pivot.remote import git_archive, github, protocol
@@ -160,6 +160,22 @@ async def _resolve_ref(
     return await _run_blocking(git_archive.resolve_ref_from_remote_repo, repo_url, ref)
 
 
+# The source repository's config file, which names its remotes and its state directory.
+_SOURCE_CONFIG = ".pivot/config.yaml"
+
+
+def _source_file(repo_url: str, rev: str, path: str) -> str:
+    """The file at ``path`` of the source ``repo_url`` at commit ``rev``, as its warnings are
+    keyed (``read_warnings.warn_once``): it never changes, so each is given once per process,
+    however many imports of the source at that commit read it, as `pivot update` makes of
+    every .pvt."""
+    return f"{path} at commit {rev} of {repo_url}"
+
+
+def _warn_source_file(repo_url: str, rev: str, path: str, message: str) -> None:
+    read_warnings.warn_once(logger, _source_file(repo_url, rev, path), 0, message)
+
+
 async def read_remote_config(
     repo_url: str,
     rev: str,
@@ -167,12 +183,14 @@ async def read_remote_config(
     *,
     session: aiohttp.ClientSession | None = None,
 ) -> tuple[str, dict[str, object]]:
-    raw = await _read_remote_file(repo_url, ".pivot/config.yaml", rev, token, session=session)
+    raw = await _read_remote_file(repo_url, _SOURCE_CONFIG, rev, token, session=session)
     if raw is None:
         raise exceptions.RemoteError("Remote repo is missing .pivot/config.yaml")
 
     try:
-        data = config_io.parse_config_yaml(raw, "remote config")
+        data = config_io.parse_config_yaml(
+            raw, "remote config", file_at_commit=_source_file(repo_url, rev, _SOURCE_CONFIG)
+        )
     except exceptions.ConfigError as e:
         raise exceptions.RemoteError(str(e)) from e
 
@@ -180,10 +198,10 @@ async def read_remote_config(
         raise exceptions.RemoteError("Remote config is not a mapping")
 
     config_data = cast("dict[str, object]", data)
-    return _default_remote_url(repo_url, config_data), config_data
+    return _default_remote_url(repo_url, rev, config_data), config_data
 
 
-def _default_remote_url(repo_url: str, config_data: dict[str, object]) -> str:
+def _default_remote_url(repo_url: str, rev: str, config_data: dict[str, object]) -> str:
     """Read and validate only the source's chosen remote, refusing non-text values."""
     remotes_raw = config_data.get("remotes")
     if not isinstance(remotes_raw, dict) or not remotes_raw:
@@ -194,10 +212,12 @@ def _default_remote_url(repo_url: str, config_data: dict[str, object]) -> str:
     default_remote = config_data.get("default_remote")
     if default_remote is not None and not isinstance(default_remote, str):
         # Warn-first: the source config is a saved input outside this repo.
-        logger.warning(
-            "Remote config default_remote in %s must be a remote name, got %s; ignoring it",
+        _warn_source_file(
             repo_url,
-            display.remote_value_kind(default_remote),
+            rev,
+            _SOURCE_CONFIG,
+            f"Remote config default_remote in {repo_url} must be a remote name, got "
+            + f"{display.remote_value_kind(default_remote)}; ignoring it",
         )
         default_remote = None
     if not default_remote:
@@ -218,13 +238,14 @@ def _default_remote_url(repo_url: str, config_data: dict[str, object]) -> str:
     return url
 
 
-def _warn_source_state_dir_ignored(repo_url: str, problem: str) -> None:
+def _warn_source_state_dir_ignored(repo_url: str, rev: str, problem: str) -> None:
     """Report a source core.state_dir that cannot be used; the import reads .pivot."""
-    logger.warning(
-        "Ignoring core.state_dir in .pivot/config.yaml of %s: %s; "
-        + "reading its locks from the default .pivot",
+    _warn_source_file(
         repo_url,
-        problem,
+        rev,
+        _SOURCE_CONFIG,
+        f"Ignoring core.state_dir in .pivot/config.yaml of {repo_url}: {problem}; "
+        + "reading its locks from the default .pivot",
     )
 
 
@@ -249,8 +270,9 @@ def _normalized_source_state_dir(state_dir: object) -> str | None:
     return pathlib.PurePosixPath(*normalized_parts).as_posix()
 
 
-def _remote_state_dir(repo_url: str, config_data: dict[str, object]) -> str:
-    """Return the source's normalized state path, with invalid values falling back to .pivot."""
+def _remote_state_dir(repo_url: str, rev: str, config_data: dict[str, object]) -> str:
+    """Return the source's normalized state path, with invalid values falling back to .pivot;
+    ``config_data`` is the source config at commit ``rev``."""
     core = config_data.get("core")
     if not isinstance(core, dict):
         return ".pivot"
@@ -262,20 +284,20 @@ def _remote_state_dir(repo_url: str, config_data: dict[str, object]) -> str:
         shown = (
             f"{state_dir!r}" if isinstance(state_dir, str) else display.remote_value_kind(state_dir)
         )
-        _warn_source_state_dir_ignored(repo_url, f"{shown} is not a path inside the repo")
+        _warn_source_state_dir_ignored(repo_url, rev, f"{shown} is not a path inside the repo")
         return ".pivot"
     return normalized
 
 
 async def _source_state_dir(repo_url: str, rev: str, config_data: dict[str, object]) -> str:
     """Return the source state dir, rejecting a local source's symlinked directory."""
-    source_state_dir = _remote_state_dir(repo_url, config_data)
+    source_state_dir = _remote_state_dir(repo_url, rev, config_data)
     if source_state_dir in {".", ".pivot"} or github.is_github_url(repo_url):
         return source_state_dir
     if await _run_blocking(
         git_archive.path_is_symlink_from_remote_repo, repo_url, source_state_dir, rev
     ):
-        _warn_source_state_dir_ignored(repo_url, f"{source_state_dir!r} is a symlink")
+        _warn_source_state_dir_ignored(repo_url, rev, f"{source_state_dir!r} is a symlink")
         return ".pivot"
     return source_state_dir
 
@@ -370,7 +392,8 @@ async def read_remote_lock_file(
     *,
     session: aiohttp.ClientSession | None = None,
 ) -> storage_lock.CommittedLock | None:
-    """Read a remote stage lock, retaining its listing-bearing historical representation."""
+    """Read a remote stage lock, retaining its listing-bearing historical representation. A lock
+    that cannot be used is warned about once per process (``_warn_source_file``)."""
     path = f"{stages_dir}/{stage_name}.lock"
     raw = await _read_remote_file(repo_url, path, rev, token, session=session)
     if raw is None:
@@ -381,26 +404,34 @@ async def read_remote_lock_file(
         with gc_guard.pause_gc():
             data = cast("object", yaml.safe_load(raw))
     except yaml.YAMLError:
-        logger.warning("Failed to parse lock file for stage '%s'", stage_name)
+        _warn_source_file(
+            repo_url, rev, path, f"Failed to parse lock file for stage '{stage_name}'"
+        )
         return None
     except RecursionError:
-        logger.warning(
-            "Failed to parse lock file '%s' for stage '%s': YAML is nested too deep",
+        _warn_source_file(
+            repo_url,
+            rev,
             path,
-            stage_name,
+            f"Failed to parse lock file '{path}' for stage '{stage_name}': YAML is nested too deep",
         )
         return None
     parsed = storage_lock.parse_committed(data)
     if not isinstance(parsed, storage_lock.CommittedLock):
-        logger.warning("Invalid lock file structure for stage '%s'", stage_name)
+        _warn_source_file(
+            repo_url, rev, path, f"Invalid lock file structure for stage '{stage_name}'"
+        )
         return None
     return parsed
 
 
-def _entry_size(entry: OutEntry, identity: str) -> int:
+def _entry_size(entry: OutEntry, identity: str, repo_url: str, rev: str, lock_path: str) -> int:
+    """The size ``entry`` of the lock at ``lock_path`` of the source ``repo_url`` at commit
+    ``rev`` records, 0 for an entry that records none, warned about once per process
+    (``_warn_source_file``)."""
     if "size" in entry:
         return int(entry["size"])
-    logger.warning("Lock entry '%s' has no size information", identity)
+    _warn_source_file(repo_url, rev, lock_path, f"Lock entry '{identity}' has no size information")
     return 0
 
 
@@ -497,7 +528,7 @@ async def _resolve_remote_path_with_session(
     )
     if stage_names is None and stages_dir != ".pivot/stages":
         _warn_source_state_dir_ignored(
-            repo_url, f"{stages_dir!r} cannot be read at revision {rev_lock}"
+            repo_url, rev_lock, f"{stages_dir!r} cannot be read at revision {rev_lock}"
         )
         stages_dir = ".pivot/stages"
         stage_names = await list_remote_lock_files(
@@ -541,7 +572,9 @@ async def _resolve_remote_path_with_session(
                         stage=stage,
                         path=path,
                         hash=entry["hash"],
-                        size=_entry_size(entry, identity),
+                        size=_entry_size(
+                            entry, identity, repo_url, rev_lock, f"{stages_dir}/{stage}.lock"
+                        ),
                         # A source lock written before Pivot recorded the bit imports a file
                         # that is not executable
                         isexec=bool(hash_info["isexec"]),

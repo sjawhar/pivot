@@ -698,12 +698,23 @@ def _walk(
     return candidates, listings
 
 
-def _warn_skipped(pvt_path: pathlib.Path, message: str) -> None:
+# The check discovery runs of each .pvt, keying its warnings (``read_warnings.warn_once``).
+_DISCOVERY_CHECK = "discovery"
+
+
+def _warn_skipped(pvt_path: pathlib.Path, message: str | None) -> None:
     """Warn with ``message``, which names the ``.pvt`` at ``pvt_path`` that discovery leaves out
-    and why, once per process while that file is unchanged on disk: a command that discovers
-    twice (a pull names what to fetch, then its checkout restores), and a long-lived process
-    that runs many commands, say it once, and again once the file changes."""
-    read_warnings.warn_once(logger, pvt_path, read_warnings.mtime_ns(pvt_path), message)
+    or reads with a doubt, and why, once per process while that file is unchanged on disk: a
+    command that discovers twice (a pull names what to fetch, then its checkout restores), and a
+    long-lived process that runs many commands, say it once, and again once the file changes.
+    A read that finds another problem, or none (``message`` None), shows the one before gone,
+    so it is named again if it comes back, as a symbolic link moved back out of the project."""
+    if message is None:
+        read_warnings.forget(logger, pvt_path, _DISCOVERY_CHECK)
+    else:
+        read_warnings.warn_once(
+            logger, pvt_path, read_warnings.mtime_ns(pvt_path), message, check=_DISCOVERY_CHECK
+        )
 
 
 def _read_pvt_files(
@@ -727,8 +738,7 @@ def _read_pvt_files(
             _warn_skipped(pvt_path, f"Skipping {pvt_path}: {reason}")
             continue
         data_path, warning = restore_target(pvt_path, data["path"], root)
-        if warning is not None:
-            _warn_skipped(pvt_path, warning)
+        _warn_skipped(pvt_path, warning)
         if data_path is not None:
             result[str(project.normalize_path(data_path))] = data
     return result

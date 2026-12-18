@@ -312,6 +312,25 @@ def test_read_file_from_revision_invalid_rev(git_repo: GitRepo, monkeypatch: Mon
     assert content is None
 
 
+def test_read_file_at_commit_names_the_commit_its_revision_resolved_to(
+    git_repo: GitRepo, monkeypatch: MonkeyPatch
+) -> None:
+    """The file's contents at a revision come with the commit that revision named when it was
+    read: HEAD's commit, a short SHA's whole commit, the commit for a file it does not hold, and
+    nothing for a revision that names no commit."""
+    repo_path, commit = git_repo
+    (repo_path / "file.txt").write_text("original content")
+    first = commit("first")
+    (repo_path / "file.txt").write_text("modified content")
+    second = commit("second")
+    monkeypatch.setattr(project, "_project_root_cache", repo_path)
+
+    assert git.read_file_at_commit("file.txt", "HEAD") == (b"modified content", second)
+    assert git.read_file_at_commit("file.txt", first[:7]) == (b"original content", first)
+    assert git.read_file_at_commit("absent.txt", "HEAD") == (None, second)
+    assert git.read_file_at_commit("file.txt", "invalid-rev") == (None, None)
+
+
 # =============================================================================
 # read_files_from_revision Tests
 # =============================================================================

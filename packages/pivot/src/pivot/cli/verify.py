@@ -373,21 +373,18 @@ def _create_remote_if_needed(allow_missing: bool) -> protocol.RemoteStorage | No
 
 
 def _status_from_explanations(
-    explanations: list[types.StageExplanation],
-    walked: status_mod.WalkResult,
-    *,
-    allow_missing: bool = False,
+    explanations: list[types.StageExplanation], *, allow_missing: bool = False
 ) -> list[PipelineStatusInfo]:
     """Convert rich explanations to verification status, retaining changed dep identities. A
-    stage the run does not take as current (``status.WalkResult.current`` of ``walked``) is
-    stale, one whose step failed with its error, whatever outcome it keeps: the run fails it."""
+    stage that will run (``will_run``) is stale, one whose step failed with its error, whatever
+    outcome it keeps: the run fails it."""
     statuses = list[PipelineStatusInfo]()
     for explanation in explanations:
         assert "outcome" in explanation, "verify consumes walked stage decisions"
         reason = explanation["reason"]
-        walked_current = walked.current(explanation)
-        resolved_by_row = walked_current and explanation["outcome"] == "run_cache"
-        current = (walked_current and explanation["outcome"] in ("skip", "restore")) or (
+        taken = not explanation["will_run"]
+        resolved_by_row = taken and explanation["outcome"] == "run_cache"
+        current = (taken and explanation["outcome"] in ("skip", "restore")) or (
             allow_missing
             and explanation["outcome"] == "run"
             and "recovery" in explanation
@@ -626,7 +623,7 @@ def verify(
     # Rich explanations, so lock-only dependency mismatches identify the producer artifact in
     # verification output
     explanations = status_mod.explanations_shown(pipeline, walked, resolved, None)
-    pipeline_status = _status_from_explanations(explanations, walked, allow_missing=allow_missing)
+    pipeline_status = _status_from_explanations(explanations, allow_missing=allow_missing)
 
     if not pipeline_status:
         raise click.ClickException("No stages to verify.")

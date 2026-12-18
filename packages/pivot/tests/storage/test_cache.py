@@ -742,6 +742,41 @@ def test_a_restore_names_a_tree_whose_marker_holds_another_listing_once_until_it
     assert _helper_tree_warnings(caplog, tree) == once * 2
 
 
+def test_a_restore_names_a_damaged_tree_again_once_a_restore_found_it_whole(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A restore that passes over an unmarked whole-directory tree holding a file its listing
+    does not names the tree. A restore that finds the tree whole again shows that problem
+    gone, so one that finds the same damage again names it again, though its marker is again
+    missing, as it was the first time."""
+    test_dir = tmp_path / "mydir"
+    test_dir.mkdir()
+    (test_dir / "file.txt").write_text("content")
+    cache_dir = tmp_path / "cache"
+    output_hash = cache.save_to_cache(test_dir, cache_dir, checkout_mode=cache.CheckoutMode.SYMLINK)
+    assert is_dir_hash(output_hash)
+    tree = cache.tree_path(cache_dir, output_hash["hash"])
+    marker = tree.with_name(tree.name + cache.TREE_MARKER_SUFFIXES[0])
+    stray = tree / "stray.txt"
+    tree.chmod(0o755)
+
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.cache"):
+        marker.unlink()
+        stray.write_text("stray")
+        restored = [_helper_restore_again(test_dir, output_hash, cache_dir) for _ in range(2)]
+        once = _helper_tree_warnings(caplog, tree)
+        stray.unlink()
+        restored.append(_helper_restore_again(test_dir, output_hash, cache_dir))
+        marker.unlink()
+        stray.write_text("stray")
+        restored.append(_helper_restore_again(test_dir, output_hash, cache_dir))
+
+    assert restored == [True] * 4
+    assert sorted(path.name for path in test_dir.iterdir()) == ["file.txt"]
+    assert len(once) == 1, once
+    assert _helper_tree_warnings(caplog, tree) == once * 2
+
+
 def test_restore_directory_hardlink_mode(tmp_path: pathlib.Path) -> None:
     """restore_from_cache restores directories with hardlink mode."""
     test_dir = tmp_path / "mydir"

@@ -1,11 +1,12 @@
 """Test helpers shared by test modules: pipelines built with the compositional API or written as
 pipeline.py text, tracked files with no data or removed once tracked, a cache's whole-directory
-trees, a directory or a cache register as a read-only mount, a committed producer and consumer
-whose producer's restore then fails, the explanations' text, its summary and `pivot status`'s
-Pipeline Status section read by field, git projects that the installed `pivot` runs in,
-the output of `pivot repro --jsonl` and its restore warnings, the dry run and the run of `pivot
-repro --all --keep-going`, the CLI's logging set up in this process and put back, sockets, a call
-that must not wait on a FIFO or a lock, an entry of each kind where a path belongs, a cache object
+trees, a directory or a cache register as a read-only mount, a directory another user owns, a
+committed producer and consumer whose producer's restore then fails, the explanations' text, its
+summary, its Status labels' outcomes and `pivot status`'s Pipeline Status section read by field,
+a moto bucket that is a project's remote, git projects that the installed `pivot` runs in, the
+output of `pivot repro --jsonl` and its restore warnings, the dry run and the run of `pivot repro
+--all --keep-going`, the CLI's logging set up in this process and put back, sockets, a call that
+must not wait on a FIFO or a lock, an entry of each kind where a path belongs, a cache object
 swapped once its lookup found it, a path removed before a call reads it, a copy that must not go
 through userspace, hard links to one cache object refused, failed or filled to the filesystem's
 limit, a directory made writable for a block, a tree member or every member of a tree made a
@@ -48,6 +49,7 @@ import uuid
 from typing import TYPE_CHECKING, Any, NoReturn, Self, override
 
 import anyio
+import boto3
 import pytest
 
 from pivot import (
@@ -244,6 +246,64 @@ def mount_read_only(monkeypatch: pytest.MonkeyPatch, mount: pathlib.Path) -> Non
     )
 
 
+# The named fields among the first ten of an ``os.stat_result`` (the last three are unnamed)
+_STAT_SEQUENCE_NAMES = frozenset(
+    ("st_mode", "st_ino", "st_dev", "st_nlink", "st_uid", "st_gid", "st_size")
+)
+
+
+def _stat_owned_by_another(
+    real: Callable[..., os.stat_result],
+    directory: str,
+    path: str | os.PathLike[str] | int,
+    *args: Any,
+    **kwargs: Any,
+) -> os.stat_result:
+    """``real``'s ``os.stat`` of ``path``, naming another user as the owner of ``directory``."""
+    found = real(path, *args, **kwargs)
+    if isinstance(path, int) or kwargs.get("dir_fd") is not None:
+        return found
+    if os.path.abspath(path) != directory:
+        return found
+    fields = list(found)
+    fields[stat.ST_UID] = found.st_uid + 1
+    # The fields past the first ten (the float and nanosecond times) are given by name
+    hidden = {
+        name: getattr(found, name)
+        for name in dir(found)
+        if name.startswith("st_") and name not in _STAT_SEQUENCE_NAMES
+    }
+    return os.stat_result(fields, hidden)
+
+
+def _access_owned_by_another(
+    real: Callable[..., bool],
+    directory: str,
+    path: str | os.PathLike[str] | int,
+    mode: int,
+    *args: Any,
+    **kwargs: Any,
+) -> bool:
+    """``real``'s ``os.access``, granting no write of ``directory``."""
+    if isinstance(path, int) or kwargs.get("dir_fd") is not None or not mode & os.W_OK:
+        return real(path, mode, *args, **kwargs)
+    return os.path.abspath(path) != directory and real(path, mode, *args, **kwargs)
+
+
+def owned_by_another_user(
+    monkeypatch: pytest.MonkeyPatch, directory: pathlib.Path, mode: int
+) -> None:
+    """Make ``directory`` behave, in this process, as a directory of mode ``mode`` that another
+    user owns, which this user cannot make: it takes ``mode``, ``os.stat`` of it names another
+    owner, and ``os.access`` of it grants no write, as such a directory grants this user none."""
+    directory.chmod(mode)
+    target = os.path.abspath(directory)
+    monkeypatch.setattr(os, "stat", functools.partial(_stat_owned_by_another, os.stat, target))
+    monkeypatch.setattr(
+        os, "access", functools.partial(_access_owned_by_another, os.access, target)
+    )
+
+
 def register_on_a_read_only_mount(
     monkeypatch: pytest.MonkeyPatch, cache_root: pathlib.Path
 ) -> None:
@@ -364,6 +424,21 @@ def explain_summary(stderr: str) -> dict[str, int]:
     return {label: int(number) for number, label in counted}
 
 
+# The outcome of each Status label of an explanation's text (``console.Console.explain_stage``,
+# ``console.Console.explain_row``)
+EXPLAINED_OUTCOMES = {
+    "SKIP": "skip",
+    "RESTORE": "restore",
+    "RESTORE (local run cache)": "run_cache",
+    "RESTORE (remote run cache)": "run_cache",
+    "WILL RUN": "run",
+    "WILL RUN (forced)": "run",
+    "WILL FAIL": "cannot_run",
+    "WAITS": "waits",
+    "NOT YET EXPANDED": "waits",
+}
+
+
 class StatusLine(typing.NamedTuple):
     """A stage's line in the Pipeline Status section of `pivot status`'s text."""
 
@@ -451,6 +526,58 @@ def blocked_row(refused: str, waits_on: list[str]) -> dict[str, object]:
         "run_key": None,
         "waits_on": waits_on,
     }
+
+
+class Remote(typing.NamedTuple):
+    """A remote as a `pivot` process reaches it."""
+
+    url: str  # as pivot normalizes it (``RemoteStorage.url``)
+    env: dict[str, str]  # the environment that reaches it
+
+
+class S3Client(typing.Protocol):
+    """The boto3 S3 client calls these tests make; boto3 ships no stubs."""
+
+    def create_bucket(self, **kwargs: object) -> object: ...
+
+    def put_object(self, **kwargs: object) -> object: ...
+
+    def get_object(self, **kwargs: object) -> dict[str, Any]: ...
+
+    def delete_object(self, **kwargs: object) -> object: ...
+
+    def list_objects_v2(self, **kwargs: object) -> dict[str, Any]: ...
+
+
+class S3Bucket(typing.NamedTuple):
+    """A moto bucket that is a project's remote, and a client for what it holds."""
+
+    remote: Remote
+    client: S3Client
+    name: str
+
+
+def s3_bucket(endpoint: str) -> S3Bucket:
+    """A fresh bucket on the moto server at ``endpoint``, as the remote ``s3://<bucket>/cache``."""
+    client = typing.cast(
+        "S3Client",
+        boto3.client(
+            "s3",
+            endpoint_url=endpoint,
+            region_name="us-east-1",
+            aws_access_key_id="x",
+            aws_secret_access_key="x",
+        ),
+    )
+    name = f"shared-{uuid.uuid4().hex[:8]}"
+    client.create_bucket(Bucket=name)
+    env = {
+        "AWS_ENDPOINT_URL": endpoint,
+        "AWS_ACCESS_KEY_ID": "x",
+        "AWS_SECRET_ACCESS_KEY": "x",
+        "AWS_DEFAULT_REGION": "us-east-1",
+    }
+    return S3Bucket(Remote(f"s3://{name}/cache", env), client, name)
 
 
 def ok(proc: subprocess.CompletedProcess[str]) -> str:

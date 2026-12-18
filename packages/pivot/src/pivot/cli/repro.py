@@ -1050,8 +1050,9 @@ def _run_oneshot_mode(
     default=None,
     help="Restore a stage that no lock matches and the local run cache has no row for from the "
     + "default remote's run-cache row, with no run; a row that cannot restore it is named and the "
-    + "stage runs. --dry-run and --explain show a stage such a row would restore as skipped "
-    + "(remote run cache), restoring nothing and putting nothing from the remote into the cache "
+    + "stage runs. --dry-run shows a stage such a row would restore as would restore (remote run "
+    + "cache) and --explain as RESTORE (remote run cache), restoring nothing and putting nothing "
+    + "from the remote into the cache "
     + "(a directory listing the cache lacks is read from the remote into a temporary directory); "
     + "refused with --watch, --serve and --tui, with --dry-run or --explain too. Default: the "
     + "remote.run_cache config key.",

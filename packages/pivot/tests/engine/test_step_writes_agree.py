@@ -75,7 +75,7 @@ from pivot.storage import cache, lock
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import DeferredWrites, OnError, StageStatus
-from tests.cli import test_shared_run_cache as shared
+from tests import helpers
 from tests.engine import test_start_writes_agree as start_faults
 
 if TYPE_CHECKING:
@@ -95,7 +95,6 @@ _PRODUCER = "test/_helper_plan"
 _MAPPED = "test/_helper_cut"
 _WHOLE = "test/_helper_whole"
 _ROW_STAGE = "test/_helper_row"
-_REMOTE_INPUT = "data/raw/remote.txt"
 _REMOTE_STAGE = "test/_helper_remote"
 
 
@@ -137,13 +136,14 @@ def _helper_remote(raw: str) -> str:
 
 
 def _helper_pipeline(root: pathlib.Path) -> compose.Pipeline:
-    """The project's pipeline: test/_helper_read reads the tracked file ``_INPUT``,
-    test/_helper_tree the tracked directory ``_IMAGES`` and the untracked one ``_FRAMES``,
-    test/_helper_plan writes one file for each entry of ``_PLAN`` into its directory output,
-    which test/_helper_cut is mapped over and test/_helper_whole reads whole,
-    test/_helper_row reads ``_ROW``, and test/_helper_remote reads ``_REMOTE_INPUT``."""
+    """The project's pipeline: test/_helper_read and test/_helper_remote read the tracked file
+    ``_INPUT``, test/_helper_tree the tracked directory ``_IMAGES`` and the untracked one
+    ``_FRAMES``, test/_helper_plan writes one file for each entry of ``_PLAN`` into its
+    directory output, which test/_helper_cut is mapped over and test/_helper_whole reads whole,
+    and test/_helper_row reads ``_ROW``."""
     with compose.Pipeline("test", root=root) as pipeline:
-        _helper_read(pipeline.input(_INPUT, path=_INPUT, t=str))
+        raw = pipeline.input(_INPUT, path=_INPUT, t=str)
+        _helper_read(raw)
         _helper_tree(
             pipeline.input(_IMAGES, path=_IMAGES, t=str),
             pipeline.input(_FRAMES, path=_FRAMES, t=str),
@@ -152,7 +152,7 @@ def _helper_pipeline(root: pathlib.Path) -> compose.Pipeline:
         _helper_cut(pipeline.map(planned))
         _helper_whole(planned)
         _helper_row(pipeline.input(_ROW, path=_ROW, t=str))
-        _helper_remote(pipeline.input(_REMOTE_INPUT, path=_REMOTE_INPUT, t=str))
+        _helper_remote(raw)
     return pipeline
 
 
@@ -199,7 +199,6 @@ def _helper_project(root: pathlib.Path, url: str) -> pathlib.Path:
     (root / _FRAMES / "two.png").write_text("two")
     (root / _PLAN).write_text("a: 1\nb: 2\n")
     (root / _ROW).write_text("first")
-    (root / _REMOTE_INPUT).write_text("remote")
     root = root.resolve()
     with start_faults._helper_in(root):
         tracked = click.testing.CliRunner().invoke(cli.cli, ["track", _INPUT, _IMAGES])
@@ -363,7 +362,7 @@ _REGIONS = (
     (status_mod, "orphaned_instances"),
 )
 _METHOD_REGIONS = (
-    (settle._Settle, "_locked"),
+    (settle.StepWrites, "lock"),
     (settle._Settle, "_kept"),
     (settle._Settle, "_apply"),
 )
@@ -1009,7 +1008,7 @@ class _Baseline(NamedTuple):
 
     project: pathlib.Path
     fault_free: _Compared
-    remote: shared._Remote
+    remote: helpers.Remote
 
 
 @pytest.fixture(scope="module")
@@ -1036,7 +1035,7 @@ def baseline(
     test (``_record_assertion_rewritten_test_source``), and before that record pivot trusts none
     of the stages defined here, so it would reuse none."""
     root, made = baseline_store
-    remote = made[0].remote if made else shared._s3_bucket(moto_services["s3"]).remote
+    remote = made[0].remote if made else helpers.s3_bucket(moto_services["s3"]).remote
     for name, value in remote.env.items():
         monkeypatch.setenv(name, value)
     if not made:
@@ -1049,6 +1048,19 @@ def baseline(
 # The faults a read shows
 # =============================================================================
 
+# The faults made at test/_helper_remote's restore target, its output or that output's
+# directory, where the run fails the stage's step after its ``run_cache`` decision
+_ROW_RESTORE_FAULTS = frozenset(
+    {"read_only_mount", "file_for_directory", "gone_below_unwritable", "symlink_loop"}
+)
+
+
+def _helper_row_failed(run: _Ran) -> bool:
+    """Whether ``run`` decided test/_helper_remote ``run_cache`` and its step then failed."""
+    ended = run.ended.stages.get(_REMOTE_STAGE)
+    decided = ended is not None and ended[:2] == ("decided", "run_cache")
+    return decided and _REMOTE_STAGE in run.recorder.failures
+
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
 @pytest.mark.parametrize("fault", list(start_faults._FAULTS))
@@ -1057,17 +1069,24 @@ def test_each_step_ends_as_the_runs_under_each_read_fault(
 ) -> None:
     """Under ``fault``, made at each path a mode reads (or, for a read-only mount, touches) in its
     steps, each stage and mapped stage the run reaches ends alike in the dry run, status and,
-    for a stage that reads no stage's output, ``pivot commit``'s step (the module docstring)."""
+    for a stage that reads no stage's output, ``pivot commit``'s step (the module docstring).
+    Each fault of ``_ROW_RESTORE_FAULTS`` fails test/_helper_remote's step after its decision
+    from the remote's row at one path at least."""
     project = baseline.project
     cases = _helper_cases(project, baseline.fault_free, fault)
     departures = list[str]()
+    row_failed = list[str]()
     for relative in cases:
         made = functools.partial(start_faults._helper_at, start_faults._FAULTS[fault], relative)
         compared = _helper_compare(project, tmp_path, made)
         departures.extend(
             f"{fault} at {relative}: {departure}" for departure in compared.departures
         )
+        if _helper_row_failed(compared.run):
+            row_failed.append(relative)
     assert cases != [], f"{fault} was made"
+    reached = fault not in _ROW_RESTORE_FAULTS or row_failed != []
+    assert reached, f"no case of {fault} fails {_REMOTE_STAGE} after its run_cache decision"
     assert departures == [], "\n".join(departures)
 
 

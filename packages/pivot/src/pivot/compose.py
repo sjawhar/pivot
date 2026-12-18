@@ -962,7 +962,8 @@ class Pipeline:
         closure = self._upstream_closure()
         # One record for the load: each project root's state directory is read and resolved
         # once, recorded on its stages, and kept for this pipeline's fingerprints and runs. A
-        # library caller is told once per load that a path it cannot use sends them to `.pivot`.
+        # library caller is told that a path it cannot use sends them to `.pivot`, once per
+        # process while that path is unchanged (``report_unusable_path_to_library``).
         with state_dir_mod.entry_invocation() as resolved:
             stage_state_dirs = {self._root: self._stage_state_dir()}
             for foreign_pipeline, _ in closure:

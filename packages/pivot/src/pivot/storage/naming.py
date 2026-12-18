@@ -1359,15 +1359,11 @@ def register_refuses_links(
     return writes.refuses_links
 
 
-def _error(number: int, path: pathlib.Path) -> OSError:
-    return OSError(number, os.strerror(number), str(path))
-
-
 def _creation_problem(directory: pathlib.Path) -> OSError | None:
     """The error a new entry in ``directory``, or below it, meets, as a read tells
     (``state_dir.creation_errno``), naming ``directory``."""
     number = state_dir_mod.creation_errno(directory)
-    return None if number is None else _error(number, directory)
+    return None if number is None else state_dir_mod.os_error(number, directory)
 
 
 def _made_problem(directory: pathlib.Path) -> OSError | None:
@@ -1376,7 +1372,7 @@ def _made_problem(directory: pathlib.Path) -> OSError | None:
     if os.path.isdir(directory):
         return None
     if os.path.lexists(directory):
-        return _error(errno.EEXIST, directory)
+        return state_dir_mod.os_error(errno.EEXIST, directory)
     return _creation_problem(directory)
 
 
@@ -1388,20 +1384,20 @@ def _opened_problem(path: pathlib.Path, *, follow: bool, needs: int) -> OSError 
     if not os.path.lexists(path):
         return _creation_problem(path.parent)
     if not os.access(path.parent, os.X_OK):
-        return _error(errno.EACCES, path)
+        return state_dir_mod.os_error(errno.EACCES, path)
     try:
         mode = os.stat(path).st_mode if follow else os.lstat(path).st_mode
     except OSError as error:
         return error
     if stat.S_ISLNK(mode):
-        return _error(errno.ELOOP, path)
+        return state_dir_mod.os_error(errno.ELOOP, path)
     if stat.S_ISDIR(mode):
-        return _error(errno.EISDIR, path)
+        return state_dir_mod.os_error(errno.EISDIR, path)
     if stat.S_ISSOCK(mode):
-        return _error(errno.ENXIO, path)
+        return state_dir_mod.os_error(errno.ENXIO, path)
     if stat.S_ISREG(mode) and state_dir_mod.on_read_only(path):
-        return _error(errno.EROFS, path)
-    return None if os.access(path, needs) else _error(errno.EACCES, path)
+        return state_dir_mod.os_error(errno.EROFS, path)
+    return None if os.access(path, needs) else state_dir_mod.os_error(errno.EACCES, path)
 
 
 def _replaced_problem(path: pathlib.Path) -> OSError | None:
@@ -1409,7 +1405,7 @@ def _replaced_problem(path: pathlib.Path) -> OSError | None:
     beside it, then its rename over a directory there."""
     error = _creation_problem(path.parent)
     if error is None and stat.S_ISDIR(_lstat_mode(path)):
-        return _error(errno.EISDIR, path)
+        return state_dir_mod.os_error(errno.EISDIR, path)
     return error
 
 
@@ -1425,7 +1421,7 @@ def _rotation_problem(*nonces: pathlib.Path) -> OSError | None:
     as a read tells: a FIFO cannot seek."""
     for nonce in nonces:
         if stat.S_ISFIFO(_lstat_mode(nonce)):
-            return _error(errno.ESPIPE, nonce)
+            return state_dir_mod.os_error(errno.ESPIPE, nonce)
     return None
 
 
@@ -1467,7 +1463,7 @@ class _RegistrationWrites:
         if not self.foresee:
             self._locks[path] = cache.open_cache_lock(path)
         elif state_dir_mod.on_read_only(path.parent):
-            raise _error(errno.EROFS, path)
+            raise state_dir_mod.os_error(errno.EROFS, path)
         elif (error := _opened_problem(path, follow=True, needs=os.R_OK)) is not None:
             raise error
 
@@ -1559,7 +1555,7 @@ class _RegistrationWrites:
         if not self.foresee:
             path.unlink(missing_ok=True)
         elif stat.S_ISDIR(_lstat_mode(path)):
-            raise _error(errno.EISDIR, path)
+            raise state_dir_mod.os_error(errno.EISDIR, path)
 
     def rotate_remembered(self, key: _RegistrationKey) -> None:
         """``_rotate_view_nonce``, through the nonce files the memo holds open."""

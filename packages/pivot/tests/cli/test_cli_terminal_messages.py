@@ -881,7 +881,6 @@ def test_terminal_failed_explanation_keeps_warning_and_reason_layout(
         explanation = status._failed_explanation(
             cases.FRAGMENT,
             decision_inputs.failed_decision(cases.FRAGMENT, error, None),
-            warn=True,
         )
     record = caplog.records[-1]
     assert logging.Formatter("%(message)s").format(record) == (

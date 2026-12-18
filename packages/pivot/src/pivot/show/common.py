@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 import tabulate
 import yaml
 
-from pivot import display, exceptions, gc_guard, git, project, types, yaml_config
+from pivot import display, exceptions, gc_guard, git, project, read_warnings, types, yaml_config
 from pivot import state_dir as state_dir_mod
 from pivot.storage import lock
 from pivot.types import ChangeType, OutputFormat, StorageLockData
@@ -24,7 +24,9 @@ def _parse_lock_contents(
     lock_contents: dict[str, bytes],
     stages_dir: str,
 ) -> dict[str, lock.LocatedLock | None]:
-    """Parse committed lock file contents and keep the ``stages_dir`` each was read from."""
+    """Parse committed lock file contents read at git HEAD, and keep the ``stages_dir`` each was
+    read from. A lock too deep to parse is warned about once per process for the commit HEAD
+    names when the warning is given, which never changes (``read_warnings.warn_once``)."""
     result = dict[str, lock.LocatedLock | None]()
     for stage_name in stage_names:
         lock_path = f"{stages_dir}/{stage_name}.lock"
@@ -41,9 +43,11 @@ def _parse_lock_contents(
             result[stage_name] = None
             continue
         except RecursionError:
-            logger.warning(
-                "Failed to parse lock file %s at HEAD: YAML is nested too deep",
-                lock_path,
+            read_warnings.warn_once(
+                logger,
+                f"{lock_path} at commit {git.resolve_revision('HEAD')}",
+                0,
+                f"Failed to parse lock file {lock_path} at HEAD: YAML is nested too deep",
             )
             result[stage_name] = None
             continue

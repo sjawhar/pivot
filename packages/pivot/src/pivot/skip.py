@@ -400,6 +400,7 @@ def decide(  # noqa: PLR0913 - the stage and its observations beside where its p
             dep_hashes=hashes,
         )
 
+    out_paths = [out.identity for out in stage.outs]
     if waits_on:
         compared = lock_data
         if lock_data is not None:
@@ -412,14 +413,7 @@ def decide(  # noqa: PLR0913 - the stage and its observations beside where its p
                 for identity, hash_info in lock_data["dep_hashes"].items()
                 if identity not in unknown
             }
-        changes = check_stage(
-            compared,
-            stage.fingerprint,
-            params,
-            hashes,
-            [out.identity for out in stage.outs],
-            force=force,
-        )
+        changes = check_stage(compared, stage.fingerprint, params, hashes, out_paths, force=force)
         recovery = _waiting_recovery(stage, lock_data, changes, observer)
         return make_decision(
             stage.name,
@@ -438,7 +432,7 @@ def decide(  # noqa: PLR0913 - the stage and its observations beside where its p
         stage.fingerprint,
         params,
         hashes,
-        [out.identity for out in stage.outs],
+        out_paths,
         force=force,
         unavailable_reads=None
         if force or lock_data is None
@@ -706,12 +700,13 @@ def check_stage(
     dep_hashes: dict[ArtifactIdentity, HashInfo],
     out_paths: list[ArtifactIdentity],
     *,
+    explain: bool = True,
     force: bool = False,
     unavailable_reads: UnavailableReads | None = None,
 ) -> ChangeDecision:
-    """The lock comparison of the one skip decision, ``decide``, which is its one caller. Against
-    a lock it makes every comparison, and its decision carries the code, param and dependency
-    changes it found.
+    """The lock comparison of the one skip decision, ``decide``. Against a lock it makes every
+    comparison, and its decision carries the code, param and dependency changes it found; a
+    caller outside this repository passes ``explain``, and either value gives that comparison.
 
     A lock with a rerun mark (its run executed code its fingerprint does not describe) never
     matches, and names why (``rerun_mark_reason``). A current fingerprint with such a mark (its
@@ -730,6 +725,7 @@ def check_stage(
     ``decide`` passes ``unavailable_reads`` for the lock it passes, and reads the stage's
     run-cache rows only after this returns changed=True.
     """
+    del explain
     current_mark = rerun_mark_reason(fingerprint, current=True)
     marked_reason = rerun_mark_reason(lock_data["code_manifest"]) if lock_data is not None else None
     if lock_data is None:

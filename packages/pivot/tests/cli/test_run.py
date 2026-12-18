@@ -169,15 +169,6 @@ def _run_as_predicted(
     }
 
 
-_EXPLAINED_OUTCOMES = {
-    "SKIP": "skip",
-    "RESTORE": "restore",
-    "RESTORE (local run cache)": "run_cache",
-    "WILL RUN": "run",
-    "WAITS": "waits",
-}
-
-
 def _explained(text: str) -> dict[str, tuple[str, str | None]]:
     """Each stage `--explain` shows: the word of its `Status:` line, and the key of its
     `Run key:` line (None when it shows none)."""
@@ -635,7 +626,7 @@ def test_run_explain_names_each_stage_outcome(
     _run_as_predicted(
         runner,
         mock_discovery,
-        {name: (_EXPLAINED_OUTCOMES[word], key) for name, (word, key) in shown.items()},
+        {name: (helpers.EXPLAINED_OUTCOMES[word], key) for name, (word, key) in shown.items()},
     )
 
 
@@ -722,7 +713,7 @@ def test_run_predictions_decide_targets_given_downstream_first_in_the_runs_order
     } == predicted
     assert explain.exit_code == 0, explain.output
     assert {
-        name: (_EXPLAINED_OUTCOMES[word], key)
+        name: (helpers.EXPLAINED_OUTCOMES[word], key)
         for name, (word, key) in _explained(explain.stderr).items()
     } == predicted
     before = tmp_path_factory.mktemp("before-the-run") / "project"

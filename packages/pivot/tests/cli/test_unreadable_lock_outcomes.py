@@ -281,17 +281,6 @@ def _mapped_refusal(root: pathlib.Path, home: pathlib.Path, target: str, *mode: 
     return reason
 
 
-_EXPLAINED = {
-    "SKIP": "skip",
-    "RESTORE": "restore",
-    "RESTORE (local run cache)": "run_cache",
-    "WILL RUN": "run",
-    "WILL FAIL": "cannot_run",
-    "WAITS": "waits",
-    "NOT YET EXPANDED": "waits",
-}
-
-
 def _explained(
     root: pathlib.Path, home: pathlib.Path, *args: str, unreadable: str
 ) -> dict[str, Seen]:
@@ -305,7 +294,7 @@ def _explained(
         status = re.search(r"^  Status: (.+)$", body, re.MULTILINE)
         assert status is not None, block
         key = re.search(r"^  Run key: ([0-9a-f]{64})$", body, re.MULTILINE)
-        rows[name] = Seen(_EXPLAINED[status[1]], key[1] if key else None)
+        rows[name] = Seen(helpers.EXPLAINED_OUTCOMES[status[1]], key[1] if key else None)
     return rows
 
 

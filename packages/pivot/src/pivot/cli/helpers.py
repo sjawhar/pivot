@@ -419,7 +419,7 @@ def run_removing_stages(targets: list[str] | None) -> list[str]:
         )
     except (exceptions.PivotError, OSError):
         return []
-    walked = status_mod.walk_plan(copy, started, None, force=False, writes=False, warn=False)
+    walked = status_mod.walk_plan(copy, started, None, force=False, writes=False)
     return removing_stages(walked.mapped, started.execution_order)
 
 

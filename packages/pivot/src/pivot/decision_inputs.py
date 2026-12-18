@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
 
 from pivot import exceptions, explain, loaded_source, reads, registry, run_history, skip, types
 from pivot.remote import run_cache
-from pivot.storage import listing, lock, stage_files, state
+from pivot.storage import cache, listing, lock, stage_files, state
 from pivot.types import (
     ArtifactIdentity,
     FileHashEntry,
@@ -279,31 +279,37 @@ def try_skip_via_run_cache(  # noqa: PLR0913 - the row's restore beside how far 
     restore: bool = True,
     foresee: bool = False,
     downloads: Mapping[str, listing.DirListing] | None = None,
-    writable: set[pathlib.Path] | None = None,
+    foreseen: cache.ForeseenRestores | None = None,
     stop: threading.Event | None = None,
 ) -> RunCacheSkipResult | None:
     """Restore all cached outputs from the run-cache row ``entry``: the local one
     (``run_cache_row``) or one read from the remote (``executor.settle``), with ``state_dir``
     the restore's (``stage_files.restore_outputs_to_hashes``). With ``restore`` False, only check
     that every output can be restored, writing nothing to the workspace or cache, and with
-    ``foresee`` raise what the restore meets before it writes, as reads tell, reading and keeping
-    in ``writable`` the directories the prediction's restores make writable. ``downloads``, given
-    for a foreseen restore of a remote row, whose objects the run downloads before it restores,
-    counts an output held whose objects that download leaves in the cache, and supplies each
-    directory listing the cache lacks (``stage_files.restore_outputs_to_hashes``). Once ``stop``
-    is set, a wait for an output's restore lock ends with ``exceptions.RunStopped``.
+    ``foresee`` raise what the restore meets before it writes, as reads tell, with what the
+    prediction's earlier restores leave (``foreseen``). ``downloads``, given for a foreseen
+    restore of a remote row, whose objects (each it read by hash among them) the run downloads
+    before it restores, counts an output or a read object held where that download leaves it in
+    the cache (``cache.held_after_download``), and supplies each directory listing the cache
+    lacks (``stage_files.restore_outputs_to_hashes``). Once ``stop`` is set, a wait for an
+    output's restore lock ends with ``exceptions.RunStopped``.
 
     No lock records the entry's outputs until one is written (never, under ``--no-commit``), so
     each restore records the ``*.pvt`` members it writes as the stage's (``claims``) first. An
-    entry whose run read objects by hash that are now unavailable (``reads.unavailable``) is not
-    used: the lock written from it would record objects the stage cannot read again.
+    entry whose run read objects by hash that are unavailable when it restores
+    (``reads.unavailable``) is not used: the lock written from it would record objects the stage
+    cannot read again.
     """
     entry_reads = entry["reads"] if "reads" in entry else []
-    if (
-        downloads is None
-        and entry_reads
-        and reads.unavailable(entry_reads, store.cache_dir) is not None
-    ):
+    checked_reads = entry_reads
+    if downloads is not None and store.cache_dir is not None:
+        cache_dir = store.cache_dir
+        checked_reads = [
+            content_hash
+            for content_hash in entry_reads
+            if not cache.held_after_download(cache_dir, content_hash)
+        ]
+    if checked_reads and reads.unavailable(checked_reads, store.cache_dir) is not None:
         return None
     output_hashes = row_output_hashes(entry, stage_outs)
     if output_hashes is None:
@@ -322,7 +328,7 @@ def try_skip_via_run_cache(  # noqa: PLR0913 - the row's restore beside how far 
         claims=claims,
         recorded_by=listing.RUN_CACHE_ROW_RECORDS,
         downloads=downloads,
-        writable=writable,
+        foreseen=foreseen,
         stop=stop,
     )
     if not restoration.available:

@@ -14,9 +14,11 @@ import pytest
 import xxhash
 import yaml
 
-from pivot import exceptions, project, types, yaml_config
+from pivot import config, exceptions, project, types, yaml_config
 from pivot.cli import _checkout_restore
 from pivot.remote import sync as transfer
+from pivot.show import common as show_common
+from pivot.show import selection
 from pivot.storage import cache, listing, lock, ownership, restore, state, track
 from pivot.types import DirHash, DirManifestEntry, FileHash, TransferResult
 from tests import deep_input_support, recursion_gc_cases, recursion_gc_support
@@ -183,6 +185,13 @@ def _get_while_checkout_restores(
 # =============================================================================
 
 
+def _helper_parse_lock(content: bytes) -> lock.CommittedLock | None:
+    """``content`` parsed as the lock `.pivot/stages/p/s.lock` at HEAD, commit ``c0ffee``."""
+    return restore._parse_lock_data_from_bytes(
+        content, rel_path=".pivot/stages/p/s.lock", rev="HEAD", commit="c0ffee"
+    )
+
+
 def test_parse_lock_data_from_bytes_valid() -> None:
     """Parses valid lock file content: each file entry as written, its executable bit
     included."""
@@ -202,7 +211,7 @@ outs:
     hash: 0789000000000000
     isexec: true
 """
-    result = restore._parse_lock_data_from_bytes(content)
+    result = _helper_parse_lock(content)
 
     assert result is not None
     assert result.listings == {}
@@ -214,7 +223,7 @@ def test_parse_lock_data_from_bytes_invalid() -> None:
     """Returns None for invalid YAML or YAML missing 'outs' key."""
     content = b"not: valid: yaml: content"
 
-    result = restore._parse_lock_data_from_bytes(content)
+    result = _helper_parse_lock(content)
 
     # Either invalid YAML returns None, or valid YAML without 'outs' returns None
     assert result is None
@@ -227,7 +236,7 @@ schema_version: 3
 code_manifest:
   func:main: abc123
 """
-    result = restore._parse_lock_data_from_bytes(content)
+    result = _helper_parse_lock(content)
 
     assert result is None
 
@@ -252,7 +261,7 @@ outs:
         isexec: false
     empty_dirs: [logs]
 """
-    result = restore._parse_lock_data_from_bytes(content)
+    result = _helper_parse_lock(content)
 
     assert result is not None
     members = listing.DirListing(
@@ -296,7 +305,7 @@ outs:
         isexec: false
 """.encode()
 
-    assert restore._parse_lock_data_from_bytes(content) is None
+    assert _helper_parse_lock(content) is None
 
 
 # =============================================================================
@@ -1758,12 +1767,7 @@ def test_parse_lock_and_pvt_deep_yaml_under_safeloader(
     content = recursion_gc_cases._helper_storage_yaml(550).encode()
     if reader == "lock":
         with caplog.at_level(logging.WARNING, logger="pivot.storage.restore"):
-            assert (
-                restore._parse_lock_data_from_bytes(
-                    content, location=".pivot/stages/p/s.lock at HEAD"
-                )
-                is None
-            )
+            assert _helper_parse_lock(content) is None
         assert caplog.messages == [
             "Failed to parse lock file .pivot/stages/p/s.lock at HEAD: YAML is nested too deep"
         ]
@@ -1779,10 +1783,96 @@ def test_parse_lock_and_pvt_stack_allowed_yaml_parse(monkeypatch: pytest.MonkeyP
     depth = (sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 40) // 2
     params = recursion_gc_cases._helper_storage_lock_params(depth)
     lock_content = recursion_gc_cases._helper_storage_lock_yaml(depth).encode()
-    committed = restore._parse_lock_data_from_bytes(lock_content)
+    committed = _helper_parse_lock(lock_content)
     assert committed is not None and committed.data["params"] == params, (
         f"Depth {depth} lock must parse"
     )
     # A parse that fell back would return its reason here, not None for a foreign format.
     pvt_content = recursion_gc_cases._helper_storage_yaml(depth).encode()
     assert restore._parse_pvt_data_from_bytes(pvt_content) is None
+
+
+_LISTED = f"{xxhash.xxh64(b'a').hexdigest()} 1 - a.txt\n".encode()
+_LISTED_RECORD = DirHash(hash=xxhash.xxh64(_LISTED).hexdigest(), size=1, nfiles=1)
+
+
+def _helper_read_at_revision() -> listing.DirListing | None:
+    return restore._listing_from_revision(
+        "d.pvt.listing", "HEAD", _LISTED_RECORD, config.locate_cache_dir() / "files"
+    )
+
+
+def _helper_read_at_head() -> listing.DirListing | None:
+    return selection._head_listing("d.pvt.listing", _LISTED_RECORD)
+
+
+@pytest.mark.parametrize("read", [_helper_read_at_revision, _helper_read_at_head])
+def test_a_stale_listing_at_head_is_named_again_once_head_moves(
+    git_repo: GitRepo,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    read: Callable[[], listing.DirListing | None],
+) -> None:
+    """A listing committed at HEAD that does not hash to its record, read past for the cache's
+    copy by a restore from a revision (`pivot get --rev HEAD`) or by `pivot diff`'s read at
+    HEAD, is named once while HEAD names one commit, and again once HEAD moves to another
+    commit that holds the same file: the warning is keyed on the commit read."""
+    repo_path, commit = git_repo
+    monkeypatch.setattr(project, "_project_root_cache", repo_path)
+    listing.store_object(config.locate_cache_dir() / "files", _LISTED_RECORD["hash"], _LISTED)
+    (repo_path / "d.pvt.listing").write_bytes(_LISTED.replace(b" 1 - ", b" 2 - "))
+    commit("stale listing")
+
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.listing"):
+        read_back = [read(), read()]
+        once = [r.getMessage() for r in caplog.records if "d.pvt.listing" in r.getMessage()]
+        (repo_path / "other.txt").write_text("moves HEAD")
+        commit("another commit")
+        read_back.append(read())
+
+    assert read_back == [listing.decode(_LISTED)] * 3
+    assert len(once) == 1, once
+    assert [r.getMessage() for r in caplog.records if "d.pvt.listing" in r.getMessage()] == (
+        once * 2
+    )
+
+
+def _helper_lock_at_revision() -> object:
+    return restore.get_lock_data_from_revision("p/s", "HEAD", project.get_project_root() / ".pivot")
+
+
+def _helper_lock_at_head() -> object:
+    return show_common.read_lock_files_from_head(["p/s"])["p/s"]
+
+
+@pytest.mark.parametrize("read", [_helper_lock_at_revision, _helper_lock_at_head])
+def test_a_lock_at_head_that_cannot_be_parsed_is_named_again_once_head_moves(
+    git_repo: GitRepo,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    read: Callable[[], object],
+) -> None:
+    """A stage lock committed at HEAD that is nested too deep to parse, read by a restore from
+    a revision (`pivot get --rev HEAD`) or by the read at HEAD of `pivot diff` and `pivot params
+    diff`, is named once while HEAD names one commit, and again once HEAD moves to another
+    commit that holds it: the warning is keyed on the commit read."""
+    repo_path, commit = git_repo
+    monkeypatch.setattr(project, "_project_root_cache", repo_path)
+    monkeypatch.setattr(yaml_config, "Loader", yaml.SafeLoader)
+    lock_path = repo_path / ".pivot" / "stages" / "p" / "s.lock"
+    lock_path.parent.mkdir(parents=True)
+    lock_path.write_bytes(recursion_gc_cases._helper_storage_yaml(550).encode())
+    commit("deep lock")
+
+    with caplog.at_level(logging.WARNING):
+        read_back = [read(), read()]
+        once = [r.getMessage() for r in caplog.records if "p/s.lock" in r.getMessage()]
+        (repo_path / "other.txt").write_text("moves HEAD")
+        commit("another commit")
+        read_back.append(read())
+
+    assert read_back == [None] * 3
+    assert once == [
+        "Failed to parse lock file .pivot/stages/p/s.lock at HEAD: YAML is nested too deep"
+    ]
+    assert [r.getMessage() for r in caplog.records if "p/s.lock" in r.getMessage()] == once * 2

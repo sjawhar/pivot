@@ -317,6 +317,16 @@ def read_file_from_revision(rel_path: str, rev: str) -> bytes | None:
     return _read_blob(ctx.repo, ctx.commit, ctx.proj_prefix, rel_path)
 
 
+def read_file_at_commit(rel_path: str, rev: str) -> tuple[bytes | None, str | None]:
+    """The contents of the file at ``rel_path`` at git revision ``rev`` (None when that commit
+    holds none) and the commit ``rev`` names (None, with no contents, when it names none), from
+    one resolution of ``rev``."""
+    ctx = _get_revision_context(rev)
+    if ctx is None:
+        return None, None
+    return _read_blob(ctx.repo, ctx.commit, ctx.proj_prefix, rel_path), ctx.commit.id.decode()
+
+
 def read_files_from_revision(rel_paths: Sequence[str], rev: str) -> dict[str, bytes]:
     """Read multiple files from a git revision, each directory of that commit read once."""
     if not rel_paths:
