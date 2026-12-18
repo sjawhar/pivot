@@ -2935,8 +2935,7 @@ def _write_absence(key: str, absence: _Absence, *steps: str) -> None:
 
 def _holder_of(obj: Any) -> Any:
     """The object that holds what `obj` writes: a bound method's defaults, cells and globals are
-    its function's, so it is the function (`_observe`, `_shared_key_message`,
-    `_shared_key_owners`)."""
+    its function's, so it is the function."""
     return obj.__func__ if type(obj) is types.MethodType else obj
 
 

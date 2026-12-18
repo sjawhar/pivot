@@ -908,7 +908,6 @@ _NO_FIX = (
     + "To suppress: set core.unsafe_fingerprinting=true or PIVOT_UNSAFE_FINGERPRINTING=1"
 )
 
-# Two modules with no file of their own share a key by their name alone, so their fix is a rename.
 _FILELESS_MODULES = (
     "2 objects under the manifest key 'module:config' differ in entry 'const:config.LR':\n"
     + "- no source line: module config, reached through global 'A' -> module attribute 'LR'\n"
