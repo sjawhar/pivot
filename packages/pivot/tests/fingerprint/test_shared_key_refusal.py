@@ -99,7 +99,7 @@ _ENUM = """
 """
 
 # Each case reaches two or more distinct objects under one manifest key whose observations of
-# the named entry differ, measured at main to share that key; the stage is refused.
+# the named entry differ; the stage is refused.
 _REFUSED = {
     "row1-defined-twice": (_helper_source(_BOTH, _helper_defined_twice("1", "2")), _DEFAULT_X),
     "row1-defaults-assigned": (
@@ -712,7 +712,7 @@ def test_an_explicit_absence_never_enters_the_manifest(
 def test_a_body_edit_under_a_shared_key_with_equal_values_changes_the_manifest(
     same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Row 3: each definition's code counts as #624 makes it count, and nothing is refused."""
+    """Row 3: each definition's code counts, and nothing is refused."""
     equal = _helper_defined_twice("1", "1")
     first_edited = equal.replace("return x\n", "return x + 10\n", 1)
     second_edited = "return x + 20\n".join(equal.rsplit("return x\n", 1))

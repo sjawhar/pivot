@@ -1475,7 +1475,7 @@ closures that a class defined twice holds, those owners are named and decide; a 
 its function through a closure cell takes `functools.wraps`; two definitions take a rename; objects
 of one definition take a definition of their own; classes made without a class statement take a
 class statement each. Under `core.unsafe_fingerprinting` the refusal is a warning and the manifest
-keeps the entries it kept before the check: the last write inside one node, the first reached at the
+keeps the last write inside one node, the first reached at the
 join. Manifests cached under a `_CACHE_SCHEMA_VERSION` below 50 hold no such check and are not read.
 
 ## Comparison with Other Tools
