@@ -211,6 +211,12 @@ serving session's run options, so it reads no remote run-cache row, as that
 session's runs read none, whatever `remote.run_cache` says. The query restores
 nothing and downloads no objects into the cache.
 
+The query predicts the session's next run: it walks the stages that run takes
+(every stage, or a targeted session's targets) and explains the stage from that
+walk, since a stage the run settles first can change what the stage reads, such
+as a directory its restore makes writable or an instance an expansion removes. A
+stage outside a targeted session's runs is explained by the walk of its own run.
+
 `stage_completed` events returned by `events_since` also carry the additive
 `outcome` and `run_key` fields when a stage decision was made. They are absent
 on events without a decision, such as blocked, cancelled or expansion-failure
