@@ -2,26 +2,14 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import functools
-import inspect
 import os
 import pathlib
 import threading
 from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
 
-from pivot import (
-    code_files,
-    exceptions,
-    explain,
-    loaded_source,
-    reads,
-    registry,
-    run_history,
-    skip,
-    types,
-)
+from pivot import exceptions, explain, reads, run_history, skip, types
 from pivot.remote import run_cache
-from pivot.storage import cache, listing, lock, stage_files, state, workspace
+from pivot.storage import cache, listing, lock, stage_files, state
 from pivot.types import (
     ArtifactIdentity,
     FileHashEntry,
@@ -35,274 +23,9 @@ from pivot.types import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
-    import pygtrie
-
-    from pivot import parameters, source_provenance
     from pivot import state_dir as state_dir_mod
-    from pivot.storage import ownership, track
+    from pivot.storage import ownership
     from pivot.storage import store as store_mod
-
-
-class StageCode(NamedTuple):
-    """A stage's fingerprint as the one fingerprint function gives it (``stage_code``): what its
-    decision compares, and what the worker that runs it is sent."""
-
-    manifest: dict[str, str]
-    """The stage's fingerprint (``_fingerprint``), as ``worker.WorkerStageInfo.fingerprint`` sends
-    it."""
-    effective: dict[str, str]
-    """``manifest`` with the marks of the user modules it uses that changed after pivot loaded
-    them or whose source pivot cannot read (``source_marked_fingerprint``)."""
-    sources_token: str
-    """The token of the loaded-source records the stage carries (``loaded_source.stage_records``)."""
-    sources: dict[str, str] | None
-    """Those records, where the worker's own token is another."""
-    declared_code_files: tuple[str, ...]
-    """A ``@no_fingerprint`` stage's declared code files, as spelled; none for any other."""
-    unsafe_fingerprint: bool
-    """Whether unsafe fingerprinting let a refusal of this fingerprint pass, as
-    ``worker.WorkerStageInfo.unsafe_fingerprint`` sends it."""
-    read_submodules: tuple[str, ...]
-    """The submodules the stage reads through their packages, which the coordinator sends with it
-    (``executor.core.add_sent_submodules``)."""
-
-
-def stage_code(
-    pipeline: registry.PipelineLike,
-    info: registry.RegistryStageInfo,
-    project_root: pathlib.Path,
-    *,
-    view: state_dir_mod.View,
-    restored: code_files.RestoredDigest | None = None,
-) -> StageCode:
-    """The fingerprint of the stage ``info`` registers (``_fingerprint``), from ``pipeline`` and
-    the loaded-source records of its load: the one function the run's settle, the prediction walk
-    and ``pivot commit`` take a stage's code from. What the fingerprint sets beside the manifest
-    (``unsafe_fingerprint``, ``read_submodules``) is read at once, so the worker gets what this
-    fingerprint set, whatever a later one sets there. The source check finds the stage's module
-    through ``view`` (``source_marked_fingerprint``). ``restored``, a prediction's, gives the
-    digest of each file the run's start restores (``restored_code``); the run's settle and
-    ``pivot commit`` give none: their disk holds what the start restored.
-
-    Raises:
-        PivotError: The stage's definition cannot be fingerprinted, on the disk or through
-            ``view``.
-    """
-    fingerprinted = _fingerprint(pipeline, info, project_root, view, restored)
-    manifest = fingerprinted.manifest
-    declared = code_files.declared_files(info, project_root)
-    token, sources = loaded_source.stage_records(manifest, fingerprinted.records)
-    effective = source_marked_fingerprint(
-        manifest,
-        func=info["func"],
-        outs=info["outs"],
-        no_fingerprint=info["no_fingerprint"],
-        declared_code_files=declared,
-        project_root=project_root,
-        view=view,
-        sources_token=token,
-        sources=sources,
-    )
-    return StageCode(
-        manifest,
-        effective,
-        token,
-        sources,
-        declared,
-        fingerprinted.unsafe,
-        fingerprinted.read_submodules,
-    )
-
-
-class _Fingerprint(NamedTuple):
-    """A stage's fingerprint as ``stage_code`` takes it (``_fingerprint``)."""
-
-    manifest: dict[str, str]
-    unsafe: bool
-    read_submodules: tuple[str, ...]
-    # The loaded-source records it was computed from (``fingerprint.SourceEvidence.records``)
-    records: Mapping[str, source_provenance.SourceWitness] | None
-
-
-def _fingerprint(
-    pipeline: registry.PipelineLike,
-    info: registry.RegistryStageInfo,
-    project_root: pathlib.Path,
-    view: state_dir_mod.View,
-    restored: code_files.RestoredDigest | None,
-) -> _Fingerprint:
-    """The fingerprint of the stage ``info`` registers: the registry's, the disk's
-    (``ensure_fingerprint``), where it holds each code file's entry that a fingerprint computed
-    now gives through ``view`` and ``restored`` (``code_files.current``, which raises that
-    fingerprint's error for a code file missing there). Else, for a ``@no_fingerprint`` stage,
-    that fingerprint, computed now and kept in no cache (``registry.fingerprint_through``): where
-    the run's earlier writes lead a code file to another file or the run's start restores one,
-    and where the disk's fingerprint fails, as the run's need not: the restore writes a file the
-    disk lacks, or the run fails first on a code file its start removes. A watch or serve
-    session's run, whose start cached the fingerprint before those writes, takes it so as a
-    one-shot run computes it at the stage's turn."""
-    try:
-        cached = pipeline.ensure_fingerprint(info["name"])
-    except exceptions.PivotError:
-        if not info["no_fingerprint"]:
-            raise
-    else:
-        hashed = info["hashed_code_files"] if "hashed_code_files" in info else {}
-        if code_files.current(
-            info, project_root, view, code_files.Cached(cached, hashed), restored
-        ):
-            return _Fingerprint(
-                cached,
-                info["unsafe_fingerprint"],
-                info["read_submodules"] if "read_submodules" in info else (),
-                info["source_evidence"].records if "source_evidence" in info else None,
-            )
-    computed, evidence = registry.fingerprint_through(info, view, restored)
-    return _Fingerprint(
-        computed.manifest, computed.unsafe, computed.read_submodules, evidence.records
-    )
-
-
-def used_modules(
-    func: Callable[..., Any],
-    no_fingerprint: bool,
-    declared_code_files: tuple[str, ...],
-    manifest: dict[str, str],
-    project_root: pathlib.Path,
-    view: state_dir_mod.View,
-) -> tuple[dict[str, str], set[str]]:
-    """The entries of ``manifest`` a source check reads, and the user modules the stage's code
-    is: a ``@no_fingerprint`` stage's declared files (its loaders' entries kept, the files that
-    no run read marked unreadable), else the module that defines ``func`` when pivot holds a
-    record of it or its file, resolved through ``view`` (``View.resolve``: a prediction's, as
-    the run's writes before the stage leave the workspace; the disk for the run), lies in
-    ``project_root``."""
-    if no_fingerprint:
-        files = set(declared_code_files)
-        # The body contributes only file hashes; code and owner entries belong to loaders.
-        # check_stage uses manifest_entries to parse their dependency/output prefixes.
-        loaders = {
-            key: value
-            for key, value in manifest.items()
-            if key.startswith(("dep:", "out:", "owner:"))
-        }
-        skip.mark_unreadable_source(loaders, loaded_source.modules_without_one_run(files))
-        return loaders, loaded_source.modules_from_files(files)
-    used = set[str]()
-    stage_func = inspect.unwrap(func)
-    if loaded_source.coordinator_record(stage_func.__module__) is not None:
-        used.add(stage_func.__module__)
-        return manifest, used
-    stage_file = inspect.getsourcefile(stage_func)
-    if isinstance(stage_file, str) and view.resolve(pathlib.Path(stage_file)).is_relative_to(
-        project_root
-    ):
-        used.add(stage_func.__module__)
-    return manifest, used
-
-
-def source_marked_fingerprint(  # noqa: PLR0913 - the parts of a stage its source check reads
-    manifest: dict[str, str],
-    *,
-    func: Callable[..., Any],
-    outs: list[types.ArtifactRef],
-    no_fingerprint: bool,
-    declared_code_files: tuple[str, ...],
-    project_root: pathlib.Path,
-    view: state_dir_mod.View,
-    sources_token: str,
-    sources: dict[str, str] | None,
-) -> dict[str, str]:
-    """``manifest`` with the marks of the user modules the stage uses that changed after pivot
-    loaded them or whose source pivot cannot read (``loaded_source.check_stage`` against the
-    loaded-source records ``sources_token`` and ``sources``); ``manifest`` itself when none
-    does. The stage's own module is found through ``view`` (``used_modules``)."""
-    outputs = {types.identity_key(out.identity) for out in outs}
-    checked_manifest, used = used_modules(
-        func, no_fingerprint, declared_code_files, manifest, project_root, view
-    )
-    edited, unreadable = loaded_source.check_stage(
-        checked_manifest, outputs, used, sources_token, sources
-    )
-    if not edited and not unreadable:
-        return manifest
-    effective = dict(manifest)
-    if edited:
-        skip.mark_edited_source(effective, edited)
-    if unreadable:
-        skip.mark_unreadable_source(effective, unreadable)
-    return effective
-
-
-class Prepared(NamedTuple):
-    """A stage as its step decides it (``prepare``)."""
-
-    stage: skip.DecisionStage
-    code: StageCode
-
-
-def prepare(
-    pipeline: registry.PipelineLike,
-    info: registry.RegistryStageInfo,
-    *,
-    overrides: parameters.ParamsOverrides | None,
-    project_root: pathlib.Path,
-    view: state_dir_mod.View,
-    restored: code_files.RestoredDigest | None = None,
-) -> Prepared:
-    """The stage ``info`` registers, built from that registry entry, its code (``stage_code``,
-    reading through ``view`` and ``restored``) and ``overrides``. The fingerprint comes first:
-    it sets the entry's ``unsafe_fingerprint``."""
-    code = stage_code(pipeline, info, project_root, view=view, restored=restored)
-    return Prepared(
-        skip.DecisionStage.of(info, fingerprint=code.effective, overrides=overrides), code
-    )
-
-
-_FINGERPRINTING_POLL_SECONDS = 0.1
-"""How often a step waiting for the fingerprinting lock looks at its run's stop flag."""
-
-
-def prepare_held(  # noqa: PLR0913 - the lock and the stop flag beside the stage's
-    fingerprinting: threading.Lock | None,
-    pipeline: registry.PipelineLike,
-    info: registry.RegistryStageInfo,
-    *,
-    overrides: parameters.ParamsOverrides | None,
-    project_root: pathlib.Path,
-    view: state_dir_mod.View,
-    stop: threading.Event | None = None,
-    restored: code_files.RestoredDigest | None = None,
-) -> Prepared:
-    """``prepare``, holding ``fingerprinting`` where given (``engine.Engine.fingerprinting``): how
-    the run's settle, the prediction walk and ``pivot commit`` prepare a stage, the walk's
-    through its view and the digests of the files the run's start restores (``restored``,
-    ``restored_code``), the others' through the disk (``view``). With ``stop``, the run's, a
-    wait for the lock ends with ``exceptions.RunStopped`` once it is set, as a settle's waits for
-    an artifact lock and the naming lock end; a free lock is taken while it is set."""
-    held = functools.partial(
-        prepare,
-        pipeline,
-        info,
-        overrides=overrides,
-        project_root=project_root,
-        view=view,
-        restored=restored,
-    )
-    if fingerprinting is None:
-        return held()
-    if stop is None:
-        fingerprinting.acquire()
-    else:
-        while not fingerprinting.acquire(timeout=_FINGERPRINTING_POLL_SECONDS):
-            if stop.is_set():
-                raise exceptions.RunStopped(
-                    f"stopped while waiting to fingerprint stage {info['name']}"
-                )
-    try:
-        return held()
-    finally:
-        fingerprinting.release()
 
 
 type RemoteRead = Callable[
@@ -489,28 +212,6 @@ def _current_stage_lock(
     )
 
 
-class TrackedFiles(NamedTuple):
-    """How a prediction's decisions count tracked files (``Observer``): with ``allow_missing``,
-    each of ``files`` as present with its ``.pvt``'s hash; ``trie``, their paths; ``restored``,
-    the missing ones a ``--checkout-missing`` restore brings back (``status.walk_plan``);
-    ``start``, the workspace as the run's start finds it once its step 4 ran
-    (``start.Start.tracked_view``), which no later write of the run reaches: a tracked
-    directory no restore brings back is read through it, as the start reads it, and one a
-    restore brings back takes the listing that restore read (``explain.find_tracked_hash``)."""
-
-    allow_missing: bool
-    files: dict[str, track.PvtData] | None
-    trie: pygtrie.Trie[str] | None
-    restored: explain.RestoredTracked | None
-    start: state_dir_mod.View
-
-
-UNTRACKED = TrackedFiles(
-    allow_missing=False, files=None, trie=None, restored=None, start=workspace.DISK
-)
-"""What the run's settle and ``pivot commit`` decide with: the disk alone."""
-
-
 class Observer:
     """Observe one stage's workspace, lock and run-cache rows without restoring anything: the
     ``skip.Observer`` the step's decision reads."""
@@ -524,7 +225,7 @@ class Observer:
         project_root: pathlib.Path,
         known: Mapping[ArtifactIdentity, HashInfo] | None = None,
         lock_known: Mapping[ArtifactIdentity, HashInfo | None] | None = None,
-        tracked: TrackedFiles = UNTRACKED,
+        tracked: explain.TrackedFiles = explain.UNTRACKED,
         file_hash_entries: list[FileHashEntry] | None = None,
         unreadable_listings: Mapping[ArtifactIdentity, str] | None = None,
         view: state_dir_mod.View,
@@ -541,7 +242,7 @@ class Observer:
         self.lock_known: Mapping[ArtifactIdentity, HashInfo | None] = (
             lock_known if lock_known is not None else {}
         )
-        self.tracked: TrackedFiles = tracked
+        self.tracked: explain.TrackedFiles = tracked
         self.file_hash_entries: list[FileHashEntry] | None = file_hash_entries
         self.unreadable_listings: Mapping[ArtifactIdentity, str] | None = unreadable_listings
         # How the stage's dependencies and outputs are read: a prediction's view of the
@@ -577,11 +278,7 @@ class Observer:
             self.state_db,
             known=known,
             recorded=recorded,
-            allow_missing=self.tracked.allow_missing,
-            tracked_files=self.tracked.files,
-            tracked_trie=self.tracked.trie,
-            restored=self.tracked.restored,
-            tracked_view=self.tracked.start,
+            tracked=self.tracked,
             view=self.view,
             file_hash_entries=self.file_hash_entries,
             hashed_dirs=self.hashed_dirs,
@@ -913,24 +610,6 @@ class StateDBs:
         self._written.clear()
 
 
-def restored_code(tracked: TrackedFiles) -> code_files.RestoredDigest | None:
-    """The digest a prediction's fingerprint takes for a code file the run's start restores
-    (``--checkout-missing``, ``TrackedFiles.restored``): the hash its restored path's ``.pvt`` or
-    the listing that path's restore read records for it (``explain.restored_hash``), as a
-    restored dependency takes its hash (``explain.dependency_hashes``); None where the plan
-    restores nothing."""
-    if tracked.restored is None:
-        return None
-    return functools.partial(_restored_hash, tracked.restored)
-
-
-def _restored_hash(restored: explain.RestoredTracked, path: pathlib.Path) -> str | None:
-    """The hash the restore gives the file at ``path``, a resolved path, where ``path`` is or
-    lies inside a path ``restored`` brings back; None elsewhere, and for a directory."""
-    found = explain.restored_hash(path, restored)
-    return None if found is None or types.is_dir_hash(found) else found["hash"]
-
-
 class Step:
     """One stage's step, which the run's settle, the prediction walk and ``pivot commit`` share:
     it is opened (``executor.settle.open_step``: its state directory, the stage prepared under the
@@ -994,7 +673,7 @@ class Step:
         known: Mapping[ArtifactIdentity, HashInfo] | None = None,
         lock_known: Mapping[ArtifactIdentity, HashInfo | None] | None = None,
         unreadable_listings: Mapping[ArtifactIdentity, str] | None = None,
-        tracked: TrackedFiles = UNTRACKED,
+        tracked: explain.TrackedFiles = explain.UNTRACKED,
         remote: RemoteRead | None = None,
         published: cache.Published,
         foresee: lock.ForeseenStores | None,

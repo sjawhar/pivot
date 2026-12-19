@@ -24,6 +24,7 @@ from pivot import (
     registry,
     run_history,
     skip,
+    stage_code,
     types,
 )
 from pivot import fingerprint as fingerprint_mod
@@ -128,7 +129,7 @@ def _commit_stages(
     committed = list[str]()
     failed = list[str]()
     # As the run loads it: a value one stage's params class rejects fails that stage alone
-    overrides = parameters.load_params_yaml(pipeline, validate_values=False)
+    overrides = parameters.load_params_yaml(pipeline, validate_values=False, foresee=None)
 
     state_dbs = decision_inputs.StateDBs()
 
@@ -576,7 +577,7 @@ def _commit_stages(
 class _Checked(NamedTuple):
     """A stage the commit records, as its step read it (``_check``)."""
 
-    prepared: decision_inputs.Prepared
+    prepared: stage_code.Prepared
     params: dict[str, Any]
     stage_db: state_mod.StateDB
     stage_lock: lock.StageLock
@@ -615,7 +616,7 @@ def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
         step,
         None,
         functools.partial(
-            decision_inputs.prepare_held,
+            stage_code.prepare_held,
             fingerprinting,
             pipeline,
             stage_info,

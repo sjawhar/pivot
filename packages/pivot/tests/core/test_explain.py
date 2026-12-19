@@ -26,6 +26,7 @@ from pivot import (
     project,
     run_history,
     skip,
+    stage_code,
     status,
 )
 from pivot.engine import start
@@ -133,7 +134,7 @@ def _settled(  # noqa: PLR0913 - the stage's parts beside the run's force
         unsafe_fingerprint=False,
         instance_of=None,
     )
-    code = decision_inputs.StageCode(
+    code = stage_code.StageCode(
         manifest=fingerprint,
         effective=fingerprint,
         sources_token="",
@@ -143,7 +144,7 @@ def _settled(  # noqa: PLR0913 - the stage's parts beside the run's force
         read_submodules=(),
     )
     request = settle.SettleRequest(
-        prepare=functools.partial(decision_inputs.Prepared, stage, code),
+        prepare=functools.partial(stage_code.Prepared, stage, code),
         run_id="test_run",
         force=force,
         no_commit=True,
@@ -993,6 +994,14 @@ def _track_corpus(
     return _discover_corpus(root)
 
 
+def _tracked_bundle(
+    files: dict[str, track.PvtData], trie: pygtrie.Trie[str]
+) -> explain.TrackedFiles:
+    return explain.TrackedFiles(
+        allow_missing=False, files=files, trie=trie, start=workspace_mod.DISK
+    )
+
+
 def test_find_tracked_hash_exact_match() -> None:
     """Finds the hash for an exact tracked-file match."""
     tracked_files: dict[str, track.PvtData] = {
@@ -1003,12 +1012,9 @@ def test_find_tracked_hash_exact_match() -> None:
 
     result = explain.find_tracked_hash(
         pathlib.Path("/project/data.csv"),
-        tracked_files,
-        tracked_trie,
+        _tracked_bundle(tracked_files, tracked_trie),
         None,
         published=_NO_DOWNLOADS,
-        view=workspace_mod.DISK,
-        restored=None,
     )
 
     assert result is not None
@@ -1023,12 +1029,9 @@ def test_find_tracked_hash_reads_a_member_from_the_committed_listing(
 
     result = explain.find_tracked_hash(
         tracked["corpus"] / "sub" / "b.csv",
-        tracked["tracked_files"],
-        tracked["tracked_trie"],
+        _tracked_bundle(tracked["tracked_files"], tracked["tracked_trie"]),
         None,
         published=_NO_DOWNLOADS,
-        view=workspace_mod.DISK,
-        restored=None,
     )
 
     assert result == {"hash": _B_CSV_HASH, "isexec": False}
@@ -1047,12 +1050,9 @@ def test_find_tracked_hash_carries_a_members_bit(
 
     result = explain.find_tracked_hash(
         tracked["corpus"] / "sub" / "b.csv",
-        tracked["tracked_files"],
-        tracked["tracked_trie"],
+        _tracked_bundle(tracked["tracked_files"], tracked["tracked_trie"]),
         None,
         published=_NO_DOWNLOADS,
-        view=workspace_mod.DISK,
-        restored=None,
     )
 
     assert result == {"hash": _B_CSV_HASH, "isexec": isexec}
@@ -1067,12 +1067,9 @@ def test_find_tracked_hash_reads_a_member_from_the_cache_without_a_committed_lis
 
     result = explain.find_tracked_hash(
         tracked["corpus"] / "sub" / "b.csv",
-        tracked["tracked_files"],
-        tracked["tracked_trie"],
+        _tracked_bundle(tracked["tracked_files"], tracked["tracked_trie"]),
         tracked["cache_dir"],
         published=_NO_DOWNLOADS,
-        view=workspace_mod.DISK,
-        restored=None,
     )
 
     assert result == {"hash": _B_CSV_HASH, "isexec": False}
@@ -1090,12 +1087,9 @@ def test_find_tracked_hash_has_no_hash_for_a_member_when_no_listing_exists(
     assert (
         explain.find_tracked_hash(
             tracked["corpus"] / "sub" / "b.csv",
-            tracked["tracked_files"],
-            tracked["tracked_trie"],
+            _tracked_bundle(tracked["tracked_files"], tracked["tracked_trie"]),
             tracked["cache_dir"],
             published=_NO_DOWNLOADS,
-            view=workspace_mod.DISK,
-            restored=None,
         )
         is None
     )
@@ -1106,12 +1100,9 @@ def test_find_tracked_hash_not_tracked() -> None:
     assert (
         explain.find_tracked_hash(
             pathlib.Path("/project/untracked.csv"),
-            {},
-            pygtrie.Trie(),
+            _tracked_bundle({}, pygtrie.Trie()),
             None,
             published=_NO_DOWNLOADS,
-            view=workspace_mod.DISK,
-            restored=None,
         )
         is None
     )
@@ -1126,12 +1117,9 @@ def test_find_tracked_hash_not_in_listing(
     assert (
         explain.find_tracked_hash(
             tracked["corpus"] / "sub" / "c.csv",
-            tracked["tracked_files"],
-            tracked["tracked_trie"],
+            _tracked_bundle(tracked["tracked_files"], tracked["tracked_trie"]),
             tracked["cache_dir"],
             published=_NO_DOWNLOADS,
-            view=workspace_mod.DISK,
-            restored=None,
         )
         is None
     )
@@ -1151,12 +1139,9 @@ def test_find_tracked_hash_refuses_an_edited_committed_listing_the_cache_cannot_
     with pytest.raises(exceptions.CorruptListingError, match=r"corpus\.pvt\.listing: its bytes"):
         explain.find_tracked_hash(
             tracked["corpus"] / "sub" / "b.csv",
-            tracked["tracked_files"],
-            tracked["tracked_trie"],
+            _tracked_bundle(tracked["tracked_files"], tracked["tracked_trie"]),
             tracked["cache_dir"],
             published=_NO_DOWNLOADS,
-            view=workspace_mod.DISK,
-            restored=None,
         )
 
 
@@ -1201,24 +1186,18 @@ def test_find_tracked_hash_reads_past_a_refused_committed_listing_one_a_row_read
         predicted = [
             explain.find_tracked_hash(
                 member,
-                tracked["tracked_files"],
-                tracked["tracked_trie"],
+                _tracked_bundle(tracked["tracked_files"], tracked["tracked_trie"]),
                 tracked["cache_dir"],
                 published=published,
-                view=workspace_mod.DISK,
-                restored=None,
             )
             for _ in range(2)
         ]
         listing.store_object(tracked["cache_dir"], listing.digest(data), data)
         ran = explain.find_tracked_hash(
             member,
-            tracked["tracked_files"],
-            tracked["tracked_trie"],
+            _tracked_bundle(tracked["tracked_files"], tracked["tracked_trie"]),
             tracked["cache_dir"],
             published=_NO_DOWNLOADS,
-            view=workspace_mod.DISK,
-            restored=None,
         )
 
     assert predicted == [{"hash": _B_CSV_HASH, "isexec": False}] * 2
@@ -1241,12 +1220,9 @@ def test_find_tracked_hash_reads_a_member_from_an_old_directory_pvt_with_one_war
         tracked = _discover_corpus(mock_discovery.root)
         result = explain.find_tracked_hash(
             tracked["corpus"] / "sub" / "b.csv",
-            tracked["tracked_files"],
-            tracked["tracked_trie"],
+            _tracked_bundle(tracked["tracked_files"], tracked["tracked_trie"]),
             tracked["cache_dir"],
             published=_NO_DOWNLOADS,
-            view=workspace_mod.DISK,
-            restored=None,
         )
 
     assert result == {"hash": _B_CSV_HASH, "isexec": False}

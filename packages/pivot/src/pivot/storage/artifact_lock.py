@@ -90,19 +90,24 @@ def acquire_problem(
 ) -> OSError | None:
     """The error taking the artifact locks of ``requests`` in ``lock_dir`` meets, as reads
     through ``view`` tell, or None: making ``lock_dir`` and opening each lock file
-    (``_opens_problem``), then the first lock where the filesystem refuses ``flock()``
-    (``flock_refused``, where the open of its lock file lands, resolved through ``view``: a lock
-    file that is a symlink to nothing is made at its target, so that directory's filesystem tells).
-    The run's ``LocalFlockLockService.acquire_many`` raises the first where its make or one of its
-    opens fails (reading the disk, ``workspace.DISK``), and the refusal its first lock meets; a
-    prediction, which takes no lock, raises it where its run would take them, reading the
-    workspace as the run's writes before leave it, so both end with the same error from this one
-    check, the run keeping an orphan with its warning or failing the stage."""
+    (``_opens_problem``), then, for each lock in the order the run takes them (sorted by key),
+    the filesystem's refusal of ``flock()`` (``flock_refused``, where the open of its lock file
+    lands, resolved through ``view``: a lock file that is a symlink to nothing is made at its
+    target, so that directory's filesystem tells), the first refusal ending it. The run's
+    ``LocalFlockLockService.acquire_many`` raises the first where its make or one of its opens
+    fails (reading the disk, ``workspace.DISK``), and the refusal of the first lock that meets one,
+    after taking those before it; a prediction, which takes no lock, raises it where its run would
+    take them, reading the workspace as the run's writes before leave it, so both end with the
+    same error from this one check, the run keeping an orphan with its warning or failing the
+    stage."""
     problem = _opens_problem(lock_dir, requests, view)
-    if problem is not None or not requests:
+    if problem is not None:
         return problem
-    first = lock_path(lock_dir, min(request["key"] for request in requests))
-    return flock_refused(view.resolve(first))
+    for key in sorted({request["key"] for request in requests}):
+        refused = flock_refused(lock_path(lock_dir, key), view)
+        if refused is not None:
+            return refused
+    return None
 
 
 def _opens_problem(
@@ -127,22 +132,29 @@ def _opens_problem(
     return None
 
 
-def flock_refused(path: pathlib.Path) -> OSError | None:
-    """The error ``flock()`` meets on ``path``'s filesystem where that filesystem refuses it
-    (``NO_FLOCK_ERRNO``), else None: a shared lock tried without waiting and let go at once, on a
-    file that stands, which this read neither writes nor makes: ``path``, symlinks followed, else
-    the first regular file of the nearest directory above it that stands, else that directory.
-    NFS and FUSE lock a directory on this host alone, so a directory tells only where no file
-    stands. A lock another process holds (``EWOULDBLOCK``) tells the filesystem takes locks;
-    another failure, or no file it can open, tells nothing of a refusal. The run's artifact locks,
-    and the cache's sweep under a prefix lock it makes, take their lock where this finds none
-    refused."""
+def flock_refused(path: pathlib.Path, view: state_dir_mod.View) -> OSError | None:
+    """The refusal of ``flock()`` on the filesystem where opening ``path`` lands through
+    ``view`` (``NO_FLOCK_ERRNO``), else None: a shared lock tried without waiting and let go at
+    once on that regular file, if it stands unchanged, else a regular file in its nearest
+    unchanged ancestor directory. No entry the view removes or projects is opened, including a
+    fallback candidate; a disk symlink the run replaces cannot choose the filesystem.
+    Without a regular file there it returns None: no refusal was observed, not proof that
+    locks work. Only the run's create and flock can tell then. A directory is never flocked:
+    NFS and FUSE can lock one locally while refusing file locks. A held lock (``EWOULDBLOCK``),
+    another failure, or no file it can open tells nothing of a refusal. This read creates nothing."""
+    landing = view.resolve(path)
     fd: int | None = None
     with contextlib.suppress(OSError):
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
-    directory = path.parent
+        if view.standing(landing) and stat.S_ISREG(view.stat(landing).st_mode):
+            fd = os.open(landing, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
+    directory = landing.parent
     while fd is None:
         try:
+            if not view.standing(directory):
+                if directory.parent == directory:
+                    return None
+                directory = directory.parent
+                continue
             entries = os.scandir(directory)
         except (FileNotFoundError, NotADirectoryError):
             if directory.parent == directory:
@@ -154,14 +166,12 @@ def flock_refused(path: pathlib.Path) -> OSError | None:
         with entries:
             for entry in entries:
                 with contextlib.suppress(OSError):
-                    if entry.is_file(follow_symlinks=False):
-                        fd = os.open(entry.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                    candidate = directory / entry.name
+                    if entry.is_file(follow_symlinks=False) and view.standing(candidate):
+                        fd = os.open(candidate, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
                         break
         if fd is None:
-            try:
-                fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-            except OSError:
-                return None
+            return None
     error = try_flock(fd, fcntl.LOCK_SH)
     return error if error is not None and error.errno in NO_FLOCK_ERRNO else None
 
@@ -297,9 +307,10 @@ class LocalFlockLockService:
         (``acquire_problem``), else as it is; the lock directory and the lock files opened before
         it stay, empty, for later runs. Requests are normalized to the strongest mode per key
         (WRITE > READ) and acquired in sorted key order to avoid deadlocks. A lock the filesystem
-        refuses raises ``flock()``'s own error, which the predictions foresee for the first lock
-        (``flock_refused``). A wait for a lock that is not free ends with
-        ``exceptions.RunStopped`` once ``stop`` is set, every lock taken let go.
+        refuses raises ``flock()``'s own error once every lock taken before it is let go; the
+        predictions foresee it for each lock, in the same order (``flock_refused``). A wait for a
+        lock that is not free ends with ``exceptions.RunStopped`` once ``stop`` is set, every lock
+        taken let go.
         """
         key_to_mode = dict[str, LockMode]()
         for req in requests:

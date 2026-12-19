@@ -96,11 +96,11 @@ from cloudpickle import cloudpickle as cloudpickle_module
 
 from pivot import (
     compose,
-    decision_inputs,
     exceptions,
     loaded_source,
     parameters,
     project,
+    stage_code,
     stage_def,
 )
 from pivot import types as pivot_types
@@ -10351,7 +10351,7 @@ def _helper_submission_info(
     stage_info = pipeline.get_stage("transport/_helper_submission_stage")
     return executor_core.prepare_worker_info(
         stage_info,
-        decision_inputs.stage_code(pipeline, stage_info, tmp_path, view=workspace.DISK),
+        stage_code.stage_code(pipeline, stage_info, tmp_path, view=workspace.DISK),
         parameters.ParamsOverrides(),
         "transport-run",
         True,

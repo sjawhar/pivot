@@ -11,19 +11,22 @@ import fcntl
 import functools
 import json
 import os
+import pathlib
 from typing import TYPE_CHECKING
 
 import pytest
 
-from pivot import cli, exceptions
+from pivot import cli, config, exceptions
 from pivot import state_dir as state_dir_mod
-from pivot.storage import ownership, workspace
+from pivot.cli import helpers as cli_helpers
+from pivot.engine import start
+from pivot.storage import artifact_lock, ownership, workspace
+from pivot.types import OnError
 from tests import conftest, helpers
 from tests.cli import map_removal_project
 from tests.cli import test_skip_decision_agreement as agreement
 
 if TYPE_CHECKING:
-    import pathlib
     from collections.abc import Callable
 
     import click.testing
@@ -281,3 +284,69 @@ def test_the_controls_follow_a_move_of_the_other_state_directory_in_one_process(
 def _helper_dirs(readable: list[pathlib.Path], _state_dir: pathlib.Path) -> list[pathlib.Path]:
     """``state_dir.readable_state_dirs``, answering ``readable`` as a config would."""
     return readable
+
+
+def _helper_counted(
+    real: Callable[[pathlib.Path], OSError | None],
+    probes: list[pathlib.Path],
+    path: pathlib.Path,
+) -> OSError | None:
+    """``artifact_lock.flock_refused``, keeping each probe of a state database's write lock."""
+    if path.name == "pivot-write.lock":
+        probes.append(path)
+    return real(path)
+
+
+def test_each_start_probes_the_write_lock_once_for_its_open(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A watch or serve session's start, a run's and a prediction's each open the state database
+    once (``state.open_state_database``), after one check of it (``state.database_refusal``): one
+    probe of the write lock's ``flock()`` each, where the session's start refuses the database
+    with its own error before the open."""
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "data" / "raw").mkdir(parents=True)
+        (root / "data" / "raw" / "input.txt").write_text("one\n")
+        (root / "pipeline.py").write_text(_CHAIN)
+        probes = list[pathlib.Path]()
+        monkeypatch.setattr(
+            artifact_lock,
+            "flock_refused",
+            functools.partial(_helper_counted, artifact_lock.flock_refused, probes),
+        )
+        counted = dict[str, int]()
+        with agreement._loaded(root) as pipeline:
+            for name, watching in (("session", True), ("run", False)):
+                probes.clear()
+                _ = start.plan(
+                    pipeline,
+                    None,
+                    single_stage=False,
+                    force=False,
+                    on_error=OnError.FAIL,
+                    all_pipelines=False,
+                    allow_uncached_incremental=False,
+                    checkout_missing=False,
+                    resource_capacity={},
+                    cpu_capacity=1,
+                    cache_dir=config.locate_cache_dir(),
+                    writes=True,
+                    watching=watching,
+                )
+                counted[name] = len(probes)
+            probes.clear()
+            _ = cli_helpers.predicted_start(
+                None,
+                single_stage=False,
+                force=False,
+                on_error=OnError.FAIL,
+                all_pipelines=False,
+                allow_uncached_incremental=False,
+                checkout_missing=False,
+                resource_capacity={},
+                watching=False,
+                pipeline=pipeline,
+            )
+            counted["prediction"] = len(probes)
+
+    assert counted == {"session": 1, "run": 1, "prediction": 1}

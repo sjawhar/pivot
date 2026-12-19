@@ -14,6 +14,7 @@ predictions say.
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import os
 import shutil
@@ -127,13 +128,19 @@ def _pipeline(row: _Row) -> str:
     )
 
 
-def _project(tmp_path: pathlib.Path, row: _Row) -> pathlib.Path:
+@pytest.fixture(scope="module")
+def projects(tmp_path_factory: pytest.TempPathFactory) -> helpers.SharedProjects:
+    return helpers.SharedProjects(tmp_path_factory, removal_view._PROJECTS)
+
+
+def _build(projects: helpers.SharedProjects, row: _Row, directory: pathlib.Path) -> None:
     """q/T was mapped over key x, so q/T@x wrote the directory data/q/T@x holding own.txt; q/T is
     now plain, so the start of a run of every stage removes q/T@x. q/n, with ``row``'s code
     files, ran alone, which removes no instance, and committed its lock. The user's files
     helper.txt, data/raw/helper.txt, data/q/helper.txt and other/helper.txt stand beside the
-    directories other/sub and other/deep/er."""
-    root = removal_view._project(tmp_path, removal_view._Q_MAPPED, {"x": 1})
+    directories other/sub and other/deep/er. The project lies in ``directory`` as
+    ``helpers.git_project`` lays it out."""
+    root = removal_view._project(projects, directory, removal_view._Q_MAPPED, {"x": 1})
     (root / "helper.txt").write_text("user helper\n")
     raw = root / "data" / "raw"
     (raw / "seed.txt").write_text("seed\n")
@@ -165,6 +172,13 @@ def _project(tmp_path: pathlib.Path, row: _Row) -> pathlib.Path:
         (root / row.missing).unlink()
     assert os.path.exists(root / row.declared), "q/n's code file stands before the run"
     assert (root / ".pivot" / "stages" / "q" / "T@x.lock").is_file(), "q/n's run removed q/T@x"
+
+
+def _project(projects: helpers.SharedProjects, tmp_path: pathlib.Path, row: _Row) -> pathlib.Path:
+    """A copy in ``tmp_path`` of ``row``'s project (``_build``), built once a session."""
+    key = hashlib.sha256(repr(row).encode()).hexdigest()[:16]
+    build = functools.partial(_build, projects, row)
+    root, _ = projects.git_project(f"code-file-{key}", build, tmp_path)
     return root
 
 
@@ -223,14 +237,14 @@ async def _session_run(pipeline: PipelineLike, stage: str) -> tuple[StageComplet
     ],
 )
 def test_a_code_file_the_start_removes_fails_the_stage_on_every_surface(
-    tmp_path: pathlib.Path, row: _Row
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects, row: _Row
 ) -> None:
     """q/n's code file, read from the disk, goes with q/T@x, which the run's start removes:
     the run fails q/n's fingerprint ("code file not found"), on that file even where a later
     code file is missing on the disk before the start, which fails the fingerprint cached
     there. Every prediction names q/n cannot_run in the run's words, with no run key, as the
     run does."""
-    root = _project(tmp_path, row)
+    root = _project(projects, tmp_path, row)
 
     predicted, ran = removal_view._agreed(root)
 
@@ -250,7 +264,7 @@ def _file_keys(root: pathlib.Path) -> list[str]:
 
 
 def test_a_code_file_the_start_leads_to_another_file_runs_the_stage_on_every_surface(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects
 ) -> None:
     """q/n's code file data/q/T@x/lnk/../../helper.txt, through the link data/q/T@x/lnk to
     other/sub, is the user's helper.txt at the project root, under that key in q/n's lock. The
@@ -258,7 +272,7 @@ def test_a_code_file_the_start_leads_to_another_file_runs_the_stage_on_every_sur
     data/q/helper.txt: the run's fingerprint records that file under its own key, and the run
     runs q/n. Every prediction, with q/n's fingerprint cached from the disk before that removal,
     gives q/n the run's outcome, run key and words."""
-    root = _project(tmp_path, _DOTDOT_PAST_THE_INSTANCE)
+    root = _project(projects, tmp_path, _DOTDOT_PAST_THE_INSTANCE)
     locked = _file_keys(root)
 
     predicted, ran = removal_view._agreed(root)
@@ -273,7 +287,7 @@ def test_a_code_file_the_start_leads_to_another_file_runs_the_stage_on_every_sur
 
 
 def test_a_code_file_a_link_target_leads_elsewhere_once_the_start_ran_runs_the_stage(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects
 ) -> None:
     """q/n's code file data/raw/lnk/helper.txt goes through data/raw/lnk, a link to
     ../q/T@x/in/../.., where data/q/T@x/in, inside q/T@x's output, is a link to other/deep/er:
@@ -283,7 +297,7 @@ def test_a_code_file_a_link_target_leads_elsewhere_once_the_start_ran_runs_the_s
     key: the run's fingerprint hashes that file, and the run runs q/n. Every prediction, with
     q/n's fingerprint cached from the disk before that removal, hashes the file at the path's
     resolution through the removal and gives q/n the run's outcome, run key and words."""
-    root = _project(tmp_path, _DOTDOT_IN_A_LINK_TARGET)
+    root = _project(projects, tmp_path, _DOTDOT_IN_A_LINK_TARGET)
     key = "file:data/raw/lnk/helper.txt"
     locked = shared._lock_data(root, "q/n")["code_manifest"][key]
 
@@ -299,7 +313,7 @@ def test_a_code_file_a_link_target_leads_elsewhere_once_the_start_ran_runs_the_s
 
 
 def test_a_code_file_the_start_restores_takes_the_restored_digest_on_every_surface(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects
 ) -> None:
     """q/n's code file trk/helper.txt lies in trk/, a tracked directory, missing now; q/n's lock
     records the file's bytes. With --checkout-missing the run's start restores trk before any
@@ -307,7 +321,7 @@ def test_a_code_file_the_start_restores_takes_the_restored_digest_on_every_surfa
     that run, and of its leave-out run, whose disk lacks the file, takes its digest from trk's
     listing, the restore's record of it: the run's own hash of the file, so q/n skips at the
     run's key, and every stage is decided as the run decides it."""
-    root = _project(tmp_path, _TRACKED)
+    root = _project(projects, tmp_path, _TRACKED)
     shutil.rmtree(root / "trk")
     leave_out_root = forms_view._copy(root, tmp_path / "leave-out")
     checkout = forms_view._CHECKOUT_MISSING
@@ -341,12 +355,12 @@ def test_a_code_file_the_start_restores_takes_the_restored_digest_on_every_surfa
     ],
 )
 def test_a_code_file_the_run_still_reads_leaves_the_stage_skipped_on_every_surface(
-    tmp_path: pathlib.Path, row: _Row
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects, row: _Row
 ) -> None:
     """The controls: q/n's code file stands where the run's start leaves it, or the
     fingerprint reads it from the record of the module pipeline.py loaded from it, though the
     start removes the file with q/T@x. The run skips q/n, and so does every prediction."""
-    root = _project(tmp_path, row)
+    root = _project(projects, tmp_path, row)
 
     predicted, ran = removal_view._agreed(root)
 
@@ -382,14 +396,14 @@ def _session_decisions(root: pathlib.Path) -> dict[str, dict[str, Any]]:
     [pytest.param(_OWN, id="own-file"), pytest.param(_THROUGH_A_LINK, id="dotdot-after-a-link")],
 )
 def test_a_watch_session_fails_a_stage_whose_code_file_its_start_removes(
-    tmp_path: pathlib.Path, row: _Row
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects, row: _Row
 ) -> None:
     """A watch or serve session's startup snapshot fingerprints q/n while its code file stands;
     its run's start then removes q/T@x, and with it the file. The session's run fails q/n as a
     one-shot run does, with no run key, not on the fingerprint the snapshot cached; the RPC
     `explain` in the session, before its run and after it, and `repro --watch --dry-run`, the
     prediction of that run, say so in the run's words."""
-    root = _project(tmp_path, row)
+    root = _project(projects, tmp_path, row)
 
     decided = _session_decisions(root)
 
@@ -410,7 +424,7 @@ def test_a_watch_session_fails_a_stage_whose_code_file_its_start_removes(
     ],
 )
 def test_a_watch_session_decides_a_stage_on_the_code_file_its_start_leaves(
-    tmp_path: pathlib.Path, row: _Row, outcome: str
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects, row: _Row, outcome: str
 ) -> None:
     """q/n's code file stands once the session's start has removed q/T@x: the user's own,
     which q/n's lock records, or, past the link data/q/T@x/lnk that the start removes, the
@@ -418,7 +432,7 @@ def test_a_watch_session_decides_a_stage_on_the_code_file_its_start_leaves(
     hashed. The session's run skips q/n, or runs it on that file's entry, as its `explain` and
     `repro --watch --dry-run` say, at one run key; the session's `explain` after that run skips
     q/n at that key."""
-    root = _project(tmp_path, row)
+    root = _project(projects, tmp_path, row)
 
     decided = _session_decisions(root)
 

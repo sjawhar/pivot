@@ -83,7 +83,7 @@ def _helper_restores(
     members: listing.DirListing | None,
     state_dir: pathlib.Path,
     check: Callable[[pathlib.Path], None],
-) -> tuple[OSError | exceptions.CacheError | bool | None, OSError | bool]:
+) -> tuple[workspace.Restored | OSError | exceptions.CacheError | bool, OSError | bool]:
     """The prediction of a COPY restore of ``record`` at ``path``, then the restore itself, or
     the ``OSError`` it raises."""
     modes = [cache.CheckoutMode.COPY]
@@ -92,6 +92,7 @@ def _helper_restores(
         record,
         cache_dir,
         cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir),
+        published=cache.Published(cache_dir),
         members=members,
         checkout_modes=modes,
         before_swap=check,
@@ -188,7 +189,8 @@ def test_restore_removes_a_directory_a_killed_restore_left_where_it_can(
 
     problem, met = _helper_restores(path, record, cache_dir, members, tmp_path / ".pivot", check)
 
-    assert (problem, met) == (None, True)
+    assert isinstance(problem, workspace.Restored), problem
+    assert met is True
     assert not orphan.exists()
     assert (path / "cached.txt").read_text() == "cached bytes"
 
@@ -213,7 +215,8 @@ def test_restore_keeps_a_directory_backup_its_check_refuses_without_foreseeing_i
             path, record, cache_dir, members, tmp_path / ".pivot", check
         )
 
-    assert (problem, met) == (None, True)
+    assert isinstance(problem, workspace.Restored), problem
+    assert met is True
     assert (backup / "locked").is_dir()
     assert f"Keeping interrupted restore backup {backup}: " in caplog.text
     assert (path / "cached.txt").read_text() == "cached bytes"
@@ -245,6 +248,7 @@ def test_restore_foresees_a_backup_another_user_left_in_a_group_shared_directory
             record,
             cache_dir,
             cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir),
+            published=cache.Published(cache_dir),
             members=members,
             checkout_modes=[cache.CheckoutMode.COPY],
             before_swap=check,
@@ -271,7 +275,8 @@ def test_restore_writes_where_its_cleanup_made_its_own_directory_writable(
 
     problem, met = _helper_restores(path, record, cache_dir, members, tmp_path / ".pivot", check)
 
-    assert (problem, met) == (None, True)
+    assert isinstance(problem, workspace.Restored), problem
+    assert met is True
     assert not orphan.exists()
     assert path.read_text() == "cached bytes"
 
@@ -287,8 +292,8 @@ def _helper_saved(root: pathlib.Path, name: str) -> str:
 
 
 def _helper_said(
-    outcome: OSError | exceptions.CacheError | bool | None,
-) -> tuple[str, object, object] | bool | None:
+    outcome: workspace.Restored | OSError | exceptions.CacheError | bool | None,
+) -> workspace.Restored | tuple[str, object, object] | bool | None:
     """What a restore's outcome or its prediction says: for an ``OSError``, its class, its number
     and the path it names; for a refusal, its class and message; else the outcome itself."""
     if isinstance(outcome, OSError):
@@ -298,7 +303,9 @@ def _helper_said(
     return outcome
 
 
-def _helper_ran(restore: Callable[[], bool]) -> tuple[str, object, object] | bool | None:
+def _helper_ran(
+    restore: Callable[[], bool],
+) -> workspace.Restored | tuple[str, object, object] | bool | None:
     """What ``restore`` says (``_helper_said``): its return, else the error it raises."""
     try:
         return _helper_said(restore())
@@ -332,13 +339,26 @@ def test_a_cleanup_s_chmod_stays_for_a_later_restore_after_its_own_restore_is_re
     state_dir = tmp_path / ".pivot"
     foreseen = cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir)
 
-    predicted = [
-        _helper_said(
-            cache.restore_preflight_problem(path, record, cache_dir, foreseen, checkout_modes=modes)
-            or cache.restore_problem(path, record, cache_dir, foreseen, checkout_modes=modes)
+    predicted = list[workspace.Restored | tuple[str, object, object] | bool | None]()
+    for path, record in restores:
+        preflight = cache.restore_preflight_problem(
+            path, record, cache_dir, foreseen, checkout_modes=modes
         )
-        for path, record in restores
-    ]
+        if preflight is not None:
+            predicted.append(_helper_said(preflight))
+            continue
+        predicted.append(
+            _helper_said(
+                cache.restore_problem(
+                    path,
+                    record,
+                    cache_dir,
+                    foreseen,
+                    published=cache.Published(cache_dir),
+                    checkout_modes=modes,
+                )
+            )
+        )
     ran = [
         _helper_ran(
             functools.partial(
@@ -354,7 +374,8 @@ def test_a_cleanup_s_chmod_stays_for_a_later_restore_after_its_own_restore_is_re
     ]
 
     refused, restored = ran
-    assert predicted == [refused, None]
+    assert predicted[0] == refused
+    assert isinstance(predicted[1], workspace.Restored), predicted[1]
     assert restored is True
     assert isinstance(refused, tuple)
     assert refused[0] == "CacheModeCollisionError"
@@ -394,6 +415,7 @@ def test_restore_predicts_sticky_cleanup_before_checkout(
             record,
             cache_dir,
             cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir),
+            published=cache.Published(cache_dir),
             members=members,
             checkout_modes=modes,
             before_swap=check,
@@ -403,6 +425,7 @@ def test_restore_predicts_sticky_cleanup_before_checkout(
         record,
         cache_dir,
         cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir),
+        published=cache.Published(cache_dir),
         members=members,
         checkout_modes=modes,
         before_swap=check,
@@ -413,7 +436,7 @@ def test_restore_predicts_sticky_cleanup_before_checkout(
     assert orphan.read_text() == "interrupted bytes"
     assert not path.exists()
     assert not (state_dir / "locks").exists(), "prediction must not create the restore lock"
-    assert owner_problem is None, owner_problem
+    assert isinstance(owner_problem, workspace.Restored), owner_problem
     assert cache.restore_from_cache(
         path,
         record,
@@ -449,6 +472,7 @@ def test_restore_checks_its_lock_before_sticky_cleanup(
             record,
             cache_dir,
             cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir),
+            published=cache.Published(cache_dir),
             members=members,
             checkout_modes=[cache.CheckoutMode.COPY],
             before_swap=check,
@@ -498,11 +522,12 @@ def test_restore_keeps_user_backup_before_predicting_its_sticky_removal(
                 record,
                 cache_dir,
                 cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir),
+                published=cache.Published(cache_dir),
                 members=members,
                 checkout_modes=modes,
                 before_swap=check,
             )
-        assert problem is None, problem
+        assert isinstance(problem, workspace.Restored), problem
         assert not path.exists()
         assert backup.read_text() == "user bytes"
         predicted_warnings = [record.getMessage() for record in caplog.records]
@@ -554,13 +579,15 @@ def test_restore_reads_the_write_permission_the_kernel_grants_not_the_mode_bits(
             record,
             cache_dir,
             foreseen,
+            published=cache.Published(cache_dir),
             members=members,
             checkout_modes=modes,
             before_swap=check,
         )
     _, met = _helper_restores(path, record, cache_dir, members, state_dir, check)
 
-    assert (preflight, problem, met) == (None, None, True)
+    assert isinstance(problem, workspace.Restored), problem
+    assert (preflight, met) == (None, True)
     assert not orphan.exists()
     assert path.read_text() == "cached bytes"
 
@@ -591,6 +618,7 @@ def test_restore_foresees_a_sticky_refusal_of_a_directory_another_user_left(
             record,
             cache_dir,
             cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir),
+            published=cache.Published(cache_dir),
             members=members,
             checkout_modes=[cache.CheckoutMode.COPY],
             before_swap=check,
@@ -637,7 +665,13 @@ def test_restore_foresees_no_chmod_of_a_symlinked_directory_the_removal_never_ma
     real.chmod(0o555)
     try:
         problem = cache.restore_problem(
-            path, record, cache_dir, foreseen, members=members, checkout_modes=modes
+            path,
+            record,
+            cache_dir,
+            foreseen,
+            published=cache.Published(cache_dir),
+            members=members,
+            checkout_modes=modes,
         )
         met = _helper_ran(
             functools.partial(
@@ -666,7 +700,7 @@ def _helper_stage_restore(
     members: listing.DirListing | None,
     state_dir: pathlib.Path,
     modes: list[cache.CheckoutMode],
-) -> tuple[str, object, object] | bool | None:
+) -> workspace.Restored | tuple[str, object, object] | bool | None:
     """What a stage's restore of ``record`` at ``path`` says (``_helper_said``), as
     ``store.WorkspaceStore.restore_from_cache`` makes it: its checks before the call
     (``cache.restore_preflight_problem``), whose error it raises, then ``cache.restore_from_cache``
@@ -694,7 +728,7 @@ def _helper_stage_prediction(
     members: listing.DirListing | None,
     foreseen: cache.ForeseenRestores,
     modes: list[cache.CheckoutMode],
-) -> tuple[str, object, object] | bool | None:
+) -> workspace.Restored | tuple[str, object, object] | bool | None:
     """What the prediction of that restore says, as ``store.WorkspaceStore.restore_problem``
     makes it: the same checks, through ``foreseen``, then ``cache.restore_problem`` with the
     deletions and bits those checks foresaw the removal of stale temporaries making."""
@@ -702,17 +736,19 @@ def _helper_stage_prediction(
     problem = cache.restore_preflight_problem(
         path, record, cache_dir, foreseen, checkout_modes=modes, stale_cleanup=stale_cleanup
     )
-    if problem is None:
-        problem = cache.restore_problem(
-            path,
-            record,
-            cache_dir,
-            foreseen,
-            members=members,
-            checkout_modes=modes,
-            stale_cleanup=stale_cleanup,
-        )
-    return _helper_said(problem)
+    if problem is not None:
+        return _helper_said(problem)
+    restored = cache.restore_problem(
+        path,
+        record,
+        cache_dir,
+        foreseen,
+        published=cache.Published(cache_dir),
+        members=members,
+        checkout_modes=modes,
+        stale_cleanup=stale_cleanup,
+    )
+    return _helper_said(restored)
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root writes in a directory whatever its modes")
@@ -824,7 +860,7 @@ def test_a_write_bit_an_earlier_restore_sets_holds_for_a_later_restore_into_that
         for path, record, members in restores
     ]
 
-    assert predicted == [None, None]
+    assert all(isinstance(restored, workspace.Restored) for restored in predicted), predicted
     assert ran == [True, True]
     assert foreseen.workspace.bits() == {data}
     assert stat.S_IMODE(data.stat().st_mode) == 0o755

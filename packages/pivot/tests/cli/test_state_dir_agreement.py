@@ -27,14 +27,14 @@ import re
 import shlex
 import shutil
 import subprocess
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import anyio
 import pytest
 
 from pivot import config, exceptions
 from pivot.cli import helpers as cli_helpers
-from pivot.engine import start
+from pivot.engine import agent_rpc, engine, sources, start
 from pivot.types import OnError
 from tests import helpers
 from tests.cli import test_skip_decision_agreement as agreement
@@ -44,6 +44,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from _pytest.mark import ParameterSet
+
+    from pivot import api
 
 _STAGES = ["test/a", "test/b", "test/c"]
 
@@ -75,7 +77,7 @@ _AS_ROOT = pytest.mark.skipif(os.geteuid() == 0, reason="root ignores permission
 
 @pytest.fixture(scope="module")
 def seeds(tmp_path_factory: pytest.TempPathFactory) -> agreement._Seeds:
-    return agreement._Seeds(agreement._shared_directory(tmp_path_factory, "skip-decision-seeds"))
+    return agreement._Seeds(helpers.shared_directory(tmp_path_factory, "skip-decision-seeds"))
 
 
 def _config(root: pathlib.Path, text: str) -> None:
@@ -167,6 +169,32 @@ def _refused_by_the_run(root: pathlib.Path) -> subprocess.CompletedProcess[str]:
     assert _started(ran) == [], ran.stdout
     assert len(_errors(ran)) == 1, ran.stderr
     return ran
+
+
+async def _one_shot_explained(
+    pipeline: api.PipelineLike, after_run: Callable[[], object]
+) -> dict[str, dict[str, Any]]:
+    """The RPC `explain` of each stage of ``_STAGES`` by a one-shot engine across every pipeline
+    that keeps going, once it took its run, as `pivot repro --all --keep-going --tui` serves
+    the RPC; ``after_run`` is called between the run and the queries."""
+    async with engine.Engine(
+        pipeline=pipeline, all_pipelines=True, on_error=OnError.KEEP_GOING
+    ) as eng:
+        eng.add_source(
+            sources.OneShotSource(
+                stages=None, force=False, reason="test", on_error=OnError.KEEP_GOING
+            )
+        )
+        await eng.run(exit_on_completion=True)
+        after_run()
+        handler = agent_rpc.AgentRpcHandler(engine=eng)
+        return {
+            name: cast(
+                "dict[str, Any]",
+                cast("object", await handler.handle_query("explain", {"stage": name})),
+            )
+            for name in _STAGES
+        }
 
 
 def _assert_each_command_refuses(
@@ -504,7 +532,8 @@ def test_each_surface_fails_with_the_run_s_line_where_the_config_cannot_be_read(
 ) -> None:
     """`.pivot/config.yaml` cannot be read: the run fails before any stage in one error line,
     every command fails with that line, and `stage_decisions` names every stage cannot_run with
-    it and no run key."""
+    it and no run key; so does the RPC `explain` of a one-shot run across every pipeline that
+    keeps going, asked once that run took the config and the config was then made unreadable."""
     root, _ = seeds.copy(tmp_path, "chain")
     _unreadable_config(root)
 
@@ -520,6 +549,14 @@ def test_each_surface_fails_with_the_run_s_line_where_the_config_cannot_be_read(
     assert [(row["outcome"], row["run_key"], row["waits_on"], row["reason"]) for row in rows] == [
         refused
     ] * len(_STAGES), rows
+    config_file = root / ".pivot" / "config.yaml"
+    config_file.chmod(0o644)
+    with agreement._loaded(root) as pipeline:
+        rpc = anyio.run(_one_shot_explained, pipeline, lambda: config_file.chmod(0))
+    assert {
+        name: (row["outcome"], row["run_key"], row["waits_on"], row["reason"])
+        for name, row in rpc.items()
+    } == dict.fromkeys(_STAGES, refused), rpc
 
 
 def _older_locks_notice(stderr: str, root: pathlib.Path) -> list[str]:

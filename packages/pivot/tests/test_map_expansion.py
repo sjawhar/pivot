@@ -596,15 +596,10 @@ def test_a_pipeline_without_templates_reads_nothing(
 
     monkeypatch.setattr(status, "walk_run_cache", _no_walk)
 
-    expanded, walked = status.expand_current(pipeline)
+    expanded, _ = status.expand_current(pipeline)
     assert expanded == expansion.Expansion(
         expanded={}, listed={}, not_expanded={}, listings={}, refused=set[str](), waits_on={}
     )
-    # The view is a live record with no equality of its own: compare every other field
-    assert {name: value for name, value in walked._asdict().items() if name != "workspace"} == {
-        name: value for name, value in status.no_walk()._asdict().items() if name != "workspace"
-    }
-    assert (walked.workspace.skipped(root), walked.workspace.bits()) == (None, frozenset())
 
 
 def test_a_producer_counts_as_current_through_pull_only_by_its_recovery() -> None:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import fcntl
 import functools
 import logging
 import os
@@ -49,7 +50,6 @@ def _failed(path: pathlib.Path) -> ownership.MissingTracked:
     )
 
 
-# A --checkout-missing pre-flight that leaves nothing missing
 _NONE_MISSING = ownership.MissingTracked(paths=[], checkout_attempted=True)
 
 
@@ -66,6 +66,7 @@ def _predicted(
         outputs={},
         tolerate_failed_restore=tolerate_failed_restore,
         links_refused=helpers.links_refused(root),
+        published=cache.Published(config.locate_cache_dir() / "files"),
     )
 
 
@@ -81,6 +82,7 @@ def _restored(
         tolerate_missing=True,
         outputs=outputs or {},
         links_refused=helpers.links_refused(root),
+        published=cache.Published(config.locate_cache_dir() / "files"),
     ).missing
 
 
@@ -88,7 +90,11 @@ def _refused(root: pathlib.Path) -> executor_core.MissingTrackedFiles:
     """The --checkout-missing pre-flight of a run outside leave-out mode, which stops on a
     missing tracked file and on a restore that fails."""
     return executor_core.verify_tracked_files(
-        root, writes=True, checkout_missing=True, links_refused=helpers.links_refused(root)
+        root,
+        writes=True,
+        checkout_missing=True,
+        links_refused=helpers.links_refused(root),
+        published=cache.Published(config.locate_cache_dir() / "files"),
     )
 
 
@@ -182,7 +188,7 @@ def test_a_lost_listing_leaves_its_directory_missing_in_leave_out_mode_and_stops
         _refused(pipeline_dir)
 
     assert found == executor_core.MissingTrackedFiles(
-        missing=_failed(images), restorable={}, restored={}, listings={}
+        missing=_failed(images), restorable={}, effects=workspace.Effects.none()
     )
     assert missing == _failed(images)
     warning = f"Cannot restore {images}: {problem}. {exceptions.CorruptListingError.REMEDY}"
@@ -231,8 +237,6 @@ def test_any_other_corrupt_listing_stops_the_dry_run_as_it_stops_the_leave_out_r
         with pytest.raises(exceptions.CorruptListingError) as run_error:
             _restored(pipeline_dir)
 
-    # Each is a CorruptListingError (``pytest.raises``), of any kind but the one a leave-out
-    # restore tolerates
     assert not isinstance(dry_run_error.value, exceptions.ListingUnavailableError)
     assert not isinstance(run_error.value, exceptions.ListingUnavailableError)
     assert str(dry_run_error.value) == problem
@@ -286,7 +290,7 @@ def test_an_unreadable_cached_listing_leaves_its_directory_missing_in_leave_out_
     readable = _predicted(pipeline_dir)
 
     assert found == executor_core.MissingTrackedFiles(
-        missing=_failed(images), restorable={}, restored={}, listings={}
+        missing=_failed(images), restorable={}, effects=workspace.Effects.none()
     )
     assert missing == _failed(images)
     assert dry_run_warnings == [f"Cannot restore {images}: {problem}"]
@@ -402,7 +406,7 @@ def test_a_restore_that_cannot_write_leaves_its_path_missing_in_leave_out_mode_o
     writable = _predicted(pipeline_dir)
 
     assert found == executor_core.MissingTrackedFiles(
-        missing=_failed(data_file), restorable={}, restored={}, listings={}
+        missing=_failed(data_file), restorable={}, effects=workspace.Effects.none()
     )
     assert (predicted.value.errno, predicted.value.filename) == (errno.EACCES, str(locked))
     assert dry_run_warnings == [f"Cannot restore {data_file}: this user cannot write in {locked}"]
@@ -442,7 +446,7 @@ def test_a_tracked_restore_s_chmod_carries_to_the_tracked_restores_after_it(
         data.chmod(0o755)
 
     assert list(found.restorable) == [str(data / "a.csv"), str(data / "b.csv")]
-    assert found.writable == frozenset({data})
+    assert found.effects.writable == {data}
     assert found.missing == missing == _NONE_MISSING
     assert [(data / name).read_text() for name in ("a.csv", "b.csv")] == ["a.csv", "b.csv"]
 
@@ -523,7 +527,7 @@ def test_a_failed_tracked_restore_s_chmod_reaches_no_later_tracked_restore(
         == missing
         == ownership.MissingTracked(paths=both, failed=frozenset(both), checkout_attempted=True)
     )
-    assert (found.restorable, found.writable) == ({}, frozenset())
+    assert (found.restorable, found.effects.writable) == ({}, set())
     assert (
         predicted_warnings
         == run_warnings
@@ -563,7 +567,7 @@ def test_a_tracked_directory_restore_writes_where_its_stale_temporaries_removal_
         data.chmod(0o755)
 
     assert list(found.restorable) == [str(images)]
-    assert found.writable == frozenset({data})
+    assert found.effects.writable == {data}
     assert missing == _NONE_MISSING
     assert predicted_warnings == run_warnings == []
     assert not stale.exists()
@@ -622,7 +626,7 @@ def test_a_restore_that_cannot_read_its_cache_object_leaves_its_path_missing_in_
     readable = _predicted(pipeline_dir)
 
     assert found == executor_core.MissingTrackedFiles(
-        missing=_failed(data_path), restorable={}, restored={}, listings={}
+        missing=_failed(data_path), restorable={}, effects=workspace.Effects.none()
     )
     assert dry_run_warnings == [
         f"Cannot restore {data_path}: [Errno 13] Permission denied: '{cache_object}'"
@@ -695,7 +699,6 @@ def test_a_link_only_restore_refuses_an_unreadable_object_before_opening_it(
     assert not os.path.lexists(data_path)
 
 
-# How the restore's warning names each entry ``helpers.occupy`` puts where a tracked path belongs
 _NAMED = {"socket": "a socket", "fifo": "a FIFO", "symlink_to_fifo": "a symlink to a FIFO"}
 
 
@@ -740,7 +743,7 @@ def test_an_entry_the_restore_does_not_replace_leaves_its_path_missing_in_leave_
     )
 
     assert found == executor_core.MissingTrackedFiles(
-        missing=_failed(data_path), restorable={}, restored={}, listings={}
+        missing=_failed(data_path), restorable={}, effects=workspace.Effects.none()
     )
     assert missing == _failed(data_path)
     warning = (
@@ -786,6 +789,7 @@ def test_a_predicted_restore_refuses_a_link_where_the_run_refuses_it(
             cache_root,
             [config.CheckoutMode.HARDLINK],
             foreseen=cache.ForeseenRestores(roots, workspace.Foreseen.empty(), state_dir),
+            published=cache.Published(cache_root / "files"),
             project_root=pipeline_dir,
             tolerate_failed=False,
         )
@@ -917,6 +921,54 @@ def test_a_restore_whose_lock_file_cannot_be_opened_fails_the_prediction_as_it_f
     assert not os.path.lexists(data_path)
 
 
+def _refuse_restore_flock(
+    refused: pathlib.Path, real: Callable[[int, int], None], fd: int, operation: int
+) -> None:
+    """Only the tracked file's restore lock sits on a filesystem that refuses flock."""
+    if operation != fcntl.LOCK_UN and os.fstat(fd).st_ino == refused.stat().st_ino:
+        raise OSError(errno.ENOLCK, os.strerror(errno.ENOLCK))
+    real(fd, operation)
+
+
+def test_a_tracked_restores_flock_refusal_fails_the_prediction_as_it_fails_the_run(
+    pipeline_dir: pathlib.Path,
+    runner: click.testing.CliRunner,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tracked file is restored once, making its restore lock, then goes missing again.
+    That lock's filesystem alone refuses flock (ENOLCK): the run and its prediction leave the
+    file missing with the same warning in leave-out mode, and raise the same refusal outside it."""
+    data_path = pipeline_dir / "cached.csv"
+    data_path.write_text("cached data")
+    helpers.track_then_remove(runner, pipeline_dir, data_path.name)
+    assert _restored(pipeline_dir) == _NONE_MISSING
+    data_path.unlink()
+    lock_file = cache._get_lock_path(data_path, pipeline_dir / ".pivot")
+    monkeypatch.setattr(
+        fcntl, "flock", functools.partial(_refuse_restore_flock, lock_file, fcntl.flock)
+    )
+
+    with _caught_warnings(caplog) as dry_run_warnings:
+        found = _predicted(pipeline_dir)
+    with _caught_warnings(caplog) as run_warnings:
+        missing = _restored(pipeline_dir)
+    with pytest.raises(OSError) as foreseen:
+        _predicted(pipeline_dir, tolerate_failed_restore=False)
+    with pytest.raises(OSError) as met:
+        _refused(pipeline_dir)
+
+    assert found.missing == missing == _failed(data_path)
+    warning = f"Cannot restore {data_path}: [Errno {errno.ENOLCK}] {os.strerror(errno.ENOLCK)}"
+    assert dry_run_warnings == run_warnings == [warning]
+    assert (type(foreseen.value), foreseen.value.errno, str(foreseen.value)) == (
+        type(met.value),
+        errno.ENOLCK,
+        f"[Errno {errno.ENOLCK}] {os.strerror(errno.ENOLCK)}",
+    )
+    assert not os.path.lexists(data_path)
+
+
 def test_an_invalid_tree_meets_the_restore_lock_before_its_missing_member(
     pipeline_dir: pathlib.Path,
     runner: click.testing.CliRunner,
@@ -992,6 +1044,7 @@ def test_a_missing_file_object_is_absent_before_the_restore_lock(
             state_dir / "cache",
             config.get_checkout_mode_order(),
             foreseen=cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir),
+            published=cache.Published(cache_dir),
             project_root=pipeline_dir,
             tolerate_failed=False,
         )
@@ -1049,6 +1102,7 @@ def test_a_tree_link_a_read_only_directory_refuses_falls_back_to_an_absent_membe
                 state_dir / "cache",
                 config.get_checkout_mode_order(),
                 foreseen=cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir),
+                published=cache.Published(cache_dir),
                 project_root=pipeline_dir,
                 tolerate_failed=False,
             )
@@ -1170,8 +1224,8 @@ def test_the_leftover_a_planned_restore_clears_first_is_gone_for_the_stages_afte
     assert os.path.lexists(leftover), "the plan clears nothing"
     _restored(pipeline_dir)
 
-    assert (list(found.restorable), found.restorable_tracked.removed) == (
+    assert (list(found.restorable), found.effects.removed) == (
         [str(path)],
-        frozenset({leftover}),
+        {leftover},
     )
     assert (os.path.lexists(leftover), path.read_text()) == (False, "a,b\n")

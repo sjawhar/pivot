@@ -10,12 +10,8 @@ containment, never a string prefix: ``data-backup/x`` is not inside ``data``.
 Two of its callers compose their own order of forms and questions from these primitives, and
 say which: the missing tracked files a stage reads (``engine.graph.get_runnable_stages``,
 ``_tracked_file_errors``), and the stage outputs a missing tracked path overlaps
-(``ownership.tracked_output_refusal``). The paths a ``--checkout-missing`` restore creates
-(``engine.graph``'s ``_restore_creates``) take only the forms and the trie from here
-(``forms``, ``forms_trie``) and ask their own question there: whether a path is or holds a
-restored path, or lies inside one whose restore creates it. A prediction's hash of a directory
-that holds a restored path (``explain.RestoredTracked``) keys each by its resolved directory
-(``parts_trie``).
+(``ownership.tracked_output_refusal``). A prediction's view (``storage.workspace.Foreseen``)
+keys its removals and restores in ``parts_trie``.
 """
 
 from __future__ import annotations

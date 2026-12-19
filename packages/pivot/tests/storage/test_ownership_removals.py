@@ -1,14 +1,15 @@
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Annotated
 
 import pytest
 
-from pivot import exceptions
+from pivot import compose, exceptions
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, listing, ownership, workspace
-from pivot.types import DirHash, is_dir_hash
+from pivot.storage import cache, listing, lock, ownership, workspace
+from pivot.storage import store as store_mod
+from pivot.types import DirHash, DirManifestEntry, is_dir_hash
 
 if TYPE_CHECKING:
     import pathlib
@@ -328,6 +329,67 @@ def test_a_tracked_restore_reads_its_sidecar_as_the_removals_before_it_leave_it(
     assert [str(foreseen), str(ran)] == [_TRACKED_REFUSED, _TRACKED_REFUSED]
 
 
+@compose.stage
+def _helper_tree() -> Annotated[dict[str, str], compose.directory]:
+    return {"meta.pvt": "value: 1\n"}
+
+
+@pytest.mark.usefixtures("set_project_root")
+def test_a_start_warns_of_members_as_the_restores_before_it_leave_them(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Stage p/_helper_tree's ``--no-commit`` run wrote meta.pvt in its output, and its
+    ``nocommit:`` record lists that content; the stage has no lock. meta.pvt is now a symlink to a
+    file of that content, data/raw/.pivot_backup_t.old, which the ``--checkout-missing`` restore
+    of the start's step 4 removes, as it removes a killed restore's leftover. On the disk meta.pvt
+    holds the recorded content, so it is the stage's and draws no warning; once the restore ran,
+    it dangles and step 5 warns of it as a sidecar Pivot cannot read. The prediction's step 5,
+    whose foresight records that removal, warns the same, in the run's words."""
+    with compose.Pipeline("p", root=tmp_path) as pipeline:
+        _helper_tree()
+    stages = {name: pipeline.get_stage(name) for name in pipeline.list_stages()}
+    store = store_mod.WorkspaceStore(
+        project_root=tmp_path, pipeline_name="p", input_bindings=pipeline.input_bindings
+    )
+    ((name, info),) = stages.items()
+    (out,) = info["outs"]
+    output = store.resolve_display_path(out)
+    output.mkdir(parents=True)
+    leftover = tmp_path / "data" / "raw" / ".pivot_backup_t.old"
+    leftover.parent.mkdir(parents=True)
+    leftover.write_text("value: 1\n")
+    member = output / "meta.pvt"
+    member.symlink_to(os.path.relpath(leftover, output))
+    state_dir = tmp_path / ".pivot"
+    cache_dir = state_dir / "cache" / "files"
+    ownership.record_members(tmp_path, state_dir, name, {member: cache.hash_file(leftover)[0]})
+    view = workspace.Foreseen.empty()
+    view.remove([leftover])
+
+    before = ownership.saved_input_warnings(
+        tmp_path, stages, store, state_dir, cache_dir, lock.ForeseenStores.apart(cache_dir)
+    )
+    foreseen = ownership.saved_input_warnings(
+        tmp_path,
+        stages,
+        store,
+        state_dir,
+        cache_dir,
+        lock.ForeseenStores(cache.Published(cache_dir), view),
+    )
+    # Moved out of every path the check reads, as the restore deletes it
+    leftover.rename(tmp_path / "removed")
+    ran = ownership.saved_input_warnings(tmp_path, stages, store, state_dir, cache_dir, None)
+
+    shown = os.path.relpath(output, tmp_path)
+    warned = (
+        f"Warning: sidecar '{shown}/meta.pvt', which this version of Pivot cannot read, is "
+        + f"inside output '{shown}' of stage '{name}'. Move it outside every stage output (for "
+        + "example under data/raw/); until then Pivot refuses to replace that output."
+    )
+    assert (before, foreseen, ran) == ([], [warned], [warned])
+
+
 # The refusal of a replacement of data/T@x, which the state directory's resolution walks through
 _WAY_REFUSED = (
     "Refusing to restore Git or Pivot control paths, even with --force:\n"
@@ -395,6 +457,74 @@ def test_a_replacement_on_the_way_to_the_state_directory_is_refused(
 
     refusal = ownership.control_path_refusal(
         tmp_path, [ownership.stage_output(tmp_path / replaced, "p/T@x")], workspace.DISK
+    )
+
+    assert (None if refusal is None else str(refusal)) == refused
+
+
+# The refusal of a tracked restore of data, which holds the directory data/inner/.git
+_CONTROL_REFUSED = (
+    "Refusing to restore Git or Pivot control paths, even with --force:\n"
+    + "  - 'data' overlaps control path 'data/inner/.git'\n"
+    + "Choose a data path outside metadata; correct its .pvt sidecar or stage output declaration."
+)
+
+
+def _helper_git_restored_inside(root: pathlib.Path) -> state_dir_mod.View:
+    """An earlier restore of the run writes data/inner from a listing holding .git/x."""
+    view = workspace.Foreseen.empty()
+    view.restore(
+        root / "data" / "inner",
+        workspace.Restored(
+            DirHash(hash="0123456789abcdef", size=1, nfiles=1),
+            listing.DirListing(
+                files=[
+                    DirManifestEntry(
+                        relpath=".git/x", hash="fedcba9876543210", size=1, isexec=False
+                    )
+                ],
+                empty_dirs=[],
+            ),
+        ),
+    )
+    return view
+
+
+def _helper_git_removed(root: pathlib.Path) -> state_dir_mod.View:
+    """data/inner/.git stands on the disk, and an earlier removal of the run deletes it."""
+    (root / "data" / "inner" / ".git").mkdir(parents=True)
+    view = workspace.Foreseen.empty()
+    view.remove([root / "data" / "inner" / ".git"])
+    return view
+
+
+def _helper_git_on_the_disk(root: pathlib.Path) -> state_dir_mod.View:
+    """data/inner/.git stands on the disk, which the run reads."""
+    (root / "data" / "inner" / ".git").mkdir(parents=True)
+    return workspace.DISK
+
+
+@pytest.mark.parametrize(
+    ("view_of", "refused"),
+    [
+        pytest.param(_helper_git_restored_inside, _CONTROL_REFUSED, id="restored-inside"),
+        pytest.param(_helper_git_removed, None, id="removed-first"),
+        pytest.param(_helper_git_on_the_disk, _CONTROL_REFUSED, id="on-the-disk"),
+    ],
+)
+def test_a_tracked_restore_over_a_control_directory_is_refused_where_the_run_finds_one(
+    tmp_path: pathlib.Path,
+    view_of: Callable[[pathlib.Path], state_dir_mod.View],
+    refused: str | None,
+) -> None:
+    """A tracked restore of data is refused where data holds a .git directory as the run's
+    earlier writes leave it: one an earlier restore writes there, read from its listing, and one
+    on the disk, but not one an earlier removal deletes."""
+    (tmp_path / "data").mkdir()
+    view = view_of(tmp_path)
+
+    refusal = ownership.control_path_refusal(
+        tmp_path, [ownership.tracked_restore(tmp_path / "data")], view
     )
 
     assert (None if refusal is None else str(refusal)) == refused

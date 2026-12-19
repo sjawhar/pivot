@@ -79,7 +79,11 @@ def _recorded(
     return _Recorded(
         outputs,
         ownership.members_reader(
-            project_root, locked, cache_dir, attribute_listing_errors=attribute_listing_errors
+            project_root,
+            locked,
+            cache_dir,
+            foresee=None,
+            attribute_listing_errors=attribute_listing_errors,
         ),
         _no_commit_members(project_root, default_state_dir, declared),
     )
@@ -147,9 +151,11 @@ def own_member_skip(
     that lock, as the run, its predictions and ``pivot status`` take it; with
     ``refuse_unreadable_lock`` (checkout, verify, track, update, gc, push, pull and fetch, which
     act on the files) that error raises here, naming the lock (``ownership.members_reader``).
-    Each lock of a stage of ``stages`` is read with ``foresee`` (``ownership.locked_output``): a
-    prediction's (a dry run's start, ``pivot status``) writes nothing; the run's start and the
-    commands that act on the files pass None.
+    Each lock of a stage of ``stages``, and the members it claims, are read with ``foresee``
+    (``ownership.locked_output``, ``ownership.members_reader``): a prediction's (a dry run's
+    start, ``pivot status``) writes nothing and reads the workspace through its view; the run's
+    start and the commands that act on the files pass None. Other stages' recorded outputs are
+    read on the disk, as the start's discovery finds them.
     """
     outputs = ownership.registry_outputs(
         stages, lambda out: project_root / store_mod.relative_output_path(out), default_state_dir
@@ -158,6 +164,7 @@ def own_member_skip(
         project_root,
         lambda path: ownership.locked_output(path, outputs[path], cache_dir, foresee),
         cache_dir,
+        foresee=foresee,
         attribute_listing_errors=attribute_listing_errors,
         refuse_unreadable_lock=refuse_unreadable_lock,
     )

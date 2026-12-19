@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import functools
+import hashlib
 import importlib.util
 import json
 import os
@@ -10,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import yaml
 
-from pivot import decision_inputs
+from pivot import stage_code
 from pivot.storage import cache, listing, removal, workspace
 from tests import helpers
 from tests.cli import test_skip_decision_agreement as agreement
@@ -271,12 +273,33 @@ def _plan(root: pathlib.Path, entries: dict[str, int], name: str = "plan.yaml") 
     raw.write_text(yaml.safe_dump(entries))
 
 
-def _project(tmp_path: pathlib.Path, first: str, entries: dict[str, int]) -> pathlib.Path:
-    """A project whose plan holds ``entries``, ``first`` run whole."""
-    root, _ = helpers.git_project(tmp_path)
+# The directory of the projects ``_project`` builds, which every module that starts from them
+# shares, so each is built once a session
+_PROJECTS = "removal-read-view-projects"
+
+
+@pytest.fixture(scope="module")
+def projects(tmp_path_factory: pytest.TempPathFactory) -> helpers.SharedProjects:
+    return helpers.SharedProjects(tmp_path_factory, _PROJECTS)
+
+
+def _seeded(first: str, entries: dict[str, int], directory: pathlib.Path) -> None:
+    """A project in ``directory``, laid out as ``helpers.git_project`` lays it out, whose plan
+    holds ``entries``, ``first`` run whole."""
+    root, _ = helpers.git_project(directory)
     _plan(root, entries)
     (root / "pipeline.py").write_text(first)
     agreement._seed(root)
+
+
+def _project(
+    projects: helpers.SharedProjects, tmp_path: pathlib.Path, first: str, entries: dict[str, int]
+) -> pathlib.Path:
+    """A copy in ``tmp_path`` of the project ``_seeded`` makes of ``first`` and ``entries``,
+    built once a session."""
+    key = hashlib.sha256(json.dumps([first, entries], sort_keys=True).encode()).hexdigest()[:16]
+    build = functools.partial(_seeded, first, entries)
+    root, _ = projects.git_project(f"seeded-{key}", build, tmp_path)
     return root
 
 
@@ -381,7 +404,7 @@ def _removal_refusals(stderr: str) -> list[list[str]]:
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-000 file")
 def test_a_directory_output_holding_an_unreadable_file_the_start_removes_is_skip(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects
 ) -> None:
     """demo/p/cut was mapped over key x, so demo/p/cut@x's lock records data/demo/p/cut@x.yaml;
     demo/p/cut is now plain. Stage demo/p writes the directory data/demo/p, which its lock
@@ -389,7 +412,7 @@ def test_a_directory_output_holding_an_unreadable_file_the_start_removes_is_skip
     cut@x.yaml again, at mode 0000. The run's start removes demo/p/cut@x, so demo/p and demo/d
     skip: every prediction hashes data/demo/p leaving cut@x.yaml out unread, with the run's
     outcome, run key and stages waited on."""
-    root = _project(tmp_path, _CUT_MAPPED, {"x": 1})
+    root = _project(projects, tmp_path, _CUT_MAPPED, {"x": 1})
     out = root / "data" / "demo" / "p"
     held = out / "cut@x.yaml"
     body = held.read_bytes()
@@ -407,14 +430,14 @@ def test_a_directory_output_holding_an_unreadable_file_the_start_removes_is_skip
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-000 file")
 def test_a_directory_dependency_holding_an_unreadable_file_the_start_removes_is_skip(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects
 ) -> None:
     """demo/d reads data/demo/p by path, no stage's output, and its lock records it holding
     f.csv alone. data/demo/p holds f.csv and, at mode 0000, cut@x.yaml, which the lock of
     demo/p/cut@x, an instance of demo/p/cut from when it was mapped, records. The run's start
     removes demo/p/cut@x, so demo/d skips: every prediction hashes the dependency leaving
     cut@x.yaml out unread, with the run's outcome, run key and stages waited on."""
-    root = _project(tmp_path, _CUT_MAPPED, {"x": 1})
+    root = _project(projects, tmp_path, _CUT_MAPPED, {"x": 1})
     out = root / "data" / "demo" / "p"
     held = out / "cut@x.yaml"
     body = held.read_bytes()
@@ -434,14 +457,14 @@ def test_a_directory_dependency_holding_an_unreadable_file_the_start_removes_is_
 
 
 def test_a_metric_output_linked_into_an_instance_the_start_removes_is_missing(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects
 ) -> None:
     """demo/p/cut was mapped over key x, so demo/p/cut@x wrote data/demo/p/cut@x.yaml; demo/p/cut
     is now plain. demo/m's metric output, under its matching lock, is a symlink to that file. The
     run's start removes demo/p/cut@x, so the link dangles and the run reruns demo/m because its
     metric output is missing: every prediction reads the link as that removal leaves it, and
     gives demo/m that reason, with the run's outcome and run key."""
-    root = _project(tmp_path, _CUT_MAPPED, {"x": 1})
+    root = _project(projects, tmp_path, _CUT_MAPPED, {"x": 1})
     (root / "pipeline.py").write_text(_CUT_METRIC)
     agreement._seed(root, "demo/m")
     (output,) = (root / "metrics" / "demo").glob("m.*")
@@ -459,7 +482,7 @@ def test_a_metric_output_linked_into_an_instance_the_start_removes_is_missing(
 
 
 def test_a_committed_listing_linked_into_an_instance_the_start_removes_is_missing(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects
 ) -> None:
     """q/T was mapped over q/plan's files, so q/T@x wrote data/q/T@x; q/T is now plain, and q/M
     is mapped over q/plan's files. The listing committed beside q/plan's lock is a symlink to a
@@ -467,7 +490,7 @@ def test_a_committed_listing_linked_into_an_instance_the_start_removes_is_missin
     so the link dangles, no place gives the listing, and the run refuses q/M's expansion: every
     prediction reads the link as that removal leaves it and names q/M `cannot_run` in the run's
     words, not the instance q/M@x that the link's bytes plan before the removal."""
-    root = _project(tmp_path, _Q_MAPPED, {"x": 1})
+    root = _project(projects, tmp_path, _Q_MAPPED, {"x": 1})
     (committed,) = (root / ".pivot" / "stages" / "q").glob("plan=*.listing")
     data = committed.read_bytes()
     copy = root / "data" / "q" / "T@x" / "plan.listing"
@@ -503,7 +526,7 @@ def test_a_stage_module_linked_through_an_instance_the_start_removes_is_the_proj
 ) -> None:
     """A stage's module lies under a/, a symlink to data/T@x, an old instance's output that is a
     symlink to a directory outside the project. Its file resolves there, so the source check
-    takes the module for none of the project's (``decision_inputs.used_modules``). Once the
+    takes the module for none of the project's (``stage_code.used_modules``). Once the
     run's start removes data/T@x, the file resolves inside the project, and the check takes the
     module for the project's: a prediction reads that through the view that records the removal
     (``View.resolve``), as the run reads it on the disk after it."""
@@ -525,10 +548,10 @@ def test_a_stage_module_linked_through_an_instance_the_start_removes_is_the_proj
     foreseen = workspace.Foreseen.empty()
     foreseen.remove([instance])
 
-    on_disk = decision_inputs.used_modules(module.work, False, (), {}, root, workspace.DISK)
-    predicted = decision_inputs.used_modules(module.work, False, (), {}, root, foreseen)
+    on_disk = stage_code.used_modules(module.work, False, (), {}, root, workspace.DISK)
+    predicted = stage_code.used_modules(module.work, False, (), {}, root, foreseen)
     instance.unlink()
-    ran = decision_inputs.used_modules(module.work, False, (), {}, root, workspace.DISK)
+    ran = stage_code.used_modules(module.work, False, (), {}, root, workspace.DISK)
 
     assert (on_disk[1], predicted[1], ran[1]) == (
         set(),
@@ -561,7 +584,7 @@ def _helper_through_a_link_in_the_instance(demo: pathlib.Path) -> str:
     ],
 )
 def test_a_sidecar_linked_through_an_instance_the_start_removes_refuses_the_restore(
-    tmp_path: pathlib.Path, link: Callable[[pathlib.Path], str]
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects, link: Callable[[pathlib.Path], str]
 ) -> None:
     """demo/n/sub was mapped over key x, and demo/n/sub@x wrote data/demo/n/sub@x holding
     meta.txt and its member meta.txt.pvt; demo/n/sub is now plain. demo/s's output
@@ -572,7 +595,7 @@ def test_a_sidecar_linked_through_an_instance_the_start_removes_refuses_the_rest
     sidecar as that removal leaves it and foresees the refusal in the run's words. The run then
     blocks demo/u, which reads that output, so every surface gives demo/u `waits` on demo/s, and
     each other stage the run's outcome, run key and stages waited on."""
-    root = _project(tmp_path, _SUB_PVT_MAPPED, {"x": 1})
+    root = _project(projects, tmp_path, _SUB_PVT_MAPPED, {"x": 1})
     demo = root / "data" / "demo"
     (output,) = [path for path in demo.glob("s.*") if path.suffix != ".pvt"]
     output.unlink()
@@ -596,7 +619,7 @@ def test_a_sidecar_linked_through_an_instance_the_start_removes_refuses_the_rest
 
 
 def test_an_orphan_holding_an_orphan_the_start_removes_goes_at_its_expansion(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects
 ) -> None:
     """p/t is mapped over p/plan, whose plan held key k and now holds m: p/t@k is left, its
     output data/p/t@k holding own.yaml. u, mapped in a pipeline named p/t@k over key j.pvt,
@@ -608,7 +631,7 @@ def test_an_orphan_holding_an_orphan_the_start_removes_goes_at_its_expansion(
     removals. The key ends in ``.pvt`` so that the check of p/t@k must leave the removed
     directory out of its walk unread, not take its name for a sidecar the removal left
     dangling."""
-    root = _project(tmp_path, _T_ALONE, {"k": 1})
+    root = _project(projects, tmp_path, _T_ALONE, {"k": 1})
     _plan(root, {"m": 1})
     agreement._seed(root, "p/plan")
     _plan(root, {"j.pvt": 1}, "inner.yaml")
@@ -652,7 +675,7 @@ def _helper_its_directory_unwritable(directory: pathlib.Path) -> None:
     ],
 )
 def test_an_output_inside_an_orphan_the_start_removes_restores_past_what_the_orphan_held(
-    tmp_path: pathlib.Path, block: Callable[[pathlib.Path], None]
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects, block: Callable[[pathlib.Path], None]
 ) -> None:
     """q/T was mapped over key x, and q/T@x wrote data/q/T@x holding own.txt; q/T is now plain.
     Stage f of a pipeline named q/T@x writes data/q/T@x/f/a.txt and b.txt, which are missing
@@ -662,7 +685,7 @@ def test_an_output_inside_an_orphan_the_start_removes_restores_past_what_the_orp
     removal leaves and foresees no failure, in the run's words. Stage g, which reads a.txt and
     whose output the removal takes too, is then restored, on every surface as in the run, never
     left waiting on f."""
-    root = _project(tmp_path, _Q_MAPPED, {"x": 1})
+    root = _project(projects, tmp_path, _Q_MAPPED, {"x": 1})
     (root / "pipeline.py").write_text(_Q_NESTED)
     agreement._seed(root, "q/T@x/g")
     directory = root / "data" / "q" / "T@x" / "f"
@@ -684,7 +707,7 @@ def test_an_output_inside_an_orphan_the_start_removes_restores_past_what_the_orp
 
 
 def test_an_instance_on_the_way_to_the_state_directory_is_kept_with_the_refusal(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects
 ) -> None:
     """q/T was mapped over key x, and q/T@x wrote data/q/T@x; q/T is now plain. data/q/T@x is
     now a symlink to keep, which holds the state directory as keep/state, and .pivot is a symlink
@@ -692,7 +715,7 @@ def test_an_instance_on_the_way_to_the_state_directory_is_kept_with_the_refusal(
     start refuses to remove that output, as it refuses to remove .pivot, and keeps q/T@x with
     the refusal's warning, so .pivot still resolves and q/T runs. Every prediction gives that
     warning in the run's words, removes nothing, and decides each stage as the run does."""
-    root = _project(tmp_path, _Q_MAPPED, {"x": 1})
+    root = _project(projects, tmp_path, _Q_MAPPED, {"x": 1})
     instance = root / "data" / "q" / "T@x"
     state = root / "keep" / "state"
     state.parent.mkdir()

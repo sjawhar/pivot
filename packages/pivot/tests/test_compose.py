@@ -15,7 +15,7 @@ import pandas as pd
 import pytest
 import yaml
 
-from pivot import decision_inputs, exceptions, fingerprint, loaders, stage_def, types
+from pivot import exceptions, fingerprint, loaders, stage_code, stage_def, types
 from pivot.compose import (
     SINGLE_OUTPUT_KEY,
     ArtifactHandle,
@@ -2211,7 +2211,7 @@ def _helper_execute_compose_stage(
     registered = pipeline.get_stage(stage_name)
     stage_info = executor_core.prepare_worker_info(
         registered,
-        decision_inputs.stage_code(pipeline, registered, tmp_path, view=workspace.DISK),
+        stage_code.stage_code(pipeline, registered, tmp_path, view=workspace.DISK),
         overrides={},
         run_id="test_run",
         force=False,

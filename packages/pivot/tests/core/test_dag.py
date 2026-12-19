@@ -243,7 +243,7 @@ def test_missing_dependency_raises_error(tmp_path: Path) -> None:
         ),
     }
 
-    errors = engine_graph.validate_dependency_sources(stages, view=None)
+    errors = engine_graph.validate_dependency_sources(stages, view=workspace.DISK)
     assert len(errors) == 1
     assert "producer:missing.csv" in str(errors[0])
     assert "not produced by any stage and does not exist on disk" in str(errors[0])
@@ -352,7 +352,7 @@ def test_validate_dependency_sources_no_store_skips_external() -> None:
         ),
     }
 
-    assert not engine_graph.validate_dependency_sources(stages, store=None, view=None)
+    assert not engine_graph.validate_dependency_sources(stages, store=None, view=workspace.DISK)
 
     stages = {
         "producer": RegistryStageInfo(
@@ -395,7 +395,7 @@ def test_validate_dependency_sources_no_store_skips_external() -> None:
         ),
     }
 
-    errors = engine_graph.validate_dependency_sources(stages, store=None, view=None)
+    errors = engine_graph.validate_dependency_sources(stages, store=None, view=workspace.DISK)
     assert len(errors) == 1
 
 

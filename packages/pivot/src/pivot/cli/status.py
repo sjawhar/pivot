@@ -360,7 +360,7 @@ def status(  # noqa: PLR0913 - one value per option
     orphaned_locks = list[str]()
 
     if show_stages and pipeline is not None:
-        # The orphan and lock-file reports take every mapped stage's expansion, whatever the
+        # The lock-file report takes the expansion of a walk of every stage, whatever the
         # targets: a file of a mapped stage the targets' walk leaves out is no orphan otherwise.
         # That walk decides every stage again under the whole plan, whose removals and restores
         # can change what a stage of the targets' closure reads, through the targets' walk's
@@ -394,9 +394,12 @@ def status(  # noqa: PLR0913 - one value per option
         # plan and its walk, which decides each removal as the run does, reading the command's
         # remote as the run reads it, through the command's own reads of it, and none where that
         # run refuses before any stage (``cli_helpers.run_removed_instances``, asked only where
-        # an orphan is there to decide on). The lock-file report counts every other old
-        # instance, one whose removal the run refuses included, so neither report hides one.
-        orphans = status_mod.orphaned_instances(expanded, reported)
+        # an orphan is there to decide on). The orphans to decide on are those of the targets'
+        # walk, the run's expansion: the walk of every stage can leave unexpanded a mapped stage
+        # that run expands and removes from, where the whole plan waits on another. The lock-file
+        # report counts every other old instance, one whose removal the run refuses included, so
+        # neither report hides one.
+        orphans = status_mod.orphaned_instances(pipeline, expansion_result)
         view: state_dir_mod.View = workspace.DISK
         if orphans:
             # A run's plan and walk, for its promise alone: it warns about nothing either, and a

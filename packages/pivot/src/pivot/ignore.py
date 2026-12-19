@@ -50,11 +50,22 @@ import sys
 import threading
 import unicodedata
 from collections.abc import Callable
-from typing import NamedTuple, override
+from typing import TYPE_CHECKING, NamedTuple, override
 
 from pivot import read_warnings
 
+if TYPE_CHECKING:
+    from pivot import state_dir
+    from pivot.storage import cache
+
 logger = logging.getLogger(__name__)
+
+
+def _unwarned(message: str) -> None:
+    """The warner of a ``.pivotignore`` a restore of the run writes, as a prediction reads it:
+    the run warns when it reads that file, and a prediction warns of nothing it foresees."""
+    del message
+
 
 # Paths that can never be ignored regardless of patterns
 PROTECTED_PATHS = frozenset({"pipeline.py", ".pivot/"})
@@ -277,8 +288,48 @@ class IgnoreFilter:
         ``directory`` itself or a directory above it. Such a directory is hashed whole, with a
         warning, since leaving out every file in it would hide every change to it.
         """
+        return self._member_filter(directory, self._snapshot())
+
+    def member_filter_through(
+        self,
+        directory: str | pathlib.Path,
+        view: state_dir.View,
+        published: cache.Published | None,
+    ) -> MemberFilter | None:
+        """``member_filter``, with ``.pivotignore`` read as the run reads it once its earlier
+        writes ran, through ``view`` (a prediction's; the disk for the run): where a restore of
+        those writes puts it in place (``state_dir.View.restored``), the patterns of the bytes it
+        writes, from the cache as the run's downloads leave it (``published``); where they remove
+        what its path reaches, a link into a removed entry included, none; else the disk's."""
+        return self._member_filter(directory, self._patterns_through(view, published))
+
+    def _patterns_through(
+        self, view: state_dir.View, published: cache.Published | None
+    ) -> tuple[_Pattern, ...]:
+        """The patterns of ``.pivotignore`` as ``member_filter_through`` reads it."""
+        if self._project_root is None:
+            return self._snapshot()
+        path = self._project_root / ".pivotignore"
+        restored = view.restored(path)
+        if restored is not None:
+            record = restored.file()
+            if record is None:
+                return ()
+            assert published is not None, "a read through a view that restores passes the cache"
+            try:
+                data = published.file_bytes(record["hash"])
+            except OSError:
+                return ()
+            return _parse(data, ".pivotignore", _unwarned)
+        if view.removed(path):
+            return ()
+        return self._snapshot()
+
+    def _member_filter(
+        self, directory: str | pathlib.Path, patterns: tuple[_Pattern, ...]
+    ) -> MemberFilter | None:
+        """``member_filter`` with ``patterns``."""
         directory_str = self._normalize_path(directory)
-        patterns = self._snapshot()
         if not patterns or self._is_protected(directory_str):
             self._directory_kept(directory_str)
             return None

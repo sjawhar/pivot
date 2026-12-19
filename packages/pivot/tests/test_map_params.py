@@ -48,7 +48,7 @@ def _pipeline(root: pathlib.Path, *, variant: str | None = None) -> compose.Pipe
 def _load(root: pathlib.Path, pipeline: compose.Pipeline, text: str) -> parameters.ParamsOverrides:
     path = root / "params.yaml"
     path.write_text(text)
-    return parameters.load_params_yaml(pipeline, path)
+    return parameters.load_params_yaml(pipeline, path, foresee=None)
 
 
 def test_the_template_name_and_an_unexpanded_instance_are_keys(tmp_path: pathlib.Path) -> None:
@@ -104,14 +104,16 @@ def test_a_template_or_instance_value_is_left_to_each_instance_that_reads_it(
         _HelperCutParams.model_validate({"factor": "many"})
     described = parameters.describe_validation_error(_HelperCutParams, invalid.value)
 
-    before = parameters.load_params_yaml(pipeline, path, validate_values=False)
+    before = parameters.load_params_yaml(pipeline, path, validate_values=False, foresee=None)
     added = pipeline.expand_template(
         "p/_helper_cut", registry.map_instance_keys(["a.yaml", "b.yaml"])
     )
-    after = parameters.load_params_yaml(pipeline, path, validate_values=False)
+    after = parameters.load_params_yaml(pipeline, path, validate_values=False, foresee=None)
     decided = {
         name: skip.effective_params(
-            skip.DecisionStage.of(pipeline.get_stage(name), fingerprint={}, overrides=after),
+            skip.DecisionStage.of(
+                pipeline.get_stage(name), fingerprint={}, unsafe_fingerprint=False, overrides=after
+            ),
             force=False,
         )
         for name in added
@@ -142,7 +144,7 @@ def test_an_unknown_field_for_an_instance_is_refused_without_value_validation(
     path.write_text("p/_helper_cut@a:\n  facter: 3\n")
 
     with pytest.raises(exceptions.PipelineConfigError) as refused:
-        parameters.load_params_yaml(pipeline, path, validate_values=False)
+        parameters.load_params_yaml(pipeline, path, validate_values=False, foresee=None)
 
     message = str(refused.value)
     assert "p/_helper_cut@a" in message and "facter" in message, message

@@ -247,7 +247,7 @@ stage, whose code the walk does not read, a scan of the stage function's own cod
 code finds them by the same rules (`fingerprint.submodule_entries`); its loaders are walked as any
 stage's are. The registry keeps their names beside the stage's fingerprint
 (`RegistryStageInfo.read_submodules`), and the stage's step carries them from its decision
-(`decision_inputs.StageCode.read_submodules`). At each dispatch of such a stage, the coordinator
+(`stage_code.StageCode.read_submodules`). At each dispatch of such a stage, the coordinator
 sends with it (`WorkerStageInfo.sent_submodules`, `core.add_sent_submodules`) each such module that its
 package holds bound (`fingerprint.bound_submodule`), a package before its submodules, in one of
 two ways, by cloudpickle's own rule for a module: by value where it or one of its packages is
@@ -666,9 +666,12 @@ what the stage reaches. Each declared file is the stage's own file or a `code_de
 Both source readers (`loaded_source.modules_from_files` and `modules_without_one_run`) select
 paths in one direction: the original spelling and its absolute spelling take precedence over
 current resolution, and a matched record adds only its captured real origin, not other aliases
-or its other filename. Absolute spelling preserves symlinks and `..` after them. Thus, if F ran
-twice through A and A is retargeted to G, declaring A or F remains refused, while declaring G
-directly stays clean even after G loads once through A.
+or its other filename. Absolute spelling preserves symlinks and `..` after them. With no record
+under either spelling, the caller supplies the resolution through its workspace view: the disk
+for the run, the run's earlier writes for a prediction. Thus, if F ran twice through A and A is
+retargeted to G, declaring A or F remains refused, while declaring G directly stays clean even
+after G loads once through A. A link the run removes cannot supply a module record through its
+old disk target to a prediction.
 
 The file takes the native `unreadable-source:` path when its record has no readable bytes or
 Pivot cannot show that its recorded module objects ran exactly once. The latter check reads one
@@ -713,7 +716,7 @@ The coordinator checks declared-file source state before reuse through
 `worker.effective_source_fingerprint`; workers check their own state before and
 after execution through the same readers (`worker._used_modules`). Required
 transient `WorkerStageInfo.declared_code_files` holds the original absolute
-spellings from `code_files.code_files`, not reconstructed `file:` paths; AST
+spellings from `code_files.declared_files`, not reconstructed `file:` paths; AST
 stages carry `()`. Native refusals join loader code and `owner:` trust checks.
 Current evidence vetoes matching locks and local or remote row reuse; worker
 evidence marks the outgoing lock even after ordinary helper records disappear.
@@ -888,15 +891,18 @@ the block with `inspect.getblock`, updating `linecache` pins only as a derived c
 after publication; `fingerprint._source_digest` returns the recorded digest; and a
 `@no_fingerprint` stage hashes each declared code file by its record's digest, or takes the
 native unreadable-source path under the one-run rule above. A file no module was recorded from (a
-`code_deps` entry that is not a module) is read from disk, as before. Each settle, and each
-prediction's walk through its view of the run's earlier writes, reads such a file again once it
-has the stage's cached fingerprint (`code_files.current`): the cached digest stands only where
-the view resolves the file's path to the one the cached fingerprint hashed
-(`RegistryStageInfo.hashed_code_files`). Otherwise, and where the cached fingerprint fails, the
-stage takes the fingerprint computed at its turn through the view and kept in no cache
-(`registry.fingerprint_through`): it fails on a file the run's start removed, hashes the file a
-removed link now leads the path to, and takes the restore's digest for a file
-`--checkout-missing` restores.
+`code_deps` entry that is not a module) is read through the decision's workspace view. Each
+settle and prediction checks that file after the run's earlier ordered writes
+(`code_files.current`). A restored file takes the digest recorded by `View.restored`; a later
+removal makes it absent. A disk-file digest is reused only while its resolved path, device,
+inode, size and modification time match the file the cached fingerprint hashed
+(`RegistryStageInfo.hashed_code_files`).
+
+If a run's disk fingerprint is no longer current, the registry refreshes it together with its
+source evidence, unsafe flag and hashed-file identities (`registry.refresh_fingerprint`).
+A prediction instead computes through its own view without replacing that disk fingerprint
+(`registry.fingerprint_through`). A failed disk fingerprint is not computed a second time
+through the same disk view.
 The lines are split as `linecache` splits a file (`tokenize.open`, universal newlines, a final
 newline added), so an unedited project keeps its recorded fingerprints.
 A worker imports by name each module discovery did not register by value, with the `sys.path`

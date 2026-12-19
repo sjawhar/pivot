@@ -1221,11 +1221,111 @@ Without this flag, a missing tracked file stops the run, except in leave-out mod
 
 **How it works:** the pre-flight restores each missing file from the hash that its `.pvt` records, and a directory from its listing. It never replaces a file that exists, and no stage runs during the restore. The cache must hold the objects (`pivot pull` fetches them from a remote). After the restore, the normal execution flow continues and may skip stages if nothing else changed. In leave-out mode, the run then excludes only the stages that read a file that the pre-flight could not restore.
 
-`--dry-run` and `--explain` restore nothing. With `--checkout-missing`, a missing tracked file is restorable when the local cache holds every object that its restore needs, the user can read each of them as the restore reads them (the lookup, then an open for reading, which each checkout of an object makes; a symlink restore of a directory whose whole tree the cache holds opens none once it can stat the tree's files, and restores file by file, opening each object, when it cannot; `cache.restore_problem` reads them in the order `cache.restore_from_cache` does), and the restore can write it: the nearest existing directory above it is one that the user can write in and search (`state_dir.nearest_entry_problem`, which a state directory is checked with too). A symlink restore of a directory whose whole tree the cache holds makes the directory that holds the path before it reads the tree or looks up any member's object (`cache.restore_tree`), so where that directory cannot be made it fails whatever the cache holds, and the dry run checks that first. Before it checks out anything, the restore removes the temporaries a killed restore left beside the path, keeping a backup that holds a user's file (`ownership.refuse_swap`), and the dry run raises the error that removal meets: a filesystem mounted read-only, a directory the user cannot write in, or, in a sticky directory, an entry neither the user nor the directory's owner owns. Where that directory exists and the user cannot write in it, the restore's link of the whole tree fails there, and the restore looks up each member's object before it restores file by file: a member that the cache lacks leaves the path absent, with no warning, as in the dry run (`executor.tracked_restore.check_tracked`), and otherwise the restore cannot stage the directory. Where the run's registration in the cache refuses this process's links (a write of it in the cache meets a filesystem mounted read-only here, which the dry run foresees from reads, deciding each write as the registration does: `naming.register_refuses_links`), the restore copies every object, and the dry run opens each one as the copy does. With no copy among the checkout modes (`cache.refused_link_modes`), the restore refuses where it reaches a link, which stops the run, and the dry run refuses there alone: at the link of a file's object, or of a directory's whole tree that a symlink restore links as it is (`cache.linked_tree`), once the directory that holds the path exists or can be made; and at the link of the first file of a directory restored file by file, once the restore can stage the directory beside the path. Where the restore cannot make or stage that directory, it fails with a `Cannot restore` warning, and a directory whose listing holds no file links nothing, so the restore brings it back. Where the registration allows links and the checkout modes hold no copy, a restore that checks files out one by one (a file, or a directory that links no whole tree as it is) stats each object's owner execute bit and opens the object only as it links it, after that stat. An object that the walk's own lookup finds missing, though the availability pass found it, leaves the path absent without a warning and stops the walk before any later collision. It cannot link a file whose bit differs from the one its record holds, the `.pvt`'s or the listing entry's: it refuses with `CacheModeCollisionError` at the first such file, even where the user cannot read that object, and opens no later object. The dry run reads in the same order and raises the same error: for a file once the directory that holds it exists or can be made, and for a directory once the restore can stage it beside the path. A whole tree linked as it is gives each file the bit of the tree's own file and refuses nothing. `executor.tracked_restore.check_tracked` predicts the restore for each missing file that the pre-flight finds with its writes off (`executor.core.verify_tracked_files`), with the restore predictor that the stages' restores use (`cache.restore_problem`) and without the checks a stage's restore makes before it (`cache.restore_preflight_problem`), which a tracked restore does not make, so a directory whose listing is unavailable is not restorable, as in the run; in leave-out mode, a path whose objects or listing the user cannot read (an object, or a directory of the cache, at mode `0o000`) gets the warning that the run's restore gives for the error, and a path that the restore cannot write gets one warning naming the directory, the run's own, since the run's restore makes the same check before it writes. They write nothing, so they do not register the project in the cache; where the run's registration would fail (a cache register that this user cannot write, among others), they refuse with its error, since `naming.check_use` foresees each of its writes from reads. They count as present each path that such a restore creates: the file or directory, and each file and empty directory of the directory's listing, with every directory that holds one. A dependency the restore does not create still excludes its stage, and so does one the restore creates that is a directory holding a missing tracked file that the restore does not bring back, as in the run. That dependency check (`engine.graph.get_runnable_stages`' `restored_tracked`) serves the run, with the plan's entries of each path its restore brought back, and every prediction through the run's start (`engine.start.plan`). Each prediction then decides each stage as the run decides it after its restore (`explain.dependency_hashes` with `explain.RestoredTracked`). A dependency that is a restored path or lies inside one, by its path or its resolved path, takes its hash from the `.pvt` and the directory's listing (`explain.find_tracked_hash`). A directory on disk that holds restored paths takes the hash it has once they are written there, each file at its `.pvt`'s hash, size and executable bit and each directory with its listing's files and empty directories, the `.pivotignore` rule of an input applied as to any hash of it (`explain._restored_members`). A restored path is placed where the restore writes it, its directory resolved, then its name, and a directory holds it when that place lies inside the directory's resolved path: the hash's walk follows no symlink below the directory it hashes (`cache.walk_artifact_members`). For the same reason a directory that a symlink restore links as the cache's whole tree, which becomes a symlink (`executor.tracked_restore.Check.linked`, `MissingTrackedFiles.linked`), adds nothing to the hash of a directory that holds it.
+`--dry-run` and `--explain` restore nothing. With `--checkout-missing`, a missing tracked path
+is restorable when the local cache holds every object its restore needs, the user can read
+those objects, and the restore can write the destination. The check takes the same order as
+`cache.restore_from_cache` (`executor.tracked_restore.check_tracked`, `cache.restore_problem`).
+A directory whose listing is unavailable is not restorable. The tracked restore does not take
+the extra preflight checks a stage's restore takes (`cache.restore_preflight_problem`).
 
-A directory that the user owns, with its owner write bit clear, is made writable by a restore's removal of a restore temporary beside the path, whether a killed restore left it or it is older than an hour and a directory's restore removes it before its own checks. A file's restore that replaces an entry there makes it writable too, except where that entry already is the checkout a mode the restore tries would make, a symlink that resolves to the cache object in SYMLINK mode or a hard link of it in HARDLINK mode: the restore leaves the entry as it is and sets no bit, and the dry run reads the same test (`cache._already_checked_out`). The directory stays writable for the rest of the run, whatever that restore meets after it. So the dry run carries that bit, from the point the run sets it, to every later restore it foresees (the write bits of the walk's view, `cache.ForeseenRestores.workspace`, which `workspace.Foreseen.keep_write_bit` records). A stage's checks before it writes also read the bits that its own removal of old temporaries will set (`cache.restore_preflight_problem`). The tracked paths are planned in sorted order, the order in which the run restores those its plan brings back. So where one path's restore makes writable the directory another path needs, only a rescuer sorted before that path rescues it; a path sorted before its rescuer stays missing, in the run and in every prediction alike. A path's bits join the later paths' only where its plan brings it back, since the run attempts no other path, and the stages start from them (`MissingTrackedFiles.writable`). The whole-pipeline walk of `pivot status <targets>` decides every stage again from a view of its own, so it foresees each such bit where the run sets it. An untargeted `pivot checkout` starts the restores of its tracked paths in the order it finds them; with `--force` it also replaces the ones present. Its expansion of the mapped stages foresees each restore after the ones started before it, through one record of bits, where each restore that meets no problem adds its own (`executor.tracked_restore.foresee_restore`, `RestorableTracked.writable`). Where those restores set a bit, the restores of the stage outputs wait for them; else both run at once. Each removal reads the user's permissions as the restore's own checks read them (`storage/removal.py`): write and search on a directory as `os.access` gives them, with the bits the run set (`state_dir.writable`, through the walk's view); read and search with `os.access`; a chmod as the code that makes it decides it: the rmtree handler on `os.lstat`, so it never chmods a symlink to a directory, and the unlink's retry and a file checkout on `os.stat` (`removal.chmod_makes_writable`); and a sticky directory's refusal with `removal.swap_problem`. A directory's removal follows CPython 3.13's walk (`shutil.rmtree`), to which `requires-python` holds the project. A read-only mount is checked where each write lands: for a symlink at the path, or for a leftover temporary that is a symlink, that is the directory holding the link, not the link's target (`state_dir.entry_on_read_only`).
+An object lookup precedes its read open. A symlink restore of a directory whose whole tree the
+cache holds opens no member once it can stat the tree's files; otherwise it restores file by
+file. It makes the directory holding the destination before reading the tree or looking up
+member objects (`cache.restore_tree`), so an error making that directory wins over a missing
+cache object. Where that directory exists but cannot be written, linking the whole tree fails;
+the restore then looks up every member before attempting file-by-file staging. A missing member
+leaves the tracked path absent without a warning.
 
-The restore holds a lock file of its own in the state directory's `locks/` (`cache.restore_lock`), which it makes there, so its plan also requires the nearest existing entry at or above that directory to be a directory the user can write in and search (the plan's `cache.ForeseenRestores.state_dir`). Where it is not (a read-only state directory, a FIFO or a symlink loop where `locks` belongs, a missing parent below a directory the user cannot write in), the run, which plans before it writes, and each prediction fail the path alike: a `Cannot restore` warning in leave-out mode, else the same refusal.
+Before checkout, the restore removes the temporaries a killed restore left beside the path,
+keeping a backup that holds a user's file (`ownership.refuse_swap`). A prediction reports the
+same removal error: a read-only filesystem, an unwritable directory, or a sticky-directory
+entry owned by neither the user nor the directory's owner. Other write checks require the
+nearest existing directory above the destination to be writable and searchable
+(`state_dir.nearest_entry_problem`).
+
+Where cache registration refuses this process's links, the restore copies every object.
+Predictions foresee the registration's writes from reads (`naming.check_use`,
+`naming.register_refuses_links`) without registering the project. A registration error is the
+same refusal in the run and its prediction. With no copy among the checkout modes
+(`cache.refused_link_modes`), a refused link stops the run and its prediction at the same
+point: the link of a file object, a whole directory tree once its parent can be made, or the
+first file of a file-by-file directory restore once staging can be made beside it. Where the
+parent or staging directory cannot be made, the restore fails with a `Cannot restore` warning.
+A directory listing with no files needs no link and can still be restored.
+
+Where registration allows links and no checkout mode copies, a file-by-file restore stats each
+object's owner execute bit before opening it for the link. An object missing at that lookup,
+even after an earlier availability check found it, leaves the path absent without a warning
+and ends the check before a later collision. A file whose bit differs from its `.pvt` or
+listing entry causes `CacheModeCollisionError` before any read open, even when the object is
+unreadable; no later object is opened. For a file, this check follows making its parent; for a
+directory, it follows making staging beside the path. A whole tree linked as it is keeps the
+tree members' bits and refuses no such collision.
+
+In leave-out mode, an unreadable cache object or listing gets the run's `Cannot restore`
+warning. An unwritable destination gets one warning naming the directory. The run plans these
+checks before writing, so it and its prediction meet the same error.
+
+Each successful predicted restore records the entry it writes in the start's workspace view
+(`workspace.Foreseen`): its hash, a directory's listing, and the checkout form the shared
+predictor chose (`cache.restore_problem` returns that entry). The form names each symlink the
+restore writes and its target: a whole cache tree linked at a directory, a single file linked to
+its object, or each member of a file-by-file directory restore linked to its object. The same
+view records earlier cleanup removals and write bits, all in the run's order, and later start
+steps and the stage walk read that one record. A later removal deletes a restored entry; a later
+restore can recreate a removed path. A path through a restored symlink resolves through its
+target, as the run's reads do. A directory that a restore creates because it holds a restored
+entry reads as a directory whose listing holds the restored entries below it. The dependency
+check reads existence through the same view (`engine.graph.validate_dependency_sources`).
+
+Dependency and output hashing read restored entries through the shared cache hash
+(`cache.hash_file_record`, `cache.hash_directory`): a restored file takes its recorded hash,
+size and executable bit, and a directory holding restored entries takes their records in place
+of any pre-restore disk entry. The input's `.pivotignore` rule applies to that result. Entries
+are placed where the view resolves their parent, then their name. Hashing follows no symlink
+below the directory root, so a directory restored as a whole-tree symlink adds no members to its
+parent's hash. Object presence and bytes come from the run's cache as the earlier steps leave
+it (`cache.Published`), including a listing an older lock's read stores.
+
+A restore can make a user-owned directory writable when its removal of an abandoned temporary
+or replacement of a file needs that bit. The temporary may be left by a killed restore or be
+an hour-old directory temporary cleared before the restore's other checks. An existing
+checkout is different: when SYMLINK mode already points at the cache object, or HARDLINK mode
+already links it, the restore leaves that entry alone and sets no write bit
+(`cache._already_checked_out`). A prediction takes the same shortcut.
+
+Once set, the bit stays set for the rest of the run, whatever that restore meets afterward.
+The dry run records it at that write point (`workspace.Foreseen.keep_write_bit`) for later
+checks. A stage's restore preflight also sees bits its own temporary cleanup would set
+(`cache.restore_preflight_problem`). Tracked paths are planned in sorted order, the order the
+run restores those its plan brings back. Only a rescuer before another path can make that
+path's parent writable; an earlier path stays missing. A successful path's effects join the
+later paths and stages (`MissingTrackedFiles.effects`). Each whole-pipeline report walk of
+`pivot status <targets>` starts its own view and applies effects in its own order.
+
+An untargeted `pivot checkout` starts tracked restores in discovery order and, with `--force`,
+also replaces present paths. Its mapped-stage expansion foresees those restores in start order
+through one view (`executor.tracked_restore.foresee_restore`,
+`RestorableTracked.effects`). Stage-output restores wait for tracked restores that set a write
+bit; otherwise they can run together.
+
+Removal reads permissions as the restore's own checks do (`storage/removal.py`): write and
+search through effective `os.access`, including recorded write bits (`state_dir.writable`);
+read and search through effective `os.access`; and sticky-directory restrictions through
+`removal.swap_problem`. The rmtree handler decides chmod from `os.lstat`, never chmodding a
+symlink to a directory. An unlink retry and file checkout use `os.stat`
+(`removal.chmod_makes_writable`). Directory removal follows CPython 3.13's `shutil.rmtree`,
+the Python version the project requires. Read-only mounts are checked where each write lands:
+unlinking a symlink writes its parent, not its target (`state_dir.entry_on_read_only`).
+
+The restore takes its own lock under the state directory's `locks/` (`cache.restore_lock`).
+Its plan checks making that directory, opening the lock file, then probing the file's
+destination filesystem for a `flock()` refusal. An unwritable or read-only state directory, a
+FIFO or symlink loop where `locks` belongs, or a missing parent below an unsearchable directory
+fails the run and prediction alike: a `Cannot restore` warning in leave-out mode, otherwise
+the same refusal. The probe creates nothing; where no regular file on that filesystem can be
+probed safely, the run's eventual create-and-lock result is not predicted
+([The skip decision](../concepts/caching.md#the-skip-decision)).
 
 Outside leave-out mode, a run given targets included, the restore replaces a socket, a FIFO or a device in a tracked file's place and stops on its first failure, raising its error (`verify_tracked_files`' `tolerate_failed_restore`). Each prediction of such a run predicts that restore (`verify_tracked_files` without `writes`, and `check_tracked`, with the tolerance off): it counts such an entry as replaced, and raises the error of the first path, in the run's order, whose restore fails, where leave-out mode warns. The restore plans each path with that check before it writes, so for a path it cannot write, because the nearest existing directory above it is not one this user can write in and search (a read-only mount included), the run and each prediction raise the same error, naming that directory. A write that fails after the check, on a full disk, an I/O error or a change between the check and the write, is a failure of the run that no prediction tells.
 

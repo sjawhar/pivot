@@ -30,9 +30,13 @@ in the cache and its foresight (``naming.register_use``, ``naming.check_use``,
 ``naming.register_refuses_links``),
 the walk memo's root, open and write (``track._memo_root``, ``track._open_memo``,
 ``track._write_memo``), the restore of each path the plan brings back
-(``tracked_restore.restore_tracked``), the prediction's check of a dependency against the paths
-that restore creates (``_MADE_REGIONS``) and the save of the hashes read
-(``state.save_file_hashes``). Their faults are compared by outcome.
+(``tracked_restore.restore_tracked``) and the save of the hashes read
+(``state.save_file_hashes``). The existence check of each dependency no stage produces is a
+region too (``engine.graph.validate_dependency_sources``): the run answers it from the disk its
+restores wrote, a prediction from its record of them. So is a prediction's walk of a path
+through its record of restores (``workspace._resolution`` given ``restores``), which stands for
+the one lookup the kernel makes on the disk the run's restores wrote; a walk without that record
+is compared as it is. Their faults are compared by outcome.
 
 A fault that only the attempted write tells (``ENOSPC``, ``EIO``, a cache object gone between
 the plan and the restore) is made at the run's write and recorded as the run's own failure; the
@@ -75,7 +79,7 @@ from pivot import state_dir as state_dir_mod
 from pivot.engine import graph as engine_graph
 from pivot.engine import start
 from pivot.executor import tracked_restore
-from pivot.storage import cache, naming, track
+from pivot.storage import cache, naming, track, workspace
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import OnError
@@ -261,12 +265,9 @@ _REGIONS = (
     (track, "_open_memo"),
     (track, "_write_memo"),
     (tracked_restore, "restore_tracked"),
+    (engine_graph, "validate_dependency_sources"),
     (state_mod, "save_file_hashes"),
 )
-# Each function made by one of these is a region too: the check of a missing dependency against
-# the paths the restore creates (``engine.graph._restore_creates``), which stands for the restore
-# where the run has restored them, so the run, finding them on disk, never asks it
-_MADE_REGIONS = ((engine_graph, "_restore_creates"),)
 
 # What an I/O entry point takes as its path: a descriptor names no path
 type _PathArgument = str | bytes | os.PathLike[str] | int | None
@@ -499,9 +500,11 @@ class _Recorder:
         finally:
             self.suspended -= 1
 
-    def made_region(self, factory: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        """``factory``'s function, each call of it a ``region``."""
-        return functools.partial(self.region, factory(*args, **kwargs))
+    def restored_resolution(self, resolution: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """``resolution``, a ``region`` where it walks a record of restores (``restores``)."""
+        if kwargs.get("restores") is None:
+            return resolution(*args, **kwargs)
+        return self.region(resolution, *args, **kwargs)
 
 
 def _helper_below(absolute: str, directories: tuple[str, ...]) -> bool:
@@ -514,7 +517,8 @@ def _helper_below(absolute: str, directories: tuple[str, ...]) -> bool:
 
 @contextlib.contextmanager
 def _recording(recorder: _Recorder) -> Generator[None]:
-    """Patch the I/O entry points and ``_REGIONS`` to report to ``recorder``."""
+    """Patch the I/O entry points, ``_REGIONS`` and the walks through a record of restores
+    (``_Recorder.restored_resolution``) to report to ``recorder``."""
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(os, "open", recorder.os_open)
         patch.setattr(io, "open", recorder.file_open)
@@ -534,9 +538,11 @@ def _recording(recorder: _Recorder) -> Generator[None]:
         patch.setattr(lmdb, "open", recorder.lmdb_open)
         for module, name in _REGIONS:
             patch.setattr(module, name, functools.partial(recorder.region, getattr(module, name)))
-        for module, name in _MADE_REGIONS:
-            made = functools.partial(recorder.made_region, getattr(module, name))
-            patch.setattr(module, name, made)
+        patch.setattr(
+            workspace,
+            "_resolution",
+            functools.partial(recorder.restored_resolution, workspace._resolution),
+        )
         yield
 
 

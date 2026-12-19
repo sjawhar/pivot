@@ -6,6 +6,7 @@ import importlib.abc
 import importlib.machinery
 import importlib.util
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -410,7 +411,7 @@ def test_run_evidence_is_whether_a_pivot_loader_created_the_module_object(
     assert module.VALUE == "loaded"
     owner = loaded_source.snapshot().owners[id(module)]
     assert (owner.executions, owner.completed) == runs, owner
-    refusals = loaded_source.modules_without_one_run({str(helper.path)})
+    refusals = loaded_source.modules_without_one_run({str(helper.path)}, resolve=os.path.realpath)
     assert (helper.name in refusals) is refused, refusals
 
 
@@ -437,7 +438,7 @@ def test_a_reload_counts_the_earlier_run_of_a_first_import_that_erased_its_names
     assert module.VALUE == "loaded"
     owner = loaded_source.snapshot().owners[id(module)]
     assert (owner.executions, owner.completed) == (2, 2), owner
-    refusals = loaded_source.modules_without_one_run({str(helper.path)})
+    refusals = loaded_source.modules_without_one_run({str(helper.path)}, resolve=os.path.realpath)
     assert helper.name in refusals, refusals
 
 

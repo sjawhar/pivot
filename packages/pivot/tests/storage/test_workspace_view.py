@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import errno
+import functools
 import os
 import pathlib
 import stat
@@ -8,8 +9,10 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from pivot import state_dir
-from pivot.storage import cache, ownership, removal, workspace
+from pivot import state_dir, types
+from pivot.executor import core as executor_core
+from pivot.executor import tracked_restore
+from pivot.storage import cache, listing, ownership, removal, stage_files, track, workspace
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -836,3 +839,484 @@ def test_a_removal_in_a_trial_joins_the_recordings_of_the_view_it_was_made_from(
 
     assert (stage.removed, stage.writable) == ({gone}, set())
     assert (view.removed(gone), view.bits()) == (True, frozenset())
+
+
+# =============================================================================
+# The run's restores, beside its removals
+# =============================================================================
+
+
+_FILE = workspace.Restored(types.FileHash(hash="0123456789abcdef", isexec=False), None)
+_LISTING = listing.DirListing(
+    files=[
+        types.DirManifestEntry(relpath="sub/a.txt", hash="aaaaaaaaaaaaaaaa", size=1, isexec=True)
+    ],
+    empty_dirs=["empty"],
+)
+_DIRECTORY = workspace.Restored(types.DirHash(hash="fedcba9876543210", size=1, nfiles=1), _LISTING)
+
+
+def test_a_restore_the_run_removes_after_reads_as_removed(tmp_path: pathlib.Path) -> None:
+    """A removal after a restore deletes what the restore wrote: the path is removed and no
+    restore answers for it, nor for a path inside a directory removed above it."""
+    view = workspace.Foreseen.empty()
+    restored = tmp_path / "data" / "u.txt"
+    view.restore(restored, _FILE)
+    view.restore(tmp_path / "kept" / "tree", _DIRECTORY)
+
+    view.remove([restored, tmp_path / "kept"])
+
+    assert view.restored(restored) is None
+    assert view.restored(tmp_path / "kept" / "tree" / "sub" / "a.txt") is None
+    assert (view.removed(restored), view.removed(tmp_path / "kept" / "tree")) == (True, True)
+
+
+def test_a_restore_over_a_path_the_run_removed_before_reads_as_restored(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A restore after a removal writes the path again: the restore answers for it with its
+    record, and the removal no longer does, at the path or below it."""
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "old.txt").write_text("old")
+    view = _foreseen(tmp_path / "out")
+
+    view.restore(tmp_path / "out", _DIRECTORY)
+
+    assert view.restored(tmp_path / "out") == workspace.RestoredAt(_DIRECTORY, "")
+    assert view.restored(tmp_path / "out" / "sub" / "a.txt") == workspace.RestoredAt(
+        _DIRECTORY, "sub/a.txt"
+    )
+    assert view.removed(tmp_path / "out") is False
+    assert view.lexists(tmp_path / "out" / "old.txt") is False
+    assert (
+        state_dir.is_dir(view, tmp_path / "out" / "sub"),
+        state_dir.is_file(view, tmp_path / "out" / "sub" / "a.txt"),
+        state_dir.is_dir(view, tmp_path / "out" / "empty"),
+        state_dir.exists(view, tmp_path / "out" / "old.txt"),
+    ) == (True, True, True, False)
+
+
+def test_a_member_of_a_restored_directory_reads_from_its_listing(tmp_path: pathlib.Path) -> None:
+    """Inside a restored directory a file reads as its listing's entry, and a path the listing
+    does not hold as no file; a path beside the directory reads from the disk (None)."""
+    view = workspace.Foreseen.empty()
+    view.restore(tmp_path / "tree", _DIRECTORY)
+
+    member = view.restored(tmp_path / "tree" / "sub" / "a.txt")
+    directory = view.restored(tmp_path / "tree" / "sub")
+    unlisted = view.restored(tmp_path / "tree" / "b.txt")
+
+    assert member is not None and member.file() == types.FileHash(
+        hash="aaaaaaaaaaaaaaaa", isexec=True
+    )
+    assert directory is not None and (directory.file(), directory.holds()) == (None, True)
+    assert unlisted is not None and (unlisted.file(), unlisted.holds()) == (None, False)
+    assert view.restored(tmp_path / "tree-b") is None
+
+
+def test_a_restore_reads_through_a_link_on_the_way_and_a_removal_through_one_deletes_it(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A restore at ``real/u.txt`` answers a read of ``link/u.txt``, ``link`` naming ``real``;
+    a removal of ``link/u.txt``, which deletes the entry ``real/u.txt``, deletes the restore."""
+    (tmp_path / "real").mkdir()
+    (tmp_path / "link").symlink_to("real")
+    view = workspace.Foreseen.empty()
+    view.restore(tmp_path / "real" / "u.txt", _FILE)
+
+    assert view.restored(tmp_path / "link" / "u.txt") == workspace.RestoredAt(_FILE, "")
+
+    view.remove([tmp_path / "link" / "u.txt"])
+
+    assert view.restored(tmp_path / "real" / "u.txt") is None
+
+
+def test_a_trial_records_its_restores_in_the_view_and_the_stage_it_was_made_from(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A restore a trial records is the view's too, and joins the recording open there; a
+    stage's recording, applied to a view of a later walk, leaves the same restores, a removal
+    after a restore deleting it there too."""
+    view = workspace.Foreseen.empty()
+    stage = workspace.Effects.none()
+    kept = tmp_path / "kept.txt"
+    gone = tmp_path / "gone.txt"
+
+    with view.recording(stage):
+        trial = view.trial()
+        trial.restore(kept, _FILE)
+        trial.restore(gone, _FILE)
+        trial.remove([gone])
+    later = workspace.Foreseen.empty()
+    later.apply(stage)
+
+    assert stage.removed == {gone}
+    assert (view.restored(kept), view.restored(gone)) == (workspace.RestoredAt(_FILE, ""), None)
+    assert (later.restored(kept), later.restored(gone)) == (workspace.RestoredAt(_FILE, ""), None)
+
+
+def test_the_disk_answers_no_restore() -> None:
+    """The run reads its own restores on the disk: its view records none."""
+    assert workspace.DISK.restored(pathlib.Path("/any/path")) is None
+
+
+def test_a_restore_recreates_the_directories_above_its_path(tmp_path: pathlib.Path) -> None:
+    view = _foreseen(tmp_path / "gone")
+    target = tmp_path / "gone" / "sub" / "a.txt"
+
+    view.restore(target, _FILE)
+
+    assert (
+        state_dir.is_dir(view, tmp_path / "gone"),
+        state_dir.is_dir(view, target.parent),
+        state_dir.is_file(view, target),
+        state_dir.exists(view, target.parent / "absent.txt"),
+    ) == (True, True, True, False)
+
+
+def test_a_removed_link_cannot_reach_a_restore_through_its_old_target(
+    tmp_path: pathlib.Path,
+) -> None:
+    (tmp_path / "real").mkdir()
+    link = tmp_path / "link"
+    link.symlink_to("real")
+    view = workspace.Foreseen.empty()
+    view.restore(tmp_path / "real" / "a.txt", _FILE)
+    view.remove([link])
+
+    assert view.restored(link / "a.txt") is None
+    assert state_dir.exists(view, link / "a.txt") is False
+
+
+def test_a_linked_restored_directory_reads_as_a_symlink_to_a_directory(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A whole-tree symlink restore reads as a symlink on lstat and as the tree it names on stat,
+    carries its link in restored_in, and stays isolated across Foreseen.copy."""
+    linked = workspace.Restored(
+        _DIRECTORY.record, _DIRECTORY.members, symlinks=(("", tmp_path / "cache" / "tree"),)
+    )
+    start = workspace.Foreseen.empty()
+    tree = tmp_path / "data" / "tree"
+    start.restore(tree, linked)
+    walk = start.copy()
+    walk.remove([tree])
+
+    assert (
+        state_dir.is_symlink(start, tree),
+        state_dir.is_dir(start, tree),
+        state_dir.is_file(start, tree / "sub" / "a.txt"),
+        start.restored_in(tmp_path / "data"),
+    ) == (True, True, True, (("tree", linked),))
+    assert (walk.restored(tree), walk.restored_in(tmp_path / "data")) == (None, ())
+
+
+def test_replaying_a_directory_restore_keeps_a_later_member_removal(
+    tmp_path: pathlib.Path,
+) -> None:
+    view = workspace.Foreseen.empty()
+    effects = workspace.Effects.none()
+    tree = tmp_path / "tree"
+    member = tree / "sub" / "a.txt"
+    with view.recording(effects):
+        view.restore(tree, _DIRECTORY)
+        view.remove([member])
+    replayed = workspace.Foreseen.empty()
+    replayed.apply(effects)
+
+    assert (view.restored(member), view.lexists(member)) == (None, False)
+    assert (replayed.restored(member), replayed.lexists(member)) == (None, False)
+    assert replayed.restored(tree) == workspace.RestoredAt(_DIRECTORY, "")
+    assert state_dir.is_dir(replayed, tree / "empty") is True
+
+
+def _helper_check_planned_restore_order(
+    views: list[workspace.Foreseen],
+    path: pathlib.Path,
+    data: track.PvtData,
+    cache_root: pathlib.Path,
+    checkout_modes: list[cache.CheckoutMode],
+    *,
+    foreseen: cache.ForeseenRestores,
+    published: cache.Published,
+    project_root: pathlib.Path,
+    tolerate_failed: bool,
+) -> tracked_restore.Check:
+    del data, cache_root, checkout_modes, published, project_root, tolerate_failed
+    views.append(foreseen.workspace)
+    if path.name == "a":
+        foreseen.workspace.restore(path, _DIRECTORY)
+    else:
+        foreseen.workspace.remove([path.parent / "a" / "sub" / "a.txt"])
+        foreseen.workspace.restore(path, _FILE)
+    return tracked_restore.Check(
+        tracked_restore.Outcome.RESTORED, _DIRECTORY if path.name == "a" else _FILE
+    )
+
+
+@pytest.mark.usefixtures("set_project_root")
+@pytest.mark.parametrize("later", ["b", "0"], ids=["later-removal", "earlier-removal-control"])
+def test_successful_tracked_plans_keep_cross_path_write_order(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, later: str
+) -> None:
+    views = list[workspace.Foreseen]()
+    monkeypatch.setattr(
+        tracked_restore,
+        "check_tracked",
+        functools.partial(_helper_check_planned_restore_order, views),
+    )
+    paths = {
+        str(tmp_path / "a"): track.PvtData(path="a", hash="fedcba9876543210", size=1, nfiles=1),
+        str(tmp_path / later): track.PvtData(
+            path=later, hash="0123456789abcdef", size=1, isexec=False
+        ),
+    }
+    planned = executor_core._planned_restores(
+        paths,
+        list(paths),
+        project_root=tmp_path,
+        state_dir=tmp_path / ".pivot",
+        tolerate_failed_restore=True,
+        links_refused={},
+        published=cache.Published(tmp_path / "cache"),
+    )
+    replayed = workspace.Foreseen.empty()
+    replayed.apply(planned.effects)
+    member = tmp_path / "a" / "sub" / "a.txt"
+
+    assert list(planned.restorable) == sorted(paths)
+    assert views[-1].lexists(member) is (later == "0")
+    assert replayed.lexists(member) is (later == "0")
+    assert replayed.restored(tmp_path / later) == workspace.RestoredAt(_FILE, "")
+
+
+@pytest.mark.parametrize("form", ["tree", "file", "filewise"])
+def test_a_restored_symlink_resolves_like_the_checkout_it_foresees(
+    tmp_path: pathlib.Path, form: str
+) -> None:
+    cache_dir = tmp_path / ".pivot" / "cache" / "files"
+    source = tmp_path / "source"
+    if form == "file":
+        source.write_bytes(b"member\n")
+    else:
+        source.mkdir()
+        (source / "member").write_bytes(b"member\n")
+    record = cache.save_to_cache(
+        source,
+        cache_dir,
+        checkout_mode=cache.CheckoutMode.SYMLINK if form == "tree" else cache.CheckoutMode.COPY,
+    )
+    members = (
+        listing.read(None, record, cache_dir, view=workspace.DISK)
+        if types.is_dir_hash(record)
+        else None
+    )
+    path = tmp_path / "data" / "restored"
+    path.parent.mkdir()
+    (path.parent / "beside").write_bytes(b"workspace\n")
+    view = workspace.Foreseen.empty()
+    predicted = tracked_restore.foresee_restore(
+        path,
+        record,
+        members,
+        cache_dir,
+        [cache.CheckoutMode.SYMLINK],
+        foreseen=cache.ForeseenRestores({}, view, tmp_path / ".pivot"),
+        published=cache.Published(cache_dir),
+        project_root=tmp_path,
+    )
+    assert isinstance(predicted, workspace.Restored)
+    link = path / "member" if form == "filewise" else path
+    predicted_path = view.resolve(link)
+    predicted_parent = view.resolve(path / ".." / "beside") if form == "tree" else None
+    predicted_link = state_dir.is_symlink(view, link)
+
+    assert (
+        cache.restore_from_cache(
+            path,
+            record,
+            cache_dir,
+            members=members,
+            checkout_modes=[cache.CheckoutMode.SYMLINK],
+            state_dir=tmp_path / ".pivot",
+        )
+        is True
+    )
+    assert predicted_link is True
+    assert predicted_path == link.resolve()
+    if form == "tree":
+        assert predicted_parent == (path / ".." / "beside").resolve()
+        assert view.lexists(path / ".." / "beside") is False
+
+
+def test_a_restored_child_gives_its_missing_parent_directory_content(
+    tmp_path: pathlib.Path,
+) -> None:
+    parent = tmp_path / "missing"
+    view = workspace.Foreseen.empty()
+    view.restore(parent / "child", workspace.Restored(_FILE.record, None, size=1))
+
+    with pytest.raises(IsADirectoryError) as refused:
+        cache.hash_file_record(parent, view=view)
+    assert (refused.value.errno, refused.value.filename) == (errno.EISDIR, str(parent))
+    hashed = cache.hash_directory(parent, view=view)
+    assert hashed["listing"] == {
+        "files": [{"relpath": "child", "hash": "0123456789abcdef", "size": 1, "isexec": False}],
+        "empty_dirs": [],
+    }
+    assert stage_files.hash_output(
+        parent, None, published=cache.Published(tmp_path / "cache"), view=view
+    ) == (
+        hashed["record"],
+        hashed["listing"],
+    )
+
+
+def test_an_inline_listing_published_before_a_tracked_file_is_its_cache_object(
+    tmp_path: pathlib.Path,
+) -> None:
+    cache_dir = tmp_path / ".pivot" / "cache" / "files"
+    published = cache.Published(cache_dir)
+    published.add_row([], {"ef46db3751d8e999": listing.DirListing(files=[], empty_dirs=[])})
+    path = tmp_path / "restored"
+    view = workspace.Foreseen.empty()
+
+    predicted = tracked_restore.foresee_restore(
+        path,
+        types.FileHash(hash="ef46db3751d8e999", isexec=False),
+        None,
+        cache_dir,
+        [cache.CheckoutMode.COPY],
+        foreseen=cache.ForeseenRestores({}, view, tmp_path / ".pivot"),
+        published=published,
+        project_root=tmp_path,
+    )
+
+    assert isinstance(predicted, workspace.Restored)
+    assert published.file_bytes("ef46db3751d8e999") == b""
+    assert cache.hash_file_record(path, view=view) == {
+        "hash": "ef46db3751d8e999",
+        "isexec": False,
+    }
+
+
+def test_a_replayed_restore_lands_where_it_landed_when_recorded(tmp_path: pathlib.Path) -> None:
+    """A restore of link/x, link naming real, lands at real/x. Replayed once link names other,
+    it still stands at real/x: the record keeps where each write landed at its turn, and a
+    replay does not resolve its directory again."""
+    (tmp_path / "real").mkdir()
+    (tmp_path / "other").mkdir()
+    link = tmp_path / "link"
+    link.symlink_to("real")
+    view = workspace.Foreseen.empty()
+    stage = workspace.Effects.none()
+    with view.recording(stage):
+        view.restore(link / "x", _FILE)
+    link.unlink()
+    link.symlink_to("other")
+
+    replayed = workspace.Foreseen.empty()
+    replayed.apply(stage)
+
+    assert (
+        replayed.restored(tmp_path / "real" / "x"),
+        replayed.restored(tmp_path / "other" / "x"),
+    ) == (workspace.RestoredAt(_FILE, ""), None)
+
+
+def test_a_replay_into_a_fresh_view_reads_nothing_on_disk(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Replaying a removal and a restore under a link reads neither a path's real path nor an
+    entry's status: each write lands where the record says."""
+    (tmp_path / "real").mkdir()
+    (tmp_path / "real" / "old").write_text("old")
+    (tmp_path / "link").symlink_to("real")
+    view = workspace.Foreseen.empty()
+    stage = workspace.Effects.none()
+    with view.recording(stage):
+        view.remove([tmp_path / "link" / "old"])
+        view.restore(tmp_path / "link" / "x", _FILE)
+    reads = list[str]()
+    real_lstat = os.lstat
+    real_realpath = os.path.realpath
+
+    def _counted_lstat(path: object, *args: object, **kwargs: object) -> os.stat_result:
+        reads.append("lstat")
+        return real_lstat(path, *args, **kwargs)  # pyright: ignore[reportArgumentType]
+
+    def _counted_realpath(path: object, *args: object, **kwargs: object) -> str:
+        reads.append("realpath")
+        return real_realpath(path, *args, **kwargs)  # pyright: ignore[reportArgumentType, reportCallIssue]
+
+    replayed = workspace.Foreseen.empty()
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "lstat", _counted_lstat)
+        patched.setattr(os.path, "realpath", _counted_realpath)
+        replayed.apply(stage)
+
+    assert reads == []
+    assert replayed.restored(tmp_path / "real" / "x") == workspace.RestoredAt(_FILE, "")
+    assert replayed.removed(tmp_path / "real" / "old") is True
+
+
+def _helper_outcome(read: Callable[[pathlib.Path], object], path: pathlib.Path) -> object:
+    """What ``read`` of ``path`` gives: a stat's type, mode and inode, any other answer as it is,
+    or the error's type, errno and filename."""
+    try:
+        found = read(path)
+    except OSError as error:
+        return (type(error), error.errno, str(error.filename))
+    if isinstance(found, os.stat_result):
+        return (found.st_mode, found.st_ino)
+    return found
+
+
+@pytest.mark.parametrize("name", ["stat", "lstat", "lexists"])
+def test_a_read_the_record_is_not_involved_in_makes_the_runs_own_call(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """With a restore recorded elsewhere, a read of a path whose resolution meets nothing the
+    record holds makes the call the run makes on that path, and gives its answer or its error:
+    for a missing path and for a present one reached through a link. A read of the restored
+    path takes the record's answer, with no such call on it."""
+    (tmp_path / "real").mkdir()
+    (tmp_path / "real" / "present.txt").write_text("present")
+    (tmp_path / "link").symlink_to("real")
+    missing = tmp_path / "absent" / "x"
+    present = tmp_path / "link" / "present.txt"
+    restored = tmp_path / "elsewhere" / "r.txt"
+    view = workspace.Foreseen.empty()
+    view.restore(restored, _FILE)
+    expected = {
+        path: _helper_outcome(getattr(workspace.DISK, name), path) for path in (missing, present)
+    }
+    calls = list[tuple[str, str]]()
+    originals = {"stat": os.stat, "lstat": os.lstat, "lexists": os.path.lexists}
+
+    def _helper_counted(call: str) -> Callable[..., object]:
+        def counted(path: object, *args: object, **kwargs: object) -> object:
+            calls.append((call, str(path)))
+            return originals[call](path, *args, **kwargs)  # pyright: ignore[reportArgumentType]
+
+        return counted
+
+    found = dict[pathlib.Path, object]()
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "stat", _helper_counted("stat"))
+        patched.setattr(os, "lstat", _helper_counted("lstat"))
+        patched.setattr(os.path, "lexists", _helper_counted("lexists"))
+        for path in (missing, present):
+            found[path] = _helper_outcome(getattr(view, name), path)
+        ran = list(calls)
+        touched = getattr(view, name)(restored)
+
+    assert found == expected
+    assert [(name, str(missing)), (name, str(present))] == [
+        call for call in ran if call[0] == name and call[1] in (str(missing), str(present))
+    ]
+    assert (name, str(restored)) not in calls
+    if name == "lexists":
+        assert touched is True
+    else:
+        assert isinstance(touched, os.stat_result) and stat.S_ISREG(touched.st_mode)

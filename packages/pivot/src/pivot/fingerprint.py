@@ -221,7 +221,7 @@ _PIVOT_PACKAGE_DIRS = (pathlib.Path(__file__).resolve().parent, *_pivot_tui_dirs
 # a process of its own, with its own memory). There a stage is fingerprinted on the thread that
 # asks for it: `pivot status` and `pivot commit` on their main thread, a run's start on the
 # engine's event loop (`engine.start.plan`), a run's settle on its settle thread
-# (`decision_inputs.prepare`), the watched startup snapshot in anyio worker threads, a watch
+# (`stage_code.prepare`), the watched startup snapshot in anyio worker threads, a watch
 # reload in a daemon thread. An engine that serves RPC (`pivot repro --tui`, `pivot repro --watch
 # --serve`, `pivot run --tui`) also fingerprints for an `explain` request and for a `commit`
 # request in worker threads, waiting only for the startup snapshot and a reload
@@ -2358,6 +2358,18 @@ def without_stage_prefix(message: str, stage_name: str) -> str:
 def _remove_stage_prefix(message: str, *, prefix: str) -> str:
     return _REFUSAL_SEPARATOR.join(
         refusal.removeprefix(prefix) for refusal in message.split(_REFUSAL_SEPARATOR)
+    )
+
+
+def fingerprinting_failed(stage_name: str, error: Exception) -> exceptions.PivotError:
+    """The error stage `stage_name`'s fingerprint fails with for `error`: it names the stage
+    once, first, so a refusal that starts with the stage's name is given without it
+    (`without_stage_prefix`)."""
+    message = without_stage_prefix(display.text_of(error), stage_name)
+    return exceptions.PivotError(
+        display.compose(
+            "Stage '{stage}': fingerprinting failed: {message}", stage=stage_name, message=message
+        )
     )
 
 

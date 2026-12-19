@@ -87,18 +87,30 @@ def _write_plan(root: pathlib.Path, entries: dict[str, int]) -> None:
     raw.write_text(yaml.safe_dump(entries))
 
 
-def _dropped(tmp_path: pathlib.Path, reader: str, *, first: bool = False) -> pathlib.Path:
-    """``_MAPPED`` run over keys a, b and x, then key x dropped by a run of p/plan alone, which
-    expands nothing, so p/cut@x and p/pack@x keep their outputs; then p/look added, reading
-    ``reader`` beside its key's file, registered after p/cut and p/pack, or before them where
-    ``first``. The next run expands p/cut and p/pack over a and b, removing p/cut@x and p/pack@x,
-    and p/look, in their registered order, then settles their instances."""
+def _dropped_before_look(tmp_path: pathlib.Path) -> None:
     root, _ = helpers.git_project(tmp_path)
     (root / "pipeline.py").write_text(_MAPPED)
     _write_plan(root, {"a": 1, "b": 2, "x": 3})
     agreement._seed(root)
     _write_plan(root, {"a": 1, "b": 2})
     agreement._seed(root, "p/plan")
+
+
+@pytest.fixture(scope="module")
+def projects(tmp_path_factory: pytest.TempPathFactory) -> helpers.SharedProjects:
+    return helpers.SharedProjects(tmp_path_factory, "orphan-removal-projects")
+
+
+def _dropped(
+    projects: helpers.SharedProjects, tmp_path: pathlib.Path, reader: str, *, first: bool = False
+) -> pathlib.Path:
+    """``_MAPPED`` run over keys a, b and x, then key x dropped by a run of p/plan alone, which
+    expands nothing, so p/cut@x and p/pack@x keep their outputs (built once a session and copied
+    into ``tmp_path``); then p/look added, reading ``reader`` beside its key's file, registered
+    after p/cut and p/pack, or before them where ``first``. The next run expands p/cut and p/pack
+    over a and b, removing p/cut@x and p/pack@x, and p/look, in their registered order, then
+    settles their instances."""
+    root, _ = projects.git_project("dropped", _dropped_before_look, tmp_path)
     look = f"    look(pipeline.map(planned), {reader})\n"
     (root / "pipeline.py").write_text(
         _MAPPED.replace(_CUT, look + _CUT) if first else _MAPPED + look
@@ -133,13 +145,17 @@ _FIXED = frozenset(
     helpers.seeded_cases(_FULL, [case for case in _FULL if case.id in _FIXED]),
 )
 def test_a_stage_after_an_expansion_reads_the_workspace_its_removal_left(
-    tmp_path: pathlib.Path, reader: str, first: bool, outcome: str
+    tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
+    reader: str,
+    first: bool,
+    outcome: str,
 ) -> None:
     """The run removes p/cut@x's plot when it expands p/cut, before p/look's instances settle,
     also where p/look is registered first and expands first: each of them hashes plots/p
     without that file, or finds the file it reads missing. Every prediction decides them so,
     with the run's outcome, run key and stages waited on."""
-    root = _dropped(tmp_path, reader, first=first)
+    root = _dropped(projects, tmp_path, reader, first=first)
 
     predicted = agreement._prediction(root, extra=_KEEP_GOING)
     ran = agreement._run(root, extra=_KEEP_GOING)
@@ -163,13 +179,15 @@ def test_orphan_removal_fixed_cases_cover_every_read_path_and_place_in_the_order
 
 
 def test_a_removal_the_ownership_check_refuses_leaves_every_file_for_the_stages_after_it(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects
 ) -> None:
     """A file tracked inside p/pack@x's output is the user's: the run keeps p/pack@x whole, and
     p/look's instances read its file. Every prediction decides them on that file, as the run
     does."""
     root = _dropped(
-        tmp_path, 'pipeline.input("kept", path="data/p/pack@x/entry.yaml", t=pathlib.Path)'
+        projects,
+        tmp_path,
+        'pipeline.input("kept", path="data/p/pack@x/entry.yaml", t=pathlib.Path)',
     )
     notes = root / "data" / "p" / "pack@x" / "notes.txt"
     notes.write_text("mine\n")

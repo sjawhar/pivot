@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 import pytest
 import xxhash
 
-from pivot import cli, exceptions, executor, project
+from pivot import cli, config, exceptions, executor, project
 from pivot.executor import core as executor_core
 from pivot.storage import cache, ownership, track, workspace
 from tests import helpers
@@ -367,6 +367,7 @@ def test_checkout_missing_keeps_a_tracked_file_that_lands_during_directory_resto
             writes=True,
             checkout_missing=True,
             links_refused=helpers.links_refused(pipeline_dir),
+            published=cache.Published(config.locate_cache_dir() / "files"),
         )
 
     assert landed
@@ -424,6 +425,7 @@ def test_tolerate_missing_returns_a_missing_file_that_overlaps_no_output(
         pipeline_dir,
         writes=True,
         links_refused={},
+        published=cache.Published(config.locate_cache_dir() / "files"),
         tolerate_missing=True,
         outputs={
             ownership.normalized(pipeline_dir / path): stage for path, stage in outputs.items()
@@ -488,6 +490,7 @@ def test_tolerate_missing_raises_for_only_the_missing_file_that_overlaps_an_outp
             pipeline_dir,
             writes=True,
             links_refused={},
+            published=cache.Published(config.locate_cache_dir() / "files"),
             tolerate_missing=True,
             outputs={ownership.normalized(pipeline_dir / output): stage},
         )
@@ -532,6 +535,7 @@ def test_tolerate_missing_raises_for_a_missing_file_that_reaches_an_output_throu
             pipeline_dir,
             writes=True,
             links_refused={},
+            published=cache.Published(config.locate_cache_dir() / "files"),
             tolerate_missing=True,
             outputs={ownership.normalized(pipeline_dir / "data" / "b" / "tree"): "b/tree"},
         )
@@ -556,6 +560,7 @@ def test_tolerate_missing_compares_path_parts_not_string_prefixes(
         pipeline_dir,
         writes=True,
         links_refused={},
+        published=cache.Published(config.locate_cache_dir() / "files"),
         tolerate_missing=True,
         outputs={ownership.normalized(pipeline_dir / "data"): "test/data"},
     ).missing
@@ -579,6 +584,7 @@ def test_tolerate_missing_names_the_first_contained_output_in_sorted_path_order(
             pipeline_dir,
             writes=True,
             links_refused={},
+            published=cache.Published(config.locate_cache_dir() / "files"),
             tolerate_missing=True,
             outputs={
                 ownership.normalized(tree / "z.csv"): "b/z",
@@ -612,6 +618,7 @@ def test_tolerate_missing_restores_a_cached_file_and_returns_the_uncached_one(
         tolerate_missing=True,
         outputs={},
         links_refused=helpers.links_refused(pipeline_dir),
+        published=cache.Published(config.locate_cache_dir() / "files"),
     ).missing
 
     assert missing == _left_missing(uncached, checkout_attempted=True)
@@ -634,6 +641,7 @@ def test_tolerate_missing_without_outputs_is_refused_before_anything_is_read(
             checkout_missing=True,
             tolerate_missing=True,
             links_refused={},
+            published=cache.Published(config.locate_cache_dir() / "files"),
         )
 
     assert not cached.exists(), "nothing is restored"
@@ -654,6 +662,7 @@ def test_without_tolerate_missing_every_missing_file_raises_with_the_same_text(
             pipeline_dir,
             writes=True,
             links_refused={},
+            published=cache.Published(config.locate_cache_dir() / "files"),
             outputs={ownership.normalized(pipeline_dir / "raw"): "test/raw"},
         )
 
@@ -769,34 +778,58 @@ def test_the_predicted_pre_flight_says_what_the_cache_restores_and_restores_noth
         tolerate_missing=True,
         outputs={},
         links_refused=helpers.links_refused(pipeline_dir),
+        published=cache.Published(cache_dir),
     )
 
+    landed = pathlib.Path(os.path.realpath(pipeline_dir))
     assert found == executor_core.MissingTrackedFiles(
         missing=_left_missing(broken_dir, uncached_file, checkout_attempted=True),
-        restorable=restorable,
-        restored={
-            str(cached_file): set(),
-            str(cached_dir): {
-                ("a.jpg",),
-                ("b.jpg",),
-                ("sub",),
-                ("sub", "deep"),
-                ("sub", "deep", "c.jpg"),
-                ("empty",),
-            },
+        restorable={
+            str(cached_file): restorable[str(cached_file)],
+            str(cached_dir): restorable[str(cached_dir)],
         },
-        listings={str(cached_dir): cached_members},
+        effects=workspace.Effects(
+            writes=[
+                workspace.Write(
+                    cached_file,
+                    landed / cached_file.name,
+                    workspace.Restored(
+                        track.pvt_to_hash_info(restorable[str(cached_file)]), None, size=11
+                    ),
+                    landed / cached_file.name,
+                ),
+                workspace.Write(
+                    cached_dir,
+                    landed / cached_dir.name,
+                    workspace.Restored(
+                        track.pvt_to_hash_info(restorable[str(cached_dir)]), cached_members
+                    ),
+                    landed / cached_dir.name,
+                ),
+            ],
+            writable=set(),
+        ),
     )
+    created = {"a.jpg", "b.jpg", "sub", "sub/deep", "sub/deep/c.jpg", "empty"}
+    predicted = workspace.Foreseen.empty()
+    predicted.apply(found.effects)
+    assert predicted.lexists(cached_file)
+    assert {name for name in created if predicted.lexists(cached_dir / name)} == created
+    assert not predicted.lexists(cached_dir / "missing.jpg")
     assert list(found.restorable) == [str(cached_file), str(cached_dir)]
     assert [path for path in missing if pathlib.Path(path).exists()] == [], "nothing restored"
     assert executor_core.verify_tracked_files(
-        pipeline_dir, writes=False, tolerate_missing=True, outputs={}, links_refused={}
+        pipeline_dir,
+        writes=False,
+        tolerate_missing=True,
+        outputs={},
+        links_refused={},
+        published=cache.Published(cache_dir),
     ) == (
         executor_core.MissingTrackedFiles(
             missing=ownership.MissingTracked(paths=missing, checkout_attempted=False),
             restorable={},
-            restored={},
-            listings={},
+            effects=workspace.Effects.none(),
         )
     )
     assert (
@@ -807,7 +840,9 @@ def test_the_predicted_pre_flight_says_what_the_cache_restores_and_restores_noth
             tolerate_missing=True,
             outputs={},
             links_refused=helpers.links_refused(pipeline_dir),
+            published=cache.Published(cache_dir),
         ).missing
         == found.missing
     ), "the restore leaves the same files out"
     assert (cached_dir / "empty").is_dir(), "the restore creates the empty directory it lists"
+    assert {str(path.relative_to(cached_dir)) for path in cached_dir.rglob("*")} == created

@@ -16,7 +16,16 @@ import pytest
 import xxhash
 from tests.fingerprint import source_races
 
-from pivot import api, compose, decision_inputs, exceptions, loaded_source, project, skip
+from pivot import (
+    api,
+    compose,
+    decision_inputs,
+    exceptions,
+    loaded_source,
+    project,
+    skip,
+    stage_code,
+)
 from pivot import code_files as pivot_code_files
 from pivot.executor import core, worker
 from pivot.storage import cache, state, workspace
@@ -97,7 +106,9 @@ def _helper_lifetime_assert(
     digest: str | None = None,
 ) -> dict[str, dict[str, str]]:
     info = pipeline.get_stage("row23/stage")
-    files = pivot_code_files.code_files(info["func"], info["code_deps"], root, info["name"])
+    files = pivot_code_files.code_files(
+        info["func"], info["code_deps"], root, info["name"], workspace.DISK
+    )
     dependency = next(item for item in files if item.declared == info["code_deps"][0])
     manifests = _helper_lifetime_manifests(pipeline)
     expected = {helper.name} if digest is None else set[str]()
@@ -603,7 +614,7 @@ def _helper_lifetime_worker_info(
     stage_info = pipeline.get_stage("row23/stage")
     info = core.prepare_worker_info(
         stage_info,
-        decision_inputs.stage_code(pipeline, stage_info, root, view=workspace.DISK),
+        stage_code.stage_code(pipeline, stage_info, root, view=workspace.DISK),
         overrides={},
         run_id="retirement",
         force=False,

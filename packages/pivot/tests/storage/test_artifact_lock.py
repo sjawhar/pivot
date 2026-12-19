@@ -547,7 +547,6 @@ def _helper_the_directory_above(lock_dir: pathlib.Path) -> pathlib.Path:
         pytest.param(_helper_the_lock_file, id="the-lock-file"),
         pytest.param(_helper_another_lock_file, id="another-lock-file-of-its-directory"),
         pytest.param(_helper_a_file_above, id="a-file-above-its-missing-directory"),
-        pytest.param(_helper_the_directory_above, id="the-directory-above-where-no-file-stands"),
     ],
 )
 def test_flock_refused_tries_a_shared_lock_on_a_standing_file_and_writes_nothing(
@@ -557,9 +556,9 @@ def test_flock_refused_tries_a_shared_lock_on_a_standing_file_and_writes_nothing
 ) -> None:
     """The probe of key "first"'s lock file (``flock_refused``) tries a shared lock without
     waiting, and lets it go at once, on a file that stands: the lock file, else a regular file of
-    its directory, else of the nearest directory above it that stands, else that directory. On a
-    filesystem that takes locks it finds no refusal, and it writes and makes nothing: every entry
-    keeps its mode, inode, times and bytes, and the missing lock directory stays missing."""
+    its directory, else of the nearest directory above it that stands. On a filesystem that
+    takes locks it finds no refusal, and it writes and makes nothing: every entry keeps its mode,
+    inode, times and bytes, and the missing lock directory stays missing."""
     lock_dir = tmp_path / "state" / "locks"
     probed = layout(lock_dir)
     before = _helper_entries(tmp_path)
@@ -568,13 +567,59 @@ def test_flock_refused_tries_a_shared_lock_on_a_standing_file_and_writes_nothing
         fcntl, "flock", functools.partial(_helper_recorded_flock, fcntl.flock, calls)
     )
 
-    refused = _flock_mod.flock_refused(_flock_mod.lock_path(lock_dir, "first"))
+    refused = _flock_mod.flock_refused(_flock_mod.lock_path(lock_dir, "first"), workspace.DISK)
 
     monkeypatch.undo()
     inode = probed.stat().st_ino
     assert refused is None, refused
     assert calls == [(inode, fcntl.LOCK_SH | fcntl.LOCK_NB), (inode, fcntl.LOCK_UN)]
     assert _helper_entries(tmp_path) == before, "the probe wrote or made an entry"
+
+
+def test_a_flock_probe_with_no_regular_file_observes_no_refusal_and_creates_nothing(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only directories stand on the destination filesystem. A directory's flock can be local
+    while file locks fail, so the probe takes no lock and observes no refusal; it creates no
+    file to find out what the run's create and flock will meet."""
+    lock_dir = tmp_path / "state" / "locks"
+    _helper_the_directory_above(lock_dir)
+    before = _helper_entries(tmp_path)
+    calls = list[tuple[int, int]]()
+    monkeypatch.setattr(
+        fcntl, "flock", functools.partial(_helper_recorded_flock, fcntl.flock, calls)
+    )
+
+    refused = _flock_mod.flock_refused(_flock_mod.lock_path(lock_dir, "first"), workspace.DISK)
+
+    assert refused is None
+    assert calls == []
+    assert _helper_entries(tmp_path) == before
+
+
+@pytest.mark.parametrize("effect", ["removed", "restored"])
+def test_a_flock_probe_never_opens_a_fallback_file_the_view_replaces(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, effect: str
+) -> None:
+    """The only regular file beside a missing lock is removed or restored earlier in the walk.
+    Its old inode's refusal says nothing about the destination, so the probe never locks it."""
+    stale = tmp_path / "old"
+    stale.write_text("old bytes")
+    view = workspace.Foreseen.empty()
+    if effect == "removed":
+        view.remove([stale])
+    else:
+        view.restore(stale, workspace.Restored(types.FileHash(hash="0" * 16, isexec=False), None))
+    calls = list[tuple[int, int]]()
+    monkeypatch.setattr(
+        fcntl, "flock", functools.partial(_helper_recorded_flock, fcntl.flock, calls)
+    )
+
+    refused = _flock_mod.flock_refused(tmp_path / "missing.lock", view)
+
+    assert refused is None
+    assert calls == []
+    assert stale.read_text() == "old bytes"
 
 
 @pytest.mark.parametrize(
@@ -595,7 +640,7 @@ def test_flock_refused_names_only_a_refusal_of_flock(
     lock_file = _helper_the_lock_file(tmp_path / "locks")
     monkeypatch.setattr(fcntl, "flock", functools.partial(_helper_refusing, number))
 
-    assert _helper_errno(_flock_mod.flock_refused(lock_file)) == refused
+    assert _helper_errno(_flock_mod.flock_refused(lock_file, workspace.DISK)) == refused
 
 
 def test_flock_refused_finds_none_where_another_holder_keeps_the_lock(
@@ -608,7 +653,7 @@ def test_flock_refused_finds_none_where_another_holder_keeps_the_lock(
     with _FlockLockService(lock_dir).acquire_many(
         [_helper_make_request("first", _FlockLockMode.WRITE)]
     ):
-        refused = _flock_mod.flock_refused(_flock_mod.lock_path(lock_dir, "first"))
+        refused = _flock_mod.flock_refused(_flock_mod.lock_path(lock_dir, "first"), workspace.DISK)
         held = not _helper_free_at_once(lock_dir, "first")
 
     assert (refused, held) == (None, True)
@@ -695,6 +740,107 @@ def test_flock_refusal_is_foreseen_where_a_lock_link_to_nothing_lands(
     refusal = ("OSError", errno.ENOSYS, f"[Errno {errno.ENOSYS}] {os.strerror(errno.ENOSYS)}")
     assert [_helper_said(predicted), _helper_said(raised.value)] == [refusal] * 2
     assert (made_by_the_prediction, (elsewhere / "w.lock").is_file()) == (False, True)
+
+
+def _helper_refusing_files(
+    refused: dict[int, int], real: Callable[[int, int], None], fd: int, operation: int
+) -> None:
+    """``flock`` with the error in ``refused`` for each file's inode; other files take locks."""
+    number = refused.get(os.fstat(fd).st_ino)
+    if operation != fcntl.LOCK_UN and number is not None:
+        raise OSError(number, os.strerror(number))
+    real(fd, operation)
+
+
+def test_a_lock_after_a_removed_checkout_probes_the_filesystem_where_the_run_creates_it(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lock links to a checkout the run removes before taking the lock. The cache refuses
+    flock, but the project takes it: the lock's open recreates its target in the project, not
+    at the checkout's old cache object, and the prediction probes that destination."""
+    project = tmp_path / "project"
+    project.mkdir()
+    representative = project / "config"
+    representative.write_text("local")
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    cached = cache_dir / "object"
+    cached.write_text("cached")
+    checkout = project / "output"
+    checkout.symlink_to(cached)
+    lock_dir = project / "locks"
+    lock_dir.mkdir()
+    _flock_mod.lock_path(lock_dir, "first").symlink_to(checkout)
+    view = workspace.Foreseen.empty()
+    view.remove([checkout])
+    calls = list[tuple[int, int]]()
+    monkeypatch.setattr(
+        fcntl,
+        "flock",
+        functools.partial(
+            _helper_recorded_flock,
+            functools.partial(
+                _helper_refusing_files, {cached.stat().st_ino: errno.ENOLCK}, fcntl.flock
+            ),
+            calls,
+        ),
+    )
+    requests = [_helper_make_request("first", _FlockLockMode.WRITE)]
+
+    predicted = _flock_mod.acquire_problem(lock_dir, requests, view)
+    assert calls == [
+        (representative.stat().st_ino, fcntl.LOCK_SH | fcntl.LOCK_NB),
+        (representative.stat().st_ino, fcntl.LOCK_UN),
+    ]
+    checkout.unlink()
+    with _FlockLockService(lock_dir).acquire_many(requests):
+        pass
+
+    assert predicted is None
+    assert checkout.is_file() and not checkout.is_symlink()
+    assert cached.read_text() == "cached"
+
+
+@pytest.mark.parametrize(
+    "refusals",
+    [
+        pytest.param({"second": errno.ENOLCK}, id="second-refused"),
+        pytest.param({"first": errno.ENOSYS}, id="first-refused-control"),
+        pytest.param({"first": errno.ENOSYS, "second": errno.ENOLCK}, id="first-of-two-refusals"),
+    ],
+)
+def test_each_artifact_locks_refusal_is_foreseen_in_the_runs_key_order(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    refusals: dict[str, int],
+) -> None:
+    """Only some lock files' filesystems refuse ``flock``: the run and its prediction meet the
+    first refusal in key order, even when it is not the first key's lock. A repeated key is taken
+    once, at the strongest requested mode, and the request's input order does not change it."""
+    lock_dir = tmp_path / "locks"
+    lock_dir.mkdir()
+    requests = [
+        _helper_make_request("second", _FlockLockMode.READ),
+        _helper_make_request("first", _FlockLockMode.READ),
+        _helper_make_request("second", _FlockLockMode.WRITE),
+    ]
+    for key in ("first", "second"):
+        _flock_mod.lock_path(lock_dir, key).touch()
+    refused = {
+        _flock_mod.lock_path(lock_dir, key).stat().st_ino: number
+        for key, number in refusals.items()
+    }
+    monkeypatch.setattr(
+        fcntl, "flock", functools.partial(_helper_refusing_files, refused, fcntl.flock)
+    )
+
+    predicted = _flock_mod.acquire_problem(lock_dir, requests, workspace.DISK)
+    with pytest.raises(OSError) as raised:
+        _FlockLockService(lock_dir).acquire_many(requests)
+
+    number = refusals[min(refusals)]
+    refusal = ("OSError", number, f"[Errno {number}] {os.strerror(number)}")
+    assert [_helper_said(predicted), _helper_said(raised.value)] == [refusal, refusal]
 
 
 def _helper_open_interrupted_at_second(

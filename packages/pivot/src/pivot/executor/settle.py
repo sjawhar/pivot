@@ -7,7 +7,17 @@ import functools
 import logging
 from typing import TYPE_CHECKING, Any, NamedTuple, final, override
 
-from pivot import decision_inputs, exceptions, reads, run_history, skip, stage_io, types
+from pivot import (
+    decision_inputs,
+    exceptions,
+    explain,
+    reads,
+    run_history,
+    skip,
+    stage_code,
+    stage_io,
+    types,
+)
 from pivot import state_dir as state_dir_mod
 from pivot.executor import worker
 from pivot.remote import protocol, run_cache
@@ -29,17 +39,15 @@ if TYPE_CHECKING:
     import threading
     from collections.abc import Callable, Collection
 
-    from pivot import explain
-
 _logger = logging.getLogger(__name__)
 
 
 class SettleRequest(NamedTuple):
     """What the settle of one stage takes from its run (``settle_stage``)."""
 
-    prepare: Callable[[], decision_inputs.Prepared]
+    prepare: Callable[[], stage_code.Prepared]
     """The stage, built from its registry entry, its code and the run's params overrides
-    (``decision_inputs.prepare_held``)."""
+    (``stage_code.prepare_held``)."""
     run_id: str
     force: bool
     no_commit: bool
@@ -65,7 +73,7 @@ class Settled(NamedTuple):
     file_hash_entries: list[FileHashEntry]
     # The code the decisions compared, for the worker a stage sent to run gets; None where
     # preparing the stage failed
-    code: decision_inputs.StageCode | None
+    code: stage_code.StageCode | None
     # A cached stage's decided result, for the stages that read its outputs; None otherwise
     produced: decision_inputs.Produced | None
 
@@ -199,14 +207,14 @@ def settle_stage(  # noqa: PLR0913 - the run's shared state each settle reads be
 
 def foresee_stage(  # noqa: PLR0913 - the walk's sources beside the stage's step
     step: decision_inputs.Step,
-    prepare: Callable[[], decision_inputs.Prepared],
+    prepare: Callable[[], stage_code.Prepared],
     *,
     store: store_mod.WorkspaceStore,
     producers: decision_inputs.Producers,
     selected: Collection[str] | None,
     resolved: explain.ResolvedListingLookup | None,
     state_dbs: decision_inputs.StateDBs,
-    tracked: decision_inputs.TrackedFiles,
+    tracked: explain.TrackedFiles,
     rows: RowReads | None,
     foresight: Foresight,
     no_commit: bool,
@@ -570,7 +578,7 @@ def record_membership(
 class Opened(NamedTuple):
     """A stage's step once it is open (``open_step``)."""
 
-    prepared: decision_inputs.Prepared
+    prepared: stage_code.Prepared
     known: dict[ArtifactIdentity, HashInfo]
     """The hash of each dependency its producer's decided result gives."""
     unreadable: dict[ArtifactIdentity, str]
@@ -583,7 +591,7 @@ class Opened(NamedTuple):
 def open_step(  # noqa: PLR0913 - where the stage's producers stand beside its step
     step: decision_inputs.Step,
     writes: StepWrites | None,
-    prepare: Callable[[], decision_inputs.Prepared],
+    prepare: Callable[[], stage_code.Prepared],
     producers: decision_inputs.Producers | None,
     *,
     selected: Collection[str] | None = None,
@@ -594,7 +602,7 @@ def open_step(  # noqa: PLR0913 - where the stage's producers stand beside its s
     """Open ``step``'s stage, as the run's settle, each prediction of the run and ``pivot commit``
     open it: its state directory made (``writes``; none for a commit, whose database open makes
     it, nor for a stage a prediction finds waiting on producers, which the run settles only once
-    they are current), the stage prepared (``prepare``, ``decision_inputs.prepare_held``), the
+    they are current), the stage prepared (``prepare``, ``stage_code.prepare_held``), the
     hash of each dependency its producer's decided result gives (``producers``, of the
     ``selected`` producers alone where given, a listing of one a row resolves read through
     ``resolved``, a listing read as the run's downloads leave the cache, ``published``:
@@ -753,7 +761,7 @@ class _Settle:
 
     step: decision_inputs.Step
     writes: StepWrites
-    prepare: Callable[[], decision_inputs.Prepared]
+    prepare: Callable[[], stage_code.Prepared]
     no_commit: bool
     store: store_mod.WorkspaceStore
     producers: decision_inputs.Producers | None
@@ -762,7 +770,7 @@ class _Settle:
     # lookup of a listing of one a row resolves (``open_step``)
     selected: Collection[str] | None = None
     resolved: explain.ResolvedListingLookup | None = None
-    tracked: decision_inputs.TrackedFiles = decision_inputs.UNTRACKED
+    tracked: explain.TrackedFiles = explain.UNTRACKED
     rows: RowReads | None = None  # where the decision under WRITE reads the remote's rows
     opened: Opened | None = None
     decided: decision_inputs.Decided | None = None

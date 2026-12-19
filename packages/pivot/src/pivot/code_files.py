@@ -6,7 +6,9 @@ the workspace as the run's earlier writes leave it for a prediction's walk (``cu
 
 from __future__ import annotations
 
+import errno
 import inspect
+import os
 import pathlib
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -32,18 +34,18 @@ class CodeFile(NamedTuple):
     declared: str
 
 
-type RestoredDigest = Callable[[pathlib.Path], str | None]
-"""The digest the run's start's restore (``--checkout-missing``) gives the file it writes at a
-path, resolved; None where it writes none there."""
+class Hashed(NamedTuple):
+    """A disk file whose bytes a fingerprint hashed, with the stat that hash read."""
+
+    path: str
+    stat: os.stat_result
 
 
 class Cached(NamedTuple):
     """A stage's cached fingerprint (``registry.StageRegistry.ensure_fingerprint``)."""
 
     manifest: Mapping[str, str]
-    # Each ``file:`` key of ``manifest`` whose digest the disk gave, with the path it hashed,
-    # resolved (``FileEntries.hashed``, ``registry.RegistryStageInfo.hashed_code_files``)
-    hashed: Mapping[str, str]
+    hashed: Mapping[str, Hashed]
 
 
 class FileEntries(NamedTuple):
@@ -52,12 +54,15 @@ class FileEntries(NamedTuple):
     # Each code file's ``file:<key>`` entry, with the unreadable-source marks of the modules
     # recorded from them (``skip.mark_unreadable_source``)
     entries: dict[str, str]
-    # Each ``file:<key>`` whose digest the disk gave, with the path it hashed, resolved
-    hashed: dict[str, str]
+    hashed: dict[str, Hashed]
 
 
 def code_files(
-    func: Callable[..., Any], code_deps: Iterable[str], root: pathlib.Path, stage_name: str
+    func: Callable[..., Any],
+    code_deps: Iterable[str],
+    root: pathlib.Path,
+    stage_name: str,
+    view: state_dir_mod.View,
 ) -> list[CodeFile]:
     """The files a ``@no_fingerprint`` stage hashes: the file that defines ``func``, then each
     entry of ``code_deps``, each recorded by its path relative to ``root``. Raises
@@ -69,11 +74,14 @@ def code_files(
     A file outside ``root`` is refused: its key would hold an absolute path, which differs for
     the same project at another path, so a shared run cache would never serve the stage there.
     Containment is by the entry's spelling (``project.relative_within``): a link inside the
-    project is recorded as it is spelled. A ``..`` is placed where the kernel places it on the
-    disk (``_place_dotdot``): ``sub/../inside.py`` is ``inside.py``, and ``linked/../x`` lies
-    beside the directory ``linked`` leads to, not where ``normpath`` puts it.
+    project is recorded as it is spelled. A ``..`` is placed where the kernel places it as
+    ``view`` reads the workspace (``_place_dotdot``): ``sub/../inside.py`` is ``inside.py``, and
+    ``linked/../x`` lies beside the directory ``linked`` leads to, not where ``normpath`` puts it.
     """
-    return _placed(func, code_deps, root, stage_name, workspace.DISK)
+    files, errors = _placed_code_files(func, code_deps, root, stage_name, view)
+    if errors:
+        raise exceptions.StageDefinitionError(display.join("\n", errors))
+    return files
 
 
 def code_file_errors(
@@ -113,20 +121,6 @@ def _spellings(
             for dep in code_deps
         ),
     ]
-
-
-def _placed(
-    func: Callable[..., Any],
-    code_deps: Iterable[str],
-    root: pathlib.Path,
-    stage_name: str,
-    view: state_dir_mod.View,
-) -> list[CodeFile]:
-    """``code_files``, each ``..`` placed as ``view`` reads the workspace."""
-    files, errors = _placed_code_files(func, code_deps, root, stage_name, view)
-    if errors:
-        raise exceptions.StageDefinitionError(display.join("\n", errors))
-    return files
 
 
 def _placed_code_files(
@@ -181,7 +175,6 @@ def file_entries(  # noqa: PLR0913 - the stage's code files beside how they are 
     root: pathlib.Path,
     stage_name: str,
     view: state_dir_mod.View,
-    restored: RestoredDigest | None,
     cached: Cached | None,
 ) -> FileEntries:
     """The ``file:`` entries of a ``@no_fingerprint`` stage's code files (``code_files``, each
@@ -194,12 +187,10 @@ def file_entries(  # noqa: PLR0913 - the stage's code files beside how they are 
     resolution through ``view``. Its entry is empty, with the native unreadable-source mark, when
     its record holds no readable bytes or Pivot cannot show that each module object recorded from
     it ran exactly once, including a persistent repeat fact after retirement
-    (``loaded_source.modules_without_one_run``). Else a file the run's start restores takes the
-    digest ``restored`` gives it, whatever stands there now, which the restore replaces. Else the
-    file at that resolution is hashed from the disk, unless ``cached`` hashed that same
-    resolution under its key, whose digest stands: a fingerprint cached before the run's earlier
-    writes reads a file again only where those writes lead it elsewhere. No value the stage
-    captures is read.
+    (``loaded_source.modules_without_one_run``). Else a file an earlier restore of the run writes
+    takes the digest its view records (``View.restored``), until a later removal deletes it.
+    Otherwise the file at that resolution is hashed from disk, unless ``cached`` hashed that
+    same resolution under its key. No value the stage captures is read.
 
     Raises:
         FileNotFoundError: Of a file no record or restore gives, nothing stands at its
@@ -207,11 +198,12 @@ def file_entries(  # noqa: PLR0913 - the stage's code files beside how they are 
         StageDefinitionError: A file lies outside ``root``.
     """
     entries = dict[str, str]()
-    hashed = dict[str, str]()
-    for code_file in _placed(func, code_deps, root, stage_name, view):
+    hashed = dict[str, Hashed]()
+    resolve = resolver(view)
+    for code_file in code_files(func, code_deps, root, stage_name, view):
         key = f"file:{code_file.key}"
         paths = {str(code_file.spelled)}
-        if unproven := loaded_source.modules_without_one_run(paths):
+        if unproven := loaded_source.modules_without_one_run(paths, resolve=resolve):
             skip.mark_unreadable_source(entries, unproven)
             entries[key] = ""
             continue
@@ -219,15 +211,31 @@ def file_entries(  # noqa: PLR0913 - the stage's code files beside how they are 
         if digest is None:
             resolved = view.resolve(code_file.spelled)
             digest = fingerprint.source_file_record(str(resolved))
-            if digest is None and restored is not None:
-                digest = restored(resolved)
+            if digest is None and (restored := view.restored(code_file.spelled)) is not None:
+                record = restored.file()
+                if record is not None:
+                    digest = record["hash"]
+                elif restored.holds():
+                    raise IsADirectoryError(
+                        errno.EISDIR, os.strerror(errno.EISDIR), os.fspath(resolved)
+                    )
+                else:
+                    raise FileNotFoundError(f"code file not found: {code_file.declared}")
             if digest is None:
-                digest = _hashed(code_file, key, resolved, view, cached)
-                hashed[key] = str(resolved)
+                digest, hashed[key] = _hashed(code_file, key, resolved, view, cached)
         if not digest:
-            skip.mark_unreadable_source(entries, loaded_source.modules_from_files(paths))
+            skip.mark_unreadable_source(
+                entries, loaded_source.modules_from_files(paths, resolve=resolve)
+            )
         entries[key] = digest
     return FileEntries(entries, hashed)
+
+
+def resolver(view: state_dir_mod.View) -> Callable[[str], str]:
+    """The resolution of a path, spelled as a string, where ``view`` reads the workspace
+    (``View.resolve``), for a lookup of the module loaded from it
+    (``loaded_source.modules_without_one_run``, ``loaded_source.modules_from_files``)."""
+    return lambda path: str(view.resolve(pathlib.Path(path)))
 
 
 def _recorded(code_file: CodeFile) -> str | None:
@@ -248,30 +256,34 @@ def _hashed(
     resolved: pathlib.Path,
     view: state_dir_mod.View,
     cached: Cached | None,
-) -> str:
-    """The hash of the file at ``resolved``, ``code_file``'s resolution through ``view``:
-    ``cached``'s digest where it hashed that same resolution under ``key``, else read now.
+) -> tuple[str, Hashed]:
+    """The hash of the file at ``resolved``, ``code_file``'s resolution through ``view``, and
+    its disk identity. A cached digest stands only while the same path names the same stat:
+    a session's own earlier restore can replace the file after the fingerprint was cached.
 
     Raises:
         FileNotFoundError: Nothing stands at ``resolved`` as ``view`` reads it.
     """
-    if not state_dir_mod.exists(view, resolved):
-        raise FileNotFoundError(f"code file not found: {code_file.declared}")
-    if cached is not None and cached.hashed.get(key) == str(resolved) and key in cached.manifest:
-        return cached.manifest[key]
-    return cache.hash_file(resolved)[0]
-
-
-def fingerprinting_failed(stage_name: str, error: Exception) -> exceptions.PivotError:
-    """The error stage ``stage_name``'s fingerprint fails with for ``error``: it names the stage
-    once, first, so a refusal that starts with the stage's name is given without it
-    (``fingerprint.without_stage_prefix``)."""
-    message = fingerprint.without_stage_prefix(display.text_of(error), stage_name)
-    return exceptions.PivotError(
-        display.compose(
-            "Stage '{stage}': fingerprinting failed: {message}", stage=stage_name, message=message
-        )
-    )
+    try:
+        current = view.stat(resolved)
+    except OSError as error:
+        if error.errno not in state_dir_mod.NO_FILE_ERRNO:
+            raise
+        raise FileNotFoundError(f"code file not found: {code_file.declared}") from None
+    previous = None if cached is None else cached.hashed.get(key)
+    if (
+        previous is not None
+        and previous.path == str(resolved)
+        and previous.stat.st_dev == current.st_dev
+        and previous.stat.st_ino == current.st_ino
+        and previous.stat.st_mtime_ns == current.st_mtime_ns
+        and previous.stat.st_size == current.st_size
+        and cached is not None
+        and key in cached.manifest
+    ):
+        return cached.manifest[key], previous
+    digest, current = cache.hash_file(resolved)
+    return digest, Hashed(str(resolved), current)
 
 
 def current(
@@ -279,29 +291,26 @@ def current(
     root: pathlib.Path,
     view: state_dir_mod.View,
     cached: Cached,
-    restored: RestoredDigest | None,
 ) -> bool:
     """Whether ``cached``, the cached fingerprint of the stage ``info`` registers, holds each
     ``file:`` entry and unreadable-source mark that a fingerprint computed now gives its code
-    files where ``view`` reads the workspace and ``restored``, where given, gives the files the
-    run's start restores (``file_entries``); true for a stage that is not ``@no_fingerprint``.
+    files where ``view`` reads the workspace (``file_entries``); true for a stage that is not
+    ``@no_fingerprint``.
 
     A cached fingerprint read the disk when it was computed, which a watch or serve session's
     start and a prediction's walk each do before the run's writes; the run's settle (``view`` the
     disk) and the walk (its own view) ask this once they have it. Where it does not hold them,
     the stage's fingerprint is the one computed at its turn in the run
     (``registry.fingerprint_through``). Raises the error that fingerprint fails with
-    (``fingerprinting_failed``) where a code file lies outside ``root``, is missing or cannot be
-    read.
+    (``fingerprint.fingerprinting_failed``) where a code file lies outside ``root``, is missing
+    or cannot be read.
     """
     if not info["no_fingerprint"]:
         return True
     try:
-        now = file_entries(
-            info["func"], info["code_deps"], root, info["name"], view, restored, cached
-        )
+        now = file_entries(info["func"], info["code_deps"], root, info["name"], view, cached)
     except Exception as exc:
-        raise fingerprinting_failed(info["name"], exc) from exc
+        raise fingerprint.fingerprinting_failed(info["name"], exc) from exc
     return _files(now.entries) == _files(cached.manifest) and skip.unreadable_source_modules(
         now.entries
     ) <= skip.unreadable_source_modules(cached.manifest)

@@ -7,8 +7,9 @@ run decides (``_SURFACES``): `pivot status`, its `--explain`, the dry runs, `piv
 ``stage_decisions``, the RPC `explain` query, `pivot verify` and `pivot pull --remote-run-cache`.
 Each test runs in this process. A project with a remote has one, ``origin``, a fresh bucket on
 the in-process moto server: clone A runs it with `pivot repro --push`, which sends each stage's
-objects and row there, and clone B, at another path, holds the project alone. The surfaces read
-one copy of an input's project, and each run takes a copy of its own.
+objects and row there, and clone B, at another path, holds the project alone. A project without
+a remote is built once a session, by the installed `pivot`. The surfaces read one copy of an
+input's project, and each run takes a copy of its own.
 
 The normal test job reads every surface and makes every run of the inputs of ``_EVERY_SURFACE``,
 and reads each other input on its part of the surfaces (``_PARTS``). ``PIVOT_DIFFERENTIAL_SEEDS=N``
@@ -181,6 +182,11 @@ def bucket(moto_services: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> he
     return helpers.reached_s3_bucket(moto_services["s3"], monkeypatch)
 
 
+@pytest.fixture(scope="module")
+def projects(tmp_path_factory: pytest.TempPathFactory) -> helpers.SharedProjects:
+    return helpers.SharedProjects(tmp_path_factory, "step-failure-projects")
+
+
 def _ok(result: click.testing.Result) -> click.testing.Result:
     assert result.exit_code == 0, result.output
     return result
@@ -227,6 +233,7 @@ class _Project(NamedTuple):
     monkeypatch: pytest.MonkeyPatch
     url: str
     """The URL of the bucket a project with a remote has as ``origin``."""
+    projects: helpers.SharedProjects
 
 
 # Makes one copy of an input's project, arranged, the working directory while it is open
@@ -237,10 +244,13 @@ type _Copy = Callable[[], contextlib.AbstractContextManager[_Arranged]]
 def _edited_copy(
     fault: Callable[[pathlib.Path, pytest.MonkeyPatch], str], project: _Project
 ) -> Iterator[_Arranged]:
-    """A copy of ``helpers.edited_producer``'s project, with no remote, under ``fault``, which
-    makes the restore of p/make's locked output fail after its decision."""
+    """A copy of ``helpers.edited_producer``'s project (built once a session,
+    ``helpers.edited_producer_installed``), with no remote, under ``fault``, which makes the
+    restore of p/make's locked output fail after its decision."""
     with conftest.isolated_pivot_dir(project.runner, project.tmp_path) as root:
-        helpers.edited_producer(project.runner, root)
+        project.projects.isolated_project(
+            "edited-producer", helpers.edited_producer_installed, root
+        )
         yield _Arranged(root, fault(root, project.monkeypatch), remote=False)
 
 
@@ -1193,6 +1203,7 @@ def test_a_step_that_fails_after_its_decision_ends_alike_on_every_surface(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     bucket: helpers.S3Bucket,
+    projects: helpers.SharedProjects,
     case: _Input,
     surfaces: tuple[str, ...],
     commands: tuple[_Command, ...],
@@ -1208,7 +1219,7 @@ def test_a_step_that_fails_after_its_decision_ends_alike_on_every_surface(
     (``_Input.without_rows``). Each run fails the producer with that error and blocks the stages
     below it, or runs it and blocks none; the leave-out dry run agrees with the keep-going run
     (``keep_going_agreement.disagreements``)."""
-    copy = case.arrange(_Project(runner, tmp_path, monkeypatch, bucket.remote.url))
+    copy = case.arrange(_Project(runner, tmp_path, monkeypatch, bucket.remote.url, projects))
     with copy() as arranged:
         pipeline, all_stages = _loaded(arranged.root)
         asked = _Asked(runner, pipeline, arranged.remote, tuple(_plain(case)), case.mapped)

@@ -16,6 +16,8 @@ an instance's outputs.
 from __future__ import annotations
 
 import contextlib
+import functools
+import hashlib
 import json
 import pathlib
 import re
@@ -112,12 +114,9 @@ def _as_an_older_pivot_wrote_it(lock_path: pathlib.Path) -> None:
     lock_path.write_text(yaml.safe_dump(document, sort_keys=False))
 
 
-def _project(
-    tmp_path: pathlib.Path, *, moved: bool = False, code: str = _PIPELINE
+def _ran_once(
+    tmp_path: pathlib.Path, *, moved: bool, code: str
 ) -> tuple[pathlib.Path, pathlib.Path]:
-    """`code` run once under `.pivot`, which writes each incremental stage's restart proof
-    beside its lock; with `moved`, `core.state_dir` then names `.state`, so the stages' current
-    locks are those `.pivot` keeps, the project's other state directory."""
     root, home = helpers.git_project(tmp_path)
     (root / "pipeline.py").write_text(code)
     (root / "data" / "raw").mkdir(parents=True)
@@ -126,6 +125,26 @@ def _project(
     if moved:
         helpers.ok(helpers.run_pivot(root, home, "config", "set", "core.state_dir", ".state"))
     return root, home
+
+
+@pytest.fixture(scope="module")
+def projects(tmp_path_factory: pytest.TempPathFactory) -> helpers.SharedProjects:
+    return helpers.SharedProjects(tmp_path_factory, "incremental-checks-projects")
+
+
+def _project(
+    projects: helpers.SharedProjects,
+    tmp_path: pathlib.Path,
+    *,
+    moved: bool = False,
+    code: str = _PIPELINE,
+) -> tuple[pathlib.Path, pathlib.Path]:
+    """`code` run once under `.pivot`, which writes each incremental stage's restart proof
+    beside its lock; with `moved`, `core.state_dir` then names `.state`, so the stages' current
+    locks are those `.pivot` keeps, the project's other state directory. Built once a session
+    and copied into `tmp_path`."""
+    key = hashlib.sha256(code.encode()).hexdigest()[:16] + ("-moved" if moved else "")
+    return projects.git_project(key, functools.partial(_ran_once, moved=moved, code=code), tmp_path)
 
 
 def _guarded(root: pathlib.Path, stage: str, guard: str) -> None:
@@ -185,6 +204,7 @@ def _refusals(root: pathlib.Path, *, force: bool) -> tuple[dict[str, str], dict[
 )
 def test_the_up_front_refusal_and_decide_refuse_the_same_stages_with_one_reason(
     tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
     monkeypatch: pytest.MonkeyPatch,
     stage: str,
     proof: bool,
@@ -199,7 +219,7 @@ def test_the_up_front_refusal_and_decide_refuse_the_same_stages_with_one_reason(
     (`p/grow`) or none (`p/copy`, whose proof is a stray file); and the run is forced or not.
     `skip.decide` and the up-front refusal refuse exactly the stages the rule refuses, each with
     the one reason that names the lock and the proof beside it."""
-    root, _ = _project(tmp_path, moved=moved)
+    root, _ = _project(projects, tmp_path, moved=moved)
     stages_dir = root / ".pivot" / "stages"
     lock_path = stages_dir / f"{stage}.lock"
     proof_path = lock.restart_proof_path(stages_dir, stage)
@@ -288,13 +308,13 @@ def _started(proc: subprocess.CompletedProcess[str]) -> list[str]:
 
 @pytest.mark.parametrize("guard", ["uncached", "restart-proof"])
 def test_each_prediction_refuses_before_any_stage_exactly_when_its_run_does(
-    tmp_path: pathlib.Path, guard: str
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects, guard: str
 ) -> None:
     """`p/grow` is guarded (`_guarded`). Without the guard's flag, `pivot repro` and `pivot run`
     refuse before any stage starts, and so does each prediction of them, naming the same stage
     and file or reason and the flag, while `pivot status` and `stage_decisions` give `decide`'s
     outcome. With the flag, every prediction shows `p/grow` would run, and each run runs it."""
-    root, home = _project(tmp_path)
+    root, home = _project(projects, tmp_path)
     _guarded(root, "p/grow", guard)
     flag = _FLAGS[guard]
     predictions = {
@@ -340,7 +360,7 @@ def test_each_prediction_refuses_before_any_stage_exactly_when_its_run_does(
 
 @pytest.mark.parametrize("guard", ["uncached", "restart-proof"])
 def test_each_prediction_shows_a_mapped_stage_refused_exactly_when_its_run_refuses_it(
-    tmp_path: pathlib.Path, guard: str
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects, guard: str
 ) -> None:
     """`p/plan` is current and `p/cut@a` is guarded (`_guarded`). Without the guard's flag,
     `pivot repro` fails `p/cut` when it expands, with a reason that names `p/cut@a` and its file
@@ -350,7 +370,7 @@ def test_each_prediction_shows_a_mapped_stage_refused_exactly_when_its_run_refus
     not of the run's start. With the flag, the run runs `p/cut@a`, and every prediction shows
     that: `p/cut@a` would run, or, under `--force`, which runs `p/plan` again first, `p/cut`
     waits for it."""
-    root, home = _project(tmp_path, code=_MAPPED_PIPELINE)
+    root, home = _project(projects, tmp_path, code=_MAPPED_PIPELINE)
     _guarded(root, "p/cut@a", guard)
     flag = _FLAGS[guard]
 
@@ -421,7 +441,7 @@ def _named(proc: subprocess.CompletedProcess[str], name: str) -> list[str]:
 
 @pytest.mark.parametrize("missing", ["output", "unread"])
 def test_each_prediction_refuses_a_missing_tracked_file_exactly_when_its_run_does(
-    tmp_path: pathlib.Path, missing: str
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects, missing: str
 ) -> None:
     """A tracked file is missing: in `output`, at `p/copy`'s output path, which every run refuses
     before any stage (a run given targets, or in leave-out mode, as it holds a loaded stage's
@@ -429,7 +449,7 @@ def test_each_prediction_refuses_a_missing_tracked_file_exactly_when_its_run_doe
     with no target outside leave-out mode refuses. Each prediction of each run refuses exactly
     when its run does, with the lines that name the file, and with `--allow-missing`, which
     only a prediction takes, refuses nothing."""
-    root, home = _project(tmp_path)
+    root, home = _project(projects, tmp_path)
     if missing == "output":
         path = root / "data" / "p" / "copy.txt"
         path.unlink()
@@ -491,10 +511,12 @@ with Pipeline("p") as pipeline:
 """
 
 
-def _without_plan_listing(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+def _without_plan_listing(
+    projects: helpers.SharedProjects, tmp_path: pathlib.Path
+) -> tuple[pathlib.Path, pathlib.Path]:
     """`_MAPPED_PLAIN_PIPELINE` run once, then `p/plan`'s committed listing and the cache's copy
     of it removed; its files and their cache objects stay."""
-    root, home = _project(tmp_path, code=_MAPPED_PLAIN_PIPELINE)
+    root, home = _project(projects, tmp_path, code=_MAPPED_PLAIN_PIPELINE)
     committed = root / ".pivot" / "stages" / "p" / "plan=.listing"
     listing_bytes = committed.read_bytes()
     committed.unlink()
@@ -510,9 +532,7 @@ def _without_plan_listing(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib
     return root, home
 
 
-def _with_one_key_twice(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
-    """`_MAPPED_PLAIN_PIPELINE` whose `p/plan` writes `a.txt` and `a.csv`, two files of one key,
-    run once: `p/plan` ran and is current, and the run failed `p/cut`."""
+def _one_key_twice(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
     root, home = helpers.git_project(tmp_path)
     (root / "pipeline.py").write_text(
         _MAPPED_PLAIN_PIPELINE.replace('"b.txt": "b"', '"a.csv": "b"')
@@ -522,16 +542,25 @@ def _with_one_key_twice(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.P
     return root, home
 
 
+def _with_one_key_twice(
+    projects: helpers.SharedProjects, tmp_path: pathlib.Path
+) -> tuple[pathlib.Path, pathlib.Path]:
+    """`_MAPPED_PLAIN_PIPELINE` whose `p/plan` writes `a.txt` and `a.csv`, two files of one key,
+    run once: `p/plan` ran and is current, and the run failed `p/cut`."""
+    return projects.git_project("one-key-twice", _one_key_twice, tmp_path)
+
+
 @pytest.mark.parametrize("project", [_without_plan_listing, _with_one_key_twice])
 def test_each_prediction_shows_a_mapped_stage_the_run_fails_for_any_refusal(
     tmp_path: pathlib.Path,
-    project: Callable[[pathlib.Path], tuple[pathlib.Path, pathlib.Path]],
+    projects: helpers.SharedProjects,
+    project: Callable[[helpers.SharedProjects, pathlib.Path], tuple[pathlib.Path, pathlib.Path]],
 ) -> None:
     """`p/plan` is current, and the run fails `p/cut` when it expands, for a refusal no
     incremental output gives: its listing is gone from the workspace and the cache, or two of
     its files have one key. Each prediction shows `p/cut` as one the run fails, with the run's
     reason and no instance, and `stage_decisions` names it `cannot_run`."""
-    root, home = project(tmp_path)
+    root, home = project(projects, tmp_path)
 
     predicted = {
         name: helpers.run_pivot(root, home, *args) for name, args in _REPRO_PREDICTIONS.items()
@@ -879,7 +908,7 @@ _GPU_PIPELINE = _PIPELINE.replace("@stage\ndef copy", '@stage(resources={"gpu": 
 
 
 def test_each_prediction_refuses_a_request_over_its_capacity_exactly_when_its_run_does(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects
 ) -> None:
     """`p/copy` requests 2 units of `gpu`, whose capacity is 1. `pivot repro`, the leave-out run
     and `pivot run p/copy` refuse before any stage starts with an error naming the stage and the
@@ -887,7 +916,7 @@ def test_each_prediction_refuses_a_request_over_its_capacity_exactly_when_its_ru
     `stage_decisions`, which take none of a run's refusals before any stage, name `p/copy`'s
     outcome: the one the run gives it with `--resources gpu=2`, which `repro` and `run` take,
     and with which no prediction refuses."""
-    root, home = _project(tmp_path)
+    root, home = _project(projects, tmp_path)
     (root / "pipeline.py").write_text(_GPU_PIPELINE)
     predictions = {
         **_REPRO_PREDICTIONS,
@@ -945,14 +974,14 @@ def test_each_prediction_refuses_a_request_over_its_capacity_exactly_when_its_ru
 
 
 def test_each_prediction_refuses_a_request_over_its_capacity_before_reading_params_yaml(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects
 ) -> None:
     """`p/plan`, whose files `p/cut` is mapped over, requests 2 units of `gpu`, whose capacity
     is 1, and params.yaml names no stage of the pipeline. Each run refuses the request before
     it loads params.yaml, naming the stage and the resource, and starts no stage; each
     prediction refuses with the error of the run it predicts, though deciding whether `p/plan`
     is current to expand `p/cut` reads params.yaml."""
-    root, home = _project(tmp_path, code=_MAPPED_PLAIN_PIPELINE)
+    root, home = _project(projects, tmp_path, code=_MAPPED_PLAIN_PIPELINE)
     (root / "pipeline.py").write_text(
         _MAPPED_PLAIN_PIPELINE.replace("@stage\ndef plan", '@stage(resources={"gpu": 2})\ndef plan')
     )
@@ -1045,7 +1074,7 @@ def _decided_once_run(
 @pytest.mark.parametrize("key", ["p/cut@a", "p/cut"], ids=["instance", "template"])
 @pytest.mark.parametrize("producer", ["current", "not-current"])
 def test_a_mapped_stage_value_its_class_rejects_is_each_instances_decision(
-    tmp_path: pathlib.Path, key: str, producer: str
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects, key: str, producer: str
 ) -> None:
     """params.yaml gives `key` (one instance, or the mapped stage, whose base key each instance
     reads) a value the params class rejects. No surface refuses the pipeline: with `p/plan`
@@ -1054,7 +1083,7 @@ def test_a_mapped_stage_value_its_class_rejects_is_each_instances_decision(
     `p/cut` `waits`, naming `p/plan` in its reason, and lists no instance, and the run
     (`--keep-going`) runs `p/plan`, then decides each instance as `stage_decisions` does once
     `p/plan` has run."""
-    root, home = _project(tmp_path, code=_MAPPED_PARAMS_PIPELINE)
+    root, home = _project(projects, tmp_path, code=_MAPPED_PARAMS_PIPELINE)
     (root / "params.yaml").write_text(f"{key}:\n  suffix: {{}}\n")
     if producer == "not-current":
         (root / "data" / "raw" / "in.txt").write_text("b")
@@ -1127,13 +1156,13 @@ def test_a_mapped_stage_value_its_class_rejects_is_each_instances_decision(
 
 
 def test_a_structural_error_on_an_instance_key_still_refuses_every_surface(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects
 ) -> None:
     """params.yaml gives one instance key a field its params class does not have: the run and
     the leave-out run refuse the whole pipeline with an error naming the key and the field, and
     start no stage; every prediction refuses it with the error of the run it predicts, and
     `pivot status` and `stage_decisions` with the run's."""
-    root, home = _project(tmp_path, code=_MAPPED_PARAMS_PIPELINE)
+    root, home = _project(projects, tmp_path, code=_MAPPED_PARAMS_PIPELINE)
     (root / "params.yaml").write_text("p/cut@a:\n  sufix: x\n")
     runs = {
         "repro": ("repro", "--json"),

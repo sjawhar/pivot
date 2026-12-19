@@ -1330,14 +1330,17 @@ class ForeseenStores(NamedTuple):
     every read given these stores reads the workspace through it too (``view_of``)."""
 
     @classmethod
-    def apart(cls, cache_dir: pathlib.Path | None) -> ForeseenStores:
-        """For a prediction's read of locks outside its walk (the start's checks and orphan
-        scans, ``pivot status``'s report of orphans): a model of the cache at ``cache_dir`` and a
-        view of its own, as before the run writes anything, which those reads read the workspace
-        through. The walk reads each such lock again before any read of those listings it
-        foresees (``decision_inputs.Step.read_lock``, ``orphans.orphan_removal``), and keeps them
-        in its own model. Also the stores of a walk that decided nothing (``status.no_walk``)."""
-        return cls(cache.Published(cache_dir), workspace.Foreseen.empty())
+    def apart(
+        cls, cache_dir: pathlib.Path | None, *, view: workspace.Foreseen | None = None
+    ) -> ForeseenStores:
+        """For a prediction's read of locks outside its walk (the start's checks, orphan scans,
+        ``pivot status``'s report of orphans and a waiting mapped stage's existing instances): a
+        model of the cache at ``cache_dir`` and a view of its own (``view``, or an empty one as
+        before the run writes anything), so nothing it stores or sweeps joins the walk's model or
+        view. The walk reads each such lock again before any read of those listings it foresees
+        (``decision_inputs.Step.read_lock``, ``orphans.orphan_removal``), and keeps them in its
+        own model. Also the stores of a walk that decided nothing (``status.no_walk``)."""
+        return cls(cache.Published(cache_dir), workspace.Foreseen.empty() if view is None else view)
 
 
 def view_of(foresee: ForeseenStores | None) -> state_dir_mod.View:

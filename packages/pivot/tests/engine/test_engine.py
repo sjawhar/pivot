@@ -42,6 +42,7 @@ from pivot import (
     project,
     run_history,
     skip,
+    stage_code,
     types,
 )
 from pivot.compose import Pipeline, directory, stage
@@ -2884,7 +2885,7 @@ def _helper_decision(
 
 
 # The code a stand-in settle says its stage's decision compared
-_HELPER_CODE = decision_inputs.StageCode(
+_HELPER_CODE = stage_code.StageCode(
     manifest={},
     effective={},
     sources_token="",

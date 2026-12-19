@@ -35,6 +35,7 @@ from pivot import (
     registry,
     run_history,
     skip,
+    stage_code,
 )
 from pivot import orphans as orphans_mod
 from pivot import state_dir as state_dir_mod
@@ -74,7 +75,6 @@ if TYPE_CHECKING:
 
     import networkx as nx
 
-    from pivot.executor import tracked_restore
     from pivot.registry import RegistryStageInfo
     from pivot.storage.track import PvtData
     from pivot.types import DecisionOutcome, RemoteHashes, StageResult
@@ -153,7 +153,7 @@ class WalkResult(NamedTuple):
     fails it with whatever outcome its explanation keeps: the walk takes it as not current
     (``current``)."""
     unprepared: set[str]
-    """Each stage of ``errors`` whose step failed preparing it (``decision_inputs.prepare``): its
+    """Each stage of ``errors`` whose step failed preparing it (``stage_code.prepare``): its
     fingerprint cannot be computed."""
     effects: dict[str, StageEffects]
     """Each stage's effects on what a later stage reads, as the walk models them
@@ -840,7 +840,7 @@ class _Walk:
     # stages resolve (``_keep``)
     producers: decision_inputs.Producers
     force: bool
-    tracked: decision_inputs.TrackedFiles
+    tracked: explain.TrackedFiles
     rows: _WalkRows | None  # where the steps read the remote's rows; None for no remote
     # What the walk's reads and foreseen writes read beside the disk (``settle.foresee_stage``)
     foresight: settle.Foresight
@@ -1031,7 +1031,9 @@ class _Walk:
                     project_root=self.project_root,
                     default_state_dir=self.default_state_dir,
                     cache_dir=files_dir,
-                    foresee=self.foresight.lock_stores(),
+                    foresee=lock.ForeseenStores.apart(
+                        files_dir, view=self.foresight.workspace.copy()
+                    ),
                 )
             return
         lock_data = self.result.restored_locks.get(producer, self.result.locks.get(producer))
@@ -1338,21 +1340,21 @@ class _Walk:
             if any(path_forms.overlapping(held, *forms) is not None for forms in read)
         ]
 
-    def _prepare(self, info: RegistryStageInfo) -> decision_inputs.Prepared:
+    def _prepare(self, info: RegistryStageInfo) -> stage_code.Prepared:
         """The stage ``info`` registers, prepared as the run prepares it, holding
-        ``fingerprinting`` (``decision_inputs.prepare_held``), each code file the run's start
-        restores taking the restore's digest (``decision_inputs.restored_code``)."""
-        return decision_inputs.prepare_held(
+        ``fingerprinting`` (``stage_code.prepare_held``), through the walk's view, which answers
+        each code file a restore of the run writes before the stage
+        (``state_dir.View.restored``)."""
+        return stage_code.prepare_held(
             self.fingerprinting,
             self.pipeline,
             info,
             overrides=self.overrides,
             project_root=self.project_root,
             view=self.foresight.workspace,
-            restored=decision_inputs.restored_code(self.tracked),
         )
 
-    def _prepare_kept(self, info: RegistryStageInfo) -> decision_inputs.Prepared:
+    def _prepare_kept(self, info: RegistryStageInfo) -> stage_code.Prepared:
         """``_prepare``, keeping a stage whose preparation fails as one
         (``WalkResult.unprepared``)."""
         try:
@@ -1393,14 +1395,14 @@ class _WalkInputs(NamedTuple):
     # ``start.Start.removes``; False for the stage-only walk, which expands nothing
     removes: bool
     tracked: Mapping[str, PvtData] | None
-    # The workspace as the run's start finds it once step 4 ran, through which each directory of
-    # ``tracked`` is read (``start.Start.tracked_view``)
-    tracked_view: state_dir_mod.View
-    # The missing tracked files the plan's restore brings back before any stage reads them, each
-    # directory those restores make writable and each entry they delete, which the walk's reads
-    # find as the run's do
-    # (``core.MissingTrackedFiles.restorable_tracked``)
-    restorable: tracked_restore.RestorableTracked | None
+    # The start's one foresight (``start.Start.foresight``), from which the walk's model of the
+    # cache and view of the workspace start, and through whose view each directory of
+    # ``tracked`` is read, as the start finds it; None where the start made none
+    foresight: lock.ForeseenStores | None
+    # What the restores of the missing tracked files leave before any stage reads them, which
+    # the walk's reads find as the run's do: the plan's, which its start's foresight holds
+    # already (``core.MissingTrackedFiles.effects``), or an untargeted checkout's
+    restorable: workspace_mod.Effects | None
     # The plan's refusal before any stage, which refuses every stage before it reads anything
     # (``start.Start.refusal``)
     refusal: exceptions.PivotError | OSError | None
@@ -1452,14 +1454,7 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
                 root, state_dir_mod.resolution_for(root)
             )
         restorable = inputs.restorable
-        restoring = None if restorable is None or not restorable.files else restorable
-        tracked_files = (
-            dict(inputs.tracked)
-            if inputs.tracked is not None
-            else None
-            if restoring is None
-            else dict(restoring.files)
-        )
+        tracked_files = None if inputs.tracked is None else dict(inputs.tracked)
         # A later walk of the command takes on an earlier walk's reads of the same remote, those
         # of the walk ``known`` settled or ``remote_reads``: its row, size and byte reads' answers,
         # and an unreachable finding, after which no other row of it is read
@@ -1503,9 +1498,15 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
         )
         read_listings: explain.ReadListings = {}
         state_dbs = decision_inputs.StateDBs()
-        view = workspace_mod.Foreseen.with_bits(() if restorable is None else restorable.writable)
-        if restorable is not None:
-            view.remove(restorable.removed)
+        if inputs.foresight is None:
+            view = workspace_mod.Foreseen.empty()
+            if restorable is not None:
+                view.apply(restorable)
+        else:
+            view = inputs.foresight.view.copy()
+            published.add_row(
+                inputs.foresight.published.objects, inputs.foresight.published.listings
+            )
         walk = _Walk(
             pipeline=pipeline,
             stages=dict(inputs.stages),
@@ -1523,12 +1524,11 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
             lock_producers=decision_inputs.Producers(store.cache_dir, read=read_listings),
             producers=decision_inputs.Producers(store.cache_dir, read=read_listings),
             force=force,
-            tracked=decision_inputs.TrackedFiles(
+            tracked=explain.TrackedFiles(
                 allow_missing=allow_missing,
                 files=tracked_files,
                 trie=None if tracked_files is None else _tracked_trie(tracked_files),
-                restored=None if restoring is None else explain.RestoredTracked.of(restoring, view),
-                start=inputs.tracked_view,
+                start=lock.view_of(inputs.foresight),
             ),
             rows=None
             if remote is None or remote_reads is None or store.cache_dir is None
@@ -1666,8 +1666,8 @@ def walk_plan(  # noqa: PLR0913 - the plan beside the run's options
                 no_commit=plan.no_commit,
                 removes=plan.removes,
                 tracked=plan.tracked,
-                tracked_view=plan.tracked_view,
-                restorable=plan.found.restorable_tracked,
+                foresight=plan.foresight,
+                restorable=plan.found.effects,
                 refusal=plan.refusal,
                 links_refused=plan.links_refused,
                 old_instances=plan.old_instances,
@@ -1700,7 +1700,7 @@ def walk_run_cache(  # noqa: PLR0913 - the walk's options
     force: bool,
     known: WalkResult | None,
     jobs: int = batch.DEFAULT_CONCURRENCY,
-    restorable: tracked_restore.RestorableTracked | None = None,
+    restorable: workspace_mod.Effects | None = None,
     writes: bool = True,
 ) -> WalkResult:
     """``walk_plan``'s walk of ``order``, stages only, for the commands that list or move stages
@@ -1708,9 +1708,9 @@ def walk_run_cache(  # noqa: PLR0913 - the walk's options
     ``params.yaml`` read here and the stages sharing one fingerprint pass. A stage whose
     fingerprint cannot be computed is ``cannot_run`` with that error, as the run fails it alone.
     ``known``, what an earlier walk of the same command settled (``WalkResult.settled``), keeps
-    those decisions. ``restorable`` holds the missing tracked files a restore brings back, which
-    count as present (``walk_plan``), the directories of them it links as the cache's whole
-    tree, and the directories those restores make writable, which the stages' restores start
+    those decisions. ``restorable`` is what the restores of the missing tracked files leave:
+    the entries they write, which count as present (``walk_plan``), each symlink with the real
+    path it names, and the directories they make writable, which the stages' restores start
     from. ``writes`` saves the file hashes the walk read.
     """
     _t = metrics.start()
@@ -1727,14 +1727,14 @@ def walk_run_cache(  # noqa: PLR0913 - the walk's options
                     # A value a stage's params class rejects, a mapped stage's or one instance's
                     # included, makes each stage that reads it cannot_run (``skip.decide``), not
                     # the whole walk an error
-                    overrides=parameters.load_params_yaml(pipeline, validate_values=False),
+                    overrides=parameters.load_params_yaml(
+                        pipeline, validate_values=False, foresee=None
+                    ),
                     checks=None,
                     no_commit=False,
                     removes=False,
                     tracked=None,
-                    # Its only tracked paths are those ``restorable`` brings back, each read from
-                    # the listing that restore read (``explain.RestoredTracked.listings``)
-                    tracked_view=workspace_mod.Foreseen.empty(),
+                    foresight=None,
                     restorable=restorable,
                     refusal=None,
                     links_refused=None,
@@ -1825,7 +1825,7 @@ def expand_current(  # noqa: PLR0913 - the expansion's options and the walk's re
     known: WalkResult | None = None,
     jobs: int = batch.DEFAULT_CONCURRENCY,
     pullable: bool = False,
-    restorable: tracked_restore.RestorableTracked | None = None,
+    restorable: workspace_mod.Effects | None = None,
     listing_errors: dict[ArtifactIdentity, OSError] | None = None,
     writes: bool = True,
 ) -> tuple[expansion.Expansion, WalkResult]:
@@ -1849,9 +1849,9 @@ def expand_current(  # noqa: PLR0913 - the expansion's options and the walk's re
     ``known``, what an earlier walk of the same command settled
     (``WalkResult.settled``), keeps those decisions: a pull that expands again once it fetched
     the listings the first expansion lacked reads none of those rows again and asks an
-    unreachable remote no more. ``restorable``, which only checkout passes, is the missing
-    tracked files its restore brings back and the directories those restores make writable
-    (``walk_run_cache``'s), and ``listing_errors`` is ``expansion.expand_current``'s;
+    unreachable remote no more. ``restorable``, which only checkout passes, is what the
+    restores of the missing tracked files its restore brings back leave (``walk_run_cache``'s),
+    and ``listing_errors`` is ``expansion.expand_current``'s;
     ``writes`` is ``walk_run_cache``'s.
     Returns the expansion and the walk."""
     pipeline.reset_expansions()

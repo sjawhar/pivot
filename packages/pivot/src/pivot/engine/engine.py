@@ -38,6 +38,7 @@ from pivot import (
     resources,
     run_history,
     skip,
+    stage_code,
     types,
 )
 from pivot import state_dir as state_dir_mod
@@ -1296,7 +1297,7 @@ class Engine:
     @property
     def fingerprinting(self) -> threading.Lock:
         """The lock held by each thread that fingerprints this engine's stages beside the event
-        loop: a run's settle (``decision_inputs.prepare_held``, whose wait ends when the run stops),
+        loop: a run's settle (``stage_code.prepare_held``, whose wait ends when the run stops),
         the watched startup snapshot (``_fingerprint_watched_stages``), and the RPC
         ``explain``'s walk and ``commit`` (``engine.stage_queries``, ``agent_rpc``) around each
         fingerprint alone, which can run at once with a run's settles.
@@ -3005,7 +3006,7 @@ class Engine:
                 state_dir = registry.get_stage_state_dir(stage_info, scope.state_dir)
                 request = settle.SettleRequest(
                     prepare=functools.partial(
-                        decision_inputs.prepare_held,
+                        stage_code.prepare_held,
                         self._fingerprinting,
                         pipeline,
                         stage_info,

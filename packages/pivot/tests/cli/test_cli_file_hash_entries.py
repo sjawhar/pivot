@@ -21,7 +21,7 @@ import lmdb
 import pytest
 import xxhash
 
-from pivot import cli, project, types
+from pivot import cli, config, project, types
 from pivot.executor import core as executor_core
 from pivot.storage import cache, listing, state
 from tests import helpers
@@ -648,7 +648,12 @@ def test_the_tracked_file_check_runs_with_its_state_database_on_a_read_only_file
     monkeypatch.setattr(project, "_project_root_cache", None)
     _helper_state_on_a_read_only_mount(monkeypatch, root)
 
-    executor_core.verify_tracked_files(root, writes=True, links_refused={})
+    executor_core.verify_tracked_files(
+        root,
+        writes=True,
+        links_refused={},
+        published=cache.Published(config.locate_cache_dir() / "files"),
+    )
 
 
 @pytest.mark.parametrize("command", ["checkout", "get"])

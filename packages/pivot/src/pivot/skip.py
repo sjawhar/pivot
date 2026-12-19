@@ -96,8 +96,12 @@ class DecisionStage:
         info: RegistryStageInfo,
         *,
         fingerprint: dict[str, str],
+        unsafe_fingerprint: bool,
         overrides: parameters.ParamsOverrides | None,
     ) -> DecisionStage:
+        """The stage ``info`` registers, decided on ``fingerprint`` and on whether unsafe
+        fingerprinting let a refusal of that fingerprint pass (``unsafe_fingerprint``): the
+        fingerprint the decision uses, which need not be the one ``info`` caches."""
         return cls(
             name=info["name"],
             fingerprint=fingerprint,
@@ -106,7 +110,7 @@ class DecisionStage:
             deps=info["deps"],
             outs=info["outs"],
             incremental=bool(info["incremental_inputs"]),
-            unsafe_fingerprint=info["unsafe_fingerprint"],
+            unsafe_fingerprint=unsafe_fingerprint,
             instance_of=info["instance_of"] if "instance_of" in info else None,
         )
 

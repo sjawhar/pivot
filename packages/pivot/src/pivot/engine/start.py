@@ -22,7 +22,7 @@ from pivot import (
 from pivot import state_dir as state_dir_mod
 from pivot.engine import graph as engine_graph
 from pivot.executor import core as executor_core
-from pivot.storage import lock, member_skip, naming, ownership, track
+from pivot.storage import cache, lock, member_skip, naming, ownership, track, workspace
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import OnError
@@ -94,13 +94,15 @@ class Start(NamedTuple):
     """Under a prediction's ``--allow-missing``, every ``.pvt``'s data, each a stage's own member
     of its output aside (``member_skip.own_member_skip``): a missing dependency takes its
     tracked file's hash. None otherwise."""
-    tracked_view: state_dir_mod.View
-    """The workspace as the run's steps after step 4 find it: a prediction's one foresight of the
-    start (``_Planning.foreseen``), which step 4's restores' write bits and removals join and no
-    later write of the run reaches; the disk for the run, and for a prediction whose steps made
-    no foresight, having recorded nothing (``lock.view_of``). The walk reads each tracked
-    directory of ``tracked`` through it (``decision_inputs.TrackedFiles.start``), as the start
-    finds it, not as the run's removals before a stage leave it."""
+    foresight: lock.ForeseenStores | None
+    """A prediction's one foresight of the start (``_Planning.foreseen``) as its steps leave it:
+    its model of the cache, which the listings the run's reads of locks store join (step 9's
+    among them), and its view of the workspace, which step 4's restores' entries, write bits and
+    removals join; None for the run, whose steps read the disk, and for a prediction whose steps
+    made none. The walk starts its own from it (``status._walk``), so it reads the cache and the
+    workspace as the run's start leaves them, and reads each tracked directory of ``tracked``
+    through its view (``explain.TrackedFiles.start``), as the start finds it, not as the run's
+    removals before a stage leave it."""
     refusal: exceptions.PivotError | OSError | None
     """A decision plan's refusal of the run's start before any stage: the state-directory
     check's (step 1), or the tracked files' restore's (step 4). The walk gives it every stage of
@@ -195,7 +197,7 @@ def plan(  # noqa: PLR0913 - the run's options
     5. A warning for each tracked file saved inside a stage output before ``track`` refused that
        (``ownership.saved_input_warnings``).
     6. The missing inputs (``engine.graph.get_runnable_stages``), on the workspace as step 4's
-       restores leave it (``MissingTrackedFiles.removed``): a run given targets stops on a
+       restores leave it (``MissingTrackedFiles.effects``): a run given targets stops on a
        missing tracked file a stage reads; a run in leave-out mode leaves out each stage with a
        missing input, with a ``Skipping:`` warning each, and every target whose stage it leaves
        out (``expansion.keep_targets``); any other run stops on the one missing input, or on
@@ -489,8 +491,11 @@ class _Planning:
         (``located``), so the run and each prediction read the same cache, and the workspace they
         read through: one for every step, which step 4's ``--checkout-missing`` restores' write
         bits and removals join (``_tracked_files``), as the run's steps after it find the disk
-        once those restores ran. None in the run, whose steps read the disk itself."""
-        if self.writes:
+        once those restores ran. None in the run, whose steps read the disk itself, and in a
+        decision plan that keeps a refusal (``refusal``), which gives every stage ``cannot_run``:
+        the steps after read the disk, and none locates the state directory or the cache, which
+        the refusal can be about."""
+        if self.writes or self.refusal is not None:
             return None
         if self.foresight is None:
             _, cache_dir = self.located()
@@ -542,7 +547,7 @@ class _Planning:
             no_commit=self.no_commit,
             removes=self.removes,
             tracked=self.tracked,
-            tracked_view=lock.view_of(self.foresight),
+            foresight=self.foresight,
             refusal=self.refusal,
             links_refused=self.links_refused,
         )
@@ -624,7 +629,7 @@ def _mapped_targets(planning: _Planning) -> None:
     problem = state_mod.database_refusal(state_dir) if planning.watching else None
     if problem is not None:
         raise StartInvalid(exceptions.describe_error(problem)) from problem
-    state_mod.open_state_database(state_dir, writes=planning.writes)
+    state_mod.open_state_database(state_dir, writes=planning.writes, checked=planning.watching)
     if planning.writes:
         config.get_cache_dir()
 
@@ -640,8 +645,7 @@ def _tracked_files(planning: _Planning) -> None:
     planning.found = executor_core.MissingTrackedFiles(
         missing=ownership.MissingTracked(paths=[], checkout_attempted=planning.checkout_missing),
         restorable={},
-        restored={},
-        listings={},
+        effects=workspace.Effects.none(),
     )
     # Without refusals only the walk of the restore, step 6 in leave-out mode and a mapped
     # stage's expansion where the run keeps going with a missing file
@@ -679,14 +683,16 @@ def _tracked_files(planning: _Planning) -> None:
                     outputs=planning.outputs if refuses else {},
                     warn=planning.warn,
                     links_refused=planning.tracked_links_refused(),
+                    published=cache.Published(cache_dir / "files")
+                    if foresee is None
+                    else foresee.published,
                 )
             except (exceptions.PivotError, OSError) as refusal:
                 if refuses:
                     raise
                 planning.refusal = refusal
         if foresee is not None:
-            foresee.view.add_bits(planning.found.writable)
-            foresee.view.remove(planning.found.removed)
+            foresee.view.apply(planning.found.effects)
 
     # The bipartite graph: a template is a node of it, reading its source directory, until the
     # run expands it
@@ -704,21 +710,25 @@ def _tracked_files(planning: _Planning) -> None:
 
 
 def _saved_input_warnings(planning: _Planning) -> None:
-    """Step 5 of ``plan``, with ``warn``."""
-    if not planning.warn:
+    """Step 5 of ``plan``, with ``warn``; in a decision plan without ``warn`` (where step 4's
+    tracked-file pass did not run), still reads each stage's lock whose output holds a ``*.pvt``
+    into the start's foresight, as step 4's ``own_member_skip`` reads it in the run."""
+    if planning.refusal is not None or (not planning.warn and not planning.checks_outputs):
         return
     state_dir, cache_dir = planning.located()
     # Warn once per run about a tracked file saved inside one of these outputs before track
     # refused that; the store fails the stage before it would remove the file
-    for warning in ownership.saved_input_warnings(
+    warnings = ownership.saved_input_warnings(
         planning.project_root,
         planning.all_stages,
         planning.store,
         state_dir,
         cache_dir / "files",
         planning.foreseen(),
-    ):
-        _logger.warning(warning)
+    )
+    if planning.warn:
+        for warning in warnings:
+            _logger.warning(warning)
 
 
 def _missing_inputs(planning: _Planning) -> None:
@@ -726,23 +736,21 @@ def _missing_inputs(planning: _Planning) -> None:
     mode, where the stages and targets the run leaves out for a missing input leave the plan
     too, with no warning."""
     found = planning.found
+    view = lock.view_of(planning.foreseen())
     runnable: dict[str, RegistryStageInfo] | None = planning.graph_stages
     dep_errors = list[exceptions.DependencyNotFoundError]()
     if (planning.refuses or planning.leave_out) and not planning.allow_missing:
         runnable, dep_errors, planning.left_out, _ = engine_graph.get_runnable_stages(
             planning.graph_stages,
             planning.store,
-            view=lock.view_of(planning.foreseen()),
+            view=view,
             all_pipelines=planning.all_pipelines,
             on_error=planning.on_error,
             missing_tracked=found.missing.paths,
-            restored_tracked=found.restored,
         )
     if planning.refuses:
         if planning.scoped and found.missing.paths:
-            read = engine_graph.read_tracked_files(
-                dep_errors, found.missing.paths, lock.view_of(planning.foreseen())
-            )
+            read = engine_graph.read_tracked_files(dep_errors, found.missing.paths, view)
             if read:
                 raise exceptions.TrackedFileMissingError(
                     read,
@@ -834,8 +842,14 @@ def _execution_order(planning: _Planning) -> None:
 
 
 def _incremental_outputs(planning: _Planning) -> None:
-    """Step 9 of ``plan``; without refusals, nothing."""
-    if not planning.refuses:
+    """Step 9 of ``plan``; without refusals, foresees only the inline-listing stores of the
+    incremental stages' locks, raising no refusal."""
+    if planning.refusal is not None or not planning.checks_outputs:
+        return
+    if not planning.refuses and not any(
+        lock.keeps_incremental_output(planning.all_stages[name]["outs"])
+        for name in planning.stage_order
+    ):
         return
     # The run checks before it removes any old instance: on the disk as its step 4 leaves it, a
     # prediction through the start's one foresight
@@ -846,7 +860,7 @@ def _incremental_outputs(planning: _Planning) -> None:
         force=planning.force,
         foresee=planning.foreseen(),
     )
-    if refusal is not None:
+    if planning.refuses and refusal is not None:
         raise refusal
 
 
@@ -893,7 +907,9 @@ def _params(planning: _Planning) -> None:
     if planning.refusal is not None:
         return
     try:
-        planning.overrides = parameters.load_params_yaml(planning.pipeline, validate_values=False)
+        planning.overrides = parameters.load_params_yaml(
+            planning.pipeline, validate_values=False, foresee=planning.foreseen()
+        )
     except _PARAMS_ERRORS as exc:
         if not planning.watching:
             raise
@@ -922,7 +938,7 @@ def snapshot_error(
 def params_error(pipeline: PipelineLike) -> exceptions.PivotError | None:
     """The error ``params.yaml`` refuses with before any stage, or None (``_PARAMS_ERRORS``)."""
     try:
-        parameters.load_params_yaml(pipeline, validate_values=False)
+        parameters.load_params_yaml(pipeline, validate_values=False, foresee=None)
     except _PARAMS_ERRORS as error:
         return error
     return None

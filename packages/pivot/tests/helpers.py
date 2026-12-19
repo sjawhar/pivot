@@ -4,7 +4,8 @@ trees, a directory or a cache register as a read-only mount, a directory another
 ``os.access`` that answers at one path as a setuid program's, a committed producer and consumer
 whose producer's restore then fails, the explanations' text, its summary, its Status labels'
 outcomes and `pivot status`'s Pipeline Status section read by field,
-a moto bucket that is a project's remote, git projects that the installed `pivot` runs in, the
+a moto bucket that is a project's remote, git projects that the installed `pivot` runs in,
+projects built once a session and copied for each test, the
 output of `pivot repro --jsonl` and its restore warnings, the dry run and the run of `pivot repro
 --all --keep-going`, the CLI's logging set up in this process and put back, sockets, a call that
 must not wait on a FIFO or a lock, an entry of each kind where a path belongs, a cache object
@@ -26,6 +27,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import fcntl
 import functools
 import gc
 import importlib.abc
@@ -44,6 +46,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import textwrap
 import threading
 import time
@@ -59,13 +62,13 @@ from pivot import (
     cli,
     compose,
     config,
-    decision_inputs,
     discovery,
     exceptions,
     loaders,
     project,
     registry,
     skip,
+    stage_code,
     stage_def,
     types,
 )
@@ -74,7 +77,7 @@ from pivot.executor import settle, worker
 from pivot.storage import cache, listing, lock, naming, state, store, track
 from pivot.storage import mounts as mounts_module
 from pivot.storage import workspace as workspace_mod
-from tests import shell_isolation
+from tests import conftest, shell_isolation
 
 if TYPE_CHECKING:
     import multiprocessing as mp
@@ -421,6 +424,21 @@ def edited_producer(runner: click.testing.CliRunner, root: pathlib.Path) -> None
     which runs nothing) over the outputs their run writes, then p/make's output edited by hand:
     p/make's lock matches, so a run restores that output from the cache, and p/use's lock
     matches p/make's lock."""
+    _made_and_used(root)
+    committed = runner.invoke(cli.cli, ["commit"])
+    assert committed.exit_code == 0, committed.output
+    _make_edited(root)
+
+
+def edited_producer_installed(root: pathlib.Path, home: pathlib.Path) -> None:
+    """``edited_producer``'s project, committed by the installed `pivot` (``run_pivot``) with
+    ``home``."""
+    _made_and_used(root)
+    ok(run_pivot(root, home, "commit"))
+    _make_edited(root)
+
+
+def _made_and_used(root: pathlib.Path) -> None:
     (root / "pipeline.py").write_text(MAKE_USE_PIPELINE)
     for relative, text in (
         ("data/raw/in.txt", "text"),
@@ -429,8 +447,9 @@ def edited_producer(runner: click.testing.CliRunner, root: pathlib.Path) -> None
     ):
         (root / relative).parent.mkdir(parents=True, exist_ok=True)
         (root / relative).write_text(text)
-    committed = runner.invoke(cli.cli, ["commit"])
-    assert committed.exit_code == 0, committed.output
+
+
+def _make_edited(root: pathlib.Path) -> None:
     made = root / "data" / "p" / "make.txt"
     made.unlink()  # the committed output can be a read-only link of its cache object
     made.write_text("HAND EDITED")
@@ -744,6 +763,140 @@ def git_project_with_config(
         paths[scope].parent.mkdir(parents=True, exist_ok=True)
         paths[scope].write_bytes(raw_config)
     return root, home, paths
+
+
+def copy_tree(source: pathlib.Path, target: pathlib.Path) -> None:
+    """Copy ``source`` to ``target`` as the same tree: modes and times kept, each set of hard
+    links inside it linked again inside ``target`` (a checked-out output shares its cache object's
+    inode), and each symlink copied as a link, pointing into ``target`` where it pointed into
+    ``source``. Each file of ``target`` is a new inode, never a link to one of ``source``, so a
+    write in place to the copy leaves ``source`` as it was. ``target`` may be an empty directory."""
+    linked = dict[tuple[int, int], pathlib.Path]()
+    directories = list[tuple[pathlib.Path, pathlib.Path]]()
+    for top, names, files in os.walk(source):
+        here = pathlib.Path(top)
+        there = target / here.relative_to(source)
+        there.mkdir(exist_ok=here == source)
+        directories.append((here, there))
+        for name in [*names, *files]:
+            entry = here / name
+            info = entry.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                pointed = pathlib.Path(os.readlink(entry))
+                if pointed.is_absolute() and pointed.is_relative_to(source):
+                    pointed = target / pointed.relative_to(source)
+                (there / name).symlink_to(pointed)
+            elif stat.S_ISREG(info.st_mode):
+                identity = (info.st_dev, info.st_ino)
+                if identity in linked:
+                    (there / name).hardlink_to(linked[identity])
+                else:
+                    shutil.copy2(entry, there / name)
+                    linked[identity] = there / name
+            else:
+                assert stat.S_ISDIR(info.st_mode), f"{entry} is no file, directory or symlink"
+        # A symlink to a directory is copied as a link above, not walked
+        names[:] = [name for name in names if not (here / name).is_symlink()]
+    for here, there in reversed(directories):
+        shutil.copystat(here, there)
+
+
+def shared_directory(tmp_path_factory: pytest.TempPathFactory, name: str) -> pathlib.Path:
+    """The directory ``name`` that every xdist worker of this session shares: in the session's
+    base temporary directory, which holds each worker's, else in this process's."""
+    base = tmp_path_factory.getbasetemp()
+    shared = (base.parent if "PYTEST_XDIST_WORKER" in os.environ else base) / name
+    shared.mkdir(exist_ok=True)
+    return shared
+
+
+def built_once(
+    root: pathlib.Path, build: Callable[[pathlib.Path], Mapping[str, Any]]
+) -> dict[str, Any]:
+    """What ``build`` recorded of the directory ``root`` it built. The first call of any xdist
+    worker builds it while holding ``root``'s lock; each other call waits on the lock, then
+    reads the record (``root``.json). A failed build is discarded before another can start."""
+    record = root.with_name(f"{root.name}.json")
+    pending = root.with_name(f"{root.name}.json.tmp")
+    with root.with_name(f"{root.name}.lock").open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        if not record.exists():
+            _discard_build(root)
+            try:
+                pending.write_text(json.dumps(build(root)))
+                pending.replace(record)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    _discard_build(root)
+                with contextlib.suppress(OSError):
+                    pending.unlink(missing_ok=True)
+                raise
+        return json.loads(record.read_text())
+
+
+def _discard_build(root: pathlib.Path) -> None:
+    with contextlib.suppress(FileNotFoundError):
+        conftest.restore_owner_access(root)
+        shutil.rmtree(root)
+
+
+def _filled(root: pathlib.Path, build: Callable[[pathlib.Path], object]) -> dict[str, Any]:
+    root.mkdir()
+    build(root)
+    return {}
+
+
+def _isolated_built(
+    root: pathlib.Path, build: Callable[[pathlib.Path, pathlib.Path], object]
+) -> None:
+    with tempfile.TemporaryDirectory(
+        prefix=f"{root.name}-home-", dir=root.parent, ignore_cleanup_errors=True
+    ) as directory:
+        for name in (".pivot", ".git"):
+            (root / name).mkdir()
+        build(root, pathlib.Path(directory))
+
+
+class SharedProjects:
+    """The projects tests start from: each built once by its build, the first time a test asks
+    for it, for every xdist worker of the session (``built_once``), and copied for each test
+    (``copy_tree``), so a test writes its copy alone."""
+
+    _base: pathlib.Path
+
+    def __init__(self, tmp_path_factory: pytest.TempPathFactory, name: str) -> None:
+        self._base = shared_directory(tmp_path_factory, name)
+
+    def copy(
+        self, key: str, build: Callable[[pathlib.Path], object], directory: pathlib.Path
+    ) -> None:
+        """Copy into the empty ``directory`` what ``build`` made in the directory it was given,
+        built once under ``key``."""
+        source = self._base / key
+        built_once(source, functools.partial(_filled, build=build))
+        copy_tree(source, directory)
+
+    def git_project(
+        self, key: str, build: Callable[[pathlib.Path], object], tmp_path: pathlib.Path
+    ) -> tuple[pathlib.Path, pathlib.Path]:
+        """``copy`` of a project that ``build`` makes as ``git_project`` lays it out, into
+        ``tmp_path``: its root and home."""
+        self.copy(key, build, tmp_path)
+        return tmp_path / "project", tmp_path / "home"
+
+    def isolated_project(
+        self,
+        key: str,
+        build: Callable[[pathlib.Path, pathlib.Path], object],
+        root: pathlib.Path,
+    ) -> None:
+        """``copy`` into ``root``, the empty project ``conftest.isolated_pivot_dir`` made, of the
+        project ``build`` makes at the root it is given, laid out as that project (an empty
+        `.pivot` and `.git`), with the home it is given for its `pivot` commands (``run_pivot``),
+        which is no part of the copy."""
+        for name in (".pivot", ".git"):
+            (root / name).rmdir()
+        self.copy(key, functools.partial(_isolated_built, build=build), root)
 
 
 def dry_run_keep_going(
@@ -2022,11 +2175,11 @@ def upper(data: str) -> str:
     return data.upper()
 
 
-def _helper_prepared(info: worker.WorkerStageInfo, stage_name: str) -> decision_inputs.Prepared:
+def _helper_prepared(info: worker.WorkerStageInfo, stage_name: str) -> stage_code.Prepared:
     """The stage ``info`` sends a worker, as the run's settle builds it from the registry entry
-    (``decision_inputs.prepare``): ``info``'s code, with the marks of modules edited or unreadable
+    (``stage_code.prepare``): ``info``'s code, with the marks of modules edited or unreadable
     since they loaded."""
-    code = decision_inputs.StageCode(
+    code = stage_code.StageCode(
         manifest=info["fingerprint"],
         effective=worker.effective_source_fingerprint(info, info["fingerprint"]),
         sources_token=info["loaded_sources_token"],
@@ -2046,7 +2199,7 @@ def _helper_prepared(info: worker.WorkerStageInfo, stage_name: str) -> decision_
         unsafe_fingerprint=info["unsafe_fingerprint"],
         instance_of=info["instance_of"] if "instance_of" in info else None,
     )
-    return decision_inputs.Prepared(stage, code)
+    return stage_code.Prepared(stage, code)
 
 
 def settle_request(

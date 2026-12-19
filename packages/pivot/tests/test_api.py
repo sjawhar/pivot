@@ -1113,15 +1113,50 @@ def _helper_decision_read(raw: str) -> str:
     return raw.upper()
 
 
-def _decision_project(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
-    root, home = helpers.git_project(tmp_path)
+_SEEDED_RUN = "seeded-run.jsonl"
+"""The stdout of the run that seeds ``_seeded_decision_project``, kept beside the project."""
+
+
+@pytest.fixture(scope="module")
+def projects(tmp_path_factory: pytest.TempPathFactory) -> helpers.SharedProjects:
+    return helpers.SharedProjects(tmp_path_factory, "api-decision-projects")
+
+
+def _build_decision_project(directory: pathlib.Path) -> None:
+    root, _ = helpers.git_project(directory)
     helpers.create_pipeline_py(
         [_helper_decision_value, _helper_decision_read],
         path=root,
         names={"_helper_decision_value": "value", "_helper_decision_read": "read"},
         args={"read": {"raw": "value_out"}},
     )
-    return root, home
+
+
+def _build_seeded_decision_project(directory: pathlib.Path) -> None:
+    """``_build_decision_project``, then `pivot repro --jsonl` once, its stdout kept beside the
+    project (``_SEEDED_RUN``)."""
+    _build_decision_project(directory)
+    seeded = helpers.run_pivot(directory / "project", directory / "home", "repro", "--jsonl")
+    helpers.ok(seeded)
+    (directory / _SEEDED_RUN).write_text(seeded.stdout)
+
+
+def _decision_project(
+    projects: helpers.SharedProjects, tmp_path: pathlib.Path
+) -> tuple[pathlib.Path, pathlib.Path]:
+    """A git project of test/value and test/read, which reads test/value's output, as
+    ``helpers.git_project`` lays it out in ``tmp_path``: its root and home. Built once a
+    session (``helpers.SharedProjects``)."""
+    return projects.git_project("decision", _build_decision_project, tmp_path)
+
+
+def _seeded_decision_project(
+    projects: helpers.SharedProjects, tmp_path: pathlib.Path
+) -> tuple[pathlib.Path, pathlib.Path, dict[str, str]]:
+    """``_decision_project`` after one `pivot repro`, built once a session, and the run key of
+    each stage that run reported."""
+    root, home = projects.git_project("decision-seeded", _build_seeded_decision_project, tmp_path)
+    return root, home, helpers.run_keys((tmp_path / _SEEDED_RUN).read_text())
 
 
 def _decisions(
@@ -1166,10 +1201,9 @@ def _damage(path: pathlib.Path, damage: str) -> None:
 
 @pytest.mark.parametrize("damage", ["removed", "unreadable", "fifo"])
 def test_a_pipeline_held_across_a_removed_or_unreadable_source_is_refused(
-    tmp_path: pathlib.Path, damage: str
+    projects: helpers.SharedProjects, tmp_path: pathlib.Path, damage: str
 ) -> None:
-    root, home = _decision_project(tmp_path)
-    helpers.ok(helpers.run_pivot(root, home, "repro"))
+    root, _, _ = _seeded_decision_project(projects, tmp_path)
     with api.project_scope(root):
         pipeline = _load_decision_pipeline(root)
         assert [row["outcome"] for row in _decisions(pipeline)] == ["skip", "skip"]
@@ -1184,9 +1218,9 @@ def test_a_pipeline_held_across_a_removed_or_unreadable_source_is_refused(
 
 
 def test_a_source_edited_between_load_and_the_first_call_is_refused(
-    tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects, tmp_path: pathlib.Path
 ) -> None:
-    root, _home = _decision_project(tmp_path)
+    root, _home = _decision_project(projects, tmp_path)
     with api.project_scope(root):
         pipeline = _load_decision_pipeline(root)
         changed = root / "pipeline.py"
@@ -1643,10 +1677,10 @@ def test_a_module_imported_before_discovery_and_edited_after_a_decision_is_refus
     _assert_status_reports_code_changed(root, home, env)
 
 
-def test_stage_decisions_names_a_current_stage_skip(tmp_path: pathlib.Path) -> None:
-    root, home = _decision_project(tmp_path)
-    seeded = helpers.run_pivot(root, home, "repro", "--jsonl")
-    helpers.ok(seeded)
+def test_stage_decisions_names_a_current_stage_skip(
+    projects: helpers.SharedProjects, tmp_path: pathlib.Path
+) -> None:
+    root, _, run_keys = _seeded_decision_project(projects, tmp_path)
     with api.project_scope(root):
         (row,) = _decisions(_load_decision_pipeline(root), ["test/value"])
     assert row == {
@@ -1654,15 +1688,15 @@ def test_stage_decisions_names_a_current_stage_skip(tmp_path: pathlib.Path) -> N
         "outcome": "skip",
         "source": "local",
         "reason": "unchanged",
-        "run_key": helpers.run_keys(seeded.stdout)["test/value"],
+        "run_key": run_keys["test/value"],
         "waits_on": [],
     }
 
 
-def test_stage_decisions_names_a_hand_edited_output_restore(tmp_path: pathlib.Path) -> None:
-    root, home = _decision_project(tmp_path)
-    seeded = helpers.run_pivot(root, home, "repro", "--jsonl")
-    helpers.ok(seeded)
+def test_stage_decisions_names_a_hand_edited_output_restore(
+    projects: helpers.SharedProjects, tmp_path: pathlib.Path
+) -> None:
+    root, _, run_keys = _seeded_decision_project(projects, tmp_path)
     output = root / "data/test/value.txt"
     output.unlink()
     output.write_text("hand edited")
@@ -1673,14 +1707,16 @@ def test_stage_decisions_names_a_hand_edited_output_restore(tmp_path: pathlib.Pa
         "outcome": "restore",
         "source": "local",
         "reason": "restore outputs from cache",
-        "run_key": helpers.run_keys(seeded.stdout)["test/value"],
+        "run_key": run_keys["test/value"],
         "waits_on": [],
     }
     assert output.read_text() == "hand edited", "a prediction must not restore the output"
 
 
-def test_stage_decisions_names_a_row_hit_run_cache(tmp_path: pathlib.Path) -> None:
-    root, home = _decision_project(tmp_path)
+def test_stage_decisions_names_a_row_hit_run_cache(
+    projects: helpers.SharedProjects, tmp_path: pathlib.Path
+) -> None:
+    root, home = _decision_project(projects, tmp_path)
     raw = root / "data/raw/input.txt"
     raw.parent.mkdir(parents=True)
     raw.write_text("a")
@@ -1708,9 +1744,10 @@ def test_stage_decisions_names_a_row_hit_run_cache(tmp_path: pathlib.Path) -> No
     }
 
 
-def test_stage_decisions_names_a_changed_stage_run(tmp_path: pathlib.Path) -> None:
-    root, home = _decision_project(tmp_path)
-    helpers.ok(helpers.run_pivot(root, home, "repro"))
+def test_stage_decisions_names_a_changed_stage_run(
+    projects: helpers.SharedProjects, tmp_path: pathlib.Path
+) -> None:
+    root, home, _ = _seeded_decision_project(projects, tmp_path)
     path = root / "pipeline.py"
     path.write_text(path.read_text().replace('return "old"', 'return "new body"'))
     with api.project_scope(root):
@@ -1727,8 +1764,10 @@ def test_stage_decisions_names_a_changed_stage_run(tmp_path: pathlib.Path) -> No
     assert row["run_key"] == helpers.run_keys(ran.stdout)["test/value"]
 
 
-def test_stage_decisions_names_a_missing_dependency_cannot_run(tmp_path: pathlib.Path) -> None:
-    root, _home = _decision_project(tmp_path)
+def test_stage_decisions_names_a_missing_dependency_cannot_run(
+    projects: helpers.SharedProjects, tmp_path: pathlib.Path
+) -> None:
+    root, _home = _decision_project(projects, tmp_path)
     helpers.create_pipeline_py(
         [_helper_decision_read],
         path=root,
@@ -1747,8 +1786,10 @@ def test_stage_decisions_names_a_missing_dependency_cannot_run(tmp_path: pathlib
     }
 
 
-def test_stage_decisions_names_a_stage_below_a_change_waits(tmp_path: pathlib.Path) -> None:
-    root, _home = _decision_project(tmp_path)
+def test_stage_decisions_names_a_stage_below_a_change_waits(
+    projects: helpers.SharedProjects, tmp_path: pathlib.Path
+) -> None:
+    root, _home = _decision_project(projects, tmp_path)
     with api.project_scope(root):
         rows = _decisions(_load_decision_pipeline(root))
     assert [(row["stage"], row["outcome"], row["waits_on"]) for row in rows] == [
@@ -1834,8 +1875,10 @@ def test_stage_decisions_single_stage_expands_a_mapped_stage_whose_producer_alon
     ], committed
 
 
-def test_stage_decisions_refuses_the_remote_with_single_stage(tmp_path: pathlib.Path) -> None:
-    root, _home = _decision_project(tmp_path)
+def test_stage_decisions_refuses_the_remote_with_single_stage(
+    projects: helpers.SharedProjects, tmp_path: pathlib.Path
+) -> None:
+    root, _home = _decision_project(projects, tmp_path)
     with api.project_scope(root), pytest.raises(ValueError) as refused:
         _decisions(_load_decision_pipeline(root), single_stage=True, remote_run_cache=True)
     message = str(refused.value)
@@ -1843,8 +1886,10 @@ def test_stage_decisions_refuses_the_remote_with_single_stage(tmp_path: pathlib.
     assert "single_stage" in message, message
 
 
-def test_stage_decisions_refuses_a_moved_state_dir(tmp_path: pathlib.Path) -> None:
-    root, _home = _decision_project(tmp_path)
+def test_stage_decisions_refuses_a_moved_state_dir(
+    projects: helpers.SharedProjects, tmp_path: pathlib.Path
+) -> None:
+    root, _home = _decision_project(projects, tmp_path)
     with api.project_scope(root):
         pipeline = _load_decision_pipeline(root)
     (root / ".pivot/config.yaml").write_text("core:\n  state_dir: moved\n")

@@ -590,11 +590,11 @@ async def restore_groups(
 
     ``in_order`` runs the groups one after another, else all at once. An untargeted checkout's
     tracked group runs first where its restores are foreseen to set a write bit
-    (``executor.tracked_restore.RestorableTracked.writable``): a stage output's restore may then
-    write in that directory, as the run after a checkout finds it and as the checkout's expansion
-    of the mapped stages foresees it. Where they set none, no stage output's restore needs them,
-    so the stage outputs neither wait for the slowest tracked restore nor stay unstarted when a
-    tracked restore raises."""
+    (``cli.helpers.restorable_tracked_files``' ``writable``): a stage output's
+    restore may then write in that directory, as the run after a checkout finds it and as the
+    checkout's expansion of the mapped stages foresees it. Where they set none, no stage output's
+    restore needs them, so the stage outputs neither wait for the slowest tracked restore nor stay
+    unstarted when a tracked restore raises."""
     combined_total = sum(len(group.files) for group in groups)
     shared_completed = 0
 

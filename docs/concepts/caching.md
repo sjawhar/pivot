@@ -473,6 +473,16 @@ a state the run meets in a step of its own included), and by the effects of work
 the DAG orders earlier, the run's own fixed actions included, such as the
 removal of the instances no plan holds.
 
+One foresight follows the prediction from its start into its stage walk. Its workspace view
+records restored entries, removals and write bits in the run's order. A restored entry keeps its
+hash, a directory's listing, and each symlink the restore writes with its target, so a path
+through it resolves as the run's reads do; a directory a restore creates on the way to its entry
+reads as holding that entry. A later removal deletes an earlier restore; a later restore can put
+the path back. Dependencies, outputs, code files, `params.yaml`, `.pivotignore` and lock files
+read that view rather than the disk before those writes. The cache model also retains listings
+an older lock stores at the start, for object presence and bytes as well as listings, so later
+decisions can use them without a prediction writing them to disk.
+
 The run removes the instances no plan holds: before any stage, those a stage
 keeps from when it was mapped, and as each mapped stage expands, those whose key
 left its producer's listing. Every prediction takes the same removals with their
@@ -537,6 +547,12 @@ case of either class is in that class:
      what reads cannot tell in a removal: a filesystem that cannot rename a
      directory aside, a mount point, a refusal of a security module or a file
      attribute, a backup that cannot go back.
+   - A `flock()` refusal is read from a regular file on the lock's destination
+     filesystem, through the prediction's workspace view. Where that filesystem
+     has no regular file the probe can safely open, only the run's create and
+     lock can reveal a refusal. The probe creates nothing and does not substitute
+     a directory lock, which can have different semantics on NFS or FUSE. No
+     observed refusal in that case is not a claim that file locking is supported.
    - A prediction does not check a remote non-listing object's bytes against its
      hash, but for an object it reads whole (a `*.pvt` a symlink names, a
      directory listing an earlier row's read brought), whose digest the read

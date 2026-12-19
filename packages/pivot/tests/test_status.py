@@ -32,7 +32,6 @@ if TYPE_CHECKING:
     import click.testing
     from pytest_mock import MockerFixture
 
-    from pivot.executor.tracked_restore import RestorableTracked
     from pivot.registry import PipelineLike as Pipeline
     from pivot.types import PipelineStatusInfo, StageExplanation
 
@@ -876,10 +875,10 @@ def _helper_entries(root: pathlib.Path) -> dict[str, str]:
 
 
 def _helper_decisions(
-    pipeline: Pipeline, restorable: RestorableTracked | None = None
+    pipeline: Pipeline, restorable: workspace.Effects | None = None
 ) -> dict[str, tuple[str | None, str | None]]:
-    """Each stage's outcome and run key, explained with the missing tracked files of
-    ``restorable`` counted as restored (``status.walk_run_cache``)."""
+    """Each stage's outcome and run key, explained with the tracked restores of ``restorable``
+    applied first (``status.walk_run_cache``)."""
     all_stages = pipeline.snapshot()
     stage_dag = engine_graph.get_stage_dag(engine_graph.build_graph(all_stages))
     walked = status.walk_run_cache(
@@ -945,6 +944,7 @@ def test_dry_run_keep_going_explains_each_read_of_a_restorable_path_as_after_the
         tolerate_missing=True,
         outputs={},
         links_refused=helpers.links_refused(mock_discovery.root),
+        published=cache.Published(config.locate_cache_dir() / "files"),
     )
     assert found.missing.paths == []
     assert list(found.restorable) == [
@@ -973,20 +973,21 @@ def test_dry_run_keep_going_explains_each_read_of_a_restorable_path_as_after_the
         name="pair",
         deps={"first": "data/raw/dir", "second": "data/raw/images/sub"},
     )
+    restored_view = workspace.Foreseen.empty()
+    restored_view.apply(found.effects)
     runnable = engine_graph.get_runnable_stages(
         mock_discovery.snapshot(),
         status._make_workspace_store(mock_discovery),
-        view=workspace.DISK,
+        view=restored_view,
         all_pipelines=True,
         on_error=OnError.KEEP_GOING,
         missing_tracked=found.missing.paths,
-        restored_tracked=found.restored,
     )
     assert runnable.errors == []
     on_disk = _helper_decisions(mock_discovery)
     before = _helper_entries(mock_discovery.root)
 
-    predicted = _helper_decisions(mock_discovery, found.restorable_tracked)
+    predicted = _helper_decisions(mock_discovery, found.effects)
 
     assert _helper_entries(mock_discovery.root) == before
     assert [path for path in found.restorable if os.path.lexists(path)] == []
@@ -995,6 +996,7 @@ def test_dry_run_keep_going_explains_each_read_of_a_restorable_path_as_after_the
         writes=True,
         checkout_missing=True,
         links_refused=helpers.links_refused(mock_discovery.root),
+        published=cache.Published(config.locate_cache_dir() / "files"),
     )
     assert [path for path in found.restorable if not os.path.lexists(path)] == []
     restored = _helper_decisions(mock_discovery)

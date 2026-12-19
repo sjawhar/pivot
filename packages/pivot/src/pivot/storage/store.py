@@ -7,14 +7,13 @@ import pathlib
 from typing import TYPE_CHECKING, NamedTuple, TypedDict
 
 from pivot import config, ignore, loaders, types
+from pivot import state_dir as state_dir_mod
 from pivot.storage import cache, listing, ownership, workspace
 from pivot.storage import state as state_mod
 
 if TYPE_CHECKING:
     import threading
     from collections.abc import Callable, Iterable, Mapping
-
-    from pivot import state_dir as state_dir_mod
 
 
 def _either(
@@ -50,6 +49,8 @@ class _RestoreTarget(NamedTuple):
     path: pathlib.Path
     target: ownership.ForcedRestore
     members: listing.DirListing | None
+    entry: workspace.Restored | None
+    """The entry a prediction's restore writes (``cache.restore_problem``); None for the run."""
 
 
 class WorkspaceStore:
@@ -112,15 +113,24 @@ class WorkspaceStore:
         """
         return self._ignore_filter.member_filter(os.path.normpath(self._input_binding(identity)))
 
-    def _input_member_filter(self, ref: types.ArtifactRef) -> ignore.MemberFilter | None:
-        """The ``.pivotignore`` rule for the files of directory dependency ``ref``.
+    def _input_member_filter(
+        self,
+        ref: types.ArtifactRef,
+        view: state_dir_mod.View,
+        published: cache.Published | None,
+    ) -> ignore.MemberFilter | None:
+        """The ``.pivotignore`` rule for the files of directory dependency ``ref``, with
+        ``.pivotignore`` read as the run reads it at the decision, through ``view`` and the cache
+        as ``published`` leaves it (``ignore.IgnoreFilter.member_filter_through``).
 
         Only a pipeline input has one. A stage output has none: its dependency hash is the
         hash its producer records, which is cached and restored whole.
         """
         if ref.tag is not types.ArtifactTag.INPUT:
             return None
-        return self.input_member_filter(ref.identity)
+        return self._ignore_filter.member_filter_through(
+            os.path.normpath(self._input_binding(ref.identity)), view, published
+        )
 
     def _resolve_output_path(self, ref: types.ArtifactRef) -> pathlib.Path:
         # A stage asks for each output's path several times (its write, each ownership check,
@@ -459,7 +469,7 @@ class WorkspaceStore:
         checked = self._restore_target(ref, output_hash, members, claims, None, published)
         if checked is None:
             return False
-        output_path, target, members = checked
+        output_path, target, members, _ = checked
         assert self._cache_dir is not None, "a restore target has a cache"
         if claims is not None:
             ownership.record_restored(
@@ -495,8 +505,12 @@ class WorkspaceStore:
         ``cache.restore_from_cache`` (``cache.restore_preflight_problem``), then, with the
         prediction's ``foreseen``, what that call meets that a read tells
         (``cache.restore_problem``). Every check reads the workspace through ``foreseen``'s view
-        (``cache.ForeseenRestores.workspace``), as the run's writes before it leave it."""
-        self._restore_target(ref, output_hash, members, claims, foreseen, published)
+        (``cache.ForeseenRestores.workspace``), as the run's writes before it leave it; where they
+        pass, that view records the entry the restore writes (``workspace.Foreseen.restore``),
+        with each symlink its checkout makes, which the run's reads after it find."""
+        restored = self._restore_target(ref, output_hash, members, claims, foreseen, published)
+        if restored is not None and restored.entry is not None and foreseen is not None:
+            foreseen.workspace.restore(restored.path, restored.entry)
 
     def _restore_target(
         self,
@@ -549,20 +563,26 @@ class WorkspaceStore:
             checkout_modes=self._checkout_modes,
             stale_cleanup=stale_cleanup,
         )
+        entry: workspace.Restored | None = None
         if problem is None and foreseen is not None:
-            problem = cache.restore_problem(
+            found = cache.restore_problem(
                 output_path,
                 output_hash,
                 self._cache_dir,
                 foreseen,
+                published=published,
                 members=members,
                 checkout_modes=self._checkout_modes,
                 before_swap=functools.partial(ownership.refuse_swap, self._project_root, target),
                 stale_cleanup=stale_cleanup,
             )
+            if isinstance(found, workspace.Restored):
+                entry = found
+            else:
+                problem = found
         if problem is not None:
             raise problem
-        return _RestoreTarget(output_path, target, members)
+        return _RestoreTarget(output_path, target, members, entry)
 
     def hash_artifact(
         self,
@@ -578,17 +598,19 @@ class WorkspaceStore:
         (``published``, a decision's, ``cache.hash_directory``); a caller outside a decision (the
         worker after a run, a commit) passes none, which answers as an empty one (the run's) does.
 
-        A directory input leaves out the files ``.pivotignore`` names (``_input_member_filter``),
-        and a directory leaves out unread each entry ``view`` skips (``state_dir.View.skipped``:
-        a prediction's, the entries the run removes before the decision; the disk,
-        ``workspace.DISK``, skips none).
+        A directory input leaves out the files ``.pivotignore`` names, read through ``view``
+        (``_input_member_filter``), and a directory leaves out unread each entry ``view`` skips
+        (``state_dir.View.skipped``: a prediction's, the entries the run removes before the
+        decision; the disk, ``workspace.DISK``, skips none).
         A file input that is a FIFO, a socket or a device raises ``exceptions.NotAFileError``
         without being opened (``cache.hash_file``, by the rule ``regular_file.open_regular_file``
         states), so the dependency is unreadable.
         """
         path = self._resolve_path(ref)
-        if ref.directory is None and (ref.tag == types.ArtifactTag.DIRECTORY or path.is_dir()):
-            ignored = self._input_member_filter(ref)
+        if ref.directory is None and (
+            ref.tag == types.ArtifactTag.DIRECTORY or state_dir_mod.is_dir(view, path)
+        ):
+            ignored = self._input_member_filter(ref, view, published)
             skipped = view.skipped(path)
             if skipped is not None:
                 ignored = (
@@ -613,15 +635,19 @@ class WorkspaceStore:
         ref: types.ArtifactRef,
         recorded: types.DirHash,
         read_members: Callable[[], listing.DirListing],
+        *,
+        view: state_dir_mod.View,
+        published: cache.Published | None,
     ) -> types.DirHash:
         """The dependency hash ``hash_artifact`` gives directory input ``ref`` when it holds the
-        directory ``recorded``.
+        directory ``recorded``, through ``view`` and ``published``, as ``hash_artifact`` takes
+        them.
 
         ``recorded`` keeps every file, as a ``.pvt`` records a tracked directory; when
         ``.pivotignore`` names files of the input, the files of its listing (``read_members``,
         read only then) are taken out of it (``cache.filter_listing``).
         """
-        ignored = self._input_member_filter(ref)
+        ignored = self._input_member_filter(ref, view, published)
         if ignored is None:
             return recorded
         return cache.filter_listing(read_members(), ignored)["record"]

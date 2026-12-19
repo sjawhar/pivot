@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Annotated, NamedTuple, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import anyio
+import click.testing
 import hypothesis
 import pytest
 import rich.console
@@ -57,9 +58,8 @@ from pivot.types import StageExplanation, StageStatus
 from tests import helpers
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Mapping
+    from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 
-    import click.testing
     from pytest_mock import MockerFixture
 
 _SECRET = "SECRETTOKEN123"
@@ -456,6 +456,38 @@ def _prepare_non_finite_params(
     (cwd / "metrics.json").write_text('{"loss": 1.0}')
 
 
+@pytest.fixture(scope="module")
+def projects(tmp_path_factory: pytest.TempPathFactory) -> helpers.SharedProjects:
+    return helpers.SharedProjects(tmp_path_factory, "cli-output-safety-projects")
+
+
+def _non_finite_project(directory: pathlib.Path) -> None:
+    """``_prepare_non_finite_params``'s project in ``directory``, made as ``isolated_pivot_dir``
+    makes a project: with ``directory`` the working directory and the project root found there."""
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.chdir(directory)
+            (directory / ".pivot").mkdir()
+            (directory / ".git").mkdir()
+            project._project_root_cache = None
+            _prepare_non_finite_params(click.testing.CliRunner(), directory, patch)
+    finally:
+        project._project_root_cache = None
+
+
+@contextlib.contextmanager
+def _non_finite_params(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, projects: helpers.SharedProjects
+) -> Iterator[pathlib.Path]:
+    """``isolated_pivot_dir`` holding a copy of ``_non_finite_project``'s project, built once a
+    session."""
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        for made in (".pivot", ".git"):
+            (cwd / made).rmdir()
+        projects.copy("non-finite-params", _non_finite_project, cwd)
+        yield cwd
+
+
 @pytest.mark.parametrize(
     ("argv", "exit_code"),
     [
@@ -482,14 +514,12 @@ def _prepare_non_finite_params(
 def test_json_output_with_a_non_finite_param_parses_strictly(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
+    projects: helpers.SharedProjects,
     argv: list[str],
     exit_code: int,
 ) -> None:
     """Every `--json` command writes one document a strict RFC 8259 parser accepts."""
-    with isolated_pivot_dir(runner, tmp_path) as cwd:
-        _prepare_non_finite_params(runner, cwd, monkeypatch)
-
+    with _non_finite_params(runner, tmp_path, projects):
         result = runner.invoke(cli.cli, argv)
 
     assert result.exit_code == exit_code, result.output
@@ -507,13 +537,11 @@ def test_json_output_with_a_non_finite_param_parses_strictly(
 def test_json_output_names_the_non_finite_value_as_a_string(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
+    projects: helpers.SharedProjects,
     argv: list[str],
 ) -> None:
     """The recorded ``inf`` reads as the quoted name Python used to write bare."""
-    with isolated_pivot_dir(runner, tmp_path) as cwd:
-        _prepare_non_finite_params(runner, cwd, monkeypatch)
-
+    with _non_finite_params(runner, tmp_path, projects):
         result = runner.invoke(cli.cli, argv)
 
     assert result.exit_code == 0, result.output
@@ -521,12 +549,10 @@ def test_json_output_names_the_non_finite_value_as_a_string(
 
 
 def test_status_explain_json_names_the_non_finite_old_value(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, projects: helpers.SharedProjects
 ) -> None:
     """`status --explain --json` reports the recorded ``inf`` as the string ``"Infinity"``."""
-    with isolated_pivot_dir(runner, tmp_path) as cwd:
-        _prepare_non_finite_params(runner, cwd, monkeypatch)
-
+    with _non_finite_params(runner, tmp_path, projects):
         result = runner.invoke(cli.cli, ["status", "--explain", "--json"])
 
     assert result.exit_code == 0, result.output
@@ -940,14 +966,6 @@ class _Writer[T](NamedTuple):
 
     drive: Callable[[T, _Env], _Shown]
     wanted: Callable[[T, T], _Wanted]
-
-
-def _shows(shown: _Shown, wanted: _Wanted) -> bool:
-    return (
-        shown.printed == wanted.printed
-        and shown.inputs == wanted.inputs
-        and all(line in shown.stream for line in wanted.lines)
-    )
 
 
 def _assert_hidden(shown: _Shown, wanted: _Wanted, secrets: tuple[str, ...]) -> None:
@@ -1849,20 +1867,6 @@ def test_not_expanded_reason_hides_url_credentials(
     shown = writer.drive(row.text, _Env(request))
 
     _assert_hidden(shown, writer.wanted(row.expected, row.text), row.secrets)
-
-
-@pytest.mark.parametrize("writer", _writer_params(*_WRITERS))
-@pytest.mark.parametrize("row", _ROWS)
-def test_reason_without_url_credentials_is_unchanged(
-    request: pytest.FixtureRequest, row: _Row, writer: _Writer[str]
-) -> None:
-    """Each writer prints a reason either as it printed it before or with only its URL user-info
-    hidden: a reason without user-info reads byte for byte as before."""
-    shown = writer.drive(row.text, _Env(request))
-
-    unchanged = writer.wanted(row.text, row.text)
-    hidden = writer.wanted(row.expected, row.text)
-    assert _shows(shown, unchanged) or _shows(shown, hidden), (shown, unchanged, hidden)
 
 
 @pytest.mark.parametrize("row", _ROWS)

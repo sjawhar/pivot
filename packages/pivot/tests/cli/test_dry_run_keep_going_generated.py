@@ -23,7 +23,6 @@ import functools
 import os
 import pathlib
 import shutil
-import stat
 from typing import TYPE_CHECKING
 
 import pytest
@@ -229,40 +228,6 @@ def _build(case: Case, root: pathlib.Path, home: pathlib.Path) -> None:
         _ok(helpers.run_pivot(root, home, "repro", "--all", *project.dropping), case)
 
 
-def _copy_tree(source: pathlib.Path, target: pathlib.Path) -> None:
-    """Copy ``source`` to ``target`` as the same tree: modes and times kept, each set of hard
-    links inside it linked again (a checked-out output shares its cache object's inode), and
-    each symlink copied as a link, pointing into ``target`` where it pointed into ``source``."""
-    linked = dict[tuple[int, int], pathlib.Path]()
-    directories = list[tuple[pathlib.Path, pathlib.Path]]()
-    for top, names, files in os.walk(source):
-        here = pathlib.Path(top)
-        there = target / here.relative_to(source)
-        there.mkdir()
-        directories.append((here, there))
-        for name in [*names, *files]:
-            entry = here / name
-            info = entry.lstat()
-            if stat.S_ISLNK(info.st_mode):
-                pointed = pathlib.Path(os.readlink(entry))
-                if pointed.is_absolute() and pointed.is_relative_to(source):
-                    pointed = target / pointed.relative_to(source)
-                (there / name).symlink_to(pointed)
-            elif stat.S_ISREG(info.st_mode):
-                identity = (info.st_dev, info.st_ino)
-                if identity in linked:
-                    (there / name).hardlink_to(linked[identity])
-                else:
-                    shutil.copy2(entry, there / name)
-                    linked[identity] = there / name
-            else:
-                assert stat.S_ISDIR(info.st_mode), f"{entry} is no file, directory or symlink"
-        # A symlink to a directory is copied as a link above, not walked
-        names[:] = [name for name in names if not (here / name).is_symlink()]
-    for here, there in reversed(directories):
-        shutil.copystat(here, there)
-
-
 def _object(root: pathlib.Path, digest: str) -> pathlib.Path:
     return cache.get_cache_path(root / ".pivot" / "cache" / "files", digest)
 
@@ -458,7 +423,7 @@ _APPLY: dict[ChangeKind, Callable[[Change, pathlib.Path, Case], _Modes]] = {
 def _prepare(case: Case, base: pathlib.Path, root: pathlib.Path) -> None:
     """A copy of ``base`` at ``root`` with ``case``'s changes made; the modes they set last, so
     no change meets a path another one locked."""
-    _copy_tree(base, root)
+    helpers.copy_tree(base, root)
     modes = list[tuple[pathlib.Path, int]]()
     for change in case.changes:
         modes += _APPLY[change.kind](change, root, case)
@@ -531,7 +496,7 @@ def test_dry_run_keep_going_agrees_with_the_run_on_generated_projects(
     case = keep_going_cases.generate(seed, locked_out=os.geteuid() != 0)
     initialized, home = initialized_project
     base = tmp_path / "base"
-    _copy_tree(initialized, base)
+    helpers.copy_tree(initialized, base)
     _build(case, base, home)
     roots = (tmp_path / "dry", tmp_path / "run")
     for root in roots:

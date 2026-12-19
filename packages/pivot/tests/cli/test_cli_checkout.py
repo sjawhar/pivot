@@ -568,9 +568,9 @@ def test_checkout_expands_a_mapped_stage_over_a_directory_a_tracked_restore_lets
     lock matching, and so are the outputs of p/cut's instances. An untargeted `pivot checkout`
     restores raw.csv before any stage output: a file restore that replaces an entry, so it makes
     data/p writable, and p/plan's restore can then make its directory there. Its expansion takes
-    that bit (``cli_helpers.restorable_tracked_files``' ``writable``), finds p/plan current,
-    expands p/cut and restores each instance's output, as the run after it would: that run then
-    has nothing to do, and `pivot status --json` gives each stage the run's outcome."""
+    that bit (``Effects.writable`` of ``cli_helpers.restorable_tracked_files``), finds p/plan
+    current, expands p/cut and restores each instance's output, as the run after it would: that
+    run then has nothing to do, and `pivot status --json` gives each stage the run's outcome."""
     with isolated_pivot_dir(runner, tmp_path) as root:
         (root / "pipeline.py").write_text(_MAPPED_PLAN_PIPELINE)
         folder = root / "data" / "p"
@@ -616,7 +616,7 @@ def test_forced_checkout_expands_over_a_directory_a_tracked_replacement_makes_wr
     its lock matching, and so are the outputs of p/cut's instances. `pivot checkout --force`
     replaces raw.csv before any stage output: a file restore that replaces an entry, so it makes
     data/p writable, and p/plan's restore can then make its directory there. Its expansion
-    foresees that replacement too (``cli_helpers.restorable_tracked_files``' ``force``), takes
+    foresees that replacement too (``cli_helpers.restorable_tracked_files`` with ``force``), takes
     its bit, finds p/plan current, expands p/cut and restores each instance's output, as the run
     after it would: that run then has nothing to do, and `pivot status --json` gives each stage
     the run's outcome."""
@@ -706,7 +706,8 @@ def test_forced_checkout_foresees_no_bit_for_a_tracked_file_its_checkout_leaves_
         ran = runner.invoke(cli.cli, ["repro", "--jsonl"])
 
     assert calls == (1, 1), "the checkout foresees its tracked restores and expands once"
-    assert (restorable.files, restorable.writable) == ({}, frozenset())
+    assert restorable is not None
+    assert (restorable.removed, restorable.writable) == (set(), set())
     assert (kept.st_dev, kept.st_ino) == (linked.st_dev, linked.st_ino)
     assert mode == 0o555, "the checkout's restore of raw.csv made nothing writable"
     assert checked_out.exit_code == 1, checked_out.output
@@ -754,18 +755,25 @@ def test_checkout_foresees_a_tracked_restore_through_the_bit_one_started_before_
         raw.symlink_to("gone.csv")
         shutil.rmtree(images)
         folder.chmod(0o555)
+        files = config.get_cache_dir() / "files"
+        raw_object = cache.get_cache_path(files, tracked[str(raw)]["hash"]).resolve()
+        tree = cache.tree_path(files, tracked[str(images)]["hash"]).resolve()
         try:
             restorable = cli_helpers.restorable_tracked_files(
-                config.get_cache_dir() / "files",
+                files,
                 tracked,
                 checkout_modes=[cache.CheckoutMode.SYMLINK, cache.CheckoutMode.COPY],
             )
         finally:
             folder.chmod(0o755)
 
-    assert list(restorable.files) == [str(raw), str(images)]
-    assert restorable.linked == frozenset({str(images)})
-    assert restorable.writable == frozenset({folder})
+    assert restorable is not None
+    restored = [(write.path, write.entry) for write in restorable.writes if write.entry is not None]
+    assert [(path, entry.symlinks) for path, entry in restored] == [
+        (raw, (("", raw_object),)),
+        (images, (("", tree),)),
+    ]
+    assert restorable.writable == {folder}
 
 
 def test_checkout_without_a_pipeline_restores_tracked_files_without_foreseeing_them(

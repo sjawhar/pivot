@@ -473,6 +473,163 @@ def test_a_filesystem_that_refuses_flock_keeps_old_instances_in_the_run_and_a_pr
     assert kept == [True, True]
 
 
+_PAIRED = """\
+from typing import Annotated, TypedDict
+
+from pivot import Pipeline, directory, loaders, stage
+
+
+class Pair(TypedDict):
+    left: str
+    right: str
+
+
+@stage
+def plan(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
+
+
+@stage
+def pair(entry: dict[str, int]) -> Pair:
+    return {"left": "left", "right": "right"}
+
+
+with Pipeline("p") as pipeline:
+    planned = plan(pipeline.input("plan.yaml", t=dict[str, int]))
+    pair(pipeline.map(planned))
+"""
+
+
+def _paired_committed(runner: click.testing.CliRunner, root: pathlib.Path) -> registry.PipelineLike:
+    """p/pair has two outputs over a and b, committed; b then leaves p/plan's listing."""
+    (root / "pipeline.py").write_text(_PAIRED)
+    _plan_files(root, ("a", "b"))
+    for key in ("a", "b"):
+        output = root / "data" / "p" / f"pair@{key}"
+        output.mkdir(parents=True)
+        for field in ("left", "right"):
+            (output / f"{field}.txt").write_text(field)
+    for target in ("p/plan", "p/pair"):
+        committed = runner.invoke(cli.cli, ["commit", target])
+        assert committed.exit_code == 0, committed.output
+    _plan_files(root, ("a",))
+    recommitted = runner.invoke(cli.cli, ["commit", "p/plan"])
+    assert recommitted.exit_code == 0, recommitted.output
+    pipeline = discovery.discover_pipeline(project_root=root)
+    assert pipeline is not None
+    return pipeline
+
+
+def _refuse_one_lock(
+    refused: pathlib.Path, real: Callable[[int, int], None], fd: int, operation: int
+) -> None:
+    """``flock`` where only ``refused``'s filesystem refuses locks."""
+    if operation != fcntl.LOCK_UN and os.fstat(fd).st_ino == refused.stat().st_ino:
+        raise OSError(errno.ENOLCK, os.strerror(errno.ENOLCK))
+    real(fd, operation)
+
+
+def _paired_removal(
+    root: pathlib.Path, pipeline: registry.PipelineLike, writes: orphans.RemovalWrites
+) -> orphans.OrphanRemoval | None:
+    state_dir = root / ".pivot"
+    return orphans.orphan_removal(
+        pipeline.get_template("p/pair")["info"],
+        "p/pair@b",
+        orphans.KEY_LEFT_THE_PLAN,
+        writes=writes,
+        project_root=root,
+        cache_dir=state_dir / "cache" / "files",
+        default_state_dir=state_dir,
+        published=cache.Published(state_dir / "cache" / "files"),
+    )
+
+
+@pytest.mark.parametrize(
+    "refused_index",
+    [pytest.param(1, id="second-lock"), pytest.param(0, id="first-lock-control")],
+)
+def test_an_orphans_later_artifact_lock_refusal_keeps_it_in_the_run_and_prediction(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    refused_index: int,
+) -> None:
+    """p/pair@b has two outputs, only one's artifact lock on a filesystem refusing flock
+    (ENOLCK). The run and its prediction keep the whole instance with the same warning, whether
+    that lock is first or second in key order; the full prediction's walk keeps it too."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        pipeline = _paired_committed(runner, root)
+        lock_dir = root / ".pivot" / "locks"
+        requests = [f"p/pair@b:{field}" for field in ("left", "right")]
+        for key in requests:
+            artifact_lock.lock_path(lock_dir, key).touch()
+        refused = artifact_lock.lock_path(lock_dir, requests[refused_index])
+        monkeypatch.setattr(
+            fcntl, "flock", functools.partial(_refuse_one_lock, refused, fcntl.flock)
+        )
+        answers = dict[str, tuple[orphans.OrphanRemoval | None, list[str]]]()
+        for name, writes in (("prediction", _foreseen(root, pipeline)), ("run", _made(pipeline))):
+            caplog.clear()
+            with caplog.at_level(logging.WARNING, logger="pivot.orphans"):
+                result = _paired_removal(root, pipeline, writes)
+            answers[name] = result, _warnings(caplog)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="pivot.orphans"):
+            _, walked = status.walk_decisions(
+                pipeline, None, None, None, single_stage=False, force=False
+            )
+        warning = (
+            f"Cannot remove 'p/pair@b', {orphans.KEY_LEFT_THE_PLAN}: "
+            f"[Errno {errno.ENOLCK}] {os.strerror(errno.ENOLCK)}"
+        )
+        assert answers == {"prediction": (None, [warning]), "run": (None, [warning])}
+        assert (walked.removed, _warnings(caplog)) == ({}, [warning])
+        assert [
+            (root / "data" / "p" / "pair@b" / f"{field}.txt").read_text()
+            for field in ("left", "right")
+        ] == ["left", "right"]
+
+
+def test_an_orphans_restore_lock_refusal_keeps_it_in_the_run_and_prediction(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """p/pair@b's artifact locks work, but its first output's restore lock sits on a filesystem
+    refusing flock (ENOLCK). Both the run and prediction keep the instance and its outputs,
+    with the same warning, before removing any output."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        pipeline = _paired_committed(runner, root)
+        output = root / "data" / "p" / "pair@b" / "left.txt"
+        state_dir = root / ".pivot"
+        with cache.restore_lock(output, state_dir):
+            pass
+        refused = cache._get_lock_path(output, state_dir)
+        monkeypatch.setattr(
+            fcntl, "flock", functools.partial(_refuse_one_lock, refused, fcntl.flock)
+        )
+        answers = dict[str, tuple[orphans.OrphanRemoval | None, list[str]]]()
+        for name, writes in (("prediction", _foreseen(root, pipeline)), ("run", _made(pipeline))):
+            caplog.clear()
+            with caplog.at_level(logging.WARNING, logger="pivot.orphans"):
+                result = _paired_removal(root, pipeline, writes)
+            answers[name] = result, _warnings(caplog)
+        warning = (
+            f"Cannot remove 'p/pair@b', {orphans.KEY_LEFT_THE_PLAN}: "
+            f"[Errno {errno.ENOLCK}] {os.strerror(errno.ENOLCK)}"
+        )
+        assert answers == {"prediction": (None, [warning]), "run": (None, [warning])}
+        assert [
+            (root / "data" / "p" / "pair@b" / f"{field}.txt").read_text()
+            for field in ("left", "right")
+        ] == ["left", "right"]
+
+
 def _database_data_file_read_only(root: pathlib.Path) -> None:
     """The state database's data file read-only to this user."""
     (root / ".pivot" / "state.lmdb" / "data.mdb").chmod(0o444)

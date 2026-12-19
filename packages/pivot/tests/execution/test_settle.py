@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, final, override
 
 import pytest
 
-from pivot import config, decision_inputs, exceptions, loaders, run_history, skip
+from pivot import config, decision_inputs, exceptions, explain, loaders, run_history, skip
 from pivot.executor import settle, worker
 from pivot.remote import run_cache
 from pivot.storage import artifact_lock, cache, lock, naming, state, store, workspace
@@ -546,7 +546,7 @@ def _helper_foreseen(info: worker.WorkerStageInfo) -> skip.Decision:
                 selected=None,
                 resolved=None,
                 state_dbs=dbs,
-                tracked=decision_inputs.UNTRACKED,
+                tracked=explain.UNTRACKED,
                 rows=None,
                 foresight=settle.Foresight(
                     cache.Published(workspace_store.cache_dir),
@@ -573,6 +573,10 @@ def test_settle_fails_a_stage_whose_locks_the_filesystem_refuses_as_its_predicti
     the run, which takes no lock, reads the same refusal (``artifact_lock.flock_refused``) and
     fails the stage the same."""
     info = _helper_info(project, worker_env)
+    lock_dir = info["state_dir"] / "locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    for request in artifact_lock.expand_lock_requests(info["deps"], info["outs"], project):
+        artifact_lock.lock_path(lock_dir, request["key"]).touch()
     monkeypatch.setattr(fcntl, "flock", _helper_refuse_flock)
     executions = mocker.spy(worker, "execute_stage")
     decided = _helper_decisions(mocker)
@@ -591,6 +595,72 @@ def test_settle_fails_a_stage_whose_locks_the_filesystem_refuses_as_its_predicti
     ) == ("cannot_run", refusal, None, StageStatus.FAILED, None)
     assert (predicted.outcome, predicted.reason, predicted.run_key) == ("cannot_run", refusal, None)
     assert decided == [], "a decision ran before the locks it is taken under"
+    executions.assert_not_called()
+
+
+def _helper_pair() -> dict[str, str]:
+    return {"left": "left", "right": "right"}
+
+
+def _helper_refuse_one_lock(
+    refused: pathlib.Path, real: Callable[[int, int], None], fd: int, operation: int
+) -> None:
+    """``flock`` where only ``refused``'s filesystem refuses locks."""
+    if operation != fcntl.LOCK_UN and os.fstat(fd).st_ino == refused.stat().st_ino:
+        raise OSError(errno.ENOLCK, os.strerror(errno.ENOLCK))
+    real(fd, operation)
+
+
+@pytest.mark.parametrize(
+    "refused_index",
+    [pytest.param(1, id="second-lock"), pytest.param(0, id="first-lock-control")],
+)
+def test_a_stages_later_lock_refusal_fails_its_prediction_as_the_run(
+    project: pathlib.Path,
+    worker_env: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+    refused_index: int,
+) -> None:
+    """A stage writes two outputs; only one artifact lock's filesystem refuses flock (ENOLCK).
+    Both the prediction and the run fail before a decision, whether the refused output's lock
+    comes first or second in key order, with no worker and no lock kept."""
+    info = helpers.worker_stage_info(
+        _helper_pair,
+        project,
+        worker_env,
+        deps={},
+        outs=[helpers.artifact_ref(helpers.WORKER_STAGE, key) for key in ("left", "right")],
+        no_commit=False,
+    )
+    requests = artifact_lock.expand_lock_requests(info["deps"], info["outs"], project)
+    assert [request["key"] for request in requests] == [
+        f"{helpers.WORKER_STAGE}:left",
+        f"{helpers.WORKER_STAGE}:right",
+    ]
+    lock_dir = info["state_dir"] / "locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    for request in requests:
+        artifact_lock.lock_path(lock_dir, request["key"]).touch()
+    refused = artifact_lock.lock_path(lock_dir, requests[refused_index]["key"])
+    monkeypatch.setattr(
+        fcntl, "flock", functools.partial(_helper_refuse_one_lock, refused, fcntl.flock)
+    )
+    executions = mocker.spy(worker, "execute_stage")
+    decided = _helper_decisions(mocker)
+
+    predicted = _helper_foreseen(info)
+    settled = _helper_settle(info, worker_env)
+
+    assert settled.result is not None, settled
+    expected = ("cannot_run", os.strerror(errno.ENOLCK), None)
+    assert (predicted.outcome, predicted.reason, predicted.run_key) == expected
+    assert (
+        settled.decision.outcome,
+        settled.decision.reason,
+        settled.decision.run_key,
+    ) == expected
+    assert (settled.result["status"], settled.held, decided) == (StageStatus.FAILED, None, [])
     executions.assert_not_called()
 
 
@@ -912,12 +982,19 @@ def _helper_foreseen_restore(
     problem = cache.restore_preflight_problem(
         path, record, cache_dir, foreseen, checkout_modes=modes, stale_cleanup=stale_cleanup
     )
-    if problem is None:
-        problem = cache.restore_problem(
-            path, record, cache_dir, foreseen, checkout_modes=modes, stale_cleanup=stale_cleanup
-        )
     if problem is not None:
         raise problem
+    restored = cache.restore_problem(
+        path,
+        record,
+        cache_dir,
+        foreseen,
+        published=cache.Published(cache_dir),
+        checkout_modes=modes,
+        stale_cleanup=stale_cleanup,
+    )
+    if not isinstance(restored, workspace.Restored):
+        raise restored
 
 
 def _helper_lock_and_release(

@@ -22,8 +22,8 @@ import pytest
 
 from pivot import api, cli, discovery, exceptions, project
 from pivot.cli import errors as cli_errors
+from tests import helpers
 from tests.cli import keep_going_agreement
-from tests.cli import test_dry_run_keep_going_generated as generated
 
 if TYPE_CHECKING:
     import pathlib
@@ -110,7 +110,7 @@ def base_project(tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
 
 def _copy(base: pathlib.Path, tmp_path: pathlib.Path) -> pathlib.Path:
     root = tmp_path / "project"
-    generated._copy_tree(base, root)
+    helpers.copy_tree(base, root)
     return root
 
 

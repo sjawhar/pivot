@@ -1342,6 +1342,28 @@ def _start_copy(root: pathlib.Path) -> pathlib.Path:
     return copied
 
 
+def _unseeded(tmp_path: pathlib.Path) -> None:
+    agreement._project(tmp_path)
+
+
+def _seeded(tmp_path: pathlib.Path) -> None:
+    agreement._seed(agreement._project(tmp_path))
+
+
+@pytest.fixture(scope="module")
+def projects(tmp_path_factory: pytest.TempPathFactory) -> helpers.SharedProjects:
+    return helpers.SharedProjects(tmp_path_factory, "command-start-path-projects")
+
+
+def _value_project(
+    projects: helpers.SharedProjects, tmp_path: pathlib.Path, *, cached: bool
+) -> pathlib.Path:
+    """``agreement._project``'s value pipeline, run once (``agreement._seed``) where ``cached``,
+    built once a session and copied into ``tmp_path``; its root."""
+    build = _seeded if cached else _unseeded
+    return projects.git_project(build.__name__, build, tmp_path)[0]
+
+
 @pytest.mark.parametrize(
     ("hiding", "cached", "predictions"),
     [
@@ -1350,7 +1372,11 @@ def _start_copy(root: pathlib.Path) -> pathlib.Path:
     ],
 )
 def test_each_prediction_refuses_a_hidden_dependency_where_its_run_starts_workers(
-    tmp_path: pathlib.Path, hiding: bool, cached: bool, predictions: tuple[tuple[str, ...], ...]
+    tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
+    hiding: bool,
+    cached: bool,
+    predictions: tuple[tuple[str, ...], ...],
 ) -> None:
     """A project file that would hide a module Pivot's workers import (`json.py`) refuses the
     run once a stage goes to a worker, whose pool checks what its workers would import before it
@@ -1359,9 +1385,7 @@ def test_each_prediction_refuses_a_hidden_dependency_where_its_run_starts_worker
     file nothing refuses. Each command starts from a copy of its own of the project as set up
     here (``_start_copy``), so each prediction meets the tree its run starts from. The case runs
     ``predictions``, each beside its run (``_PREDICTED_RUNS``)."""
-    root = agreement._project(tmp_path)
-    if cached:
-        agreement._seed(root)
+    root = _value_project(projects, tmp_path, cached=cached)
     if hiding:
         (root / "json.py").write_text("")
 
@@ -1430,7 +1454,10 @@ def test_each_prediction_refuses_a_hidden_dependency_where_a_deleted_metric_goes
     ],
 )
 def test_each_tui_prediction_refuses_a_hidden_dependency_before_its_start(
-    tmp_path: pathlib.Path, cached: bool, predictions: tuple[tuple[str, ...], ...]
+    tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
+    cached: bool,
+    predictions: tuple[tuple[str, ...], ...],
 ) -> None:
     """A `--tui` run checks before its start, whatever its stages' outcomes, that no project file
     hides a module its resource trackers' children import, so with `selectors.py` in the root it
@@ -1438,9 +1465,7 @@ def test_each_tui_prediction_refuses_a_hidden_dependency_before_its_start(
     alike. Each run refuses before its terminal interface starts. Each command starts from a
     copy of its own of the project as set up here (``_start_copy``). The case runs
     ``predictions``, each beside its run (``_TUI_PREDICTED_RUNS``)."""
-    root = agreement._project(tmp_path)
-    if cached:
-        agreement._seed(root)
+    root = _value_project(projects, tmp_path, cached=cached)
     # `multiprocessing` imports `selectors` (through `socket`) in the trackers' children; whether
     # they import `json` depends on what the environment's startup imports
     (root / "selectors.py").write_text("")

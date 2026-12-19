@@ -358,9 +358,12 @@ _HOW = [
 ]
 
 
-def _helper_no_commit_run(
-    runner: click.testing.CliRunner, root: pathlib.Path, how: _NoCommitSetup
-) -> None:
+@pytest.fixture(scope="module")
+def projects(tmp_path_factory: pytest.TempPathFactory) -> helpers.SharedProjects:
+    return helpers.SharedProjects(tmp_path_factory, "cli-commit-projects")
+
+
+def _helper_no_commit_build(root: pathlib.Path, home: pathlib.Path, how: _NoCommitSetup) -> None:
     (root / "pipeline.py").write_text(_COPY_PIPELINE)
     raw = root / "data" / "raw" / "input.txt"
     raw.parent.mkdir(parents=True)
@@ -368,13 +371,23 @@ def _helper_no_commit_run(
     for text, overrides in how.prior:
         raw.write_text(text)
         params.write_text(overrides)
-        committed = runner.invoke(cli.cli, ["repro"])
-        assert committed.exit_code == 0, committed.output
+        helpers.ok(helpers.run_pivot(root, home, "repro"))
     params.unlink(missing_ok=True)
     raw.write_text("alpha")
-    pending = runner.invoke(cli.cli, ["repro", "--no-commit"])
-    assert pending.exit_code == 0, pending.output
-    assert how.summary in pending.output, pending.output
+    pending = helpers.ok(helpers.run_pivot(root, home, "repro", "--no-commit"))
+    assert how.summary in pending, pending
+
+
+def _helper_no_commit_run(
+    projects: helpers.SharedProjects, root: pathlib.Path, how: _NoCommitSetup
+) -> None:
+    """demo/copy's `repro --no-commit` over "alpha" in ``root``, as ``how`` says, built once a
+    session (``helpers.SharedProjects.isolated_project``)."""
+    projects.isolated_project(
+        f"no-commit-after-{len(how.prior)}",
+        functools.partial(_helper_no_commit_build, how=how),
+        root,
+    )
     assert (root / "data" / "demo" / "copy.txt").read_text() == "ALPHA"
 
 
@@ -414,6 +427,7 @@ def _helper_refusal(stage: str, named: str) -> str:
 def test_commit_refuses_a_no_commit_run_whose_inputs_changed_since(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
     how: _NoCommitSetup,
     changes: dict[str, str],
     named: str,
@@ -424,7 +438,7 @@ def test_commit_refuses_a_no_commit_run_whose_inputs_changed_since(
     naming what changed, and writes no lock and no run-cache row; the next run runs the stage on
     the inputs of now."""
     with isolated_pivot_dir(runner, tmp_path) as root:
-        _helper_no_commit_run(runner, root, how)
+        _helper_no_commit_run(projects, root, how)
         lock_before = _helper_lock_bytes(root)
         rows_before = _helper_run_cache_rows(root)
         for rel, text in changes.items():
@@ -1082,12 +1096,15 @@ def test_rpc_commit_refuses_a_no_commit_run_whose_inputs_changed_since(
 
 @pytest.mark.parametrize("how", _HOW)
 def test_commit_records_a_no_commit_run_whose_inputs_are_unchanged(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path, how: _NoCommitSetup
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
+    how: _NoCommitSetup,
 ) -> None:
     """With the inputs that `--no-commit` run read, `pivot commit` records its outputs, and the next
     run restores them from the lock."""
     with isolated_pivot_dir(runner, tmp_path) as root:
-        _helper_no_commit_run(runner, root, how)
+        _helper_no_commit_run(projects, root, how)
 
         result = runner.invoke(cli.cli, ["commit", "demo/copy"])
 
@@ -1100,13 +1117,16 @@ def test_commit_records_a_no_commit_run_whose_inputs_are_unchanged(
 
 @pytest.mark.parametrize("how", _HOW)
 def test_commit_of_outputs_edited_since_a_no_commit_run_trusts_the_user_on_new_inputs(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path, how: _NoCommitSetup
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
+    how: _NoCommitSetup,
 ) -> None:
     """Outputs edited by hand after the `--no-commit` run are not that run's, so a changed input
     does not refuse them: `pivot commit` records them against the inputs of now (the "trust me"
     commit), and the next run restores them from the lock."""
     with isolated_pivot_dir(runner, tmp_path) as root:
-        _helper_no_commit_run(runner, root, how)
+        _helper_no_commit_run(projects, root, how)
         output = root / "data" / "demo" / "copy.txt"
         output.unlink()  # a restored output links to a read-only cache object
         output.write_text("EDITED")
@@ -1121,33 +1141,38 @@ def test_commit_of_outputs_edited_since_a_no_commit_run_trusts_the_user_on_new_i
         assert output.read_text() == "EDITED"
 
 
-def _helper_stale_record(runner: click.testing.CliRunner, root: pathlib.Path) -> None:
-    """demo/copy committed over "alpha"; then a `--no-commit` run with a param that changes no
-    output, which leaves a record; then that param reverted and a run that skips the stage from its
-    lock, which leaves the record in place."""
+def _helper_stale_record_build(root: pathlib.Path, home: pathlib.Path) -> None:
     (root / "pipeline.py").write_text(_COPY_PIPELINE)
     raw = root / "data" / "raw" / "input.txt"
     raw.parent.mkdir(parents=True)
     raw.write_text("alpha")
-    assert runner.invoke(cli.cli, ["repro"]).exit_code == 0
+    helpers.ok(helpers.run_pivot(root, home, "repro"))
     params = root / "params.yaml"
     params.write_text('demo/copy:\n  note: "x"\n')
-    pending = runner.invoke(cli.cli, ["repro", "--no-commit"])
-    assert "1 ran, 0 cached" in pending.output, pending.output
+    pending = helpers.ok(helpers.run_pivot(root, home, "repro", "--no-commit"))
+    assert "1 ran, 0 cached" in pending, pending
     params.unlink()
-    skipped = runner.invoke(cli.cli, ["repro"])
-    assert "0 ran, 1 cached" in skipped.output, skipped.output
+    skipped = helpers.ok(helpers.run_pivot(root, home, "repro"))
+    assert "0 ran, 1 cached" in skipped, skipped
+
+
+def _helper_stale_record(projects: helpers.SharedProjects, root: pathlib.Path) -> None:
+    """demo/copy committed over "alpha"; then a `--no-commit` run with a param that changes no
+    output, which leaves a record; then that param reverted and a run that skips the stage from its
+    lock, which leaves the record in place; built once a session
+    (``helpers.SharedProjects.isolated_project``)."""
+    projects.isolated_project("stale-record", _helper_stale_record_build, root)
 
 
 def test_commit_records_a_stage_whose_lock_records_a_left_no_commit_runs_outputs(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, projects: helpers.SharedProjects
 ) -> None:
     """A run that skips a stage from its lock leaves an earlier `--no-commit` run's record. When
     that run wrote the outputs the lock records and the lock records the inputs of now, the outputs
     are the lock's: `pivot commit` records the stage, which retires the record, instead of refusing
     it. Running it again would only skip it again."""
     with isolated_pivot_dir(runner, tmp_path) as root:
-        _helper_stale_record(runner, root)
+        _helper_stale_record(projects, root)
 
         result = runner.invoke(cli.cli, ["commit", "demo/copy"])
 
@@ -1161,14 +1186,14 @@ def test_commit_records_a_stage_whose_lock_records_a_left_no_commit_runs_outputs
 
 
 def test_bare_commit_takes_a_stage_whose_lock_is_current_but_holds_a_no_commit_record(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, projects: helpers.SharedProjects
 ) -> None:
     """A bare `pivot commit` commits the stale stages, and a stage whose lock matches the code,
     params and inputs on disk is one of them while a `--no-commit` record is left for it: only
     hashing its outputs says whether they are that run's. It is committed, which retires the
     record, instead of being skipped with the record still in place."""
     with isolated_pivot_dir(runner, tmp_path) as root:
-        _helper_stale_record(runner, root)
+        _helper_stale_record(projects, root)
 
         result = runner.invoke(cli.cli, ["commit"])
 
@@ -1356,13 +1381,13 @@ def test_commit_with_no_stage_named_commits_exactly_what_stage_decisions_does_no
 
 
 def test_commit_of_a_left_no_commit_record_keeps_the_code_its_lock_records(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, projects: helpers.SharedProjects
 ) -> None:
     """The outputs the lock records came from the code it records, so committing them over a stale
     record keeps that code, not the code on disk now: after an edit to the stage, the next run runs
     it."""
     with isolated_pivot_dir(runner, tmp_path) as root:
-        _helper_stale_record(runner, root)
+        _helper_stale_record(projects, root)
         (root / "pipeline.py").write_text(_COPY_PIPELINE.replace("text.upper()", "text.lower()"))
 
         result = runner.invoke(cli.cli, ["commit", "demo/copy"])
@@ -1462,14 +1487,17 @@ def test_commit_refuses_when_only_a_param_that_changes_no_output_differs_from_th
 
 @pytest.mark.parametrize("how", _HOW)
 def test_commit_refuses_a_no_commit_run_whose_input_mode_changed_since(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path, how: _NoCommitSetup
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
+    how: _NoCommitSetup,
 ) -> None:
     """The `--no-commit` run read input.txt without its executable bit. A `chmod` that gives the
     input that bit, its bytes the same, is an input change: `pivot commit`, named or bare,
     refuses the stage, naming the input, and writes no lock and no run-cache row; the next run
     runs the stage."""
     with isolated_pivot_dir(runner, tmp_path) as root:
-        _helper_no_commit_run(runner, root, how)
+        _helper_no_commit_run(projects, root, how)
         lock_before = _helper_lock_bytes(root)
         rows_before = _helper_run_cache_rows(root)
         raw = root / "data" / "raw" / "input.txt"
@@ -1489,13 +1517,13 @@ def test_commit_refuses_a_no_commit_run_whose_input_mode_changed_since(
 
 
 def test_commit_after_an_output_mode_edit_records_the_bit_on_disk(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, projects: helpers.SharedProjects
 ) -> None:
     """A `chmod` that gives the output of a `--no-commit` run the executable bit makes it another
     output than the run wrote, as an edit does: `pivot commit` records the output as it is on
     disk, its bit included (the "trust me" commit), and the next run is cached."""
     with isolated_pivot_dir(runner, tmp_path) as root:
-        _helper_no_commit_run(runner, root, _NoCommitSetup((), "1 ran, 0 cached"))
+        _helper_no_commit_run(projects, root, _NoCommitSetup((), "1 ran, 0 cached"))
         output = root / "data" / "demo" / "copy.txt"
         output.chmod(output.stat().st_mode | stat.S_IXUSR)
         output_hash, _ = cache.hash_file(output)
@@ -1524,6 +1552,7 @@ def test_commit_after_an_output_mode_edit_records_the_bit_on_disk(
 def test_commit_refuses_a_no_commit_record_without_bits(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
     how: _NoCommitSetup,
     removed: tuple[str, ...],
     replaced: dict[str, object],
@@ -1533,7 +1562,7 @@ def test_commit_refuses_a_no_commit_record_without_bits(
     the stage, saying that an older Pivot wrote the record, and writes no lock. A bit map that is
     not one of booleans reads as absent, so the commit refuses the same way."""
     with isolated_pivot_dir(runner, tmp_path) as root:
-        _helper_no_commit_run(runner, root, how)
+        _helper_no_commit_run(projects, root, how)
         lock_before = _helper_lock_bytes(root)
         with state.StateDB(root / ".pivot") as db:
             stored = db.get_raw(b"nocommit:demo/copy")
@@ -1983,6 +2012,19 @@ def _helper_next_second() -> None:
         time.sleep(0.05)
 
 
+def _helper_filled_history(root: pathlib.Path, home: pathlib.Path) -> None:
+    """demo/copy run `_RETENTION` times, over another input each time, with the run history
+    kept to `_RETENTION` runs: the history is full."""
+    (root / ".pivot" / "config.yaml").write_text(f"core:\n  run_history_retention: {_RETENTION}\n")
+    (root / "pipeline.py").write_text(_ONE_INPUT_PIPELINE)
+    raw = root / "data" / "raw" / "input.txt"
+    raw.parent.mkdir(parents=True)
+    for index in range(_RETENTION):
+        raw.write_text(f"before {index}")
+        filled = helpers.ok(helpers.run_pivot(root, home, "repro"))
+        assert "1 ran, 0 cached" in filled, filled
+
+
 @pytest.mark.parametrize(
     ("target", "later_runs", "summary"),
     [
@@ -1995,6 +2037,7 @@ def _helper_next_second() -> None:
 def test_a_committed_row_lives_as_long_as_a_runs_row_of_its_age(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
+    projects: helpers.SharedProjects,
     target: tuple[tuple[str, ...], ...],
     later_runs: int,
     summary: str,
@@ -2005,16 +2048,8 @@ def test_a_committed_row_lives_as_long_as_a_runs_row_of_its_age(
     `run` controls), so a return to the committed state after one later run restores the stage
     from the run cache; after retention + 1 later runs it drops both rows, and the stage runs."""
     with isolated_pivot_dir(runner, tmp_path) as root:
-        (root / ".pivot" / "config.yaml").write_text(
-            f"core:\n  run_history_retention: {_RETENTION}\n"
-        )
-        (root / "pipeline.py").write_text(_ONE_INPUT_PIPELINE)
+        projects.isolated_project("filled-history", _helper_filled_history, root)
         raw = root / "data" / "raw" / "input.txt"
-        raw.parent.mkdir(parents=True)
-        for index in range(_RETENTION):
-            raw.write_text(f"before {index}")
-            filled = runner.invoke(cli.cli, ["repro"])
-            assert "1 ran, 0 cached" in filled.output, filled.output
         raw.write_text("target")
         for args in target:
             reached = runner.invoke(cli.cli, list(args))

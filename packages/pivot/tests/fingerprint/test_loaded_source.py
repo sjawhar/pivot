@@ -2783,6 +2783,6 @@ def test_repeated_reloads_without_prune_release_dead_run_bytes_and_markers(
     assert digests[-1] in marker_digests, "latest class marker should remain live"
     assert loaded_source.getsource(module.value) == "def value() -> int:\n    return 4\n"
     assert loaded_source.getsource(module.Worker) == "class Worker:\n    VERSION = 4\n"
-    assert loaded_source.modules_without_one_run({str(path), resolved}) == {name}, (
-        "compacted tombstones must keep reporting the reloaded module"
-    )
+    assert loaded_source.modules_without_one_run(
+        {str(path), resolved}, resolve=os.path.realpath
+    ) == {name}, "compacted tombstones must keep reporting the reloaded module"

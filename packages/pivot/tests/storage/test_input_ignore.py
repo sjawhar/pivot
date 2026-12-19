@@ -267,7 +267,9 @@ def test_recorded_input_hash_is_the_hash_of_the_input_holding_that_record(
     ref = _helper_ref("src", None, types.ArtifactTag.INPUT)
     tracked = cache.hash_directory(source, view=workspace_mod.DISK)
 
-    from_record = workspace.recorded_input_hash(ref, tracked["record"], lambda: tracked["listing"])
+    from_record = workspace.recorded_input_hash(
+        ref, tracked["record"], lambda: tracked["listing"], view=workspace_mod.DISK, published=None
+    )
 
     assert from_record == workspace.hash_artifact(ref, view=workspace_mod.DISK)
     assert from_record != tracked["record"]
@@ -288,7 +290,11 @@ def test_recorded_input_hash_keeps_an_output_hash_without_reading_its_listing(
 
     assert (
         workspace.recorded_input_hash(
-            _helper_ref("p/o", None, types.ArtifactTag.DIRECTORY), whole, unread
+            _helper_ref("p/o", None, types.ArtifactTag.DIRECTORY),
+            whole,
+            unread,
+            view=workspace_mod.DISK,
+            published=None,
         )
         == whole
     )

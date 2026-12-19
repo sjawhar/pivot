@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import importlib.util
 import math
 import pathlib
@@ -10,16 +11,20 @@ from typing import TYPE_CHECKING
 
 import pytest
 from tests import helpers
+from tests.fingerprint import source_races
 
 from pivot import (
     code_files,
     compose,
     decorators,
     discovery,
+    exceptions,
     executor,
     fingerprint,
     loaders,
     project,
+    registry,
+    stage_code,
     state_dir,
 )
 from pivot.storage import cache, state, workspace
@@ -28,6 +33,7 @@ from pivot.types import ArtifactIdentity, ArtifactRef, ArtifactTag
 
 if TYPE_CHECKING:
     import multiprocessing as mp
+    import types
     from collections.abc import Callable, Generator
 
     from pivot.executor import WorkerStageInfo
@@ -129,7 +135,7 @@ def _make_stage_info(
             tuple(
                 str(code_file.spelled.absolute())
                 for code_file in code_files.code_files(
-                    func, code_deps, project.get_project_root(), func.__name__
+                    func, code_deps, project.get_project_root(), func.__name__, workspace.DISK
                 )
             )
             if no_fingerprint
@@ -162,7 +168,7 @@ def _file_entries(
     """The ``file:`` entries a fingerprint computed on the disk gives a ``@no_fingerprint``
     stage's code files (``code_files.file_entries``)."""
     return code_files.file_entries(
-        func, code_deps, project.get_project_root(), stage_name, workspace.DISK, None, None
+        func, code_deps, project.get_project_root(), stage_name, workspace.DISK, None
     ).entries
 
 
@@ -417,3 +423,73 @@ def test_no_fingerprint_code_deps_tracked_through_pipeline(
 
     assert any(k.startswith("file:") for k in fp), f"Expected file-hash fingerprint, got: {fp}"
     assert "file:helper.py" in fp, f"code_deps file must be part of the fingerprint, got: {fp}"
+
+
+class _FingerprintCalls:
+    """Count real stage-fingerprint computations without replacing any call or result."""
+
+    def __init__(self) -> None:
+        self.calls: int = 0
+
+    def __call__(self, frame: types.FrameType, event: str, _arg: object) -> None:
+        if event == "call" and frame.f_code is registry._compute_stage_fingerprint.__code__:
+            self.calls += 1
+
+
+def test_a_missing_code_file_is_fingerprinted_once_on_the_disk(
+    set_project_root: pathlib.Path,
+) -> None:
+    """A run's stage-code read fails on its missing code file after one fingerprint attempt:
+    its disk view cannot repair a failure of the fingerprint already computed from that disk."""
+    root = set_project_root
+    stages = helpers.project_module(root, _CODE_DEP_STAGES)
+    with compose.Pipeline("test", root=root) as pipeline:
+        compose.stage(stages.missing_dep)()
+    info = pipeline.get_stage("test/missing_dep")
+    counted = _FingerprintCalls()
+
+    with pytest.raises(
+        exceptions.PivotError,
+        match="^Stage 'test/missing_dep': fingerprinting failed: code file not found: nonexistent.py$",
+    ):
+        source_races._profiled(
+            counted,
+            functools.partial(stage_code.stage_code, pipeline, info, root, view=workspace.DISK),
+        )
+
+    assert counted.calls == 1
+
+
+@pytest.mark.parametrize("retargeted", [False, True], ids=["unchanged", "retargeted"])
+def test_a_session_reuses_the_disk_fingerprint_after_a_code_file_moves(
+    set_project_root: pathlib.Path, retargeted: bool
+) -> None:
+    """A session has cached its stage's fingerprint before a link is retargeted. Its first
+    disk decision fingerprints the file now reached once, then later decisions reuse that
+    fingerprint. The control: an unchanged link needs no new computation."""
+    root = set_project_root
+    first = root / "first.txt"
+    first.write_text("first\n")
+    second = root / "second.txt"
+    second.write_text("second\n")
+    link = root / "helper.py"
+    link.symlink_to(first.name)
+    stages = helpers.project_module(root, _CODE_DEP_STAGES)
+    with compose.Pipeline("test", root=root) as pipeline:
+        stages.deps_inside_stage()
+    name = "test/deps_inside_stage"
+    before = dict(pipeline.ensure_fingerprint(name))
+    if retargeted:
+        link.unlink()
+        link.symlink_to(second.name)
+    info = pipeline.get_stage(name)
+    counted = _FingerprintCalls()
+    read_code = functools.partial(stage_code.stage_code, pipeline, info, root, view=workspace.DISK)
+
+    current = source_races._profiled(counted, read_code)
+    again = source_races._profiled(counted, read_code)
+
+    assert counted.calls == int(retargeted)
+    assert current.manifest is again.manifest
+    assert pipeline.ensure_fingerprint(name) is current.manifest
+    assert (current.manifest == before) is not retargeted

@@ -1637,7 +1637,13 @@ def _helper_foresee_output(
 ) -> object:
     """A stage output's restore at ``out``, as the walk of a prediction foresees it."""
     return cache.restore_problem(
-        out, stored, cache_dir, foreseen, members=members, checkout_modes=_SYMLINK
+        out,
+        stored,
+        cache_dir,
+        foreseen,
+        published=cache.Published(cache_dir),
+        members=members,
+        checkout_modes=_SYMLINK,
     )
 
 
@@ -1656,6 +1662,7 @@ def _helper_foresee_tracked(
         cache_dir,
         _SYMLINK,
         foreseen=foreseen,
+        published=cache.Published(cache_dir),
         project_root=out.parent,
     )
 
@@ -1673,18 +1680,15 @@ def _helper_foresee_tracked(
     ],
 )
 @pytest.mark.parametrize(
-    ("foresee", "predicted"),
+    "foresee",
     [
-        pytest.param(_helper_foresee_output, None, id="stage-output"),
-        pytest.param(
-            _helper_foresee_tracked, tracked_restore.Foresight(None, linked=True), id="tracked"
-        ),
+        pytest.param(_helper_foresee_output, id="stage-output"),
+        pytest.param(_helper_foresee_tracked, id="tracked"),
     ],
 )
 def test_a_prediction_of_a_restore_through_an_unmarked_tree_writes_nothing_in_the_cache(
     tmp_path: pathlib.Path,
     foresee: Callable[..., object],
-    predicted: object,
     prefix_mode: int,
     foreseen_mark: tuple[bool, bool, bool],
     run_left: tuple[bool, int, bool, bool, bool],
@@ -1708,7 +1712,8 @@ def test_a_prediction_of_a_restore_through_an_unmarked_tree_writes_nothing_in_th
     outcome = foresee(out, stored, members, cache_dir, foreseen)
 
     assert _helper_cache_entries(tmp_path / "cache") == before, "the prediction wrote the cache"
-    assert outcome == predicted
+    assert isinstance(outcome, workspace.Restored), outcome
+    assert outcome.symlinks == (("", tree.resolve()),)
     assert (
         foreseen.workspace.lexists(prefix / _KILLED_TEMPORARY),
         foreseen.workspace.bit_kept(prefix),
@@ -1766,15 +1771,15 @@ _TREE_LOCK_FAULTS: dict[str, tuple[Callable[[pathlib.Path], object], Callable[..
 
 
 def _helper_said(call: Callable[[], object]) -> tuple[str, int | None, str | None] | None:
-    """What ``call`` gives: None for None or True, the class, number and path of an ``OSError``
-    it returns or raises."""
+    """What ``call`` gives: None for a restore that comes back (True, or the ``Restored`` its
+    prediction gives), the class, number and path of an ``OSError`` it returns or raises."""
     try:
         given = call()
     except OSError as error:
         given = error
     if isinstance(given, OSError):
         return type(given).__name__, given.errno, given.filename
-    assert given in (None, True), given
+    assert given is True or isinstance(given, workspace.Restored), given
     return None
 
 

@@ -7,6 +7,7 @@ import difflib
 import errno
 import hashlib
 import hmac
+import io
 import json
 import logging
 import os
@@ -25,11 +26,14 @@ import yaml
 from pivot import display, exceptions, gc_guard, project, registry, yaml_config
 from pivot import state_dir as state_dir_mod
 from pivot.config import models as config_models
+from pivot.storage import lock
 
 if TYPE_CHECKING:
     import pathlib
 
     import pydantic_core
+
+    from pivot.storage import workspace
 
 logger = logging.getLogger(__name__)
 
@@ -53,8 +57,15 @@ def load_params_yaml(
     path: pathlib.Path | None = None,
     *,
     validate_values: bool = True,
+    foresee: lock.ForeseenStores | None,
 ) -> ParamsOverrides:
     """Load params.yaml from the project root (or ``path``) and check it against ``pipeline``.
+
+    The file is read as the run's step 11 reads it (``engine.start``): from the disk (``foresee``
+    None, the run's and every caller's outside a prediction), or, in a prediction, as the run's
+    start leaves it (``foresee``, its one foresight): the bytes a restore of the start wrote there
+    (``state_dir.View.restored``), from the cache as the run's reads leave it, and none where the
+    start removes what the path reaches, a leftover the path links into included.
 
     Keys are qualified stage names (``<pipeline>/<stage>``); a key without ``@...`` applies to
     every variant of that stage. Returns stage_name -> param_dict, or an empty dict when the
@@ -85,12 +96,16 @@ def load_params_yaml(
     if path is None:
         path = project.get_project_root() / "params.yaml"
 
-    if not path.exists():
+    view = lock.view_of(foresee)
+    restored = view.restored(path)
+    if (restored is None and not state_dir_mod.exists(view, path)) or (
+        restored is not None and not restored.holds()
+    ):
         return {}
     # Parsed here, not in a helper function: a frame between this function and the walk would
     # lower the deepest YAML the base accepts.
     try:
-        with gc_guard.pause_gc(), open(path) as f:
+        with gc_guard.pause_gc(), _params_file(path, restored, foresee) as f:
             data: object = yaml.load(f, Loader=yaml_config.Loader)
     except RecursionError:
         raise exceptions.ParamsError(f"Failed to parse {path}: YAML is nested too deep") from None
@@ -162,6 +177,26 @@ def load_params_yaml(
     if errors:
         raise exceptions.PipelineConfigError(display.join("\n", errors))
     return result
+
+
+def _params_file(
+    path: pathlib.Path, restored: workspace.RestoredAt | None, foresee: lock.ForeseenStores | None
+) -> typing.IO[str]:
+    """The params file at ``path``, open for reading as the run's step 11 opens it: the disk's,
+    or, where a restore of the run's start writes it (``restored``), that restore's file, read
+    from the cache as the run's reads leave it (``foresee.published``).
+
+    Raises:
+        OSError: The file cannot be opened; ``IsADirectoryError`` where the restore writes a
+            directory there.
+    """
+    if restored is None:
+        return open(path)  # noqa: SIM115 - the caller's ``with`` closes it
+    assert foresee is not None, "only a prediction's view records a restore"
+    record = restored.file()
+    if record is None:
+        raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), os.fspath(path))
+    return io.TextIOWrapper(io.BytesIO(foresee.published.file_bytes(record["hash"])))
 
 
 def _override_errors(

@@ -80,7 +80,15 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   identity and never compared, also when the walk after the miss refuses its tuples; and
   `equals_literal` reads no frozenset's members.
 - **`test_fingerprint_gaps.py`** - CLI regressions for callable class members, dynamic-import spellings, and body imports
-- **`test_no_fingerprint.py`** - Worker skip/re-run behavior for `@no_fingerprint()` stages (file-level hashing)
+- **`test_no_fingerprint.py`** - Worker skip/re-run behavior for `@no_fingerprint()` stages
+  (file-level hashing); a missing code file takes one failed disk computation, and a retained
+  session refreshes a code file's changed resolution once and reuses the new fingerprint.
+- **`../cli/test_code_file_resolution.py`** - Declared-file module lookups follow a prediction's
+  view: removing a link can expose an unreadable module under `..`, or leave no module and no
+  file; both controls keep the link outside the removed output.
+- **`../cli/test_unsafe_fallback_fingerprint.py`** - A fingerprint computed through the
+  prediction's view supplies its own unsafe flag to the run-cache decision; a safe loader is
+  the control.
 - **`test_fingerprint_properties.py`** - Hypothesis properties over generated stage bodies: fresh-process determinism, formatting insensitivity, one-token sensitivity, and `params.yaml` overrides vs. the run-cache key
 - **`test_reload_execution.py`** - Per-run function provenance under sequential and overlapping reloads: a fresh module object reads its own source; kept functions and code objects read the run that compiled them, and identical stage bodies over kept and fresh code get different manifests; code no recorder saw compile, or kept code without compilation provenance, takes the native unreadable path; reentrant, concurrent and after-body `exec_module` overlaps stay unreadable after a later clean reload; a transparent recording wrapper delegates one readable execution; one project loader shared by two module objects keeps each body's source; carried records keep an unreadable loader's identity.
 - **`test_reload_class_markers.py`** - Per-run class provenance: kept and new classes read the runs that built them; each run's own class marker, also after a checked-hash bytecode read and in a copied namespace after a third run; shared-slot preservation of a class constant's identity on one run; classes without marker or admitted line evidence are unreadable, on their first run and after a reload; common class builders keep their body marker and source. Line-evidence controls cover in-bounds methodless and borrowed-method forgeries, late verified and shared-slot factories, and a replaced marker's transition from admitted to unreadable while its method keeps independent provenance, with stage-level reuse and invalidation for admitted class identities. Also covers verified initial authority retiring before a shared-slot reload, and reclamation of dead class-bearing and fresh-module shared-slot runs without losing live markers or retired-origin exclusions.

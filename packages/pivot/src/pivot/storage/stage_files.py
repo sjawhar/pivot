@@ -6,6 +6,7 @@ import pathlib
 from typing import TYPE_CHECKING, Literal, NamedTuple, overload
 
 from pivot import exceptions, metrics, read_warnings, types
+from pivot import state_dir as state_dir_mod
 from pivot.storage import cache, listing, ownership, track
 from pivot.types import FileHashEntry, HashInfo, LockData, is_dir_hash
 
@@ -14,7 +15,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
     from pivot import ignore
-    from pivot import state_dir as state_dir_mod
     from pivot.storage import lock, state
     from pivot.storage import store as store_mod
 
@@ -433,9 +433,10 @@ def hash_output(
     (``cache.hash_directory``, ``cache.hash_file_record``), leaving out unread each member
     ``skipped`` names, a prediction's, the members the run removes before the check
     (``state_dir.View.skipped``). Each link is read through ``view``: one whose resolution meets
-    an entry the run removes first dangles, as the run reads it once that removal ran.
+    an entry the run removes first dangles, as the run reads it once that removal ran, and an
+    entry a restore of the run writes is read as it writes it (``View.restored``).
     """
-    if path.is_dir():
+    if state_dir_mod.is_dir(view, path):
         hashed = cache.hash_directory(
             path,
             state_db,

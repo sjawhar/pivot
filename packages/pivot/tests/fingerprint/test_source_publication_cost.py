@@ -4,6 +4,7 @@ import collections.abc
 import functools
 import importlib.util
 import linecache
+import os
 import pathlib
 import sys
 import types
@@ -139,7 +140,7 @@ def _helper_execute(environment: _Environment) -> tuple[source_work.Work, ...]:
     assert {"execution", "_claim", "_finish_execution"}.issubset(published), work
     _helper_assert_target(module)
     path = cast("str", module.__file__)
-    assert loaded_source.modules_without_one_run({path}) == set()
+    assert loaded_source.modules_without_one_run({path}, resolve=os.path.realpath) == set()
     return work
 
 
@@ -154,7 +155,9 @@ def _helper_reload(environment: _Environment) -> tuple[source_work.Work, ...]:
     path.write_text(_SOURCE.replace("7", "9"))
     _, work = source_work.measure(functools.partial(loader.exec_module, module))
     _helper_assert_target(module, 9)
-    assert loaded_source.modules_without_one_run({str(path)}) == {module.__name__}
+    assert loaded_source.modules_without_one_run({str(path)}, resolve=os.path.realpath) == {
+        module.__name__
+    }
     return work
 
 

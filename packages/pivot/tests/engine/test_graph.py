@@ -13,19 +13,27 @@ from typing import TYPE_CHECKING
 import networkx as nx
 import pytest
 
-from pivot import exceptions, loaders
+from pivot import config, exceptions, loaders
 from pivot.engine import graph, types
 from pivot.executor import core as executor_core
 from pivot.registry import RegistryStageInfo
+from pivot.storage import cache, listing, workspace
 from pivot.storage import store as store_mod
-from pivot.storage import workspace
-from pivot.types import ArtifactIdentity, ArtifactRef, ArtifactTag, OnError
+from pivot.types import (
+    ArtifactIdentity,
+    ArtifactRef,
+    ArtifactTag,
+    DirHash,
+    DirManifestEntry,
+    FileHash,
+    OnError,
+)
 from tests import helpers
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-    from collections.abc import Set as AbstractSet
     from pathlib import Path
+
+    from pivot import state_dir
 
 
 def _artifact_ref(identity: ArtifactIdentity) -> ArtifactRef:
@@ -413,7 +421,7 @@ def test_build_graph_raises_on_missing_dependency(tmp_path: Path) -> None:
         "stage_b": _create_stage("stage_b", [], [ArtifactIdentity("stage_b", "other.csv")]),
     }
 
-    errors = graph.validate_dependency_sources(stages, view=None)
+    errors = graph.validate_dependency_sources(stages, view=workspace.DISK)
     assert len(errors) == 1
 
 
@@ -541,7 +549,12 @@ def _helper_missing_tracked(root: Path, *paths: str) -> list[str]:
     for path in paths:
         helpers.track_without_data(root / path)
     return executor_core.verify_tracked_files(
-        root, writes=False, tolerate_missing=True, outputs={}, links_refused={}
+        root,
+        writes=False,
+        tolerate_missing=True,
+        outputs={},
+        links_refused={},
+        published=cache.Published(config.locate_cache_dir() / "files"),
     ).missing.paths
 
 
@@ -549,17 +562,34 @@ def _helper_runnable(
     stages: dict[str, RegistryStageInfo],
     store: store_mod.WorkspaceStore,
     missing_tracked: list[str],
-    restored_tracked: Mapping[str, AbstractSet[tuple[str, ...]]] | None = None,
+    view: state_dir.View = workspace.DISK,
 ) -> graph.RunnableStages:
-    """``get_runnable_stages`` of a keep-going run across all pipelines."""
+    """``get_runnable_stages`` of a keep-going run across all pipelines, reading through
+    ``view``."""
     return graph.get_runnable_stages(
         stages,
         store,
-        view=workspace.DISK,
+        view=view,
         all_pipelines=True,
         on_error=OnError.KEEP_GOING,
         missing_tracked=missing_tracked,
-        restored_tracked=restored_tracked,
+    )
+
+
+def _helper_restored_file() -> workspace.Restored:
+    """A tracked file as its restore writes it."""
+    return workspace.Restored(FileHash(hash="0123456789abcdef", isexec=False), None, size=1)
+
+
+def _helper_restored_directory(*relpaths: str) -> workspace.Restored:
+    """A tracked directory as its restore writes it, listing the files ``relpaths``."""
+    files = [
+        DirManifestEntry(relpath=relpath, hash="aaaaaaaaaaaaaaaa", size=1, isexec=False)
+        for relpath in relpaths
+    ]
+    return workspace.Restored(
+        DirHash(hash="fedcba9876543210", size=len(files), nfiles=len(files)),
+        listing.DirListing(files=files, empty_dirs=[]),
     )
 
 
@@ -753,18 +783,17 @@ def test_get_runnable_stages_counts_a_path_the_restore_creates_as_present(
     cannot restore is left out either way."""
     [gone] = _helper_missing_tracked(set_project_root, "data/z.csv")
     tracked = set_project_root / "data" / "tracked"
-    restored = {
-        str(set_project_root / "data" / "x.csv"): set[tuple[str, ...]](),
-        str(tracked): {("x.csv",), ("sub",), ("sub", "y.csv")},
-        str(tracked / "inner"): {("deep",), ("deep", "z.csv")},
-    }
+    view = workspace.Foreseen.empty()
+    view.restore(set_project_root / "data" / "x.csv", _helper_restored_file())
+    view.restore(tracked, _helper_restored_directory("x.csv", "sub/y.csv"))
+    view.restore(tracked / "inner", _helper_restored_directory("deep/z.csv"))
     stages = {
         "p/read": _helper_input_stage("p/read", ["x"]),
         "p/other": _helper_input_stage("p/other", ["z"]),
     }
     store = _helper_store(set_project_root, {"x": binding, "z": "data/z.csv"})
 
-    found = _helper_runnable(stages, store, [gone], restored_tracked=restored)
+    found = _helper_runnable(stages, store, [gone], view)
 
     assert found.stages is not None
     assert set(found.stages) == (set() if kept else {"p/read"})
@@ -800,9 +829,10 @@ def test_get_runnable_stages_leaves_out_a_stage_reading_a_restored_directory_hol
         {"images": "data/raw/images", "other": "data/raw/other", "png": "data/raw/images/a.png"},
     )
 
-    found = _helper_runnable(
-        stages, store, missing, restored_tracked={str(raw / "images"): {("a.png",)}}
-    )
+    view = workspace.Foreseen.empty()
+    view.restore(raw / "images", _helper_restored_directory("a.png"))
+
+    found = _helper_runnable(stages, store, missing, view)
 
     assert found.stages is not None
     assert set(found.stages) == {"p/png"}
@@ -828,8 +858,13 @@ def test_get_runnable_stages_counts_a_restored_path_reached_through_a_symlink_as
     stages = {"p/read": _helper_input_stage("p/read", ["x"])}
     store = _helper_store(set_project_root, {"x": "data/alias/x"})
 
-    found = _helper_runnable(stages, store, [], restored_tracked={str(sub / "x"): set()})
-    without = _helper_runnable(stages, store, [], restored_tracked={str(sub / "y"): set()})
+    found_view = workspace.Foreseen.empty()
+    found_view.restore(sub / "x", _helper_restored_file())
+    without_view = workspace.Foreseen.empty()
+    without_view.restore(sub / "y", _helper_restored_file())
+
+    found = _helper_runnable(stages, store, [], found_view)
+    without = _helper_runnable(stages, store, [], without_view)
 
     assert found.stages is not None
     assert set(found.stages) == {"p/read"}
@@ -899,7 +934,12 @@ def test_get_runnable_stages_reports_a_missing_tracked_file_a_fifo_stands_in_onc
     (set_project_root / "data" / "alias").symlink_to("dir/x.csv")
     missing = helpers.call_without_waiting(
         lambda: executor_core.verify_tracked_files(
-            set_project_root, writes=False, tolerate_missing=True, outputs={}, links_refused={}
+            set_project_root,
+            writes=False,
+            tolerate_missing=True,
+            outputs={},
+            links_refused={},
+            published=cache.Published(config.locate_cache_dir() / "files"),
         ).missing.paths,
         lambda: helpers.free_fifo(fifo),
     )

@@ -1990,7 +1990,7 @@ def _helper_error_w36(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase
 def _helper_load_params_yaml(path: pathlib.Path) -> object:
     with compose.Pipeline("p", root=path.parent) as pipeline:
         pass
-    return parameters.load_params_yaml(pipeline, path)
+    return parameters.load_params_yaml(pipeline, path, foresee=None)
 
 
 def _helper_prepare_w27(path: pathlib.Path) -> _Call:

@@ -37,6 +37,7 @@ from pivot import (
 from pivot import status as status_mod
 from pivot.cli import console
 from pivot.cli import status as cli_status
+from pivot.engine import graph as engine_graph
 from pivot.remote import run_cache
 from pivot.storage import cache, lock, state, track
 from pivot.types import RemoteSyncInfo
@@ -2882,6 +2883,131 @@ def test_status_of_a_mapped_stage_the_whole_plan_leaves_unexpanded_shows_the_tar
         "  2 stages: 2 cached, 0 stale",
         "  1 orphaned instance of mapped stages",
     ]
+
+
+# p/wide is mapped over p/plan's directory; p/split reads held, a link into p/wide@a's output, and
+# writes a directory, over which p/part is mapped
+# Synthetic gate coverage: registry metadata gives plain p/before a dependency on the template
+# placeholder data/p/wide.yaml, which no instance writes. Compose would map p/before too.
+_SPLIT_OVER_A_WAITING_INSTANCE_PIPELINE = """\
+import pathlib
+from typing import Annotated
+
+from pivot import Pipeline, directory, loaders, stage
+
+
+@stage
+def plan(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
+
+
+@stage
+def wide(entry: dict[str, int]) -> dict[str, int]:
+    return {"wide": entry["value"]}
+
+
+@stage
+def before(entry: dict[str, int]) -> str:
+    return str(entry["wide"])
+
+
+@stage
+def split(
+    held: pathlib.Path,
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {"y.yaml": {"value": len(held.read_text())}}
+
+
+@stage
+def part(entry: dict[str, int]) -> dict[str, int]:
+    return {"part": entry["value"]}
+
+
+with Pipeline("p") as pipeline:
+    source = plan(pipeline.input("plan.yaml", t=dict[str, int]))
+    wide(pipeline.map(source))
+    before(source["a.yaml"])
+    part(pipeline.map(split(pipeline.input("held", path="data/held.yaml", t=pathlib.Path))))
+
+pipeline.get_stage("p/before")["deps"]["entry"] = pipeline.get_template("p/wide")["info"]["outs"][0]
+pipeline.invalidate_dag_cache()
+"""
+
+
+@pytest.mark.parametrize(
+    ("kept", "removed"),
+    [
+        pytest.param(("y",), ["p/part@z"], id="key-z-left-the-listing"),
+        pytest.param(("y", "z"), [], id="listing-keeps-z"),
+    ],
+)
+def test_status_of_a_mapped_stage_names_the_orphan_its_run_removes_behind_a_waiting_one(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    kept: tuple[str, ...],
+    removed: list[str],
+) -> None:
+    """p/plan, p/wide (over key a), p/split and p/part (over keys y and z) are committed, then
+    p/split over ``kept`` alone; p/plan's input changed since, so p/plan runs and p/wide waits on
+    it. data/held, which p/split reads, is a link into p/wide@a's output. Synthetic registry
+    metadata gives plain p/before, registered before p/split, a dependency on p/wide's template
+    placeholder data/p/wide.yaml. The DAG is typed and acyclic, but no instance writes that
+    placeholder: this is gate coverage, not supported executable dependency semantics. The
+    whole-plan walk takes p/wide before p/split, so p/split waits on p/wide and p/part stays
+    unexpanded. A run of p/part reaches neither p/before nor p/wide: it skips p/split, expands
+    p/part over ``kept`` and removes p/part@z where z left the listing. Targeted status names
+    exactly those orphans, with no lock-file line; untargeted status still names no orphan.
+    """
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "pipeline.py").write_text(_SPLIT_OVER_A_WAITING_INSTANCE_PIPELINE)
+        orphan_removal._plan_files(root, ("a",))
+        (root / "data" / "p" / "wide@a.yaml").write_text("wide: 1\n")
+        (root / "data" / "held.yaml").symlink_to(pathlib.Path("p") / "wide@a.yaml")
+        pipeline = discovery.discover_pipeline(root)
+        assert pipeline is not None
+        assert pipeline.list_stages() == ["p/plan", "p/before", "p/split"]
+        assert pipeline.list_templates() == ["p/wide", "p/part"]
+        stage_dag = pipeline.build_dag()
+        assert sorted(stage_dag.edges()) == [
+            ("p/before", "p/wide"),
+            ("p/part", "p/split"),
+            ("p/wide", "p/plan"),
+        ]
+        assert engine_graph.get_execution_order(stage_dag) == [
+            "p/plan",
+            "p/wide",
+            "p/before",
+            "p/split",
+            "p/part",
+        ]
+        split = root / "data" / "p" / "split"
+        split.mkdir()
+        for key in ("y", "z"):
+            (split / f"{key}.yaml").write_text("value: 1\n")
+            (root / "data" / "p" / f"part@{key}.yaml").write_text("part: 1\n")
+        committed = [
+            runner.invoke(cli.cli, ["commit", target])
+            for target in ("p/plan", "p/wide", "p/split", "p/part")
+        ]
+        for key in {"y", "z"}.difference(kept):
+            (split / f"{key}.yaml").unlink()
+        committed.append(runner.invoke(cli.cli, ["commit", "p/split"]))
+        (root / "data" / "raw" / "plan.yaml").write_text("a: 2\n")
+        shown = runner.invoke(cli.cli, ["status", "p/part", "--json"])
+        predicted = runner.invoke(cli.cli, ["repro", "p/part", "--dry-run", "--json"])
+        untargeted = runner.invoke(cli.cli, ["status", "--json"])
+        ran = runner.invoke(cli.cli, ["repro", "p/part", "--jsonl"])
+        left = sorted(path.stem.removeprefix("part@") for path in split.parent.glob("part@*.yaml"))
+
+    assert [result.exit_code for result in committed] == [0] * 5, [r.output for r in committed]
+    results = (shown, predicted, untargeted, ran)
+    assert [r.exit_code for r in results] == [0] * 4, [r.output for r in results]
+    assert list(json.loads(predicted.stdout).get("would_remove", {})) == removed
+    assert _helper_reports(shown.stdout) == (removed, [])
+    assert _helper_reports(untargeted.stdout) == ([], [])
+    assert left == list(kept), ran.output
 
 
 def test_dry_run_shows_a_mapped_stage_the_run_holds_back_behind_a_stage_it_fails_as_blocked(

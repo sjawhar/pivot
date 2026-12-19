@@ -22,6 +22,7 @@ from pivot import config_files, exceptions, project, read_warnings
 if typing.TYPE_CHECKING:
     from pivot.storage.lock import DirectoryRecord
     from pivot.storage.state import StateDB
+    from pivot.storage.workspace import Restored, RestoredAt
     from pivot.types import HashAndBit
 
 logger = logging.getLogger(__name__)
@@ -577,9 +578,9 @@ def effective_access(path: str | os.PathLike[str], mode: int) -> bool:
 class View(typing.Protocol):
     """How a check reads the workspace: the disk itself, for the run (``storage.workspace.DISK``),
     or the disk as the run's earlier writes leave it, for a prediction, which makes none of them
-    (``storage.workspace.Foreseen``: each entry those writes remove is absent, and each owner
-    write bit their chmods set counts). Every check a prediction shares with the run reads
-    through one."""
+    (``storage.workspace.Foreseen``: each entry those writes remove is absent, each entry they
+    restore reads as restored (``restored``), and each owner write bit their chmods set counts).
+    Every check a prediction shares with the run reads through one."""
 
     def removed(self, path: pathlib.Path) -> bool:
         """Whether the run's earlier writes remove what a read through ``path`` reaches: the
@@ -628,6 +629,25 @@ class View(typing.Protocol):
         that is no directory, ``EACCES`` at a directory this user cannot search, ``ELOOP`` at a
         loop or past 40 links; and ``EISDIR`` where the entry's name is written as a directory (a
         trailing slash, ``.`` or ``..``), which such an open refuses whatever stands there."""
+        ...
+
+    def restored(self, path: pathlib.Path) -> "RestoredAt | None":
+        """What a restore of the run's earlier writes leaves at ``path``: the restored entry that
+        is or holds what a read of ``path`` reaches, by ``path`` as given or resolved through the
+        view, with ``path``'s relpath inside it (``storage.workspace.RestoredAt``). None where
+        no such restore writes it, or a later removal of the writes deleted what it wrote: the
+        read takes the disk through the view. The disk answers None: it holds what the run
+        restored."""
+        ...
+
+    def restored_in(self, directory: pathlib.Path) -> "tuple[tuple[str, Restored], ...]":
+        """Each entry a restore of the run's earlier writes leaves strictly inside ``directory``,
+        as ``(relpath, entry)`` pairs (empty where none); the disk answers empty."""
+        ...
+
+    def standing(self, path: pathlib.Path) -> bool:
+        """Whether an entry stands at ``path`` on the disk itself and the writes leave it there:
+        neither removed nor in the place of an entry a restore writes, so a read may open it."""
         ...
 
 
@@ -1154,7 +1174,7 @@ def is_dir(view: View, path: pathlib.Path) -> bool:
 
 
 # What ``Path.exists()`` and ``Path.is_symlink()`` read as "no such file" on Python 3.13
-# (pathlib's ``_IGNORED_ERRNOS``). ``exists`` and ``_is_symlink`` test errno themselves, not
+# (pathlib's ``_IGNORED_ERRNOS``). ``exists`` and ``is_symlink`` test errno themselves, not
 # through pathlib: from Python 3.14 those methods hide every error, as ``os.path`` does:
 # https://github.com/python/cpython/blob/v3.14.0/Lib/pathlib/__init__.py#L690-L696
 NO_FILE_ERRNO = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP})

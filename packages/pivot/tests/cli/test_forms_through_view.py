@@ -12,6 +12,8 @@ import os
 import shutil
 from typing import TYPE_CHECKING, Any
 
+import pytest
+
 from tests import helpers
 from tests.cli import test_removal_read_view as removal_view
 from tests.cli import test_skip_decision_agreement as agreement
@@ -81,6 +83,11 @@ _Q_LOOKS = (
 _CHECKOUT_MISSING = ("--keep-going", "--checkout-missing")
 
 
+@pytest.fixture(scope="module")
+def projects(tmp_path_factory: pytest.TempPathFactory) -> helpers.SharedProjects:
+    return helpers.SharedProjects(tmp_path_factory, removal_view._PROJECTS)
+
+
 def _instance_linked_to(root: pathlib.Path, target: str) -> pathlib.Path:
     """q/T@x's output data/q/T@x, a directory, replaced by a symlink to ``target`` (relative to
     the project root)."""
@@ -108,7 +115,7 @@ def _copy(root: pathlib.Path, directory: pathlib.Path) -> pathlib.Path:
 
 
 def test_a_link_the_start_removes_leads_no_dependency_into_a_restored_tracked_directory(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects
 ) -> None:
     """q/T was mapped over key x, and q/T@x wrote the directory data/q/T@x; q/T is now plain.
     trk/ is a tracked directory holding x.txt, missing now, and data/q/T@x is a symlink to it.
@@ -119,7 +126,7 @@ def test_a_link_the_start_removes_leads_no_dependency_into_a_restored_tracked_di
     whether the restore brings the dependency back and where it looks the missing dependency up
     among the restored tracked paths: it lies in none, so it is missing, as in the run, and
     trk's x.txt, whose hash matches the lock, does not stand in for it."""
-    root = removal_view._project(tmp_path, removal_view._Q_MAPPED, {"x": 1})
+    root = removal_view._project(projects, tmp_path, removal_view._Q_MAPPED, {"x": 1})
     (root / "trk").mkdir()
     (root / "trk" / "x.txt").write_text("a\n")
     helpers.ok(agreement._cli(root, "track", "trk"))
@@ -157,7 +164,7 @@ def test_a_link_the_start_removes_leads_no_dependency_into_a_restored_tracked_di
 
 
 def test_a_link_the_start_removes_leaves_no_stage_waiting_on_a_mapped_stage_beyond_it(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects
 ) -> None:
     """q/T was mapped over key x, and q/T@x wrote the directory data/q/T@x; q/T is now plain.
     q/T@x/W is mapped over its pipeline's plan, which held key k and now holds j, so q/T@x/W@k
@@ -166,7 +173,7 @@ def test_a_link_the_start_removes_leaves_no_stage_waiting_on_a_mapped_stage_beyo
     removes q/T@x, so W's expansion can remove nothing at T/W@k.yaml, and q/look@x skips. Every
     prediction holds q/T@x/W@k's path by its resolution through that removal, which reaches no
     path q/look@x reads, so none leaves q/look@x waiting on W."""
-    root = removal_view._project(tmp_path, removal_view._Q_MAPPED, {"x": 1})
+    root = removal_view._project(projects, tmp_path, removal_view._Q_MAPPED, {"x": 1})
     removal_view._plan(root, {"k": 1}, "inner.yaml")
     (root / "pipeline.py").write_text(_Q_MAPS_T_AND_W)
     agreement._seed(root, "q/T@x/W")

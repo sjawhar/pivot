@@ -47,10 +47,12 @@ def _helper_kept(directory: pathlib.Path) -> None:
     (directory / "kept.txt").write_text("kept\n")
 
 
-def _helper_words(error: BaseException | bool | None) -> tuple[str, object, object] | bool | None:
-    """What a restore error says: its class, number and the path it names; a restore that is no
-    error (None, or True for a restore that came back) says that."""
-    if error is None or isinstance(error, bool):
+def _helper_words(
+    error: BaseException | bool | None | workspace.Restored,
+) -> tuple[str, object, object] | bool | None | workspace.Restored:
+    """What a restore error says: its class, number and the path it names; a return value stays
+    unchanged."""
+    if error is None or isinstance(error, (bool, workspace.Restored)):
         return error
     assert isinstance(error, OSError), error
     return type(error).__name__, error.errno, str(error.filename)
@@ -233,6 +235,7 @@ def test_restore_problem_reads_a_hard_link_checkout_the_run_removes_first_as_abs
             record,
             cache_dir,
             cache.ForeseenRestores({}, view, state_dir),
+            published=cache.Published(cache_dir),
             checkout_modes=modes,
         )
         shutil.rmtree(path.parent)
@@ -266,7 +269,12 @@ def test_restore_problem_foresees_protected_hard_links_where_the_run_removes_the
     monkeypatch.setattr(os, "geteuid", lambda: os.getuid() + 1)
 
     foreseen = cache.restore_problem(
-        path, record, cache_dir, cache.ForeseenRestores({}, view, state_dir), checkout_modes=modes
+        path,
+        record,
+        cache_dir,
+        cache.ForeseenRestores({}, view, state_dir),
+        published=cache.Published(cache_dir),
+        checkout_modes=modes,
     )
     shutil.rmtree(path.parent)
     after = cache.restore_problem(
@@ -274,6 +282,7 @@ def test_restore_problem_foresees_protected_hard_links_where_the_run_removes_the
         record,
         cache_dir,
         cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir),
+        published=cache.Published(cache_dir),
         checkout_modes=modes,
     )
 
@@ -305,14 +314,20 @@ def test_restore_problem_names_the_restore_lock_by_the_directory_the_run_leaves(
     modes = [cache.CheckoutMode.COPY]
 
     foreseen = cache.restore_problem(
-        path, record, cache_dir, cache.ForeseenRestores({}, view, state_dir), checkout_modes=modes
+        path,
+        record,
+        cache_dir,
+        cache.ForeseenRestores({}, view, state_dir),
+        published=cache.Published(cache_dir),
+        checkout_modes=modes,
     )
     old.unlink()
     restored = cache.restore_from_cache(
         path, record, cache_dir, checkout_modes=modes, state_dir=state_dir
     )
 
-    assert (foreseen, restored) == (None, True)
+    assert isinstance(foreseen, workspace.Restored), foreseen
+    assert restored is True
     assert path.read_text() == "f\n"
 
 
@@ -329,8 +344,9 @@ def test_a_directory_restores_removal_of_a_stale_temporary_is_in_the_view_a_late
     temporary older than an hour, a directory holding left.txt. S's restore removes that
     temporary before it writes (``cache._cleanup_stale_restore_temps``), so a stage that hashes
     data after it reads no temporary. The prediction of S's restore, as a stage's
-    (``store.WorkspaceStore.restore_problem``), records that removal in its view, so its hash of
-    data through the view is that of kept.txt alone, S's files being the restore's to add."""
+    (``store.WorkspaceStore.restore_problem``), records that removal and the restored S in its
+    view, so its hash of data through the view is the run's after the restore: kept.txt and S's
+    files, no temporary."""
     cache_dir = tmp_path / ".pivot" / "cache" / "files"
     source = tmp_path / "source"
     source.mkdir()
@@ -345,11 +361,10 @@ def test_a_directory_restores_removal_of_a_stale_temporary_is_in_the_view_a_late
     (stale / "left.txt").write_text("left")
     old = time.time() - 2 * 3600
     os.utime(stale, (old, old))
-    _helper_kept(tmp_path / "clean")
     workspace_store = store.WorkspaceStore(
         tmp_path,
         "p",
-        {"data": "data", "clean": "clean"},
+        {"data": "data"},
         cache_dir=cache_dir,
         checkout_modes=[cache.CheckoutMode.COPY],
     )
@@ -368,8 +383,8 @@ def test_a_directory_restores_removal_of_a_stale_temporary_is_in_the_view_a_late
         published=cache.Published(cache_dir),
     )
 
-    clean = workspace_store.hash_artifact(_helper_input("clean"), view=workspace.DISK)
-    assert (restored, predicted) == (True, clean)
+    ran = workspace_store.hash_artifact(_helper_input("data"), view=workspace.DISK)
+    assert (restored, predicted) == (True, ran)
     assert sorted(os.listdir(data)) == ["S", "kept.txt"]
 
 
@@ -395,7 +410,13 @@ def test_a_file_restores_clear_of_a_killed_restores_leftover_is_in_the_view_a_la
     modes = [cache.CheckoutMode.COPY]
 
     problem = cache.restore_problem(
-        path, record, cache_dir, foreseen, checkout_modes=modes, held_only=True
+        path,
+        record,
+        cache_dir,
+        foreseen,
+        published=cache.Published(cache_dir),
+        checkout_modes=modes,
+        held_only=True,
     )
     predicted = workspace_store.hash_artifact(_helper_input("data"), view=foreseen.workspace)
     restored = cache.restore_from_cache(
@@ -403,5 +424,45 @@ def test_a_file_restores_clear_of_a_killed_restores_leftover_is_in_the_view_a_la
     )
 
     clean = workspace_store.hash_artifact(_helper_input("clean"), view=workspace.DISK)
-    assert (problem, restored, predicted) == (None, True, clean)
+    assert isinstance(problem, workspace.Restored), problem
+    assert (restored, predicted) == (True, clean)
     assert sorted(os.listdir(data)) == ["kept.txt", "t.csv"]
+
+
+@pytest.mark.parametrize("present", [False, True], ids=["restored-owner", "present-owner"])
+def test_a_predictive_sweep_reads_the_copy_restored_target_of_its_prefix_lock(
+    tmp_path: pathlib.Path, present: bool
+) -> None:
+    """A prefix lock links to a COPY-restored file, so staging reads the restored target rather
+    than opening the missing pre-restore disk path; an owner already on disk behaves alike."""
+    cache_dir = tmp_path / ".pivot" / "cache" / "files"
+    content = b"lock owner\n"
+    record = _helper_stored(tmp_path, cache_dir, content.decode())
+    owner = tmp_path / "data" / "lock-owner"
+    owner.parent.mkdir()
+    modes = [cache.CheckoutMode.COPY]
+    if present:
+        assert cache.restore_from_cache(owner, record, cache_dir, checkout_modes=modes)
+        os.utime(owner, (0, 0))
+    target = cache.get_cache_path(cache_dir, "ab0123456789abcd")
+    target.parent.mkdir(exist_ok=True)
+    lock_path = target.parent / cache.PREFIX_LOCK
+    lock_path.symlink_to(owner)
+    view = workspace.Foreseen.empty()
+    view.restore(owner, workspace.Restored(record, None, size=len(content)))
+
+    predicted = cache.staging_problem(target, view)
+
+    assert owner.exists() is present, "the prediction materialized the restored owner"
+    assert cache.restore_from_cache(owner, record, cache_dir, checkout_modes=modes)
+    os.utime(owner, (0, 0))
+    materialized = cache.staging_problem(target, workspace.Foreseen.empty())
+    before = (owner.read_bytes(), owner.stat().st_mode, owner.stat().st_ino)
+    with cache.staged_cache_file(target) as staged:
+        staged.write_bytes(b"downloaded bytes")
+        assert staged.read_bytes() == b"downloaded bytes"
+    assert not staged.exists()
+    assert (owner.read_bytes(), owner.stat().st_mode, owner.stat().st_ino) == before
+    assert owner.read_bytes() == content
+    assert os.readlink(lock_path) == str(owner)
+    assert (predicted, materialized) == (None, None), (predicted, materialized)

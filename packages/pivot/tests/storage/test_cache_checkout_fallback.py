@@ -53,7 +53,14 @@ def test_a_swap_refused_in_a_sticky_directory_falls_back_to_the_next_checkout_mo
 
     with monkeypatch.context() as other_user:
         helpers.stat_names_another_owner(other_user, path.parent, path)
-        predicted = cache.restore_problem(path, record, cache_dir, foreseen, checkout_modes=modes)
+        predicted = cache.restore_problem(
+            path,
+            record,
+            cache_dir,
+            foreseen,
+            published=cache.Published(cache_dir),
+            checkout_modes=modes,
+        )
     monkeypatch.setattr(
         pathlib.Path,
         "replace",
@@ -63,6 +70,7 @@ def test_a_swap_refused_in_a_sticky_directory_falls_back_to_the_next_checkout_mo
         path, record, cache_dir, checkout_modes=modes, state_dir=state_dir
     )
 
-    assert (predicted, restored, foreseen.workspace.bits()) == (None, True, frozenset())
+    assert isinstance(predicted, workspace.Restored), predicted
+    assert (restored, foreseen.workspace.bits()) == (True, frozenset())
     assert (os.readlink(path), os.lstat(path).st_ino) == (str(target), linked.st_ino)
     assert [entry.name for entry in path.parent.iterdir()] == [path.name]

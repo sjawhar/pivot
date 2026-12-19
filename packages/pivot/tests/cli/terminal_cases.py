@@ -457,7 +457,7 @@ _STORAGE_LAYOUT_CASES: tuple[LayoutCase, ...] = (
         "import pivot, yaml\nfrom pivot import parameters\n"
         + "pipeline = pivot.Pipeline('p')\n"
         + "pathlib.Path('params.yaml').write_text(yaml.safe_dump({field: {}, 'other': {}}))\n",
-        "catch(lambda: parameters.load_params_yaml(pipeline))",
+        "catch(lambda: parameters.load_params_yaml(pipeline, foresee=None))",
         "params.yaml key '{field}' names no stage; keys are '<pipeline>/<stage>'\n"
         + "params.yaml key 'other' names no stage; keys are '<pipeline>/<stage>'",
     ),
@@ -498,8 +498,11 @@ _STORAGE_LAYOUT_CASES: tuple[LayoutCase, ...] = (
     ),
     _layout(
         "code_files.code_files",
-        "from pivot import code_files\n" + "def local():\n    return None\n",
-        "catch(lambda: code_files.code_files(local, ['../' + field, '../other'], pathlib.Path.cwd(), 'p/s'))",
+        "from pivot import code_files\n"
+        + "from pivot.storage import workspace\n"
+        + "def local():\n    return None\n",
+        "catch(lambda: code_files.code_files(local, ['../' + field, '../other'], "
+        + "pathlib.Path.cwd(), 'p/s', workspace.DISK))",
         "Stage 'p/s': the code_deps entry '../{field}'"
         + _CODE_REMEDY
         + "\nStage 'p/s': the code_deps entry '../other'"

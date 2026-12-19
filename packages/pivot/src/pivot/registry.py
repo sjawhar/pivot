@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import contextvars
 import copy
 import dataclasses
 import functools
@@ -36,7 +35,6 @@ from pivot import (
     stage_def,
     types,
 )
-from pivot import state_dir as state_dir_mod
 from pivot.storage import lock, workspace
 from pivot.storage import store as store_mod
 
@@ -44,6 +42,8 @@ if TYPE_CHECKING:
     from inspect import Signature
 
     from networkx import DiGraph
+
+    from pivot import state_dir as state_dir_mod
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +110,7 @@ class RegistryStageInfo(TypedDict):
     unsafe_fingerprint: bool
     read_submodules: NotRequired[tuple[str, ...]]
     source_evidence: NotRequired[fingerprint.SourceEvidence]
-    hashed_code_files: NotRequired[dict[str, str]]
+    hashed_code_files: NotRequired[dict[str, code_files.Hashed]]
     instance_of: NotRequired[str]
 
 
@@ -362,19 +362,7 @@ class StageRegistry:
         if info["fingerprint"] is None or (
             "source_evidence" in info and not info["source_evidence"].reusable()
         ):
-            hashed = dict[str, str]()
-            token = _hashed_code_files.set(hashed)
-            try:
-                computed, evidence = fingerprint.until_current(
-                    functools.partial(compute_fingerprint, stage_name, info)
-                )
-            finally:
-                _hashed_code_files.reset(token)
-            info["fingerprint"] = computed.manifest
-            info["unsafe_fingerprint"] = computed.unsafe
-            info["read_submodules"] = computed.read_submodules
-            info["hashed_code_files"] = hashed
-            info["source_evidence"] = evidence
+            return refresh_fingerprint(info)[0].manifest
         return info["fingerprint"]
 
     def build_dag(self) -> DiGraph[str]:
@@ -683,69 +671,93 @@ class ComputedFingerprint(NamedTuple):
     read_submodules: tuple[str, ...]
 
 
-# The ``file:`` keys whose digests the disk gave a ``@no_fingerprint`` stage's fingerprint, with
-# the resolved paths they hashed, for `StageRegistry.ensure_fingerprint` to cache beside it:
-# `ComputedFingerprint` is pivot.api's and carries no such field, and a caller may replace
-# `compute_fingerprint` by a function of the stage's name and entry alone.
-_hashed_code_files = contextvars.ContextVar[dict[str, str] | None](
-    "registry_hashed_code_files", default=None
-)
-
-
 def compute_fingerprint(
     stage_name: str, info: RegistryStageInfo, *, use_manifest_cache: bool = True
 ) -> ComputedFingerprint:
     """Compute a stage's fingerprint (`ComputedFingerprint`) at the caller's depth, or again at a
     fixed depth where the walk reached a recursion bound, so every surface meets each bound at
     the same place (`depth_bound.first_at_caller_depth`)."""
+    computed, _hashed = _fingerprint_and_hashed(
+        stage_name, info, use_manifest_cache=use_manifest_cache
+    )
+    return computed
+
+
+def refresh_fingerprint(
+    info: RegistryStageInfo,
+) -> tuple[ComputedFingerprint, fingerprint.SourceEvidence]:
+    """Compute ``info``'s disk fingerprint and replace its cached entries in place: for
+    ``StageRegistry.ensure_fingerprint`` and for the run's own disk view once a code file moved
+    or changed since the session cached it (``stage_code._fingerprint``). Never called for a
+    prediction's view."""
+    (computed, hashed), evidence = fingerprint.until_current(
+        functools.partial(_fingerprint_and_hashed, info["name"], info)
+    )
+    info["fingerprint"] = computed.manifest
+    info["unsafe_fingerprint"] = computed.unsafe
+    info["read_submodules"] = computed.read_submodules
+    info["hashed_code_files"] = hashed
+    info["source_evidence"] = evidence
+    return computed, evidence
+
+
+def fingerprint_through(
+    info: RegistryStageInfo, view: state_dir_mod.View
+) -> tuple[ComputedFingerprint, fingerprint.SourceEvidence]:
+    """The fingerprint of the ``@no_fingerprint`` stage ``info`` registers, and the source
+    evidence it was computed from, as the run computes it at the stage's turn: its code files
+    read where ``view`` reads the workspace, each file an earlier restore writes taking the digest
+    the view records (``code_files.file_entries``). Kept in no cache: the registry's fingerprint
+    stays the disk's (``StageRegistry.ensure_fingerprint``)."""
+    (computed, _hashed), evidence = fingerprint.until_current(
+        functools.partial(_fingerprint_through_view, info["name"], info, view=view)
+    )
+    return computed, evidence
+
+
+def _fingerprint_and_hashed(
+    stage_name: str, info: RegistryStageInfo, *, use_manifest_cache: bool = True
+) -> tuple[ComputedFingerprint, dict[str, code_files.Hashed]]:
+    """`compute_fingerprint`, and each ``file:`` key whose digest the disk gave, with the
+    resolved path it hashed (`code_files.FileEntries.hashed`), which
+    `StageRegistry.ensure_fingerprint` caches beside the fingerprint; none for a stage that is
+    not ``@no_fingerprint``."""
+    return _fingerprint_through_view(
+        stage_name, info, use_manifest_cache=use_manifest_cache, view=workspace.DISK
+    )
+
+
+def _fingerprint_through_view(
+    stage_name: str,
+    info: RegistryStageInfo,
+    *,
+    use_manifest_cache: bool = True,
+    view: state_dir_mod.View,
+) -> tuple[ComputedFingerprint, dict[str, code_files.Hashed]]:
+    """`_fingerprint_and_hashed` with the stage's code files read through ``view``, at the caller's
+    depth or again at a fixed depth (`depth_bound`)."""
     return depth_bound.first_at_caller_depth(
         functools.partial(
             _compute_stage_fingerprint,
             stage_name,
             info,
             use_manifest_cache=use_manifest_cache,
-            view=workspace.DISK,
-            restored=None,
-            hashed=_hashed_code_files.get(),
+            view=view,
         )
     )
 
 
-def fingerprint_through(
-    info: RegistryStageInfo, view: state_dir_mod.View, restored: code_files.RestoredDigest | None
-) -> tuple[ComputedFingerprint, fingerprint.SourceEvidence]:
-    """The fingerprint of the ``@no_fingerprint`` stage ``info`` registers, and the source
-    evidence it was computed from, as the run computes it at the stage's turn: its code files
-    read where ``view`` reads the workspace, each file the run's start restores taking the digest
-    ``restored``, where given, gives it (``code_files.file_entries``). Kept in no cache: the
-    registry's fingerprint stays the disk's (``StageRegistry.ensure_fingerprint``)."""
-    compute = functools.partial(
-        _compute_stage_fingerprint,
-        info["name"],
-        info,
-        use_manifest_cache=True,
-        view=view,
-        restored=restored,
-        hashed=None,
-    )
-    return fingerprint.until_current(functools.partial(depth_bound.first_at_caller_depth, compute))
-
-
-def _compute_stage_fingerprint(  # noqa: PLR0913 - how the stage's code files are read
+def _compute_stage_fingerprint(
     stage_name: str,
     info: RegistryStageInfo,
     *,
     use_manifest_cache: bool,
     view: state_dir_mod.View,
-    restored: code_files.RestoredDigest | None,
-    hashed: dict[str, str] | None,
-) -> ComputedFingerprint:
-    """`compute_fingerprint`, read from the whole manifest on a manifest-cache hit or miss alike,
-    its code files read as ``view`` and ``restored`` give them, and ``hashed``, where given,
-    holding only this computation's paths hashed from the disk (`code_files.FileEntries.hashed`);
-    each error wrapped in the one that names the stage (`code_files.fingerprinting_failed`)."""
-    if hashed is not None:
-        hashed.clear()
+) -> tuple[ComputedFingerprint, dict[str, code_files.Hashed]]:
+    """`_fingerprint_and_hashed`, read from the whole manifest on a manifest-cache hit or miss
+    alike; each error wrapped in the one that names the stage
+    (`fingerprint.fingerprinting_failed`)."""
+    hashed = dict[str, code_files.Hashed]()
     try:
         with fingerprint.stage_fingerprint_scope(stage_name) as scope:
             no_fp = info["no_fingerprint"]
@@ -756,12 +768,9 @@ def _compute_stage_fingerprint(  # noqa: PLR0913 - how the stage's code files ar
                     project.get_project_root(),
                     stage_name,
                     view,
-                    restored,
                     None,
                 )
-                result = read.entries
-                if hashed is not None:
-                    hashed.update(read.hashed)
+                result, hashed = read.entries, read.hashed
                 # The walk does not read the stage's code, so a scan of it finds what it reads
                 # through a library package; its loaders are walked below.
                 result.update(fingerprint.submodule_entries(info["func"]))
@@ -791,10 +800,10 @@ def _compute_stage_fingerprint(  # noqa: PLR0913 - how the stage's code files ar
             manifest=fingerprint.as_locked(result),
             unsafe=scope["unsafe"],
             read_submodules=fingerprint.read_submodules(result),
-        )
+        ), hashed
     except Exception as exc:
         depth_bound.reached_if(exc)
-        raise code_files.fingerprinting_failed(stage_name, exc) from exc
+        raise fingerprint.fingerprinting_failed(stage_name, exc) from exc
 
 
 def _wiring_manifest(info: RegistryStageInfo) -> dict[str, str]:

@@ -1174,15 +1174,20 @@ def getsource(obj: Callable[..., Any] | types.CodeType, *, follow_wrapped: bool 
     return "".join(inspect.getblock(list(lines[start:])))
 
 
-def _declared_file_paths(state: source_types.Payload, paths: set[str]) -> set[str]:
-    """Select loaded spellings and their captured origins without reverse-expanding aliases."""
+def _declared_file_paths(
+    state: source_types.Payload, paths: set[str], resolve: Callable[[str], str]
+) -> set[str]:
+    """Select loaded spellings and their captured origins without reverse-expanding aliases. A
+    spelling no record names is taken at its resolution, as ``resolve`` gives it: where the
+    caller reads the workspace (``os.path.realpath`` for the disk, a prediction's view for the
+    disk as the run's earlier writes leave it)."""
     selected = set[str]()
     for path in paths:
         absolute = str(pathlib.Path(path).absolute())
         selected.update((path, absolute))
         record = state.by_file.get(path) or state.by_file.get(absolute)
         if record is None:
-            resolved = os.path.realpath(path)
+            resolved = resolve(path)
             selected.add(resolved)
             record = state.by_file.get(resolved)
         if record is not None:
@@ -1190,10 +1195,11 @@ def _declared_file_paths(state: source_types.Payload, paths: set[str]) -> set[st
     return selected
 
 
-def modules_from_files(paths: set[str]) -> set[str]:
-    """Return recorded module names selected directionally from declared file spellings."""
+def modules_from_files(paths: set[str], *, resolve: Callable[[str], str]) -> set[str]:
+    """Return recorded module names selected directionally from declared file spellings, each
+    resolved as ``resolve`` gives it (``_declared_file_paths``)."""
     state = snapshot()
-    file_paths = _declared_file_paths(state, paths)
+    file_paths = _declared_file_paths(state, paths, resolve)
     names = {state.by_file[path].module for path in file_paths if path in state.by_file}
     names.update(
         name
@@ -1209,11 +1215,12 @@ def modules_from_files(paths: set[str]) -> set[str]:
     return names
 
 
-def modules_without_one_run(paths: set[str]) -> set[str]:
-    """Return declared-file refusals from current uncertainty and persistent repeat facts."""
+def modules_without_one_run(paths: set[str], *, resolve: Callable[[str], str]) -> set[str]:
+    """Return declared-file refusals from current uncertainty and persistent repeat facts, each
+    spelling resolved as ``resolve`` gives it (``_declared_file_paths``)."""
     state = snapshot()
     named = set[str]()
-    file_paths = _declared_file_paths(state, paths)
+    file_paths = _declared_file_paths(state, paths, resolve)
     records = {
         state.by_file[path].module: state.by_file[path]
         for path in file_paths

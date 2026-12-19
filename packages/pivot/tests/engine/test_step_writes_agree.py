@@ -73,7 +73,7 @@ import pytest
 import yaml
 
 from conftest import restore_owner_access
-from pivot import cli, compose, config, decision_inputs, expansion, loaders, registry
+from pivot import cli, compose, config, decision_inputs, expansion, loaders, registry, stage_code
 from pivot import state_dir as state_dir_mod
 from pivot import status as status_mod
 from pivot.cli import helpers as cli_helpers
@@ -631,7 +631,7 @@ def _helper_settle_all(
             state_dir = registry.get_stage_state_dir(info, default_state_dir)
             request = settle.SettleRequest(
                 prepare=functools.partial(
-                    decision_inputs.prepare_held,
+                    stage_code.prepare_held,
                     fingerprinting,
                     pipeline,
                     info,

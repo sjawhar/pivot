@@ -67,7 +67,6 @@ from pivot.storage import cache, mounts, state, track
 from tests import helpers
 from tests import test_incremental_checks as incremental
 from tests.cli import keep_going_agreement, start_agreement_cases
-from tests.cli import test_dry_run_keep_going_generated as generated
 from tests.cli import test_skip_decision_agreement as agreement
 
 if TYPE_CHECKING:
@@ -304,11 +303,7 @@ def _class_name(error: BaseException | None) -> str | None:
 # =============================================================================
 
 
-@pytest.fixture(scope="module")
-def base_project(tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
-    """``_PIPELINE`` in a project of its own, its tracked paths tracked, after one run of every
-    stage; each case starts from copies of it."""
-    root = tmp_path_factory.mktemp("start-agreement") / "base"
+def _built_base(root: pathlib.Path) -> dict[str, str]:
     for directory in (".pivot", ".git"):
         (root / directory).mkdir(parents=True)
     (root / "pipeline.py").write_text(_PIPELINE)
@@ -319,6 +314,15 @@ def base_project(tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
     for argv in (["track", *_TRACKED.values()], ["repro"]):
         result = _invoke(root, argv)
         assert result.exit_code == 0, result.output
+    return {}
+
+
+@pytest.fixture(scope="module")
+def base_project(tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
+    """``_PIPELINE`` in a project of its own, its tracked paths tracked, after one run of every
+    stage, built once a session (``helpers.built_once``); each case starts from copies of it."""
+    root = helpers.shared_directory(tmp_path_factory, "start-agreement") / "base"
+    helpers.built_once(root, _built_base)
     return root
 
 
@@ -536,7 +540,7 @@ _SETUP: dict[str, Callable[[pathlib.Path, str], _Modes]] = {
 
 def _prepare(case: start_agreement_cases.Case, base: pathlib.Path, root: pathlib.Path) -> None:
     """A copy of ``base`` at ``root`` with ``case``'s causes set up, the modes they set last."""
-    generated._copy_tree(base, root)
+    helpers.copy_tree(base, root)
     modes = [mode for cause in case.causes for mode in _SETUP[cause.kind](root, cause.subject)]
     for path, mode in modes:
         path.chmod(mode)

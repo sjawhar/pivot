@@ -58,7 +58,6 @@ import psutil
 
 from pivot import (
     config,
-    decision_inputs,
     exceptions,
     fingerprint,
     gc_guard,
@@ -70,6 +69,7 @@ from pivot import (
     reads,
     run_history,
     skip,
+    stage_code,
     stage_def,
     stage_io,
     types,
@@ -591,7 +591,7 @@ def _untrusted_modules(
     loaded_source.record_user_modules()
     if loaded_source.is_worker():
         loaded_source.record_unseen_modules()
-    manifest, used = decision_inputs.used_modules(
+    manifest, used = stage_code.used_modules(
         stage_info["func"],
         stage_info["no_fingerprint"],
         stage_info["declared_code_files"],
@@ -1076,7 +1076,7 @@ class WorkerStageInfo(TypedDict):
     unsafe_fingerprint: bool
     # The stage is `@no_fingerprint`: its declared files are its code, so the imports its body
     # makes get no coverage check; the source-trust check still reads its declared files and its
-    # loaders' code and `owner:` entries (`decision_inputs.used_modules`).
+    # loaders' code and `owner:` entries (`stage_code.used_modules`).
     no_fingerprint: bool
     # Original absolute spellings, preserving links and `..`; AST stages declare no code files.
     declared_code_files: tuple[str, ...]
@@ -1700,9 +1700,9 @@ def execute_stage(
 def effective_source_fingerprint(
     stage_info: WorkerStageInfo, manifest: dict[str, str]
 ) -> dict[str, str]:
-    """``decision_inputs.source_marked_fingerprint`` of ``manifest`` for the stage ``stage_info``
+    """``stage_code.source_marked_fingerprint`` of ``manifest`` for the stage ``stage_info``
     sends, which execution keys its run-cache row and import check on."""
-    return decision_inputs.source_marked_fingerprint(
+    return stage_code.source_marked_fingerprint(
         manifest,
         func=stage_info["func"],
         outs=stage_info["outs"],
