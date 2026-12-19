@@ -12,6 +12,14 @@ run. A tracked file a stage reads itself, missing, its object missing from the c
 in its place, is the start-agreement grid's (``test_start_agreement``); here only the leave-out
 run's `--explain`, which that grid does not run, runs on it. Each test name holds
 ``checkout_missing``.
+
+The fixed cases run in the normal test job: each tree of ``_TREES`` with one leave-out
+prediction and one other (``_fixed``), each prediction on a share of the trees.
+``PIVOT_DIFFERENTIAL_SEEDS=N`` runs cases 0 to N-1 of the full grid (``_FULL``, each tree with
+each prediction) in place of the fixed cases, and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to
+B-1; a range that is empty or reaches past the grid fails the run, in its coverage test
+(``test_checkout_missing_fixed_cases_cover_every_tree_and_prediction``). Each case of the other
+tests sets up a tree of its own, and each runs in the normal test job.
 """
 
 from __future__ import annotations
@@ -20,7 +28,7 @@ import json
 import shutil
 import stat
 import subprocess
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, override
 
 import pytest
 
@@ -33,6 +41,8 @@ from tests.cli import test_skip_decision_agreement as agreement
 if TYPE_CHECKING:
     import pathlib
     from collections.abc import Callable
+
+    from _pytest.mark import ParameterSet
 
 
 # =============================================================================
@@ -67,6 +77,9 @@ with Pipeline("test") as pipeline:
 """
 
 _LEAVE_OUT = ("repro", "--all", "--keep-going")
+_LEAVE_OUT_RUN = (*_LEAVE_OUT, "--jsonl")
+_RESTORING_RUN = ("repro", "--json")
+"""The run outside leave-out mode that restores, whose restored paths each case checks."""
 
 
 class _Surface(NamedTuple):
@@ -81,14 +94,17 @@ class _Surface(NamedTuple):
 def _surfaces(stage: str) -> dict[str, _Surface]:
     """Each prediction of a run with `--checkout-missing`, by name, for a project whose stage
     of interest is ``stage``."""
-    leave_out_run = (*_LEAVE_OUT, "--jsonl")
     return {
-        "leave_out_dry_run": _Surface((*_LEAVE_OUT, "--dry-run", "--json"), leave_out_run),
-        "leave_out_explain": _Surface((*_LEAVE_OUT, "--explain"), leave_out_run, text=True),
-        "dry_run": _Surface(("repro", "--dry-run", "--json"), ("repro", "--json")),
-        "explain": _Surface(("repro", "--explain"), ("repro", "--json"), text=True),
+        "leave_out_dry_run": _Surface((*_LEAVE_OUT, "--dry-run", "--json"), _LEAVE_OUT_RUN),
+        "leave_out_explain": _Surface((*_LEAVE_OUT, "--explain"), _LEAVE_OUT_RUN, text=True),
+        "dry_run": _Surface(("repro", "--dry-run", "--json"), _RESTORING_RUN),
+        "explain": _Surface(("repro", "--explain"), _RESTORING_RUN, text=True),
         "run_dry_run": _Surface(("run", stage, "--dry-run", "--json"), ("run", stage, "--json")),
     }
+
+
+_LEAVE_OUT_SURFACES = ("leave_out_dry_run", "leave_out_explain")
+_OTHER_SURFACES = ("dry_run", "explain", "run_dry_run")
 
 
 @pytest.fixture(scope="module")
@@ -332,6 +348,53 @@ _GRID_TREES = {
 }
 
 
+class _Pair(NamedTuple):
+    """A case of the full grid: a tree of ``_TREES`` and a prediction of ``_surfaces``, both by
+    name."""
+
+    tree: str
+    surface: str
+
+    @override
+    def __str__(self) -> str:
+        return f"{self.tree}:{self.surface}"
+
+
+_FULL = [
+    _Pair(tree, surface) for tree in _TREES for surface in (*_LEAVE_OUT_SURFACES, *_OTHER_SURFACES)
+]
+
+
+def _fixed() -> list[_Pair]:
+    """Each tree with one leave-out prediction and one other, each list taken in turn down the
+    trees: every case makes the leave-out run and the restoring run (``_RESTORING_RUN``), which
+    its other checks read."""
+    return [
+        pair
+        for index, tree in enumerate(_TREES)
+        for pair in (
+            _Pair(tree, _LEAVE_OUT_SURFACES[index % len(_LEAVE_OUT_SURFACES)]),
+            _Pair(tree, _OTHER_SURFACES[index % len(_OTHER_SURFACES)]),
+        )
+    ]
+
+
+def _tree_params() -> list[ParameterSet]:
+    """Each tree the cases (``helpers.seeded_cases``) hold, with the predictions they run on it."""
+    chosen = dict[str, list[str]]()
+    for pair in helpers.seeded_cases(_FULL, _fixed()):
+        chosen.setdefault(pair.tree, []).append(pair.surface)
+    return [pytest.param(tree, tuple(surfaces), id=tree) for tree, surfaces in chosen.items()]
+
+
+def _covered(pairs: list[_Pair]) -> set[str]:
+    """What ``pairs`` hold between them: each tree and each prediction."""
+    return {
+        *(f"tree {pair.tree}" for pair in pairs),
+        *(f"prediction {pair.surface}" for pair in pairs),
+    }
+
+
 def _projects(
     initialized: pathlib.Path, tmp_path: pathlib.Path, tree: _Tree, copies: int
 ) -> list[tuple[pathlib.Path, pathlib.Path]]:
@@ -390,19 +453,25 @@ def _assert_agree(
     assert _decisions(surface, predicted) == decided, shown
 
 
-@pytest.mark.parametrize("name", list(_TREES))
+@pytest.mark.parametrize(("name", "chosen"), _tree_params())
 def test_checkout_missing_predictions_agree_with_the_run(
-    tmp_path: pathlib.Path, initialized: pathlib.Path, name: str
+    tmp_path: pathlib.Path, initialized: pathlib.Path, name: str, chosen: tuple[str, ...]
 ) -> None:
-    """On each tree, each prediction with --checkout-missing (``_surfaces``), on one copy of
-    the tree, agrees with the run it predicts on another (``_assert_agree``), and the run gives
-    the stage of interest the tree's outcome. Each prediction restores nothing: it leaves each
-    entry of the workspace as it was (``_entries``), though the run outside leave-out mode
-    brings back each of the tree's restored paths."""
+    """On each tree, each prediction with --checkout-missing that the case runs on it
+    (``chosen``, by its name in ``_surfaces``), on one copy of the tree, agrees with the run it
+    predicts on another (``_assert_agree``), and the leave-out run gives the stage of interest
+    the tree's outcome. Each prediction restores nothing: it leaves each entry of the workspace
+    as it was (``_entries``), though the restoring run (``_RESTORING_RUN``) brings back each of
+    the tree's restored paths."""
     tree = _TREES[name]
     stage = "test/" + tree.call.partition("(")[0]
-    surfaces = _surfaces(stage)
-    runs = list(dict.fromkeys(surface.run for surface in surfaces.values()))
+    every = _surfaces(stage)
+    surfaces = {surface_name: every[surface_name] for surface_name in chosen}
+    runs = list(
+        dict.fromkeys(
+            [_LEAVE_OUT_RUN, _RESTORING_RUN, *(surface.run for surface in surfaces.values())]
+        )
+    )
     (predicting, home), *copies = _projects(initialized, tmp_path, tree, len(runs))
     before = _entries(predicting)
     predicted = dict[str, subprocess.CompletedProcess[str]]()
@@ -421,12 +490,12 @@ def test_checkout_missing_predictions_agree_with_the_run(
             f"{name}: {surface_name}", predicted[surface_name], surface, run, (predicting, root)
         )
 
-    restoring_root, _ = ran[surfaces["dry_run"].run]
+    restoring_root, _ = ran[_RESTORING_RUN]
     after_restore = _entries(restoring_root)
     for relpath in tree.restored:
         assert after_restore.get(relpath) not in (None, before.get(relpath)), f"{name}: {relpath}"
 
-    leave_out_root, leave_out_run = ran[(*_LEAVE_OUT, "--jsonl")]
+    leave_out_root, leave_out_run = ran[_LEAVE_OUT_RUN]
     completed = helpers.completed_stages(leave_out_run.stdout)
     outcome = completed[stage]["outcome"] if stage in completed else None
     assert outcome == tree.outcome, leave_out_run.stdout + leave_out_run.stderr
@@ -1110,3 +1179,16 @@ def test_checkout_missing_checkout_leaves_out_a_directory_it_links_as_the_whole_
     document, _ = helpers.dry_run_keep_going(root, home)
     stages = document["stages"]
     assert (stages["p/plan"]["outcome"], stages["p/cut"]["outcome"]) == ("run", "waits"), stages
+
+
+def test_checkout_missing_fixed_cases_cover_every_tree_and_prediction() -> None:
+    """The fixed cases (``_fixed``) are cases of the full grid and hold between them each tree of
+    ``_TREES`` and each prediction of ``_surfaces``, which the full grid pairs with each tree;
+    and a set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid, at least one."""
+    fixed = _fixed()
+    outside = helpers.seeded_range_outside(_FULL)
+
+    assert [str(pair) for pair in fixed if pair not in _FULL] == []
+    assert {pair.surface for pair in _FULL} == set(_surfaces("test/read"))
+    assert sorted(_covered(_FULL) - _covered(fixed)) == []
+    assert outside is None, outside

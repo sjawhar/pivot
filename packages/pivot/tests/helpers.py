@@ -16,8 +16,8 @@ holds a line feed or whose conversion raises, a YAML alias chain that doubles at
 characters that reorder or break a line, a module imported before Pivot's import recorder is
 installed, venvs that CI-only tests install with uv, a stage's registry entry with one JSON
 dependency, what the coordinator sends a worker to run a stage on raw.txt and that run with its
-deferred writes applied, and an edit a
-file watcher sees as one change."""
+deferred writes applied, an edit a file watcher sees as one change, and the cases of a test's
+full grid that ``PIVOT_DIFFERENTIAL_SEEDS`` names."""
 
 # pyright: reportMissingImports=false, reportImplicitRelativeImport=false
 
@@ -2107,3 +2107,42 @@ def wait_for_child(pid: int, timeout: float, hung: str) -> int:
             with contextlib.suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGKILL)
             os.waitpid(pid, 0)
+
+
+SEEDS_VARIABLE = "PIVOT_DIFFERENTIAL_SEEDS"
+"""Names a range of each full grid of the agreement and guard tests (``seeded_cases``), which a
+long run takes in place of the fixed cases the normal test job runs."""
+
+
+def seeded_range() -> tuple[int, int] | None:
+    """The range ``PIVOT_DIFFERENTIAL_SEEDS`` names, ``N`` as (0, N) and ``A:B`` as (A, B), or
+    None where it is not set; a value of neither form raises ``ValueError``."""
+    value = os.environ.get(SEEDS_VARIABLE)
+    if value is None:
+        return None
+    first, colon, last = value.partition(":")
+    return (int(first), int(last)) if colon else (0, int(value))
+
+
+def seeded_cases[Case](full: Sequence[Case], fixed: Sequence[Case]) -> list[Case]:
+    """``fixed``, or the cases of ``full`` in the range ``PIVOT_DIFFERENTIAL_SEEDS`` names
+    (``seeded_range``), cut to ``full``. A test module that imports another takes that module's
+    cases too, under a range made for its own grid, so a range past ``full`` is refused by the
+    coverage test of the module being run (``seeded_range_outside``), not here."""
+    named = seeded_range()
+    if named is None:
+        return list(fixed)
+    begin, end = named
+    return list(full[max(begin, 0) : max(end, 0)])
+
+
+def seeded_range_outside(full: Sequence[object]) -> str | None:
+    """Why the range ``PIVOT_DIFFERENTIAL_SEEDS`` names is no range of ``full``: it names no
+    case, or one past ``full``; None where it is one, or the variable is not set."""
+    named = seeded_range()
+    if named is None or 0 <= named[0] < named[1] <= len(full):
+        return None
+    return (
+        f"{SEEDS_VARIABLE}={os.environ[SEEDS_VARIABLE]} names cases outside the full grid, "
+        + f"cases 0 to {len(full) - 1}, or none"
+    )

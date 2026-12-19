@@ -9,6 +9,14 @@ Each test runs in this process. A project with a remote has one, ``origin``, a f
 the in-process moto server: clone A runs it with `pivot repro --push`, which sends each stage's
 objects and row there, and clone B, at another path, holds the project alone. The surfaces read
 one copy of an input's project, and each run takes a copy of its own.
+
+The normal test job reads every surface and makes every run of the inputs of ``_EVERY_SURFACE``,
+and reads each other input on its part of the surfaces (``_PARTS``). ``PIVOT_DIFFERENTIAL_SEEDS=N``
+runs cases 0 to N-1 of the full grid (``_FULL``: each input on every surface, with every run) in
+place of these, and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1. A value that is neither
+fails the run. Every module a test file imports reads the one variable, so each module takes the
+part of the range inside its own grid, and only the coverage test of the module being run fails
+on a range that is empty or reaches past its grid.
 """
 
 from __future__ import annotations
@@ -40,6 +48,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping
 
     import click.testing
+    from _pytest.mark import ParameterSet
 
     from pivot.registry import PipelineLike
 
@@ -933,12 +942,13 @@ _SURFACES = {
 }
 
 
-def _read_surfaces(asked: _Asked) -> dict[str, _Shown]:
-    """What each surface shows in ``asked``'s project, but the pull in a project with no remote."""
+def _read_surfaces(asked: _Asked, labels: Iterable[str]) -> dict[str, _Shown]:
+    """What each surface of ``labels`` shows in ``asked``'s project, but the pull in a project
+    with no remote."""
     return {
-        label: surface.read(asked)
-        for label, surface in _SURFACES.items()
-        if asked.remote or not surface.remote_only
+        label: _SURFACES[label].read(asked)
+        for label in labels
+        if asked.remote or not _SURFACES[label].remote_only
     }
 
 
@@ -1087,34 +1097,114 @@ def _key_departures(
     return [] if pushed == run_key else [f"the run key {run_key} is not the remote's {pushed}"]
 
 
-@pytest.mark.parametrize("case", _INPUTS)
+type _Values = tuple[_Input, tuple[str, ...], tuple[_Command, ...]]
+"""A case's values: its input, the surfaces read in its project, and the runs made of it."""
+
+_FULL = [
+    pytest.param(param.values[0], tuple(_SURFACES), _RUNS, id=param.id, marks=param.marks)
+    for param in _INPUTS
+]
+"""Each input on every surface, with every run."""
+
+_EVERY_SURFACE = frozenset(
+    {
+        "unreadable-object",
+        "read-only-mount",
+        "remote-row-read-only-output",
+        "remote-row-read-only-output-objects-cached",
+        "remote-row-unclassifiable-link",
+        "remote-row-unrecorded-empty-directory",
+    }
+)
+"""The inputs the normal test job reads on every surface and runs with every run: a matching
+lock whose restore fails after its decision, and a remote row whose restore fails after its
+decision or that the run gives up before any step fails."""
+
+_PARTS: dict[str, tuple[tuple[str, ...], tuple[_Command, ...]]] = {
+    "another-users-directory-owner-bit-set": (
+        ("stage_decisions", "status", "run --explain", "the RPC explain"),
+        _RUNS,
+    ),
+    "another-users-directory-owner-bit-clear": (
+        ("status --json", "repro --explain", "run --dry-run --json"),
+        _RUNS,
+    ),
+    "hardlink-to-an-executable-object": (
+        ("status --explain --json", "repro --dry-run --json", "run --dry-run"),
+        _RUNS,
+    ),
+    "output-directory-linked-to-nothing": (
+        ("status --explain", "repro --dry-run", "verify"),
+        _RUNS,
+    ),
+    "remote-row-unrecorded-empty-directory-then-read-only-output": (
+        (
+            "stage_decisions",
+            "status --explain --json",
+            "status --explain",
+            "repro --dry-run",
+            "pull --remote-run-cache",
+        ),
+        (_KEPT_GOING,),
+    ),
+    "remote-row-read-object-held-by-a-directory": (
+        ("status --json", "status", "repro --explain", "repro --dry-run --json"),
+        (_KEPT_GOING,),
+    ),
+}
+"""The surfaces the normal test job reads each other input on, beside the leave-out dry run, and
+its runs. A remote row meets its fault only on a surface that reads the remote's rows, so the
+parts of the two remote rows hold only such surfaces and are run with the keep-going run alone."""
+
+
+def _fixed(param: ParameterSet) -> ParameterSet:
+    """``param``, a case of the full grid, as the normal test job runs it: on every surface, or
+    on its part (``_PARTS``) with the leave-out dry run."""
+    if param.id not in _PARTS:
+        return param
+    surfaces, commands = _PARTS[str(param.id)]
+    return pytest.param(
+        param.values[0],
+        (*surfaces, "the leave-out dry run"),
+        commands,
+        id=param.id,
+        marks=param.marks,
+    )
+
+
+@pytest.mark.parametrize(
+    ("case", "surfaces", "commands"),
+    helpers.seeded_cases(_FULL, [_fixed(param) for param in _FULL]),
+)
 def test_a_step_that_fails_after_its_decision_ends_alike_on_every_surface(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     bucket: helpers.S3Bucket,
     case: _Input,
+    surfaces: tuple[str, ...],
+    commands: tuple[_Command, ...],
 ) -> None:
-    """The table of a step that fails after its decision: each input (``_INPUTS``) on each
-    surface (``_SURFACES``), then each of its runs (``_RUNS``) on a copy of its own. Each
-    surface names the producer with the outcome, run key and source the run decides, and the
-    reason of the run that reads the remote's rows as the surface does: the error its step
-    fails with, where it fails; each stage and mapped stage below it waits on the stages above
-    it, with no run key; every surface counts each stage as not current, where it counts one
-    that cannot run (a stage whose step failed is not current). A surface that reads no remote
-    row decides the producer as the run that reads none (``_Input.without_rows``). Each run
-    fails the producer with that error and blocks the stages below it, or runs it and blocks
-    none; the leave-out dry run agrees with the keep-going run
+    """The table of a step that fails after its decision: an input (``_INPUTS``) on
+    ``surfaces`` (of ``_SURFACES``), then each of ``commands`` (of ``_RUNS``, the keep-going run
+    first) on a copy of its own. Each surface names the producer with the outcome, run key and
+    source the run decides, and the reason of the run that reads the remote's rows as the
+    surface does: the error its step fails with, where it fails; each stage and mapped stage
+    below it waits on the stages above it, with no run key; every surface counts each stage as
+    not current, where it counts one that cannot run (a stage whose step failed is not current).
+    A surface that reads no remote row decides the producer as the run that reads none
+    (``_Input.without_rows``). Each run fails the producer with that error and blocks the stages
+    below it, or runs it and blocks none; the leave-out dry run agrees with the keep-going run
     (``keep_going_agreement.disagreements``)."""
     copy = case.arrange(_Project(runner, tmp_path, monkeypatch, bucket.remote.url))
     with copy() as arranged:
         pipeline, all_stages = _loaded(arranged.root)
         asked = _Asked(runner, pipeline, arranged.remote, tuple(_plain(case)), case.mapped)
         assert set(all_stages) == set(asked.stages), all_stages
-        shown = _read_surfaces(asked)
+        shown = _read_surfaces(asked, surfaces)
         producers = keep_going_agreement.discovered_producers(arranged.root)
     runs = list[_Ran]()
-    for command in _RUNS:
+    for command in commands:
         with copy() as ran_in:
             runs.append(_Ran(command, ran_in, runner.invoke(cli.cli, asked.argv(command))))
 
@@ -1137,3 +1227,27 @@ def test_a_step_that_fails_after_its_decision_ends_alike_on_every_surface(
         producers=producers,
     )
     assert found == [], "\n".join(found)
+
+
+def test_step_failure_fixed_cases_cover_every_input_surface_and_run() -> None:
+    """The fixed cases are those of the full grid, each on surfaces and with runs of its case
+    there, the keep-going run first and the leave-out dry run among the surfaces, and a run that
+    reads no remote row wherever a surface reads none. They read the inputs of ``_EVERY_SURFACE``,
+    and only those, on every surface with every run, and hold between them every surface and
+    every run. A set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid."""
+    full = {param.id: cast("_Values", param.values) for param in _FULL}
+    fixed = {param.id: cast("_Values", _fixed(param).values) for param in _FULL}
+    every = {name for name, values in fixed.items() if values == full[name]}
+    outside = helpers.seeded_range_outside(_FULL)
+
+    assert every == _EVERY_SURFACE
+    assert set(_PARTS) == set(full) - _EVERY_SURFACE
+    for name, (_, surfaces, commands) in fixed.items():
+        assert set(surfaces) <= set(_SURFACES), name
+        assert set(commands) <= set(_RUNS), name
+        assert commands[0] == _KEPT_GOING, name
+        assert "the leave-out dry run" in surfaces, name
+        assert all(_SURFACES[label].rows for label in surfaces) or _RUN in commands, name
+    assert {label for _, surfaces, _ in fixed.values() for label in surfaces} == set(_SURFACES)
+    assert {command for _, _, commands in fixed.values() for command in commands} == set(_RUNS)
+    assert outside is None, outside

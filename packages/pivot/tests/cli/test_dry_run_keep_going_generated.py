@@ -40,8 +40,6 @@ if TYPE_CHECKING:
     from tests.cli.keep_going_cases import Case, Change, ChangeKind, Input, Project
 
 
-_SEEDS_VARIABLE = "PIVOT_DIFFERENTIAL_SEEDS"
-
 # Chosen so that, between them, they generate every kind of change, both run options, every
 # kind of target and each way the restore of a deleted tracked path that --checkout-missing
 # reaches meets each cache object, listing and directory it reads, a file, a member and a whole
@@ -86,11 +84,8 @@ _REMOTE = "s3://bucket/differential"
 
 def _seeds() -> list[int]:
     """The fixed seeds, or the seeds ``PIVOT_DIFFERENTIAL_SEEDS`` names (``N`` or ``A:B``)."""
-    value = os.environ.get(_SEEDS_VARIABLE)
-    if value is None:
-        return list(_FIXED_SEEDS)
-    start, colon, stop = value.partition(":")
-    return list(range(int(start), int(stop))) if colon else list(range(int(value)))
+    named = helpers.seeded_range()
+    return list(_FIXED_SEEDS) if named is None else list(range(*named))
 
 
 # =============================================================================
@@ -504,7 +499,8 @@ def _report(
     user = "root" if uid == 0 else "a user who is not root"
     return (
         f"seed {case.seed}: {len(found)} disagreements; run it again with "
-        + f"{_SEEDS_VARIABLE}={case.seed}:{case.seed + 1} as {user} (this run's uid is {uid}): "
+        + f"{helpers.SEEDS_VARIABLE}={case.seed}:{case.seed + 1} as {user} (this run's uid is "
+        + f"{uid}): "
         + "for root a seed draws the same case but locks no path, so the case printed below, "
         + "its details, holds for this kind of user alone\n"
         + "".join(f"  - {problem}\n" for problem in found)

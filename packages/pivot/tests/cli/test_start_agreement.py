@@ -40,7 +40,8 @@ and, for ``stage_decisions`` alone, a state directory moved since the load (its 
 The fixed cases run in the normal test job, with the two run as processes.
 ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs cases 0 to N-1 of the full grid in place of the fixed cases,
 and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; a range that is empty or reaches past the
-grid fails the run.
+grid fails the run, in its coverage test
+(``test_start_agreement_fixed_cases_cover_every_cause_pair_kind_and_mode``).
 """
 
 from __future__ import annotations
@@ -183,28 +184,9 @@ _INPUT_OF = {"p/other": "data/raw/other.txt", "p/cut": "data/raw/plan.txt"}
 
 _LOCKED_OUT = os.geteuid() != 0
 
-_SEEDS_VARIABLE = "PIVOT_DIFFERENTIAL_SEEDS"
-
 _FULL = start_agreement_cases.full(locked_out=_LOCKED_OUT)
 
 _INDEX = {case: index for index, case in enumerate(_FULL)}
-
-
-def _cases() -> list[start_agreement_cases.Case]:
-    """The fixed cases, or the cases of the full grid ``PIVOT_DIFFERENTIAL_SEEDS`` names (``N``
-    or ``A:B``); a range that names no case, or one past the grid, is refused."""
-    value = os.environ.get(_SEEDS_VARIABLE)
-    if value is None:
-        return start_agreement_cases.fixed(locked_out=_LOCKED_OUT)
-    first, colon, last = value.partition(":")
-    begin, end = (int(first), int(last)) if colon else (0, int(value))
-    if not 0 <= begin < end <= len(_FULL):
-        raise ValueError(
-            f"{_SEEDS_VARIABLE}={value} names cases outside the full grid, cases 0 to "
-            + f"{len(_FULL) - 1}, or none"
-        )
-    return _FULL[begin:end]
-
 
 # =============================================================================
 # Running a command in this process
@@ -1135,7 +1117,7 @@ def _report(
     )
     return (
         f"case {case}: {len(found)} disagreements; run it alone with "
-        + f"{_SEEDS_VARIABLE}={index}:{index + 1} as {user}\n"
+        + f"{helpers.SEEDS_VARIABLE}={index}:{index + 1} as {user}\n"
         + "".join(f"  - {problem}\n" for problem in found)
         + shown
     )
@@ -1281,7 +1263,11 @@ def _refused_alone(
     return found, roots
 
 
-@pytest.mark.parametrize("case", _cases(), ids=str)
+@pytest.mark.parametrize(
+    "case",
+    helpers.seeded_cases(_FULL, start_agreement_cases.fixed(locked_out=_LOCKED_OUT)),
+    ids=str,
+)
 def test_each_prediction_refuses_or_fails_exactly_as_its_run_does(
     case: start_agreement_cases.Case, tmp_path: pathlib.Path, base_project: pathlib.Path
 ) -> None:
@@ -1385,11 +1371,14 @@ def test_start_agreement_fixed_cases_cover_every_cause_pair_kind_and_mode() -> N
     ``start_agreement_cases.full_coverage``, each for a user who is not root: as root, the kinds
     that need one drop out, and this fails. Each case run as processes runs each of the five
     predictions, two as text and three as JSON, and the three runs. Each step of
-    ``engine.start.STEPS`` is reached by a kind or named as reached by none, with why."""
+    ``engine.start.STEPS`` is reached by a kind or named as reached by none, with why. A set
+    ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid, at least one."""
     processes = start_agreement_cases.processes()
     fixed = [*start_agreement_cases.fixed(locked_out=_LOCKED_OUT), *processes]
     full = set(_FULL)
+    outside = helpers.seeded_range_outside(_FULL)
 
+    assert outside is None, outside
     assert [str(case) for case in fixed if case not in full] == []
     for case in processes:
         shown = sorted((surface.group, surface.text) for surface in _predictions(case).values())

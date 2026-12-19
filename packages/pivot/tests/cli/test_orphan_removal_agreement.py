@@ -1,3 +1,15 @@
+"""Each prediction decides the stages after an orphan's removal on the workspace the removal
+leaves, as the run does.
+
+The fixed cases of ``test_a_stage_after_an_expansion_reads_the_workspace_its_removal_left``
+(``_FIXED``) run in the normal test job: each path p/look reads and each place it takes in the
+order. ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs cases 0 to N-1 of its full grid (``_FULL``) in place
+of the fixed cases, and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1. A value that is neither
+fails the run. Every module a test file imports reads the one variable, so each module takes the
+part of the range inside its own grid, and only the coverage test of the module being run fails
+on a range that is empty or reaches past its grid.
+"""
+
 from __future__ import annotations
 
 import json
@@ -94,28 +106,31 @@ def _dropped(tmp_path: pathlib.Path, reader: str, *, first: bool = False) -> pat
     return root
 
 
+# What p/look reads beside its key's file: the directory holding p/cut@x's plot, or that plot
+_HOLDING_DIRECTORY = 'pipeline.input("charts", path="plots/p", t=pathlib.Path)'
+_THE_PLOT = 'pipeline.input("gone", path="plots/p/cut@x.yaml", t=pathlib.Path)'
+
+_FULL = [
+    pytest.param(_HOLDING_DIRECTORY, False, "run", id="a-directory-holding-the-orphans-output"),
+    pytest.param(_THE_PLOT, False, "cannot_run", id="the-orphans-output"),
+    pytest.param(
+        _THE_PLOT, True, "cannot_run", id="the-orphans-output-read-by-a-stage-the-run-expands-first"
+    ),
+]
+"""Each case of ``test_a_stage_after_an_expansion_reads_the_workspace_its_removal_left``: what
+p/look reads, whether it is registered before p/cut and p/pack, and its instances' outcome."""
+
+_FIXED = frozenset(
+    {
+        "a-directory-holding-the-orphans-output",
+        "the-orphans-output-read-by-a-stage-the-run-expands-first",
+    }
+)
+
+
 @pytest.mark.parametrize(
     ("reader", "first", "outcome"),
-    [
-        pytest.param(
-            'pipeline.input("charts", path="plots/p", t=pathlib.Path)',
-            False,
-            "run",
-            id="a-directory-holding-the-orphans-output",
-        ),
-        pytest.param(
-            'pipeline.input("gone", path="plots/p/cut@x.yaml", t=pathlib.Path)',
-            False,
-            "cannot_run",
-            id="the-orphans-output",
-        ),
-        pytest.param(
-            'pipeline.input("gone", path="plots/p/cut@x.yaml", t=pathlib.Path)',
-            True,
-            "cannot_run",
-            id="the-orphans-output-read-by-a-stage-the-run-expands-first",
-        ),
-    ],
+    helpers.seeded_cases(_FULL, [case for case in _FULL if case.id in _FIXED]),
 )
 def test_a_stage_after_an_expansion_reads_the_workspace_its_removal_left(
     tmp_path: pathlib.Path, reader: str, first: bool, outcome: str
@@ -132,6 +147,19 @@ def test_a_stage_after_an_expansion_reads_the_workspace_its_removal_left(
     agreement.assert_agree(predicted, ran)
     assert {name: ran[name].outcome for name in _LOOKS} == dict.fromkeys(_LOOKS, outcome)
     assert not (root / "plots" / "p" / "cut@x.yaml").exists()
+
+
+def test_orphan_removal_fixed_cases_cover_every_read_path_and_place_in_the_order() -> None:
+    """The fixed cases are cases of the full grid and hold between them each path p/look reads
+    and each place it takes in the order that the full grid holds; a set
+    ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid."""
+    fixed = [case for case in _FULL if case.id in _FIXED]
+    outside = helpers.seeded_range_outside(_FULL)
+
+    assert {case.id for case in fixed} == _FIXED
+    assert {case.values[0] for case in fixed} == {case.values[0] for case in _FULL}
+    assert {case.values[1] for case in fixed} == {case.values[1] for case in _FULL}
+    assert outside is None, outside
 
 
 def test_a_removal_the_ownership_check_refuses_leaves_every_file_for_the_stages_after_it(

@@ -15,6 +15,13 @@ the run gives them, and a stage the run blocks as waiting.
 
 The runs keep going after a failure (``--keep-going``), so their results do not depend on timing:
 under fail-fast, a stage that fails can stop a stage settling beside it.
+
+The fixed cases (``_FIXED``) run in the normal test job: each place the run first reads, each
+fault on a lock, and the commands that act on the files beside one fault.
+``PIVOT_DIFFERENTIAL_SEEDS=N`` runs cases 0 to N-1 of the full grid (``_FULL``) in place of the
+fixed cases, and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; a range that is empty or
+reaches past the grid fails the run, in its coverage test
+(``test_unreadable_lock_fixed_cases_cover_every_place_and_fault``).
 """
 
 from __future__ import annotations
@@ -27,7 +34,7 @@ import os
 import re
 import shutil
 import traceback
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, override
 
 import pytest
 import yaml
@@ -218,6 +225,83 @@ _MEMBER = _Case(
     ("m/tree",),
 )
 
+_SITES = {
+    "incremental": _INCREMENTAL,
+    "instance": _INSTANCE,
+    "producer": _PRODUCER,
+    "listing": _LISTING,
+    "member": _MEMBER,
+}
+"""Each place the run first reads what a fault takes, by name: a stage's lock, or the listing of
+``_LISTING``."""
+
+_FAULTS: dict[str, Callable[[pathlib.Path], None]] = {
+    "directory": _as_directory,
+    "mode-zero": _mode_zero,
+    "symlink-loop": _symlink_loop,
+}
+
+_FAULT_MARKS = {"mode-zero": (_ROOT_READS_ANY_FILE,)}
+
+_ERRORS = {"directory": errno.EISDIR, "mode-zero": errno.EACCES}
+"""The error each fault makes the commands that act on the files name."""
+
+
+class _GridCase(NamedTuple):
+    """A case of the full grid: the test that runs it (``stage``, the run and its predictions, or
+    ``commands``, the commands that act on the files), the place its fault takes (a key of
+    ``_SITES``) and the fault (a key of ``_FAULTS``)."""
+
+    test: str
+    site: str
+    fault: str
+
+    @override
+    def __str__(self) -> str:
+        return f"{self.test}:{self.site}-{self.fault}"
+
+
+_FULL = [
+    _GridCase("stage", "incremental", "directory"),
+    _GridCase("stage", "incremental", "mode-zero"),
+    _GridCase("stage", "incremental", "symlink-loop"),
+    _GridCase("stage", "instance", "directory"),
+    _GridCase("stage", "instance", "mode-zero"),
+    _GridCase("stage", "producer", "directory"),
+    _GridCase("stage", "producer", "mode-zero"),
+    _GridCase("stage", "producer", "symlink-loop"),
+    _GridCase("stage", "listing", "mode-zero"),
+    _GridCase("stage", "member", "directory"),
+    _GridCase("stage", "member", "mode-zero"),
+    _GridCase("commands", "member", "directory"),
+    _GridCase("commands", "member", "mode-zero"),
+]
+
+_FIXED = [
+    _GridCase("stage", "incremental", "symlink-loop"),
+    _GridCase("stage", "instance", "directory"),
+    _GridCase("stage", "producer", "mode-zero"),
+    _GridCase("stage", "listing", "mode-zero"),
+    _GridCase("stage", "member", "directory"),
+    _GridCase("commands", "member", "directory"),
+]
+
+
+def _selected(test: str) -> list[_GridCase]:
+    return [case for case in helpers.seeded_cases(_FULL, _FIXED) if case.test == test]
+
+
+def _covered(cases: list[_GridCase]) -> set[str]:
+    """What ``cases`` hold between them: each place each test's fault takes, and each fault on a
+    lock and on the listing."""
+    return {
+        *(f"{case.test} takes {case.site}" for case in cases),
+        *(
+            f"{case.fault} on the {'listing' if case.site == 'listing' else 'lock'}"
+            for case in cases
+        ),
+    }
+
 
 def _seeded(tmp_path: pathlib.Path, case: _Case) -> tuple[pathlib.Path, pathlib.Path]:
     """A git project holding ``case``'s pipeline and files, after one `pivot repro`."""
@@ -306,19 +390,13 @@ def _rows(document: dict[str, Any]) -> dict[str, Seen]:
 @pytest.mark.parametrize(
     ("case", "fault"),
     [
-        pytest.param(_INCREMENTAL, _as_directory, id="incremental-directory"),
         pytest.param(
-            _INCREMENTAL, _mode_zero, id="incremental-mode-zero", marks=_ROOT_READS_ANY_FILE
-        ),
-        pytest.param(_INCREMENTAL, _symlink_loop, id="incremental-symlink-loop"),
-        pytest.param(_INSTANCE, _as_directory, id="instance-directory"),
-        pytest.param(_INSTANCE, _mode_zero, id="instance-mode-zero", marks=_ROOT_READS_ANY_FILE),
-        pytest.param(_PRODUCER, _as_directory, id="producer-directory"),
-        pytest.param(_PRODUCER, _mode_zero, id="producer-mode-zero", marks=_ROOT_READS_ANY_FILE),
-        pytest.param(_PRODUCER, _symlink_loop, id="producer-symlink-loop"),
-        pytest.param(_LISTING, _mode_zero, id="listing-mode-zero", marks=_ROOT_READS_ANY_FILE),
-        pytest.param(_MEMBER, _as_directory, id="member-directory"),
-        pytest.param(_MEMBER, _mode_zero, id="member-mode-zero", marks=_ROOT_READS_ANY_FILE),
+            _SITES[case.site],
+            _FAULTS[case.fault],
+            id=f"{case.site}-{case.fault}",
+            marks=_FAULT_MARKS.get(case.fault, ()),
+        )
+        for case in _selected("stage")
     ],
 )
 def test_a_lock_the_run_cannot_read_fails_that_stage_alone_on_every_surface(
@@ -400,8 +478,13 @@ def test_a_lock_the_run_cannot_read_fails_that_stage_alone_on_every_surface(
 @pytest.mark.parametrize(
     ("fault", "error"),
     [
-        pytest.param(_as_directory, errno.EISDIR, id="directory"),
-        pytest.param(_mode_zero, errno.EACCES, id="mode-zero", marks=_ROOT_READS_ANY_FILE),
+        pytest.param(
+            _FAULTS[case.fault],
+            _ERRORS[case.fault],
+            id=case.fault,
+            marks=_FAULT_MARKS.get(case.fault, ()),
+        )
+        for case in _selected("commands")
     ],
 )
 def test_commands_that_act_on_the_files_keep_their_result_beside_a_member_of_an_unreadable_lock(
@@ -486,3 +569,15 @@ def test_an_unreadable_producer_lock_at_the_removal_recheck_keeps_its_orphans_an
     assert {stage: event["status"] for stage, event in completed.items()} == dict.fromkeys(
         ("p/plan", *map_removal_project.KEPT), "cached"
     )
+
+
+def test_unreadable_lock_fixed_cases_cover_every_place_and_fault() -> None:
+    """The fixed cases are cases of the full grid and hold between them, for a user who is not
+    root, each place each test's fault takes and each fault on a lock and on the listing that the
+    full grid holds (``_covered``); and a set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the
+    full grid, at least one."""
+    outside = helpers.seeded_range_outside(_FULL)
+
+    assert [str(case) for case in _FIXED if case not in _FULL] == []
+    assert sorted(_covered(_FULL) - _covered(_FIXED)) == []
+    assert outside is None, outside

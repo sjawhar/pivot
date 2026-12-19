@@ -39,13 +39,22 @@ the plan and the restore) is made at the run's write and recorded as the run's o
 prediction, which makes no write, ends as without it. A fault a read shows, a read-only mount and
 a directory this user cannot write in included, is compared wherever the run meets it.
 
-The runs cover plain, targeted and leave-out modes, each with ``--checkout-missing``,
-``--allow-uncached-incremental``, ``--force`` and a lowered resource on and off (``_FLAGS``).
+The full grid (``_FULL``) holds each mode, plain, targeted and leave-out, with each set of flags
+(``_FLAGS``): ``--allow-uncached-incremental`` alone, with each of ``--checkout-missing``,
+``--force`` and a lowered resource, and without it. Each of its cases makes each fault at each
+path. The normal test job runs the fixed cases (``_FIXED``, and ``_WRITE_FIXED`` for the faults
+only the write tells), each mode and each set of flags once, each with a covering set of its
+faults (``_helper_covering``): one at each path, and each fault at least once.
+``PIVOT_DIFFERENTIAL_SEEDS=N`` runs cases 0 to N-1 of the full grid in place of the fixed cases,
+and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1, each making each fault at each path; a range
+that is empty or reaches past the grid fails
+``test_start_writes_fixed_cases_cover_every_path_fault_mode_and_flag``.
 """
 
 from __future__ import annotations
 
 import builtins
+import collections
 import contextlib
 import dataclasses
 import errno
@@ -73,7 +82,9 @@ from pivot.types import OnError
 from tests import conftest, helpers
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Iterator
+    from collections.abc import Callable, Generator, Iterable, Iterator
+
+    from _pytest.mark import ParameterSet
 
 _INPUT = "data/raw/input.txt"
 _IMAGES = "data/raw/images"
@@ -836,20 +847,100 @@ def _helper_at(fault: _Fault, relative: str, root: pathlib.Path) -> tuple[str, .
     return fault.make(root / _helper_keyed(relative, _helper_entries(root)))
 
 
+# =============================================================================
+# The cases
+# =============================================================================
+
+type _Case = tuple[str, str]
+"""A mode of ``_MODES`` and a set of flags of ``_FLAGS``, by name."""
+
+_FULL: list[_Case] = [(mode, flags) for mode in _MODES for flags in _FLAGS]
+
+_FIXED: list[_Case] = [
+    ("plain", "checkout_missing"),
+    ("targeted", "base"),
+    ("leave_out", "uncached_incremental_refused"),
+    ("plain", "force"),
+    ("targeted", "lowered_resource"),
+]
+
+# The sets of flags the faults only the write tells are made with
+_WRITE_FLAG_SETS = ("base", "checkout_missing")
+
+_WRITE_FIXED: list[_Case] = [
+    ("plain", "checkout_missing"),
+    ("targeted", "base"),
+    ("leave_out", "checkout_missing"),
+]
+
+_WRITE_ONLY_BY_NAME = {errno.errorcode[number]: number for number in _WRITE_ONLY}
+
+
+def _helper_covering(
+    cases: Iterable[tuple[str, str]], kept: Iterable[tuple[str, str]] = ()
+) -> list[tuple[str, str]]:
+    """A covering set of ``cases``, each the name of a fault and the path it is made at:
+    ``kept``, then each other path once, with the fault of its cases made least often so far
+    (the first by name on a tie), then each fault none of those make, at its first path."""
+    ordered = sorted(cases)
+    chosen = set(kept)
+    made = collections.Counter(name for name, _ in chosen)
+    faults = collections.defaultdict[str, list[str]](list)
+    for name, relative in ordered:
+        faults[relative].append(name)
+    for relative in sorted(faults.keys() - {relative for _, relative in chosen}):
+        name = min(faults[relative], key=lambda fault: (made[fault], fault))
+        made[name] += 1
+        chosen.add((name, relative))
+    for name, relative in ordered:
+        if not made[name]:
+            made[name] += 1
+            chosen.add((name, relative))
+    return sorted(chosen)
+
+
+def _helper_to_make(
+    cases: Iterable[tuple[str, str]], kept: Iterable[tuple[str, str]] = ()
+) -> list[tuple[str, str]]:
+    """Each of ``cases`` where ``PIVOT_DIFFERENTIAL_SEEDS`` is set, else their covering set
+    with ``kept`` (``_helper_covering``)."""
+    if helpers.seeded_range() is not None:
+        return sorted(cases)
+    return _helper_covering(cases, kept)
+
+
+def _helper_write_cases(written: Iterable[str]) -> list[tuple[str, str]]:
+    """Each fault only the write tells (``_WRITE_ONLY``, by name) at each path of ``written``."""
+    return sorted((name, relative) for relative in set(written) for name in _WRITE_ONLY_BY_NAME)
+
+
+def _helper_params(cases: Iterable[_Case]) -> list[ParameterSet]:
+    """Each case of ``cases`` as the parameters ``mode`` and ``flags``."""
+    return [
+        pytest.param(_MODES[mode], _FLAGS[flags], id=f"{mode}-{flags}") for mode, flags in cases
+    ]
+
+
+_CASES = helpers.seeded_cases(_FULL, _FIXED)
+
+_WRITE_CASES = [
+    case for case in helpers.seeded_cases(_FULL, _WRITE_FIXED) if case[1] in _WRITE_FLAG_SETS
+]
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
-@pytest.mark.parametrize("flags", list(_FLAGS.values()), ids=list(_FLAGS))
-@pytest.mark.parametrize("mode", list(_MODES.values()), ids=list(_MODES))
+@pytest.mark.parametrize(("mode", "flags"), _helper_params(_CASES))
 def test_a_prediction_starts_as_the_run_starts_under_each_read_fault(
     tmp_path: pathlib.Path, mode: _Mode, flags: _Flags
 ) -> None:
-    """Under each fault a read shows, at each path either mode touches, ``start.plan`` with the
-    run's writes and without them ends alike and reads alike, and without them writes nothing
-    (the module docstring)."""
+    """Under each fault a read shows, at each path either mode touches (``_helper_to_make``:
+    in a fixed case, a covering set of them), ``start.plan`` with the run's writes and without
+    them ends alike and reads alike, and without them writes nothing (the module docstring)."""
     # A project of its own, not ``built``: these cases run measurably slower on copies of that one
     project = _helper_project(tmp_path / "project")
     fault_free = _helper_compare(project, tmp_path, mode, flags)
     assert fault_free.departures == []
-    cases = _helper_cases(project, fault_free, flags)
+    cases = _helper_to_make(_helper_cases(project, fault_free, flags))
     departures = list[str]()
     for name, relative in cases:
         fault = functools.partial(_helper_at, _FAULTS[name], relative)
@@ -876,39 +967,32 @@ def _helper_object_gone(
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
-@pytest.mark.parametrize(
-    "flags",
-    [_FLAGS["base"], _FLAGS["checkout_missing"]],
-    ids=["base", "checkout_missing"],
-)
-@pytest.mark.parametrize("mode", list(_MODES.values()), ids=list(_MODES))
+@pytest.mark.parametrize(("mode", "flags"), _helper_params(_WRITE_CASES))
 def test_a_fault_only_the_write_tells_is_the_runs_own(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mode: _Mode, flags: _Flags
 ) -> None:
-    """``ENOSPC`` and ``EIO`` at each path the run writes and, with ``--checkout-missing``, the
-    cache object of ``_GONE`` gone between the plan and the restore: each is the run's own
-    failure, recorded in ``own``, and the prediction, which makes no write, ends as it ends
-    without it. A lock file this user cannot open is read-visible, so ``permission`` in
-    ``_FAULTS`` covers it."""
+    """``ENOSPC`` and ``EIO`` at each path the run writes (``_helper_to_make``: in a fixed case,
+    a covering set of them) and, with ``--checkout-missing``, the cache object of ``_GONE`` gone
+    between the plan and the restore: each is the run's own failure, recorded in ``own``, and
+    the prediction, which makes no write, ends as it ends without it. A lock file this user
+    cannot open is read-visible, so ``permission`` in ``_FAULTS`` covers it."""
     # A project of its own, not ``built``: these cases run measurably slower on copies of that one
     project = _helper_project(tmp_path / "project")
     fault_free = _helper_compare(project, tmp_path, mode, flags)
     assert fault_free.departures == []
     own = dict[tuple[str, str], _Outcome]()
-    for relative in sorted({relative for _, relative in fault_free.run.recorder.writes}):
-        for number in sorted(_WRITE_ONLY):
-            faults = {relative: number}
-            run = _helper_run(
-                project, tmp_path / "run", mode, flags, writes=True, write_faults=faults
-            )
-            predicted = _helper_run(
-                project, tmp_path / "predicted", mode, flags, writes=False, write_faults=faults
-            )
-            _helper_discard(tmp_path / "run", tmp_path / "predicted")
-            assert predicted.outcome == fault_free.predicted.outcome, (relative, number)
-            assert predicted.recorder.faulted == []
-            if run.recorder.faulted:
-                own[errno.errorcode[number], relative] = run.outcome
+    written = (relative for _, relative in fault_free.run.recorder.writes)
+    for name, relative in _helper_to_make(_helper_write_cases(written)):
+        faults = {relative: _WRITE_ONLY_BY_NAME[name]}
+        run = _helper_run(project, tmp_path / "run", mode, flags, writes=True, write_faults=faults)
+        predicted = _helper_run(
+            project, tmp_path / "predicted", mode, flags, writes=False, write_faults=faults
+        )
+        _helper_discard(tmp_path / "run", tmp_path / "predicted")
+        assert predicted.outcome == fault_free.predicted.outcome, (relative, name)
+        assert predicted.recorder.faulted == []
+        if run.recorder.faulted:
+            own[name, relative] = run.outcome
     if flags.checkout_missing:
         record = track.read_pvt_file(track.get_pvt_path(project / _GONE))
         assert record is not None
@@ -1076,3 +1160,47 @@ def test_both_starts_read_access_as_the_effective_ids_their_opens_use(
         fault_free.run.outcome,
         fault_free.predicted.outcome,
     )
+
+
+# =============================================================================
+# The fixed cases
+# =============================================================================
+
+
+def test_start_writes_fixed_cases_cover_every_path_fault_mode_and_flag(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid. The fixed cases are cases
+    of the full grid. Those of the read faults hold each mode and each set of flags, and their
+    covering sets make each fault of ``_FAULTS``, and one at each path a case of the full grid
+    makes one at. Those of the faults only the write tells hold each mode and each set of
+    ``_WRITE_FLAG_SETS``, and their covering sets make each such fault, and one at each path a
+    case of the full grid with those flags writes."""
+    outside = helpers.seeded_range_outside(_FULL)
+    assert outside is None, outside
+    project = _helper_project(tmp_path / "project")
+    reads = dict[_Case, list[tuple[str, str]]]()
+    writes = dict[_Case, list[tuple[str, str]]]()
+    for mode, flags in _FULL:
+        scratch = tmp_path / f"{mode}-{flags}"
+        scratch.mkdir()
+        fault_free = _helper_compare(project, scratch, _MODES[mode], _FLAGS[flags])
+        reads[mode, flags] = _helper_cases(project, fault_free, _FLAGS[flags])
+        written = (relative for _, relative in fault_free.run.recorder.writes)
+        writes[mode, flags] = _helper_write_cases(written)
+    write_full = [case for case in _FULL if case[1] in _WRITE_FLAG_SETS]
+    made = [pair for case in _FIXED for pair in _helper_covering(reads[case])]
+    made_writes = [pair for case in _WRITE_FIXED for pair in _helper_covering(writes[case])]
+
+    assert sorted(set(_FIXED) - set(_FULL)) == []
+    assert sorted(set(_WRITE_FIXED) - set(write_full)) == []
+    assert {mode for mode, _ in _FIXED} == set(_MODES)
+    assert {flags for _, flags in _FIXED} == set(_FLAGS)
+    assert {mode for mode, _ in _WRITE_FIXED} == set(_MODES)
+    assert {flags for _, flags in _WRITE_FIXED} == set(_WRITE_FLAG_SETS)
+    assert {name for name, _ in made} == set(_FAULTS)
+    read_paths = {relative for case in _FULL for _, relative in reads[case]}
+    assert sorted(read_paths - {relative for _, relative in made}) == []
+    assert {name for name, _ in made_writes} == set(_WRITE_ONLY_BY_NAME)
+    write_paths = {relative for case in write_full for _, relative in writes[case]}
+    assert sorted(write_paths - {relative for _, relative in made_writes}) == []

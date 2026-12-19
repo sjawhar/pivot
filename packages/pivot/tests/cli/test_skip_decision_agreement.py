@@ -1,7 +1,20 @@
+"""Every prediction surface decides each stage as its run does (``_prediction``,
+``assert_agree``).
+
+The tests of ``_FIXED`` run their fixed cases in the normal test job, which between them reach
+each fault, read site and mode the cases of the full grid (``_FULL``) reach.
+``PIVOT_DIFFERENTIAL_SEEDS=N`` runs cases 0 to N-1 of the full grid in place of the fixed cases,
+and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; a range that is empty or reaches past the
+grid fails ``test_skip_decision_fixed_cases_cover_every_fault_site_and_mode``.
+"""
+
 from __future__ import annotations
 
+import base64
 import contextlib
 import errno
+import fcntl
+import functools
 import http.client
 import http.server
 import itertools
@@ -35,6 +48,8 @@ from tests.remote import test_remote_run_cache as restores
 if TYPE_CHECKING:
     import subprocess
     from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+
+    from _pytest.mark import ParameterSet
 
 
 class Seen(NamedTuple):
@@ -342,7 +357,7 @@ def _project(
         )
         _params(root, {"test/plan": {"value": "a b x"}, "test/names": {"value": "k"}})
         # With more workers a run can settle test/use's instances before test/pack expands
-        helpers.ok(_cli(root, "config", "set", "core.max_workers", "1"))
+        _configure(root, {"core.max_workers": 1})
     elif pipeline == "hash":
         helpers.create_pipeline_py(
             [_helper_hash_read],
@@ -359,7 +374,7 @@ def _project(
             names={"_helper_unsafe": "value"},
             extra_code=params + '\n_UNSAFE = ["!"]\n',
         )
-        helpers.ok(_cli(root, "config", "set", "core.unsafe_fingerprinting", "true"))
+        _configure(root, {"core.unsafe_fingerprinting": True})
     elif pipeline in ("deep", "deepest"):
         value = (
             f"_nested({_TOO_DEEP_TO_SERIALIZE})"
@@ -389,28 +404,65 @@ def _params(root: pathlib.Path, values: dict[str, dict[str, object]]) -> None:
     (root / "params.yaml").write_text(yaml.safe_dump(values))
 
 
-def _seed_project(
-    base: pathlib.Path, name: str, *, seeded: bool, beside: bool
-) -> tuple[pathlib.Path, dict[str, str]]:
+def _configure(root: pathlib.Path, values: Mapping[str, object]) -> None:
+    """Set each dotted key of ``values`` in the project config of ``root`` to its value, typed
+    as `pivot config set` stores it."""
+    path = root / ".pivot" / "config.yaml"
+    document: dict[str, Any] = (yaml.safe_load(path.read_text()) if path.exists() else None) or {}
+    for key, value in values.items():
+        *sections, name = key.split(".")
+        nested = document
+        for section in sections:
+            nested = nested.setdefault(section, {})
+        nested[name] = value
+    path.write_text(yaml.safe_dump(document))
+
+
+def _shared_directory(tmp_path_factory: pytest.TempPathFactory, name: str) -> pathlib.Path:
+    """The directory ``name`` that every xdist worker of this session shares: in the session's
+    base temporary directory, which holds each worker's, else in this process's."""
+    base = tmp_path_factory.getbasetemp()
+    shared = (base.parent if "PYTEST_XDIST_WORKER" in os.environ else base) / name
+    shared.mkdir(exist_ok=True)
+    return shared
+
+
+def _built_once(
+    root: pathlib.Path, build: Callable[[pathlib.Path], Mapping[str, Any]]
+) -> dict[str, Any]:
+    """What ``build`` recorded of the directory ``root`` it built. The first call of any xdist
+    worker builds it while holding ``root``'s lock; each other call waits on the lock, then
+    reads the record (``root``.json)."""
+    record = root.with_name(f"{root.name}.json")
+    with root.with_name(f"{root.name}.lock").open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        if not record.exists():
+            record.write_text(json.dumps(build(root)))
+        return json.loads(record.read_text())
+
+
+def _seed_project(base: pathlib.Path, name: str, *, seeded: bool, beside: bool) -> dict[str, Any]:
     """The project ``name`` names, built under ``base``: ``_commit_project``'s for ``commit``,
     else ``_project``'s pipeline of that name (with ``beside``), run once (``_seed``) where
-    ``seeded``, each pipeline like ``removable`` after a run in leave-out mode; and the run key of
-    each stage that run reported (none for ``commit``, nor for a project not seeded)."""
+    ``seeded``, each pipeline like ``removable`` after a run in leave-out mode; recorded as its
+    root, relative to ``base``, and the run key of each stage that run reported (none for
+    ``commit``, nor for a project not seeded)."""
     base.mkdir()
     if name == "commit":
-        return _commit_project(base), {}
+        return {"root": str(_commit_project(base).relative_to(base)), "run_keys": {}}
     root = _project(base, name, beside=beside)
     if seeded and name in _REMOVABLE_READS:
         # A run refuses to start without the file of an instance that test/use reads as an
         # input; one in leave-out mode leaves test/use out and runs the mapped stages
         _seed(root, "--all", "--keep-going")
-    return root, _seed(root) if seeded else {}
+    return {"root": str(root.relative_to(base)), "run_keys": _seed(root) if seeded else {}}
 
 
 class _Seeds:
-    """The projects this module starts tests from: each built once (``_seed_project``), the
-    first time a test asks for it, and copied for each test; and the prediction of a seeded
-    project, held to its run, made once for the tests that share it (``agreed``)."""
+    """The projects tests start from: each built once in ``base`` (``_seed_project``), the
+    first time a test asks for it, for every xdist worker that shares ``base``
+    (``_built_once``), and copied for each test; and the prediction of a seeded project, held to
+    its run, made once in this process for the tests that share it (``agreed``)."""
 
     _base: pathlib.Path
     _seeded: dict[tuple[str, bool, bool], tuple[pathlib.Path, dict[str, str]]]
@@ -434,7 +486,11 @@ class _Seeds:
         key = (name, seeded, beside)
         if key not in self._seeded:
             built = self._base / "-".join([name, *(["seeded"] * seeded), *(["beside"] * beside)])
-            self._seeded[key] = _seed_project(built, name, seeded=seeded, beside=beside)
+            record = _built_once(
+                built,
+                functools.partial(_seed_project, name=name, seeded=seeded, beside=beside),
+            )
+            self._seeded[key] = (built / record["root"], record["run_keys"])
         source, run_keys = self._seeded[key]
         directory.mkdir(parents=True, exist_ok=True)
         root = directory / source.name
@@ -458,7 +514,7 @@ class _Seeds:
 
 @pytest.fixture(scope="module")
 def seeds(tmp_path_factory: pytest.TempPathFactory) -> _Seeds:
-    return _Seeds(tmp_path_factory.mktemp("seeds"))
+    return _Seeds(_shared_directory(tmp_path_factory, "skip-decision-seeds"))
 
 
 def _waits(reason: str) -> list[str]:
@@ -894,6 +950,128 @@ def _deepest_leaf(root: pathlib.Path, leaf: str) -> None:
     (root / "params.yaml").write_text(f"test/value:\n  data: {nested}\n")
 
 
+class _Case(NamedTuple):
+    """A case of a test of ``_FIXED``: the test, the case's id, and each fault, read site and
+    mode it reaches."""
+
+    test: str
+    id: str
+    reaches: frozenset[str]
+
+
+_KEEP_GOING = "mode: keep-going"
+_PRODUCER_CANNOT_RUN = "fault: the producer cannot run"
+
+# What each case of the full grid reaches, by test, in the order of the module, and by id
+_REACHES: dict[str, dict[str, frozenset[str]]] = {
+    "test_a_changed_or_missing_metric_output_is_run": {
+        "changed": frozenset({"fault: a metric output's bytes changed"}),
+        "missing": frozenset({"fault: a metric output missing from disk"}),
+    },
+    "test_params_a_b_a_with_an_output_the_cache_lacks_is_run": {
+        "local-only": frozenset({"fault: a local row names an object the cache lacks"}),
+        "remote-also-holds-row": frozenset(
+            {
+                "fault: a local row names an object the cache lacks",
+                "mode: the remote run cache asked, the remote holding the row and its objects",
+            }
+        ),
+    },
+    "test_a_locked_param_too_deep_to_compare_is_changed": {
+        "local-row": frozenset(
+            {"fault: a locked param too deep to compare", "site: the local row at the current key"}
+        ),
+        "no-row": frozenset(
+            {"fault: a locked param too deep to compare", "site: the local row at the current key"}
+        ),
+    },
+    "test_absent_objects_read_by_hash_are_run": {
+        "absent": frozenset({"fault: an object read by hash absent, indexed for no URL"}),
+        "other_url": frozenset({"fault: an object read by hash absent, indexed for another URL"}),
+    },
+    "test_a_mapped_stage_whose_producer_is_not_current_waits": {
+        "params_changed": frozenset({"fault: the producer's params changed"}),
+        "output_lost": frozenset(
+            {"fault: the producer's directory output gone from disk and cache"}
+        ),
+        "output_lost_on_remote": frozenset(
+            {
+                "fault: the producer's directory output gone from disk and cache",
+                "mode: a remote holding the producer's output and row",
+            }
+        ),
+    },
+    "test_a_mapped_stage_whose_producer_is_current_or_restored_from_a_row_is_expanded": {
+        "current": frozenset({"site: an expansion over the listing of a producer that skips"}),
+        "restore": frozenset({"site: an expansion over the listing of a producer that restores"}),
+        "row": frozenset({"site: an expansion over the listing a producer's row restores"}),
+    },
+    "test_a_stage_reading_a_path_of_a_mapped_stage_the_run_never_expands_is_decided_as_it_runs": {
+        "producer_cannot_run": frozenset({_PRODUCER_CANNOT_RUN, _KEEP_GOING}),
+        "through_a_stage_that_waits": frozenset(
+            {
+                _PRODUCER_CANNOT_RUN,
+                "site: a stage that waits between the producer and the mapped stage",
+                _KEEP_GOING,
+            }
+        ),
+        "through_a_mapped_stage_that_waits": frozenset(
+            {
+                _PRODUCER_CANNOT_RUN,
+                "site: a mapped stage over the instances of a mapped stage that waits",
+                _KEEP_GOING,
+            }
+        ),
+        "producer_step_fails": frozenset(
+            {"fault: the producer's restore fails after its decision", _KEEP_GOING}
+        ),
+        "producer_current": frozenset(
+            {"site: a later reader of a file of an instance the expansion keeps", _KEEP_GOING}
+        ),
+    },
+}
+
+_FULL = tuple(
+    _Case(test, case, reaches)
+    for test, cases in _REACHES.items()
+    for case, reaches in cases.items()
+)
+
+# The cases of each test the normal test job runs, by id
+_FIXED: dict[str, frozenset[str]] = {
+    "test_a_changed_or_missing_metric_output_is_run": frozenset({"changed"}),
+    "test_params_a_b_a_with_an_output_the_cache_lacks_is_run": frozenset({"remote-also-holds-row"}),
+    "test_a_locked_param_too_deep_to_compare_is_changed": frozenset({"local-row"}),
+    "test_absent_objects_read_by_hash_are_run": frozenset({"other_url"}),
+    "test_a_mapped_stage_whose_producer_is_not_current_waits": frozenset(
+        {"params_changed", "output_lost_on_remote"}
+    ),
+    "test_a_mapped_stage_whose_producer_is_current_or_restored_from_a_row_is_expanded": frozenset(
+        {"restore", "row"}
+    ),
+    "test_a_stage_reading_a_path_of_a_mapped_stage_the_run_never_expands_is_decided_as_it_runs": (
+        frozenset(
+            {
+                "producer_cannot_run",
+                "through_a_stage_that_waits",
+                "through_a_mapped_stage_that_waits",
+                "producer_step_fails",
+            }
+        )
+    ),
+}
+
+
+def _cases(test: str, params: Sequence[ParameterSet]) -> list[ParameterSet]:
+    """The params of ``test``'s cases that ``helpers.seeded_cases`` names, the fixed cases or
+    those of the range ``PIVOT_DIFFERENTIAL_SEEDS`` names, of ``params``, which hold one for each
+    case of ``test`` in ``_FULL``, in its order, by its id."""
+    assert [param.id for param in params] == [case.id for case in _FULL if case.test == test], test
+    fixed = [case for case in _FULL if case.id in _FIXED[case.test]]
+    named = {case.id for case in helpers.seeded_cases(_FULL, fixed) if case.test == test}
+    return [param for param in params if param.id in named]
+
+
 def test_a_matching_lock_with_every_output_on_disk_is_skip(
     tmp_path: pathlib.Path, seeds: _Seeds
 ) -> None:
@@ -960,10 +1138,13 @@ def test_dry_run_allow_missing_with_an_output_on_neither_disk_nor_cache_is_run(
 
 @pytest.mark.parametrize(
     ("damage", "make"),
-    [
-        pytest.param("changed", _helper_other_bytes, id="changed"),
-        pytest.param("missing", _helper_left_missing, id="missing"),
-    ],
+    _cases(
+        "test_a_changed_or_missing_metric_output_is_run",
+        [
+            pytest.param("changed", _helper_other_bytes, id="changed"),
+            pytest.param("missing", _helper_left_missing, id="missing"),
+        ],
+    ),
 )
 def test_a_changed_or_missing_metric_output_is_run(
     tmp_path: pathlib.Path, seeds: _Seeds, damage: str, make: Callable[[pathlib.Path], None]
@@ -1020,17 +1201,19 @@ def _helper_remote_holds_row(
     remote = shared._remote_for(request, "s3")
     for name, value in remote.env.items():
         monkeypatch.setenv(name, value)
-    helpers.ok(_cli(root, "config", "set", "remotes.origin", remote.url))
-    helpers.ok(_cli(root, "config", "set", "remote.run_cache", "true"))
+    _configure(root, {"remotes.origin": remote.url, "remote.run_cache": True})
     helpers.ok(_cli(root, "push", "--remote-run-cache"))
 
 
 @pytest.mark.parametrize(
     "arrange",
-    [
-        pytest.param(_helper_no_remote, id="local-only"),
-        pytest.param(_helper_remote_holds_row, id="remote-also-holds-row"),
-    ],
+    _cases(
+        "test_params_a_b_a_with_an_output_the_cache_lacks_is_run",
+        [
+            pytest.param(_helper_no_remote, id="local-only"),
+            pytest.param(_helper_remote_holds_row, id="remote-also-holds-row"),
+        ],
+    ),
 )
 def test_params_a_b_a_with_an_output_the_cache_lacks_is_run(
     tmp_path: pathlib.Path,
@@ -1070,10 +1253,13 @@ def _helper_keep_local_rows(root: pathlib.Path) -> None:
 
 @pytest.mark.parametrize(
     ("rows", "outcome", "reason"),
-    [
-        pytest.param(_helper_keep_local_rows, "run_cache", "local run cache", id="local-row"),
-        pytest.param(_drop_local_rows, "run", "Params changed", id="no-row"),
-    ],
+    _cases(
+        "test_a_locked_param_too_deep_to_compare_is_changed",
+        [
+            pytest.param(_helper_keep_local_rows, "run_cache", "local run cache", id="local-row"),
+            pytest.param(_drop_local_rows, "run", "Params changed", id="no-row"),
+        ],
+    ),
 )
 def test_a_locked_param_too_deep_to_compare_is_changed(
     tmp_path: pathlib.Path,
@@ -1121,11 +1307,26 @@ def test_a_deepest_param_changed_only_at_its_innermost_level_runs_and_back_is_ru
     assert_agree(back, _run(root))
 
 
-def _chain_project(base: pathlib.Path, endpoint: str, length: int) -> _Chain:
+def _bucket_record(bucket: helpers.S3Bucket) -> dict[str, Any]:
+    """``bucket`` as a seed's record holds it: its name, its remote's URL and each object it
+    holds, by key, in base64."""
+    return {
+        "bucket": bucket.name,
+        "url": bucket.remote.url,
+        "objects": {
+            key: base64.b64encode(shared._bucket_read(bucket, key)).decode()
+            for key in shared._bucket_keys(bucket, "")
+        },
+    }
+
+
+def _chain_project(base: pathlib.Path, endpoint: str, length: int) -> dict[str, Any]:
     """The chain of the first ``length`` of p/first, p/second and p/third, committed and cloned
     twice under ``base`` (``shared._clones``) with a fresh bucket on the moto server at
     ``endpoint`` as its remote; clone A ran it and pushed its objects and rows there
-    (``shared._run_and_push``)."""
+    (``shared._run_and_push``). Recorded as the path of each of ``shared._Clones``, relative
+    to ``base``, the run key of each stage clone A ran, and the bucket after the push
+    (``_bucket_record``)."""
     bucket = helpers.s3_bucket(endpoint)
     source = base / "source"
     source.mkdir(parents=True)
@@ -1143,20 +1344,24 @@ def _chain_project(base: pathlib.Path, endpoint: str, length: int) -> _Chain:
     code = path.read_text().replace('Pipeline("test")', 'Pipeline("p")')
     made = shared._clones(base, bucket.remote, code, {"data/raw/in.txt": "hello\n"})
     run_keys = shared._run_and_push(made, bucket.remote)
-    objects = {key: shared._bucket_read(bucket, key) for key in shared._bucket_keys(bucket, "")}
-    return _Chain(base, made, bucket, run_keys, objects)
+    return {
+        "made": [str(clone.relative_to(base)) for clone in made],
+        "run_keys": run_keys,
+        **_bucket_record(bucket),
+    }
 
 
-def _missing_read_project(base: pathlib.Path, endpoint: str) -> tuple[pathlib.Path, helpers.Remote]:
+def _missing_read_project(base: pathlib.Path, endpoint: str) -> dict[str, Any]:
     """The ``hash`` pipeline, whose test/read reads by hash the object of a tracked file, run
     under ``base`` with a fresh bucket on the moto server at ``endpoint`` as its remote, pushed
     there, and committed with that tracked file deleted; and a fresh clone of that commit,
-    holding test/read's output alone, with the remote."""
+    holding test/read's output alone, with the remote. Recorded as the clone's path, relative to
+    ``base``, and the bucket after the push (``_bucket_record``)."""
     base.mkdir()
     root = _project(base, "hash")
-    remote = helpers.s3_bucket(endpoint).remote
-    helpers.ok(_cli(root, "config", "set", "remotes.origin", remote.url))
-    helpers.ok(_cli(root, "config", "set", "default_remote", "origin"))
+    bucket = helpers.s3_bucket(endpoint)
+    remote = bucket.remote
+    _configure(root, {"remotes.origin": remote.url, "default_remote": "origin"})
     snapshot = root / "snapshot.txt"
     snapshot.write_text("snapshot")
     helpers.ok(_cli(root, "track", "snapshot.txt"))
@@ -1174,7 +1379,7 @@ def _missing_read_project(base: pathlib.Path, endpoint: str) -> tuple[pathlib.Pa
     output = cold / "data/test/read.txt"
     output.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(root / "data/test/read.txt", output)
-    return cold, remote
+    return {"cold": str(cold.relative_to(base)), **_bucket_record(bucket)}
 
 
 def _helper_index_nothing(root: pathlib.Path, remote: helpers.Remote) -> None:
@@ -1203,8 +1408,9 @@ def _index_read_object(root: pathlib.Path, url: str) -> None:
 
 
 class _Chain(NamedTuple):
-    """A chain project as ``_chain_project`` built it under ``base``: its clones, their bucket,
-    the run key of each stage clone A ran, and the bucket's objects after its push, by key."""
+    """A chain project as ``_chain_project`` recorded it in ``base``: its clones, their bucket on
+    this process's moto server, the run key of each stage clone A ran, and the bucket's objects
+    after its push, by key."""
 
     base: pathlib.Path
     made: shared._Clones
@@ -1214,20 +1420,38 @@ class _Chain(NamedTuple):
 
 
 class _RemoteSeeds:
-    """The projects this module's remote tests start from, each built once, the first time a
-    test asks for it, with a bucket of its own on the moto server at ``endpoint``, and copied
-    for each test."""
+    """The projects this module's remote tests start from, each built once in ``base``, the
+    first time a test asks for it, for every xdist worker that shares ``base``
+    (``_built_once``), and copied for each test. Each xdist worker serves moto of its own at
+    ``endpoint``, so each worker makes there the bucket of each seed it copies (``_bucket``)."""
 
     _base: pathlib.Path
     _endpoint: str
     _chains: dict[int, _Chain]
     _missing_read: tuple[pathlib.Path, helpers.Remote] | None
+    _reach: helpers.S3Bucket | None
 
     def __init__(self, base: pathlib.Path, endpoint: str) -> None:
         self._base = base
         self._endpoint = endpoint
         self._chains = dict[int, _Chain]()
         self._missing_read = None
+        self._reach = None
+
+    def _bucket(self, record: Mapping[str, Any]) -> tuple[helpers.S3Bucket, dict[str, bytes]]:
+        """The bucket a seed's ``record`` names (``_bucket_record``) on this process's moto
+        server, holding the record's objects, and those objects. The bucket of a seed this
+        process built is there already, and making it again keeps it."""
+        if self._reach is None:
+            # A client of the server, and the environment that reaches it
+            self._reach = helpers.s3_bucket(self._endpoint)
+        client, name = self._reach.client, record["bucket"]
+        objects = {key: base64.b64decode(body) for key, body in record["objects"].items()}
+        client.create_bucket(Bucket=name)
+        for key, body in objects.items():
+            client.put_object(Bucket=name, Key=key, Body=body)
+        remote = helpers.Remote(record["url"], self._reach.remote.env)
+        return helpers.S3Bucket(remote, client, name), objects
 
     def chain(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, length: int
@@ -1236,9 +1460,13 @@ class _RemoteSeeds:
         bucket holds again what clone A's push left there, which this process's environment
         reaches; and the run key of each stage clone A ran."""
         if length not in self._chains:
-            self._chains[length] = _chain_project(
-                self._base / f"chain-{length}", self._endpoint, length
+            base = self._base / f"chain-{length}"
+            record = _built_once(
+                base, functools.partial(_chain_project, endpoint=self._endpoint, length=length)
             )
+            bucket, objects = self._bucket(record)
+            made = shared._Clones(*(base / path for path in record["made"]))
+            self._chains[length] = _Chain(base, made, bucket, record["run_keys"], objects)
         built = self._chains[length]
         client, name = built.bucket.client, built.bucket.name
         for key in shared._bucket_keys(built.bucket, ""):
@@ -1268,7 +1496,12 @@ class _RemoteSeeds:
         remote index for that remote (``_helper_index_nothing``, ``_helper_index_for_the_remote``,
         ``_helper_index_for_another_url``)."""
         if self._missing_read is None:
-            self._missing_read = _missing_read_project(self._base / "missing-read", self._endpoint)
+            base = self._base / "missing-read"
+            record = _built_once(
+                base, functools.partial(_missing_read_project, endpoint=self._endpoint)
+            )
+            bucket, _ = self._bucket(record)
+            self._missing_read = (base / record["cold"], bucket.remote)
         cold, remote = self._missing_read
         for variable, value in remote.env.items():
             monkeypatch.setenv(variable, value)
@@ -1282,7 +1515,9 @@ class _RemoteSeeds:
 def remote_seeds(
     tmp_path_factory: pytest.TempPathFactory, moto_services: dict[str, str]
 ) -> _RemoteSeeds:
-    return _RemoteSeeds(tmp_path_factory.mktemp("remote-seeds"), moto_services["s3"])
+    return _RemoteSeeds(
+        _shared_directory(tmp_path_factory, "skip-decision-remote-seeds"), moto_services["s3"]
+    )
 
 
 def _remote_project(
@@ -1297,7 +1532,7 @@ def _remote_project(
     with the remote run cache on in clone B where ``asked``."""
     made, bucket, run_keys = remote_seeds.chain(tmp_path, monkeypatch, length)
     if asked:
-        helpers.ok(_cli(made.b, "config", "set", "remote.run_cache", "true"))
+        _configure(made.b, {"remote.run_cache": True})
     return made, bucket, run_keys
 
 
@@ -1316,15 +1551,14 @@ async def _session_results(pipeline: api.PipelineLike) -> dict[str, dict[str, An
         return cast("dict[str, dict[str, Any]]", cast("object", await collector.get_results()))
 
 
-def _assert_rpc_runs_as_the_session(
-    predicted: dict[str, dict[str, Seen]], made: shared._Clones, run_keys: Mapping[str, str]
-) -> None:
+def _pop_rpc_reading_no_remote_row(
+    predicted: dict[str, dict[str, Seen]], run_keys: Mapping[str, str]
+) -> dict[str, Seen]:
     """Take the RPC surface out of ``predicted``, the prediction of clone B, whose remote holds
     each stage's row, and hold it to the rule of the session that serves the RPC: that
     session's runs read no remote run-cache row (`Engine.session_request`), so `explain` names
     what such a run does, not what one-shot `pivot repro` does. p/first runs at its inputs'
-    key and each stage below waits for its producer; a session's run of a copy of clone B, in
-    this process, runs each stage at the key clone A's run reported (``run_keys``)."""
+    key and each stage below waits for its producer."""
     assert isinstance(predicted, _Predicted)
     del predicted.rows["rpc"]
     rpc = predicted.pop("rpc")
@@ -1333,6 +1567,16 @@ def _assert_rpc_runs_as_the_session(
         "p/second": Seen("waits", None, ["p/first"]),
         "p/third": Seen("waits", None, ["p/second"]),
     }, rpc
+    return rpc
+
+
+def _assert_rpc_runs_as_the_session(
+    predicted: dict[str, dict[str, Seen]], made: shared._Clones, run_keys: Mapping[str, str]
+) -> None:
+    """``_pop_rpc_reading_no_remote_row``, and a session's run of a copy of clone B, in this
+    process, runs each stage at the key clone A's run reported (``run_keys``), p/first as the
+    RPC names it."""
+    rpc = _pop_rpc_reading_no_remote_row(predicted, run_keys)
     copied = made.b.parent / "session"
     shutil.copytree(made.b, copied, symlinks=True)
     with _loaded(copied) as pipeline:
@@ -1383,7 +1627,9 @@ def test_a_remote_object_whose_bytes_fail_their_hash_is_the_one_difference(
     key = run_keys["p/first"]
     # The leave-out run, as the run, reads the bytes, finds they fail their hash and runs p/first
     predicted = _prediction(made.b, unforeseen={"p/first": Seen("run", key, [])})
-    _assert_rpc_runs_as_the_session(predicted, made, run_keys)
+    # The session's run reads no remote row, so the corrupt object leaves it as
+    # test_a_remote_row_is_run_cache_from_the_remote runs it
+    _pop_rpc_reading_no_remote_row(predicted, run_keys)
     _outcome(predicted, dict.fromkeys(shared._CHAIN, "run_cache"))
     ran = _run(made.b)
     assert isinstance(ran, _Ran)
@@ -1606,7 +1852,7 @@ def test_a_remote_row_miss_is_run_and_named_once(
     key = run_keys["p/first"]
     with contextlib.ExitStack() as stack:
         cause = spoil(made, bucket, key, stack, monkeypatch)
-        helpers.ok(_cli(made.b, "config", "set", "remote.retries", "0"))
+        _configure(made.b, {"remote.retries": 0})
         predicted = _prediction(made.b)
         assert predicted["api"]["p/first"].outcome == "run"
         assert isinstance(predicted, _Predicted)
@@ -1632,7 +1878,7 @@ def test_an_unreachable_remote_is_run_and_named_once(
     tmp_path: pathlib.Path, remote_seeds: _RemoteSeeds, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     made, bucket, run_keys = _remote_project(tmp_path, remote_seeds, monkeypatch)
-    helpers.ok(_cli(made.b, "config", "set", "remote.retries", "0"))
+    _configure(made.b, {"remote.retries": 0})
     with restores._resetting_server() as (endpoint, requests):
         monkeypatch.setenv("AWS_ENDPOINT_URL", endpoint)
         predicted = _prediction(made.b)
@@ -1755,8 +2001,7 @@ def test_an_incremental_metric_or_unsafe_stage_with_no_matching_lock_reads_no_ro
         Key=keys.hash_to_key(shared._PREFIX, record["hash"]),
         Body=destination.read_bytes(),
     )
-    helpers.ok(_cli(root, "config", "set", "remotes.origin", bucket.remote.url))
-    helpers.ok(_cli(root, "config", "set", "remote.run_cache", "true"))
+    _configure(root, {"remotes.origin": bucket.remote.url, "remote.run_cache": True})
     with _serving(_RecordingServer(bucket.remote.env["AWS_ENDPOINT_URL"])) as remote:
         monkeypatch.setenv("AWS_ENDPOINT_URL", f"http://127.0.0.1:{remote.server_port}")
         predicted = _prediction(root, extra=("--allow-uncached-incremental",))
@@ -2009,10 +2254,13 @@ def test_a_restart_proof_is_cannot_run_and_refused_before_any_stage(
 
 @pytest.mark.parametrize(
     "index",
-    [
-        pytest.param(_helper_index_nothing, id="absent"),
-        pytest.param(_helper_index_for_another_url, id="other_url"),
-    ],
+    _cases(
+        "test_absent_objects_read_by_hash_are_run",
+        [
+            pytest.param(_helper_index_nothing, id="absent"),
+            pytest.param(_helper_index_for_another_url, id="other_url"),
+        ],
+    ),
 )
 def test_absent_objects_read_by_hash_are_run(
     tmp_path: pathlib.Path,
@@ -2059,7 +2307,7 @@ def test_read_objects_known_on_the_current_remote_are_skip(
     root, _ = remote_seeds.missing_read(tmp_path, monkeypatch, _helper_index_for_the_remote)
     # A read of the object through the resetting endpoint fails at its first reset, not after
     # retries that outlast the command's timeout
-    helpers.ok(_cli(root, "config", "set", "remote.retries", "0"))
+    _configure(root, {"remote.retries": 0})
     with restores._resetting_server() as (endpoint, requests):
         monkeypatch.setenv("AWS_ENDPOINT_URL", endpoint)
         # Before `_prediction`, whose leave-out run runs the stage when the decision says run
@@ -2088,7 +2336,7 @@ def test_status_remote_decides_on_the_remote_index_it_corrects(
     after it does, at the same run key."""
     root, remote = remote_seeds.missing_read(tmp_path, monkeypatch, _helper_index_nothing)
     lost = helpers.s3_bucket(remote.env["AWS_ENDPOINT_URL"]).remote
-    helpers.ok(_cli(root, "config", "set", "remotes.origin", lost.url))
+    _configure(root, {"remotes.origin": lost.url})
     _index_read_object(root, lost.url)
     assert [(row["stage"], row["outcome"]) for row in _api_rows(root)] == [("test/read", "skip")]
     shown = _cli(root, "status", "--remote", "--json")
@@ -2176,26 +2424,29 @@ def _helper_plan_output_lost_on_remote(
 
 @pytest.mark.parametrize(
     ("producer", "recovery", "instances"),
-    [
-        pytest.param(
-            _helper_plan_params_changed,
-            None,
-            {"test/read@a": "skip", "test/read@c": "run"},
-            id="params_changed",
-        ),
-        pytest.param(
-            _helper_plan_output_lost,
-            "pull_outputs",
-            {"test/read@a": "skip", "test/read@b": "skip"},
-            id="output_lost",
-        ),
-        pytest.param(
-            _helper_plan_output_lost_on_remote,
-            "pull_outputs",
-            {"test/read@a": "skip", "test/read@b": "skip"},
-            id="output_lost_on_remote",
-        ),
-    ],
+    _cases(
+        "test_a_mapped_stage_whose_producer_is_not_current_waits",
+        [
+            pytest.param(
+                _helper_plan_params_changed,
+                None,
+                {"test/read@a": "skip", "test/read@c": "run"},
+                id="params_changed",
+            ),
+            pytest.param(
+                _helper_plan_output_lost,
+                "pull_outputs",
+                {"test/read@a": "skip", "test/read@b": "skip"},
+                id="output_lost",
+            ),
+            pytest.param(
+                _helper_plan_output_lost_on_remote,
+                "pull_outputs",
+                {"test/read@a": "skip", "test/read@b": "skip"},
+                id="output_lost_on_remote",
+            ),
+        ],
+    ),
 )
 def test_a_mapped_stage_whose_producer_is_not_current_waits(
     tmp_path: pathlib.Path,
@@ -2262,11 +2513,14 @@ def _helper_mapped_local_row(seeds: _Seeds, tmp_path: pathlib.Path) -> pathlib.P
 
 @pytest.mark.parametrize(
     ("producer", "outcome", "instance"),
-    [
-        pytest.param(_helper_mapped_current, "skip", "skip", id="current"),
-        pytest.param(_helper_mapped_directory_gone, "restore", "skip", id="restore"),
-        pytest.param(_helper_mapped_local_row, "run_cache", "run_cache", id="row"),
-    ],
+    _cases(
+        "test_a_mapped_stage_whose_producer_is_current_or_restored_from_a_row_is_expanded",
+        [
+            pytest.param(_helper_mapped_current, "skip", "skip", id="current"),
+            pytest.param(_helper_mapped_directory_gone, "restore", "skip", id="restore"),
+            pytest.param(_helper_mapped_local_row, "run_cache", "run_cache", id="row"),
+        ],
+    ),
 )
 def test_a_mapped_stage_whose_producer_is_current_or_restored_from_a_row_is_expanded(
     tmp_path: pathlib.Path,
@@ -2398,57 +2652,60 @@ _PLAN_FAILS = {"test/plan": "cannot_run", "test/names": "skip", "test/use@k": "r
 
 @pytest.mark.parametrize(
     ("pipeline", "arrange", "waiting", "decided"),
-    [
-        pytest.param(
-            "removable",
-            _helper_plan_invalid,
-            {"test/pack": Seen("waits", None, ["test/plan"])},
-            _PLAN_FAILS,
-            id="producer_cannot_run",
-        ),
-        pytest.param(
-            "removable_mid",
-            _helper_plan_invalid,
-            {
-                "test/mid": Seen("waits", None, ["test/plan"]),
-                "test/pack": Seen("waits", None, ["test/mid"]),
-            },
-            _PLAN_FAILS,
-            id="through_a_stage_that_waits",
-        ),
-        pytest.param(
-            "removable_wrap",
-            _helper_plan_invalid,
-            {
-                "test/pack": Seen("waits", None, ["test/plan"]),
-                "test/wrap": Seen("waits", None, ["test/pack"]),
-            },
-            _PLAN_FAILS,
-            id="through_a_mapped_stage_that_waits",
-        ),
-        pytest.param(
-            "removable",
-            _helper_plan_restore_fails,
-            {"test/pack": Seen("waits", None, ["test/plan"])},
-            {"test/plan": "restore", "test/names": "skip", "test/use@k": "run"},
-            id="producer_step_fails",
-            marks=pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-0 file"),
-        ),
-        pytest.param(
-            "removable",
-            _helper_plan_current,
-            {},
-            {
-                "test/plan": "skip",
-                "test/pack@a": "skip",
-                "test/pack@b": "skip",
-                "test/pack@x": "skip",
-                "test/names": "skip",
-                "test/use@k": "run",
-            },
-            id="producer_current",
-        ),
-    ],
+    _cases(
+        "test_a_stage_reading_a_path_of_a_mapped_stage_the_run_never_expands_is_decided_as_it_runs",
+        [
+            pytest.param(
+                "removable",
+                _helper_plan_invalid,
+                {"test/pack": Seen("waits", None, ["test/plan"])},
+                _PLAN_FAILS,
+                id="producer_cannot_run",
+            ),
+            pytest.param(
+                "removable_mid",
+                _helper_plan_invalid,
+                {
+                    "test/mid": Seen("waits", None, ["test/plan"]),
+                    "test/pack": Seen("waits", None, ["test/mid"]),
+                },
+                _PLAN_FAILS,
+                id="through_a_stage_that_waits",
+            ),
+            pytest.param(
+                "removable_wrap",
+                _helper_plan_invalid,
+                {
+                    "test/pack": Seen("waits", None, ["test/plan"]),
+                    "test/wrap": Seen("waits", None, ["test/pack"]),
+                },
+                _PLAN_FAILS,
+                id="through_a_mapped_stage_that_waits",
+            ),
+            pytest.param(
+                "removable",
+                _helper_plan_restore_fails,
+                {"test/pack": Seen("waits", None, ["test/plan"])},
+                {"test/plan": "restore", "test/names": "skip", "test/use@k": "run"},
+                id="producer_step_fails",
+                marks=pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-0 file"),
+            ),
+            pytest.param(
+                "removable",
+                _helper_plan_current,
+                {},
+                {
+                    "test/plan": "skip",
+                    "test/pack@a": "skip",
+                    "test/pack@b": "skip",
+                    "test/pack@x": "skip",
+                    "test/names": "skip",
+                    "test/use@k": "run",
+                },
+                id="producer_current",
+            ),
+        ],
+    ),
 )
 def test_a_stage_reading_a_path_of_a_mapped_stage_the_run_never_expands_is_decided_as_it_runs(
     tmp_path: pathlib.Path,
@@ -2931,3 +3188,44 @@ def test_verify_allow_missing_passes_outputs_only_on_the_remote(
     assert failed.returncode == 1
     first = {row["name"]: row for row in json.loads(failed.stdout)["stages"]}["p/first"]
     assert first["missing_files"] == ["data/p/first.txt"]
+
+
+# What a test the normal test job runs whole reaches of what a case of the full grid reaches
+_REACHED_ELSEWHERE: dict[str, Callable[..., None]] = {
+    "fault: a metric output missing from disk": (
+        test_a_deleted_metric_output_is_run_even_when_the_cache_holds_its_bytes
+    ),
+    "fault: an object read by hash absent, indexed for no URL": (
+        test_dry_run_allow_missing_with_absent_objects_read_by_hash_is_run
+    ),
+    "site: an expansion over the listing of a producer that skips": (
+        test_a_stage_reading_a_path_an_expanded_mapped_stage_keeps_does_not_wait
+    ),
+    "site: a later reader of a file of an instance the expansion keeps": (
+        test_a_stage_reading_a_path_an_expanded_mapped_stage_keeps_does_not_wait
+    ),
+}
+
+
+def test_skip_decision_fixed_cases_cover_every_fault_site_and_mode() -> None:
+    """The fixed cases of each test of ``_FIXED``, a test of this module, are cases of the full
+    grid, one or more of each, and they reach, with the tests outside the grid that
+    ``_REACHED_ELSEWHERE`` names, each fault, read site and mode a case of the full grid
+    reaches. Surfaces are not among them: each case of a test runs the surfaces each other case
+    of it runs. A set ``PIVOT_DIFFERENTIAL_SEEDS`` names one or more cases of the full grid and
+    none past it."""
+    outside = helpers.seeded_range_outside(_FULL)
+    assert outside is None, outside
+    ids = dict[str, set[str]]()
+    for case in _FULL:
+        ids.setdefault(case.test, set()).add(case.id)
+    assert set(_FIXED) == set(ids)
+    assert sorted(test for test in ids if not callable(globals().get(test))) == []
+    for test, fixed in _FIXED.items():
+        assert fixed, test
+        assert sorted(fixed - ids[test]) == [], test
+    assert {test.__name__ for test in _REACHED_ELSEWHERE.values()}.isdisjoint(ids)
+    reached = set(_REACHED_ELSEWHERE).union(
+        *(case.reaches for case in _FULL if case.id in _FIXED[case.test])
+    )
+    assert sorted(set[str]().union(*(case.reaches for case in _FULL)) - reached) == []

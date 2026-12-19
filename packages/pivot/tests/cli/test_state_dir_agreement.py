@@ -7,6 +7,15 @@ Each case is one state of ``core.state_dir``, measured by ``pivot repro`` on the
 Every surface is held to it: ``pivot run``, the leave-out run, ``pivot status`` (text and JSON),
 each ``--dry-run`` and ``--explain`` of ``repro`` and ``run``, the leave-out dry run,
 ``pivot commit``, ``pivot verify``, ``pivot.api.stage_decisions`` and the RPC ``explain``.
+
+Two tests run a covering set of their cases in the normal test job: the database that this user
+cannot write, each of its forms with a part of the surfaces (``_DATABASE_FULL``), and the mapped
+stage, each state on a fresh or a seeded project (``_MAPPED_FULL``). ``PIVOT_DIFFERENTIAL_SEEDS=N``
+runs cases 0 to N-1 of the full grid (``_FULL``, both tests' grids in turn) in place of the fixed
+cases, and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1. A value that is neither fails the run.
+Every module a test file imports reads the one variable, so each module takes the part of the
+range inside its own grid, and only the coverage test of the module being run fails on a range
+that is empty or reaches past its grid.
 """
 
 from __future__ import annotations
@@ -33,6 +42,8 @@ from tests.cli import test_skip_decision_agreement as agreement
 if TYPE_CHECKING:
     import pathlib
     from collections.abc import Callable
+
+    from _pytest.mark import ParameterSet
 
 _STAGES = ["test/a", "test/b", "test/c"]
 
@@ -64,7 +75,7 @@ _AS_ROOT = pytest.mark.skipif(os.geteuid() == 0, reason="root ignores permission
 
 @pytest.fixture(scope="module")
 def seeds(tmp_path_factory: pytest.TempPathFactory) -> agreement._Seeds:
-    return agreement._Seeds(tmp_path_factory.mktemp("seeds"))
+    return agreement._Seeds(agreement._shared_directory(tmp_path_factory, "skip-decision-seeds"))
 
 
 def _config(root: pathlib.Path, text: str) -> None:
@@ -176,6 +187,73 @@ def _assert_each_command_refuses(
     return shown
 
 
+_DATABASE_FORMS = (
+    ("data-file", _unwritable_data_file, "data.mdb"),
+    ("lock-file", _unwritable_lock_file, "lock.mdb"),
+    ("lock-file-absent", _lock_file_absent_in_unwritable_directory, ""),
+)
+"""Each form of a state database this user cannot write: its setup, and the file the run's error
+names in it."""
+
+_DATABASE_PARTS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "runs": (("run", "leave_out_run", "commit"), ("status",)),
+    "repro-predictions": (("explain", "dry_run", "dry_run_text"), ("status", "--explain")),
+    "run-and-leave-out-predictions": (("run_dry_run", "run_explain", "leave_out"), ("verify",)),
+}
+"""The surfaces in three parts, each part some commands of ``_REFUSING_AT_THE_DATABASE`` and one
+command that serves."""
+
+_DATABASE_FULL = [
+    pytest.param(state, file_name, part, id=f"{form}-{part}", marks=_AS_ROOT)
+    for form, state, file_name in _DATABASE_FORMS
+    for part in _DATABASE_PARTS
+]
+"""Each form with each part of the surfaces."""
+
+_DATABASE_FIXED = frozenset(
+    {
+        "data-file-runs",
+        "lock-file-repro-predictions",
+        "lock-file-absent-run-and-leave-out-predictions",
+    }
+)
+
+_MAPPED_STATES = (
+    ("nul-byte", _nul_byte, ()),
+    ("dangling-link", _dangling_link, ()),
+    ("file-in-place", _file_in_place, ()),
+    ("cannot-be-created", _cannot_be_created, (_AS_ROOT,)),
+    ("unreadable-config", _unreadable_config, (_AS_ROOT,)),
+)
+
+_MAPPED_FULL = [
+    pytest.param(state, seeded, id=f"{name}-{project}", marks=marks)
+    for name, state, marks in _MAPPED_STATES
+    for project, seeded in (("fresh", False), ("seeded", True))
+]
+"""Each state on a project never run and on one a run filled."""
+
+_MAPPED_FIXED = frozenset(
+    {
+        "nul-byte-fresh",
+        "dangling-link-seeded",
+        "file-in-place-fresh",
+        "cannot-be-created-seeded",
+        "unreadable-config-fresh",
+    }
+)
+
+_FULL = [*_DATABASE_FULL, *_MAPPED_FULL]
+
+
+def _cases(grid: list[ParameterSet], fixed: frozenset[str]) -> list[ParameterSet]:
+    """The cases of ``grid``, one test's part of the full grid ``_FULL``, that
+    ``helpers.seeded_cases`` takes: those whose ids ``fixed`` names, or those among the cases of
+    the full grid in the range ``PIVOT_DIFFERENTIAL_SEEDS`` names."""
+    taken = {id(case) for case in helpers.seeded_cases(_FULL, [c for c in grid if c.id in fixed])}
+    return [case for case in grid if id(case) in taken]
+
+
 @pytest.mark.parametrize(
     "state",
     [
@@ -216,27 +294,22 @@ def test_each_surface_refuses_with_the_run_s_line_where_the_run_refuses(
     } == dict.fromkeys(_STAGES, refused), rpc
 
 
-@pytest.mark.parametrize(
-    ("state", "file_name"),
-    [
-        pytest.param(_unwritable_data_file, "data.mdb", id="data-file", marks=_AS_ROOT),
-        pytest.param(_unwritable_lock_file, "lock.mdb", id="lock-file", marks=_AS_ROOT),
-        pytest.param(
-            _lock_file_absent_in_unwritable_directory, "", id="lock-file-absent", marks=_AS_ROOT
-        ),
-    ],
-)
+@pytest.mark.parametrize(("state", "file_name", "part"), _cases(_DATABASE_FULL, _DATABASE_FIXED))
 def test_the_run_refuses_and_status_serves_where_this_user_cannot_write_the_database(
     tmp_path: pathlib.Path,
     seeds: agreement._Seeds,
     state: Callable[[pathlib.Path], None],
     file_name: str,
+    part: str,
 ) -> None:
     """The state database is there, but this user cannot write one of its files, as in a
     read-only replica. The run refuses at its start in one line naming that file, though
-    test/a's params changed, and so does each prediction of it and commit, which records no
-    stage. `pivot status` (text, JSON and `--explain`), `pivot verify`, `stage_decisions` and
-    the RPC read the database, refuse nothing, and name each stage's outcome alike."""
+    test/a's params changed, and so does each command of ``part`` (``_DATABASE_PARTS``) that
+    predicts the run or runs it, and commit, which records no stage. The command of ``part``
+    that serves (`pivot status`, its `--explain` or `pivot verify`) refuses nothing, and `pivot
+    status --json`, `stage_decisions` and the RPC read the database, refuse nothing, and name
+    each stage's outcome alike."""
+    refusing, serving = _DATABASE_PARTS[part]
     root, _ = seeds.copy(tmp_path, "chain")
     agreement._params(root, {"test/a": {"value": "b"}})
     state(root)
@@ -248,16 +321,15 @@ def test_the_run_refuses_and_status_serves_where_this_user_cannot_write_the_data
         + str(root / ".pivot" / "state.lmdb" / file_name)
     ), error
     locks = agreement._lock_files(root)
-    for surface in _REFUSING_AT_THE_DATABASE:
+    for surface in refusing:
         proc = agreement._cli(root, *_COMMANDS[surface])
         assert (proc.returncode, _errors(proc), _started(proc)) == (1, [error], []), (
             surface,
             proc.stdout + proc.stderr,
         )
-    assert agreement._lock_files(root) == locks, "commit recorded a stage the run refuses"
-    for args in (("status",), ("status", "--explain"), ("verify",)):
-        proc = agreement._cli(root, *args)
-        assert error not in _errors(proc), (args, proc.stderr)
+    assert agreement._lock_files(root) == locks, "a command recorded a stage the run refuses"
+    served = agreement._cli(root, *serving)
+    assert error not in _errors(served), (serving, served.stderr)
     status = agreement._cli(root, "status", "--json")
     assert (status.returncode, _errors(status)) == (0, []), status.stderr
     shown = {row["name"]: row["outcome"] for row in json.loads(status.stdout)["stages"]}
@@ -268,19 +340,7 @@ def test_the_run_refuses_and_status_serves_where_this_user_cannot_write_the_data
     assert shown == decided == {name: row["outcome"] for name, row in rpc.items()}, rpc
 
 
-@pytest.mark.parametrize(
-    "seeded", [pytest.param(False, id="fresh"), pytest.param(True, id="seeded")]
-)
-@pytest.mark.parametrize(
-    "state",
-    [
-        pytest.param(_nul_byte, id="nul-byte"),
-        pytest.param(_dangling_link, id="dangling-link"),
-        pytest.param(_file_in_place, id="file-in-place"),
-        pytest.param(_cannot_be_created, id="cannot-be-created", marks=_AS_ROOT),
-        pytest.param(_unreadable_config, id="unreadable-config", marks=_AS_ROOT),
-    ],
-)
+@pytest.mark.parametrize(("state", "seeded"), _cases(_MAPPED_FULL, _MAPPED_FIXED))
 def test_a_mapped_stage_is_cannot_run_with_the_run_s_line_where_the_run_refuses(
     tmp_path: pathlib.Path,
     seeds: agreement._Seeds,
@@ -306,6 +366,27 @@ def test_a_mapped_stage_is_cannot_run_with_the_run_s_line_where_the_run_refuses(
         rpc = anyio.run(agreement._rpc_rows, pipeline, ["test/plan", "test/read"])
     read = rpc["test/read"]
     assert (read["outcome"], read["run_key"], read["waits_on"], read["reason"]) == refused, rpc
+
+
+def test_state_dir_fixed_cases_cover_every_form_state_surface_and_project() -> None:
+    """The fixed cases are cases of the full grid. Between them, the database tests hold each
+    form and each part of the surfaces, whose parts hold every command that takes the run's
+    refusal at the database; the mapped-stage tests hold each state, and a project never run and
+    one a run filled. A set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid."""
+    database = [case for case in _DATABASE_FULL if case.id in _DATABASE_FIXED]
+    mapped = [case for case in _MAPPED_FULL if case.id in _MAPPED_FIXED]
+    outside = helpers.seeded_range_outside(_FULL)
+
+    assert {case.id for case in database} == _DATABASE_FIXED
+    assert {case.id for case in mapped} == _MAPPED_FIXED
+    assert {case.values[0] for case in database} == {case.values[0] for case in _DATABASE_FULL}
+    assert {case.values[2] for case in database} == set(_DATABASE_PARTS)
+    assert sorted(
+        surface for refusing, _ in _DATABASE_PARTS.values() for surface in refusing
+    ) == sorted(_REFUSING_AT_THE_DATABASE)
+    assert {case.values[0] for case in mapped} == {case.values[0] for case in _MAPPED_FULL}
+    assert {case.values[1] for case in mapped} == {case.values[1] for case in _MAPPED_FULL}
+    assert outside is None, outside
 
 
 @pytest.mark.parametrize(

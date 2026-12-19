@@ -44,6 +44,16 @@ Status takes no refusal of the run's start. At each read of its silent start, a 
 refuses the run's start makes status refuse with the same error, or name that error as the
 ``cannot_run`` reason of a stage; a fault the run starts under ends each stage alike
 (``test_status_starts_silently_as_the_run_starts_under_each_read_fault``).
+
+The normal test job runs each fault of ``_FULL`` (``start_faults._FAULTS``) at its paths of one
+covering set of the faults the steps' reads show (``start_faults._helper_covering``): a fault at
+each path, each fault at least once, and each fault of ``_ROW_RESTORE_FAULTS`` at
+test/_helper_remote's output and at that output's directory (``_helper_row_restore_cases``);
+the write-only faults and status's silent start likewise each make a covering set of theirs.
+``PIVOT_DIFFERENTIAL_SEEDS=N`` runs the faults 0 to N-1 of ``_FULL``, and
+``PIVOT_DIFFERENTIAL_SEEDS=A:B`` faults A to B-1, each at each path, and under either value the
+write-only faults and status's silent start each at each path; a range that is empty or
+reaches past ``_FULL`` fails ``test_step_writes_fixed_cases_cover_every_path_and_fault``.
 """
 
 from __future__ import annotations
@@ -976,12 +986,12 @@ def _helper_departures(
     return departures
 
 
-def _helper_cases(project: pathlib.Path, fault_free: _Compared, fault: str) -> list[str]:
-    """Each path relative to the root to make ``fault`` at, each judged as the modes start from
-    it: a read-only mount at each directory a mode touches in its steps; any other fault of
-    ``start_faults._FAULTS`` at each path the run reads outside the write regions, or a
-    prediction or commit reads, in its steps. A path only the run's writes and its reads to
-    decide them touch meets only what the write tells
+def _helper_cases(project: pathlib.Path, fault_free: _Compared) -> list[tuple[str, str]]:
+    """Each (fault of ``start_faults._FAULTS``, path relative to the root) to make, each path
+    judged as the modes start from it: a read-only mount at each directory a mode touches in its
+    steps; any other fault at each path the run reads outside the write regions, or a prediction
+    or commit reads, in its steps. A path only the run's writes and its reads to decide them
+    touch meets only what the write tells
     (``test_a_fault_only_the_write_tells_is_the_runs_own_in_its_steps``)."""
     recorders = [fault_free.run.recorder, fault_free.dry.recorder, fault_free.status.recorder]
     recorders.append(fault_free.commit.recorder)
@@ -992,12 +1002,12 @@ def _helper_cases(project: pathlib.Path, fault_free: _Compared, fault: str) -> l
         fault_free.status.recorder.step_checked,
     )
     touched = set[str]().union(*(recorder.step_touched for recorder in recorders)) - {"."}
-    made = start_faults._FAULTS[fault]
     return sorted(
-        relative
+        (name, relative)
         for relative in touched
+        for name, made in start_faults._FAULTS.items()
         if start_faults._helper_kind(project / relative) in made.on
-        and (relative in read or fault == "read_only_mount")
+        and (relative in read or name == "read_only_mount")
     )
 
 
@@ -1076,20 +1086,44 @@ def _helper_row_failed(run: _Ran) -> bool:
     return decided and _REMOTE_STAGE in run.recorder.failures
 
 
+def _helper_row_restore_cases(
+    project: pathlib.Path, cases: Iterable[tuple[str, str]]
+) -> list[tuple[str, str]]:
+    """The cases of ``cases`` that make a fault of ``_ROW_RESTORE_FAULTS`` at test/_helper_remote's
+    output in the project at ``project``, or at that output's directory."""
+    pipeline = _helper_pipeline(project)
+    workspace = store_mod.WorkspaceStore(
+        project_root=project, pipeline_name=pipeline.name, input_bindings=pipeline.input_bindings
+    )
+    output = workspace.resolve_display_path(pipeline.get_stage(_REMOTE_STAGE)["outs"][0])
+    at = {str(path.relative_to(project)) for path in (output, output.parent)}
+    return [case for case in cases if case[0] in _ROW_RESTORE_FAULTS and case[1] in at]
+
+
+_FULL = list(start_faults._FAULTS)
+
+# Each fault runs in the normal test job too, at its paths of the covering set
+_CASES = helpers.seeded_cases(_FULL, _FULL)
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
-@pytest.mark.parametrize("fault", list(start_faults._FAULTS))
+@pytest.mark.parametrize("fault", _CASES)
 def test_each_step_ends_as_the_runs_under_each_read_fault(
     tmp_path: pathlib.Path, baseline: _Baseline, fault: str
 ) -> None:
     """Under ``fault``, made at each path a mode reads (or, for a read-only mount, touches) in its
-    steps, each stage and mapped stage the run reaches ends alike in the dry run, status and,
-    for a stage that reads no stage's output, ``pivot commit``'s step (the module docstring).
-    Each fault of ``_ROW_RESTORE_FAULTS``, each one a fault of ``start_faults._FAULTS``, fails
+    steps (``start_faults._helper_to_make``: in the normal test job, its paths of one covering
+    set), each stage and mapped stage the run reaches ends alike in the dry run, status and, for
+    a stage that reads no stage's output, ``pivot commit``'s step (the module docstring). Each
+    fault of ``_ROW_RESTORE_FAULTS``, each one a fault of ``start_faults._FAULTS``, fails
     test/_helper_remote's step after its decision from the remote's row at one path at least."""
     unknown = _ROW_RESTORE_FAULTS - set(start_faults._FAULTS)
     assert unknown == set(), f"{sorted(unknown)} are no faults of start_faults._FAULTS"
     project = baseline.project
-    cases = _helper_cases(project, baseline.fault_free, fault)
+    every = _helper_cases(project, baseline.fault_free)
+    kept = _helper_row_restore_cases(project, every)
+    made = start_faults._helper_to_make(every, kept)
+    cases = [relative for name, relative in made if name == fault]
     departures = list[str]()
     row_failed = list[str]()
     for relative in cases:
@@ -1121,16 +1155,16 @@ def test_a_fault_only_the_write_tells_is_the_runs_own_in_its_steps(
     write, end as they end without it."""
     project, fault_free = baseline.project, baseline.fault_free
     own = dict[tuple[str, str], _Ended]()
-    for relative in sorted(fault_free.run.recorder.step_writes):
-        for number in sorted(start_faults._WRITE_ONLY):
-            faults = {relative: number}
-            run = _helper_mode(project, tmp_path / "run", _helper_run_mode, write_faults=faults)
-            dry = _helper_mode(project, tmp_path / "dry", _helper_dry_mode, write_faults=faults)
-            start_faults._helper_discard(tmp_path / "run", tmp_path / "dry")
-            assert dry.ended == fault_free.dry.ended, (relative, number)
-            assert dry.recorder.faulted == []
-            if run.recorder.faulted:
-                own[errno.errorcode[number], relative] = run.ended
+    written = fault_free.run.recorder.step_writes
+    for name, relative in start_faults._helper_to_make(start_faults._helper_write_cases(written)):
+        faults = {relative: start_faults._WRITE_ONLY_BY_NAME[name]}
+        run = _helper_mode(project, tmp_path / "run", _helper_run_mode, write_faults=faults)
+        dry = _helper_mode(project, tmp_path / "dry", _helper_dry_mode, write_faults=faults)
+        start_faults._helper_discard(tmp_path / "run", tmp_path / "dry")
+        assert dry.ended == fault_free.dry.ended, (relative, name)
+        assert dry.recorder.faulted == []
+        if run.recorder.faulted:
+            own[name, relative] = run.ended
     changed = [
         fault
         for fault, ended in own.items()
@@ -1289,6 +1323,19 @@ def _helper_silent_reads(project: pathlib.Path, where: pathlib.Path) -> _StepRec
     return recorder
 
 
+def _helper_silent_cases(project: pathlib.Path, silent: _StepRecorder) -> list[tuple[str, str]]:
+    """Each (fault of ``start_faults._FAULTS``, path relative to the root) to make at the reads
+    of status's silent start (``_helper_silent_reads``): each fault a read shows at each path it
+    reads, and a read-only mount at each directory it touches."""
+    return sorted(
+        (name, relative)
+        for relative in silent.step_touched - {"."}
+        for name, fault in start_faults._FAULTS.items()
+        if start_faults._helper_kind(project / relative) in fault.on
+        and (relative in silent.step_checked or name == "read_only_mount")
+    )
+
+
 def _helper_silent_departures(run: _Ran, status: _Ran) -> list[str]:
     """How status departs from the run under one fault of its silent start: where the run's
     start refuses, status refuses with the same error or names it the ``cannot_run`` reason of a
@@ -1317,18 +1364,13 @@ def test_status_starts_silently_as_the_run_starts_under_each_read_fault(
     tmp_path: pathlib.Path, baseline: _Baseline
 ) -> None:
     """Under each fault a read shows, made at each path status's silent start
-    (``start.decision_plan``) reads, and a read-only mount at each directory it touches, status
+    (``start.decision_plan``) reads, and a read-only mount at each directory it touches
+    (``start_faults._helper_to_make``: in the normal test job, a covering set of them), status
     ends as the run's start refuses it, or each stage the run reaches ends alike
     (``_helper_silent_departures``)."""
     project = baseline.project
     silent = _helper_silent_reads(project, tmp_path / "silent")
-    cases = sorted(
-        (name, relative)
-        for relative in silent.step_touched - {"."}
-        for name, fault in start_faults._FAULTS.items()
-        if start_faults._helper_kind(project / relative) in fault.on
-        and (relative in silent.step_checked or name == "read_only_mount")
-    )
+    cases = start_faults._helper_to_make(_helper_silent_cases(project, silent))
     departures = list[str]()
     refused = list[tuple[str, str]]()
     for name, relative in cases:
@@ -1356,3 +1398,37 @@ def test_status_starts_silently_as_the_run_starts_under_each_read_fault(
         )
     assert refused != [], cases
     assert departures == [], "\n".join(departures)
+
+
+# =============================================================================
+# The fixed cases
+# =============================================================================
+
+
+def test_step_writes_fixed_cases_cover_every_path_and_fault(
+    tmp_path: pathlib.Path, baseline: _Baseline
+) -> None:
+    """A set ``PIVOT_DIFFERENTIAL_SEEDS`` names faults of ``_FULL``. The covering sets the normal
+    test job makes hold, of the faults the steps' reads show, each fault of
+    ``start_faults._FAULTS`` and one at each path, each fault of ``_ROW_RESTORE_FAULTS`` at
+    test/_helper_remote's output or its directory among them; of the write-only faults, each and
+    one at each path the run writes in its steps; and of status's silent start, each fault and
+    one at each path."""
+    outside = helpers.seeded_range_outside(_FULL)
+    assert outside is None, outside
+    project, fault_free = baseline.project, baseline.fault_free
+    every = _helper_cases(project, fault_free)
+    kept = _helper_row_restore_cases(project, every)
+    made = start_faults._helper_covering(every, kept)
+    written = fault_free.run.recorder.step_writes
+    made_writes = start_faults._helper_covering(start_faults._helper_write_cases(written))
+    silent = _helper_silent_cases(project, _helper_silent_reads(project, tmp_path / "silent"))
+    made_silent = start_faults._helper_covering(silent)
+
+    assert {name for name, _ in made} == set(start_faults._FAULTS)
+    assert {relative for _, relative in made} == {relative for _, relative in every}
+    assert {name for name, _ in kept} == _ROW_RESTORE_FAULTS
+    assert {name for name, _ in made_writes} == set(start_faults._WRITE_ONLY_BY_NAME)
+    assert {relative for _, relative in made_writes} == written
+    assert {name for name, _ in made_silent} == {name for name, _ in silent}
+    assert {relative for _, relative in made_silent} == {relative for _, relative in silent}

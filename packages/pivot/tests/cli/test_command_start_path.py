@@ -1,3 +1,18 @@
+"""Each prediction of `pivot repro` and `pivot run` takes the run's way to its start
+(``engine.start.plan``) and refuses where and as the run does: the steps each takes there
+(``test_each_prediction_takes_its_runs_steps_to_the_start``), each read fault on that way, the
+refusals the start makes in place of the command, and a project file that hides a module the
+run's workers or resource trackers import.
+
+The fixed cases (``_fixed``) run in the normal test job. ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs
+cases 0 to N-1 of the full grid (``_FULL``) in place of the fixed cases, and
+``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; a range that is empty or reaches past the grid
+fails the run, in its coverage test
+(``test_command_start_path_fixed_cases_cover_every_row_surface_mode_and_prediction``). Each
+read-fault case makes every fault at every path its commands read where the variable is set,
+and a covering set of them (``read_faults._helper_covering``) where it is not.
+"""
+
 from __future__ import annotations
 
 import _io
@@ -39,6 +54,7 @@ from tests.engine import test_start_writes_agree as read_faults
 if TYPE_CHECKING:
     import subprocess
 
+    from _pytest.mark import ParameterSet
     from click.testing import CliRunner, Result
 
 
@@ -691,7 +707,7 @@ def _snapshots(runner: CliRunner, argv: list[str]) -> list[str]:
 # =============================================================================
 
 _PREDICTIONS = ("--dry-run", "--explain")
-_MODES = [pytest.param((), id="text"), pytest.param(("--json",), id="json")]
+_MODES: dict[str, tuple[str, ...]] = {"text": (), "json": ("--json",)}
 _LEAVE_OUT = ("repro", "--all", "--keep-going")
 # Each form a target takes, by the name of the form: a mapped stage, an instance of one, an
 # output path (test/upstream's) and a name nothing resolves
@@ -701,44 +717,210 @@ _TARGET_FORMS = {
     "path": "data/test/upstream.txt",
     "unknown": "test/nosuch",
 }
-# Each case: the command, the pipeline, and the project's `remote` settings
-_CASES = [
-    pytest.param(("repro",), _CHAIN_PIPELINE, {}, id="repro"),
-    pytest.param(("repro", "test/downstream"), _CHAIN_PIPELINE, {}, id="repro-targets"),
-    pytest.param(("run", "test/downstream"), _CHAIN_PIPELINE, {}, id="run-targets"),
-    pytest.param(_LEAVE_OUT, _CHAIN_PIPELINE, {}, id="leave-out"),
-    pytest.param((*_LEAVE_OUT, "test/downstream"), _CHAIN_PIPELINE, {}, id="leave-out-targets"),
-    pytest.param(("repro",), _EMPTY_PIPELINE, {}, id="repro-no-stage"),
-    pytest.param(_LEAVE_OUT, _EMPTY_PIPELINE, {}, id="leave-out-no-stage"),
-    *(
-        pytest.param(("repro", target), _MAPPED_PIPELINE, {}, id=f"repro-{form}")
+
+
+class _StepRow(NamedTuple):
+    """A command whose steps the guard traces: its surface (``repro``, ``run``, ``leave-out``,
+    ``watch`` or ``serve``), its arguments, the pipeline and the project's `remote` settings."""
+
+    surface: str
+    command: tuple[str, ...]
+    pipeline: str
+    settings: dict[str, object]
+
+
+_STEP_ROWS = {
+    "repro": _StepRow("repro", ("repro",), _CHAIN_PIPELINE, {}),
+    "repro-targets": _StepRow("repro", ("repro", "test/downstream"), _CHAIN_PIPELINE, {}),
+    "run-targets": _StepRow("run", ("run", "test/downstream"), _CHAIN_PIPELINE, {}),
+    "leave-out": _StepRow("leave-out", _LEAVE_OUT, _CHAIN_PIPELINE, {}),
+    "leave-out-targets": _StepRow(
+        "leave-out", (*_LEAVE_OUT, "test/downstream"), _CHAIN_PIPELINE, {}
+    ),
+    "repro-no-stage": _StepRow("repro", ("repro",), _EMPTY_PIPELINE, {}),
+    "leave-out-no-stage": _StepRow("leave-out", _LEAVE_OUT, _EMPTY_PIPELINE, {}),
+    **{
+        f"repro-{form}": _StepRow("repro", ("repro", target), _MAPPED_PIPELINE, {})
         for form, target in _TARGET_FORMS.items()
-    ),
-    *(
-        pytest.param((*_LEAVE_OUT, target), _MAPPED_PIPELINE, {}, id=f"leave-out-{form}")
+    },
+    **{
+        f"leave-out-{form}": _StepRow("leave-out", (*_LEAVE_OUT, target), _MAPPED_PIPELINE, {})
         for form, target in _TARGET_FORMS.items()
+    },
+    "run-mapped": _StepRow("run", ("run", "test/cut"), _MAPPED_PIPELINE, {}),
+    "run-instance": _StepRow("run", ("run", "test/cut@a"), _MAPPED_PIPELINE, {}),
+    "repro-remote-run-cache": _StepRow("repro", ("repro",), _CHAIN_PIPELINE, {"run_cache": True}),
+    "leave-out-remote-run-cache": _StepRow(
+        "leave-out", _LEAVE_OUT, _CHAIN_PIPELINE, {"run_cache": True}
     ),
-    pytest.param(("run", "test/cut"), _MAPPED_PIPELINE, {}, id="run-mapped"),
-    pytest.param(("run", "test/cut@a"), _MAPPED_PIPELINE, {}, id="run-instance"),
-    pytest.param(("repro",), _CHAIN_PIPELINE, {"run_cache": True}, id="repro-remote-run-cache"),
-    pytest.param(_LEAVE_OUT, _CHAIN_PIPELINE, {"run_cache": True}, id="leave-out-remote-run-cache"),
-    pytest.param(("repro",), _CHAIN_PIPELINE, {"push_on_repro": True}, id="repro-push-on-repro"),
-    pytest.param(
-        _LEAVE_OUT, _CHAIN_PIPELINE, {"push_on_repro": True}, id="leave-out-push-on-repro"
+    "repro-push-on-repro": _StepRow("repro", ("repro",), _CHAIN_PIPELINE, {"push_on_repro": True}),
+    "leave-out-push-on-repro": _StepRow(
+        "leave-out", _LEAVE_OUT, _CHAIN_PIPELINE, {"push_on_repro": True}
     ),
-    pytest.param(("repro", "--checkout-missing"), _CHAIN_PIPELINE, {}, id="repro-checkout-missing"),
-    pytest.param(
-        ("run", "--checkout-missing", "test/downstream"),
-        _CHAIN_PIPELINE,
-        {},
-        id="run-checkout-missing",
+    "repro-checkout-missing": _StepRow(
+        "repro", ("repro", "--checkout-missing"), _CHAIN_PIPELINE, {}
     ),
-    pytest.param(
-        (*_LEAVE_OUT, "--checkout-missing"), _CHAIN_PIPELINE, {}, id="leave-out-checkout-missing"
+    "run-checkout-missing": _StepRow(
+        "run", ("run", "--checkout-missing", "test/downstream"), _CHAIN_PIPELINE, {}
     ),
-    pytest.param(("repro", "--watch"), _CHAIN_PIPELINE, {}, id="watch"),
-    pytest.param(("repro", "--watch", "--serve"), _CHAIN_PIPELINE, {}, id="serve"),
+    "leave-out-checkout-missing": _StepRow(
+        "leave-out", (*_LEAVE_OUT, "--checkout-missing"), _CHAIN_PIPELINE, {}
+    ),
+    "watch": _StepRow("watch", ("repro", "--watch"), _CHAIN_PIPELINE, {}),
+    "serve": _StepRow("serve", ("repro", "--watch", "--serve"), _CHAIN_PIPELINE, {}),
+}
+
+# The commands the read-fault guard runs, by name
+_FAULT_COMMANDS = {
+    "repro": ("repro",),
+    "run-targets": ("run", "test/downstream"),
+    "leave-out-targets": (*_LEAVE_OUT, "test/downstream"),
+}
+
+# Each prediction, beside the run it predicts
+_PREDICTED_RUNS: dict[tuple[str, ...], tuple[str, ...]] = {
+    ("repro", "--dry-run", "--json"): ("repro", "--json"),
+    ("repro", "--dry-run"): ("repro", "--json"),
+    ("repro", "--explain"): ("repro", "--json"),
+    ("repro", "--all", "--keep-going", "--dry-run", "--json"): (
+        "repro",
+        "--all",
+        "--keep-going",
+        "--json",
+    ),
+    ("run", "test/value", "--dry-run", "--json"): ("run", "test/value", "--json"),
+    ("run", "test/value", "--explain"): ("run", "test/value", "--json"),
+}
+
+# Each --tui prediction, beside the --tui run it predicts
+_TUI_PREDICTED_RUNS: dict[tuple[str, ...], tuple[str, ...]] = {
+    ("repro", "--tui", "--dry-run"): ("repro", "--tui"),
+    ("repro", "--tui", "--explain"): ("repro", "--tui"),
+    ("run", "test/value", "--tui", "--dry-run"): ("run", "test/value", "--tui"),
+    ("run", "test/value", "--tui", "--explain"): ("run", "test/value", "--tui"),
+}
+
+# Whether a project file hides a module the workers import, and whether every stage is cached
+_WORKER_ROWS = {
+    "hiding-file-and-a-stage-to-run": (True, False),
+    "hiding-file-and-every-stage-cached": (True, True),
+    "no-hiding-file": (False, False),
+}
+
+# Whether every stage is cached
+_TUI_ROWS = {"every-stage-cached": True, "a-stage-to-run": False}
+
+
+def _name(argv: tuple[str, ...]) -> str:
+    return " ".join(argv)
+
+
+class _GridCase(NamedTuple):
+    """A case of the full grid: the test that runs it (``steps``, ``read-faults``, ``workers``,
+    ``metric`` or ``tui``), its row of that test, by name, and what of the row it runs: a mode of
+    ``_MODES`` (``steps``), one prediction (``_name`` of its arguments), or the whole row
+    (``read-faults``, whose faults the test finds as it runs)."""
+
+    test: str
+    row: str
+    variant: str = ""
+
+    @override
+    def __str__(self) -> str:
+        return f"{self.test}:{self.row}:{self.variant}"
+
+
+_FULL = [
+    *(_GridCase("steps", row, mode) for row in _STEP_ROWS for mode in _MODES),
+    *(_GridCase("read-faults", row) for row in _FAULT_COMMANDS),
+    *(_GridCase("workers", row, _name(p)) for row in _WORKER_ROWS for p in _PREDICTED_RUNS),
+    *(_GridCase("metric", "deleted-metric", _name(p)) for p in _PREDICTED_RUNS),
+    *(_GridCase("tui", row, _name(p)) for row in _TUI_ROWS for p in _TUI_PREDICTED_RUNS),
 ]
+
+
+def _fixed() -> list[_GridCase]:
+    """The cases the normal test job runs: each step row once, the modes taken in turn, then the
+    first row of each surface in each mode it still lacks; each read-fault command; the row of a
+    run that starts workers that refuses with each prediction, each other row of it with one,
+    and the deleted metric with two; and each `--tui` row with the predictions of one command."""
+    modes = list(_MODES)
+    found = [
+        _GridCase("steps", row, modes[index % len(modes)]) for index, row in enumerate(_STEP_ROWS)
+    ]
+    shown = {(_STEP_ROWS[case.row].surface, case.variant) for case in found}
+    for row, step in _STEP_ROWS.items():
+        for mode in modes:
+            if (step.surface, mode) not in shown:
+                shown.add((step.surface, mode))
+                found.append(_GridCase("steps", row, mode))
+    found += [
+        *(_GridCase("read-faults", row) for row in _FAULT_COMMANDS),
+        *(
+            _GridCase("workers", "hiding-file-and-a-stage-to-run", _name(p))
+            for p in _PREDICTED_RUNS
+        ),
+        _GridCase("workers", "hiding-file-and-every-stage-cached", "repro --dry-run --json"),
+        _GridCase("workers", "no-hiding-file", "run test/value --explain"),
+        _GridCase("metric", "deleted-metric", "repro --dry-run"),
+        _GridCase("metric", "deleted-metric", "repro --all --keep-going --dry-run --json"),
+        _GridCase("tui", "every-stage-cached", "repro --tui --dry-run"),
+        _GridCase("tui", "every-stage-cached", "repro --tui --explain"),
+        _GridCase("tui", "a-stage-to-run", "run test/value --tui --dry-run"),
+        _GridCase("tui", "a-stage-to-run", "run test/value --tui --explain"),
+    ]
+    return sorted(found, key=_FULL.index)
+
+
+_SELECTED = helpers.seeded_cases(_FULL, _fixed())
+
+
+def _selected(test: str) -> list[_GridCase]:
+    return [case for case in _SELECTED if case.test == test]
+
+
+def _step_params() -> list[ParameterSet]:
+    """The step guard's cases, as its parameters ``command``, ``pipeline``, ``settings`` and
+    ``mode``."""
+    params: list[ParameterSet] = []
+    for case in _selected("steps"):
+        step = _STEP_ROWS[case.row]
+        params.append(
+            pytest.param(
+                step.command,
+                step.pipeline,
+                step.settings,
+                _MODES[case.variant],
+                id=f"{case.row}-{case.variant}",
+            )
+        )
+    return params
+
+
+def _predictions(test: str) -> dict[str, tuple[tuple[str, ...], ...]]:
+    """Each row of ``test`` the cases hold, with the arguments of each prediction they run."""
+    found = dict[str, tuple[tuple[str, ...], ...]]()
+    for case in _selected(test):
+        found[case.row] = (*found.get(case.row, ()), tuple(case.variant.split(" ")))
+    return found
+
+
+def _covered(cases: list[_GridCase]) -> set[str]:
+    """What ``cases`` hold between them: each row of each test, each surface of the step guard in
+    each mode, and each prediction."""
+    return {
+        *(f"{case.test} {case.row}" for case in cases),
+        *(
+            f"{_STEP_ROWS[case.row].surface} {case.variant}"
+            for case in cases
+            if case.test == "steps"
+        ),
+        *(
+            f"prediction {case.variant}"
+            for case in cases
+            if case.test in ("workers", "metric", "tui")
+        ),
+    }
 
 
 @pytest.fixture
@@ -748,8 +930,7 @@ def remote(moto_services: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> st
     return helpers.reached_s3_bucket(moto_services["s3"], monkeypatch).remote.url
 
 
-@pytest.mark.parametrize("mode", _MODES)
-@pytest.mark.parametrize(("command", "pipeline", "settings"), _CASES)
+@pytest.mark.parametrize(("command", "pipeline", "settings", "mode"), _step_params())
 def test_each_prediction_takes_its_runs_steps_to_the_start(
     runner: CliRunner,
     tmp_path: pathlib.Path,
@@ -767,7 +948,8 @@ def test_each_prediction_takes_its_runs_steps_to_the_start(
     refuse, with the arguments it decides by, in the order and with the outcome that each
     prediction of them (`--dry-run`, `--explain`) takes it, up to the run's start
     (`engine.start.plan`); and after the run leaves its prediction's path, it takes no such step
-    before that start.
+    before that start. The normal test job runs each row of `_STEP_ROWS` in one mode, and each
+    surface in each mode (`_fixed`).
 
     The trace (`_trace`) records each call into the pivot package, on any thread
     (`sys.monitoring`'s start of a Python function), from the entry of the command's function
@@ -939,11 +1121,7 @@ def _fault_cases(
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
 @pytest.mark.parametrize(
     "command",
-    [
-        pytest.param(("repro",), id="repro"),
-        pytest.param(("run", "test/downstream"), id="run-targets"),
-        pytest.param((*_LEAVE_OUT, "test/downstream"), id="leave-out-targets"),
-    ],
+    [pytest.param(_FAULT_COMMANDS[case.row], id=case.row) for case in _selected("read-faults")],
 )
 def test_each_prediction_ends_as_its_run_under_each_read_fault_on_the_way_to_the_start(
     runner: CliRunner, tmp_path: pathlib.Path, command: tuple[str, ...]
@@ -956,15 +1134,19 @@ def test_each_prediction_ends_as_its_run_under_each_read_fault_on_the_way_to_the
     the run does, and refuses as the run does where it does not. So a read that refuses with no
     `raise` of its own (an `OSError` of an open or a stat, an error of the state database's
     open), which the trace counts no step for, refuses alike in each. Each command runs in text
-    mode on the chain project as it was before the first of them, with the fault made anew."""
+    mode on the chain project as it was before the first of them, with the fault made anew. In
+    the normal test job the faults made are a covering set of them (`read_faults._helper_to_make`):
+    each path once, and each fault at least once."""
     with isolated_pivot_dir(runner, tmp_path) as root:
         _write_project(root, _CHAIN_PIPELINE, {})
         runner.invoke(cli.cli, [*command, "--dry-run"])
         pristine = tmp_path / "pristine"
         shutil.copytree(root, pristine, symlinks=True)
         argvs = [list(command), *([*command, flag] for flag in _PREDICTIONS)]
-        cases = _fault_cases(
-            pristine, [_outcome_under(runner, argv, root, pristine)[1] for argv in argvs]
+        cases = read_faults._helper_to_make(
+            _fault_cases(
+                pristine, [_outcome_under(runner, argv, root, pristine)[1] for argv in argvs]
+            )
         )
 
         departures = list[str]()
@@ -1110,7 +1292,7 @@ def test_a_tui_watch_session_refuses_a_cycle_as_its_predictions_do(
         assert _refusal(runner.invoke(cli.cli, [*command, flag])) == ran, flag
 
 
-@pytest.mark.parametrize("mode", _MODES)
+@pytest.mark.parametrize("mode", [pytest.param(args, id=name) for name, args in _MODES.items()])
 @pytest.mark.parametrize(
     "command",
     [
@@ -1145,22 +1327,6 @@ def _error(proc: subprocess.CompletedProcess[str]) -> tuple[int, str]:
     return proc.returncode, stderr[stderr.find("Error:") :] if "Error:" in stderr else ""
 
 
-# Each prediction, beside the run it predicts
-_PREDICTED_RUNS: dict[tuple[str, ...], tuple[str, ...]] = {
-    ("repro", "--dry-run", "--json"): ("repro", "--json"),
-    ("repro", "--dry-run"): ("repro", "--json"),
-    ("repro", "--explain"): ("repro", "--json"),
-    ("repro", "--all", "--keep-going", "--dry-run", "--json"): (
-        "repro",
-        "--all",
-        "--keep-going",
-        "--json",
-    ),
-    ("run", "test/value", "--dry-run", "--json"): ("run", "test/value", "--json"),
-    ("run", "test/value", "--explain"): ("run", "test/value", "--json"),
-}
-
-
 def _start_copy(root: pathlib.Path) -> pathlib.Path:
     """A copy of the project at ``root`` as it is now, in a directory of its own beside it, for
     one command to start from."""
@@ -1170,22 +1336,22 @@ def _start_copy(root: pathlib.Path) -> pathlib.Path:
 
 
 @pytest.mark.parametrize(
-    ("hiding", "cached"),
+    ("hiding", "cached", "predictions"),
     [
-        pytest.param(True, False, id="hiding-file-and-a-stage-to-run"),
-        pytest.param(True, True, id="hiding-file-and-every-stage-cached"),
-        pytest.param(False, False, id="no-hiding-file"),
+        pytest.param(*_WORKER_ROWS[row], predictions, id=row)
+        for row, predictions in _predictions("workers").items()
     ],
 )
 def test_each_prediction_refuses_a_hidden_dependency_where_its_run_starts_workers(
-    tmp_path: pathlib.Path, hiding: bool, cached: bool
+    tmp_path: pathlib.Path, hiding: bool, cached: bool, predictions: tuple[tuple[str, ...], ...]
 ) -> None:
     """A project file that would hide a module Pivot's workers import (`json.py`) refuses the
     run once a stage goes to a worker, whose pool checks what its workers would import before it
     starts them; each prediction of that run refuses alike, before any stage. A run whose every
     stage is cached starts no worker, so neither it nor a prediction refuses, and without such a
     file nothing refuses. Each command starts from a copy of its own of the project as set up
-    here (``_start_copy``), so each prediction meets the tree its run starts from."""
+    here (``_start_copy``), so each prediction meets the tree its run starts from. The case runs
+    ``predictions``, each beside its run (``_PREDICTED_RUNS``)."""
     root = agreement._project(tmp_path)
     if cached:
         agreement._seed(root)
@@ -1194,28 +1360,35 @@ def test_each_prediction_refuses_a_hidden_dependency_where_its_run_starts_worker
 
     ran = {
         args: _error(agreement._cli(_start_copy(root), *args))
-        for args in set(_PREDICTED_RUNS.values())
+        for args in {_PREDICTED_RUNS[prediction] for prediction in predictions}
     }
 
     refuses = hiding and not cached
     for args, refused in ran.items():
         assert refused[0] == int(refuses), (args, refused)
         assert ("json.py" in refused[1]) == refuses, (args, refused)
-    for args, run_args in _PREDICTED_RUNS.items():
+    for args in predictions:
         predicted = agreement._cli(_start_copy(root), *args)
-        assert _error(predicted) == ran[run_args], (args, predicted.stdout + predicted.stderr)
+        assert _error(predicted) == ran[_PREDICTED_RUNS[args]], (
+            args,
+            predicted.stdout + predicted.stderr,
+        )
         if refuses:
             assert "test/value" not in predicted.stdout, (args, predicted.stdout)
 
 
+@pytest.mark.parametrize(
+    "predictions",
+    [pytest.param(predictions, id=row) for row, predictions in _predictions("metric").items()],
+)
 def test_each_prediction_refuses_a_hidden_dependency_where_a_deleted_metric_goes_to_a_worker(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, predictions: tuple[tuple[str, ...], ...]
 ) -> None:
     """The metric pipeline's one stage, its metric output deleted while the cache holds an object
     at its locked hash (a tracked file of the same bytes): the run never restores a metric, so the
     stage goes to a worker, and the run refuses at its pool start over a project file that hides
-    a module its workers import (`json.py`). Each prediction decides the stage `run` and refuses
-    alike, before any stage."""
+    a module its workers import (`json.py`). Each prediction of ``predictions`` decides the stage
+    `run` and refuses as its run (``_PREDICTED_RUNS``) does, before any stage."""
     root = agreement._project(tmp_path, "metric")
     agreement._seed(root)
     with agreement._loaded(root) as pipeline:
@@ -1227,42 +1400,37 @@ def test_each_prediction_refuses_a_hidden_dependency_where_a_deleted_metric_goes
 
     ran = {
         args: _error(agreement._cli(_start_copy(root), *args))
-        for args in set(_PREDICTED_RUNS.values())
+        for args in {_PREDICTED_RUNS[prediction] for prediction in predictions}
     }
 
     for args, refused in ran.items():
         assert refused[0] == 1, (args, refused)
         assert "json.py" in refused[1], (args, refused)
-    for args, run_args in _PREDICTED_RUNS.items():
+    for args in predictions:
         predicted = agreement._cli(_start_copy(root), *args)
-        assert _error(predicted) == ran[run_args], (args, predicted.stdout + predicted.stderr)
+        assert _error(predicted) == ran[_PREDICTED_RUNS[args]], (
+            args,
+            predicted.stdout + predicted.stderr,
+        )
         assert "test/value" not in predicted.stdout, (args, predicted.stdout)
 
 
-# Each --tui prediction, beside the --tui run it predicts
-_TUI_PREDICTED_RUNS: dict[tuple[str, ...], tuple[str, ...]] = {
-    ("repro", "--tui", "--dry-run"): ("repro", "--tui"),
-    ("repro", "--tui", "--explain"): ("repro", "--tui"),
-    ("run", "test/value", "--tui", "--dry-run"): ("run", "test/value", "--tui"),
-    ("run", "test/value", "--tui", "--explain"): ("run", "test/value", "--tui"),
-}
-
-
 @pytest.mark.parametrize(
-    "cached",
+    ("cached", "predictions"),
     [
-        pytest.param(True, id="every-stage-cached"),
-        pytest.param(False, id="a-stage-to-run"),
+        pytest.param(_TUI_ROWS[row], predictions, id=row)
+        for row, predictions in _predictions("tui").items()
     ],
 )
 def test_each_tui_prediction_refuses_a_hidden_dependency_before_its_start(
-    tmp_path: pathlib.Path, cached: bool
+    tmp_path: pathlib.Path, cached: bool, predictions: tuple[tuple[str, ...], ...]
 ) -> None:
     """A `--tui` run checks before its start, whatever its stages' outcomes, that no project file
     hides a module its resource trackers' children import, so with `selectors.py` in the root it
     refuses before any stage even where every stage is cached; each `--tui` prediction refuses
     alike. Each run refuses before its terminal interface starts. Each command starts from a
-    copy of its own of the project as set up here (``_start_copy``)."""
+    copy of its own of the project as set up here (``_start_copy``). The case runs
+    ``predictions``, each beside its run (``_TUI_PREDICTED_RUNS``)."""
     root = agreement._project(tmp_path)
     if cached:
         agreement._seed(root)
@@ -1272,13 +1440,29 @@ def test_each_tui_prediction_refuses_a_hidden_dependency_before_its_start(
 
     ran = {
         args: _error(agreement._cli(_start_copy(root), *args))
-        for args in set(_TUI_PREDICTED_RUNS.values())
+        for args in {_TUI_PREDICTED_RUNS[prediction] for prediction in predictions}
     }
 
     for args, refused in ran.items():
         assert refused[0] == 1, (args, refused)
         assert "selectors.py" in refused[1], (args, refused)
-    for args, run_args in _TUI_PREDICTED_RUNS.items():
+    for args in predictions:
         predicted = agreement._cli(_start_copy(root), *args)
-        assert _error(predicted) == ran[run_args], (args, predicted.stdout + predicted.stderr)
+        assert _error(predicted) == ran[_TUI_PREDICTED_RUNS[args]], (
+            args,
+            predicted.stdout + predicted.stderr,
+        )
         assert "test/value" not in predicted.stdout, (args, predicted.stdout)
+
+
+def test_command_start_path_fixed_cases_cover_every_row_surface_mode_and_prediction() -> None:
+    """The fixed cases (``_fixed``) are cases of the full grid and hold between them each row of
+    each test, each surface of the step guard in each mode, and each prediction of
+    ``_PREDICTED_RUNS`` and ``_TUI_PREDICTED_RUNS`` (``_covered``) that the full grid holds; and
+    a set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid, at least one."""
+    fixed = _fixed()
+    outside = helpers.seeded_range_outside(_FULL)
+
+    assert [str(case) for case in fixed if case not in _FULL] == []
+    assert sorted(_covered(_FULL) - _covered(fixed)) == []
+    assert outside is None, outside
