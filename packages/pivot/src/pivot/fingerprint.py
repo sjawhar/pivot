@@ -2440,6 +2440,7 @@ class _SharedKeyAdvice(enum.Enum):
         + "own)"
     )
     RENAME = "rename the objects defined under one name, so that each has a name of its own"
+    MODULE_NAME = "give each module a name of its own"
     OWN_DEFINITION = "give each object a definition of its own"
     CLASS_STATEMENT = "give each class a class statement under a name of its own"
     STAGE_PARAMS_ONLY = "Pivot cannot tell which of these objects to change"
@@ -2517,7 +2518,7 @@ def _shared_key_fix(
     if all(key.startswith("module:") for key in keys):
         # A module holds one value of each global and attribute, so objects whose writes are all
         # built from module keys differ only where modules were loaded under one name.
-        return _SharedKeyAdvice.RENAME, ""
+        return _SharedKeyAdvice.MODULE_NAME, ""
     names = {key.partition(":")[2] for key in keys}
     # An entry's text is a name and an item, so names that differ nest and the shortest is the one
     # the others lie under: its own objects made them. One name's owners lie strictly above it.
@@ -2574,12 +2575,11 @@ def _parties_advice(parties: list[_Party]) -> _SharedKeyAdvice:
 
 def _renamed_apart(first: _Party, other: _Party) -> bool:
     """Whether renaming one of `first` and `other` gives each a key of its own: their writes are
-    built from different keys, which meet only in the entry's text, or each is defined at a source
-    line of its own."""
+    built from different keys, which meet only in the entry's text, or they are defined at
+    different places, at least one of them a source line (two definitions of one name)."""
     if first.key != other.key:
         return True
-    sites = {_definition_site(first.obj), _definition_site(other.obj)}
-    return len(sites) == 2 and None not in sites
+    return _definition_site(first.obj) != _definition_site(other.obj)
 
 
 def _node_key(node: _Node) -> str:
@@ -2639,20 +2639,20 @@ def _owners_text(owners: list[Any], advice: _SharedKeyAdvice) -> str:
 
 def _wrapper_advice(parties: list[_Party]) -> _SharedKeyAdvice | None:
     """The fix where a function of `parties`, whose writes are built from its own `func:` key,
-    wraps another whose value differs under a key of the same name (a class decorator's wrapper
-    takes its class's name), by the edges the walk recorded. A wrapper that applies
-    `functools.wraps` and is reached through a method (its node a bound method with a `wr` edge to
-    the other, itself or through an `lru_cache` wrapper) keeps that function's key, so it is to be
-    reached through a module-level name. A wrapper made without `functools.wraps` that holds the
-    other (`_holds_another`) takes `functools.wraps`. None where no function wraps another."""
+    wraps another whose value differs, by the edges the walk recorded; the fix gives the wrapper a
+    key of its own. A wrapper reached through a method keeps the key of the function it wraps
+    whether or not it applies `functools.wraps`: where it applies it (its node a bound method with
+    a `wr` edge to the other, itself or through an `lru_cache` wrapper), it is to be reached
+    through a module-level name. A wrapper reached otherwise and made without `functools.wraps`
+    that holds the other (`_holds_another`) takes `functools.wraps`. None where no function wraps
+    another."""
     wrappers = [
         (
             party.node,
             {
                 id(other.obj)
                 for other in parties
-                if other.key.partition(":")[2] == party.key.partition(":")[2]
-                and not _same_observation(party.observation, other.observation)
+                if not _same_observation(party.observation, other.observation)
             },
         )
         for party in parties
@@ -2664,7 +2664,10 @@ def _wrapper_advice(parties: list[_Party]) -> _SharedKeyAdvice | None:
         for node, others in wrappers
     ):
         return _SharedKeyAdvice.METHOD_WRAPPER
-    if any(_holds_another(node, others) for node, others in wrappers):
+    if any(
+        type(node.obj) is not types.MethodType and _holds_another(node, others)
+        for node, others in wrappers
+    ):
         return _SharedKeyAdvice.WRAPPER
     return None
 

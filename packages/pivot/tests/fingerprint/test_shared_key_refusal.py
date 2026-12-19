@@ -1097,6 +1097,9 @@ _RENAME = (
     "Fix: rename the objects defined under one name, so that each has a name of its own, or move "
     + "the value into the stage's StageParams.\n"
 )
+_NAME_EACH_MODULE = (
+    "Fix: give each module a name of its own, or move the value into the stage's StageParams.\n"
+)
 _OWN_DEFINITION = (
     "Fix: give each object a definition of its own, or move the value into the stage's "
     + "StageParams.\n"
@@ -1130,7 +1133,7 @@ _FILELESS_MODULES = (
     + "- no source line: module config, reached through global 'A' -> module attribute 'LR'\n"
     + "- no source line: module config, reached through global 'B' -> module attribute 'LR'\n"
     + _ONE_VALUE
-    + _RENAME
+    + _NAME_EACH_MODULE
     + _NO_FIX
 )
 
@@ -1528,7 +1531,7 @@ def test_two_modules_loaded_under_one_name_that_differ_refuse_the_stage(
         + f"- cfg_a.py:1: module config, reached through {reaches[0]} -> module attribute 'LR'\n"
         + f"- cfg_b.py:1: module config, reached through {reaches[1]} -> module attribute 'LR'\n"
         + _ONE_VALUE
-        + _RENAME
+        + _NAME_EACH_MODULE
         + _NO_FIX
     )
 
@@ -1577,8 +1580,9 @@ def test_a_function_that_holds_a_module_in_a_cell_is_no_wrapper(
 ) -> None:
     """A function of one `config` module that holds another `config` module in a closure cell
     reads `LR` from each: both writes are built from the module's key, which the error names, and
-    the fix is a rename, since objects whose writes are all built from module keys differ only
-    where modules were loaded under one name; a module in a cell wraps nothing."""
+    the fix gives each module a name of its own, since objects whose writes are all built from
+    module keys differ only where modules were loaded under one name; a module in a cell wraps
+    nothing."""
     _helper_write_files(same_stat_project, monkeypatch, _MODULE_IN_A_CELL)
     source = _helper_source(
         "str(G())", _LOAD_AS_CONFIG, 'G = _load("cfg_c.py").make(_load("cfg_d.py"))'
@@ -1595,7 +1599,7 @@ def test_a_function_that_holds_a_module_in_a_cell_is_no_wrapper(
         + "- cfg_d.py:1: module config, reached through global 'G' -> closure variable 'm' -> "
         + "module attribute 'LR'\n"
         + _ONE_VALUE
-        + _RENAME
+        + _NAME_EACH_MODULE
         + _NO_FIX
     )
 
@@ -1618,9 +1622,9 @@ def test_a_function_and_a_module_from_one_file_under_one_name_are_renamed(
 ) -> None:
     """A function defined on line 1 of a `config` module reads its global `LR`, and a second
     module loaded from that file under the same name holds `LR` too: both writes are built from
-    the module's key, and the fix is a rename, though both are listed at one place, since objects
-    whose writes are all built from module keys differ only where modules were loaded under one
-    name."""
+    the module's key, and the fix gives each module a name of its own, though both are listed at
+    one place, since objects whose writes are all built from module keys differ only where
+    modules were loaded under one name."""
     _helper_write_files(same_stat_project, monkeypatch, _ONE_FILE_TWICE)
 
     with pytest.raises(exceptions.PivotError) as raised:
@@ -1633,7 +1637,7 @@ def test_a_function_and_a_module_from_one_file_under_one_name_are_renamed(
         + "- cfg_e.py:1: module config, reached through global 'G' -> global 'M' -> module "
         + "attribute 'LR'\n"
         + _ONE_VALUE
-        + _RENAME
+        + _NAME_EACH_MODULE
         + _NO_FIX
     )
 
@@ -1687,14 +1691,14 @@ _TABLE_CASES = {
         ("module:config",),
         ("no source line", "no source line"),
         None,
-        _RENAME,
+        _NAME_EACH_MODULE,
     ),
     "row11-modules-with-a-path-as-file": _refused_case(
         "row11-modules-with-a-path-as-file",
         ("module:config",),
         ("no source line", "no source line"),
         None,
-        _RENAME,
+        _NAME_EACH_MODULE,
     ),
     "row16-factory-dataclass": _refused_case(
         "row16-factory-dataclass",
@@ -1834,7 +1838,7 @@ _TABLE_CASES = {
         ("module:config",),
         ("cfg_a.py:1", "cfg_b.py:1"),
         None,
-        _RENAME,
+        _NAME_EACH_MODULE,
         (("cfg_a.py", "LR = 1\n"), ("cfg_b.py", "LR = 2\n")),
     ),
     "a-module-in-a-cell": _Case(
@@ -1844,7 +1848,7 @@ _TABLE_CASES = {
         ("module:config",),
         ("cfg_c.py:5", "cfg_d.py:1"),
         None,
-        _RENAME,
+        _NAME_EACH_MODULE,
         _MODULE_IN_A_CELL,
     ),
     "a-function-and-a-module-from-one-file": _Case(
@@ -1852,7 +1856,7 @@ _TABLE_CASES = {
         ("module:config",),
         ("cfg_e.py:1", "cfg_e.py:1"),
         None,
-        _RENAME,
+        _NAME_EACH_MODULE,
         _ONE_FILE_TWICE,
     ),
     "row1-second-definition-calls-the-first": _refused_case(
@@ -1871,7 +1875,7 @@ _TABLE_CASES = {
         ("module:config",),
         ("cfg_f.py:1", "cfg_f.py:1"),
         None,
-        _RENAME,
+        _NAME_EACH_MODULE,
         (("cfg_f.py", "LR = 1\n"),),
     ),
     "keys-of-different-names": _Case(
@@ -2697,14 +2701,14 @@ _TABLE_CASES = {
         ("func:pipeline.c",),
         ("pipeline.py:6", "pipeline.py:11"),
         None,
-        _WRAPS,
+        _RENAME,
     ),
     "a-module-function-holding-the-other-modules-function-in-a-cell": _Case(
         _FUNCTION_OF_ANOTHER_MODULE_SOURCE,
         ("module:config",),
         ("cfg_x.py:4", "cfg_y.py:5"),
         None,
-        _RENAME,
+        _NAME_EACH_MODULE,
         (
             _CFG_X,
             (
@@ -2719,7 +2723,7 @@ _TABLE_CASES = {
         ("module:config",),
         ("cfg_x.py:4", "cfg_y.py:8"),
         None,
-        _RENAME,
+        _NAME_EACH_MODULE,
         (
             _CFG_X,
             (
@@ -2738,7 +2742,7 @@ _TABLE_CASES = {
         ("module:config",),
         ("cfg_x.py:4", "cfg_x.py:4"),
         None,
-        _RENAME,
+        _NAME_EACH_MODULE,
         (_CFG_X,),
     ),
     "a-method-wrapper-with-an-equal-value-beside-a-name-defined-twice": _Case(
@@ -2891,7 +2895,91 @@ _TABLE_CASES = {
         ("func:pipeline._helper",),
         ("pipeline.py:5", "pipeline.py:11", "no source line"),
         None,
-        _STAGE_PARAMS_ONLY,
+        _RENAME,
+    ),
+    "a-second-definition-holding-the-first-in-a-default-reached-through-a-method": _Case(
+        _helper_source(
+            'str(_FIRST(0)) + ":" + str(M())',
+            """
+            import types
+
+            def c(self, x=1):
+                return x
+
+            _FIRST = c
+
+            def c(self, x=2, cb=_FIRST):
+                return x + cb(self)
+
+            M = types.MethodType(c, 0)
+            """,
+        ),
+        ("func:pipeline.c",),
+        ("pipeline.py:5", "pipeline.py:10"),
+        None,
+        _RENAME,
+    ),
+    "a-second-definition-holding-the-first-in-a-default-through-a-method-on-a-class": _Case(
+        _helper_source(
+            'str(_FIRST(0)) + ":" + str(Holder.M())',
+            """
+            import types
+
+            def c(self, x=1):
+                return x
+
+            _FIRST = c
+
+            def c(self, x=2, cb=_FIRST):
+                return x + cb(self)
+
+            class Holder:
+                M = types.MethodType(c, 0)
+            """,
+        ),
+        ("func:pipeline.c",),
+        ("pipeline.py:5", "pipeline.py:10"),
+        None,
+        _RENAME,
+    ),
+    "a-wrapper-without-wraps-bound-as-a-method-under-its-functions-name-beside-a-global": _Case(
+        _helper_source(
+            'str(_FIRST(0)) + ":" + str(c())',
+            """
+            import types
+
+            def deco(f):
+                def wrapper(self, x=3):
+                    return f(self) + x
+
+                return wrapper
+
+            def c(self, x=1):
+                return x
+
+            _FIRST = c
+            c = types.MethodType(deco(c), 0)
+            """,
+        ),
+        ("func:pipeline.c",),
+        ("pipeline.py:6", "pipeline.py:11"),
+        None,
+        _RENAME,
+    ),
+    "a-class-made-without-a-class-statement-beside-a-class-statement-of-its-name": _Case(
+        _helper_source(
+            'str(A.value) + ":" + str(Cfg.value)',
+            """
+            A = type("Cfg", (), {"value": 1})
+
+            class Cfg:
+                value = 2
+            """,
+        ),
+        ("class:pipeline.Cfg",),
+        ("no source line", "pipeline.py:5"),
+        None,
+        _RENAME,
     ),
 }
 
@@ -3083,12 +3171,12 @@ _FIXED = {
         ("const:pipeline.Config.SCALE", "const:pipeline.Config2.SCALE"),
     ),
     "row11-modules-with-no-file": _Fixed(
-        _RENAME,
+        _NAME_EACH_MODULE,
         (('B = types.ModuleType("config")', 'B = types.ModuleType("config2")'),),
         ("const:config.LR", "const:config2.LR"),
     ),
     "row11-modules-with-a-path-as-file": _Fixed(
-        _RENAME,
+        _NAME_EACH_MODULE,
         (('B = types.ModuleType("config")', 'B = types.ModuleType("config2")'),),
         ("const:config.LR", "const:config2.LR"),
     ),
@@ -3232,7 +3320,7 @@ _FIXED = {
         ("default:pipeline.g.cache_parameters", "default:pipeline.g2.cache_parameters"),
     ),
     "two-modules-with-files": _Fixed(
-        _RENAME,
+        _NAME_EACH_MODULE,
         (
             ("def _load(name):", 'def _load(name, module_name="config"):'),
             (
@@ -3244,12 +3332,12 @@ _FIXED = {
         ("const:config.LR", "const:config_b.LR"),
     ),
     "a-module-in-a-cell": _Fixed(
-        _RENAME,
+        _NAME_EACH_MODULE,
         (*_MODULE_NAME, ('.make(_load("cfg_d.py"))', '.make(_load("cfg_d.py", "config_d"))')),
         ("const:config.LR", "const:config_d.LR"),
     ),
     "a-function-and-a-module-from-one-file": _Fixed(
-        _RENAME,
+        _NAME_EACH_MODULE,
         (*_MODULE_NAME, ('B = _load("cfg_e.py")', 'B = _load("cfg_e.py", "config_b")')),
         ("const:config.LR", "const:config_b.LR"),
     ),
@@ -3259,7 +3347,7 @@ _FIXED = {
         ("default:pipeline._helper.x", "default:pipeline._helper2.x"),
     ),
     "one-file-loaded-as-two-modules": _Fixed(
-        _RENAME,
+        _NAME_EACH_MODULE,
         (*_MODULE_NAME, ('B = _load("cfg_f.py")', 'B = _load("cfg_f.py", "config_b")')),
         ("const:config.LR", "const:config_b.LR"),
     ),
@@ -3522,26 +3610,25 @@ _FIXED = {
         ("default:pipeline.c.x", "default:pipeline.c.<wrapper>.x"),
     ),
     "a-wrapper-without-wraps-bound-as-a-method-under-its-functions-name": _Fixed(
-        _WRAPS,
-        _wrapped("f"),
-        then=_Fixed(
-            _METHOD_WRAPPER,
-            (("c = types.MethodType(deco(c), 0)", "c = deco(c)"), ("str(c())", "str(c(0))")),
-            ("default:pipeline.c.x", "default:pipeline.c.<wrapper>.x"),
+        _RENAME,
+        (
+            ("c = types.MethodType(deco(c), 0)", "c2 = types.MethodType(deco(c), 0)"),
+            ("str(c())", "str(c2())"),
         ),
+        ("default:pipeline.c.x", "default:pipeline.c2.x"),
     ),
     "a-module-function-holding-the-other-modules-function-in-a-cell": _Fixed(
-        _RENAME,
+        _NAME_EACH_MODULE,
         (*_MODULE_NAME, ('G = _load("cfg_y.py")', 'G = _load("cfg_y.py", "config_y")')),
         ("const:config.LR", "const:config_y.LR"),
     ),
     "a-module-function-holding-the-other-modules-function-through-an-inner-closure": _Fixed(
-        _RENAME,
+        _NAME_EACH_MODULE,
         (*_MODULE_NAME, ('G = _load("cfg_y.py")', 'G = _load("cfg_y.py", "config_y")')),
         ("const:config.LR", "const:config_y.LR"),
     ),
     "two-functions-of-one-file-loaded-twice-reading-their-module-global": _Fixed(
-        _RENAME,
+        _NAME_EACH_MODULE,
         (*_MODULE_NAME, ('B = _load("cfg_x.py")', 'B = _load("cfg_x.py", "config_b")')),
         ("const:config.LR", "const:config_b.LR"),
     ),
@@ -3577,9 +3664,48 @@ _FIXED = {
         ("const:pipeline.Cfg.value", "const:pipeline.Cfg2.value"),
     ),
     "lru-cache-wrappers-of-two-equal-functions-beside-one-of-no-function": _Fixed(
-        _STAGE_PARAMS_ONLY,
-        _into_stage_params("_helper()", "third", 3),
-        ("default:pipeline._helper.cache_parameters",),
+        _RENAME,
+        (
+            (
+                "@functools.lru_cache(maxsize=2)\ndef _helper():",
+                "@functools.lru_cache(maxsize=2)\ndef _helper2():",
+            ),
+            ("del _helper.__wrapped__", "del _helper2.__wrapped__"),
+            ("str(_helper())", "str(_helper2())"),
+        ),
+        ("default:pipeline._helper.cache_parameters", "default:pipeline._helper2.cache_parameters"),
+    ),
+    "a-second-definition-holding-the-first-in-a-default-reached-through-a-method": _Fixed(
+        _RENAME,
+        (
+            ("def c(self, x=2, cb=_FIRST):", "def c2(self, x=2, cb=_FIRST):"),
+            ("M = types.MethodType(c, 0)", "M = types.MethodType(c2, 0)"),
+        ),
+        ("default:pipeline.c.x", "default:pipeline.c2.x"),
+    ),
+    "a-second-definition-holding-the-first-in-a-default-through-a-method-on-a-class": _Fixed(
+        _RENAME,
+        (
+            ("def c(self, x=2, cb=_FIRST):", "def c2(self, x=2, cb=_FIRST):"),
+            ("M = types.MethodType(c, 0)", "M = types.MethodType(c2, 0)"),
+        ),
+        ("default:pipeline.c.x", "default:pipeline.c2.x"),
+    ),
+    "a-wrapper-without-wraps-bound-as-a-method-under-its-functions-name-beside-a-global": _Fixed(
+        _RENAME,
+        (
+            ("c = types.MethodType(deco(c), 0)", "c2 = types.MethodType(deco(c), 0)"),
+            ("str(c())", "str(c2())"),
+        ),
+        ("default:pipeline.c.x", "default:pipeline.c2.x"),
+    ),
+    "a-class-made-without-a-class-statement-beside-a-class-statement-of-its-name": _Fixed(
+        _RENAME,
+        (
+            ("class Cfg:\n    value = 2", "class Cfg2:\n    value = 2"),
+            ("str(Cfg.value)", "str(Cfg2.value)"),
+        ),
+        ("const:pipeline.Cfg.value", "const:pipeline.Cfg2.value"),
     ),
     "row10-factory-class-methods-reached-in-another-order": _Fixed(
         _OWN_DEFINITION,
