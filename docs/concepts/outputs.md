@@ -554,9 +554,12 @@ key's chain only, and a new file runs the producer and the new chain only.
   that expands 'p/cut' removes its lock and outputs`, and `pivot repro --dry-run`
   names it under `Would remove:` (`would_remove` in `--json`) and removes nothing:
   both name the instances the run's removal takes, as their walk foresees it. An
-  instance the run keeps (one of the refusals below, or a lock or record it cannot
-  read) is not listed; its lock and listings count among the files of renamed or
-  removed stages. Nothing is removed for a mapped stage that does
+  instance the run keeps (one of the refusals below, a lock or record it cannot
+  read, or a removal that fails partway: the run removes the outputs in the order
+  of their paths, then clears the instance's `nocommit:` records, then unlinks its
+  listings and lock, and stops at the first write that fails, keeping the instance
+  without what it removed before) is not listed; its lock and listings count among
+  the files of renamed or removed stages. Nothing is removed for a mapped stage that does
   not expand: in `pivot repro p/plan`, when `p/plan` is stale and fails, when the
   expansion is refused (the dry-run checks the incremental outputs the run checks),
   and in a `--no-commit` run, which commits no lock. Under fail-fast, another

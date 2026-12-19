@@ -461,59 +461,86 @@ coordinator decides under artifact locks and applies restores; workers run only
 stages already decided to run.
 
 A prediction takes the run's own steps with the writes switched off at the write
-points, so it refuses or fails exactly where and as its run does, with these
-differences:
+points, so it refuses or fails exactly where and as its run does. It gives the
+run's outcome wherever that outcome is fixed before the run starts: by the state
+before the run, by Pivot's own checks of that state (a prediction's own reads of
+a state the run meets in a step of its own included), and by the effects of work
+the DAG orders earlier, the run's own fixed actions included, such as the
+removal of the instances no plan holds.
 
-- A write that fails after the read that checked it (a full disk, an I/O error,
-  a change between the read and the write) is the run's alone.
-- A command-line usage error is outside this rule.
-- A prediction does not check a remote non-listing object's bytes against its
-  hash, but for an object it reads whole (a `*.pvt` a symlink names, a directory
-  listing an earlier row's read brought), whose digest the read checks. Only
-  `pivot repro` detects that corruption in any other object.
-- Stages with no order between them settle at the same time in the run. Where one
-  such stage's remote-row download brings an object that another reads by hash,
-  the run's outcome for the reader can depend on which settles first; a
-  prediction gives the outcome of the execution order, as it does where a
-  failing stage ends a fail-fast run before a mapped stage expands. With more
-  than one worker, a stage the run starts just before a mapped stage expands can
-  read a path that expansion's removal deletes while the removal runs; a
-  prediction gives the outcome of the order, in which every mapped stage the run
-  reaches together expands, and removes, before any instance they add settles.
-- `pivot checkout` restores its tracked paths at once, and its expansion of the
-  mapped stages foresees them in the order it starts them, as if each ended
-  before the next began.
-- The run removes the instances no plan holds: before any stage, those a stage
-  keeps from when it was mapped, and as each mapped stage expands, those whose
-  key left its producer's listing. Every prediction takes the same removals with
-  their writes off (`orphans.orphan_removal`) and decides each later stage on
-  the workspace they leave; an instance the run keeps, for a user's file in its
-  output or a record it cannot read, keeps its files in the prediction too. An
-  expansion whose producer's listing cannot be read again, or whose lock on the
-  producer's directory cannot be taken (its lock directory or lock file cannot be
-  opened), removes nothing, with a warning, in the run and in every prediction,
-  and the run goes on. A removal's own steps are foreseen too: its output's
-  restore lock, a backup a killed removal left, the write bit it sets on a
-  directory it must write in (which a later restore there then finds), and,
-  where deleting a directory fails partway, the entries deleted before the
-  failure, the rest going back. What reads cannot tell is the run's alone: a
-  filesystem that cannot rename a directory aside, a mount point, a refusal of a
-  security module or a file attribute, a backup that cannot go back, and a
-  failure of the writes after the outputs (the instance's `nocommit:` records,
-  lock and listings).
-- A prediction asks the remote for the size of an object only a row's download
-  brings, where no listing records it, and reads the bytes of such an object it
-  reads whole; the run downloads the object and makes neither request. Where
-  either request fails (a network fault between the row read and that read), the
-  prediction names the failure once, while the run's download can still succeed. A
-  failure that finds the remote unreachable ends the prediction's reads of that
-  remote, as the run reads no row after its own such failure; any other failure,
-  such as a digest that does not match, is that object's alone, and the remote
-  stays readable.
-- A run that pushes as it goes (`pivot repro --push`, or `remote.push_on_repro`)
-  can let a later stage's remote-row read find objects that an earlier stage's
-  push uploaded, so that stage restores where it would otherwise run; a
-  prediction pushes nothing.
+The run removes the instances no plan holds: before any stage, those a stage
+keeps from when it was mapped, and as each mapped stage expands, those whose key
+left its producer's listing. Every prediction takes the same removals with their
+writes off (`orphans.orphan_removal`) and decides each later stage on the
+workspace they leave; an instance the run keeps, for a user's file in its output
+or a record it cannot read, keeps its files in the prediction too. An expansion
+whose producer's listing cannot be read again, or whose lock on the producer's
+directory cannot be taken (its lock directory or lock file cannot be opened),
+removes nothing, with a warning, in the run and in every prediction, and the run
+goes on. A removal's own steps are foreseen too: its output's restore lock in the
+stage's state directory, a backup a killed removal left, the write bit it sets on
+a directory it must write in (which a later restore there then finds), and,
+where deleting a directory fails partway, the entries deleted before the
+failure, the rest going back; then the clear of the instance's `nocommit:`
+records and the unlink of its listings and lock, where a write that fails keeps
+the instance, with the outputs deleted before it gone. A removal deletes an
+instance's output paths in sorted order, in the run and in every prediction. A mapped stage that waits
+names no removal and no orphaned lock file, as it names no instance; a later
+stage that reads a path an existing instance of it holds, by that instance's
+lock, `waits` on that mapped stage.
+
+Two classes of outcome are outside that rule, and a difference in a stage's run
+key, or in what a prediction says the run removes or leaves, that follows from a
+case of either class is in that class:
+
+1. **An outcome that depends on the order or timing of work the DAG does not
+   order,** where that order changes from one schedule to the next. A prediction
+   gives the outcome of the execution order. An order Pivot's own code picks
+   within one step, such as the paths of an instance's removal, is not a
+   schedule: the run and every prediction take the same order.
+   - Stages with no order between them settle at the same time in the run.
+     Where one such stage's remote-row download brings an object that another
+     reads by hash, the run's outcome for the reader can depend on which settles
+     first; a prediction gives the outcome of the execution order, as it does
+     where a failing stage ends a fail-fast run before a mapped stage expands.
+   - With more than one worker, a stage the run starts just before a mapped stage
+     expands can read a path that expansion's removal deletes while the removal
+     runs; a prediction gives the outcome of the order, in which every mapped
+     stage the run reaches together expands, and removes, before any instance
+     they add settles.
+   - `pivot checkout` restores its tracked paths at once, and its expansion of
+     the mapped stages foresees them in the order it starts them, as if each
+     ended before the next began.
+   - A run that pushes as it goes (`pivot repro --push`, or
+     `remote.push_on_repro`) can let a later stage's remote-row read find objects
+     that an earlier stage's push uploaded, so that stage restores where it would
+     otherwise run; a prediction pushes nothing.
+2. **What a stage sees after a fault that the state before the run, as Pivot's
+   checks read it, does not fix.** The failing stage keeps its decision. A
+   refusal that the state before the run fixes, and that Pivot's checks read,
+   stays strict.
+   - A write that fails after the read that checked it (a full disk, an I/O
+     error, a change between the read and the write) is the run's alone. So is
+     what reads cannot tell in a removal: a filesystem that cannot rename a
+     directory aside, a mount point, a refusal of a security module or a file
+     attribute, a backup that cannot go back.
+   - A prediction does not check a remote non-listing object's bytes against its
+     hash, but for an object it reads whole (a `*.pvt` a symlink names, a
+     directory listing an earlier row's read brought), whose digest the read
+     checks. Only `pivot repro` detects that corruption in any other object.
+   - A prediction asks the remote for the size of an object only a row's download
+     brings, where no listing records it, and reads the bytes of such an object
+     it reads whole; the run downloads the object and makes neither request.
+     Where either request fails (a network fault between the row read and that
+     read), the prediction names the failure once, while the run's download can
+     still succeed. A failure that finds the remote unreachable ends the
+     prediction's reads of that remote, as the run reads no row after its own
+     such failure; any other failure, such as a digest that does not match, is
+     that object's alone, and the remote stays readable.
+
+A command-line usage error is outside this rule. A process whose real and
+effective user or group differ is not: every access read Pivot makes uses the
+effective ids where the platform supports them, as the run's opens do.
 
 The first stage a run sends to a worker starts its worker pool, which first
 refuses a project file that would hide a module its workers import. A prediction
@@ -530,14 +557,17 @@ fails; its prediction refuses with the errors the session shows.
 | `run_cache` | A local or requested remote run-cache row can restore the stage without executing it. |
 | `run` | Execute the stage function. |
 | `cannot_run` | Invalid params, missing or unreadable inputs, an output link the check cannot read, or a refusal prevent execution. |
-| `waits` | A prediction needs direct input producers to finish before it can decide the stage's inputs. |
+| `waits` | A prediction needs direct input producers to finish, or a mapped stage that waits to expand, whose existing instances hold a path the stage reads, before it can decide the stage's inputs. |
 
 Each decision carries a `reason`, a `run_key` and `waits_on`. The run key is
 64 hex characters when the inputs are known, otherwise null: invalid params,
 missing or unreadable inputs and waiting stages have no key. `waits_on` lists
 only the direct producers that are not current, not every stale ancestor: one
 whose outcome is `run`, `cannot_run` or `waits`, and one whose step fails after
-its decision returned, whatever its outcome. It is empty for other outcomes.
+its decision returned, whatever its outcome. In one case it names a stage that
+is no direct producer: a stage that reads a path an existing instance of a
+waiting mapped stage holds, by that instance's lock, `waits` on that mapped
+stage, whose expansion may remove the path. It is empty for other outcomes.
 
 A step that fails after its decision returned (a restore that cannot read the
 cache object of the locked version, an output path on a read-only mount) keeps
@@ -609,8 +639,11 @@ a content encoding, that request streams the decoded bytes to count them. Where 
 a link is a `*.pvt` file an ownership check reads, the prediction reads that object's
 bytes from the remote into memory, as the run reads the file its download leaves.
 Size and byte results are memoized for the command. A failed size or byte request is
-named once, keeps every row hit already found, and ends the prediction's reads of
-that remote, as an unreachable remote does.
+named once and keeps every row hit already found. One that finds the remote
+unreachable ends the command's reads of that remote, as an unreachable row read
+does; any other failure is that object's alone. `pivot status` names each failed
+remote read once, whichever of its walks meets it, and none of its later walks reads
+a remote that an earlier one found unreachable.
 
 Every run prunes history to `core.run_history_retention` runs (100 by default),
 dropping rows older than the oldest retained run. A `pivot commit` row has a new
