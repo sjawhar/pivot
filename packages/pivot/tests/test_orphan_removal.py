@@ -14,6 +14,7 @@ import pytest
 
 from conftest import isolated_pivot_dir
 from pivot import cli, discovery, exceptions, orphans, status, types
+from pivot.executor import settle
 from pivot.storage import artifact_lock, cache, lock, ownership, state, workspace
 from pivot.storage import store as store_mod
 from tests.cli import map_removal_project
@@ -143,7 +144,6 @@ def _producer_keys(root: pathlib.Path, pipeline: registry.PipelineLike) -> list[
         pipeline.get_stage("p/plan"),
         default_state_dir=state_dir,
         cache_dir=state_dir / "cache" / "files",
-        view=workspace.DISK,
     )
 
 
@@ -151,7 +151,10 @@ def _foreseen(root: pathlib.Path, pipeline: registry.PipelineLike) -> orphans.Re
     """A prediction's writes of a removal: each foreseen, with no write bit set before."""
     return orphans.RemovalWrites(
         status._make_workspace_store(pipeline),
-        foreseen=cache.ForeseenRestores({}, workspace.Foreseen.empty(), root / ".pivot"),
+        foresight=settle.Foresight(
+            cache.Published(root / ".pivot" / "cache" / "files"),
+            cache.ForeseenRestores({}, workspace.Foreseen.empty(), root / ".pivot"),
+        ),
     )
 
 
@@ -181,7 +184,6 @@ def _to_remove(
         project_root=root,
         default_state_dir=state_dir,
         cache_dir=state_dir / "cache" / "files",
-        published=cache.Published(state_dir / "cache" / "files"),
     ) as orphaned:
         return orphaned
 
@@ -582,7 +584,9 @@ def test_unlinks_before_a_refused_one_leave_the_lock_file_report_as_the_run_leav
     (old / "p").chmod(0o555)
     store = store_mod.WorkspaceStore(tmp_path, "pipe", {})
     restores = cache.ForeseenRestores({}, workspace.Foreseen.empty(), tmp_path / "state")
-    writes = orphans.RemovalWrites(store, foreseen=restores)
+    writes = orphans.RemovalWrites(
+        store, foresight=settle.Foresight(cache.Published(None), restores)
+    )
 
     before = lock.find_orphaned_locks(stages, set[str](), workspace.DISK)
     with pytest.raises(PermissionError) as foreseen:
@@ -634,7 +638,9 @@ def test_a_refused_output_removal_leaves_the_backup_it_removed_first_gone_in_the
     restores = cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir)
 
     with pytest.raises(exceptions.OutputOwnershipError) as foreseen:
-        orphans.RemovalWrites(store, foreseen=restores).remove_outputs("p/pack@x", removal)
+        orphans.RemovalWrites(
+            store, foresight=settle.Foresight(cache.Published(cache_dir), restores)
+        ).remove_outputs("p/pack@x", removal)
     seen = (restores.workspace.lexists(backup), restores.workspace.lexists(output))
     with pytest.raises(exceptions.OutputOwnershipError) as ran:
         orphans.RemovalWrites(store).remove_outputs("p/pack@x", removal)
@@ -666,7 +672,12 @@ def test_a_no_commit_member_linked_into_a_removed_tree_is_no_member_of_the_orpha
         )
         restores = cache.ForeseenRestores({}, workspace.Foreseen.empty(), root / ".pivot")
         restores.workspace.remove([gone])
-        writes = orphans.RemovalWrites(status._make_workspace_store(pipeline), foreseen=restores)
+        writes = orphans.RemovalWrites(
+            status._make_workspace_store(pipeline),
+            foresight=settle.Foresight(
+                cache.Published(root / ".pivot" / "cache" / "files"), restores
+            ),
+        )
 
         foreseen = _warned_removal(root, pipeline, writes, caplog)
         shutil.rmtree(gone)
@@ -695,9 +706,7 @@ def _record_after_the_lock(root: pathlib.Path) -> None:
 def _recorded(root: pathlib.Path, suffix: str) -> None:
     """p/cut@x's `nocommit:` record of the outputs its lock records, each at plots/p/cut@x with
     ``suffix``."""
-    lock_data = lock.StageLock("p/cut@x", lock.get_stages_dir(root / ".pivot")).read(
-        view=workspace.DISK, foresee=None
-    )
+    lock_data = lock.StageLock("p/cut@x", lock.get_stages_dir(root / ".pivot")).read(foresee=None)
     assert lock_data is not None
     hashes = {
         types.identity_key(identity): record["hash"]
@@ -771,7 +780,10 @@ def test_a_write_bit_set_before_the_removal_lets_its_record_clear_through(
         (database / "pivot-write.lock").unlink()
         database.chmod(0o555)
         restores = cache.ForeseenRestores({}, workspace.Foreseen.with_bits([database]), state_dir)
-        writes = orphans.RemovalWrites(status._make_workspace_store(pipeline), foreseen=restores)
+        writes = orphans.RemovalWrites(
+            status._make_workspace_store(pipeline),
+            foresight=settle.Foresight(cache.Published(state_dir / "cache" / "files"), restores),
+        )
 
         foreseen = _warned_removal(root, pipeline, writes, caplog)
         database.chmod(0o755)

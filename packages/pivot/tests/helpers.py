@@ -213,7 +213,9 @@ def cache_whole_tree(root: pathlib.Path, tracked: pathlib.Path) -> listing.DirLi
     files = root / ".pivot" / "cache" / "files"
     record = track.read_pvt_file(track.get_pvt_path(tracked))
     assert record is not None
-    members = track.tracked_members(tracked, record, files, published=cache.Published(files))
+    members = track.tracked_members(
+        tracked, record, files, published=cache.Published(files), view=workspace_mod.DISK
+    )
     twin = root / "twin"
     twin.mkdir()
     for entry in members["files"]:
@@ -438,7 +440,7 @@ def locked_object(root: pathlib.Path) -> pathlib.Path:
     """The cache object of p/make's locked output in ``edited_producer``'s project at ``root``."""
     cache_dir = root / ".pivot" / "cache" / "files"
     lock_data = lock.StageLock("p/make", lock.get_stages_dir(root / ".pivot")).read(
-        cache_dir=cache_dir, view=workspace_mod.DISK, foresee=None
+        cache_dir=cache_dir, foresee=None
     )
     assert lock_data is not None, "p/make is committed"
     (locked,) = lock_data["output_hashes"].values()
@@ -1836,7 +1838,7 @@ def project_module(root: pathlib.Path, text: str, name: str = "stages") -> stdli
     """Write ``text`` as ``root/<name>.py``, import it, and return the module.
 
     A ``@no_fingerprint`` stage hashes the file that defines it, which must be a file of the
-    project (``registry.code_files``), so a test whose project root is a temporary directory
+    project (``code_files.code_files``), so a test whose project root is a temporary directory
     defines its stages here instead of in the test module. Two stages that must share one
     function object come from one call.
     """

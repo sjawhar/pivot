@@ -7,7 +7,7 @@ import pytest
 
 from conftest import isolated_pivot_dir
 from pivot import cli, exceptions, types
-from pivot.storage import cache, listing, track
+from pivot.storage import cache, listing, track, workspace
 
 if TYPE_CHECKING:
     import click.testing
@@ -222,7 +222,7 @@ def test_pvt_listing_large_file_handled(tmp_path: pathlib.Path) -> None:
 
     assert result is not None and result == pvt_data
     restored_members = track.tracked_members(
-        tmp_path / "large", result, None, published=cache.Published(None)
+        tmp_path / "large", result, None, published=cache.Published(None), view=workspace.DISK
     )
     assert len(restored_members["files"]) == 100
 

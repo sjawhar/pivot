@@ -38,7 +38,7 @@ from pivot import status as status_mod
 from pivot.cli import console
 from pivot.cli import status as cli_status
 from pivot.remote import run_cache
-from pivot.storage import cache, lock, state, track, workspace
+from pivot.storage import cache, lock, state, track
 from pivot.types import RemoteSyncInfo
 from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support
 from tests import test_orphan_removal as orphan_removal
@@ -2428,7 +2428,7 @@ def _helper_warned_project(runner: click.testing.CliRunner, root: pathlib.Path) 
         (root / "data" / "raw" / f"{stage.removeprefix('p/')}.txt").write_text("edited")
     tree_lock = lock.StageLock("p/tree", stages_dir)
     files = root / ".pivot" / "cache" / "files"
-    lock_data = tree_lock.read(cache_dir=files, view=workspace.DISK, foresee=None)
+    lock_data = tree_lock.read(cache_dir=files, foresee=None)
     assert lock_data is not None, "p/tree is committed"
     ((identity, record),) = lock_data["output_hashes"].items()
     assert types.is_dir_hash(record), "p/tree records a directory"
@@ -3034,9 +3034,7 @@ def test_status_foresees_a_refused_cache_copied_file_by_file_with_symlink_first(
             (root / relative).write_text(text)
         committed = runner.invoke(cli.cli, ["commit"])
         assert committed.exit_code == 0, committed.output
-        locked = lock.StageLock("p/plan", lock.get_stages_dir(root / ".pivot")).read(
-            view=workspace.DISK, foresee=None
-        )
+        locked = lock.StageLock("p/plan", lock.get_stages_dir(root / ".pivot")).read(foresee=None)
         assert locked is not None
         (record,) = locked["output_hashes"].values()
         assert "nfiles" in record

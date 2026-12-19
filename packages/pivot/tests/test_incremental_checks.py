@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextlib
 import json
 import pathlib
+import re
 import shutil
 from typing import TYPE_CHECKING, Any
 
@@ -27,7 +28,7 @@ import yaml
 from conftest import isolated_pivot_dir
 from pivot import api, cli, discovery, exceptions, incremental_checks
 from pivot.executor import core as executor_core
-from pivot.storage import lock, workspace
+from pivot.storage import lock
 from tests import helpers
 from tests.cli import keep_going_agreement
 from tests.cli import test_skip_decision_agreement as agreement
@@ -702,9 +703,7 @@ def test_named_commit_of_an_instance_an_older_pivot_restarted_commits_it(
         before = _outcomes(root)
 
         committed = runner.invoke(cli.cli, ["commit", "p/cut@a"])
-        written = lock.StageLock("p/cut@a", root / ".pivot" / "stages").read(
-            view=workspace.DISK, foresee=None
-        )
+        written = lock.StageLock("p/cut@a", root / ".pivot" / "stages").read(foresee=None)
         after = _outcomes(root)
 
     assert before == {"p/plan": "skip", "p/cut": "cannot_run"}, before
@@ -714,6 +713,45 @@ def test_named_commit_of_an_instance_an_older_pivot_restarted_commits_it(
     assert written is not None, "the commit wrote p/cut@a's lock"
     assert "older_format" not in written, written
     assert after == {"p/plan": "skip", "p/cut@a": "skip", "p/cut@b": "skip"}, after
+
+
+def test_bare_commit_commits_the_stale_instances_beside_one_an_older_pivot_restarted(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """`_MAPPED_PIPELINE` ran, then an older pivot rewrote `p/cut@a`'s lock with this pivot's
+    restart proof beside it, and `p/cut@b`'s lock and restart proof went, leaving its output on
+    disk with no lock: each fails `p/cut` when a run expands it. A bare `pivot commit` expands
+    `p/cut` without those checks, then commits each stale instance its decision does not refuse:
+    it commits `p/cut@b`, fails `p/cut@a` alone, with the reason its decision refuses it with,
+    exits 1, and leaves `p/cut@a`'s lock as the older pivot wrote it, so `p/cut` stays refused."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "pipeline.py").write_text(_MAPPED_PIPELINE)
+        ran = runner.invoke(cli.cli, ["repro"])
+        assert ran.exit_code == 0, ran.output
+        _guarded(root, "p/cut@a", "restart-proof")
+        _guarded(root, "p/cut@b", "uncached")
+        stages = root / ".pivot" / "stages"
+        restarted = (stages / "p" / "cut@a.lock").read_bytes()
+        shown = pathlib.Path(".pivot", "stages")
+        reason = lock.restarted_reason(
+            lock.StageLock("p/cut@a", shown), [lock.restart_proof_path(shown, "p/cut@a")]
+        )
+
+        committed = runner.invoke(cli.cli, ["commit"])
+        kept = (stages / "p" / "cut@a.lock").read_bytes()
+        written = lock.StageLock("p/cut@b", stages).read(foresee=None)
+        after = _outcomes(root)
+
+    assert (committed.exit_code, committed.stdout) == (
+        1,
+        "Committed 1 stage(s):\n  p/cut@b\nFailed 1 stage(s):\n  p/cut@a\n",
+    ), committed.output
+    refusals = re.findall(r"Stage '([^']+)': (.*?) — skipping", " ".join(committed.output.split()))
+    assert refusals == [("p/cut@a", f"Refused: {reason}")], committed.output
+    assert kept == restarted
+    assert written is not None, "the commit wrote p/cut@b's lock"
+    assert "older_format" not in written, written
+    assert after == {"p/plan": "skip", "p/cut": "cannot_run"}, after
 
 
 def test_named_commit_of_a_mapped_stage_commits_each_instance_over_no_missing_tracked_file(

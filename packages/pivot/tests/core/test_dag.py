@@ -1,4 +1,5 @@
 # pyright: reportMissingImports=false
+from collections.abc import Callable
 from pathlib import Path
 from typing import override
 
@@ -9,6 +10,7 @@ from pivot.engine import graph as engine_graph
 from pivot.exceptions import CyclicGraphError
 from pivot.registry import RegistryStageInfo
 from pivot.storage import store as store_mod
+from pivot.storage import workspace
 from pivot.types import ArtifactIdentity, ArtifactRef, ArtifactTag
 
 
@@ -53,28 +55,17 @@ def _create_stage(name: str, deps: list[str], outs: list[str]) -> RegistryStageI
 
 
 class _DependencyStore(store_mod.WorkspaceStore):
-    """A workspace whose answers to the two questions dependency-source validation asks, whether
-    a dependency exists and where it is, are given."""
+    """A workspace whose answer to where a dependency is, the path dependency-source validation
+    looks up through its view, is given."""
 
-    exists_value: bool
-    checkout_path: Path | None
-    exists_calls: list[ArtifactRef]
+    checkout_path: Path
 
-    def __init__(self, exists_value: bool, checkout_path: Path | None) -> None:
+    def __init__(self, checkout_path: Path) -> None:
         super().__init__(Path("/project"), "p", {})
-        self.exists_value = exists_value
         self.checkout_path = checkout_path
-        self.exists_calls = []
-
-    @override
-    def exists(self, ref: ArtifactRef) -> bool:
-        self.exists_calls.append(ref)
-        return self.exists_value
 
     @override
     def checkout(self, ref: ArtifactRef) -> Path:
-        if self.checkout_path is None:
-            raise FileNotFoundError(ref)
         return self.checkout_path
 
 
@@ -252,7 +243,7 @@ def test_missing_dependency_raises_error(tmp_path: Path) -> None:
         ),
     }
 
-    errors = engine_graph.validate_dependency_sources(stages)
+    errors = engine_graph.validate_dependency_sources(stages, view=None)
     assert len(errors) == 1
     assert "producer:missing.csv" in str(errors[0])
     assert "not produced by any stage and does not exist on disk" in str(errors[0])
@@ -272,7 +263,39 @@ def test_build_graph_does_not_validate_deps(tmp_path: Path) -> None:
     assert "process" in graph.nodes()
 
 
-def test_validate_dependency_sources_uses_store() -> None:
+def _helper_on_disk(path: Path) -> workspace.Foreseen:
+    """``path`` a file on the disk, read through a view that records nothing."""
+    path.write_text("select 1")
+    return workspace.Foreseen.empty()
+
+
+def _helper_missing(path: Path) -> workspace.Foreseen:
+    """No file at ``path``, read through a view that records nothing."""
+    del path
+    return workspace.Foreseen.empty()
+
+
+def _helper_removed_in_the_view(path: Path) -> workspace.Foreseen:
+    """``path`` a file on the disk, read through a view that records its removal."""
+    path.write_text("select 1")
+    view = workspace.Foreseen.empty()
+    view.remove([path])
+    return view
+
+
+@pytest.mark.parametrize(
+    ("lay_out", "errors"),
+    [
+        pytest.param(_helper_on_disk, 0, id="on-disk"),
+        pytest.param(_helper_missing, 1, id="missing"),
+        pytest.param(_helper_removed_in_the_view, 1, id="on-disk-but-removed-in-the-view"),
+    ],
+)
+def test_validate_dependency_sources_reads_existence_through_the_view(
+    tmp_path: Path, lay_out: Callable[[Path], workspace.Foreseen], errors: int
+) -> None:
+    """A dependency no stage produces exists where the view finds the store's path for it:
+    a file on the disk, but not one the view's record removes."""
     external_dep = _artifact_ref(ArtifactIdentity("input.sql", None))
     stages = {
         "consumer": RegistryStageInfo(
@@ -295,15 +318,14 @@ def test_validate_dependency_sources_uses_store() -> None:
             unsafe_fingerprint=False,
         ),
     }
+    path = tmp_path / "input.sql"
+    view = lay_out(path)
 
-    store = _DependencyStore(exists_value=True, checkout_path=Path("input.sql"))
-    errors = engine_graph.validate_dependency_sources(stages, store=store)
-    assert not errors
-    assert store.exists_calls == [external_dep]
+    found = engine_graph.validate_dependency_sources(
+        stages, store=_DependencyStore(path), view=view
+    )
 
-    store = _DependencyStore(exists_value=False, checkout_path=Path("missing/input.sql"))
-    errors = engine_graph.validate_dependency_sources(stages, store=store)
-    assert len(errors) == 1
+    assert len(found) == errors
 
 
 def test_validate_dependency_sources_no_store_skips_external() -> None:
@@ -330,7 +352,7 @@ def test_validate_dependency_sources_no_store_skips_external() -> None:
         ),
     }
 
-    assert not engine_graph.validate_dependency_sources(stages, store=None)
+    assert not engine_graph.validate_dependency_sources(stages, store=None, view=None)
 
     stages = {
         "producer": RegistryStageInfo(
@@ -373,7 +395,7 @@ def test_validate_dependency_sources_no_store_skips_external() -> None:
         ),
     }
 
-    errors = engine_graph.validate_dependency_sources(stages, store=None)
+    errors = engine_graph.validate_dependency_sources(stages, store=None, view=None)
     assert len(errors) == 1
 
 

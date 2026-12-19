@@ -1,6 +1,6 @@
 """Each command that predicts the run, beside the run, where the state database cannot take the
 writes the run makes: its filesystem refuses ``flock()``, which every write takes first
-(``state.write_lock_refusal``), or an instance's output lies on the way to the project's other
+(``state.database_refusal``), or an instance's output lies on the way to the project's other
 state database, whose record the instance's removal clears there (``ownership._metadata_controls``).
 """
 
@@ -15,7 +15,9 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from pivot import cli
+from pivot import cli, exceptions
+from pivot import state_dir as state_dir_mod
+from pivot.storage import ownership, workspace
 from tests import conftest, helpers
 from tests.cli import map_removal_project
 from tests.cli import test_skip_decision_agreement as agreement
@@ -169,7 +171,7 @@ def _helper_database_inside(root: pathlib.Path, output: pathlib.Path) -> tuple[s
     database = root / ".pivot" / "state.lmdb"
     database.rename(output / "db")
     database.symlink_to(output / "db")
-    return "'data/p/pack@b' overlaps control path 'data/p/pack@b/db'", output
+    return "'data/p/pack@b' overlaps control path '.pivot/state.lmdb'", output
 
 
 def _helper_database_through_link(
@@ -245,3 +247,37 @@ def test_an_orphan_output_on_the_way_to_the_other_state_database_is_kept_by_each
         database,
         True,
     )
+
+
+def test_the_controls_follow_a_move_of_the_other_state_directory_in_one_process(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`other/state.lmdb` links into `data/out`. The project first has no other readable state
+    directory, then `other` becomes it, as a config change moves it (``core.state_dir`` or its
+    fallback) in a process that stays up (a watch session): the replacement of `data/out` passes
+    first, then is refused, naming the control path as declared, not where it resolves."""
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "data" / "out" / "db").mkdir(parents=True)
+        (root / "other").mkdir()
+        (root / "other" / "state.lmdb").symlink_to(root / "data" / "out" / "db")
+        replaced = [ownership.stage_output(ownership.normalized(root / "data" / "out"), "p/s@a")]
+        found = list[str | None]()
+        for readable in ([root / ".pivot"], [root / ".pivot", root / "other"]):
+            monkeypatch.setattr(
+                state_dir_mod, "readable_state_dirs", functools.partial(_helper_dirs, readable)
+            )
+            refusal = ownership.control_path_refusal(root, replaced, workspace.DISK)
+            found.append(None if refusal is None else exceptions.describe_error(refusal))
+
+    assert found == [
+        None,
+        "Refusing to restore Git or Pivot control paths, even with --force:\n"
+        + "  - 'data/out' overlaps control path 'other/state.lmdb'\n"
+        + "Choose a data path outside metadata; correct its .pvt sidecar or stage output "
+        + "declaration.",
+    ]
+
+
+def _helper_dirs(readable: list[pathlib.Path], _state_dir: pathlib.Path) -> list[pathlib.Path]:
+    """``state_dir.readable_state_dirs``, answering ``readable`` as a config would."""
+    return readable

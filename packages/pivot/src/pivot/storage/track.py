@@ -838,7 +838,11 @@ def refuse_unreadable_pvt_files(
             if data_path not in member_names:
                 try:
                     members = tracked_members(
-                        directory, data, cache_dir, published=cache.Published(cache_dir)
+                        directory,
+                        data,
+                        cache_dir,
+                        published=cache.Published(cache_dir),
+                        view=workspace.DISK,
                     )
                 except OSError as error:
                     if listing_errors is None:
@@ -1163,26 +1167,29 @@ def tracked_members(
     *,
     on_stale: listing.OnStale = listing.OnStale.WARN,
     published: cache.Published,
+    view: state_dir_mod.View,
 ) -> listing.DirListing:
-    """A tracked directory's listing: for a .pvt an older pivot wrote, the listing it holds
-    inline (a ``<path>.pvt.listing`` beside it is a stale one of this pivot's, and is named in
-    a warning, not read); else its committed ``<path>.pvt.listing``, read on the disk as the
-    ``.pvt`` is (``workspace.DISK``), or the cache's object at its hash as the run's downloads
-    leave it (``listing.read``, which ``on_stale`` and ``published`` pass on). Raises
-    ``CorruptListingError`` or ``ListingMissingError``."""
+    """A tracked directory's listing, its ``.pvt`` and committed listing read through ``view``
+    (the run's, ``workspace.DISK``, or a prediction's, where what the run's writes before the
+    read remove is absent): for a .pvt an older pivot wrote, the listing it holds inline (a
+    ``<path>.pvt.listing`` beside it is a stale one of this pivot's, and is named in a warning,
+    not read); else its committed ``<path>.pvt.listing``, or the cache's object at its hash as
+    the run's downloads leave it (``listing.read``, which ``on_stale`` and ``published`` pass
+    on). A ``.pvt`` whose resolution the writes remove (``View.removed``) holds no listing.
+    Raises ``CorruptListingError`` or ``ListingMissingError``."""
     from pivot.types import is_dir_hash
 
     record = pvt_to_hash_info(pvt_data)
     assert is_dir_hash(record), "only a tracked directory has a listing"
     pvt_path = get_pvt_path(data_path)
-    parsed = _load_pvt(pvt_path)
+    parsed = None if view.removed(pvt_path) else _load_pvt(pvt_path)
     if isinstance(parsed, tuple) and parsed[1] is not None and parsed[0]["hash"] == record["hash"]:
         return parsed[1]
     return listing.read(
         listing.tracked_listing_path(pvt_path),
         record,
         cache_dir,
-        view=workspace.DISK,
+        view=view,
         on_stale=on_stale,
         published=published,
     )

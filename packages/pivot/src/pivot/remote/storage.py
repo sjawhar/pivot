@@ -174,6 +174,24 @@ def _row_error(
     return exceptions.RemoteConnectionError(f"S3 {action} error for {location}: {e}")
 
 
+def _lookup_error(e: BotoCoreError | ClientError, error: str) -> exceptions.RemoteConnectionError:
+    """The error of a request that asks S3 about its cache objects (a HEAD, a listing page) and
+    raised ``e``: ``RemoteUnreachableError`` where it ends in botocore's ``ConnectionError`` after
+    ``remote.retries`` retries, as ``_get_object``'s does, so a caller that asks S3 no more after
+    one such failure stops whichever request met it; the credentials message for missing or
+    rejected credentials; ``S3 <error>: <cause>`` for every other failure, botocore's own (a read
+    that timed out, a connection S3 closed with no answer) included."""
+    from botocore import exceptions as botocore_exc
+
+    if isinstance(e, botocore_exc.ConnectionError):
+        return exceptions.RemoteUnreachableError(f"Cannot reach S3: {e}")
+    if isinstance(e, botocore_exc.NoCredentialsError) or (
+        isinstance(e, botocore_exc.ClientError) and _is_auth_error(e)
+    ):
+        return exceptions.RemoteConnectionError(_AUTH_ERROR_MESSAGE)
+    return exceptions.RemoteConnectionError(f"S3 {error}: {e}")
+
+
 def _row_stream_error(
     e: aiohttp.ClientError | OSError | TimeoutError, location: str
 ) -> exceptions.RemoteConnectionError:
@@ -391,11 +409,8 @@ class S3Remote:
 
     async def _head(self, s3: S3Client, hash_: str, error: str) -> HeadObjectOutputTypeDef | None:
         """S3's answer to a HEAD of the cache object ``hash_``, None when S3 has no such object;
-        a request that ends in botocore's ``ConnectionError`` after ``remote.retries`` retries
-        raises ``RemoteUnreachableError``, as ``_get_object``'s does, so a caller that asks S3
-        no more after one such failure stops at a HEAD too; every other failure, botocore's own
-        (a read that timed out, a connection S3 closed with no answer) included, raises
-        ``S3 <error>: <cause>``, that object's alone."""
+        any other failure raises ``_lookup_error``'s error, that object's alone but where no
+        connection could be made."""
         from botocore import exceptions as botocore_exc
 
         try:
@@ -406,15 +421,9 @@ class S3Remote:
         except botocore_exc.ClientError as e:
             if _is_not_found_error(e):
                 return None
-            if _is_auth_error(e):
-                raise exceptions.RemoteConnectionError(_AUTH_ERROR_MESSAGE) from e
-            raise exceptions.RemoteConnectionError(f"S3 {error}: {e}") from e
-        except botocore_exc.NoCredentialsError as e:
-            raise exceptions.RemoteConnectionError(_AUTH_ERROR_MESSAGE) from e
-        except botocore_exc.ConnectionError as e:
-            raise exceptions.RemoteUnreachableError(f"Cannot reach S3: {e}") from e
+            raise _lookup_error(e, error) from e
         except botocore_exc.BotoCoreError as e:
-            raise exceptions.RemoteConnectionError(f"S3 {error}: {e}") from e
+            raise _lookup_error(e, error) from e
 
     async def _head_exists(self, s3: S3Client, hash_: str, error: str) -> bool:
         """HEAD the cache object ``hash_`` (``_head``, failing as it fails)."""
@@ -445,11 +454,9 @@ class S3Remote:
     async def _objects(
         self, s3: S3Client, key_prefix: str, error: str
     ) -> AsyncGenerator[ObjectTypeDef]:
-        """Every object under ``key_prefix`` as S3's listing describes it; a page request that
-        ends in botocore's ``ConnectionError`` after ``remote.retries`` retries raises
-        ``RemoteUnreachableError``, as a HEAD's does (``_head``), so a caller that asks S3 no more
-        after one such failure stops whichever strategy asked; missing or rejected credentials
-        raise the credentials message, and every other failure ``S3 <error>: <cause>``."""
+        """Every object under ``key_prefix`` as S3's listing describes it; a failed page request
+        raises ``_lookup_error``'s error, as a HEAD does (``_head``), so a caller that asks S3 no
+        more once no connection could be made stops whichever strategy asked."""
         from botocore import exceptions as botocore_exc
 
         try:
@@ -457,16 +464,8 @@ class S3Remote:
             async for page in paginator.paginate(Bucket=self._bucket, Prefix=key_prefix):
                 for obj in page.get("Contents", []):
                     yield obj
-        except botocore_exc.ClientError as e:
-            if _is_auth_error(e):
-                raise exceptions.RemoteConnectionError(_AUTH_ERROR_MESSAGE) from e
-            raise exceptions.RemoteConnectionError(f"S3 {error}: {e}") from e
-        except botocore_exc.NoCredentialsError as e:
-            raise exceptions.RemoteConnectionError(_AUTH_ERROR_MESSAGE) from e
-        except botocore_exc.ConnectionError as e:
-            raise exceptions.RemoteUnreachableError(f"Cannot reach S3: {e}") from e
-        except botocore_exc.BotoCoreError as e:
-            raise exceptions.RemoteConnectionError(f"S3 {error}: {e}") from e
+        except (botocore_exc.ClientError, botocore_exc.BotoCoreError) as e:
+            raise _lookup_error(e, error) from e
 
     async def _list_names(self, s3: S3Client, key_prefix: str, error: str) -> AsyncGenerator[str]:
         """Every key under ``key_prefix`` (``_objects``, failing as it fails)."""

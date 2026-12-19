@@ -713,7 +713,7 @@ The coordinator checks declared-file source state before reuse through
 `worker.effective_source_fingerprint`; workers check their own state before and
 after execution through the same readers (`worker._used_modules`). Required
 transient `WorkerStageInfo.declared_code_files` holds the original absolute
-spellings from `registry.code_files`, not reconstructed `file:` paths; AST
+spellings from `code_files.code_files`, not reconstructed `file:` paths; AST
 stages carry `()`. Native refusals join loader code and `owner:` trust checks.
 Current evidence vetoes matching locks and local or remote row reuse; worker
 evidence marks the outgoing lock even after ordinary helper records disappear.
@@ -889,10 +889,14 @@ after publication; `fingerprint._source_digest` returns the recorded digest; and
 `@no_fingerprint` stage hashes each declared code file by its record's digest, or takes the
 native unreadable-source path under the one-run rule above. A file no module was recorded from (a
 `code_deps` entry that is not a module) is read from disk, as before. Each settle, and each
-prediction's walk, checks such a file again once it has the stage's fingerprint, the walk
-through its view of the run's earlier writes (`registry.stage_code_files`): a cached
-fingerprint read the disk before the run's start removed the file, and the stage then fails as
-a fingerprint computed at its turn fails.
+prediction's walk through its view of the run's earlier writes, reads such a file again once it
+has the stage's cached fingerprint (`code_files.current`): the cached digest stands only where
+the view resolves the file's path to the one the cached fingerprint hashed
+(`RegistryStageInfo.hashed_code_files`). Otherwise, and where the cached fingerprint fails, the
+stage takes the fingerprint computed at its turn through the view and kept in no cache
+(`registry.fingerprint_through`): it fails on a file the run's start removed, hashes the file a
+removed link now leads the path to, and takes the restore's digest for a file
+`--checkout-missing` restores.
 The lines are split as `linecache` splits a file (`tokenize.open`, universal newlines, a final
 newline added), so an unedited project keeps its recorded fingerprints.
 A worker imports by name each module discovery did not register by value, with the `sys.path`

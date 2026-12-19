@@ -8,10 +8,10 @@ from typing import TYPE_CHECKING, NamedTuple, TypedDict
 
 import networkx as nx
 
-from pivot import project
+from pivot import project, state_dir
 from pivot import types as pivot_types
 from pivot.engine.types import NodeType
-from pivot.storage import path_forms, workspace
+from pivot.storage import path_forms
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping
@@ -156,21 +156,25 @@ def validate_dependency_sources(
     stages: dict[str, RegistryStageInfo],
     store: WorkspaceStore | None = None,
     *,
+    view: state_dir.View | None,
     present: list[tuple[str, pivot_types.ArtifactRef]] | None = None,
     created: Callable[[pathlib.Path], bool] | None = None,
 ) -> list[DependencyNotFoundError]:
-    """Check that every dependency is either produced by a stage or exists on disk.
+    """Check that every dependency is either produced by a stage or exists in the workspace.
 
     Collects ALL errors instead of failing on the first.
 
     Returns a list of :class:`~pivot.exceptions.DependencyNotFoundError` for
-    unresolvable deps.  With *store=None*, only structural checks run (wrong
-    output key on a known stage); external-dep existence is silently skipped.
-    With *present*, each dependency that no stage produces and that exists on disk is
+    unresolvable deps.  With *store=None* (and *view=None*), only structural checks run (wrong
+    output key on a known stage); external-dep existence is silently skipped. With *store*,
+    each dependency no stage produces is looked up through *view*
+    (``state_dir.exists``): the run's start reads the disk, and a prediction's the workspace as
+    the run's start leaves it at this point (``engine.start``'s step 6).
+    With *present*, each dependency that no stage produces and that exists is
     appended to it with its stage, in iteration order (``get_runnable_stages`` reads these for
     the missing tracked files each is, lies inside or holds). With *created*, a dependency
-    missing from disk whose path it accepts counts as one that exists: a restore creates that
-    path (``get_runnable_stages``' ``restored_tracked``, a dry run's view of
+    missing from the workspace whose path it accepts counts as one that exists: a restore
+    creates that path (``get_runnable_stages``' ``restored_tracked``, a dry run's view of
     ``--checkout-missing``).
     """
     from pivot import exceptions
@@ -195,7 +199,8 @@ def validate_dependency_sources(
                 continue
             if store is None:
                 continue
-            if store.exists(dep):
+            assert view is not None, "a dependency's existence is read through a view"
+            if state_dir.exists(view, store.checkout(dep)):
                 if present is not None:
                     present.append((stage_name, dep))
                 continue
@@ -366,6 +371,7 @@ def get_runnable_stages(
     stages: dict[str, RegistryStageInfo],
     store: WorkspaceStore,
     *,
+    view: state_dir.View,
     all_pipelines: bool,
     on_error: pivot_types.OnError,
     missing_tracked: Collection[str] = (),
@@ -376,6 +382,12 @@ def get_runnable_stages(
     A run across all pipelines that keeps going past failures leaves out each stage with a
     missing dependency and every stage downstream of it. Any other run stops at a missing
     dependency, and the stages are None.
+
+    Every check reads the workspace through ``view``: the run's start reads the disk, where its
+    ``--checkout-missing`` restore already ran, and a prediction's start the workspace as that
+    restore leaves it, each leftover it clears first gone (``engine.start``'s one foresight), so
+    a dependency whose resolution meets one is missing, and each path's resolved form is its
+    resolution once they are gone.
 
     ``missing_tracked`` holds the tracked files still missing, as the absolute normalized paths
     discovery gives (``executor.core.verify_tracked_files``, by ``storage.track.present_kind``):
@@ -388,8 +400,8 @@ def get_runnable_stages(
     run with ``--checkout-missing``): a missing dependency the restore creates, or that holds a
     path the restore creates, counts as one that exists, as the run finds it after its restore
     (``_restore_creates``), so a directory among them that holds a missing tracked file leaves
-    its stage out too. ``RunnableStages.present`` holds the dependencies found on disk or
-    created by the restore.
+    its stage out too. ``RunnableStages.present`` holds the dependencies found in the workspace
+    or created by the restore.
     """
     from pivot import exceptions
 
@@ -399,11 +411,12 @@ def get_runnable_stages(
     errors = validate_dependency_sources(
         stages,
         store=store,
+        view=view,
         present=present,
-        created=_restore_creates(restored_tracked) if restored_tracked else None,
+        created=_restore_creates(restored_tracked, view) if restored_tracked else None,
     )
     if missing_tracked:
-        errors = _tracked_file_errors(errors, present, store, missing_tracked)
+        errors = _tracked_file_errors(errors, present, store, missing_tracked, view)
     if not errors:
         return RunnableStages(stages, errors, {}, present)
     if not skips_missing_dependencies(all_pipelines=all_pipelines, on_error=on_error):
@@ -430,6 +443,7 @@ def _tracked_file_errors(
     present: list[tuple[str, pivot_types.ArtifactRef]],
     store: WorkspaceStore,
     missing_tracked: Collection[str],
+    view: state_dir.View,
 ) -> list[DependencyNotFoundError]:
     """``validate_dependency_sources``' ``errors`` with the missing tracked files counted, so a
     stage has one error per missing tracked file it reads.
@@ -443,20 +457,20 @@ def _tracked_file_errors(
     missing one, without an output suggestion (the tracked file's data is the fix), unless the
     stage has one for that file; and one that is a directory holding missing tracked files gets
     one error per such file the stage has no error for yet. Each path counts in both its forms
-    (``storage.path_forms``), as a watch run waits for a missing input (``Engine``'s
-    ``_MissingDependencyRun.awaits``): a dependency that reaches a missing tracked file through a
-    symlink reads it. A dependency is or lies inside the outermost missing tracked file that is
-    or holds its normalized form, else its resolved form (``path_forms.enclosing``), and holds
-    each one that lies inside either form (``path_forms.held``)."""
+    through ``view`` (``storage.path_forms``), as a watch run waits for a missing input
+    (``Engine``'s ``_MissingDependencyRun.awaits``): a dependency that reaches a missing tracked
+    file through a symlink reads it. A dependency is or lies inside the outermost missing tracked
+    file that is or holds its normalized form, else its resolved form (``path_forms.enclosing``),
+    and holds each one that lies inside either form (``path_forms.held``)."""
     from pivot import exceptions
 
-    missing = path_forms.forms_trie(workspace.DISK, missing_tracked)
+    missing = path_forms.forms_trie(view, missing_tracked)
     # The stage and missing tracked file of each error kept
     reported = set[tuple[str, str]]()
     kept = list[exceptions.DependencyNotFoundError]()
     for error in errors:
         if error.input_path is not None:
-            input_forms = path_forms.forms(workspace.DISK, project.normalize_path(error.input_path))
+            input_forms = path_forms.forms(view, project.normalize_path(error.input_path))
             tracked = path_forms.enclosing(missing, *input_forms)
             if tracked is not None:
                 if (error.stage, tracked) in reported:
@@ -471,7 +485,7 @@ def _tracked_file_errors(
         input_path = store.checkout(dep)
         path = project.normalize_path(input_path)
         if path not in found_by_path:
-            forms = path_forms.forms(workspace.DISK, path)
+            forms = path_forms.forms(view, path)
             found_by_path[path] = (
                 path_forms.enclosing(missing, *forms),
                 path_forms.held(missing, *forms),
@@ -509,44 +523,47 @@ def _tracked_file_errors(
 
 
 def read_tracked_files(
-    errors: Collection[DependencyNotFoundError], missing_tracked: Collection[str]
+    errors: Collection[DependencyNotFoundError],
+    missing_tracked: Collection[str],
+    view: state_dir.View,
 ) -> list[str]:
     """Each tracked file of ``missing_tracked`` that a stage reads, sorted: one that an error of
     ``get_runnable_stages`` names, its ``input_path`` being the file or lying inside it, by either
-    form, as ``_tracked_file_errors`` counts it (a directory dependency that holds the file names
-    the file itself). A run given target stages stops on these alone
+    form through ``view``, as ``_tracked_file_errors`` counts it (a directory dependency that
+    holds the file names the file itself). A run given target stages stops on these alone
     (``Engine._orchestrate_execution``)."""
-    missing = path_forms.forms_trie(workspace.DISK, missing_tracked)
+    missing = path_forms.forms_trie(view, missing_tracked)
     read = set[str]()
     for error in errors:
         if error.input_path is None:
             continue
-        forms = path_forms.forms(workspace.DISK, project.normalize_path(error.input_path))
+        forms = path_forms.forms(view, project.normalize_path(error.input_path))
         if (tracked := path_forms.enclosing(missing, *forms)) is not None:
             read.add(tracked)
     return sorted(read)
 
 
 def _restore_creates(
-    restored: Mapping[str, AbstractSet[tuple[str, ...]]],
+    restored: Mapping[str, AbstractSet[tuple[str, ...]]], view: state_dir.View
 ) -> Callable[[pathlib.Path], bool]:
     """Whether the restore of the missing tracked paths of ``restored`` creates a path, or a
     path inside it. ``restored`` maps each such path to every path its restore creates inside
     it, as its parts relative to that path (``executor.core.MissingTrackedFiles.restored``).
 
-    A path counts in both its forms (``storage.path_forms.forms``), and so does each restored
-    path (``path_forms.forms_trie``): nothing under a missing path exists, so a path inside it
-    resolves to the same parts inside its resolved form. The trie of the restored paths is built,
-    resolving each of them once, when the first path is asked about: a dry run with no missing
-    dependency resolves none. Path parts decide containment, never a string prefix.
+    A path counts in both its forms through ``view`` (``storage.path_forms.forms``), and so does
+    each restored path (``path_forms.forms_trie``): nothing under a missing path exists, so a
+    path inside it resolves to the same parts inside its resolved form. The trie of the restored
+    paths is built, resolving each of them once, when the first path is asked about: a dry run
+    with no missing dependency resolves none. Path parts decide containment, never a string
+    prefix.
     """
     roots: pygtrie.Trie[str] | None = None
 
     def creates(path: pathlib.Path) -> bool:
         nonlocal roots
         if roots is None:
-            roots = path_forms.forms_trie(workspace.DISK, restored)
-        for form in path_forms.forms(workspace.DISK, project.normalize_path(path)):
+            roots = path_forms.forms_trie(view, restored)
+        for form in path_forms.forms(view, project.normalize_path(path)):
             parts = form.parts
             # A restored path, or a directory holding one
             if parts in roots or roots.has_subtrie(parts):

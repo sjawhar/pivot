@@ -2590,7 +2590,7 @@ def _helper_assert_rpc_committed(
     assert output.read_text() == "committed by the real RPC worker\n"
     materialized = cache.hash_file_record(output, view=workspace.DISK)
     data = lock.StageLock("test/record", lock.get_stages_dir(project_root / ".pivot")).read(
-        cache_dir=cache_dir / "files", view=workspace.DISK, foresee=None
+        cache_dir=cache_dir / "files", foresee=None
     )
     assert data is not None, "the real RPC commit wrote no readable StageLock"
     identity = types.ArtifactIdentity("test/record", None)
@@ -2759,7 +2759,7 @@ def test_watch_tui_quit_does_not_wait_for_an_rpc_worker(
                 assert (
                     lock.StageLock(
                         "test/record", lock.get_stages_dir(project_root / ".pivot")
-                    ).read(cache_dir=cache_dir / "files", view=workspace.DISK, foresee=None)
+                    ).read(cache_dir=cache_dir / "files", foresee=None)
                     is None
                 )
                 (reports / "startup-state.json").write_text(

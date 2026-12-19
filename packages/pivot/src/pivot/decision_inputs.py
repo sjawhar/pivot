@@ -2,15 +2,26 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import functools
 import inspect
 import os
 import pathlib
 import threading
 from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
 
-from pivot import exceptions, explain, loaded_source, reads, registry, run_history, skip, types
+from pivot import (
+    code_files,
+    exceptions,
+    explain,
+    loaded_source,
+    reads,
+    registry,
+    run_history,
+    skip,
+    types,
+)
 from pivot.remote import run_cache
-from pivot.storage import cache, listing, lock, stage_files, state
+from pivot.storage import cache, listing, lock, stage_files, state, workspace
 from pivot.types import (
     ArtifactIdentity,
     FileHashEntry,
@@ -26,7 +37,7 @@ if TYPE_CHECKING:
 
     import pygtrie
 
-    from pivot import parameters
+    from pivot import parameters, source_provenance
     from pivot import state_dir as state_dir_mod
     from pivot.storage import ownership, track
     from pivot.storage import store as store_mod
@@ -37,8 +48,8 @@ class StageCode(NamedTuple):
     decision compares, and what the worker that runs it is sent."""
 
     manifest: dict[str, str]
-    """``ensure_fingerprint``'s, each ``@no_fingerprint`` code file's entry as the view reads it
-    (``registry.stage_code_files``), as ``worker.WorkerStageInfo.fingerprint`` sends it."""
+    """The stage's fingerprint (``_fingerprint``), as ``worker.WorkerStageInfo.fingerprint`` sends
+    it."""
     effective: dict[str, str]
     """``manifest`` with the marks of the user modules it uses that changed after pivot loaded
     them or whose source pivot cannot read (``source_marked_fingerprint``)."""
@@ -62,31 +73,25 @@ def stage_code(
     project_root: pathlib.Path,
     *,
     view: state_dir_mod.View,
+    restored: code_files.RestoredDigest | None = None,
 ) -> StageCode:
-    """The fingerprint of the stage ``info`` registers, from ``pipeline`` and the loaded-source
-    records of its load: the one function the run's settle, the prediction walk and
-    ``pivot commit`` take a stage's code from. What the fingerprint sets in ``info`` beside the
-    manifest (``unsafe_fingerprint``, ``read_submodules``) is read at once, so the worker gets
-    what this fingerprint set, whatever a later one sets there. The source check finds the
-    stage's module through ``view`` (``source_marked_fingerprint``), and a ``@no_fingerprint``
-    stage's code files are read through ``view`` as its fingerprint reads them
-    (``registry.stage_code_files``), whenever that fingerprint was computed: one the run's
-    earlier writes remove fails the stage as its fingerprint fails once the file is gone, and one
-    they lead to another file gives the entry a fingerprint computed then gives.
+    """The fingerprint of the stage ``info`` registers (``_fingerprint``), from ``pipeline`` and
+    the loaded-source records of its load: the one function the run's settle, the prediction walk
+    and ``pivot commit`` take a stage's code from. What the fingerprint sets beside the manifest
+    (``unsafe_fingerprint``, ``read_submodules``) is read at once, so the worker gets what this
+    fingerprint set, whatever a later one sets there. The source check finds the stage's module
+    through ``view`` (``source_marked_fingerprint``). ``restored``, a prediction's, gives the
+    digest of each file the run's start restores (``restored_code``); the run's settle and
+    ``pivot commit`` give none: their disk holds what the start restored.
 
     Raises:
         PivotError: The stage's definition cannot be fingerprinted, on the disk or through
             ``view``.
     """
-    cached = pipeline.ensure_fingerprint(info["name"])
-    unsafe = info["unsafe_fingerprint"]
-    submodules = info["read_submodules"] if "read_submodules" in info else ()
-    code_files = registry.stage_code_files(info, project_root, view, cached)
-    manifest = code_files.manifest
-    declared = tuple(str(code_file.spelled.absolute()) for code_file in code_files.files)
-    token, sources = loaded_source.stage_records(
-        manifest, info["source_evidence"].records if "source_evidence" in info else None
-    )
+    fingerprinted = _fingerprint(pipeline, info, project_root, view, restored)
+    manifest = fingerprinted.manifest
+    declared = code_files.declared_files(info, project_root)
+    token, sources = loaded_source.stage_records(manifest, fingerprinted.records)
     effective = source_marked_fingerprint(
         manifest,
         func=info["func"],
@@ -98,7 +103,64 @@ def stage_code(
         sources_token=token,
         sources=sources,
     )
-    return StageCode(manifest, effective, token, sources, declared, unsafe, submodules)
+    return StageCode(
+        manifest,
+        effective,
+        token,
+        sources,
+        declared,
+        fingerprinted.unsafe,
+        fingerprinted.read_submodules,
+    )
+
+
+class _Fingerprint(NamedTuple):
+    """A stage's fingerprint as ``stage_code`` takes it (``_fingerprint``)."""
+
+    manifest: dict[str, str]
+    unsafe: bool
+    read_submodules: tuple[str, ...]
+    # The loaded-source records it was computed from (``fingerprint.SourceEvidence.records``)
+    records: Mapping[str, source_provenance.SourceWitness] | None
+
+
+def _fingerprint(
+    pipeline: registry.PipelineLike,
+    info: registry.RegistryStageInfo,
+    project_root: pathlib.Path,
+    view: state_dir_mod.View,
+    restored: code_files.RestoredDigest | None,
+) -> _Fingerprint:
+    """The fingerprint of the stage ``info`` registers: the registry's, the disk's
+    (``ensure_fingerprint``), where it holds each code file's entry that a fingerprint computed
+    now gives through ``view`` and ``restored`` (``code_files.current``, which raises that
+    fingerprint's error for a code file missing there). Else, for a ``@no_fingerprint`` stage,
+    that fingerprint, computed now and kept in no cache (``registry.fingerprint_through``): where
+    the run's earlier writes lead a code file to another file or the run's start restores one,
+    and where the disk's fingerprint fails, as the run's need not: the restore writes a file the
+    disk lacks, or the run fails first on a code file its start removes. A watch or serve
+    session's run, whose start cached the fingerprint before those writes, takes it so as a
+    one-shot run computes it at the stage's turn."""
+    try:
+        cached = pipeline.ensure_fingerprint(info["name"])
+    except exceptions.PivotError:
+        if not info["no_fingerprint"]:
+            raise
+    else:
+        hashed = info["hashed_code_files"] if "hashed_code_files" in info else {}
+        if code_files.current(
+            info, project_root, view, code_files.Cached(cached, hashed), restored
+        ):
+            return _Fingerprint(
+                cached,
+                info["unsafe_fingerprint"],
+                info["read_submodules"] if "read_submodules" in info else (),
+                info["source_evidence"].records if "source_evidence" in info else None,
+            )
+    computed, evidence = registry.fingerprint_through(info, view, restored)
+    return _Fingerprint(
+        computed.manifest, computed.unsafe, computed.read_submodules, evidence.records
+    )
 
 
 def used_modules(
@@ -186,11 +248,12 @@ def prepare(
     overrides: parameters.ParamsOverrides | None,
     project_root: pathlib.Path,
     view: state_dir_mod.View,
+    restored: code_files.RestoredDigest | None = None,
 ) -> Prepared:
     """The stage ``info`` registers, built from that registry entry, its code (``stage_code``,
-    its source check reading through ``view``) and ``overrides``. The fingerprint comes first:
+    reading through ``view`` and ``restored``) and ``overrides``. The fingerprint comes first:
     it sets the entry's ``unsafe_fingerprint``."""
-    code = stage_code(pipeline, info, project_root, view=view)
+    code = stage_code(pipeline, info, project_root, view=view, restored=restored)
     return Prepared(
         skip.DecisionStage.of(info, fingerprint=code.effective, overrides=overrides), code
     )
@@ -209,14 +272,25 @@ def prepare_held(  # noqa: PLR0913 - the lock and the stop flag beside the stage
     project_root: pathlib.Path,
     view: state_dir_mod.View,
     stop: threading.Event | None = None,
+    restored: code_files.RestoredDigest | None = None,
 ) -> Prepared:
     """``prepare``, holding ``fingerprinting`` where given (``engine.Engine.fingerprinting``): how
     the run's settle, the prediction walk and ``pivot commit`` prepare a stage, the walk's
-    through its view and the others' through the disk (``view``). With ``stop``, the run's, a
+    through its view and the digests of the files the run's start restores (``restored``,
+    ``restored_code``), the others' through the disk (``view``). With ``stop``, the run's, a
     wait for the lock ends with ``exceptions.RunStopped`` once it is set, as a settle's waits for
     an artifact lock and the naming lock end; a free lock is taken while it is set."""
+    held = functools.partial(
+        prepare,
+        pipeline,
+        info,
+        overrides=overrides,
+        project_root=project_root,
+        view=view,
+        restored=restored,
+    )
     if fingerprinting is None:
-        return prepare(pipeline, info, overrides=overrides, project_root=project_root, view=view)
+        return held()
     if stop is None:
         fingerprinting.acquire()
     else:
@@ -226,7 +300,7 @@ def prepare_held(  # noqa: PLR0913 - the lock and the stop flag beside the stage
                     f"stopped while waiting to fingerprint stage {info['name']}"
                 )
     try:
-        return prepare(pipeline, info, overrides=overrides, project_root=project_root, view=view)
+        return held()
     finally:
         fingerprinting.release()
 
@@ -294,23 +368,21 @@ def try_skip_via_run_cache(  # noqa: PLR0913 - the row's restore beside how far 
     claims: ownership.StageClaims | None = None,
     restore: bool = True,
     published: cache.Published,
-    foreseen: cache.ForeseenRestores | None = None,
-    view: state_dir_mod.View | None = None,
+    through: state_dir_mod.View | cache.ForeseenRestores,
     stop: threading.Event | None = None,
 ) -> RunCacheSkipResult | None:
     """Restore all cached outputs from the run-cache row ``entry``: the local one
     (``run_cache_row``) or one read from the remote (``executor.settle``), with ``state_dir``
     the restore's (``stage_files.restore_outputs_to_hashes``). With ``restore`` False, only check
-    that every output can be restored, writing nothing to the workspace or cache, and with a
-    prediction's ``foreseen`` (what its earlier restores leave) raise what the restore meets
-    before it writes, as reads tell. ``published`` is what the run's downloads put into the cache
-    before it restores (``cache.Published``; the run's is empty): the read objects' check and the
-    restore read the cache as they leave it (``reads.unavailable``,
+    that every output can be restored, writing nothing to the workspace or cache, and, where
+    ``through`` is a prediction's foreseen restores (what its earlier restores leave), raise what
+    the restore meets before it writes, as reads tell. ``published`` is what the run's downloads
+    put into the cache before it restores (``cache.Published``; the run's is empty): the read
+    objects' check and the restore read the cache as they leave it (``reads.unavailable``,
     ``stage_files.restore_outputs_to_hashes``). The outputs' check reads the workspace through
-    ``foreseen``'s ``workspace``, where given, else through ``view``: a prediction's decision's,
-    as the run's writes before the stage leave it; the disk (``workspace.DISK``) for the run.
-    Once ``stop`` is set, a wait for an output's restore lock ends with
-    ``exceptions.RunStopped``.
+    ``through``: a view (a prediction's decision's, as the run's writes before the stage leave
+    it; the disk, ``workspace.DISK``, for the run) or the foreseen restores' ``workspace``. Once
+    ``stop`` is set, a wait for an output's restore lock ends with ``exceptions.RunStopped``.
 
     No lock records the entry's outputs until one is written (never, under ``--no-commit``), so
     each restore records the ``*.pvt`` members it writes as the stage's (``claims``) first. An
@@ -337,8 +409,7 @@ def try_skip_via_run_cache(  # noqa: PLR0913 - the row's restore beside how far 
         claims=claims,
         recorded_by=listing.RUN_CACHE_ROW_RECORDS,
         published=published,
-        foreseen=foreseen,
-        view=view,
+        through=through,
         stop=stop,
     )
     if not restoration.available:
@@ -418,6 +489,28 @@ def _current_stage_lock(
     )
 
 
+class TrackedFiles(NamedTuple):
+    """How a prediction's decisions count tracked files (``Observer``): with ``allow_missing``,
+    each of ``files`` as present with its ``.pvt``'s hash; ``trie``, their paths; ``restored``,
+    the missing ones a ``--checkout-missing`` restore brings back (``status.walk_plan``);
+    ``start``, the workspace as the run's start finds it once its step 4 ran
+    (``start.Start.tracked_view``), which no later write of the run reaches: a tracked
+    directory no restore brings back is read through it, as the start reads it, and one a
+    restore brings back takes the listing that restore read (``explain.find_tracked_hash``)."""
+
+    allow_missing: bool
+    files: dict[str, track.PvtData] | None
+    trie: pygtrie.Trie[str] | None
+    restored: explain.RestoredTracked | None
+    start: state_dir_mod.View
+
+
+UNTRACKED = TrackedFiles(
+    allow_missing=False, files=None, trie=None, restored=None, start=workspace.DISK
+)
+"""What the run's settle and ``pivot commit`` decide with: the disk alone."""
+
+
 class Observer:
     """Observe one stage's workspace, lock and run-cache rows without restoring anything: the
     ``skip.Observer`` the step's decision reads."""
@@ -431,12 +524,9 @@ class Observer:
         project_root: pathlib.Path,
         known: Mapping[ArtifactIdentity, HashInfo] | None = None,
         lock_known: Mapping[ArtifactIdentity, HashInfo | None] | None = None,
-        allow_missing: bool = False,
-        tracked_files: dict[str, track.PvtData] | None = None,
-        tracked_trie: pygtrie.Trie[str] | None = None,
+        tracked: TrackedFiles = UNTRACKED,
         file_hash_entries: list[FileHashEntry] | None = None,
         unreadable_listings: Mapping[ArtifactIdentity, str] | None = None,
-        restored: explain.RestoredTracked | None = None,
         view: state_dir_mod.View,
         remote: RemoteRead | None = None,
         claims: ownership.StageClaims | None = None,
@@ -451,12 +541,9 @@ class Observer:
         self.lock_known: Mapping[ArtifactIdentity, HashInfo | None] = (
             lock_known if lock_known is not None else {}
         )
-        self.allow_missing: bool = allow_missing
-        self.tracked_files: dict[str, track.PvtData] | None = tracked_files
-        self.tracked_trie: pygtrie.Trie[str] | None = tracked_trie
+        self.tracked: TrackedFiles = tracked
         self.file_hash_entries: list[FileHashEntry] | None = file_hash_entries
         self.unreadable_listings: Mapping[ArtifactIdentity, str] | None = unreadable_listings
-        self.restored: explain.RestoredTracked | None = restored
         # How the stage's dependencies and outputs are read: a prediction's view of the
         # workspace as the run's writes before the stage leave it; the disk for the run
         self.view: state_dir_mod.View = view
@@ -490,10 +577,11 @@ class Observer:
             self.state_db,
             known=known,
             recorded=recorded,
-            allow_missing=self.allow_missing,
-            tracked_files=self.tracked_files,
-            tracked_trie=self.tracked_trie,
-            restored=self.restored,
+            allow_missing=self.tracked.allow_missing,
+            tracked_files=self.tracked.files,
+            tracked_trie=self.tracked.trie,
+            restored=self.tracked.restored,
+            tracked_view=self.tracked.start,
             view=self.view,
             file_hash_entries=self.file_hash_entries,
             hashed_dirs=self.hashed_dirs,
@@ -549,7 +637,7 @@ class Observer:
             file_hash_entries=self.file_hash_entries,
             recorded_by=listing.LOCK_OR_PVT_RECORDS,
             published=self.published,
-            view=self.view,
+            through=self.view,
         )
 
     def unavailable_outputs_reason(self, unavailable: list[types.ArtifactRef]) -> str:
@@ -575,7 +663,7 @@ class Observer:
             claims=self.claims,
             restore=False,
             published=self.published,
-            view=self.view,
+            through=self.view,
         )
         if checked is None:
             return skip.LocalRow.UNUSABLE
@@ -825,19 +913,22 @@ class StateDBs:
         self._written.clear()
 
 
-class TrackedFiles(NamedTuple):
-    """How a prediction's decisions count tracked files (``Observer``): with ``allow_missing``,
-    each of ``files`` as present with its ``.pvt``'s hash; ``trie``, their paths; ``restored``,
-    the missing ones a ``--checkout-missing`` restore brings back (``status.walk_plan``)."""
+def restored_code(tracked: TrackedFiles) -> code_files.RestoredDigest | None:
+    """The digest a prediction's fingerprint takes for a code file the run's start restores
+    (``--checkout-missing``, ``TrackedFiles.restored``): the hash its restored path's ``.pvt`` or
+    the listing that path's restore read records for it (``explain.restored_hash``), as a
+    restored dependency takes its hash (``explain.dependency_hashes``); None where the plan
+    restores nothing."""
+    if tracked.restored is None:
+        return None
+    return functools.partial(_restored_hash, tracked.restored)
 
-    allow_missing: bool
-    files: dict[str, track.PvtData] | None
-    trie: pygtrie.Trie[str] | None
-    restored: explain.RestoredTracked | None
 
-
-UNTRACKED = TrackedFiles(allow_missing=False, files=None, trie=None, restored=None)
-"""What the run's settle and ``pivot commit`` decide with: the disk alone."""
+def _restored_hash(restored: explain.RestoredTracked, path: pathlib.Path) -> str | None:
+    """The hash the restore gives the file at ``path``, a resolved path, where ``path`` is or
+    lies inside a path ``restored`` brings back; None elsewhere, and for a directory."""
+    found = explain.restored_hash(path, restored)
+    return None if found is None or types.is_dir_hash(found) else found["hash"]
 
 
 class Step:
@@ -887,13 +978,11 @@ class Step:
         self, foresee: lock.ForeseenStores | None
     ) -> tuple[lock.StageLock, LockData | None]:
         """The stage's lock and what it records, None for a stage that has not run, read through
-        the disk, or with ``foresee``, a prediction's, through its view (``lock.view_of``); a lock
-        an older pivot wrote stores its inline listings in the cache, or, with ``foresee``, writes
-        nothing and keeps them in the walk's model of it (``lock.StageLock.read``)."""
+        the disk, or with ``foresee``, a prediction's, through its view; a lock an older pivot
+        wrote stores its inline listings in the cache, or, with ``foresee``, writes nothing and
+        keeps them in the walk's model of it (``lock.StageLock.read``)."""
         stage_lock = lock.StageLock(self.name, lock.get_stages_dir(self.state_dir))
-        return stage_lock, stage_lock.read(
-            cache_dir=self.store.cache_dir, view=lock.view_of(foresee), foresee=foresee
-        )
+        return stage_lock, stage_lock.read(cache_dir=self.store.cache_dir, foresee=foresee)
 
     def decide(  # noqa: PLR0913 - the observer's sources beside the decision's own inputs
         self,
@@ -943,12 +1032,9 @@ class Step:
             project_root=self.project_root,
             known=known,
             lock_known=lock_known,
-            allow_missing=tracked.allow_missing,
-            tracked_files=tracked.files,
-            tracked_trie=tracked.trie,
+            tracked=tracked,
             file_hash_entries=entries,
             unreadable_listings=unreadable_listings,
-            restored=tracked.restored,
             view=lock.view_of(foresee),
             remote=remote,
             hashed_dirs=hashed_dirs,

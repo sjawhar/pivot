@@ -228,7 +228,7 @@ def foresee_stage(  # noqa: PLR0913 - the walk's sources beside the stage's step
     the run sends to a worker)."""
     one = _Settle(
         step=step,
-        writes=StepWrites(None, foresight.published, foresight.restores),
+        writes=StepWrites(None, foresight.published, foresight),
         prepare=prepare,
         no_commit=no_commit,
         store=store,
@@ -264,6 +264,16 @@ class Foresight(NamedTuple):
         (``orphans.orphan_removal``), and the write bits its chmods set, which every decision and
         foreseen write of the walk reads through."""
         return self.restores.workspace
+
+    def lock_stores(self) -> lock.ForeseenStores:
+        """How the walk's reads of locks keep the listings a lock an older pivot wrote holds
+        inline, which the run's reads store in the cache (``lock.StageLock.read``): in the walk's
+        model of the cache (``published``), writing nothing, the store's staging and each such
+        read reading the workspace through the walk's view (``workspace``). Every holder of a
+        walk's foresight takes them from here: its steps (``StepWrites``), its removals
+        (``orphans.RemovalWrites``), the walk itself and, once it ends, a command's own reads
+        (``status.WalkResult.stores``)."""
+        return lock.ForeseenStores(self.published, self.workspace)
 
 
 class RunWrites(NamedTuple):
@@ -304,43 +314,40 @@ class StepWrites:
     (``core.max_workers: 1``), since the run settles stages the DAG does not order at once, and a
     walk applies every earlier read. A foreseen restore checks each output as the run's restore
     meets it, as far as the run's restore goes, and reads what the walk's earlier foreseen
-    restores leave (``restores``, ``cache.restore_problem``) and the workspace as the run's writes
-    before it leave it (``view``, ``cache.ForeseenRestores.workspace``; the run's step reads the
-    disk, ``workspace.DISK``); the run's step and ``pivot commit``'s, which foresees no restore,
-    have no ``restores``. Every decision of the step reads its dependencies and outputs through
-    ``view`` too. A membership record fails no stage, and a record of the ``*.pvt`` members a
-    restore writes fails one only where the write itself fails: the database it writes is the
-    project's, as a run refuses a pipeline whose stages keep state under another root
-    (``discovery.require_project_roots``), and one this user cannot write refuses the run at its
-    start, as it refuses ``pivot commit`` (``storage.state.open_state_database``). So neither is
-    foreseen."""
+    restores leave (``foresight``, ``Foresight.restores``, ``cache.restore_problem``) and the
+    workspace as the run's writes before it leave it (``view``, ``Foresight.workspace``; the
+    run's step reads the disk, ``workspace.DISK``); the run's step and ``pivot commit``'s, which
+    foresees no restore, have no ``foresight``. Every decision of the step reads its dependencies
+    and outputs through ``view`` too. A membership record fails no stage, and a record of the
+    ``*.pvt`` members a restore writes fails one only where the write itself fails: the database
+    it writes is the project's, as a run refuses a pipeline whose stages keep state under another
+    root (``discovery.require_project_roots``), and one this user cannot write refuses the run at
+    its start, as it refuses ``pivot commit`` (``storage.state.open_state_database``). So neither
+    is foreseen."""
 
     def __init__(
         self,
         run: RunWrites | None,
         published: cache.Published,
-        restores: cache.ForeseenRestores | None = None,
+        foresight: Foresight | None = None,
     ) -> None:
         self.run: RunWrites | None = run
         self.published: cache.Published = published
-        self.restores: cache.ForeseenRestores | None = restores
+        self.foresight: Foresight | None = foresight
 
     @property
     def view(self) -> state_dir_mod.View:
         """How the step's checks and decisions read the workspace: the walk's view of the run's
-        writes before the stage (a prediction's ``restores.workspace``: a stage's own state
+        writes before the stage (a prediction's ``Foresight.workspace``: a stage's own state
         directory, missing before its first run, is made in a directory an earlier restore of the
         run may have made writable), else the disk."""
-        return workspace_mod.DISK if self.restores is None else self.restores.workspace
+        return workspace_mod.DISK if self.foresight is None else self.foresight.workspace
 
     def lock_stores(self) -> lock.ForeseenStores | None:
         """How the step's reads of its lock keep the listings a lock an older pivot wrote holds
         inline (``lock.StageLock.read``): the run's and ``pivot commit``'s store them in the cache
-        and read the disk (None); a prediction's keep them in ``published``, the walk's model of
-        the cache, writing nothing, and read through ``view``, as its foreseen restores do."""
-        if self.restores is None:
-            return None
-        return lock.ForeseenStores(self.published, self.restores.workspace)
+        and read the disk (None); a prediction's are its walk's (``Foresight.lock_stores``)."""
+        return None if self.foresight is None else self.foresight.lock_stores()
 
     def make_state_dir(self, state_dir: pathlib.Path) -> None:
         """Make the stage's state directory, where its lock and records go
@@ -410,7 +417,7 @@ class StepWrites:
         whether every output is available. Foreseen: ``restore_outputs_to_hashes`` with the
         walk's foreseen restores and removals, on the cache the run's downloads leave."""
         if self.run is None:
-            assert self.restores is not None, "a step that foresees a restore has the walk's"
+            assert self.foresight is not None, "a step that foresees a restore has the walk's"
             return stage_files.restore_outputs_to_hashes(
                 store,
                 outs,
@@ -420,7 +427,7 @@ class StepWrites:
                 restore=False,
                 claims=claims,
                 published=self.published,
-                foreseen=self.restores,
+                through=self.foresight.restores,
             )
         run = self.run
         return stage_files.restore_outputs_to_hashes(
@@ -442,7 +449,7 @@ class StepWrites:
                 stop=run.stop,
             ),
             published=self.published,
-            view=workspace_mod.DISK,
+            through=workspace_mod.DISK,
             stop=run.stop,
         )
 
@@ -477,10 +484,10 @@ class StepWrites:
                 state_dir=self.run.project_state_dir,
                 claims=claims,
                 published=self.published,
-                view=workspace_mod.DISK,
+                through=workspace_mod.DISK,
                 stop=self.run.stop,
             )
-        assert self.restores is not None, "a step that foresees a restore has the walk's"
+        assert self.foresight is not None, "a step that foresees a restore has the walk's"
         return decision_inputs.try_skip_via_run_cache(
             row.entry,
             outs,
@@ -489,7 +496,7 @@ class StepWrites:
             claims=claims,
             restore=False,
             published=self.published,
-            foreseen=self.restores,
+            through=self.foresight.restores,
         )
 
     def write_lock(  # noqa: PLR0913 - the row's restore beside the lock it writes

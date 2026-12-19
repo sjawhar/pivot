@@ -266,7 +266,7 @@ class _Seen(NamedTuple):
 def _helper_seen(root: pathlib.Path) -> _Seen:
     output = helpers.worker_output_path(root)
     locked = lock.StageLock(helpers.WORKER_STAGE, lock.get_stages_dir(root / ".pivot")).read(
-        view=workspace.DISK, foresee=None
+        foresee=None
     )
     assert locked is not None, root
     return _Seen(output.read_text() if output.exists() else None, locked["dep_hashes"])
@@ -978,7 +978,8 @@ def test_a_step_makes_a_missing_state_directory_where_an_earlier_restore_set_a_w
         instance_of=None,
     )
     foreseen = cache.ForeseenRestores({}, workspace.Foreseen.empty(), project_state_dir)
-    foreseeing = settle.StepWrites(None, cache.Published(cache_dir), foreseen)
+    published = cache.Published(cache_dir)
+    foreseeing = settle.StepWrites(None, published, settle.Foresight(published, foreseen))
     running = settle.StepWrites(
         settle.RunWrites(cache_dir.parent, tmp_path, project_state_dir, "run", None, None),
         cache.Published(cache_dir),

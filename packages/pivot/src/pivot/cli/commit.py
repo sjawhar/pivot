@@ -95,7 +95,7 @@ def commit_command(ctx: click.Context, stages: tuple[str, ...]) -> None:
                 None,
                 single_stage=False,
                 force=False,
-                options=start.PredictedRunOptions(removes=False, committing=True),
+                options=start.PredictedRunOptions(committing=True),
             )
             result = walked.mapped
             instances = (

@@ -1777,7 +1777,7 @@ def test_cross_pipeline_input_identity_not_qualified(tmp_path: pathlib.Path) -> 
 # --- @no_fingerprint decorator stacking ---
 
 # A `@no_fingerprint` stage hashes the file that defines it, which must be a file of the
-# project (`registry.code_files`), so these stages are written into the temporary project.
+# project (`code_files.code_files`), so these stages are written into the temporary project.
 _NO_FINGERPRINT_STAGES = """\
 from typing import Annotated
 
@@ -2251,7 +2251,7 @@ def test_stage_returning_path_takes_ownership_of_file_and_directory(
     stage_lock = lock.StageLock(
         "pathret/_helper_path_write_dir", lock.get_stages_dir(tmp_path / ".pivot")
     )
-    dir_lock = stage_lock.read(view=workspace.DISK, foresee=None)
+    dir_lock = stage_lock.read(foresee=None)
     assert dir_lock is not None, "Directory-returning stage should write a lock file"
     dir_identity, dir_hash = next(iter(dir_lock["output_hashes"].items()))
     assert types.is_dir_hash(dir_hash), "Directory output should be recorded as a listing record"

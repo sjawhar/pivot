@@ -36,7 +36,7 @@ import pytest
 import yaml
 
 from pivot.remote import keys
-from pivot.storage import cache, state, track
+from pivot.storage import cache, state, track, workspace
 from tests import helpers
 from tests.cli import test_format_compatibility as compat
 from tests.cli import test_shared_run_cache as shared
@@ -1237,7 +1237,11 @@ def _missing_tracked(
         isexec, object_hash = record.get("isexec"), record["hash"]
     else:
         members = track.tracked_members(
-            root / tracked, record, cache_dir, published=cache.Published(cache_dir)
+            root / tracked,
+            record,
+            cache_dir,
+            published=cache.Published(cache_dir),
+            view=workspace.DISK,
         )["files"]
         entry = next(entry for entry in members if entry["relpath"] == "run.sh")
         isexec, object_hash = entry["isexec"], entry["hash"]

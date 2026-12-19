@@ -1952,6 +1952,46 @@ def test_remove_output_missing_ok(tmp_path: pathlib.Path) -> None:
     cache.remove_output(missing)
 
 
+def _helper_checks_nothing(path: pathlib.Path) -> None:
+    """A removal's check that refuses nothing."""
+    del path
+
+
+def test_a_foreseen_removal_names_its_backup_as_the_run_does_after_the_removals_before(
+    tmp_path: pathlib.Path, mocker: MockerFixture
+) -> None:
+    """The output ``via/out`` is reached through the symlink ``via``, which the run removes
+    before it removes the output. The prediction looks for a killed removal's backup under the
+    name the run's removal looks for once ``via`` is gone (the restore token of ``via/out``
+    with that directory resolved then), not under the name ``via``'s old target gives. No
+    outcome tells the two apart: past a removed link nothing stands beside the output, under
+    either name, so only the name looked for shows it."""
+    real = tmp_path / "real"
+    real.mkdir()
+    via = tmp_path / "via"
+    via.symlink_to(real, target_is_directory=True)
+    output = via / "out"
+    state_dir = tmp_path / ".pivot"
+    view = workspace.Foreseen.empty()
+    view.remove([via])
+    backups = mocker.spy(cache, "_locked_backup_path")
+
+    foreseen = cache.remove_output_problem(
+        output,
+        _helper_checks_nothing,
+        cache.ForeseenRestores({}, view, state_dir),
+        [],
+        state_dir=state_dir,
+    )
+    cache.remove_output_checked(output, _helper_checks_nothing, state_dir)
+    via.unlink()
+    cache.remove_output_checked(output, _helper_checks_nothing, state_dir)
+
+    predicted, before_removal, after_removal = backups.spy_return_list
+    assert (foreseen, predicted) == (None, after_removal)
+    assert before_removal != after_removal, "the link's removal renames the backup"
+
+
 def test_remove_output_readonly_file(tmp_path: pathlib.Path) -> None:
     """remove_output deletes read-only file (as in hardlinked cache).
 
@@ -4033,8 +4073,8 @@ def test_symlink_tree_refuses_forged_listing_bytes_that_share_its_xxh64_name(
 
     monkeypatch.setattr(listing, "encode", forged_encoding)
 
-    assert not cache._ensure_tree_complete(tree, members, cache_dir, repair=False, foresee=None)
-    assert not cache._ensure_tree_complete(tree, members, cache_dir, repair=True, foresee=None)
+    assert not cache._ensure_tree_complete(tree, members, cache_dir, repair=False, prediction=None)
+    assert not cache._ensure_tree_complete(tree, members, cache_dir, repair=True, prediction=None)
     assert cache._tree_layout_marker(tree).read_bytes() == canonical
 
 
@@ -4179,7 +4219,7 @@ def test_a_concurrent_sweep_cannot_drop_a_mark_a_check_reported(
         real_replace(src, dst)
 
     monkeypatch.setattr(os, "replace", replace_after_a_concurrent_sweep)
-    assert cache._ensure_tree_complete(tree, members, cache_dir, repair=False, foresee=None)
+    assert cache._ensure_tree_complete(tree, members, cache_dir, repair=False, prediction=None)
     monkeypatch.undo()
 
     assert marker.read_bytes() == listing.encode(members), "the reported mark is in place"
@@ -4200,7 +4240,7 @@ def test_a_repair_whose_result_differs_from_the_listing_is_not_marked(
     c_object.chmod(0o644)
     c_object.write_text("not the bytes its name says")
 
-    assert not cache._ensure_tree_complete(tree, members, cache_dir, repair=True, foresee=None)
+    assert not cache._ensure_tree_complete(tree, members, cache_dir, repair=True, prediction=None)
 
     assert not cache._tree_layout_marker(tree).exists()
 
@@ -4270,7 +4310,9 @@ def _helper_repair_at_barrier(
 ) -> str:
     barrier.wait()
     try:
-        complete = cache._ensure_tree_complete(tree, members, cache_dir, repair=True, foresee=None)
+        complete = cache._ensure_tree_complete(
+            tree, members, cache_dir, repair=True, prediction=None
+        )
     except OSError as e:
         return f"{type(e).__name__}: {e}"
     return "ok" if complete else "not complete"

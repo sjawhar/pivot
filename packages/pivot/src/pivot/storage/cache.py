@@ -2291,7 +2291,7 @@ def _ensure_tree_complete(
     cache_dir: pathlib.Path,
     *,
     repair: bool,
-    foresee: workspace_mod.Foreseen | None,
+    prediction: workspace_mod.Foreseen | None,
 ) -> bool:
     """Return whether a tree holds ``members``: its marker holds their canonical listing bytes,
     or a check of its files (and, for a commit, a repair) finds that it holds them. A tree so
@@ -2303,7 +2303,7 @@ def _ensure_tree_complete(
     Restore and cache-missing checks may verify and mark a matching tree, but never repair it
     toward a supplied listing.
 
-    With ``foresee``, a prediction's view (never with ``repair``), it takes the run's path with
+    With ``prediction``, a prediction's view (never with ``repair``), it takes the run's path with
     the run's writes off: it foresees the open of the tree's lock, which makes it where none is
     (``_cache_lock_found``), takes no lock (another process's only makes the run wait), and
     foresees the mark (``_foresee_mark``).
@@ -2317,10 +2317,10 @@ def _ensure_tree_complete(
     lock_path = cache_dir_path.with_name(cache_dir_path.name + _TREE_LOCK_SUFFIX)
     fd: int | None = None
     try:
-        if foresee is None:
+        if prediction is None:
             fd = _open_cache_lock(lock_path)
         else:
-            _ = _cache_lock_found(lock_path, foresee)
+            _ = _cache_lock_found(lock_path, prediction)
     except OSError as e:
         if e.errno not in _CANNOT_WRITE_ERRNO:
             raise
@@ -2353,10 +2353,10 @@ def _ensure_tree_complete(
         # Another user's tree, or a tree file or cache object this user cannot read or look up
         except PermissionError:
             return False
-        if foresee is None:
+        if prediction is None:
             _mark_tree(cache_dir_path, canonical)
         else:
-            _foresee_mark(cache_dir_path, foresee)
+            _foresee_mark(cache_dir_path, prediction)
         return True
     finally:
         if fd is not None:
@@ -2638,7 +2638,7 @@ def linked_tree(  # noqa: PLR0913 - the directory beside how its restore checks 
     checkout_modes: list[CheckoutMode],
     *,
     stat_files: bool,
-    foresee: workspace_mod.Foreseen | None,
+    prediction: workspace_mod.Foreseen | None,
     refused: Mapping[str, str] | None = None,
 ) -> pathlib.Path | None:
     """The whole-directory SYMLINK tree of directory ``output_hash`` that a restore with
@@ -2646,8 +2646,8 @@ def linked_tree(  # noqa: PLR0913 - the directory beside how its restore checks 
     where that restore goes file by file. It links the tree it starts from (``restore_tree``,
     with ``refused``) when the tree holds ``members``: its marker holds their canonical listing
     bytes, or a check of its files finds them and marks it (``_ensure_tree_complete``, which
-    never repairs it here). With ``foresee``, a prediction's view, that check writes nothing and
-    foresees the mark in the view; the run passes None. With ``stat_files``, each of the tree's
+    never repairs it here). With ``prediction``, a prediction's view, that check writes nothing
+    and foresees the mark in the view; the run passes None. With ``stat_files``, each of the tree's
     files must also stat, as a restore that records what it writes stats them
     (``_tree_file_stats``). An ``OSError`` of the tree's lookup is raised, as that restore meets
     it."""
@@ -2655,7 +2655,7 @@ def linked_tree(  # noqa: PLR0913 - the directory beside how its restore checks 
     return (
         None
         if tree is None
-        else _complete_tree(tree, members, cache_dir, stat_files=stat_files, foresee=foresee)
+        else _complete_tree(tree, members, cache_dir, stat_files=stat_files, prediction=prediction)
     )
 
 
@@ -2665,11 +2665,11 @@ def _complete_tree(
     cache_dir: pathlib.Path,
     *,
     stat_files: bool,
-    foresee: workspace_mod.Foreseen | None,
+    prediction: workspace_mod.Foreseen | None,
 ) -> pathlib.Path | None:
     """``tree``, the tree a directory's restore starts from (``restore_tree``), where the restore
-    links it as it is (``linked_tree``, with ``foresee``), else None."""
-    if not _ensure_tree_complete(tree, members, cache_dir, repair=False, foresee=foresee):
+    links it as it is (``linked_tree``, with ``prediction``), else None."""
+    if not _ensure_tree_complete(tree, members, cache_dir, repair=False, prediction=prediction):
         return None
     if stat_files:
         try:
@@ -2701,7 +2701,7 @@ def missing_cache_objects(
         assert members is not None, "a directory is restored from its listing"
         if (
             linked_tree(
-                output_hash, members, cache_dir, checkout_modes, stat_files=False, foresee=None
+                output_hash, members, cache_dir, checkout_modes, stat_files=False, prediction=None
             )
             is not None
         ):
@@ -3008,7 +3008,7 @@ def _store_directory(
             # These members came from hash_directory of the real output, so this is the one
             # repair-capable call that may write and mark the canonical listing.
             if not _ensure_tree_complete(
-                cache_dir_path, members, cache_dir, repair=True, foresee=None
+                cache_dir_path, members, cache_dir, repair=True, prediction=None
             ):
                 quoted = shlex.quote(str(cache_dir_path))
                 quoted_marker = shlex.quote(str(_tree_layout_marker(cache_dir_path)))
@@ -3530,7 +3530,7 @@ def _checkouts_problem(  # noqa: PLR0913 - the output beside how its restore che
     if tree is not None:
         assert members is not None, "a directory is restored from its listing"
         if (
-            _complete_tree(tree, members, cache_dir, stat_files=True, foresee=foreseen.workspace)
+            _complete_tree(tree, members, cache_dir, stat_files=True, prediction=foreseen.workspace)
             is not None
         ):
             refusal = link_refusal(tree, path, foreseen.refused)
@@ -3965,7 +3965,7 @@ def _restore_directory_from_cache(
 
     if cache_dir_path is not None:
         marker = _tree_layout_marker(cache_dir_path)
-        if _ensure_tree_complete(cache_dir_path, members, cache_dir, repair=False, foresee=None):
+        if _ensure_tree_complete(cache_dir_path, members, cache_dir, repair=False, prediction=None):
             # A whole tree shows the problem named before gone, so it is named again if it comes
             # back while the marker keeps its state (missing again, as it was).
             read_warnings.forget(logger, marker)
@@ -4300,23 +4300,25 @@ def remove_output_problem(
     or None, step by step as ``_remove_checked`` takes them: the restore lock in ``state_dir``,
     the state directory of the stage whose output it removes, which need not be the project's
     ``foreseen.state_dir`` (``_restore_lock_problem``); the backup a killed removal left at
-    ``_locked_backup_path``, kept where ``before_remove`` refuses it (``_backup_refusal``), else
-    removed (``removal.clear_problem``); nothing at ``path``, which removes nothing; a file or
-    symlink, checked (``before_remove``) and unlinked (``removal.clear_problem``, the unlink's
-    chmod of its parent included); a directory, renamed aside (``removal.rename_problem``, with
-    that chmod), checked, and removed under its backup name (``removal.clear_problem``), what is
-    left going back to ``path`` where that fails partway (``_put_back_checked``). Each chmod
-    joins ``foreseen.workspace`` at the point the run makes it, whatever the removal meets after,
-    and ``removed`` receives each entry the removal deletes before it fails, a directory's named
-    under ``path``, since its backup holds the same entries in the same directory.
-    ``before_remove`` raises its refusal. What reads cannot tell (a filesystem that cannot rename
-    the directory, which the run removes in place, a mount point, a security module's refusal, a
-    backup that cannot go back) is the run's alone (``removal.clear_problem``)."""
+    ``_locked_backup_path``, named as the lock is, by where ``path``'s directory resolves once the
+    run's earlier writes ran (``_target_token`` through the view), kept where ``before_remove``
+    refuses it (``_backup_refusal``), else removed (``removal.clear_problem``); nothing at
+    ``path``, which removes nothing; a file or symlink, checked (``before_remove``) and unlinked
+    (``removal.clear_problem``, the unlink's chmod of its parent included); a directory, renamed
+    aside (``removal.rename_problem``, with that chmod), checked, and removed under its backup name
+    (``removal.clear_problem``), what is left going back to ``path`` where that fails partway
+    (``_put_back_checked``). Each chmod joins ``foreseen.workspace`` at the point the run makes
+    it, whatever the removal meets after, and ``removed`` receives each entry the removal deletes
+    before it fails, a directory's named under ``path``, since its backup holds the same entries
+    in the same directory. ``before_remove`` raises its refusal. What reads cannot tell (a
+    filesystem that cannot rename the directory, which the run removes in place, a mount point, a
+    security module's refusal, a backup that cannot go back) is the run's alone
+    (``removal.clear_problem``)."""
     view = foreseen.workspace
     problem = _restore_lock_problem(path, state_dir, view)
     if problem is not None:
         return problem
-    backup = _locked_backup_path(path, _restore_target_token(path))
+    backup = _locked_backup_path(path, _target_token(path, view))
     if view.lexists(backup) and _backup_refusal(backup, before_remove) is None:
         problem = removal.clear_problem(backup, view, removed)
         if problem is not None:

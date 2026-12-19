@@ -25,9 +25,11 @@ tests sets up a tree of its own, and each runs in the normal test job.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import stat
 import subprocess
+import time
 from typing import TYPE_CHECKING, NamedTuple, cast, override
 
 import pytest
@@ -642,6 +644,285 @@ def test_checkout_missing_predictions_leave_out_a_restored_file_a_removal_of_the
     completed = helpers.completed_stages(ran[_RESTORING_RUN].stdout)
     assert completed["demo/listed"]["outcome"] == "skip", ran[_RESTORING_RUN].stdout
     assert not (restoring_root / "data" / "demo" / "n" / "sub@x").exists()
+
+
+# =============================================================================
+# A dependency whose symlink reaches the leftover a restore clears first
+# =============================================================================
+
+
+def _input_read_through_via(root: pathlib.Path, home: pathlib.Path) -> None:
+    """data/raw/input.txt tracked and missing, its object in the cache; test/read read
+    data/raw/via.txt."""
+    tracked = _write(root, "data/raw/input.txt", "a")
+    _track(root, home, "data/raw/input.txt")
+    _write(root, "data/raw/via.txt", "partial")
+    _seed(root, home)
+    tracked.unlink()
+
+
+def _staging_entry_beside_input(root: pathlib.Path) -> pathlib.Path:
+    """The staging entry a killed restore of data/raw/input.txt left beside it, and
+    data/raw/via.txt made a symlink to it; the entry, whose name holds a token of the project's
+    path (``cache.restore_staging_path``), so each copy of the project makes its own."""
+    leftover = cache.restore_staging_path(root / "data/raw/input.txt")
+    leftover.write_text("partial")
+    via = root / "data/raw/via.txt"
+    via.unlink()
+    via.symlink_to(leftover.name)
+    return leftover
+
+
+def _staging_entry_beside_unreadable_input(root: pathlib.Path) -> pathlib.Path:
+    """``_staging_entry_beside_input``, with input.txt's cache object one this user cannot read,
+    which a copy opens."""
+    record = track.read_pvt_file(track.get_pvt_path(root / "data/raw/input.txt"))
+    assert record is not None
+    cache.get_cache_path(root / ".pivot" / "cache" / "files", record["hash"]).chmod(0)
+    return _staging_entry_beside_input(root)
+
+
+def _directory_read_through_in(root: pathlib.Path, home: pathlib.Path) -> None:
+    """trk/ tracked and missing, its objects in the cache; test/read read data/in.txt."""
+    _write(root, "trk/a.txt", "a")
+    _track(root, home, "trk")
+    _write(root, "data/in.txt", "partial")
+    _seed(root, home)
+    shutil.rmtree(root / "trk")
+
+
+def _stale_temporary_in_the_root(root: pathlib.Path) -> pathlib.Path:
+    """A restore temporary .pivot_restore_x.dir/ in the project root, holding in.txt, its mtime
+    two hours old, so a directory restore there clears it as stale
+    (``cache._cleanup_stale_restore_temps``), and data/in.txt made a symlink to its in.txt."""
+    leftover = root / ".pivot_restore_x.dir"
+    _write(root, ".pivot_restore_x.dir/in.txt", "partial")
+    old = time.time() - 2 * 60 * 60
+    os.utime(leftover, (old, old))
+    read = root / "data/in.txt"
+    read.unlink()
+    read.symlink_to("../.pivot_restore_x.dir/in.txt")
+    return leftover
+
+
+# ``_CODE`` with test/grow, an incremental stage whose output is data/test/grow.txt
+_GROW_CODE = _CODE.replace(
+    "from pivot.compose import Pipeline, stage\n",
+    "from typing import Annotated\n\nfrom pivot.compose import Pipeline, incremental, stage\n",
+).replace(
+    "with Pipeline(",
+    "@stage\ndef grow(raw: str, previous: str) -> Annotated[str, incremental]:\n"
+    + "    return previous + raw\n\n\nwith Pipeline(",
+)
+
+
+def _directory_beside_a_grow_that_never_ran(root: pathlib.Path, home: pathlib.Path) -> None:
+    """trk/ tracked and missing, its objects in the cache; test/keep ran, test/grow never did."""
+    _write(root, "trk/a.txt", "a")
+    _track(root, home, "trk")
+    _write(root, "data/raw/grow.txt", "g")
+    helpers.ok(helpers.run_pivot(root, home, "repro", "test/keep"))
+    shutil.rmtree(root / "trk")
+
+
+def _stale_temporary_holding_the_output(root: pathlib.Path) -> pathlib.Path:
+    """``_stale_temporary_in_the_root``'s temporary, holding grow.txt, and test/grow's output
+    data/test/grow.txt a symlink to it."""
+    leftover = root / ".pivot_restore_x.dir"
+    _write(root, ".pivot_restore_x.dir/grow.txt", "grown")
+    old = time.time() - 2 * 60 * 60
+    os.utime(leftover, (old, old))
+    output = root / "data/test/grow.txt"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.symlink_to("../../.pivot_restore_x.dir/grow.txt")
+    return leftover
+
+
+class _Leftover(NamedTuple):
+    """A project whose stage of interest reads, or writes its output, through a symlink to a
+    restore temporary that a run's --checkout-missing restore may clear first."""
+
+    call: str
+    """The stage of interest's call in ``code``'s pipeline."""
+    build: Callable[[pathlib.Path, pathlib.Path], None]
+    """Its first run, then its changes."""
+    leave: Callable[[pathlib.Path], pathlib.Path]
+    """The temporary, made in each copy of the project, and the symlink to it; the temporary."""
+    config: str | None = None
+    """The project's configuration, where given."""
+    code: str = _CODE
+    """The pipeline the call joins."""
+
+
+class _LeftoverCase(NamedTuple):
+    """Each run of ``_through_the_leftover``, by its arguments, with the project it ran in, and
+    the temporary of each project: the predicting one's, the restoring run's, the leave-out
+    run's."""
+
+    ran: dict[tuple[str, ...], tuple[pathlib.Path, subprocess.CompletedProcess[str]]]
+    leftovers: list[pathlib.Path]
+
+
+def _through_the_leftover(
+    initialized: pathlib.Path, tmp_path: pathlib.Path, leftover: _Leftover
+) -> _LeftoverCase:
+    """The project ``leftover`` makes. Each prediction of a run with --checkout-missing, of the
+    restoring run and of the leave-out run, agrees with the run it predicts (``_assert_agree``),
+    on a copy of its own."""
+    root, home = _project(initialized, tmp_path / "predicting")
+    if leftover.config is not None:
+        (root / ".pivot" / "config.yaml").write_text(leftover.config)
+    (root / "pipeline.py").write_text(f"{leftover.code}    {leftover.call}\n")
+    leftover.build(root, home)
+    every = _surfaces("test/read")
+    surfaces = {
+        name: every[name]
+        for name in ("dry_run", "explain", "leave_out_dry_run", "leave_out_explain")
+    }
+    copies = {
+        run: _project(root.parent, tmp_path / f"run-{index}")
+        for index, run in enumerate(dict.fromkeys(surface.run for surface in surfaces.values()))
+    }
+    leftovers = [leftover.leave(made) for made in (root, *(copy for copy, _ in copies.values()))]
+
+    predicted = {
+        name: helpers.run_pivot(root, home, *surface.prediction, "--checkout-missing")
+        for name, surface in surfaces.items()
+    }
+    ran = {
+        run: (run_root, helpers.run_pivot(run_root, run_home, *run, "--checkout-missing"))
+        for run, (run_root, run_home) in copies.items()
+    }
+
+    for name, surface in surfaces.items():
+        run_root, run = ran[surface.run]
+        _assert_agree(name, predicted[name], surface, run, (root, run_root))
+    return _LeftoverCase(ran, leftovers)
+
+
+_READ_VIA = 'read(pipeline.input("via.txt", t=str))'
+
+
+def test_checkout_missing_predictions_find_missing_a_dependency_through_a_leftover_cleared_first(
+    tmp_path: pathlib.Path, initialized: pathlib.Path
+) -> None:
+    """data/raw/input.txt is tracked and missing, and a killed restore of it left its staging
+    entry beside it, which test/read reads through the symlink data/raw/via.txt. With
+    --checkout-missing the run's start clears the entry before it restores input.txt, so the
+    check of the missing inputs after the restore finds via.txt missing: the run refuses before
+    any stage, and the leave-out run leaves test/read out. Each prediction makes that check on
+    the workspace as the restore leaves it, writing nothing."""
+    case = _through_the_leftover(
+        initialized,
+        tmp_path,
+        _Leftover(_READ_VIA, _input_read_through_via, _staging_entry_beside_input),
+    )
+
+    restoring_root, restoring = case.ran[_RESTORING_RUN]
+    leave_out_root, leave_out = case.ran[_LEAVE_OUT_RUN]
+    assert restoring.returncode == 1, restoring.stdout
+    assert keep_going_agreement._error(restoring.stderr, (restoring_root,)) == (
+        "Error: Stage 'test/read' depends on input 'via.txt' (path data/raw/via.txt), which does "
+        + "not exist\n\nTip: Ensure the file exists or is produced by another stage"
+    ), restoring.stderr
+    assert sorted(helpers.completed_stages(leave_out.stdout)) == ["test/keep"]
+    assert [os.path.lexists(leftover) for leftover in case.leftovers] == [True, False, False]
+    assert (restoring_root / "data/raw/input.txt").read_text() == "a"
+    assert (leave_out_root / "data/raw/input.txt").read_text() == "a"
+
+
+def test_checkout_missing_predictions_find_missing_a_dependency_through_a_stale_temporary(
+    tmp_path: pathlib.Path, initialized: pathlib.Path
+) -> None:
+    """trk/ is tracked and missing, and a restore temporary .pivot_restore_x.dir/ more than an
+    hour old stands in the project root; test/read reads data/in.txt, a symlink to
+    ../.pivot_restore_x.dir/in.txt. With --checkout-missing the run's restore of trk clears the
+    stale temporary beside it, so the check of the missing inputs after the restore finds
+    data/in.txt missing: the run refuses before any stage, and the leave-out run leaves
+    test/read out. Each prediction makes that check on the workspace as the restore leaves it,
+    writing nothing."""
+    case = _through_the_leftover(
+        initialized,
+        tmp_path,
+        _Leftover(
+            'read(pipeline.input("in.txt", path="data/in.txt", t=str))',
+            _directory_read_through_in,
+            _stale_temporary_in_the_root,
+        ),
+    )
+
+    restoring_root, restoring = case.ran[_RESTORING_RUN]
+    leave_out_root, leave_out = case.ran[_LEAVE_OUT_RUN]
+    assert (restoring.returncode, helpers.completed_stages(restoring.stdout)) == (1, {})
+    assert sorted(helpers.completed_stages(leave_out.stdout)) == ["test/keep"]
+    assert [os.path.lexists(leftover) for leftover in case.leftovers] == [True, False, False]
+    assert (restoring_root / "trk/a.txt").read_text() == "a"
+    assert (leave_out_root / "trk/a.txt").read_text() == "a"
+
+
+def test_checkout_missing_predictions_check_no_incremental_output_through_a_stale_temporary(
+    tmp_path: pathlib.Path, initialized: pathlib.Path
+) -> None:
+    """trk/ is tracked and missing, and the stale temporary .pivot_restore_x.dir/ stands in the
+    project root (``_stale_temporary_in_the_root``); the incremental test/grow, which never ran,
+    has its output data/test/grow.txt a symlink into it. With --checkout-missing the run's
+    restore of trk clears the temporary, so its check of the incremental outputs before any
+    stage (start step 9) finds no output there and test/grow runs. Each prediction makes that
+    check through the start's one foresight, which holds the restore's removals, and runs it
+    too, instead of refusing an output the cache lacks."""
+    case = _through_the_leftover(
+        initialized,
+        tmp_path,
+        _Leftover(
+            'grow(raw=pipeline.input("grow.txt"), previous=pipeline.previous())',
+            _directory_beside_a_grow_that_never_ran,
+            _stale_temporary_holding_the_output,
+            code=_GROW_CODE,
+        ),
+    )
+
+    restoring_root, restoring = case.ran[_RESTORING_RUN]
+    _, leave_out = case.ran[_LEAVE_OUT_RUN]
+    outcomes = [
+        {stage: event["outcome"] for stage, event in helpers.completed_stages(run.stdout).items()}
+        for run in (restoring, leave_out)
+    ]
+    assert outcomes == [{"test/keep": "skip", "test/grow": "run"}] * 2, restoring.stdout
+    assert [os.path.lexists(leftover) for leftover in case.leftovers] == [True, False, False]
+    assert (restoring_root / "trk/a.txt").read_text() == "a"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-000 object")
+def test_checkout_missing_predictions_keep_the_leftover_of_a_restore_that_fails(
+    tmp_path: pathlib.Path, initialized: pathlib.Path
+) -> None:
+    """The staging entry's project (``_input_read_through_via``, ``_staging_entry_beside_input``)
+    with copy the only checkout mode and input.txt's cache object one this user cannot read. The
+    plan's restore of input.txt would clear the staging entry, then fail to read the object: the
+    restoring run refuses before it restores anything, and the leave-out run restores only the
+    paths the plan brings back, so it never clears the entry and test/read reads via.txt through
+    it, unchanged. Each prediction keeps the entry as the run keeps it."""
+    case = _through_the_leftover(
+        initialized,
+        tmp_path,
+        _Leftover(
+            _READ_VIA,
+            _input_read_through_via,
+            _staging_entry_beside_unreadable_input,
+            "cache:\n  checkout_mode: [copy]\n",
+        ),
+    )
+
+    restoring_root, restoring = case.ran[_RESTORING_RUN]
+    leave_out_root, leave_out = case.ran[_LEAVE_OUT_RUN]
+    assert (restoring.returncode, helpers.completed_stages(restoring.stdout)) == (1, {})
+    assert {
+        stage: event["outcome"]
+        for stage, event in helpers.completed_stages(leave_out.stdout).items()
+    } == {"test/keep": "skip", "test/read": "skip"}, leave_out.stdout + leave_out.stderr
+    assert [os.path.lexists(leftover) for leftover in case.leftovers] == [True, True, True]
+    assert not os.path.lexists(restoring_root / "data/raw/input.txt")
+    assert not os.path.lexists(leave_out_root / "data/raw/input.txt")
 
 
 # =============================================================================

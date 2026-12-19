@@ -560,7 +560,7 @@ def _stage_lock(clone: _Clone, stage_name: str = _STAGE) -> lock.StageLock:
 
 def _lock(clone: _Clone, stage_name: str = _STAGE) -> types.LockData | None:
     """The stage's lock in ``clone``, or None when it has none."""
-    return _stage_lock(clone, stage_name).read(view=workspace.DISK, foresee=None)
+    return _stage_lock(clone, stage_name).read(foresee=None)
 
 
 def _output(clone: _Clone, stage_name: str = _STAGE) -> pathlib.Path:
@@ -1086,7 +1086,7 @@ def test_a_lookup_without_a_usable_temporary_directory_reads_its_listing_into_me
             clone_b.files,
             published=cache.Published(clone_b.files),
             listings=listings,
-            foresee=foresight(),
+            prediction=foresight(),
             downloaded=foreseen,
         )
     )
@@ -1206,7 +1206,7 @@ def test_a_lookup_that_misses_gives_each_listing_the_fetch_brings_into_the_cache
     listing fails the row's file count (the row records more files than it lists, or fewer), or
     its download fails its hash. Every read of the remote's objects after the first fails
     (``later``), each object or the whole request, as the run's read downloads each listing
-    once. A prediction's lookup (``lookup_row`` with ``foresee``) misses as the run's read
+    once. A prediction's lookup (``lookup_row`` with ``prediction``) misses as the run's read
     (``fetch_row``) does, names each object that read downloads, and gives each listing that
     read brings into the cache, so the prediction reads the cache as the run's read leaves it
     for a later stage."""
@@ -1226,7 +1226,7 @@ def test_a_lookup_that_misses_gives_each_listing_the_fetch_brings_into_the_cache
             clone_b.files,
             published=cache.Published(clone_b.files),
             listings=listings,
-            foresee=workspace.Foreseen.empty(),
+            prediction=workspace.Foreseen.empty(),
             downloaded=foreseen,
         )
     )
@@ -1614,7 +1614,7 @@ def test_a_foreseen_lookup_ends_as_the_fetch_under_each_cache_fault(
     fault: str,
 ) -> None:
     """A prediction reads a row downloading nothing into the cache (``lookup_row``, with
-    ``foresee``), and meets each fault where the run's read (``fetch_row``) downloads its first
+    ``prediction``), and meets each fault where the run's read (``fetch_row``) downloads its first
     object into the cache, a file or a directory's listing, as that read meets it: the same
     miss, naming the same error, or the same hit where the download keeps what stands at the
     object's path and the restore then finds no object; and it names each object that read
@@ -1639,7 +1639,7 @@ def test_a_foreseen_lookup_ends_as_the_fetch_under_each_cache_fault(
             outs,
             clone_b.files,
             published=cache.Published(clone_b.files),
-            foresee=workspace.Foreseen.empty(),
+            prediction=workspace.Foreseen.empty(),
             downloaded=foreseen_downloads,
         )
     )
@@ -1674,7 +1674,7 @@ def test_a_row_whose_object_is_archived_misses_alike_in_a_prediction_and_the_run
     """The row's one object is archived in GLACIER with no restore: S3 (moto) answers its HEAD
     and refuses its GET (403 ``InvalidObjectState``). The run's read (``fetch_row``) confirms it
     by HEAD, and its download is refused: an ``error`` miss naming the object, nothing
-    downloaded. A prediction's read (``lookup_row`` with ``foresee``), which downloads nothing,
+    downloaded. A prediction's read (``lookup_row`` with ``prediction``), which downloads nothing,
     meets the same kind of miss for the same object, from the storage class the HEAD reports,
     and names no download. A read that does not foresee the downloads finds a hit, as a pull's
     own download then meets the refusal."""
@@ -1700,7 +1700,7 @@ def test_a_row_whose_object_is_archived_misses_alike_in_a_prediction_and_the_run
             outs,
             clone_b.files,
             published=cache.Published(clone_b.files),
-            foresee=workspace.Foreseen.empty(),
+            prediction=workspace.Foreseen.empty(),
             downloaded=foreseen_downloads,
         )
     )
@@ -3076,7 +3076,7 @@ def _marked_lock(clone: _Clone, output_queue: mp.Queue[types.OutputMessage]) -> 
     plain = _info(clone)
     _produce(clone, plain, output_queue)
     stage_lock = _stage_lock(clone)
-    locked = stage_lock.read(view=workspace.DISK, foresee=None)
+    locked = stage_lock.read(foresee=None)
     assert locked is not None
     locked["code_manifest"] = {
         **locked["code_manifest"],
@@ -4406,9 +4406,7 @@ def _no_row_project(root: pathlib.Path, url: str, cause: str) -> tuple[str, str]
 
 def _cached_outputs(root: pathlib.Path, stage_name: str) -> set[str]:
     """The object of each output of ``stage_name``'s lock in ``root`` but a metric."""
-    locked = lock.StageLock(stage_name, lock.get_stages_dir(root / ".pivot")).read(
-        view=workspace.DISK, foresee=None
-    )
+    locked = lock.StageLock(stage_name, lock.get_stages_dir(root / ".pivot")).read(foresee=None)
     assert locked is not None
     return {
         output["hash"]
@@ -4646,7 +4644,7 @@ def test_a_prediction_reads_a_listing_an_earlier_row_read_brings_in_as_the_run_d
     first_row: Callable[[dict[str, Any]], bytes],
 ) -> None:
     """Two stages' rows name one directory listing, which clone B's cache lacks. A prediction
-    reads the first stage's row (``lookup_row`` with ``foresee``): it reads the listing in, and
+    reads the first stage's row (``lookup_row`` with ``prediction``): it reads the listing in, and
     the row then hits, or misses on its directory's file count. What that read downloads goes
     into the prediction's model of the cache (``cache.Published``), as the walk puts it there.
     Its read of the second stage's row then takes the listing from that model: it asks the
@@ -4681,7 +4679,7 @@ def test_a_prediction_reads_a_listing_an_earlier_row_read_brings_in_as_the_run_d
             clone_b.files,
             published=published,
             listings=first_listings,
-            foresee=workspace.Foreseen.empty(),
+            prediction=workspace.Foreseen.empty(),
             downloaded=first_landed,
         )
     )
@@ -4697,7 +4695,7 @@ def test_a_prediction_reads_a_listing_an_earlier_row_read_brings_in_as_the_run_d
             twin_outs,
             clone_b.files,
             published=published,
-            foresee=workspace.Foreseen.empty(),
+            prediction=workspace.Foreseen.empty(),
             downloaded=landed,
         )
     )

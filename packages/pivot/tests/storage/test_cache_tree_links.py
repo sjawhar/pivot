@@ -1378,7 +1378,7 @@ def test_row25_a_tree_marked_for_another_listing_fails_the_commit_until_tree_and
 
     assert second.resolve() == tree.resolve()
     assert cache._tree_marker_matches(tree, listing.encode(second_hashed["listing"]))
-    assert not cache._ensure_tree_complete(tree, other, cache_dir, repair=False, foresee=None)
+    assert not cache._ensure_tree_complete(tree, other, cache_dir, repair=False, prediction=None)
 
 
 def test_a_copied_member_with_the_wrong_mode_and_no_object_becomes_a_private_copy(
@@ -1400,7 +1400,7 @@ def test_a_copied_member_with_the_wrong_mode_and_no_object_becomes_a_private_cop
     wrong = _helper_inode(member)
 
     assert cache._ensure_tree_complete(
-        tree, hashed["listing"], cache_dir, repair=True, foresee=None
+        tree, hashed["listing"], cache_dir, repair=True, prediction=None
     )
 
     found = os.lstat(member)
@@ -1488,7 +1488,7 @@ def test_a_repair_links_an_object_of_the_legacy_state_directory(
     links(monkeypatch, legacy)
 
     assert cache._ensure_tree_complete(
-        tree, hashed["listing"], cache_dir, repair=True, foresee=None
+        tree, hashed["listing"], cache_dir, repair=True, prediction=None
     )
 
     member = tree / "sub" / "f.txt"

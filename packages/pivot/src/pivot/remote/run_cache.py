@@ -592,22 +592,24 @@ async def _read_row_listings(
     cache_dir: pathlib.Path,
     jobs: int,
     *,
-    foresee: workspace.Foreseen | None,
+    prediction: workspace.Foreseen | None,
 ) -> tuple[dict[str, ListingRead], list[str], RowMiss | None]:
     """Read into memory (``read_listings``) each listing of ``listed`` that the run's read
     downloads into the cache at ``cache_dir`` (the object root, ``_download``): each one read
     that such a download leaves in the cache, by hash; each one such a download lands, in its
     order; and the miss that download meets (``transfer_miss``, ``request_miss``), or None.
 
-    With ``foresee``, a prediction's view of the workspace (the walk's), a prediction of that
+    With ``prediction``, a prediction's view of the workspace (the walk's), a prediction of that
     download, a listing whose staging in the cache meets a problem, as reads through it tell
     (``cache.staging_problem``), is not read, and fails as the download of it fails; and one at
     whose path in the cache an entry stands is read, and not held, as the download keeps that
     entry."""
     problems = dict[str, OSError]()
-    if foresee is not None:
+    if prediction is not None:
         for content_hash in listed.lacking:
-            problem = cache.staging_problem(cache.get_cache_path(cache_dir, content_hash), foresee)
+            problem = cache.staging_problem(
+                cache.get_cache_path(cache_dir, content_hash), prediction
+            )
             if problem is not None:
                 problems[content_hash] = problem
     wanted = _by_hash(
@@ -642,7 +644,8 @@ async def _read_row_listings(
         content_hash: listed_read
         for content_hash, listed_read in read.items()
         if not (
-            foresee is not None and foresee.lexists(cache.get_cache_path(cache_dir, content_hash))
+            prediction is not None
+            and prediction.lexists(cache.get_cache_path(cache_dir, content_hash))
         )
     }
     return held, landed, miss
@@ -737,7 +740,7 @@ async def lookup_row(
     published: cache.Published,
     jobs: int = batch.DEFAULT_CONCURRENCY,
     listings: dict[str, listing.DirListing] | None = None,
-    foresee: workspace.Foreseen | None = None,
+    prediction: workspace.Foreseen | None = None,
     downloaded: list[str] | None = None,
 ) -> RowHit | RowMiss:
     """Whether the row of ``stage_name`` at ``run_key`` on ``remote`` could restore the stage: the
@@ -754,22 +757,24 @@ async def lookup_row(
     the cache. Each directory's listing that cache lacks is read from the remote into memory
     (``_read_row_listings``) and checked as the run checks it in the cache; no other object is
     fetched. ``listings`` gets, by hash, each listing so read that the run's read leaves in the
-    cache and whose bytes decode, also where the row misses after they came. With ``foresee``, a
-    prediction's view of the workspace (the walk's), a prediction of the run's read, each download
-    that read makes into the cache is foreseen through it, the listings' and then the other
-    objects', and the miss is what staging an object there meets,
-    or the refusal of the download of an object the remote serves no download of now, as
-    ``fetch_row`` names it (``_staged``): the confirm of the other objects asks the remote which
-    of them it holds whose bytes a download cannot read now (``RowSource.bulk_readable``). A
-    listing needs no such question: its bytes are read, so its download's refusal is the run's.
-    ``downloaded`` gets each object the run's read downloads into the cache, in ``fetch_row``'s
-    order, a miss's too: each listing read, then, where the row is a hit, each other object it
-    lacks, with ``foresee`` each one whose staging meets no problem and whose download the remote
-    serves. Returns the hit, or the miss, as ``fetch_row`` does."""
+    cache and whose bytes decode, also where the row misses after they came. With
+    ``prediction``, a prediction's view of the workspace (the walk's), a prediction of the run's
+    read, each download that read makes into the cache is foreseen through it, the listings' and
+    then the other objects', and the miss is what staging an object there meets, or the refusal
+    of the download of an object the remote serves no download of now, as ``fetch_row`` names it
+    (``_staged``): the confirm of the other objects asks the remote which of them it holds whose
+    bytes a download cannot read now (``RowSource.bulk_readable``). A listing needs no such
+    question: its bytes are read, so its download's refusal is the run's. ``downloaded`` gets
+    each object the run's read downloads into the cache, in ``fetch_row``'s order, a miss's too:
+    each listing read, then, where the row is a hit, each other object it lacks, with
+    ``prediction`` each one whose staging meets no problem and whose download the remote serves.
+    Returns the hit, or the miss, as ``fetch_row`` does."""
     listed = await _listed_row(remote, stage_name, run_key, stage_outs, published, jobs)
     if isinstance(listed, RowMiss):
         return listed
-    held, landed, miss = await _read_row_listings(remote, listed, cache_dir, jobs, foresee=foresee)
+    held, landed, miss = await _read_row_listings(
+        remote, listed, cache_dir, jobs, prediction=prediction
+    )
     if downloaded is not None:
         downloaded.extend(landed)
     checked = (
@@ -783,7 +788,7 @@ async def lookup_row(
             jobs,
             held=held,
             listings=listings,
-            readable=foresee is not None,
+            readable=prediction is not None,
         )
     )
     if listings is not None:
@@ -793,8 +798,8 @@ async def lookup_row(
     hit, to_download, unreadable = checked
     staged, miss = (
         (to_download, None)
-        if foresee is None
-        else _staged(to_download, cache_dir, unreadable, foresee)
+        if prediction is None
+        else _staged(to_download, cache_dir, unreadable, prediction)
     )
     if downloaded is not None:
         downloaded.extend(staged)
@@ -950,7 +955,7 @@ def stage_row(
     None when the stage has no lock: nothing of it is pushed. A ``failed`` push, naming what and
     why, when its lock, a directory listing it records or its local row cannot be read."""
     stage_lock = lock.StageLock(stage_name, lock.get_stages_dir(state_dir))
-    lock_data = stage_lock.read(cache_dir=cache_dir, view=workspace.DISK, foresee=None)
+    lock_data = stage_lock.read(cache_dir=cache_dir, foresee=None)
     if lock_data is None:
         why = _unreadable_lock(
             lock.resolve_stage_lock_path(stage_lock.stages_dir, stage_name, workspace.DISK)

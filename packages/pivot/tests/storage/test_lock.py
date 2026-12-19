@@ -87,7 +87,7 @@ def test_lock_file_read(set_project_root: Path) -> None:
     )
 
     stage_lock.write(data)
-    result = stage_lock.read(view=workspace.DISK, foresee=None)
+    result = stage_lock.read(foresee=None)
 
     assert result == data
 
@@ -96,7 +96,7 @@ def test_lock_file_read_missing(tmp_path: Path) -> None:
     """Reading non-existent lock file returns None."""
     stage_lock = lock.StageLock("missing", tmp_path)
 
-    result = stage_lock.read(view=workspace.DISK, foresee=None)
+    result = stage_lock.read(foresee=None)
 
     assert result is None
 
@@ -119,7 +119,7 @@ def test_manifest_preservation(tmp_path: Path) -> None:
         output_hashes={},
     )
     stage_lock.write(data)
-    result = stage_lock.read(view=workspace.DISK, foresee=None)
+    result = stage_lock.read(foresee=None)
 
     assert result is not None
     assert result["code_manifest"] == manifest
@@ -154,7 +154,7 @@ def test_parallel_lock_writes(tmp_path: Path) -> None:
 
     for name in stages:
         stage_lock = lock.StageLock(name, tmp_path)
-        result = stage_lock.read(view=workspace.DISK, foresee=None)
+        result = stage_lock.read(foresee=None)
         assert result == LockData(
             code_manifest={f"self:{name}": f"hash_{name}"},
             params={},
@@ -293,7 +293,7 @@ def test_concurrent_same_stage_writes(tmp_path: Path) -> None:
     assert not errors, f"Errors during concurrent writes: {errors}"
 
     stage_lock = lock.StageLock("shared", tmp_path)
-    final = stage_lock.read(view=workspace.DISK, foresee=None)
+    final = stage_lock.read(foresee=None)
     assert final is not None
     assert final["params"]["thread_id"] in range(20), (
         "Final value should be from one of the threads"
@@ -309,7 +309,7 @@ def test_read_corrupted_non_dict_returns_none(tmp_path: Path) -> None:
     stage_lock.path.parent.mkdir(parents=True, exist_ok=True)
     stage_lock.path.write_text("just a string\n")
 
-    result = stage_lock.read(view=workspace.DISK, foresee=None)
+    result = stage_lock.read(foresee=None)
 
     assert result is None
 
@@ -320,7 +320,7 @@ def test_read_corrupted_list_returns_none(tmp_path: Path) -> None:
     stage_lock.path.parent.mkdir(parents=True, exist_ok=True)
     stage_lock.path.write_text("- item1\n- item2\n")
 
-    result = stage_lock.read(view=workspace.DISK, foresee=None)
+    result = stage_lock.read(foresee=None)
 
     assert result is None
 
@@ -331,7 +331,7 @@ def test_read_binary_garbage_returns_none(tmp_path: Path) -> None:
     stage_lock.path.parent.mkdir(parents=True, exist_ok=True)
     stage_lock.path.write_bytes(b"\xff\xfe\x00\x01\x80\x81")
 
-    result = stage_lock.read(view=workspace.DISK, foresee=None)
+    result = stage_lock.read(foresee=None)
 
     assert result is None
 
@@ -342,7 +342,7 @@ def test_read_invalid_yaml_returns_none(tmp_path: Path) -> None:
     stage_lock.path.parent.mkdir(parents=True, exist_ok=True)
     stage_lock.path.write_text("key: [unclosed bracket\n")
 
-    result = stage_lock.read(view=workspace.DISK, foresee=None)
+    result = stage_lock.read(foresee=None)
 
     assert result is None
 
@@ -353,7 +353,7 @@ def test_read_empty_file_returns_none(tmp_path: Path) -> None:
     stage_lock.path.parent.mkdir(parents=True, exist_ok=True)
     stage_lock.path.write_text("")
 
-    result = stage_lock.read(view=workspace.DISK, foresee=None)
+    result = stage_lock.read(foresee=None)
 
     assert result is None
 
@@ -380,7 +380,7 @@ def test_read_lock_with_dep_generations_ignored(tmp_path: Path) -> None:
         + "code_manifest: {}\nparams: {}\ndeps: []\nouts: []\ndep_generations: {}\n"
     )
 
-    result = stage_lock.read(view=workspace.DISK, foresee=None)
+    result = stage_lock.read(foresee=None)
 
     assert result is not None
     assert "dep_generations" not in result
@@ -396,7 +396,7 @@ def test_read_lock_with_extra_keys_accepted(tmp_path: Path) -> None:
         + "future_key: some_value\nanother_new_field: 123\n"
     )
 
-    result = stage_lock.read(view=workspace.DISK, foresee=None)
+    result = stage_lock.read(foresee=None)
 
     assert result is not None
     assert result["code_manifest"] == {}
@@ -434,7 +434,7 @@ def test_lock_read_treats_wrongly_typed_identity_fields_as_missing(
     stage_lock = lock.StageLock("p/stage", tmp_path)
     stage_lock.path.parent.mkdir(parents=True)
     stage_lock.path.write_text(yaml.safe_dump(document))
-    assert stage_lock.read(view=workspace.DISK, foresee=None) is None
+    assert stage_lock.read(foresee=None) is None
 
 
 @pytest.mark.parametrize(
@@ -458,7 +458,7 @@ def test_lock_read_treats_non_mapping_manifest_or_params_as_missing(
         "outs": [],
     }
     stage_lock.path.write_text(yaml.safe_dump(document))
-    assert stage_lock.read(view=workspace.DISK, foresee=None) is None
+    assert stage_lock.read(foresee=None) is None
 
 
 _DEP: dict[str, object] = {"producer": "p/a", "key": None, "hash": "0123456789abcdef"}
@@ -595,7 +595,7 @@ def test_lock_read_treats_invalid_fields_as_missing_and_names_them(
     stage_lock.path.write_text(yaml.safe_dump({**base, **document}))
 
     with caplog.at_level(logging.DEBUG, logger="pivot.storage.lock"):
-        assert stage_lock.read(view=workspace.DISK, foresee=None) is None
+        assert stage_lock.read(foresee=None) is None
 
     assert any(field in record.getMessage() for record in caplog.records), caplog.text
 
@@ -629,8 +629,8 @@ def test_old_schema_lock_is_read_as_it_is_with_one_warning_naming_it(
     record = listing.record_of(members, listing.encode(members))
 
     with caplog.at_level(logging.WARNING, logger="pivot.storage.lock"):
-        first = stage_lock.read(cache_dir=cache_dir, view=workspace.DISK, foresee=None)
-        second = stage_lock.read(cache_dir=cache_dir, view=workspace.DISK, foresee=None)
+        first = stage_lock.read(cache_dir=cache_dir, foresee=None)
+        second = stage_lock.read(cache_dir=cache_dir, foresee=None)
 
     assert first is not None and first == second
     assert first["output_hashes"] == {
@@ -656,7 +656,7 @@ def test_a_lock_from_a_newer_pivot_reads_as_missing_with_a_warning(
     )
 
     with caplog.at_level(logging.WARNING, logger="pivot.storage.lock"):
-        assert stage_lock.read(view=workspace.DISK, foresee=None) is None
+        assert stage_lock.read(foresee=None) is None
 
     assert "was written by a newer pivot" in caplog.text
 
@@ -683,7 +683,7 @@ def test_an_instance_lock_records_instance_of_and_reads_it_back(tmp_path: Path) 
 
     document = yaml.safe_load(stage_lock.path.read_text())
     assert document["instance_of"] == "p/pack"
-    assert stage_lock.read(view=workspace.DISK, foresee=None) == data
+    assert stage_lock.read(foresee=None) == data
     recorded = lock.recorded_hashes(document)
     assert isinstance(recorded, lock.RecordedHashes), recorded
     assert recorded.keys == {"0123456789abcdef", "fedcba9876543210"}
@@ -701,7 +701,7 @@ def test_an_instance_of_that_is_not_a_string_reads_as_no_field(
     document = yaml.safe_load(stage_lock.path.read_text())
     stage_lock.path.write_text(yaml.safe_dump({**document, "instance_of": value}))
 
-    assert stage_lock.read(view=workspace.DISK, foresee=None) == _instance_lock_data()
+    assert stage_lock.read(foresee=None) == _instance_lock_data()
     assert isinstance(lock.recorded_hashes({**document, "instance_of": value}), lock.RecordedHashes)
 
 
@@ -711,7 +711,7 @@ def test_record_instance_of_adds_the_field_and_changes_no_other_byte(tmp_path: P
     stage_lock = lock.StageLock("p/pack@a", tmp_path)
     stage_lock.write(_instance_lock_data())
     before = stage_lock.path.read_text()
-    data = stage_lock.read(view=workspace.DISK, foresee=None)
+    data = stage_lock.read(foresee=None)
     assert data is not None
 
     stage_lock.record_instance_of(data, None)
@@ -722,7 +722,7 @@ def test_record_instance_of_adds_the_field_and_changes_no_other_byte(tmp_path: P
     assert after.count("instance_of: p/pack\n") == 1, after
     assert after.replace("instance_of: p/pack\n", "") == before
     assert stage_lock.path.stat().st_ino != unwritten, "the lock was written"
-    recorded = stage_lock.read(view=workspace.DISK, foresee=None)
+    recorded = stage_lock.read(foresee=None)
     assert recorded is not None and "instance_of" in recorded, recorded
     assert recorded["instance_of"] == "p/pack"
     written = stage_lock.path.stat().st_ino
@@ -736,7 +736,7 @@ def test_record_instance_of_leaves_a_lock_an_older_pivot_wrote(tmp_path: Path) -
     stage_lock.path.parent.mkdir(parents=True)
     stage_lock.path.write_text(yaml.safe_dump(_helper_old_lock(path="data/p/pack@a.yaml")))
     before = stage_lock.path.read_bytes()
-    data = stage_lock.read(warn_old_format=False, view=workspace.DISK, foresee=None)
+    data = stage_lock.read(warn_old_format=False, foresee=None)
     assert data is not None and "older_format" in data
 
     stage_lock.record_instance_of(data, "p/pack")
@@ -759,7 +759,7 @@ def test_record_instance_of_keeps_a_missing_bit_missing(tmp_path: Path) -> None:
         "outs": [{"key": None, "hash": "fedcba9876543210", "path": "data/p/pack@a.yaml"}],
     }
     stage_lock.path.write_text(yaml.safe_dump(document))
-    data = stage_lock.read(view=workspace.DISK, foresee=None)
+    data = stage_lock.read(foresee=None)
     assert data is not None
 
     stage_lock.record_instance_of(data, "p/pack")
@@ -773,7 +773,7 @@ def test_record_instance_of_logs_a_failed_write_and_raises_nothing(
     stage_lock = lock.StageLock("p/pack@a", tmp_path)
     stage_lock.write(_instance_lock_data())
     before = stage_lock.path.read_bytes()
-    data = stage_lock.read(view=workspace.DISK, foresee=None)
+    data = stage_lock.read(foresee=None)
     assert data is not None
     mocker.patch.object(cache, "atomic_write_file", side_effect=OSError("disk full"))
 
@@ -830,7 +830,7 @@ def test_lock_records_and_reads_a_member_name_with_any_character_outside_categor
 
     with caplog.at_level(logging.WARNING, logger="pivot.storage.lock"):
         stage_lock.write(data, hashed_dirs=hashed_dirs)
-        assert stage_lock.read(view=workspace.DISK, foresee=None) == data
+        assert stage_lock.read(foresee=None) == data
 
     assert caplog.records == [], caplog.text
 
@@ -855,7 +855,7 @@ def test_lock_records_a_control_character_name_with_one_warning_and_reads_it_bac
 
     with caplog.at_level(logging.WARNING, logger="pivot.storage.lock"):
         stage_lock.write(data, hashed_dirs=hashed_dirs)
-        assert stage_lock.read(view=workspace.DISK, foresee=None) == data
+        assert stage_lock.read(foresee=None) == data
 
     (record,) = caplog.records
     assert record.getMessage() == (
@@ -906,7 +906,7 @@ def test_lock_write_refuses_a_name_read_would_refuse_and_leaves_the_old_lock(
 
     shown = posixpath.join("data/p/stage/o", relpath)
     assert str(excinfo.value) == (f"Stage 'p/stage' cannot record {shown!r}: {reason}; rename it")
-    assert stage_lock.read(view=workspace.DISK, foresee=None) == previous
+    assert stage_lock.read(foresee=None) == previous
 
 
 def test_lock_write_names_a_dependency_member_with_its_dependency(tmp_path: Path) -> None:
@@ -956,7 +956,7 @@ def test_lock_read_accepts_every_written_field(tmp_path: Path) -> None:
     }
     stage_lock.path.write_text(yaml.safe_dump(document))
 
-    result = stage_lock.read(view=workspace.DISK, foresee=None)
+    result = stage_lock.read(foresee=None)
 
     assert result is not None
     assert result["params"] == {"lr": 0.1, "nested": {"a": [1, 2]}}
@@ -984,7 +984,7 @@ def test_written_lock_outs_record_key_and_hash_only(tmp_path: Path) -> None:
     assert document["deps"] == [
         {"producer": "raw.csv", "key": None, "hash": "0123456789abcdef", "isexec": False}
     ]
-    assert stage_lock.read(view=workspace.DISK, foresee=None) == data
+    assert stage_lock.read(foresee=None) == data
 
 
 def test_written_lock_records_project_relative_output_path(tmp_path: Path) -> None:
@@ -1002,7 +1002,7 @@ def test_written_lock_records_project_relative_output_path(tmp_path: Path) -> No
     )
 
     document = yaml.safe_load(stage_lock.path.read_text())
-    parsed = stage_lock.read(view=workspace.DISK, foresee=None)
+    parsed = stage_lock.read(foresee=None)
 
     assert document["outs"] == [
         {"key": "m", "hash": "fedcba9876543210", "isexec": False, "path": "data/p/stage/m.txt"}
@@ -1031,7 +1031,7 @@ def test_lock_rejects_absolute_output_path(
     )
 
     with caplog.at_level(logging.WARNING, logger="pivot.storage.lock"):
-        assert stage_lock.read(view=workspace.DISK, foresee=None) is None
+        assert stage_lock.read(foresee=None) is None
 
     (record,) = caplog.records
     assert str(stage_lock.path) in record.getMessage()
@@ -1077,7 +1077,7 @@ def test_lock_read_ignores_display_fields(set_project_root: Path) -> None:
         )
     )
 
-    result = stage_lock.read(view=workspace.DISK, foresee=None)
+    result = stage_lock.read(foresee=None)
 
     assert result is not None
     assert result["dep_hashes"] == {_id("input"): FileHash(hash="0123456789abcdef", isexec=None)}
@@ -1109,7 +1109,7 @@ def test_pipeline_prefixed_stage_name_creates_subdirectory(tmp_path: Path) -> No
     assert stage_lock.path == expected_path
 
     # Verify roundtrip read
-    result = stage_lock.read(view=workspace.DISK, foresee=None)
+    result = stage_lock.read(foresee=None)
     assert result is not None
     assert result["code_manifest"] == data["code_manifest"]
     assert result["params"] == data["params"]
@@ -1138,7 +1138,7 @@ def test_lock_roundtrip_identity_keys(tmp_path: Path) -> None:
     )
     stage_lock = lock.StageLock("train", tmp_path)
     stage_lock.write(data)
-    loaded = stage_lock.read(view=workspace.DISK, foresee=None)
+    loaded = stage_lock.read(foresee=None)
 
     assert loaded is not None
     # Keys must be ArtifactIdentity, not strings
@@ -1175,7 +1175,7 @@ def test_lock_roundtrip_dir_record_with_identity_keys(tmp_path: Path) -> None:
         input_paths={identity: input_path},
         cache_dir=files_dir,
     )
-    loaded = stage_lock.read(view=workspace.DISK, foresee=None)
+    loaded = stage_lock.read(foresee=None)
 
     assert loaded is not None
     assert loaded["dep_hashes"][identity] == hashed["record"]
@@ -1210,7 +1210,7 @@ def test_lock_writes_listings_for_directory_deps_and_outs_before_the_lock(tmp_pa
         hashed_dirs={hashed["record"]["hash"]: hashed},
         input_paths={dep_identity: input_path},
     )
-    loaded = stage_lock.read(view=workspace.DISK, foresee=None)
+    loaded = stage_lock.read(foresee=None)
 
     assert written == [output_listing, input_listing, stage_lock.path]
     assert loaded is not None
@@ -1245,7 +1245,7 @@ def test_lock_rewrite_reads_a_directory_it_did_not_hash_from_the_committed_listi
     written = stage_lock.write(data, cache_dir=tmp_path / "empty-cache" / "files")
 
     assert written == [stage_lock.output_listing_path(identity), stage_lock.path]
-    loaded = stage_lock.read(view=workspace.DISK, foresee=None)
+    loaded = stage_lock.read(foresee=None)
     assert loaded is not None
     assert loaded["output_hashes"][identity] == hashed["record"]
 
@@ -1311,7 +1311,7 @@ def test_a_lock_that_records_only_files_keeps_them_where_older_pivots_read_them(
         {"producer": "p/a", "key": None, "hash": "0123456789abcdef", "isexec": False}
     ]
     assert document["outs"] == [{"key": "o", "hash": "fedcba9876543210", "isexec": True}]
-    assert stage_lock.read(view=workspace.DISK, foresee=None) == data
+    assert stage_lock.read(foresee=None) == data
 
 
 def test_lock_keeps_its_old_listing_when_lock_serialization_fails(
@@ -1345,7 +1345,7 @@ def test_lock_keeps_its_old_listing_when_lock_serialization_fails(
             hashed_dirs={replacement["record"]["hash"]: replacement},
         )
 
-    assert stage_lock.read(view=workspace.DISK, foresee=None) == old_data
+    assert stage_lock.read(foresee=None) == old_data
     assert (
         listing.read(
             stage_lock.output_listing_path(identity),
@@ -1603,10 +1603,10 @@ def test_a_stage_lock_read_through_a_view_reads_a_link_into_a_removed_output_as_
     view = workspace.Foreseen.empty()
     view.remove([removed])
 
-    before = stage_lock.read(view=workspace.DISK, foresee=None)
-    foreseen = stage_lock.read(view=view, foresee=None)
+    before = stage_lock.read(foresee=None)
+    foreseen = stage_lock.read_through(view)
     shutil.rmtree(removed)
-    after = stage_lock.read(view=workspace.DISK, foresee=None)
+    after = stage_lock.read(foresee=None)
 
     assert before == _helper_lock_without_code("now")
     assert foreseen is after is None
@@ -1795,7 +1795,7 @@ def test_a_lock_write_passes_over_the_listing_of_another_record_beside_the_curre
 
     with _helper_run_that_wrote_the_plan_lock_in_pivot(root):
         stage_lock = lock.StageLock("p/plan", configured)
-        stage_lock.read(view=workspace.DISK, foresee=None)
+        stage_lock.read(foresee=None)
         listing_path_after_read = stage_lock.output_listing_path(_id("p/plan"))
         stage_lock.write(_helper_plan_lock_data(older), hashed_dirs={}, cache_dir=cache_dir)
         listing_path_after_write = stage_lock.output_listing_path(_id("p/plan"))
@@ -1916,7 +1916,7 @@ def test_stage_lock_load_and_committed_deep_yaml_under_safeloader(
     content = recursion_gc_cases._helper_storage_yaml(550).encode()
     stage_lock.path.write_bytes(content)
     if reader == "load":
-        assert stage_lock.read(view=workspace.DISK, foresee=None) is None
+        assert stage_lock.read(foresee=None) is None
         assert caplog.messages == [
             f"Failed to parse lock file {stage_lock.path}: YAML is nested too deep"
         ]
@@ -1986,11 +1986,11 @@ def test_a_lock_read_names_each_warning_once_until_the_lock_changes_on_disk(
     stage_lock.path.write_text(first)
 
     with caplog.at_level(logging.WARNING, logger="pivot.storage.lock"):
-        assert stage_lock.read(view=workspace.DISK, foresee=None) is None
-        assert stage_lock.read(view=workspace.DISK, foresee=None) is None
+        assert stage_lock.read(foresee=None) is None
+        assert stage_lock.read(foresee=None) is None
         _helper_rewrite(stage_lock.path, second)
-        assert stage_lock.read(view=workspace.DISK, foresee=None) is None
-        assert stage_lock.read(view=workspace.DISK, foresee=None) is None
+        assert stage_lock.read(foresee=None) is None
+        assert stage_lock.read(foresee=None) is None
 
     messages = [record.getMessage() for record in caplog.records]
     assert len(messages) == 2, messages
@@ -2009,12 +2009,12 @@ def test_a_lock_that_cannot_be_parsed_again_after_a_clean_read_is_named_again(
     with caplog.at_level(logging.WARNING, logger="pivot.storage.lock"):
         stage_lock.path.write_text(broken)
         os.utime(stage_lock.path, ns=(1_000_000_000, 1_000_000_000))
-        assert stage_lock.read(view=workspace.DISK, foresee=None) is None
+        assert stage_lock.read(foresee=None) is None
         stage_lock.write(LockData(code_manifest={}, params={}, dep_hashes={}, output_hashes={}))
-        assert stage_lock.read(view=workspace.DISK, foresee=None) is not None
+        assert stage_lock.read(foresee=None) is not None
         stage_lock.path.write_text(broken)
         os.utime(stage_lock.path, ns=(1_000_000_000, 1_000_000_000))
-        assert stage_lock.read(view=workspace.DISK, foresee=None) is None
+        assert stage_lock.read(foresee=None) is None
 
     messages = [record.getMessage() for record in caplog.records]
     assert len(messages) == 2, messages
@@ -2039,9 +2039,9 @@ def test_a_lock_read_without_warn_names_nothing(
     stage_lock.path.write_text(first)
 
     with caplog.at_level(logging.WARNING, logger="pivot.storage.lock"):
-        assert stage_lock.read(warn=False, view=workspace.DISK, foresee=None) is None
+        assert stage_lock.read(warn=False, foresee=None) is None
         silent = list(caplog.records)
-        assert stage_lock.read(view=workspace.DISK, foresee=None) is None
+        assert stage_lock.read(foresee=None) is None
 
     assert silent == [], silent
     (record,) = caplog.records
@@ -2057,7 +2057,7 @@ def test_stage_lock_stack_allowed_yaml_reads_nested_params(
     stage_lock = lock.StageLock("p/s", tmp_path)
     stage_lock.path.parent.mkdir(parents=True)
     stage_lock.path.write_text(recursion_gc_cases._helper_storage_lock_yaml(depth))
-    data = stage_lock.read(view=workspace.DISK, foresee=None)
+    data = stage_lock.read(foresee=None)
     assert data is not None and data["params"] == params, f"Depth {depth} lock must read"
     info = stage_lock.path.stat()
     identity = (info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns)
@@ -2070,7 +2070,7 @@ def test_stage_lock_stack_allowed_yaml_reads_nested_params(
 def test_record_instance_of_stack_allowed_params_records_membership(tmp_path: Path) -> None:
     stage_lock = lock.StageLock("p/s@a", tmp_path)
     stage_lock.write(_instance_lock_data())
-    data = stage_lock.read(view=workspace.DISK, foresee=None)
+    data = stage_lock.read(foresee=None)
     assert data is not None
     depth = (sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 40) // 3
     nested: object = 0
@@ -2078,7 +2078,7 @@ def test_record_instance_of_stack_allowed_params_records_membership(tmp_path: Pa
         nested = [nested]
     data["params"] = {"x": nested}
     stage_lock.record_instance_of(data, "p/s")
-    restored = stage_lock.read(view=workspace.DISK, foresee=None)
+    restored = stage_lock.read(foresee=None)
     assert restored is not None and "instance_of" in restored and restored["instance_of"] == "p/s"
     assert restored["params"] == {"x": nested}
 

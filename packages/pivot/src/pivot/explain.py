@@ -34,10 +34,9 @@ def read_locks(
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path | None,
     *,
-    view: state_dir_mod.View,
     failed: dict[str, Exception] | None = None,
 ) -> dict[str, LockData | None]:
-    """Read each named stage's lock once, through ``view``; None for a stage that has not run.
+    """Read each named stage's lock once, from the disk; None for a stage that has not run.
     ``cache_dir`` receives the listings a lock an older pivot wrote holds (``StageLock.read``).
 
     With ``failed``, a stage whose lock cannot be read is put there with the error, and read as
@@ -49,10 +48,10 @@ def read_locks(
             stage_name, stages_dir(all_stages[stage_name], default_state_dir)
         )
         if failed is None:
-            locks[stage_name] = stage_lock.read(cache_dir=cache_dir, view=view, foresee=None)
+            locks[stage_name] = stage_lock.read(cache_dir=cache_dir, foresee=None)
             continue
         try:
-            locks[stage_name] = stage_lock.read(cache_dir=cache_dir, view=view, foresee=None)
+            locks[stage_name] = stage_lock.read(cache_dir=cache_dir, foresee=None)
         except Exception as error:  # noqa: BLE001 - the run fails the stage for any error
             failed[stage_name] = error
             locks[stage_name] = None
@@ -231,21 +230,23 @@ def _find_tracked_ancestor(dep: Path, tracked_trie: pygtrie.Trie[str]) -> Path |
     return None
 
 
-def find_tracked_hash(
+def find_tracked_hash(  # noqa: PLR0913 - the listing's places beside the tracked paths
     dep: Path,
     tracked_files: Mapping[str, track.PvtData],
     tracked_trie: pygtrie.Trie[str],
     cache_dir: pathlib.Path | None,
     *,
     published: cache.Published,
+    view: state_dir_mod.View,
+    restored: RestoredTracked | None,
 ) -> HashInfo | None:
     """Find hash for dep from tracked files data.
 
     Returns HashInfo if dep is tracked (exact match, or a file or directory inside a tracked
-    directory, found in its listing as the run reads it once its downloads ran:
-    ``track.tracked_members`` with ``published``), None otherwise. ``tracked_trie`` keys each
-    path of ``tracked_files`` by its ``Path.parts``. A missing dependency's explanation takes its
-    hash from here (``dependency_hashes``).
+    directory, found in its listing: ``_tracked_listing``, with ``published``, ``view`` and
+    ``restored``), None otherwise. ``tracked_trie`` keys each path of ``tracked_files`` by its
+    ``Path.parts``. A missing dependency's explanation takes its hash from here
+    (``dependency_hashes``).
     """
     tracked_path = _find_tracked_ancestor(dep, tracked_trie)
     if not tracked_path:
@@ -261,17 +262,65 @@ def find_tracked_hash(
     if "nfiles" not in pvt_data:
         return None  # Single file .pvt can't contain nested paths
     try:
-        members = track.tracked_members(tracked_path, pvt_data, cache_dir, published=published)
+        members = _tracked_listing(
+            tracked_path, pvt_data, cache_dir, published=published, view=view, restored=restored
+        )
     except exceptions.ListingMissingError:
         return None
-    relpath = dep.relative_to(tracked_path).as_posix()
+    return _listed_hash(members, dep.relative_to(tracked_path).as_posix())
+
+
+def restored_hash(dep: Path, restored: RestoredTracked) -> HashInfo | None:
+    """The hash ``dep`` has once the restore writes the path of ``restored`` that is it, else
+    the outermost one that holds it, by either form of that path (``RestoredTracked.at``): the
+    path's ``.pvt`` hash, or that of ``dep``'s entry in the listing its restore read
+    (``RestoredTracked.listings``). None where no such path is or holds ``dep``, and where that
+    listing holds no entry for it."""
+    key = dep.parts
+    if key not in restored.at:
+        step = restored.at.shortest_prefix(key)
+        if step is None or not step.is_set:
+            return None
+        key = step.key
+    path = restored.at[key]
+    pvt_data = restored.files[path]
+    if key == dep.parts:
+        return track.pvt_to_hash_info(pvt_data)
+    if "nfiles" not in pvt_data:
+        return None
+    return _listed_hash(restored.listings[path], "/".join(dep.parts[len(key) :]))
+
+
+def _tracked_listing(  # noqa: PLR0913 - the listing's places beside the tracked directory
+    tracked_path: Path,
+    pvt_data: track.PvtData,
+    cache_dir: pathlib.Path | None,
+    *,
+    published: cache.Published,
+    view: state_dir_mod.View,
+    restored: RestoredTracked | None,
+) -> listing.DirListing:
+    """The listing of tracked directory ``tracked_path``, whose ``.pvt`` holds ``pvt_data``, as
+    the run's start reads it at step 4: for one ``restored`` brings back, the listing its restore
+    read there (``RestoredTracked.listings``), which the run reads no more; else its ``.pvt`` and
+    listing read through ``view``, a prediction's view of the workspace as the start finds it
+    once step 4 ran (``decision_inputs.TrackedFiles.start``), never as the run's removals before
+    a stage leave it, and the cache as the run's downloads leave it (``track.tracked_members``,
+    with ``published``). Raises ``ListingMissingError`` or ``CorruptListingError``."""
+    if restored is not None and str(tracked_path) in restored.files:
+        return restored.listings[str(tracked_path)]
+    return track.tracked_members(tracked_path, pvt_data, cache_dir, published=published, view=view)
+
+
+def _listed_hash(members: listing.DirListing, relpath: str) -> HashInfo | None:
+    """The hash of the file or directory at ``relpath`` inside the directory ``members`` lists,
+    as hashing it once restored from that listing gives it; None for one it does not hold."""
     for entry in members["files"]:
         if entry["relpath"] == relpath:
             return types.FileHash(hash=entry["hash"], isexec=entry["isexec"])
-
     directory = _sub_listing(members, relpath)
     if directory is None:
-        return None  # Path not found in the listing
+        return None
     return listing.record_of(directory, listing.encode(directory))
 
 
@@ -293,21 +342,29 @@ def _sub_listing(members: listing.DirListing, relpath: str) -> listing.DirListin
     return listing.DirListing(files=files, empty_dirs=empty_dirs)
 
 
-def tracked_directory_listing(
+def tracked_directory_listing(  # noqa: PLR0913 - the listing's places beside the tracked paths
     dep: Path,
     tracked_files: Mapping[str, track.PvtData],
     tracked_trie: pygtrie.Trie[str],
     cache_dir: pathlib.Path | None,
     published: cache.Published,
+    view: state_dir_mod.View,
+    restored: RestoredTracked | None,
 ) -> listing.DirListing:
     """The listing of directory ``dep``, a tracked directory or one inside it, which
-    ``find_tracked_hash`` gave a directory hash (``track.tracked_members`` with ``published``).
-    Raises ``ListingMissingError`` or ``CorruptListingError`` when the tracked directory's
-    listing cannot be read."""
+    ``find_tracked_hash`` gave a directory hash, from the tracked directory's listing as
+    ``find_tracked_hash`` takes it (``_tracked_listing``, with ``published``, ``view`` and
+    ``restored``). Raises ``ListingMissingError`` or ``CorruptListingError`` when the tracked
+    directory's listing cannot be read."""
     tracked_path = _find_tracked_ancestor(dep, tracked_trie)
     assert tracked_path is not None, "find_tracked_hash found the tracked directory"
-    members = track.tracked_members(
-        tracked_path, tracked_files[str(tracked_path)], cache_dir, published=published
+    members = _tracked_listing(
+        tracked_path,
+        tracked_files[str(tracked_path)],
+        cache_dir,
+        published=published,
+        view=view,
+        restored=restored,
     )
     if dep == tracked_path:
         return members
@@ -323,6 +380,10 @@ class RestoredTracked(NamedTuple):
     files: Mapping[str, track.PvtData]
     """Each such path, with its ``.pvt`` data
     (``executor.tracked_restore.RestorableTracked.files``)."""
+    listings: Mapping[str, listing.DirListing]
+    """Each directory of ``files``, with the listing its restore read at the run's start, before
+    any other write of the run (``executor.tracked_restore.RestorableTracked.listings``): the
+    run reads it no more, so neither does a prediction."""
     written: pygtrie.Trie[str]
     """Each such path that a directory holding it lists once it is restored, keyed by the parts
     of where the restore writes it, its directory resolved, then its name: the hash of a
@@ -344,6 +405,7 @@ class RestoredTracked(NamedTuple):
         leave it."""
         return cls(
             restorable.files,
+            restorable.listings,
             path_forms.parts_trie(
                 (view.resolve(pathlib.Path(path).parent) / pathlib.Path(path).name, path)
                 for path in restorable.files
@@ -364,13 +426,12 @@ def _restored_members(
     store: store_mod.WorkspaceStore,
     members: listing.DirListing,
     restored: RestoredTracked,
-    published: cache.Published,
     view: state_dir_mod.View,
 ) -> listing.DirListing | None:
     """The listing of directory dependency ``ref``, which lists ``members``, once the restore
     writes each path of ``restored`` that the directory holds, the directory resolved through
-    ``view``: a file at its ``.pvt``'s hash, size and executable bit, a directory with its
-    listing's files and empty directories (``track.tracked_members`` with ``published``). None
+    ``view``: a file at its ``.pvt``'s hash, size and executable bit, a directory with the files
+    and empty directories of the listing its restore read (``RestoredTracked.listings``). None
     for a directory that holds none."""
     root = view.resolve(store.checkout(ref)).parts
     if not restored.written.has_subtrie(root):
@@ -393,9 +454,7 @@ def _restored_members(
                 )
             )
             continue
-        tracked = track.tracked_members(
-            pathlib.Path(path), pvt_data, store.cache_dir, published=published
-        )
+        tracked = restored.listings[path]
         files.extend(
             types.DirManifestEntry(
                 relpath=f"{relpath}/{entry['relpath']}",
@@ -442,6 +501,7 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
     tracked_files: dict[str, track.PvtData] | None,
     tracked_trie: pygtrie.Trie[str] | None,
     restored: RestoredTracked | None,
+    tracked_view: state_dir_mod.View,
     view: state_dir_mod.View,
     file_hash_entries: list[FileHashEntry] | None,
     hashed_dirs: dict[str, listing.HashedDirectory] | None,
@@ -452,11 +512,14 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
     dependency it holds, the disk's for every
     other (``stage_files.hash_dependencies``, with ``state_db``), and, for one
     missing on disk, the ``.pvt`` hash of the tracked file of ``tracked_files`` that tracks it,
-    else, with ``allow_missing``, the hash ``recorded`` (the stage's lock, None for none) holds.
+    a tracked directory's listing read through ``tracked_view``, the workspace as the run's start
+    finds it once its step 4 ran (``find_tracked_hash``), else, with ``allow_missing``, the hash
+    ``recorded`` (the stage's lock, None for none) holds.
     With ``restored``, the paths a ``--checkout-missing`` restore brings back, a directory on
     disk that holds one takes the hash it has once they are restored (``_restored_members``);
     ``tracked_files`` then holds them too, so a dependency that is one of them or lies inside one
-    takes its ``.pvt``'s hash, whatever stands in its place on disk (``RestoredTracked.at``).
+    takes its ``.pvt``'s hash, whatever stands in its place on disk (``RestoredTracked.at``), and
+    a restored directory's listing is the one its restore read (``RestoredTracked.listings``).
     ``view`` reads the workspace as the run's writes before the stage leave it (a prediction's;
     the run's is the disk): a dependency whose resolution they remove is missing
     (``View.removed``), and a directory is hashed leaving out, unread, each entry they remove
@@ -519,7 +582,7 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
             if on_disk is None or not types.is_dir_hash(on_disk):
                 continue
             members = rewritten[on_disk["hash"]]["listing"]
-            after = _restored_members(ref, store, members, restored, published, view)
+            after = _restored_members(ref, store, members, restored, view)
             skipped = None if after is None else view.skipped(store.checkout(ref))
             if after is not None and skipped is not None:
                 after = cache.filter_listing(after, skipped)["listing"]
@@ -541,7 +604,13 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
                 dep_path = project.normalize_path(store.checkout(ref))
                 for form in path_forms.forms(view, dep_path):
                     tracked_hash = find_tracked_hash(
-                        form, tracked_files, tracked_trie, store.cache_dir, published=published
+                        form,
+                        tracked_files,
+                        tracked_trie,
+                        store.cache_dir,
+                        published=published,
+                        view=tracked_view,
+                        restored=restored,
                     )
                     if tracked_hash is not None:
                         dep_path = form
@@ -566,6 +635,8 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
                                 tracked_trie,
                                 store.cache_dir,
                                 published,
+                                tracked_view,
+                                restored,
                             ),
                         )
             if tracked_hash is None and allow_missing and recorded is not None:

@@ -66,7 +66,11 @@ def _tracked_blobs(
     return blobs.blob_hashes(
         track.pvt_to_hash_info(pvt_data),
         lambda _record: track.tracked_members(
-            data_path, pvt_data, files_dir, published=cache.Published(files_dir)
+            data_path,
+            pvt_data,
+            files_dir,
+            published=cache.Published(files_dir),
+            view=workspace.DISK,
         ),
         files_dir,
         require_members=require_members,
@@ -91,7 +95,7 @@ def _get_file_hash_from_stages(
             stage_state_dir = registry.get_stage_state_dir(stage_info, state_dir)
             stages_dir = lock.get_stages_dir(stage_state_dir)
             stage_lock = lock.StageLock(stage_name, stages_dir)
-            lock_data = stage_lock.read(cache_dir=files_dir, view=workspace.DISK, foresee=None)
+            lock_data = stage_lock.read(cache_dir=files_dir, foresee=None)
             if lock_data is None:
                 continue
             non_cached_paths = {
@@ -132,7 +136,7 @@ def _get_file_hash_from_stages(
             non_cached_paths = set[str]()
 
         stage_lock = lock.StageLock(stage_name, stages_dir)
-        lock_data = stage_lock.read(cache_dir=files_dir, view=workspace.DISK, foresee=None)
+        lock_data = stage_lock.read(cache_dir=files_dir, foresee=None)
         if lock_data is None:
             continue
 
@@ -219,7 +223,7 @@ def _mapped_source_listing(
         registry.get_stage_state_dir(all_stages[source.producer], state_dir)
     )
     stage_lock = lock.StageLock(source.producer, stages_dir)
-    lock_data = stage_lock.read(cache_dir=files_dir, view=workspace.DISK, foresee=None)
+    lock_data = stage_lock.read(cache_dir=files_dir, foresee=None)
     record = expansion.recorded_directory(source, lock_data)
     if record is None:
         return source_listings[template]
@@ -335,7 +339,7 @@ def get_target_hashes(
             if target_identity.key is None:
                 target_state_dir = registry.get_stage_state_dir(stage_info, state_dir)
                 stage_lock = lock.StageLock(stage_name, lock.get_stages_dir(target_state_dir))
-                lock_data = stage_lock.read(cache_dir=files_dir, view=workspace.DISK, foresee=None)
+                lock_data = stage_lock.read(cache_dir=files_dir, foresee=None)
                 if lock_data is not None:
                     hashes.update(
                         blobs.stage_objects(
@@ -1061,9 +1065,7 @@ def _pull_hashes(
         # written again. A lock a newer pivot wrote reads as missing, with the warning that
         # says so, since its objects are then not fetched.
         stage_lock = lock.StageLock(stage_name, stages_dir)
-        lock_data = stage_lock.read(
-            cache_dir=files_dir, warn_old_format=False, view=workspace.DISK, foresee=None
-        )
+        lock_data = stage_lock.read(cache_dir=files_dir, warn_old_format=False, foresee=None)
         if lock_data is None:
             continue
         locked.append(stage_name)

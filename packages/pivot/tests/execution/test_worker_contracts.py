@@ -504,7 +504,7 @@ def test_stage_sees_its_own_project_root_inside_another_project(
 def _evict_output(project: pathlib.Path, worker_env: pathlib.Path) -> None:
     """Delete the output from the workspace and from the cache."""
     lock_data = lock.StageLock(helpers.WORKER_STAGE, lock.get_stages_dir(project / ".pivot")).read(
-        view=workspace.DISK, foresee=None
+        foresee=None
     )
     assert lock_data is not None
     output_hash = lock_data["output_hashes"][
@@ -761,7 +761,7 @@ def test_a_ran_result_names_the_hash_of_each_output_it_wrote(
         helpers.WORKER_STAGE: FileHash(hash=cache.hash_file(output)[0], isexec=False)
     }
     written = lock.StageLock(helpers.WORKER_STAGE, lock.get_stages_dir(info["state_dir"])).read(
-        view=workspace.DISK, foresee=None
+        foresee=None
     )
     assert (written is None) == no_commit
 

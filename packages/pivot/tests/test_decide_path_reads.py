@@ -7,18 +7,24 @@ that makes it is on the outside list of writes (``WRITES_OUTSIDE``) with the one
 (``WRITE_REASONS``) that fits it.
 
 A read is a call of one of ``NAMES``, a method of a path, a directory entry or a module, or the
-builtin ``open``: ``realpath``, ``resolve``, ``walk``, ``scandir``, ``stat``, ``lstat``,
-``statvfs``, ``exists``, ``is_file``, ``is_dir``, ``lexists``, ``open``, ``read_bytes``,
-``read_text``, ``readlink``, ``iterdir``, ``glob``, ``rglob``, ``listdir``, ``access``,
-``isdir``, ``isfile``, ``islink``, ``is_symlink``, ``samefile``, ``effective_access``
-(``state_dir.effective_access``, the one access read), and ``forms``, ``forms_trie`` and
-``resolved``, which take a path's resolved form (``path_forms.forms``). A plain name that the
-function around it, or a function around that one, takes as a parameter is the callable passed
-there, not a read (``resolved`` in ``expansion.source_keys``). A read goes through the view when
-it is a call on a view (``view.lstat(path)``), or a call of a helper that takes the view as its
-first argument (``state_dir.is_dir(view, path)``, ``path_forms.forms(view, path)``) or as a
-keyword argument (``listing.read_bytes(path, record, cache_dir, view=view)``). An expression is
-a view when it is:
+builtin ``open``: ``realpath``, ``resolve``, ``walk``, ``fwalk``, ``scandir``, ``stat``,
+``lstat``, ``statvfs``, ``getsize``, ``getmtime``, ``exists``, ``is_file``, ``is_dir``,
+``lexists``, ``open``, ``read_bytes``, ``read_text``, ``readlink``, ``iterdir``, ``glob``,
+``iglob``, ``rglob``, ``listdir``, ``access``, ``isdir``, ``isfile``, ``islink``,
+``is_symlink``, ``samefile``, ``effective_access`` (``state_dir.effective_access``, the one
+access read), and ``forms``, ``forms_trie`` and ``resolved``, which take a path's resolved form
+(``path_forms.forms``). A plain name that the function around it, or a function around that
+one, takes as a parameter is the callable passed there, not a read (``resolved`` in
+``expansion.source_keys``). A call that gives ``DISK`` (as its receiver or as any argument) where
+``DISK`` is not the view reads the disk, whatever it calls
+(``listing.read(path, record, cache_dir, view=workspace.DISK)``). And a call of a reader is a
+read: a function ``OUTSIDE`` lists with a reason that holds only where it is called
+(``CALLER_REASONS``), or a function of a module outside ``MODULES`` that reads, or calls a
+reader, without the view, so each new caller answers for the reader's reason. A read goes
+through the view when it is a call on a view (``view.lstat(path)``), or a call that gives the
+view as any argument (``state_dir.is_dir(view, path)``, ``path_forms.forms(view, path)``,
+``listing.read_bytes(path, record, cache_dir, view=view)``). An
+expression is a view when it is:
 
 - a name that the function around it, or a function around that one, binds to a view: a parameter
   or a variable annotated with a view type (``View``, ``Foreseen`` or ``Disk``, under any module
@@ -30,7 +36,13 @@ a view when it is:
   annotated with a view type, or a property whose return annotation is one
   (``cache.ForeseenRestores.workspace``, ``settle.Foresight.workspace``,
   ``ownership.ForcedRestore["view"]``);
-- ``workspace.DISK`` (``DISK`` in its own module), the disk itself.
+- a ``Foreseen`` made in place (``workspace.Foreseen.empty()``, ``Foreseen.with_bits(bits)``):
+  the view of a walk that removes nothing before the read;
+- ``workspace.DISK``, the disk itself, only in ``storage/workspace.py``.
+
+A read in the run's branch of a write switch (below), or in a function ``WRITES_OUTSIDE`` names
+the run's alone (``RUN_ONLY``), is the run's, which reads the disk itself: the guard holds none
+there.
 
 Each read and each write is keyed by its module and the qualified name of the function around it
 (``StageLock._load``, ``outer.<locals>.inner``; ``<module>`` outside every function); a lambda or
@@ -82,7 +94,7 @@ import pytest
 import pivot
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping
+    from collections.abc import Collection, Iterable, Iterator, Mapping
 
 _SOURCE = pathlib.Path(pivot.__file__).parent
 
@@ -110,6 +122,12 @@ MODULES = (
     "storage/path_forms.py",
     "storage/workspace.py",
     "registry.py",
+    "code_files.py",
+    "engine/graph.py",
+    "project.py",
+    "read_warnings.py",
+    "storage/mounts.py",
+    "config_files.py",
 )
 """Each module, by its path in the ``pivot`` package, whose workspace reads decide a stage in a
 prediction."""
@@ -121,7 +139,11 @@ NAMES = frozenset(
         "exists",
         "forms",
         "forms_trie",
+        "fwalk",
+        "getmtime",
+        "getsize",
         "glob",
+        "iglob",
         "is_dir",
         "is_file",
         "is_symlink",
@@ -216,8 +238,12 @@ NAMED_READ = (
     + "guard holds each call of it, through the view or outside it, where the call is made."
 )
 KERNEL = (
-    "It reads a setting of the kernel (``/proc/sys/fs/protected_hardlinks``), never a workspace "
-    + "path: no write of the run changes it."
+    "It reads what the kernel says of the system, never a workspace path's presence or bytes: a "
+    + "setting under ``/proc/sys`` (``fs/protected_hardlinks``), the mount table "
+    + "(``/proc/self/mountinfo``), and the mount that holds a path its caller gives "
+    + "(``storage.mounts``): a cache object, a control path, a path the view resolved, one the "
+    + "start's discovery reached, or a file the hash cache asks of, where the answer only decides "
+    + "whether a file's identity is trusted, which changes no hash."
 )
 SAME_FILE = (
     "It reads only whether another path still names the file a caller hashes (its device, inode "
@@ -227,9 +253,27 @@ SAME_FILE = (
 )
 PVT_SIDECAR = (
     "It reads a ``.pvt`` sidecar, or the stale listing file beside it, only where the disk holds "
-    + "it as the start finds it, in the discovery of the tracked files (``START``), or after a "
-    + "read through the view in each caller found the sidecar standing "
-    + "(``ownership.read_sidecar``)."
+    + "it as the start's step 4 finds it: in the discovery of the tracked files (``START``), "
+    + "through the view a caller gives ``track.tracked_members`` after it found the sidecar "
+    + "standing there (``View.removed``: the start's own view after step 4, "
+    + "``start.Start.tracked_view``, the plan's restores' view, ``tracked_restore._source``, or "
+    + "an empty ``Foreseen`` where the walk plans no restore), or after a read through the view "
+    + "in each caller found the sidecar standing (``ownership.read_sidecar``)."
+)
+NOTICE = (
+    "It reads only the change time of a file it warns about (``read_warnings.mtime_ns``), to give "
+    + "that warning once while the file is unchanged: it decides no stage."
+)
+FINGERPRINT_TIME = (
+    "fingerprint time: the decision takes each module's bytes from the record made at load; the "
+    + "reads verify that record and locate the module, and a file the start removes after load "
+    + "changes no decision (traced one-shot)"
+)
+SPELLED_OUTSIDE = (
+    "It reads only the project root's resolution, and the resolution of each ancestor of a path "
+    + "that lies outside the project by its spelling, to place such a path where it lands (a path "
+    + "typed under a link to the project root): a path under the root by its spelling, as each "
+    + "path the walk makes is (``project.normalize_path``), is placed with no read."
 )
 
 REASONS: tuple[str, ...] = (
@@ -247,10 +291,21 @@ REASONS: tuple[str, ...] = (
     KERNEL,
     SAME_FILE,
     PVT_SIDECAR,
+    NOTICE,
+    SPELLED_OUTSIDE,
+    FINGERPRINT_TIME,
 )
 """Each reason a function may make reads outside the view for. A reason answers for the reads
 a prediction makes in the function: those of a workspace path, or, where it reads none, the
 paths it reads."""
+
+CALLER_REASONS = frozenset(
+    {NOT_PREDICTED, START, TRACKED_RESTORE, PAST_VIEW, RECORD_END, PVT_SIDECAR}
+)
+"""The reasons whose claim holds only where the function is called: no prediction calls it, it
+runs at the start or the record's end, or a read through the view in its caller came first. A
+call of a function listed with one, or of a function of a module outside ``MODULES`` that reads,
+that passes it no view, is a read outside the view in the caller too (``_helper_readers``)."""
 
 OUTSIDE: dict[str, dict[str, str]] = {
     "storage/stage_files.py": {
@@ -259,11 +314,16 @@ OUTSIDE: dict[str, dict[str, str]] = {
     },
     "storage/store.py": {
         "WorkspaceStore.__init__": CONTROL_PATHS,
-        "WorkspaceStore.exists": START,
+        "WorkspaceStore._restore_target": PAST_VIEW,
+        "WorkspaceStore._write_target": NOT_PREDICTED,
+        "WorkspaceStore.exists": NOT_PREDICTED,
+        "WorkspaceStore.restore_problem": PAST_VIEW,
         "WorkspaceStore.hash_artifact": PAST_VIEW,
-        "WorkspaceStore.prepare_commit": NOT_PREDICTED,
+        "WorkspaceStore.refuse_output_replacement_at_write": NOT_PREDICTED,
+        "WorkspaceStore.refuse_output_replacements": NOT_PREDICTED,
     },
     "storage/ownership.py": {
+        "_cached_listing": CACHE_OBJECTS,
         "_current_hash": PAST_VIEW,
         "_find_in_tree": PAST_VIEW,
         "_find_sidecars": PAST_VIEW,
@@ -273,19 +333,24 @@ OUTSIDE: dict[str, dict[str, str]] = {
         "_same_location": NOT_PREDICTED,
         "control_path_refusal": TRACKED_RESTORE,
         "find_declared_overlap": NOT_PREDICTED,
+        "is_stage_member": START,
+        "members_reader.<locals>.members_of": START,
+        "paths_overlap": NOT_PREDICTED,
         "read_sidecar": PAST_VIEW,
+        "read_stage_claims": START,
     },
     "storage/cache.py": {
         "Published._download_publishes": CACHE_OBJECTS,
         "Published.holds": CACHE_OBJECTS,
         "_cache_object_isexec": NOT_PREDICTED,
-        "_checkout_from_cache": NOT_PREDICTED,
         "_checkout_problem": CACHE_OBJECTS,
-        "_checkout_with_fallback": NOT_PREDICTED,
+        "_cleanup_problem": PAST_VIEW,
         "_directory_restore_mismatch": NOT_PREDICTED,
         "_empty_dir_path": NOT_PREDICTED,
+        "_ensure_tree_complete": CACHE_TREES,
         "_fresh_restore_orphans": PAST_VIEW,
         "_fstat_staged": NOT_PREDICTED,
+        "_get_lock_path": NOT_PREDICTED,
         "_get_symlink_cache_hash": NOT_PREDICTED,
         "_hardlink_problem": CACHE_OBJECTS,
         "_hash_contents": PAST_VIEW,
@@ -294,82 +359,73 @@ OUTSIDE: dict[str, dict[str, str]] = {
         "_is_same_file": CACHE_OBJECTS,
         "_links_to_object": NOT_PREDICTED,
         "_listed_tree_path": CACHE_TREES,
-        "_make_writable": NOT_PREDICTED,
         "_object_realpath": CACHE_OBJECTS,
-        "_open_cache_lock": NOT_PREDICTED,
         "_opens_object": CACHE_OBJECTS,
-        "_place_from_object": NOT_PREDICTED,
         "_protected_hardlinks": KERNEL,
-        "_publish_tree": NOT_PREDICTED,
-        "_put_back_checked": NOT_PREDICTED,
         "_read_tree_marker": CACHE_TREES,
         "_refuse_unstored_special_files": NOT_PREDICTED,
-        "_remove_checked": NOT_PREDICTED,
-        "_repair_tree_dir_files": NOT_PREDICTED,
-        "_repair_tree_dir_isexec": NOT_PREDICTED,
-        "_repair_tree_dir_layout": NOT_PREDICTED,
         "_resolve_link": PAST_VIEW,
-        "_restore_directory_from_cache": NOT_PREDICTED,
-        "_save_directory_to_cache": NOT_PREDICTED,
+        "_restore_target_token": NOT_PREDICTED,
         "_scan_entries.<locals>._walk": CACHE_TREES,
+        "_stale_cleanup_foreseen": PAST_VIEW,
         "_stale_restore_temps": PAST_VIEW,
-        "_store_directory": NOT_PREDICTED,
-        "_sweep_cache_temps": NOT_PREDICTED,
+        "_staging_in_problem": PAST_VIEW,
         "_sweep_lock_free": PAST_VIEW,
         "_sweep_writable": PAST_VIEW,
+        "_tree_file_holds": CACHE_TREES,
         "_tree_file_stats": CACHE_TREES,
         "_tree_matches": CACHE_TREES,
         "_tree_object_mode": NOT_PREDICTED,
         "allow_links_from": NOT_PREDICTED,
-        "atomic_write_file": NOT_PREDICTED,
-        "copy_to_cache": NOT_PREDICTED,
+        "cached_listing": CACHE_OBJECTS,
         "hash_directory": PAST_VIEW,
         "hash_file": PAST_VIEW,
+        "hash_file_record": PAST_VIEW,
         "is_artifact_member_content": PAST_VIEW,
         "known_file_hashes": NOT_PREDICTED,
         "link_refusal": CACHE_OBJECTS,
         "links_refused": CACHE_OBJECTS,
-        "publish_cache_object": NOT_PREDICTED,
-        "publish_hashed_output": NOT_PREDICTED,
         "resolve_cache_root": CONTROL_PATHS,
-        "restore_lock": NOT_PREDICTED,
-        "restore_missing_in_directory": NOT_PREDICTED,
         "restore_preflight_problem": CACHE_OBJECTS,
-        "save_to_cache": NOT_PREDICTED,
-        "unprotect": NOT_PREDICTED,
+        "restore_problem": PAST_VIEW,
+        "restore_staging_path": NOT_PREDICTED,
         "unregistered_roots": CONTROL_PATHS,
         "validate_restore_members": NOT_PREDICTED,
         "walk_artifact_members": PAST_VIEW,
     },
     "storage/lock.py": {
+        "RecordedDirectory.read_listing": START,
         "StageLock._load": PAST_VIEW,
         "_LockFile.committed": PAST_VIEW,
+        "_LockFile.output_hashes_and_bits": PAST_VIEW,
+        "_LockFile.valid_document": PAST_VIEW,
         "_current_held": CONTROL_PATHS,
+        "_directory_records": START,
         "_find_stale_locks": RECORD_END,
+        "_hashed_directory": NOT_PREDICTED,
         "_held_database": CONTROL_PATHS,
         "_listed_file": PAST_VIEW,
         "_order_with": CONTROL_PATHS,
         "_ordering_databases": CONTROL_PATHS,
-        "_write_restart_proof": NOT_PREDICTED,
         "find_orphaned_locks": PAST_VIEW,
         "instance_files": PAST_VIEW,
+        "recorded_directories": START,
         "stage_lock_files": PAST_VIEW,
         "stages_rel_path": NOT_PREDICTED,
     },
     "storage/artifact_lock.py": {
-        "LocalFlockLockService.acquire_many": NOT_PREDICTED,
         "flock_refused": FLOCK_SUPPORT,
     },
     "storage/removal.py": {
         "_Removal.make_writable": PAST_VIEW,
-        "_make_writable_and_retry": NOT_PREDICTED,
         "_retried_problem": PAST_VIEW,
         "_rmtree_problem": PAST_VIEW,
         "_unlink_problem": PAST_VIEW,
         "chmod_makes_writable": PAST_VIEW,
-        "clear_path": NOT_PREDICTED,
+        "clear_problem": PAST_VIEW,
         "is_real_dir": PAST_VIEW,
-        "make_parent_writable": NOT_PREDICTED,
+        "plain_unlink_problem": PAST_VIEW,
+        "rename_problem": PAST_VIEW,
     },
     "storage/listing.py": {
         "_holds": CACHE_OBJECTS,
@@ -377,7 +433,6 @@ OUTSIDE: dict[str, dict[str, str]] = {
         "_read_located": PAST_VIEW,
         "_unreadable_reason": PAST_VIEW,
         "read_bytes_if_matching": PAST_VIEW,
-        "write": NOT_PREDICTED,
     },
     "storage/state.py": {
         "StateDB._check_capacity_warning": CONTROL_PATHS,
@@ -403,13 +458,21 @@ OUTSIDE: dict[str, dict[str, str]] = {
         "on_read_only": PAST_VIEW,
         "report_legacy_state_dir": CONTROL_PATHS,
         "resolve_state_dir_value": CONTROL_PATHS,
+        "validate_state_dir_target": NOT_PREDICTED,
         "writable": VIEW,
     },
     "remote/run_cache.py": {
+        "_members": CACHE_OBJECTS,
         "_unreadable_lock": NOT_PREDICTED,
     },
+    "status.py": {
+        "_row_listings": CACHE_OBJECTS,
+        "_walk": CONTROL_PATHS,
+        "get_import_status": START,
+        "get_remote_status": CACHE_OBJECTS,
+        "get_tracked_files_status": START,
+    },
     "storage/track.py": {
-        "_create_memo": NOT_PREDICTED,
         "_followed_mode": START,
         "_list_directory": START,
         "_load_pvt": PVT_SIDECAR,
@@ -417,12 +480,18 @@ OUTSIDE: dict[str, dict[str, str]] = {
         "_open_memo": CONTROL_PATHS,
         "_parsed_pvt": PVT_SIDECAR,
         "_read_pvt_files": START,
-        "_unlink_memo": NOT_PREDICTED,
         "_walk": START,
         "data_path_for": START,
+        "discover_import_pvt_files": START,
+        "discover_pvt_files": START,
+        "hash_tracked": START,
         "occupant": START,
+        "present_kind": START,
+        "read_pvt_bytes": PVT_SIDECAR,
+        "read_pvt_file": PVT_SIDECAR,
         "refuse_unreadable_pvt_files": START,
-        "restore_target": CONTROL_PATHS,
+        "restore_target": START,
+        "tracked_members": PVT_SIDECAR,
     },
     "storage/workspace.py": {
         "Disk.access": VIEW,
@@ -436,6 +505,55 @@ OUTSIDE: dict[str, dict[str, str]] = {
         "Foreseen.stat": VIEW,
         "_reached": VIEW,
         "_resolution": VIEW,
+    },
+    "code_files.py": {
+        "_hashed": PAST_VIEW,
+        "code_file_errors": START,
+        "code_files": NOT_PREDICTED,
+        "file_entries": FINGERPRINT_TIME,
+    },
+    "decision_inputs.py": {
+        "<module>": NOT_PREDICTED,
+        "used_modules": FINGERPRINT_TIME,
+    },
+    "executor/tracked_restore.py": {
+        "_occupied": START,
+        "check_tracked": START,
+        "foresee_restore": START,
+    },
+    "expansion.py": {
+        "expand_current": NOT_PREDICTED,
+    },
+    "orphans.py": {
+        "current_keys": NOT_PREDICTED,
+    },
+    "registry.py": {
+        "StageRegistry.ensure_fingerprint": FINGERPRINT_TIME,
+        "_compute_stage_fingerprint": FINGERPRINT_TIME,
+        "compute_fingerprint": FINGERPRINT_TIME,
+        "fingerprint_through": FINGERPRINT_TIME,
+    },
+    "project.py": {
+        "bound_root": CONTROL_PATHS,
+        "contains_symlink_in_path": NOT_PREDICTED,
+        "find_project_root": CONTROL_PATHS,
+        "real_location_outside": START,
+        "relative_within": SPELLED_OUTSIDE,
+        "resolve_path": START,
+        "resolve_path_for_comparison": START,
+    },
+    "read_warnings.py": {
+        "mtime_ns": NOTICE,
+    },
+    "storage/mounts.py": {
+        "_read_mountinfo": KERNEL,
+        "_watch_mount_table": KERNEL,
+        "device_allowed": KERNEL,
+        "mount_point": KERNEL,
+        "read_mount_table": KERNEL,
+    },
+    "config_files.py": {
+        "_opened": CONTROL_PATHS,
     },
 }
 """Each function, by module and qualified name, whose reads stay outside the view, with its
@@ -677,8 +795,9 @@ WRITES_OUTSIDE: dict[str, dict[str, str]] = {
         "StateDB.write_run": RUN_ONLY,
         "_acquire_shared_env": CONTROL_WRITES,
         "_open_env": CONTROL_WRITES,
+        "database_refusal": FLOCK_PROBE,
         "open_state_database": FLOCK_PROBE,
-        "write_lock_refusal": FLOCK_PROBE,
+        "write_lock_refused": FLOCK_PROBE,
     },
     "state_dir.py": {
         "create_gitignore_if_absent": CONTROL_WRITES,
@@ -724,12 +843,14 @@ its reason."""
 
 
 class _Call(NamedTuple):
-    """One read or write: its line, the callee as written, and, for a call of a write helper,
-    the helper by module and qualified name."""
+    """One read or write: its line, the callee as written, for a call of a reader or a write
+    helper that function by module and qualified name, and whether the call reads through
+    ``DISK`` where ``DISK`` is not the view."""
 
     line: int
     call: str
     helper: tuple[str, str] | None = None
+    disk: bool = False
 
 
 class _Reads(NamedTuple):
@@ -743,14 +864,40 @@ class _Reads(NamedTuple):
     """Each function the module defines."""
 
 
+class _ReadContext(NamedTuple):
+    """What the reads of the module ``module`` are found by beside its source."""
+
+    module: str
+    imported: Mapping[str, str]
+    """Each module of pivot it imports, by the name it binds the module to."""
+    readers: frozenset[tuple[str, str]] | None
+    """Each reader, by module and qualified name; None for the scan that finds them, where each
+    call of a function the scan can tell is kept (``_helper_scan``)."""
+    views: frozenset[str]
+    """The attribute names declared as a view."""
+    disk: frozenset[str] | None
+    """None where ``DISK`` is the view in every function (``storage/workspace.py``); else the
+    functions, by qualified name, of the run alone (``RUN_ONLY``), whose reads are the run's."""
+    switches: Mapping[str, bool]
+    """The attribute names declared as a write switch, as ``_WriteContext.switches`` gives
+    them."""
+
+
 class _Scope(NamedTuple):
     """Where a node of the scan is: the qualified name around it, whether that is a function's,
-    the names bound to a view there, and the names a function around it takes as a parameter."""
+    the class whose methods ``self`` and ``cls`` reach, the names bound to a view there, the names
+    a function around it takes as a parameter, whether ``DISK`` is the view there, the names bound
+    there to a write switch (as ``_WriteScope.switches``), and whether the run alone reads there:
+    in the run's branch of a write switch, or in a function of the run alone."""
 
     qualname: str
     in_function: bool
+    owner: str | None
     views: frozenset[str]
     parameters: frozenset[str]
+    disk: bool
+    switches: Mapping[str, bool]
+    run: bool
 
 
 class _Switch(NamedTuple):
@@ -832,16 +979,36 @@ def _helper_is_type(annotation: ast.expr | None, types: frozenset[str]) -> bool:
             return False
 
 
-def _helper_is_view(node: ast.expr, names: frozenset[str], attributes: frozenset[str]) -> bool:
-    """Whether ``node`` is a view, where ``names`` are the names bound to one and ``attributes``
-    the attribute names declared as one: ``DISK`` is the disk itself, by any module prefix."""
+def _helper_is_disk(node: ast.expr) -> bool:
+    """Whether ``node`` is ``DISK``, by any module prefix."""
+    match node:
+        case ast.Name(id="DISK") | ast.Attribute(attr="DISK"):
+            return True
+        case _:
+            return False
+
+
+def _helper_is_view(
+    node: ast.expr, names: frozenset[str], attributes: frozenset[str], disk: bool
+) -> bool:
+    """Whether ``node`` is a view, where ``names`` are the names bound to one, ``attributes`` the
+    attribute names declared as one, and ``disk`` whether ``DISK`` is one there; a ``Foreseen``
+    made there (``workspace.Foreseen.empty()``, ``Foreseen.with_bits(bits)``) is one."""
+    if _helper_is_disk(node):
+        return disk
     match node:
         case ast.Name(id=name):
-            return name in names or name == "DISK"
+            return name in names
         case ast.Attribute(attr=attr):
             return attr in attributes
         case ast.Subscript(slice=ast.Constant(value=str(key))):
             return key in attributes
+        case ast.Call(
+            func=ast.Name(id="Foreseen")
+            | ast.Attribute(attr="Foreseen")
+            | ast.Attribute(value=ast.Name(id="Foreseen") | ast.Attribute(attr="Foreseen"))
+        ):
+            return True
         case ast.IfExp(body=body, orelse=orelse):
             branches = [
                 branch
@@ -849,7 +1016,7 @@ def _helper_is_view(node: ast.expr, names: frozenset[str], attributes: frozenset
                 if not (isinstance(branch, ast.Constant) and branch.value is None)
             ]
             return bool(branches) and all(
-                _helper_is_view(branch, names, attributes) for branch in branches
+                _helper_is_view(branch, names, attributes, disk) for branch in branches
             )
         case _:
             return False
@@ -865,8 +1032,8 @@ def _helper_is_property(decorator: ast.expr) -> bool:
 
 
 def _helper_view_attributes(trees: Iterable[ast.Module]) -> frozenset[str]:
-    """Each attribute name ``trees`` declare as a view, and ``DISK``."""
-    return _helper_typed_attributes(trees, _VIEW_TYPES) | {"DISK"}
+    """Each attribute name ``trees`` declare as a view."""
+    return _helper_typed_attributes(trees, _VIEW_TYPES)
 
 
 def _helper_typed_attributes(trees: Iterable[ast.Module], types: frozenset[str]) -> frozenset[str]:
@@ -937,11 +1104,12 @@ def _helper_bound_views(
     outer: frozenset[str],
     attributes: frozenset[str],
     owner: str | None,
+    disk: bool,
 ) -> frozenset[str]:
     """The names bound to a view inside ``function``, a method of the class ``owner`` where
     given, around which ``outer`` are: its own, the first parameter of a method of a view type
     (``self`` in ``Foreseen``), and those of ``outer`` it does not take as a parameter of another
-    type."""
+    type; ``DISK`` is a view there where ``disk``."""
     parameters = _helper_parameters(function)
     names = {
         parameter.arg
@@ -966,12 +1134,12 @@ def _helper_bound_views(
                     if _helper_is_type(annotation, _VIEW_TYPES):
                         names.add(name)
                 case ast.Assign(targets=targets, value=value):
-                    if _helper_is_view(value, known, attributes):
+                    if _helper_is_view(value, known, attributes, disk):
                         names.update(
                             target.id for target in targets if isinstance(target, ast.Name)
                         )
                 case ast.NamedExpr(target=ast.Name(id=name), value=value):
-                    if _helper_is_view(value, known, attributes):
+                    if _helper_is_view(value, known, attributes, disk):
                         names.add(name)
                 case _:
                     pass
@@ -979,51 +1147,114 @@ def _helper_bound_views(
             return known
 
 
-def _helper_scan(node: ast.AST, scope: _Scope, attributes: frozenset[str], reads: _Reads) -> None:
-    """Add to ``reads`` each read under ``node``, which is in ``scope``."""
+def _helper_scan(node: ast.AST, scope: _Scope, context: _ReadContext, reads: _Reads) -> None:
+    """Add to ``reads`` each read under ``node``, which is in ``scope``: a call of one of
+    ``NAMES``, through the view or not; a call that passes ``DISK`` (as its receiver or as any
+    argument) where ``DISK`` is not the view; and a call of a reader of
+    ``context``, through the view or not."""
     match node:
         case ast.FunctionDef() | ast.AsyncFunctionDef() | ast.ClassDef():
             for outer in _helper_evaluated_outside(node):
-                _helper_scan(outer, scope, attributes, reads)
+                _helper_scan(outer, scope, context, reads)
             qualname = _helper_inner_qualname(scope.qualname, scope.in_function, node.name)
             if isinstance(node, ast.ClassDef):
-                inner = scope._replace(qualname=qualname, in_function=False)
+                inner = scope._replace(
+                    qualname=qualname, in_function=False, owner=qualname, run=False
+                )
             else:
                 reads.functions[qualname] = node
-                inner = _Scope(
-                    qualname,
-                    True,
-                    _helper_bound_views(
-                        node, scope.views, attributes, None if scope.in_function else scope.qualname
+                run = scope.run or (context.disk is not None and qualname in context.disk)
+                inner = scope._replace(
+                    qualname=qualname,
+                    in_function=True,
+                    views=_helper_bound_views(
+                        node,
+                        scope.views,
+                        context.views,
+                        None if scope.in_function else scope.owner,
+                        scope.disk,
                     ),
-                    scope.parameters | {parameter.arg for parameter in _helper_parameters(node)},
+                    parameters=scope.parameters
+                    | {parameter.arg for parameter in _helper_parameters(node)},
+                    switches=_helper_bound_switches(node, scope.switches),
+                    run=run,
                 )
-            for statement in node.body:
-                _helper_scan(statement, inner, attributes, reads)
+            _helper_scan_reads_block(node.body, inner, context, reads)
             return
         case ast.Call(
             func=ast.Name(id=name) | ast.Attribute(attr=name) as func, args=args, keywords=keywords
         ):
-            if name in NAMES and not (isinstance(func, ast.Name) and name in scope.parameters):
-                through_view = (
-                    (
-                        isinstance(func, ast.Attribute)
-                        and _helper_is_view(func.value, scope.views, attributes)
-                    )
-                    or (bool(args) and _helper_is_view(args[0], scope.views, attributes))
-                    or any(
-                        _helper_is_view(keyword.value, scope.views, attributes)
-                        for keyword in keywords
-                    )
+            receiver = func.value if isinstance(func, ast.Attribute) else None
+            given = [
+                *([] if receiver is None else [receiver]),
+                *args,
+                *(keyword.value for keyword in keywords),
+            ]
+            if scope.run:
+                return
+            disk = scope.disk
+            shadowed = receiver is None and name in scope.parameters
+            callee = (
+                None
+                if shadowed
+                else _helper_callee(receiver, name, scope.owner, context.module, context.imported)
+            )
+            call: _Call | None = None
+            if not disk and any(_helper_is_disk(value) for value in given):
+                call = _Call(node.lineno, ast.unparse(func), disk=True)
+            elif name in NAMES and not shadowed:
+                call = _Call(node.lineno, ast.unparse(func))
+            elif callee is not None and (context.readers is None or callee in context.readers):
+                call = _Call(node.lineno, ast.unparse(func), callee)
+            if call is not None:
+                through_view = not call.disk and any(
+                    _helper_is_view(value, scope.views, context.views, disk) for value in given
                 )
                 found = reads.viewed if through_view else reads.raw
-                found.setdefault(scope.qualname or "<module>", []).append(
-                    _Call(node.lineno, ast.unparse(func))
-                )
+                found.setdefault(scope.qualname or "<module>", []).append(call)
+        case ast.IfExp(test=test, body=body, orelse=orelse):
+            branch = _helper_run_branch(test, scope.switches, context.switches)
+            _helper_scan(test, scope, context, reads)
+            _helper_scan(body, scope._replace(run=scope.run or branch is True), context, reads)
+            _helper_scan(orelse, scope._replace(run=scope.run or branch is False), context, reads)
+            return
         case _:
             pass
-    for child in ast.iter_child_nodes(node):
-        _helper_scan(child, scope, attributes, reads)
+    for _, value in ast.iter_fields(node):
+        if isinstance(value, list) and value and all(isinstance(item, ast.stmt) for item in value):
+            _helper_scan_reads_block(cast("list[ast.stmt]", value), scope, context, reads)
+        elif isinstance(value, list):
+            for item in value:
+                if isinstance(item, ast.AST):
+                    _helper_scan(item, scope, context, reads)
+        elif isinstance(value, ast.AST):
+            _helper_scan(value, scope, context, reads)
+
+
+def _helper_scan_reads_block(
+    block: list[ast.stmt], scope: _Scope, context: _ReadContext, reads: _Reads
+) -> None:
+    """Add to ``reads`` each read in the statements of ``block``, which is in ``scope``: the run's
+    branch of a write switch, and the rest of the block after a switch whose other branch than the
+    run's ends in ``return`` or ``raise``, are the run's alone (``_helper_scan_block`` for the
+    writes)."""
+    run = scope.run
+    for statement in block:
+        here = scope._replace(run=run)
+        if not isinstance(statement, ast.If):
+            _helper_scan(statement, here, context, reads)
+            continue
+        branch = _helper_run_branch(statement.test, here.switches, context.switches)
+        _helper_scan(statement.test, here, context, reads)
+        _helper_scan_reads_block(
+            statement.body, here._replace(run=run or branch is True), context, reads
+        )
+        _helper_scan_reads_block(
+            statement.orelse, here._replace(run=run or branch is False), context, reads
+        )
+        other = statement.orelse if branch is True else statement.body
+        if branch is not None and other and isinstance(other[-1], ast.Return | ast.Raise):
+            run = True
 
 
 def _helper_evaluated_outside(
@@ -1054,22 +1285,126 @@ def _helper_trees() -> dict[str, ast.Module]:
     return {module: _helper_parse(module) for module in MODULES}
 
 
-def _helper_module_reads(tree: ast.Module, attributes: frozenset[str]) -> _Reads:
-    """The reads of the module ``tree``, where ``attributes`` are the attribute names declared
-    as a view."""
+def _helper_module_reads(context: _ReadContext, tree: ast.Module) -> _Reads:
+    """The reads of ``tree``, the module of ``context``."""
     reads = _Reads(
         dict[str, list[_Call]](),
         dict[str, list[_Call]](),
         dict[str, ast.FunctionDef | ast.AsyncFunctionDef](),
     )
-    _helper_scan(tree, _Scope("", False, frozenset(), frozenset()), attributes, reads)
+    scope = _Scope(
+        "", False, None, frozenset(), frozenset(), context.disk is None, dict[str, bool](), False
+    )
+    _helper_scan(tree, scope, context, reads)
     return reads
 
 
-def _helper_reads(trees: Mapping[str, ast.Module]) -> dict[str, _Reads]:
-    """Each module's reads, by module."""
-    attributes = _helper_view_attributes(trees.values())
-    return {module: _helper_module_reads(tree, attributes) for module, tree in trees.items()}
+def _helper_disk_functions(module: str) -> frozenset[str] | None:
+    """None for ``storage/workspace.py``, where ``DISK`` is the view in every function; else the
+    functions of ``module`` that ``WRITES_OUTSIDE`` names the run's alone (``RUN_ONLY``)."""
+    if module == "storage/workspace.py":
+        return None
+    return frozenset(
+        function
+        for function, reason in WRITES_OUTSIDE.get(module, {}).items()
+        if reason == RUN_ONLY
+    )
+
+
+def _helper_reaching(
+    calls: Mapping[tuple[str, str], list[_Call]],
+    aliases: Mapping[tuple[str, str], tuple[str, str]],
+    stops: frozenset[tuple[str, str]],
+) -> frozenset[tuple[str, str]]:
+    """Each function of ``calls``, but those of ``stops``, that makes a call it holds of no
+    function (a read or a write itself), or of a function this gives, and each name of
+    ``aliases`` bound to one."""
+    found = {
+        key
+        for key, made in calls.items()
+        if key not in stops and any(call.helper is None for call in made)
+    }
+    while True:
+        known = frozenset(found)
+        found.update(alias for alias, target in aliases.items() if target in known)
+        found.update(
+            key
+            for key, made in calls.items()
+            if key not in stops and any(call.helper in known for call in made)
+        )
+        if len(found) == len(known):
+            return known
+
+
+def _helper_aliases(sources: Mapping[str, ast.Module]) -> dict[tuple[str, str], tuple[str, str]]:
+    """Each name a module of ``sources`` binds at its top to another name of it, with that name,
+    each by module."""
+    return {
+        (module, name): (module, value.id)
+        for module, tree in sources.items()
+        for name, value in _helper_constants(tree).items()
+        if isinstance(value, ast.Name)
+    }
+
+
+def _helper_readers(
+    contexts: Mapping[str, _ReadContext],
+    sources: Mapping[str, ast.Module],
+    outside: Mapping[str, Mapping[str, str]],
+    guarded: Collection[str],
+) -> frozenset[tuple[str, str]]:
+    """The readers of ``sources``, each module scanned with its context of ``contexts``, which
+    gives no readers: in a module of ``guarded``, each function ``outside`` gives a reason that
+    holds only where it is called (``CALLER_REASONS``); in any other module, each function that
+    makes a read outside the view, a call of a reader that passes it no view included; and each
+    name a module binds to one at its top."""
+    calls = {
+        (module, function): made
+        for module, tree in sources.items()
+        for function, made in _helper_module_reads(contexts[module], tree).raw.items()
+    }
+    listed = {
+        (module, function)
+        for module, entries in outside.items()
+        for function, reason in entries.items()
+        if reason in CALLER_REASONS
+    }
+    stops = frozenset(key for key in calls if key[0] in guarded and key not in listed)
+    return _helper_reaching(calls, _helper_aliases(sources), stops)
+
+
+def _helper_switch_attributes(guarded: Iterable[ast.Module]) -> dict[str, bool]:
+    """Each attribute name ``guarded`` declares as a write switch, with whether the run gives it
+    as None (a foresight) or not (the run's writes)."""
+    trees = list(guarded)
+    return {
+        **dict.fromkeys(_helper_typed_attributes(trees, _RUN_TYPES), False),
+        **dict.fromkeys(_helper_typed_attributes(trees, _FORESIGHT_TYPES), True),
+    }
+
+
+def _helper_read_contexts(sources: Mapping[str, ast.Module]) -> dict[str, _ReadContext]:
+    """What the reads of each module of ``MODULES`` are found by, where ``sources`` holds each of
+    them and each module of pivot they import, where the readers are (``_helper_readers`` of
+    ``OUTSIDE``)."""
+    guarded = [sources[module] for module in MODULES]
+    views = _helper_view_attributes(guarded)
+    switches = _helper_switch_attributes(guarded)
+    contexts = {
+        module: _ReadContext(
+            module, _helper_imported(tree), None, views, _helper_disk_functions(module), switches
+        )
+        for module, tree in sources.items()
+    }
+    readers = _helper_readers(contexts, sources, OUTSIDE, MODULES)
+    return {module: contexts[module]._replace(readers=readers) for module in MODULES}
+
+
+def _helper_reads(
+    contexts: Mapping[str, _ReadContext], sources: Mapping[str, ast.Module]
+) -> dict[str, _Reads]:
+    """Each module's reads, by module of ``MODULES``."""
+    return {module: _helper_module_reads(contexts[module], sources[module]) for module in MODULES}
 
 
 def _helper_module_path(parts: list[str]) -> str | None:
@@ -1179,19 +1514,23 @@ def _helper_writes_path(
 
 
 def _helper_callee(
-    receiver: ast.expr | None, name: str, scope: _WriteScope, context: _WriteContext
+    receiver: ast.expr | None,
+    name: str,
+    owner: str | None,
+    module: str,
+    imported: Mapping[str, str],
 ) -> tuple[str, str] | None:
     """The function of pivot, by module and qualified name, that a call of ``name`` on
-    ``receiver`` (None for a plain name) calls, where the scan can tell: a function of this
-    module by its name, a function of a module it imports by that module, or a method of the
-    class around through ``self`` or ``cls``."""
+    ``receiver`` (None for a plain name) in ``module``, which imports ``imported``, calls, where
+    the scan can tell: a function of this module by its name, a function of a module it imports
+    by that module, or a method of the class ``owner`` around through ``self`` or ``cls``."""
     match receiver:
         case None:
-            return (context.module, name)
-        case ast.Name(id=alias) if alias in context.imported:
-            return (context.imported[alias], name)
-        case ast.Name(id="self" | "cls") if scope.owner is not None:
-            return (context.module, f"{scope.owner}.{name}")
+            return (module, name)
+        case ast.Name(id=alias) if alias in imported:
+            return (imported[alias], name)
+        case ast.Name(id="self" | "cls") if owner is not None:
+            return (module, f"{owner}.{name}")
         case _:
             return None
 
@@ -1206,28 +1545,31 @@ def _helper_write(call: ast.Call, scope: _WriteScope, context: _WriteContext) ->
             receiver = value
         case _:
             return None
-    if (receiver is not None and _helper_is_view(receiver, scope.views, context.views)) or (
-        bool(call.args) and _helper_is_view(call.args[0], scope.views, context.views)
+    if (receiver is not None and _helper_is_view(receiver, scope.views, context.views, True)) or (
+        bool(call.args) and _helper_is_view(call.args[0], scope.views, context.views, True)
     ):
         return None
     if _helper_writes_path(call, name, receiver, context.constants):
         return _Call(call.lineno, ast.unparse(call.func))
-    callee = _helper_callee(receiver, name, scope, context)
+    callee = _helper_callee(receiver, name, scope.owner, context.module, context.imported)
     if callee is not None and (context.helpers is None or callee in context.helpers):
         return _Call(call.lineno, ast.unparse(call.func), callee)
     return None
 
 
-def _helper_run_branch(test: ast.expr, scope: _WriteScope, context: _WriteContext) -> bool | None:
-    """Which branch of a test the run takes, where the test is a write switch: True for the body,
-    False for the other; None where ``test`` is not one."""
+def _helper_run_branch(
+    test: ast.expr, names: Mapping[str, bool], attributes: Mapping[str, bool]
+) -> bool | None:
+    """Which branch of a test the run takes, where the test is a write switch (a name of
+    ``names`` or an attribute of ``attributes``, each with whether the run gives it as None):
+    True for the body, False for the other; None where ``test`` is not one."""
     match test:
         case ast.Compare(
             left=ast.Name(id=key) | ast.Attribute(attr=key) as left,
             ops=[ast.Is() | ast.IsNot() as op],
             comparators=[ast.Constant(value=None)],
         ):
-            known = scope.switches if isinstance(left, ast.Name) else context.switches
+            known = names if isinstance(left, ast.Name) else attributes
             if key in known:
                 return known[key] == isinstance(op, ast.Is)
             return None
@@ -1287,6 +1629,7 @@ def _helper_scan_writes(
                         scope.views,
                         context.views,
                         None if scope.in_function else scope.owner,
+                        True,
                     ),
                     switches=_helper_bound_switches(node, scope.switches),
                     run=False,
@@ -1299,7 +1642,7 @@ def _helper_scan_writes(
                 found = writes.foreseen if scope.run else writes.raw
                 found.setdefault(scope.qualname or "<module>", []).append(call)
         case ast.IfExp(test=test, body=body, orelse=orelse):
-            branch = _helper_run_branch(test, scope, context)
+            branch = _helper_run_branch(test, scope.switches, context.switches)
             _helper_scan_writes(test, scope, context, writes)
             _helper_scan_writes(
                 body, scope._replace(run=scope.run or branch is True), context, writes
@@ -1333,7 +1676,7 @@ def _helper_scan_block(
         if not isinstance(statement, ast.If):
             _helper_scan_writes(statement, here, context, writes)
             continue
-        branch = _helper_run_branch(statement.test, here, context)
+        branch = _helper_run_branch(statement.test, here.switches, context.switches)
         _helper_scan_writes(statement.test, here, context, writes)
         _helper_scan_block(
             statement.body, here._replace(run=run or branch is True), context, writes
@@ -1385,21 +1728,7 @@ def _helper_write_helpers(
         for module, tree in sources.items()
         for function, found in _helper_module_writes(contexts[module], tree).raw.items()
     }
-    aliases = {
-        (module, name): (module, value.id)
-        for module, context in contexts.items()
-        for name, value in context.constants.items()
-        if isinstance(value, ast.Name)
-    }
-    helpers = {key for key, found in calls.items() if any(call.helper is None for call in found)}
-    while True:
-        known = frozenset(helpers)
-        helpers.update(alias for alias, target in aliases.items() if target in known)
-        helpers.update(
-            key for key, found in calls.items() if any(call.helper in known for call in found)
-        )
-        if len(helpers) == len(known):
-            return known
+    return _helper_reaching(calls, _helper_aliases(sources), frozenset())
 
 
 def _helper_write_contexts(sources: Mapping[str, ast.Module]) -> dict[str, _WriteContext]:
@@ -1408,10 +1737,7 @@ def _helper_write_contexts(sources: Mapping[str, ast.Module]) -> dict[str, _Writ
     (``_helper_write_helpers``)."""
     guarded = [sources[module] for module in MODULES]
     views = _helper_view_attributes(guarded)
-    switches = {
-        **dict.fromkeys(_helper_typed_attributes(guarded, _RUN_TYPES), False),
-        **dict.fromkeys(_helper_typed_attributes(guarded, _FORESIGHT_TYPES), True),
-    }
+    switches = _helper_switch_attributes(guarded)
     contexts = {
         module: _WriteContext(
             module, _helper_imported(tree), None, views, switches, _helper_constants(tree)
@@ -1538,7 +1864,9 @@ def _helper_added(before: Iterable[_Call], after: Iterable[_Call]) -> list[str]:
 def _helper_with_call(module: str, function: str, call: str) -> ast.Module:
     """``module``, parsed from pivot's source, with ``function`` making the call ``call`` first."""
     tree = _helper_parse(module)
-    functions = _helper_module_reads(tree, frozenset()).functions
+    functions = _helper_module_writes(
+        _WriteContext(module, {}, frozenset(), frozenset(), {}, {}), tree
+    ).functions
     functions[function].body.insert(0, ast.parse(call).body[0])
     return tree
 
@@ -1597,13 +1925,20 @@ def trees() -> dict[str, ast.Module]:
 
 
 @pytest.fixture(scope="module")
-def reads(trees: dict[str, ast.Module]) -> dict[str, _Reads]:
-    return _helper_reads(trees)
+def sources(trees: dict[str, ast.Module]) -> dict[str, ast.Module]:
+    return _helper_sources(trees)
 
 
 @pytest.fixture(scope="module")
-def sources(trees: dict[str, ast.Module]) -> dict[str, ast.Module]:
-    return _helper_sources(trees)
+def read_contexts(sources: dict[str, ast.Module]) -> dict[str, _ReadContext]:
+    return _helper_read_contexts(sources)
+
+
+@pytest.fixture(scope="module")
+def reads(
+    sources: dict[str, ast.Module], read_contexts: dict[str, _ReadContext]
+) -> dict[str, _Reads]:
+    return _helper_reads(read_contexts, sources)
 
 
 @pytest.fixture(scope="module")
@@ -1680,18 +2015,32 @@ def test_every_outside_entry_still_reads_outside_the_view(reads: dict[str, _Read
         pytest.param("path_forms.forms(path)", "path_forms.forms", id="forms"),
         pytest.param("path_forms.forms_trie(paths)", "path_forms.forms_trie", id="forms_trie"),
         pytest.param("path_forms.resolved(path)", "path_forms.resolved", id="resolved"),
+        pytest.param("glob.iglob(pattern)", "glob.iglob", id="iglob"),
+        pytest.param("os.path.getsize(path)", "os.path.getsize", id="getsize"),
+        pytest.param("os.path.getmtime(path)", "os.path.getmtime", id="getmtime"),
+        pytest.param("os.fwalk(path)", "os.fwalk", id="fwalk"),
+        pytest.param(
+            "path_forms.forms(workspace.DISK, path)", "path_forms.forms", id="a-read-of-the-disk"
+        ),
+        pytest.param(
+            "listing.read(None, record, cache_dir, view=workspace.DISK)",
+            "listing.read",
+            id="the-disk-given-as-the-view",
+        ),
     ],
 )
 def test_a_read_outside_the_view_added_to_a_decide_path_function_fails_the_guard(
-    trees: dict[str, ast.Module], reads: dict[str, _Reads], read: str, call: str
+    reads: dict[str, _Reads], read_contexts: dict[str, _ReadContext], read: str, call: str
 ) -> None:
     """A read outside the view added to a function that reads through the view and is not
-    outside: the guard names that function, with that read alone."""
+    outside, ``DISK`` given as the view included: the guard names that function, with that read
+    alone."""
     module, function = _helper_viewing_function(reads)
-    attributes = _helper_view_attributes(trees.values())
     changed = {
         **reads,
-        module: _helper_module_reads(_helper_with_call(module, function, read), attributes),
+        module: _helper_module_reads(
+            read_contexts[module], _helper_with_call(module, function, read)
+        ),
     }
 
     before = _helper_unlisted(reads, OUTSIDE)
@@ -1703,65 +2052,199 @@ def test_a_read_outside_the_view_added_to_a_decide_path_function_fails_the_guard
     )
 
 
+def test_a_call_of_a_listed_reader_added_to_a_decide_path_function_fails_the_guard(
+    reads: dict[str, _Reads], read_contexts: dict[str, _ReadContext]
+) -> None:
+    """A call, with no view, of a function of the same module that ``OUTSIDE`` lists with a
+    reason that holds only where it is called (``CALLER_REASONS``), added to a function that
+    reads through the view and is not outside: the guard names that function, with that call
+    alone, so the new caller answers for that reason."""
+    module, function = _helper_viewing_function(reads)
+    reader = next(
+        listed
+        for listed, reason in sorted(OUTSIDE[module].items())
+        if reason in CALLER_REASONS and "." not in listed
+    )
+    changed = {
+        **reads,
+        module: _helper_module_reads(
+            read_contexts[module], _helper_with_call(module, function, f"{reader}(path)")
+        ),
+    }
+
+    before = _helper_unlisted(reads, OUTSIDE)
+    after = _helper_unlisted(changed, OUTSIDE)
+
+    added = {key: [found.call for found in after[key]] for key in after.keys() - before.keys()}
+    assert added == {(module, function): [reader]}, (
+        f"a call of {reader} added to {module}: {function} fails the guard there alone"
+    )
+
+
 @pytest.mark.parametrize(
-    ("source", "outside"),
+    ("source", "disk", "outside"),
     [
         pytest.param(
             "def f(view: workspace.Foreseen, path):\n    return path_forms.forms(view, path)\n",
+            frozenset[str](),
             {},
             id="the-view-first",
         ),
         pytest.param(
             "def f(path):\n    return path_forms.forms(path)\n",
+            frozenset[str](),
             {"f": ["path_forms.forms"]},
             id="no-view",
         ),
         pytest.param(
             "def f(view: state_dir.View, path):\n    return listing.read_bytes(path, view=view)\n",
+            frozenset[str](),
             {},
             id="the-view-by-keyword",
         ),
         pytest.param(
             "def f(path, other):\n    return listing.read_bytes(path, view=other)\n",
+            frozenset[str](),
             {"f": ["listing.read_bytes"]},
             id="another-value-by-keyword",
         ),
         pytest.param(
             "class Foreseen:\n    def skipped(self, directory):\n        return self.resolve(directory)\n",
+            frozenset[str](),
             {},
             id="self-of-a-view-type",
         ),
         pytest.param(
             "class Store:\n    def skipped(self, directory):\n        return self.resolve(directory)\n",
+            frozenset[str](),
             {"Store.skipped": ["self.resolve"]},
             id="self-of-another-type",
         ),
         pytest.param(
-            "def f(path):\n    return DISK.resolve(path)\n", {}, id="the-disk-in-its-own-module"
+            "def f(path):\n    return DISK.resolve(path)\n",
+            None,
+            {},
+            id="the-disk-in-the-views-module",
+        ),
+        pytest.param(
+            "def f(path):\n    return listing.read(path, view=workspace.DISK)\n",
+            frozenset({"f"}),
+            {},
+            id="the-disk-in-a-function-of-the-run-alone",
+        ),
+        pytest.param(
+            "def f(path):\n    return listing.read(path, view=workspace.DISK)\n",
+            frozenset[str](),
+            {"f": ["listing.read"]},
+            id="the-disk-given-as-the-view-elsewhere",
+        ),
+        pytest.param(
+            "def f(path):\n    return path_forms.forms(workspace.DISK, path)\n",
+            frozenset[str](),
+            {"f": ["path_forms.forms"]},
+            id="a-read-of-the-disk-elsewhere",
+        ),
+        pytest.param(
+            "def f(path):\n    view = workspace.DISK\n    return view.lstat(path)\n",
+            frozenset[str](),
+            {"f": ["view.lstat"]},
+            id="a-name-bound-to-the-disk-elsewhere",
+        ),
+        pytest.param(
+            "def f(path):\n    return listing.read(path, view=workspace.Foreseen.empty())\n",
+            frozenset[str](),
+            {},
+            id="a-foreseen-made-in-place",
+        ),
+        pytest.param(
+            "def f(path, view: Foreseen, foresee: ForeseenStores | None):\n"
+            + "    if foresee is None:\n"
+            + "        return listing.read(path, view=workspace.DISK)\n"
+            + "    return listing.read(path, view=view)\n",
+            frozenset[str](),
+            {},
+            id="the-disk-in-the-runs-branch-of-a-write-switch",
+        ),
+        pytest.param(
+            "def f(path, foresee: ForeseenStores | None):\n"
+            + "    if foresee is not None:\n"
+            + "        return listing.read(path, view=workspace.DISK)\n"
+            + "    return None\n",
+            frozenset[str](),
+            {"f": ["listing.read"]},
+            id="the-disk-in-a-predictions-branch",
+        ),
+        pytest.param(
+            "def f(path, foresee: ForeseenStores | None):\n"
+            + "    if foresee is not None:\n"
+            + "        return None\n"
+            + "    return listing.read(path, view=workspace.DISK)\n",
+            frozenset[str](),
+            {},
+            id="the-disk-after-a-switch-whose-other-branch-returns",
         ),
         pytest.param(
             "def f(resolved, path):\n    return resolved(path)\n",
+            frozenset[str](),
             {},
             id="a-parameter-named-as-a-read",
         ),
         pytest.param(
             "def f(resolved):\n    del resolved\n\n\ndef g(path):\n    return resolved(path)\n",
+            frozenset[str](),
             {"g": ["resolved"]},
             id="that-name-in-a-function-without-the-parameter",
         ),
     ],
 )
 def test_a_read_goes_through_the_view_only_where_the_guard_finds_a_view(
-    source: str, outside: dict[str, list[str]]
+    source: str, disk: frozenset[str] | None, outside: dict[str, list[str]]
 ) -> None:
     """A read is through the view where the view is the receiver, the first argument or a keyword
-    argument, ``self`` in a method of a view type, or ``DISK``; and a plain name a function takes
-    as a parameter is the callable passed, not a read. Each other such call is outside it."""
-    found = _helper_module_reads(ast.parse(source), frozenset({"DISK"}))
+    argument, or ``self`` in a method of a view type; ``DISK`` is the view only in the view's
+    own module (``disk`` None), in a function of the run alone (of ``disk``) and in the run's
+    branch of a write switch, and a call that gives it elsewhere reads the disk outside the view;
+    a plain name a function takes as a parameter is the callable passed, not a read."""
+    found = _helper_module_reads(
+        _ReadContext("m.py", {}, frozenset(), frozenset(), disk, {}), ast.parse(source)
+    )
 
     assert {function: [read.call for read in calls] for function, calls in found.raw.items()} == (
         outside
     ), "the guard holds exactly the reads that are not through a view"
+
+
+def test_a_function_that_calls_a_reader_without_the_view_is_one() -> None:
+    """In a module outside the guarded ones, a function that reads outside the view, or calls a
+    reader without giving it a view, through any number of calls, is a reader, and so is a name
+    bound to one; in a guarded module only a function listed with a reason that holds where it is
+    called is one, so its callers answer for that reason, and one listed with any other reason
+    is not."""
+    sources = {
+        "project.py": ast.parse(
+            "def real_location_outside(path, root):\n    return os.path.realpath(path)\n\n\n"
+            + "def located(path, root):\n    return real_location_outside(path, root)\n\n\n"
+            + "def plain(path):\n    return path\n\n\n"
+            + "def given(view: Foreseen, path):\n    return real_location_outside(view, path)\n\n\n"
+            + "outside = located\n"
+        ),
+        "m.py": ast.parse(
+            "def after_a_view_read(path):\n    return os.lstat(path)\n\n\n"
+            + "def control(path):\n    return os.path.realpath(path)\n\n\n"
+            + "def unlisted(path):\n    return os.stat(path)\n"
+        ),
+    }
+    contexts = {
+        module: _ReadContext(module, {}, None, frozenset(), frozenset(), {}) for module in sources
+    }
+    outside = {"m.py": {"after_a_view_read": PAST_VIEW, "control": CONTROL_PATHS}}
+
+    assert _helper_readers(contexts, sources, outside, {"m.py"}) == {
+        ("project.py", "real_location_outside"),
+        ("project.py", "located"),
+        ("project.py", "outside"),
+        ("m.py", "after_a_view_read"),
+    }, "the readers are the functions whose callers answer for their reads"
 
 
 _FORM_NAMES = frozenset({"forms", "forms_trie", "resolved"})
@@ -1806,6 +2289,59 @@ def test_each_resolved_form_a_decision_takes_goes_through_the_view(
     assert (outside, viewed) == ([], through), (
         f"{module}: {function} takes each resolved form through the view, none on the disk"
     )
+
+
+def test_the_tracked_members_read_their_sidecar_and_listing_through_the_view(
+    reads: dict[str, _Reads],
+) -> None:
+    """``track.tracked_members`` reads a tracked directory's ``.pvt`` and committed listing
+    through the view its caller gives, never ``DISK`` in its place, so in a prediction a listing
+    link the run's start removes leads nowhere, as in the run."""
+    through_disk = [
+        f"line {read.line}: {read.call}"
+        for read in reads["storage/track.py"].raw.get("tracked_members", [])
+        if read.disk
+    ]
+
+    assert through_disk == [], "track.tracked_members reads through the view it is given"
+
+
+@pytest.mark.parametrize(
+    ("module", "callers"),
+    [
+        pytest.param("explain.py", ["_tracked_listing"], id="explain"),
+        pytest.param(
+            "cli/verify.py", ["_check_tracked_listing", "_tracked_input_objects"], id="verify"
+        ),
+    ],
+)
+def test_each_decision_reads_the_tracked_members_through_the_view(
+    read_contexts: dict[str, _ReadContext], module: str, callers: list[str]
+) -> None:
+    """Each call a prediction reaches of ``track.tracked_members`` (the walk's tracked hashes in
+    ``explain``, and ``pivot verify``'s checks after its walk) gives it the view, so it reads the
+    ``.pvt`` and the listing as the run finds them: no function of the module calls it without
+    one, and ``callers`` call it with one."""
+    tree = _helper_parse(module)
+    context = read_contexts["storage/track.py"]._replace(
+        module=module, imported=_helper_imported(tree), disk=_helper_disk_functions(module)
+    )
+    found = _helper_module_reads(context, tree)
+    members = ("storage/track.py", "tracked_members")
+
+    assert (
+        [
+            f"{function}: line {read.line}"
+            for function, reads in sorted(found.raw.items())
+            for read in reads
+            if read.helper == members
+        ],
+        sorted(
+            function
+            for function, reads in found.viewed.items()
+            if any(read.helper == members for read in reads)
+        ),
+    ) == ([], callers), f"each call in {module} gives track.tracked_members the view"
 
 
 def test_a_stale_outside_entry_fails_the_guard(reads: dict[str, _Reads]) -> None:

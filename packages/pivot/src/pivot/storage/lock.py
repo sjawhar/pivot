@@ -1336,7 +1336,7 @@ class ForeseenStores(NamedTuple):
         view of its own, as before the run writes anything, which those reads read the workspace
         through. The walk reads each such lock again before any read of those listings it
         foresees (``decision_inputs.Step.read_lock``, ``orphans.orphan_removal``), and keeps them
-        in its own model."""
+        in its own model. Also the stores of a walk that decided nothing (``status.no_walk``)."""
         return cls(cache.Published(cache_dir), workspace.Foreseen.empty())
 
 
@@ -1349,7 +1349,7 @@ def view_of(foresee: ForeseenStores | None) -> state_dir_mod.View:
 # The listings each foreseen store records for the stage whose settle reads the lock, by
 # directory hash; None outside such a settle. A context, not a ``ForeseenStores`` field: the
 # stage's own lock read takes the stores of its walk, where no stage's record is known
-# (``executor.settle.StepWrites.lock_stores``).
+# (``executor.settle.Foresight.lock_stores``).
 _stores_recorded = contextvars.ContextVar[dict[str, listing.DirListing] | None](
     "lock_stores_recorded", default=None
 )
@@ -1454,7 +1454,6 @@ class StageLock:
     def read(
         self,
         *,
-        view: state_dir_mod.View,
         cache_dir: pathlib.Path | None = None,
         foresee: ForeseenStores | None,
         warn: bool = True,
@@ -1478,10 +1477,57 @@ class StageLock:
         worker reads so, since its coordinator's settle read the lock first and named each. A
         membership read and ``pivot.output_hash`` read without either format warning, and an
         untargeted pull's walk over every lock file (``remote.sync._pull_hashes``) without the
-        older one, which names a lock write that walk never makes. The lock is read through ``view``
-        (the run's, ``workspace.DISK``, or a prediction's walk's): one the run's writes before the
-        read leave dangling, or remove, is missing.
+        older one, which names a lock write that walk never makes. The lock is read through
+        ``foresee``'s view, a prediction's walk's, or the disk where it is None, the run's
+        (``view_of``): one the run's writes before the read leave dangling, or remove, is missing.
         """
+        checked = self._checked(
+            view_of(foresee),
+            warn=warn,
+            warn_old_format=warn_old_format,
+            warn_newer_format=warn_newer_format,
+        )
+        if checked is None:
+            return None
+        converted = checked.converted
+        if converted is not None and cache_dir is not None:
+            for directory_hash, listing_data in converted.listing_bytes.items():
+                try:
+                    if foresee is None:
+                        listing.store_object(cache_dir, directory_hash, listing_data)
+                    else:
+                        _foresee_store(
+                            cache_dir,
+                            directory_hash,
+                            listing_data,
+                            converted.inline[directory_hash],
+                            foresee,
+                        )
+                except OSError as e:
+                    logger.debug("Could not cache a listing %s holds: %s", self.path, e)
+        return self._converted(checked, warn=warn)
+
+    def read_through(
+        self, view: state_dir_mod.View, *, warn_old_format: bool = True
+    ) -> LockData | None:
+        """The lock as ``read`` reads it, through ``view`` (a walk's once it ends), keeping no
+        listing a lock an older pivot wrote holds inline, in the cache or in a model of it: for a
+        report that reads none of those listings (``status.find_orphaned_lock_files``)."""
+        checked = self._checked(
+            view, warn=True, warn_old_format=warn_old_format, warn_newer_format=True
+        )
+        return None if checked is None else self._converted(checked, warn=True)
+
+    def _checked(
+        self,
+        view: state_dir_mod.View,
+        *,
+        warn: bool,
+        warn_old_format: bool,
+        warn_newer_format: bool,
+    ) -> _LockCheck | None:
+        """The current lock read through ``view`` and checked (``_check_lock``), with ``read``'s
+        warnings; None for one ``read`` reads as missing."""
         data = self._load(warn=warn, view=view)
         if data is None:
             return None
@@ -1510,34 +1556,21 @@ class StageLock:
                     error,
                 )
             return None
-        converted = checked.converted
-        if converted is not None:
-            if warn and warn_old_format:
-                self._warn(
-                    "%s was written by an older pivot; pivot reads it as it is, and writes it in "
-                    + "this pivot's format, with a listing file beside it for each directory it "
-                    + "records, the next time its stage's lock is written",
-                    self._read_path,
-                )
-            if cache_dir is not None:
-                for directory_hash, listing_data in converted.listing_bytes.items():
-                    try:
-                        if foresee is None:
-                            listing.store_object(cache_dir, directory_hash, listing_data)
-                        else:
-                            _foresee_store(
-                                cache_dir,
-                                directory_hash,
-                                listing_data,
-                                converted.inline[directory_hash],
-                                foresee,
-                            )
-                    except OSError as e:
-                        logger.debug("Could not cache a listing %s holds: %s", self.path, e)
+        if checked.converted is not None and warn and warn_old_format:
+            self._warn(
+                "%s was written by an older pivot; pivot reads it as it is, and writes it in "
+                + "this pivot's format, with a listing file beside it for each directory it "
+                + "records, the next time its stage's lock is written",
+                self._read_path,
+            )
+        return checked
+
+    def _converted(self, checked: _LockCheck, *, warn: bool) -> LockData:
+        """The internal format of the lock ``checked`` holds (``_checked``)."""
         result = _convert_from_storage_format(
             _from_document(checked.document), stage_name=self.stage_name
         )
-        if converted is not None:
+        if checked.converted is not None:
             result["older_format"] = True
         elif warn:
             # A lock read in this pivot's format shows a problem named before gone

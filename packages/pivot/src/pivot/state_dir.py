@@ -493,8 +493,9 @@ def start_refusal(root: pathlib.Path) -> exceptions.ConfigError | OSError | None
     refuses: for a path the record keeps although it cannot be used, with the record's
     ``StateDirTargetError``, which names ``core.state_dir`` and why; else with that problem.
     None where a database is there, or can be made, as in a directory that lost its write
-    permission but keeps a database: whether this user can write a database that is there is
-    the start's state-database step's (``storage.state.open_state_database``), which the run and
+    permission but keeps a database: whether this user can write a database that is there, and
+    whether its filesystem takes the ``flock()`` every write takes, is the start's state-database
+    step's (``storage.state.database_refusal``), which the run and
     its predictions take and ``pivot status`` and ``stage_decisions`` do not. Where
     ``.pivot/config.yaml`` cannot be opened or read, the run fails on it before any stage, so
     this refuses with that error (``exceptions.ConfigReadError``); a config that is read but
@@ -1152,16 +1153,18 @@ def is_dir(view: View, path: pathlib.Path) -> bool:
         return False
 
 
-# What ``Path.is_file()`` and ``Path.exists()`` read as "no such file" on Python 3.13 (pathlib's
-# ``_IGNORED_ERRNOS``). The checks test errno themselves, not through pathlib: from Python 3.14
-# ``Path.is_file()`` is ``os.path.isfile``, which hides every error:
+# What ``Path.exists()`` and ``Path.is_symlink()`` read as "no such file" on Python 3.13
+# (pathlib's ``_IGNORED_ERRNOS``). ``exists`` and ``_is_symlink`` test errno themselves, not
+# through pathlib: from Python 3.14 those methods hide every error, as ``os.path`` does:
 # https://github.com/python/cpython/blob/v3.14.0/Lib/pathlib/__init__.py#L690-L696
 NO_FILE_ERRNO = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP})
 
 
 def is_file(view: View, path: pathlib.Path) -> bool:
-    """``Path.is_file`` of ``path`` read through ``view``: a regular file, or a symlink that
-    resolves to one, where nothing the run's writes before the read remove is on the way."""
+    """``os.path.isfile`` of ``path`` read through ``view``, which hides every error: a regular
+    file, or a symlink that resolves to one, where nothing the run's writes before the read
+    remove is on the way. The run and each prediction of it read a restart proof or a listing
+    with it alike (``storage.lock``), each with its own view."""
     try:
         return stat.S_ISREG(view.stat(path).st_mode)
     except (OSError, ValueError):

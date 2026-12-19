@@ -10,8 +10,7 @@ import pytest
 
 from pivot import cli, compose, exceptions, executor, project
 from pivot.storage import cache, listing, lock, track, workspace
-from pivot.types import is_dir_hash
-from tests import conftest, helpers
+from tests import helpers
 from tests.cli import map_removal_project
 
 if TYPE_CHECKING:
@@ -89,7 +88,7 @@ def _run_process(pipeline: compose.Pipeline) -> None:
 
 
 def _delete_output_and_cache_entry(pipeline: compose.Pipeline) -> None:
-    lock_data = _process_lock(pipeline).read(view=workspace.DISK, foresee=None)
+    lock_data = _process_lock(pipeline).read(foresee=None)
     assert lock_data is not None
     output_hash = next(iter(lock_data["output_hashes"].values()))
     (pipeline.root / _OUTPUT_REL).unlink()
@@ -159,7 +158,7 @@ def test_verify_stale_code_exits_1(
 
     # Modify the lock file to simulate code change
     stage_lock = _process_lock(mock_discovery)
-    lock_data = stage_lock.read(view=workspace.DISK, foresee=None)
+    lock_data = stage_lock.read(foresee=None)
     assert lock_data is not None
     lock_data["code_manifest"]["process"] = "changed_hash"
     stage_lock.write(lock_data)
@@ -179,7 +178,7 @@ def test_verify_stale_params_exits_1(
 
     # Modify the lock file to simulate params change
     stage_lock = _process_lock(mock_discovery)
-    lock_data = stage_lock.read(view=workspace.DISK, foresee=None)
+    lock_data = stage_lock.read(foresee=None)
     assert lock_data is not None
     lock_data["params"]["new_param"] = "value"
     stage_lock.write(lock_data)
@@ -375,7 +374,7 @@ def test_verify_allow_missing_code_changed_still_fails(
 
     # Modify the lock file to simulate code change
     stage_lock = _process_lock(mock_discovery)
-    lock_data = stage_lock.read(view=workspace.DISK, foresee=None)
+    lock_data = stage_lock.read(foresee=None)
     assert lock_data is not None
     lock_data["code_manifest"]["process"] = "changed_hash"
     stage_lock.write(lock_data)
@@ -823,200 +822,3 @@ def test_verify_reads_a_directory_input_listing_beside_the_stages_current_lock(
         "stages": _verified_stages(proc.stdout),
         "stale_listing": map_removal_project.STALE_LISTING in out,
     } == {"exit": 0, "stages": {"p/note": ("passed", "")}, "stale_listing": False}, out
-
-
-# =============================================================================
-# An Imported Directory Whose Sidecar the Run's Start Removes
-# =============================================================================
-
-_NOTE_HEADER = """\
-import pathlib
-from typing import Annotated
-
-from pivot import Pipeline, directory, loaders, plot, stage
-
-
-@stage
-def plan(
-    entries: dict[str, int],
-) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
-    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
-
-
-@stage
-def note(corpus: pathlib.Path) -> dict[str, list[str]]:
-    return {"files": sorted(path.name for path in corpus.iterdir())}
-
-
-"""
-
-_NOTE_MAPPED = (
-    _NOTE_HEADER
-    + """\
-@stage
-def T(entry: dict[str, int]) -> Annotated[dict[str, str], directory]:
-    return {"own.txt": "own\\n"}
-
-
-with Pipeline("q") as pipeline:
-    T(pipeline.map(plan(pipeline.input("plan.yaml", t=dict[str, int]))))
-    note(pipeline.input("corpus", t=pathlib.Path))
-"""
-)
-"""`q/T` mapped over `q/plan`'s files, so `q/T@x` writes the directory `data/q/T@x`, and `q/note`
-reading the directory input `data/raw/corpus`."""
-
-_NOTE_PLAIN = (
-    _NOTE_HEADER
-    + """\
-@stage
-def T(
-    entries: dict[str, int],
-) -> Annotated[dict[str, int], plot, loaders.YAML[dict[str, int]]()]:
-    return {"t": len(entries)}
-
-
-with Pipeline("q") as pipeline:
-    T(pipeline.input("plan.yaml", t=dict[str, int]))
-    note(pipeline.input("corpus", t=pathlib.Path))
-"""
-)
-"""`_NOTE_MAPPED` with `q/T` no longer mapped (a plot)."""
-
-_NOTE_NESTED = (
-    _NOTE_PLAIN
-    + """
-
-@stage
-def f(entries: dict[str, int]) -> str:
-    return "f\\n"
-
-
-with Pipeline("q/T@x") as inner:
-    f(inner.input("plan.yaml", t=dict[str, int]))
-
-pipeline.include(inner)
-"""
-)
-"""`_NOTE_PLAIN` with stage `f` of a pipeline named `q/T@x`, which writes `data/q/T@x/f.txt`,
-inside the output of the old instance `q/T@x`."""
-
-
-def _helper_seeded(runner: click.testing.CliRunner, root: pathlib.Path) -> None:
-    """`_NOTE_MAPPED`'s project at ``root``, run whole."""
-    corpus = root / "data" / "raw" / "corpus"
-    corpus.mkdir(parents=True)
-    (corpus / "a.txt").write_text("a")
-    (root / "data" / "raw" / "plan.yaml").write_text("x: 1\n")
-    (root / "pipeline.py").write_text(_NOTE_MAPPED)
-    seeded = runner.invoke(cli.cli, ["repro"])
-    assert seeded.exit_code == 0, seeded.output
-
-
-def _helper_instance_linked(root: pathlib.Path, keep: pathlib.Path) -> None:
-    """Move the output of the old instance `q/T@x` to ``keep`` and put a symlink to it there."""
-    instance = root / "data" / "q" / "T@x"
-    instance.rename(keep)
-    instance.symlink_to(keep, target_is_directory=True)
-
-
-def test_verify_reads_an_imported_directorys_sidecar_as_the_starts_removal_leaves_it(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path
-) -> None:
-    """`q/note` reads the directory input `data/raw/corpus`, which `pivot import` recorded: its
-    `.pvt` names the content `q/note`'s lock records, and the `.pvt.listing` beside it does not
-    hash to that record. The `.pvt` is a symlink through `data/q/T@x`, the output of an old
-    instance of `q/T`, which is now plain, and that output is a symlink to `keep`, which holds
-    the record. The start of a run of `q/T` and `q/note` removes `q/T@x`, the link with it, so
-    the `.pvt` dangles when `q/note` is decided: its dry run skips `q/note`, and `pivot verify
-    q/T q/note`, reading the `.pvt` as that removal leaves it, passes `q/note`, as the walk
-    decides it. `pivot verify q/note` alone, whose run removes no instance, reads the `.pvt`
-    standing and fails `q/note` with the refusal of its listing."""
-    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
-        _helper_seeded(runner, root)
-        locked = lock.StageLock("q/note", lock.get_stages_dir(root / ".pivot")).read(
-            view=workspace.DISK, foresee=None
-        )
-        assert locked is not None
-        (recorded,) = locked["dep_hashes"].values()
-        assert is_dir_hash(recorded)
-        keep = tmp_path / "keep"
-        _helper_instance_linked(root, keep)
-        record = track.PvtData(
-            path="corpus",
-            hash=recorded["hash"],
-            size=recorded["size"],
-            nfiles=recorded["nfiles"],
-            source=track.ImportSource(
-                repo="https://example.com/source.git",
-                rev="main",
-                rev_lock="0" * 40,
-                stage="p/corpus",
-                path="data/p/corpus",
-                remote="s3://bucket/cache",
-            ),
-        )
-        track.write_pvt_file(keep / "corpus.pvt", record)
-        corpus = root / "data" / "raw" / "corpus"
-        (corpus.parent / "corpus.pvt").symlink_to(os.path.join("..", "q", "T@x", "corpus.pvt"))
-        (corpus.parent / "corpus.pvt.listing").write_text("not a listing\n")
-        (root / "pipeline.py").write_text(_NOTE_PLAIN)
-        files_dir = root / ".pivot" / "cache" / "files"
-        with pytest.raises(exceptions.CorruptListingError) as refused:
-            track.tracked_members(
-                corpus,
-                record,
-                files_dir,
-                on_stale=listing.OnStale.REFUSE,
-                published=cache.Published(files_dir),
-            )
-
-        both = runner.invoke(cli.cli, ["verify", "q/T", "q/note", "--json"])
-        alone = runner.invoke(cli.cli, ["verify", "q/note", "--json"])
-        dry = json.loads(runner.invoke(cli.cli, ["repro", "--dry-run", "--json"]).stdout)
-
-    assert {
-        "both": (both.exit_code, _verified_stages(both.stdout)),
-        "alone": (alone.exit_code, _verified_stages(alone.stdout)),
-        "dry run": (dry["stages"]["q/note"]["outcome"], sorted(dry["would_remove"])),
-    } == {
-        "both": (1, {"q/T": ("failed", "No previous run"), "q/note": ("passed", "")}),
-        "alone": (1, {"q/note": ("failed", refused.value.with_remedy())}),
-        "dry run": ("skip", ["q/T@x"]),
-    }, both.output + alone.output
-
-
-def test_verify_reads_an_output_below_an_instance_the_start_removes_as_missing(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path
-) -> None:
-    """`q/T` was mapped over key x, and `q/T@x` wrote `data/q/T@x`; `q/T` is now plain. Stage
-    `f` of a pipeline named `q/T@x` wrote `data/q/T@x/f.txt`, inside that output, which then
-    became a symlink to `keep`, holding all of it. The start of a run of `q/T` and `q/T@x/f`
-    removes `q/T@x`, the link with it, so `f`'s output is missing under its matching lock and
-    the run restores it: its dry run says so, and `pivot verify q/T q/T@x/f`, reading the
-    workspace as that removal leaves it, fails `f` for that missing file, as it fails a stage
-    whose output a restore must bring back, never passing it for the file the link reaches."""
-    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
-        _helper_seeded(runner, root)
-        (root / "pipeline.py").write_text(_NOTE_NESTED)
-        seeded = runner.invoke(cli.cli, ["repro", "q/T@x/f"])
-        assert seeded.exit_code == 0, seeded.output
-        _helper_instance_linked(root, tmp_path / "keep")
-        assert (root / "data" / "q" / "T@x" / "f.txt").read_text() == "f\n"
-
-        verified = runner.invoke(cli.cli, ["verify", "q/T", "q/T@x/f", "--json"])
-        dry = json.loads(runner.invoke(cli.cli, ["repro", "--dry-run", "--json"]).stdout)
-
-    assert {
-        "verify": (verified.exit_code, _verified_stages(verified.stdout)),
-        "dry run": (dry["stages"]["q/T@x/f"]["outcome"], sorted(dry["would_remove"])),
-    } == {
-        "verify": (
-            1,
-            {
-                "q/T": ("failed", "No previous run"),
-                "q/T@x/f": ("failed", "Missing files: data/q/T@x/f.txt"),
-            },
-        ),
-        "dry run": ("restore", ["q/T@x"]),
-    }, verified.output

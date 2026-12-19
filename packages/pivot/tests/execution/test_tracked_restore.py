@@ -182,7 +182,7 @@ def test_a_lost_listing_leaves_its_directory_missing_in_leave_out_mode_and_stops
         _refused(pipeline_dir)
 
     assert found == executor_core.MissingTrackedFiles(
-        missing=_failed(images), restorable={}, restored={}
+        missing=_failed(images), restorable={}, restored={}, listings={}
     )
     assert missing == _failed(images)
     warning = f"Cannot restore {images}: {problem}. {exceptions.CorruptListingError.REMEDY}"
@@ -286,7 +286,7 @@ def test_an_unreadable_cached_listing_leaves_its_directory_missing_in_leave_out_
     readable = _predicted(pipeline_dir)
 
     assert found == executor_core.MissingTrackedFiles(
-        missing=_failed(images), restorable={}, restored={}
+        missing=_failed(images), restorable={}, restored={}, listings={}
     )
     assert missing == _failed(images)
     assert dry_run_warnings == [f"Cannot restore {images}: {problem}"]
@@ -402,7 +402,7 @@ def test_a_restore_that_cannot_write_leaves_its_path_missing_in_leave_out_mode_o
     writable = _predicted(pipeline_dir)
 
     assert found == executor_core.MissingTrackedFiles(
-        missing=_failed(data_file), restorable={}, restored={}
+        missing=_failed(data_file), restorable={}, restored={}, listings={}
     )
     assert (predicted.value.errno, predicted.value.filename) == (errno.EACCES, str(locked))
     assert dry_run_warnings == [f"Cannot restore {data_file}: this user cannot write in {locked}"]
@@ -602,7 +602,7 @@ def test_a_restore_that_cannot_read_its_cache_object_leaves_its_path_missing_in_
         record["hash"]
         if kind == "file"
         else track.tracked_members(
-            data_path, record, cache_dir, published=cache.Published(cache_dir)
+            data_path, record, cache_dir, published=cache.Published(cache_dir), view=workspace.DISK
         )["files"][0]["hash"]
     )
     cache_object = cache.get_cache_path(cache_dir, object_hash)
@@ -622,7 +622,7 @@ def test_a_restore_that_cannot_read_its_cache_object_leaves_its_path_missing_in_
     readable = _predicted(pipeline_dir)
 
     assert found == executor_core.MissingTrackedFiles(
-        missing=_failed(data_path), restorable={}, restored={}
+        missing=_failed(data_path), restorable={}, restored={}, listings={}
     )
     assert dry_run_warnings == [
         f"Cannot restore {data_path}: [Errno 13] Permission denied: '{cache_object}'"
@@ -667,7 +667,7 @@ def test_a_link_only_restore_refuses_an_unreadable_object_before_opening_it(
         record["hash"]
         if kind == "file"
         else track.tracked_members(
-            data_path, record, cache_dir, published=cache.Published(cache_dir)
+            data_path, record, cache_dir, published=cache.Published(cache_dir), view=workspace.DISK
         )["files"][0]["hash"]
     )
     cache_object = cache.get_cache_path(cache_dir, object_hash)
@@ -740,7 +740,7 @@ def test_an_entry_the_restore_does_not_replace_leaves_its_path_missing_in_leave_
     )
 
     assert found == executor_core.MissingTrackedFiles(
-        missing=_failed(data_path), restorable={}, restored={}
+        missing=_failed(data_path), restorable={}, restored={}, listings={}
     )
     assert missing == _failed(data_path)
     warning = (
@@ -932,7 +932,9 @@ def test_an_invalid_tree_meets_the_restore_lock_before_its_missing_member(
     images, record, _ = _tracked_images(runner, pipeline_dir, cached_listing=True)
     state_dir = pipeline_dir / ".pivot"
     cache_dir = state_dir / "cache" / "files"
-    members = track.tracked_members(images, record, cache_dir, published=cache.Published(cache_dir))
+    members = track.tracked_members(
+        images, record, cache_dir, published=cache.Published(cache_dir), view=workspace.DISK
+    )
     tree = cache.tree_path(cache_dir, record["hash"])
     tree.mkdir(parents=True)
     shutil.copyfile(cache.get_cache_path(cache_dir, members["files"][0]["hash"]), tree / "a.jpg")
@@ -1033,7 +1035,9 @@ def test_a_tree_link_a_read_only_directory_refuses_falls_back_to_an_absent_membe
     stored = cache.save_to_cache(scratch, cache_dir, checkout_mode=cache.CheckoutMode.SYMLINK)
     assert stored["hash"] == record["hash"]
     cache.remove_output(scratch)
-    members = track.tracked_members(images, record, cache_dir, published=cache.Published(cache_dir))
+    members = track.tracked_members(
+        images, record, cache_dir, published=cache.Published(cache_dir), view=workspace.DISK
+    )
     cache.get_cache_path(cache_dir, members["files"][0]["hash"]).unlink()
 
     data.chmod(0o555)

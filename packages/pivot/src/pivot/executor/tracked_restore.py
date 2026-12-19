@@ -27,6 +27,7 @@ from pivot.storage import cache, ownership, track, workspace
 if TYPE_CHECKING:
     import os
 
+    from pivot import state_dir as state_dir_mod
     from pivot.storage import listing
 
 logger = logging.getLogger(__name__)
@@ -61,6 +62,9 @@ class Check(NamedTuple):
     """With ``Outcome.RESTORED``, whether the restore links the cache's whole tree of the
     directory as it is (``cache.linked_tree``): the path becomes a symlink to that tree, which
     the hash of a directory holding the path leaves out (``cache.walk_artifact_members``)."""
+    members: listing.DirListing | None = None
+    """With ``Outcome.RESTORED``, a directory's listing as the restore reads it (``_source``),
+    the one it restores the directory from; None for a file and for any other outcome."""
 
 
 class RestorableTracked(NamedTuple):
@@ -71,6 +75,10 @@ class RestorableTracked(NamedTuple):
 
     files: dict[str, track.PvtData]
     """Each such path, with its ``.pvt`` data."""
+    listings: dict[str, listing.DirListing]
+    """Each directory of ``files``, with its listing as its restore reads it, before that restore
+    writes anything (``Check.members``): the run reads a restored directory's listing once, at
+    its start, so a prediction takes it from here and reads it no more."""
     linked: frozenset[str]
     """Each directory of ``files`` that the restore links as the cache's whole tree, a symlink
     to that tree (``Foresight.linked``)."""
@@ -99,9 +107,12 @@ def _source(
     cache_dir: pathlib.Path,
     *,
     tolerate_missing: bool,
+    view: state_dir_mod.View,
 ) -> _Source | Outcome:
     """What the restore of missing tracked path ``path`` links from ``cache_dir``: its hash and,
-    for a directory, its committed listing file, else the cache's listing object.
+    for a directory, its committed listing file, else the cache's listing object, each read
+    through ``view`` (``track.tracked_members``): the disk, for the run's restore; for its plan,
+    the workspace as the restores before this one leave it.
     ``Outcome.ABSENT`` for a directory whose listing neither holds: no restore brings it back.
 
     A corrupt listing raises ``CorruptListingError``. With ``tolerate_missing`` (leave-out
@@ -119,7 +130,7 @@ def _source(
     try:
         # Tracked paths are restored before any stage, so no download precedes this read
         members = track.tracked_members(
-            path, track_data, cache_dir, published=cache.Published(cache_dir)
+            path, track_data, cache_dir, published=cache.Published(cache_dir), view=view
         )
         return _Source(output_hash, members)
     except exceptions.ListingMissingError:
@@ -161,7 +172,9 @@ def restore_tracked(
     """
     if tolerate_missing and _occupied(path):
         return Outcome.FAILED
-    source = _source(path, track_data, cache_dir, tolerate_missing=tolerate_missing)
+    source = _source(
+        path, track_data, cache_dir, tolerate_missing=tolerate_missing, view=workspace.DISK
+    )
     if isinstance(source, Outcome):
         return source
     target = ownership.ForcedRestore(
@@ -222,7 +235,9 @@ def check_tracked(
     link into a cache whose links the run's registration refuses, with no COPY among
     ``checkout_modes``, or a link to an object whose owner execute bit is not the one its record
     holds) is raised, as the restore raises it. ``Check.linked`` says whether the restore links
-    the cache's whole tree of a directory as it is.
+    the cache's whole tree of a directory as it is, and ``Check.members`` holds the listing it
+    restores a directory from, read as the restores before it leave the workspace
+    (``foreseen.workspace``).
 
     Raises:
         CacheError: The refusal the restore raises (``cache.restore_problem``).
@@ -230,7 +245,9 @@ def check_tracked(
     if tolerate_failed and _occupied(path):
         return Check(Outcome.FAILED, set())
     cache_dir = cache_root / "files"
-    source = _source(path, track_data, cache_dir, tolerate_missing=tolerate_failed)
+    source = _source(
+        path, track_data, cache_dir, tolerate_missing=tolerate_failed, view=foreseen.workspace
+    )
     if isinstance(source, Outcome):
         return Check(source, set())
     foresight = foresee_restore(
@@ -249,7 +266,12 @@ def check_tracked(
         raise problem
     if problem is not None:
         return _failed(path, problem, tolerate_failed=tolerate_failed)
-    return Check(Outcome.RESTORED, _created_inside(source.members), linked=foresight.linked)
+    return Check(
+        Outcome.RESTORED,
+        _created_inside(source.members),
+        linked=foresight.linked,
+        members=source.members,
+    )
 
 
 class Foresight(NamedTuple):
@@ -338,7 +360,7 @@ def _linked_tree(
         cache_dir,
         checkout_modes,
         stat_files=True,
-        foresee=foreseen.workspace,
+        prediction=foreseen.workspace,
         refused=foreseen.refused,
     )
 

@@ -18,6 +18,7 @@ from pivot.engine import graph, types
 from pivot.executor import core as executor_core
 from pivot.registry import RegistryStageInfo
 from pivot.storage import store as store_mod
+from pivot.storage import workspace
 from pivot.types import ArtifactIdentity, ArtifactRef, ArtifactTag, OnError
 from tests import helpers
 
@@ -412,7 +413,7 @@ def test_build_graph_raises_on_missing_dependency(tmp_path: Path) -> None:
         "stage_b": _create_stage("stage_b", [], [ArtifactIdentity("stage_b", "other.csv")]),
     }
 
-    errors = graph.validate_dependency_sources(stages)
+    errors = graph.validate_dependency_sources(stages, view=None)
     assert len(errors) == 1
 
 
@@ -434,7 +435,7 @@ def test_validate_dependency_sources_reports_missing_pipeline_input_path(
         input_bindings={"extra.csv": "missing/extra.csv"},
     )
 
-    errors = graph.validate_dependency_sources(stages, store)
+    errors = graph.validate_dependency_sources(stages, store, view=workspace.DISK)
 
     assert len(errors) == 1
     assert str(errors[0]) == (
@@ -474,7 +475,9 @@ def test_get_runnable_stages_leaves_out_stages_downstream_of_a_missing_dependenc
         project_root=set_project_root, pipeline_name="bad", input_bindings={}
     )
 
-    found = graph.get_runnable_stages(stages, store, all_pipelines=all_pipelines, on_error=on_error)
+    found = graph.get_runnable_stages(
+        stages, store, view=workspace.DISK, all_pipelines=all_pipelines, on_error=on_error
+    )
 
     assert (None if found.stages is None else set(found.stages)) == runnable
     assert [error.stage for error in found.errors] == ["bad/b"]
@@ -552,6 +555,7 @@ def _helper_runnable(
     return graph.get_runnable_stages(
         stages,
         store,
+        view=workspace.DISK,
         all_pipelines=True,
         on_error=OnError.KEEP_GOING,
         missing_tracked=missing_tracked,

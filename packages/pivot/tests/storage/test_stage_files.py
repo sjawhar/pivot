@@ -85,7 +85,7 @@ def _helper_check(
         restore=False,
         report_changes=True,
         published=cache.Published(store.cache_dir),
-        view=workspace.DISK,
+        through=workspace.DISK,
     )
 
 
@@ -161,7 +161,7 @@ def test_a_foreseen_restore_of_downloaded_objects_meets_a_read_only_output_as_th
         restore=False,
         report_changes=True,
         published=cache.Published(store.cache_dir),
-        foreseen=restores,
+        through=restores,
     )
     restores = _helper_foreseen(tmp_path)
     with pytest.raises(OSError, match="Read-only") as raised:
@@ -173,7 +173,7 @@ def test_a_foreseen_restore_of_downloaded_objects_meets_a_read_only_output_as_th
             restore=False,
             report_changes=True,
             published=_helper_published(store, "0123456789abcdef"),
-            foreseen=restores,
+            through=restores,
         )
 
     assert checked.unavailable == [ref]
@@ -211,7 +211,7 @@ def test_a_foreseen_restore_takes_a_downloaded_listing_and_refuses_unrecorded_em
                 restore=False,
                 report_changes=True,
                 published=published,
-                foreseen=restores,
+                through=restores,
             )
         )
 
@@ -249,7 +249,7 @@ def test_a_foreseen_row_restore_checks_a_downloaded_listing_against_the_row_that
             report_changes=True,
             recorded_by=listing.RUN_CACHE_ROW_RECORDS,
             published=_helper_published(store, listings={record["hash"]: members}),
-            foreseen=restores,
+            through=restores,
         )
         listing.store_object(
             tmp_path / ".pivot" / "cache" / "files", record["hash"], listing.encode(members)
@@ -262,7 +262,7 @@ def test_a_foreseen_row_restore_checks_a_downloaded_listing_against_the_row_that
             report_changes=True,
             recorded_by=listing.RUN_CACHE_ROW_RECORDS,
             published=cache.Published(store.cache_dir),
-            view=workspace.DISK,
+            through=workspace.DISK,
         )
 
     messages = [r.getMessage() for r in caplog.records if r.name == "pivot.storage.stage_files"]
@@ -300,7 +300,7 @@ def test_a_foreseen_restore_counts_a_downloaded_object_only_where_nothing_stands
             restore=False,
             report_changes=True,
             published=_helper_published(store, record["hash"]),
-            foreseen=restores,
+            through=restores,
         )
 
     free = check()
@@ -346,7 +346,7 @@ def test_foreseen_restores_keep_the_directory_an_earlier_restore_makes_writable(
             restore=False,
             report_changes=True,
             published=cache.Published(store.cache_dir),
-            foreseen=restores,
+            through=restores,
         )
 
     kept = foreseen([replaced, added])
@@ -359,7 +359,7 @@ def test_foreseen_restores_keep_the_directory_an_earlier_restore_makes_writable(
         hashes,
         None,
         published=cache.Published(store.cache_dir),
-        view=workspace.DISK,
+        through=workspace.DISK,
     )
 
     assert kept.to_restore == [replaced, added]
@@ -408,7 +408,7 @@ def test_a_foreseen_restore_stops_at_the_output_the_restore_stops_at(
             store,
             listings={record["hash"]: members} if stop == "unrecorded empty directory" else {},
         ),
-        foreseen=cache.ForeseenRestores({}, writable, tmp_path / ".pivot"),
+        through=cache.ForeseenRestores({}, writable, tmp_path / ".pivot"),
     )
 
     assert (checked.available, checked.empty_dirs_unrecorded, checked.unavailable) == (
@@ -451,7 +451,7 @@ def test_a_foreseen_row_restore_refuses_a_read_object_the_download_cannot_publis
             None,
             restore=False,
             published=_helper_published(store, read, "0123456789abcdef"),
-            foreseen=restores,
+            through=restores,
         )
 
     free = foreseen()
@@ -494,7 +494,7 @@ def test_a_replace_in_a_directory_this_user_cannot_make_writable_meets_eacces(
             hashes,
             None,
             restore=False,
-            foreseen=cache.ForeseenRestores({}, writable, tmp_path / ".pivot"),
+            through=cache.ForeseenRestores({}, writable, tmp_path / ".pivot"),
             published=cache.Published(store.cache_dir),
         )
     with pytest.raises(PermissionError) as restored:
@@ -504,7 +504,7 @@ def test_a_replace_in_a_directory_this_user_cannot_make_writable_meets_eacces(
             hashes,
             None,
             published=cache.Published(store.cache_dir),
-            view=workspace.DISK,
+            through=workspace.DISK,
         )
 
     assert [(error.value.errno, error.value.filename) for error in (foreseen, restored)] == [
@@ -561,7 +561,7 @@ def test_a_foreseen_restore_meets_the_link_refusal_the_run_meets(
             None,
             restore=False,
             published=cache.Published(store.cache_dir),
-            foreseen=restores,
+            through=restores,
         )
     monkeypatch.setattr(cache, "_UNREGISTERED_ROOTS", dict[str, str]())
     cache.refuse_links_from(cache_root, (cache_root,))
@@ -572,7 +572,7 @@ def test_a_foreseen_restore_meets_the_link_refusal_the_run_meets(
             hashes,
             None,
             published=cache.Published(store.cache_dir),
-            view=workspace.DISK,
+            through=workspace.DISK,
         )
 
     assert str(foreseen.value) == str(restored.value)
@@ -634,7 +634,7 @@ def _helper_removals_check(
         restore=False,
         report_changes=True,
         published=cache.Published(store.cache_dir),
-        view=view,
+        through=view,
     )
 
 

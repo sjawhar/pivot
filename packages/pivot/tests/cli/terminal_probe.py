@@ -582,7 +582,7 @@ def row11_lock(probe: Probe) -> None:
         (
             "import pathlib\nfrom pivot.storage import listing, lock, workspace\n"
             "stage_lock = lock.StageLock('demo/produce', pathlib.Path('.pivot/stages'))\n"
-            "record = stage_lock.read(cache_dir=pathlib.Path('.pivot/cache/files'), view=workspace.DISK, foresee=None)\n"
+            "record = stage_lock.read(cache_dir=pathlib.Path('.pivot/cache/files'), foresee=None)\n"
             "assert record is not None\n"
             "from pivot import types\n"
             "identity = types.ArtifactIdentity('demo/produce', None)\n"

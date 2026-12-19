@@ -3124,9 +3124,7 @@ def _assert_commit_locks(
         stage: (decided[stage]["outcome"], decided[stage]["run_key"]) for stage in run_keys
     } == {stage: ("skip", run_key) for stage, run_key in run_keys.items()}
     for stage in run_keys:
-        locked = lock.StageLock(stage, root / ".pivot" / "stages").read(
-            view=workspace.DISK, foresee=None
-        )
+        locked = lock.StageLock(stage, root / ".pivot" / "stages").read(foresee=None)
         assert locked is not None, stage
         assert [record["hash"] for record in locked["output_hashes"].values()] == [
             outputs[stage]

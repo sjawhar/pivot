@@ -13,7 +13,7 @@ import xxhash
 
 from pivot import cli, exceptions, executor, project
 from pivot.executor import core as executor_core
-from pivot.storage import cache, ownership, track
+from pivot.storage import cache, ownership, track, workspace
 from tests import helpers
 from tests.execution import test_tracked_restore as tracked_restore_tests
 
@@ -743,7 +743,7 @@ def test_the_predicted_pre_flight_says_what_the_cache_restores_and_restores_noth
     broken_pvt = track.read_pvt_file(track.get_pvt_path(broken_dir))
     assert broken_pvt is not None
     lost = track.tracked_members(
-        broken_dir, broken_pvt, cache_dir, published=cache.Published(cache_dir)
+        broken_dir, broken_pvt, cache_dir, published=cache.Published(cache_dir), view=workspace.DISK
     )["files"][0]["hash"]
     cache.get_cache_path(cache_dir, lost).unlink()
     uncached_file = pipeline_dir / "uncached.csv"
@@ -754,6 +754,13 @@ def test_the_predicted_pre_flight_says_what_the_cache_restores_and_restores_noth
         record = track.read_pvt_file(track.get_pvt_path(path))
         assert record is not None
         restorable[str(path)] = record
+    cached_members = track.tracked_members(
+        cached_dir,
+        restorable[str(cached_dir)],
+        cache_dir,
+        published=cache.Published(cache_dir),
+        view=workspace.DISK,
+    )
 
     found = executor_core.verify_tracked_files(
         pipeline_dir,
@@ -778,6 +785,7 @@ def test_the_predicted_pre_flight_says_what_the_cache_restores_and_restores_noth
                 ("empty",),
             },
         },
+        listings={str(cached_dir): cached_members},
     )
     assert list(found.restorable) == [str(cached_file), str(cached_dir)]
     assert [path for path in missing if pathlib.Path(path).exists()] == [], "nothing restored"
@@ -788,6 +796,7 @@ def test_the_predicted_pre_flight_says_what_the_cache_restores_and_restores_noth
             missing=ownership.MissingTracked(paths=missing, checkout_attempted=False),
             restorable={},
             restored={},
+            listings={},
         )
     )
     assert (

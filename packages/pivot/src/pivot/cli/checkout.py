@@ -48,7 +48,7 @@ def _get_stage_output_info(
 
         stage_state_dir = registry.get_stage_state_dir(stage_info, config.locate_state_dir())
         stage_lock = lock.StageLock(stage_name, lock.get_stages_dir(stage_state_dir))
-        lock_data = stage_lock.read(cache_dir=cache_dir, view=workspace.DISK, foresee=None)
+        lock_data = stage_lock.read(cache_dir=cache_dir, foresee=None)
         if lock_data:
             for identity, out_hash in lock_data["output_hashes"].items():
                 if identity not in cached_identities:
@@ -94,6 +94,7 @@ def _tracked_expected(
                 pvt_data,
                 cache_dir,
                 published=cache.Published(cache_dir),
+                view=workspace.DISK,
             )
         )
     import_sidecar = None

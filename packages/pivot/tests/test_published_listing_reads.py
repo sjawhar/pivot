@@ -255,7 +255,7 @@ def test_a_downloaded_listing_that_does_not_fit_its_record_is_refused_in_the_run
             report_changes=True,
             recorded_by=listing.RUN_CACHE_ROW_RECORDS,
             published=published,
-            view=workspace.DISK,
+            through=workspace.DISK,
         )
 
     place = named.format(path=cache.get_cache_path(files, record["hash"]), hash=record["hash"])

@@ -1307,7 +1307,7 @@ def _marked(root: pathlib.Path, all_stages: dict[str, RegistryStageInfo]) -> Non
     """Give p/first the lock a run that imported a module its fingerprint does not cover
     writes: its lock, with a rerun mark in its code manifest."""
     stage_lock = lock.StageLock("p/first", lock.get_stages_dir(root / ".pivot"))
-    locked = stage_lock.read(view=workspace.DISK, foresee=None)
+    locked = stage_lock.read(foresee=None)
     assert locked is not None
     locked["code_manifest"] = {
         **locked["code_manifest"],
@@ -3895,7 +3895,7 @@ def _helper_one_read(
         listings={},
         effects={},
         published=published,
-        foresee=view,
+        prediction=view,
     )
     found, landed = rows.row(_helper_one_stage(), _ONE_KEY)
     assert found is not None

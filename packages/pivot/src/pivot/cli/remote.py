@@ -296,14 +296,11 @@ def _walk_unlocked(  # noqa: PLR0913 - the targets, the remote, the walk so far,
     from pivot import explain
     from pivot import status as status_mod
     from pivot.engine import graph as engine_graph
-    from pivot.storage import workspace
 
     pipeline = cli_helpers.get_pipeline()
     all_stages = cli_helpers.get_all_stages()
     stages = transfer.row_stages(targets, all_stages)
-    locks = explain.read_locks(
-        stages, all_stages, state_dir, cache_dir / "files", view=workspace.DISK
-    )
+    locks = explain.read_locks(stages, all_stages, state_dir, cache_dir / "files")
     unlocked = [name for name in stages if locks[name] is None]
     if not unlocked:
         return _Unlocked([], walked or status_mod.no_walk(), {})

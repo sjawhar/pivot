@@ -4289,7 +4289,7 @@ async def test_a_consumer_takes_the_output_hashes_its_producers_run_returned(
     for name in (_HELPER_FIRST, _HELPER_OTHER, _HELPER_SECOND, _HELPER_THIRD):
         _helper_current_lock(tmp_path, pipeline, name)
     first_lock = lock.StageLock(_HELPER_FIRST, lock.get_stages_dir(tmp_path / ".pivot"))
-    written = first_lock.read(view=workspace.DISK, foresee=None)
+    written = first_lock.read(foresee=None)
     assert written is not None
     first_lock.path.unlink()
     output = _helper_output_path(tmp_path, pipeline, _HELPER_FIRST)

@@ -246,7 +246,7 @@ def _helper_only_on_the_remote(root: pathlib.Path, pipeline: compose.Pipeline, u
     the one whose rows every command reads (``remote.run_cache``)."""
     cache_dir = config.get_cache_dir()
     stage_lock = lock.StageLock(_REMOTE_STAGE, lock.get_stages_dir(root / ".pivot"))
-    locked = stage_lock.read(cache_dir=cache_dir / "files", view=workspace_mod.DISK, foresee=None)
+    locked = stage_lock.read(cache_dir=cache_dir / "files", foresee=None)
     assert locked is not None, f"{_REMOTE_STAGE} is committed"
     with state_mod.StateDB(config.get_state_dir()) as db:
         pushed = transfer.push(
@@ -1260,7 +1260,7 @@ def _helper_unreadable_made(where: pathlib.Path) -> tuple[str, ...]:
     at ``where``, which every checkout mode opens to restore it; nothing is mounted read-only."""
     cache_dir = where / _CACHE / "files"
     lock_data = lock.StageLock(_MAKE, lock.get_stages_dir(where / ".pivot")).read(
-        cache_dir=cache_dir, view=workspace_mod.DISK, foresee=None
+        cache_dir=cache_dir, foresee=None
     )
     assert lock_data is not None, "test/_helper_make is committed"
     (locked,) = lock_data["output_hashes"].values()

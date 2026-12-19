@@ -47,7 +47,7 @@ def check_uncached_incremental_outputs(
         stage_state_dir = registry.get_stage_state_dir(stage_info, default_state_dir)
         stage_lock = lock.StageLock(stage_name, lock.get_stages_dir(stage_state_dir))
         try:
-            lock_data = stage_lock.read(view=view, cache_dir=cache_dir, foresee=foresee)
+            lock_data = stage_lock.read(cache_dir=cache_dir, foresee=foresee)
         except OSError:
             continue
         output_hashes = lock_data["output_hashes"] if lock_data else {}
@@ -91,7 +91,6 @@ def check_restarted_incremental_outputs(
     refused = list[str]()
     default_state_dir = config.locate_state_dir()
     cache_dir = config.locate_cache_dir() / "files"
-    view: state_dir.View = lock.view_of(foresee)
     for stage_name in execution_order:
         stage_info = all_stages[stage_name]
         if not lock.keeps_incremental_output(stage_info["outs"]):
@@ -101,7 +100,7 @@ def check_restarted_incremental_outputs(
         stages_dir = lock.get_stages_dir(stage_state_dir)
         try:
             lock_data = lock.StageLock(stage_name, stages_dir).read(
-                view=view, cache_dir=cache_dir, foresee=foresee
+                cache_dir=cache_dir, foresee=foresee
             )
         except OSError:
             continue
@@ -109,7 +108,7 @@ def check_restarted_incremental_outputs(
             stage_name,
             stage_info["outs"],
             lock_data,
-            _StagesDirProofs(stages_dir, view),
+            _StagesDirProofs(stages_dir, lock.view_of(foresee)),
             force=force,
         )
         if reason is not None:
@@ -131,11 +130,13 @@ def incremental_refusal(
     have restarted the output from empty (unless ``force``, which accepts its lock on purpose).
     A run checks its stages before it starts and each mapped stage's instances before it adds
     them; each prediction of the run checks the same. The workspace is read through
-    ``foresee``'s view (``lock.view_of``): the disk, for the run (None); before any write, at a
-    prediction's start (``lock.ForeseenStores.apart``); and, at an expansion, as the run's
-    removals so far leave it (``expansion.plan_instances``). A lock an older pivot wrote stores
-    the listings it holds inline in the cache as it is read; a prediction's read (``foresee``)
-    writes nothing and keeps them in its model of the cache (``lock.StageLock.read``).
+    ``foresee``'s view (``lock.view_of``): the disk, for the run (None); at a prediction's start,
+    as the run's start leaves it before the stages, after only its ``--checkout-missing``
+    restores (the start's one foresight, ``engine.start``'s ``_Planning.foreseen``); and, at an
+    expansion, as the run's removals so far leave it (``expansion.plan_instances``). A lock an
+    older pivot wrote stores the listings it holds inline in the cache as it is read; a
+    prediction's read (``foresee``) writes nothing and keeps them in its model of the cache
+    (``lock.StageLock.read``).
 
     A stage whose lock raises ``OSError`` gives neither refusal: its own decision reads that lock
     and gives it ``cannot_run``, so the run fails it alone, runs nothing of it (its incremental

@@ -677,7 +677,7 @@ def _helper_read_lock(
     if document is not None:
         stage_lock.path.parent.mkdir(parents=True)
         stage_lock.path.write_text(yaml.safe_dump(document))
-    return stage_lock.read(view=workspace_mod.DISK, foresee=None)
+    return stage_lock.read(foresee=None)
 
 
 def test_check_stage_changes_a_lock_without_executable_bits(tmp_path: pathlib.Path) -> None:

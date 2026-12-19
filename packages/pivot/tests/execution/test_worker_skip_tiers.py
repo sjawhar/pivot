@@ -72,7 +72,7 @@ def _restore(
         state_db,
         report_changes=True,
         published=cache.Published(store.cache_dir),
-        view=workspace.DISK,
+        through=workspace.DISK,
     )
 
 
@@ -157,7 +157,7 @@ def test_restore_uses_committed_listing_when_its_cache_object_is_missing(
         state_db,
         listing_lock=stage_lock,
         published=cache.Published(store.cache_dir),
-        view=workspace.DISK,
+        through=workspace.DISK,
         report_changes=True,
     )
 
@@ -291,7 +291,7 @@ def test_check_lists_every_unavailable_output_and_writes_nothing(
         restore=False,
         report_changes=True,
         published=cache.Published(store.cache_dir),
-        view=workspace.DISK,
+        through=workspace.DISK,
     )
     restored = _restore(store, outs, hashes, state_db)
 
@@ -387,7 +387,7 @@ def test_old_lock_without_empty_dirs_makes_the_stage_run_instead_of_stripping_th
         restore=restore,
         report_changes=True,
         published=cache.Published(store.cache_dir),
-        view=workspace.DISK,
+        through=workspace.DISK,
     )
 
     assert result == stage_files.OutputRestoreResult(
@@ -705,7 +705,7 @@ def test_output_check_hands_back_the_files_it_read(project: pathlib.Path) -> Non
             report_changes=True,
             file_hash_entries=entries,
             published=cache.Published(store.cache_dir),
-            view=workspace.DISK,
+            through=workspace.DISK,
         )
 
     assert restoration.available

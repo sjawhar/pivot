@@ -113,7 +113,7 @@ def test_commit_no_args_commits_stale_stages(
     # Verify production lock was written with output hashes
     stage_lock = _process_lock(mock_discovery)
     assert stage_lock.path.exists(), "Production lock should be written"
-    lock_data = stage_lock.read(view=workspace.DISK, foresee=None)
+    lock_data = stage_lock.read(foresee=None)
     assert lock_data is not None, "Lock data should be readable"
     assert list(lock_data["output_hashes"]) == [types.ArtifactIdentity("test/process", None)], (
         "Lock should record exactly the stage's single output"
@@ -148,7 +148,7 @@ def test_commit_specific_stage_unconditionally_commits(
     assert "test/process" in result.output
 
     # Verify lock was actually re-written (not just left from previous run)
-    lock_data = stage_lock.read(view=workspace.DISK, foresee=None)
+    lock_data = stage_lock.read(foresee=None)
     assert lock_data is not None, "Lock data should be readable after re-commit"
     assert lock_data["output_hashes"], "Lock should have output hashes after re-commit"
 
@@ -246,7 +246,7 @@ def test_commit_after_no_commit_run_writes_lock(
 
     # Verify production lock was written
     assert stage_lock.path.exists(), "Lock should be written after commit"
-    lock_data = stage_lock.read(view=workspace.DISK, foresee=None)
+    lock_data = stage_lock.read(foresee=None)
     assert lock_data is not None, "Lock data should be readable"
     assert lock_data["output_hashes"], "Lock should have output hashes"
 
@@ -1961,9 +1961,7 @@ def test_named_commit_still_commits_a_stage_whose_lock_an_older_pivot_rewrote(
 
         assert result.exit_code == 0, result.output
         assert _helper_reported(result.output) == {"Committed": ["p/grow"]}, result.output
-        written = lock.StageLock("p/grow", _helper_grow_lock(root).parent.parent).read(
-            view=workspace.DISK, foresee=None
-        )
+        written = lock.StageLock("p/grow", _helper_grow_lock(root).parent.parent).read(foresee=None)
         assert written is not None
         assert "older_format" not in written, written
 

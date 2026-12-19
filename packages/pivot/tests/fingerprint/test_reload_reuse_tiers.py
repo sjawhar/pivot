@@ -14,7 +14,7 @@ from tests import helpers
 from tests.fingerprint import source_races
 
 from pivot import api, discovery, fingerprint, loaded_source, project, skip
-from pivot import registry as pivot_registry
+from pivot import code_files as pivot_code_files
 from pivot import types as pivot_types
 from pivot.executor import worker
 from pivot.storage import state
@@ -369,7 +369,7 @@ def test_no_fingerprint_loader_source_trust_precedes_every_reuse_tier(
     definition["no_fingerprint"] = True
     info["declared_code_files"] = tuple(
         str(code_file.spelled.absolute())
-        for code_file in pivot_registry.code_files(
+        for code_file in pivot_code_files.code_files(
             stage, definition["code_deps"], tmp_path, definition["name"]
         )
     )

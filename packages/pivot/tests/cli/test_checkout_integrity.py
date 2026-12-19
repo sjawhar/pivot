@@ -12,7 +12,7 @@ import pytest
 
 from conftest import isolated_pivot_dir
 from pivot import cli
-from pivot.storage import cache, track
+from pivot.storage import cache, track, workspace
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -75,6 +75,7 @@ def test_checkout_refuses_directory_with_wrong_cached_content(
             pvt,
             root / ".pivot/cache/files",
             published=cache.Published(root / ".pivot/cache/files"),
+            view=workspace.DISK,
         )
         damaged = cache.get_cache_path(root / ".pivot/cache/files", members["files"][0]["hash"])
         damaged.chmod(0o644)

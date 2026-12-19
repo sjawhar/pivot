@@ -554,13 +554,15 @@ case of either class is in that class:
      prediction's reads of that remote, as the run reads no row after its own
      such failure; any other failure, such as a digest that does not match, is
      that object's alone, and the remote stays readable.
-   - Under gVisor, `access(2)` refuses a write on a read-only mount for a FIFO or
-     a device too, while its open succeeds, as it does on Linux; so a prediction
-     there refuses a lock the run opens.
 
 A command-line usage error is outside this rule. A process whose real and
 effective user or group differ is not: every access read Pivot makes uses the
 effective ids where the platform supports them, as the run's opens do.
+
+A platform whose access check disagrees with its open is outside it as well:
+under gVisor, `access(2)` refuses a write on a read-only mount for a FIFO or a
+device, which Linux allows as the open does, so a prediction there refuses a
+lock the run opens.
 
 The first stage a run sends to a worker starts its worker pool, which first
 refuses a project file that would hide a module its workers import. A prediction

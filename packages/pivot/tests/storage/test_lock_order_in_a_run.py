@@ -236,7 +236,7 @@ def test_current_stages_dir_is_the_directory_a_read_of_the_lock_takes_and_says_n
     try:
         _record_written(root, written)
         stage_lock = lock.StageLock(stage_name, stages_dir)
-        stage_lock.read(view=workspace.DISK, foresee=None)
+        stage_lock.read(foresee=None)
     finally:
         state_dir_mod.end_invocation(token)
 

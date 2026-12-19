@@ -17,7 +17,7 @@ from pivot import compose, exceptions, loaders, run_history
 from pivot.engine import graph as engine_graph
 from pivot.engine.scheduler import Scheduler
 from pivot.registry import RegistryStageInfo
-from pivot.storage import listing, lock, workspace
+from pivot.storage import listing, lock
 from pivot.types import (
     ArtifactIdentity,
     ArtifactRef,
@@ -118,7 +118,7 @@ def test_lock_write_then_read_returns_the_written_data(
         stage_lock = lock.StageLock(stage_name, pathlib.Path(tmp))
         stage_lock.path.parent.mkdir(parents=True, exist_ok=True)
         stage_lock.write(data, hashed_dirs=hashed_dirs)
-        assert stage_lock.read(view=workspace.DISK, foresee=None) == data
+        assert stage_lock.read(foresee=None) == data
 
 
 _member_names = st.lists(st.text(max_size=6), min_size=1, max_size=3).map("/".join)
@@ -156,7 +156,7 @@ def test_lock_write_never_produces_a_lock_read_refuses(relpath: str, empty_dir: 
         except exceptions.InvalidPathError:
             assert not stage_lock.path.exists()
             return
-        assert stage_lock.read(view=workspace.DISK, foresee=None) == data
+        assert stage_lock.read(foresee=None) == data
 
 
 @_SETTINGS
@@ -166,7 +166,7 @@ def test_lock_read_treats_arbitrary_bytes_as_missing_or_valid(content: bytes) ->
         stage_lock = lock.StageLock("p/stage", pathlib.Path(tmp))
         stage_lock.path.parent.mkdir(parents=True)
         stage_lock.path.write_bytes(content)
-        result = stage_lock.read(view=workspace.DISK, foresee=None)
+        result = stage_lock.read(foresee=None)
         assert result is None or isinstance(result["code_manifest"], dict)
 
 
@@ -199,7 +199,7 @@ def test_lock_read_treats_wrongly_typed_identity_fields_as_missing(
     stage_lock = lock.StageLock("p/stage", tmp_path)
     stage_lock.path.parent.mkdir(parents=True)
     stage_lock.path.write_text(yaml.safe_dump(document))
-    assert stage_lock.read(view=workspace.DISK, foresee=None) is None
+    assert stage_lock.read(foresee=None) is None
 
 
 @pytest.mark.parametrize(
@@ -217,7 +217,7 @@ def test_lock_read_treats_non_mapping_manifest_or_params_as_missing(
     stage_lock.path.parent.mkdir(parents=True)
     document = {"code_manifest": code_manifest, "params": params, "deps": [], "outs": []}
     stage_lock.path.write_text(yaml.safe_dump(document))
-    assert stage_lock.read(view=workspace.DISK, foresee=None) is None
+    assert stage_lock.read(foresee=None) is None
 
 
 # =============================================================================

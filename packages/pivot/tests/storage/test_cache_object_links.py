@@ -780,7 +780,7 @@ def test_publish_tree_resolves_a_symlinked_cache_directory(tmp_path: pathlib.Pat
 
     assert sorted(p.name for p in tree.iterdir()) == [e["relpath"] for e in output_members["files"]]
     assert not cache._tree_layout_marker(tree).exists()
-    assert cache._ensure_tree_complete(tree, members, cache_dir, repair=True, foresee=None)
+    assert cache._ensure_tree_complete(tree, members, cache_dir, repair=True, prediction=None)
     assert cache._tree_layout_marker(tree).exists()
 
 

@@ -183,7 +183,11 @@ class _RerunScope(NamedTuple):
         left_out = dict[str, exceptions.DependencyNotFoundError]()
         if self.store is not None:
             runnable = engine_graph.get_runnable_stages(
-                self.all_stages, self.store(), all_pipelines=True, on_error=OnError.KEEP_GOING
+                self.all_stages,
+                self.store(),
+                view=workspace.DISK,
+                all_pipelines=True,
+                on_error=OnError.KEEP_GOING,
             )
             left_out = runnable.left_out
             stages = list(runnable.stages or self.all_stages)
@@ -655,7 +659,7 @@ def _read_map_keys(
     lock_data = decided.locks.get(source.producer)
     if lock_data is None and not map_run.no_commit:
         lock_data = expansion.stage_lock(producer, default_state_dir).read(
-            view=workspace.DISK, cache_dir=files_dir, foresee=None
+            cache_dir=files_dir, foresee=None
         )
     with contextlib.ExitStack() as held:
         if map_run.no_commit:
@@ -744,14 +748,12 @@ def _remove_orphans(
                 producer,
                 default_state_dir=default_state_dir,
                 cache_dir=files_dir,
-                view=workspace.DISK,
             ),
             writes=writes,
             removes=not map_run.no_commit,
             project_root=map_run.project_root,
             default_state_dir=default_state_dir,
             cache_dir=files_dir,
-            published=cache.Published(files_dir),
         ) as orphaned:
             for instance in orphaned:
                 try:
@@ -2165,7 +2167,7 @@ class Engine:
         (``engine.graph.is_leave_out_mode``); else, and before such an engine takes its run, the
         session's rerun of the stages a reload reruns (``_rerun_scope``), with the session's run
         options and error mode. Either is a watch or serve session's run where this engine
-        watches the filesystem, as each run it starts then is (``PredictedRunOptions.watching``).
+        watches the filesystem, as each run it starts then is (``PredictedRunOptions.session_run``).
         It reads the state the event loop writes, so it runs there; ``RunPrediction.predicted``
         names the rerun's stages from the disk, off the loop."""
         watching = self._watches_filesystem()
@@ -2188,7 +2190,7 @@ class Engine:
             leave_out=leave_out,
             checkout_missing=request["checkout_missing"],
             allow_uncached_incremental=request["allow_uncached_incremental"],
-            watching=watching,
+            session_run=watching,
         )
         return RunPrediction(request, options, rerun)
 
@@ -3726,7 +3728,7 @@ class Engine:
             stage_state_dir = registry.get_stage_state_dir(stage_info, state_dir)
             stages_dir = lock.get_stages_dir(stage_state_dir)
             stage_lock = lock.StageLock(stage_name, stages_dir)
-            lock_data = stage_lock.read(view=workspace.DISK, foresee=None)
+            lock_data = stage_lock.read(foresee=None)
 
             summary = list[OutputChangeSummary]()
             new_hashes = dict[types.ArtifactIdentity, str]()

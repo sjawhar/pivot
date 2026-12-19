@@ -171,15 +171,9 @@ def test_a_record_opens_each_database_once_and_parses_each_lock_once(
 
     token = state_dir_mod.begin_invocation(report=False)
     try:
-        first = [
-            lock.StageLock(name, stages_dir).read(view=workspace.DISK, foresee=None)
-            for name in names
-        ]
+        first = [lock.StageLock(name, stages_dir).read(foresee=None) for name in names]
         first_parses, first_calls = len(parsed), list(calls)
-        second = [
-            lock.StageLock(name, stages_dir).read(view=workspace.DISK, foresee=None)
-            for name in names
-        ]
+        second = [lock.StageLock(name, stages_dir).read(foresee=None) for name in names]
     finally:
         state_dir_mod.end_invocation(token)
 

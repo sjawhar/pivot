@@ -16,7 +16,7 @@ from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
 from pivot.remote import config as remote_config
 from pivot.remote import sync as transfer
-from pivot.storage import cache, listing, lock, ownership, track
+from pivot.storage import cache, listing, lock, ownership, track, workspace
 from pivot.types import HashInfo, LockData, PipelineStatus, PipelineStatusInfo, is_dir_hash
 
 if TYPE_CHECKING:
@@ -107,7 +107,11 @@ def _check_tracked_listing(
     published: cache.Published,
 ) -> None:
     """Refuse a tracked directory's committed ``.pvt.listing`` that does not hash to its
-    ``.pvt``'s record (``pvt_data``) or cannot be read (CorruptListingError, naming it)."""
+    ``.pvt``'s record (``pvt_data``) or cannot be read (CorruptListingError, naming it), the
+    ``.pvt`` and listing read as the run's start reads them at its step 4: verify's walk predicts
+    a run that restores nothing there, so the workspace with nothing removed
+    (``workspace.Foreseen.empty()``), and the cache as the walk's model of it gives it
+    (``published``)."""
     if pvt_data is None or "nfiles" not in pvt_data:
         return
     try:
@@ -117,6 +121,7 @@ def _check_tracked_listing(
             files_dir,
             on_stale=listing.OnStale.REFUSE,
             published=published,
+            view=workspace.Foreseen.empty(),
         )
     except exceptions.ListingMissingError:
         return
@@ -155,7 +160,8 @@ def _tracked_input_objects(
 ) -> dict[str, str]:
     """The cache objects that restore the tracked data holding the pipeline input at
     ``input_path`` (project-relative), by workspace path: every tracked file or directory at,
-    under or above it, a directory's listing object and each file it lists.
+    under or above it, a directory's listing object and each file it lists, each listing read as
+    ``_check_tracked_listing`` reads it.
 
     These are what pull fetches for the input (``sync.get_target_hashes``) and what checkout
     restores it from. The lock's dependency hash of a directory input leaves out what
@@ -184,6 +190,7 @@ def _tracked_input_objects(
                 files_dir,
                 on_stale=listing.OnStale.REFUSE,
                 published=published,
+                view=workspace.Foreseen.empty(),
             )
         except exceptions.ListingMissingError:
             continue
@@ -214,7 +221,7 @@ def _get_stage_lock_hashes(
     state_dir = registry.get_stage_state_dir(stage_info, default_state_dir)
     files_dir = config.locate_cache_dir() / "files"
     stage_lock = lock.StageLock(stage_name, lock.get_stages_dir(state_dir))
-    lock_data = stage_lock.read(cache_dir=files_dir, view=stores.view, foresee=stores)
+    lock_data = stage_lock.read(cache_dir=files_dir, foresee=stores)
     if lock_data is None:
         return {}, {}
 
@@ -270,7 +277,7 @@ def _get_stage_lock_hashes(
                     producer_lock = lock.StageLock(identity.producer, producer_dir)
                     producer_locks[identity.producer] = (
                         producer_lock,
-                        producer_lock.read(cache_dir=files_dir, view=stores.view, foresee=stores),
+                        producer_lock.read(cache_dir=files_dir, foresee=stores),
                     )
                 producer_lock, producer_data = producer_locks[identity.producer]
                 committed = producer_lock.output_listing_path(identity)
@@ -390,7 +397,7 @@ def _get_stage_missing_hashes(
         info = cli_helpers.get_stage(stage_name)
         stage_dir = registry.get_stage_state_dir(info, config.locate_state_dir())
         record = lock.StageLock(stage_name, lock.get_stages_dir(stage_dir)).read(
-            cache_dir=config.locate_cache_dir() / "files", view=stores.view, foresee=stores
+            cache_dir=config.locate_cache_dir() / "files", foresee=stores
         )
         if record is not None and "reads" in record:
             for content_hash in record["reads"]:
@@ -690,7 +697,7 @@ def verify(
     # keep the listings a lock an older pivot wrote holds inline in the walk's model of the cache,
     # where the run's reads store them. A stage's own .pvt member of its output, in any pipeline,
     # is no tracked file or directory; verify's own checks share one scan of the .pvt files.
-    stores = walked.lock_stores()
+    stores = walked.stores
     tracked_files = _project_tracked_files(
         cli_helpers.own_member_skip(
             cache_dir / "files", refuse_unreadable_lock=True, foresee=stores

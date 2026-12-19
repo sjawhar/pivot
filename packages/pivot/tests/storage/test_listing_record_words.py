@@ -105,7 +105,7 @@ def test_a_walked_row_names_the_run_cache_row(
     default_state_dir = config.locate_state_dir()
     files_dir = config.locate_cache_dir() / "files"
     lock_data = expansion.stage_lock(producer, default_state_dir).read(
-        cache_dir=files_dir, view=workspace.DISK, foresee=None
+        cache_dir=files_dir, foresee=None
     )
     assert lock_data is not None
     record = expansion.recorded_directory(producer["outs"][0].identity, lock_data)
@@ -324,7 +324,6 @@ def row_commit(
     assert (
         stage_lock.read(
             cache_dir=set_project_root / ".pivot" / "cache" / "files",
-            view=workspace.DISK,
             foresee=None,
         )
         == row_data
@@ -336,10 +335,7 @@ def _helper_moved_lock(root: pathlib.Path, row_data: types.LockData) -> lock.Sta
     """Read the existing lock after a real core.state_dir change, without moving its listing."""
     config_io.set_config_value("core.state_dir", ".state")
     moved = lock.StageLock("p/plan", root / ".state" / "stages")
-    assert (
-        moved.read(cache_dir=root / ".state" / "cache" / "files", view=workspace.DISK, foresee=None)
-        == row_data
-    )
+    assert moved.read(cache_dir=root / ".state" / "cache" / "files", foresee=None) == row_data
     assert moved.read_path == root / ".pivot" / "stages" / "p" / "plan.lock"
     return moved
 

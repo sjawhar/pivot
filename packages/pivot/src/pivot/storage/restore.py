@@ -737,7 +737,7 @@ def _read_claims(
     stage_lock = lock.StageLock(
         stage_target["stage_name"], lock.get_stages_dir(stage_target["state_dir"])
     )
-    lock_data = stage_lock.read(cache_dir=files_dir, view=workspace.DISK, foresee=None)
+    lock_data = stage_lock.read(cache_dir=files_dir, foresee=None)
     paths = dict[types.ArtifactIdentity, pathlib.Path]()
     if lock_data is not None:
         recorded_paths = (

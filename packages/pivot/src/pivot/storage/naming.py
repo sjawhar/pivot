@@ -1344,7 +1344,7 @@ def check_use(
     """
     if not cache_root.is_dir():
         return {}
-    writes = _RegistrationWrites(foresee=True)
+    writes = _RegistrationWrites(made=False)
     _enter_unit(cache_root, (project_root, state_dir), writes)
     return writes.refused
 
@@ -1451,7 +1451,7 @@ def _rotation_problem(*nonces: pathlib.Path) -> OSError | None:
 @final
 class _RegistrationWrites:
     """Each write point of a naming unit and its registration (``_enter_unit``, ``_register``),
-    one method each: made, as a command makes it, or foreseen (``foresee``), as a command that
+    one method each: made, as a command makes it, or foreseen (``made`` False), as a command that
     only plans a run checks it (``check_use``, ``register_refuses_links``).
 
     A foreseen write makes nothing: it raises the error the write meets as a read tells (the
@@ -1468,22 +1468,22 @@ class _RegistrationWrites:
     ``stop`` is set, a wait for the naming lock ends with ``exceptions.RunStopped``.
     """
 
-    def __init__(self, *, foresee: bool = False, stop: threading.Event | None = None) -> None:
-        self.foresee: bool = foresee
+    def __init__(self, *, made: bool = True, stop: threading.Event | None = None) -> None:
+        self.made: bool = made
         self.refused: dict[str, str] = dict[str, str]()
         self._stop: threading.Event | None = stop
         self._locks: dict[pathlib.Path, int] = dict[pathlib.Path, int]()
         self._nonces: dict[pathlib.Path, int] = dict[pathlib.Path, int]()
 
     def make_cache_dir(self, cache_dir: pathlib.Path) -> None:
-        if not self.foresee:
+        if self.made:
             config.make_dirs(cache_dir)
         elif (error := state_dir_mod.made_dirs_problem(cache_dir, workspace.DISK)) is not None:
             raise error
 
     def open_lock(self, path: pathlib.Path) -> None:
         """Open a naming lock file (``cache.open_cache_lock``)."""
-        if not self.foresee:
+        if self.made:
             self._locks[path] = cache.open_cache_lock(path)
         elif state_dir_mod.on_read_only(workspace.DISK, path.parent):
             raise state_dir_mod.os_error(errno.EROFS, path)
@@ -1493,7 +1493,7 @@ class _RegistrationWrites:
     def lock(self, ts_path: pathlib.Path, nm_path: pathlib.Path) -> None:
         """Hold the naming lock shared, entered through the turnstile. A foreseen unit waits for
         no collection."""
-        if self.foresee:
+        if not self.made:
             return
         ts_fd, nm_fd = self._locks[ts_path], self._locks[nm_path]
         try:
@@ -1520,7 +1520,7 @@ class _RegistrationWrites:
         self._locks.clear()
 
     def make_dir(self, directory: pathlib.Path, *, parents: bool = False) -> None:
-        if not self.foresee:
+        if self.made:
             directory.mkdir(parents=parents, exist_ok=True)
             return
         error = (
@@ -1535,7 +1535,7 @@ class _RegistrationWrites:
         """Make ``target`` a file holding ``value``, by a link of a staged file, unless one is
         there already (another writer's link won): whether this one did. With ``shared`` every
         user of the cache can read it, whatever the umask."""
-        if self.foresee:
+        if not self.made:
             if (error := _creation_problem(target.parent)) is not None:
                 raise error
             return True
@@ -1556,7 +1556,7 @@ class _RegistrationWrites:
             staged.unlink(missing_ok=True)
 
     def open_nonce(self, path: pathlib.Path) -> None:
-        if not self.foresee:
+        if self.made:
             self._nonces[path] = _open_nonce_file(path)
         elif (error := _opened_problem(path, follow=False, needs=os.R_OK | os.W_OK)) is not None:
             raise error
@@ -1564,7 +1564,7 @@ class _RegistrationWrites:
     def rotate(self, state_nonce: pathlib.Path, register_nonce: pathlib.Path) -> None:
         """Write one fresh nonce to both nonce files this registration opened, truncating each
         (``_rotate_nonces``)."""
-        if not self.foresee:
+        if self.made:
             _rotate_nonces(self._nonces[state_nonce], self._nonces[register_nonce], truncate=True)
         elif (error := _rotation_problem(state_nonce, register_nonce)) is not None:
             raise error
@@ -1575,20 +1575,20 @@ class _RegistrationWrites:
         self._nonces.clear()
 
     def replace(self, path: pathlib.Path, data: bytes) -> None:
-        if not self.foresee:
+        if self.made:
             _replace_readable(str(path), data)
         elif (error := _replaced_problem(path)) is not None:
             raise error
 
     def unlink(self, path: pathlib.Path) -> None:
-        if not self.foresee:
+        if self.made:
             path.unlink(missing_ok=True)
         elif stat.S_ISDIR(_lstat_mode(path)):
             raise state_dir_mod.os_error(errno.EISDIR, path)
 
     def rotate_remembered(self, key: _RegistrationKey) -> None:
         """``_rotate_view_nonce``, through the nonce files the memo holds open."""
-        if not self.foresee:
+        if self.made:
             _rotate_view_nonce(key)
             return
         verified = _VERIFIED_REGISTRATIONS[key]
@@ -1599,7 +1599,7 @@ class _RegistrationWrites:
             raise error
 
     def forget(self, key: _RegistrationKey) -> None:
-        if not self.foresee:
+        if self.made:
             _forget_registration(key)
 
     def remember(  # noqa: PLR0913 - the registration's evidence the memo checks
@@ -1613,7 +1613,7 @@ class _RegistrationWrites:
     ) -> None:
         """Keep the registration just made as ``key``'s in the memo
         (``_VERIFIED_REGISTRATIONS``), its nonce files open, where its evidence can be read."""
-        if self.foresee:
+        if not self.made:
             return
         state_dir = key[2]
         id_path = str(_project_id_path(state_dir))
@@ -1642,12 +1642,12 @@ class _RegistrationWrites:
         )
 
     def allow_links(self, cache_dir: pathlib.Path, root: pathlib.Path) -> None:
-        if not self.foresee:
+        if self.made:
             cache.allow_links_from((cache_dir, root))
 
     def refuse_links(self, cache_dir: pathlib.Path, root: pathlib.Path) -> None:
         self.refused = cache.unregistered_roots(cache_dir, (cache_dir, root))
-        if not self.foresee:
+        if self.made:
             cache.refuse_links_from(cache_dir, (cache_dir, root))
 
     def confirm_listed_caches(
@@ -1655,7 +1655,7 @@ class _RegistrationWrites:
     ) -> None:
         """``_confirm_listed_caches``, which writes only in the project's other caches and fails
         nothing, so a foreseen unit passes it."""
-        if not self.foresee:
+        if self.made:
             _confirm_listed_caches(cache_dir, project_root, state_dir, self)
 
 

@@ -170,27 +170,23 @@ class WalkResult(NamedTuple):
     """Each instance no plan holds that the run's removals remove, as the walk decided them
     (``orphans.orphan_removal``), mapped to its mapped stage or the stage no longer mapped
     that keeps it: the one list every report of a removal names (``removed_instances``)."""
-    workspace: workspace_mod.Foreseen
-    """The walk's view of the workspace as the run's writes leave it once the walk ends
-    (``settle.Foresight.workspace``): each entry the run's removals and restores delete, those of
-    a removal that fails partway included, and each write bit they set."""
+    stores: lock.ForeseenStores
+    """The walk's stores once it ends (``settle.Foresight.lock_stores``): its model of the cache
+    as the run's downloads and reads of locks leave it, each listing a lock an older pivot wrote
+    holds inline among it, and its view of the workspace as the run's writes leave it
+    (``workspace``). A command's own reads of locks after its walk take them, so they write
+    nothing in the cache and find those listings (``pivot verify``)."""
     held_back: set[str]
     """Each mapped stage the walk reached and left unexpanded that the run never expands: it
     reads the output of a stage or mapped stage the run fails or blocks, so the run blocks it
     (``_Walk.held_back``)."""
-    published: cache.Published
-    """The walk's model of the cache as the run's downloads and reads of locks leave it
-    (``settle.Foresight.published``), each listing a lock an older pivot wrote holds inline
-    among it (``lock.ForeseenStores``): with ``workspace``, how a command's own reads of locks
-    after its walk write nothing in the cache and find those listings (``lock_stores``)."""
 
-    def lock_stores(self) -> lock.ForeseenStores:
-        """How a command's own reads of locks after the walk (``pivot verify``'s) keep the
-        listings a lock an older pivot wrote holds inline, which the run's reads store in the
-        cache: in the walk's model of the cache (``published``), writing nothing, the store's
-        staging and every such read reading the workspace through the walk's view as the run's
-        writes leave it once the walk ends (``workspace``)."""
-        return lock.ForeseenStores(self.published, self.workspace)
+    @property
+    def workspace(self) -> workspace_mod.Foreseen:
+        """The walk's view of the workspace as the run's writes leave it once the walk ends
+        (``settle.Foresight.workspace``): each entry the run's removals and restores delete,
+        those of a removal that fails partway included, and each write bit they set."""
+        return self.stores.view
 
     def current(self, explanation: StageExplanation) -> bool:
         """Whether the run takes the stage ``explanation`` explains, as this walk decided it, as
@@ -257,9 +253,8 @@ class WalkResult(NamedTuple):
             {name: effects for name, effects in self.effects.items() if name in kept},
             self.remote_reads,
             dict(self.removed),
-            self.workspace,
+            self.stores,
             set[str](),
-            self.published,
         )
 
 
@@ -279,9 +274,8 @@ def no_walk() -> WalkResult:
         {},
         None,
         {},
-        workspace_mod.Foreseen.empty(),
+        lock.ForeseenStores.apart(None),
         set[str](),
-        cache.Published(None),
     )
 
 
@@ -689,7 +683,7 @@ class _WalkRows(settle.RowReads):
     """A walk's reads of its stages' rows on its remote (``run_cache.lookup_row``), which download
     nothing into the cache and give the stage's result no miss line. Each read checks the row
     against this walk's own model of the cache (``published``) and view of the workspace
-    (``foresee``), taking the remote's answers from the command's record of them
+    (``prediction``), taking the remote's answers from the command's record of them
     (``RemoteReads.answers``), so the command sends the remote each request once. A miss other
     than no row is named by the first walk of the command that reads that row, where its
     warnings are given, as the run that walk predicts names it: a walk whose warnings the command
@@ -704,7 +698,7 @@ class _WalkRows(settle.RowReads):
     each stage's are kept in its ``StageEffects`` for a later walk of the command. The model's
     other writers are the walk's reads of locks an older pivot wrote, which store the listings
     such a lock holds inline (``lock.ForeseenStores``), and a later walk's application of a kept
-    stage's effects (``_apply``). With ``foresee``, a prediction of the run (``walk_plan``), each
+    stage's effects (``_apply``). With ``prediction``, a prediction of the run (``walk_plan``), each
     read foresees the downloads the run's read makes into the cache, and names the miss a
     download there meets as the run names it; the stage-only walk (``walk_run_cache``) does not:
     a pull fetches the rows it finds, and its own download names a failure."""
@@ -718,7 +712,7 @@ class _WalkRows(settle.RowReads):
         listings: dict[str, listing.DirListing],
         effects: dict[str, StageEffects],
         published: cache.Published,
-        foresee: workspace_mod.Foreseen | None,
+        prediction: workspace_mod.Foreseen | None,
     ) -> None:
         # This walk's own finding, from an answer it takes in its order: the command's can come
         # from a row this walk reaches after others
@@ -731,7 +725,7 @@ class _WalkRows(settle.RowReads):
         self._listings: dict[str, listing.DirListing] = listings
         self._effects: dict[str, StageEffects] = effects
         self._published: cache.Published = published
-        self._foresee: workspace_mod.Foreseen | None = foresee
+        self._prediction: workspace_mod.Foreseen | None = prediction
 
     @override
     def row(
@@ -770,7 +764,7 @@ class _WalkRows(settle.RowReads):
                 jobs=self._jobs,
                 listings=listings,
                 downloaded=landed,
-                foresee=self._foresee,
+                prediction=self._prediction,
             )
         )
         if isinstance(found, run_cache.RowMiss) and found.kind != "no_row":
@@ -1037,7 +1031,7 @@ class _Walk:
                     project_root=self.project_root,
                     default_state_dir=self.default_state_dir,
                     cache_dir=files_dir,
-                    foresee=self._lock_stores,
+                    foresee=self.foresight.lock_stores(),
                 )
             return
         lock_data = self.result.restored_locks.get(producer, self.result.locks.get(producer))
@@ -1046,7 +1040,7 @@ class _Walk:
             functools.partial(self._source_keys, source, lock_data),
             keys_by_source=self.keys_by_source,
             checks=self.checks,
-            foresee=self._lock_stores,
+            foresee=self.foresight.lock_stores(),
         )
         self.result.unknown.extend(reached.unknown)
         added = expansion.add_instances(self.pipeline, name, reached.planned)
@@ -1171,12 +1165,11 @@ class _Walk:
             self.stages[template["source"].producer],
             planned,
             current,
-            writes=orphans_mod.RemovalWrites(self.store, foreseen=self.foresight.restores),
+            writes=orphans_mod.RemovalWrites(self.store, foresight=self.foresight),
             removes=self.removes,
             project_root=self.project_root,
             default_state_dir=self.default_state_dir,
             cache_dir=files_dir,
-            published=self.foresight.published,
         ) as orphaned:
             for instance in orphaned:
                 self._removal(info, instance, orphans_mod.KEY_LEFT_THE_PLAN, name, name)
@@ -1201,16 +1194,15 @@ class _Walk:
     ) -> None:
         """The run's removal of ``instance``, an instance of ``info``'s stage no plan holds, as
         the shared decision and writes give it (``orphans.orphan_removal``), each write foreseen
-        through the walk's view (``orphans.RemovalWrites`` with the walk's
-        ``cache.ForeseenRestores``), each ``*.pvt`` read as the run's downloads so far leave the
-        cache, writing nothing: each entry it deletes and each write bit it sets join the view as
-        the walk foresees them, kept, as the run keeps them, whatever it meets next, and join the
-        effects of mapped stage ``template``, the one that removes it, where given
-        (``_recording``). Where the run removes it, it joins ``WalkResult.removed``, with
-        ``owner``, its mapped stage or stage."""
+        through the walk's view (``orphans.RemovalWrites`` with the walk's ``settle.Foresight``),
+        each ``*.pvt`` read as the run's downloads so far leave the cache, writing nothing: each
+        entry it deletes and each write bit it sets join the view as the walk foresees them, kept,
+        as the run keeps them, whatever it meets next, and join the effects of mapped stage
+        ``template``, the one that removes it, where given (``_recording``). Where the run removes
+        it, it joins ``WalkResult.removed``, with ``owner``, its mapped stage or stage."""
         files_dir = self.store.cache_dir
         assert files_dir is not None, "a walk that removes an instance has a cache"
-        writes = orphans_mod.RemovalWrites(self.store, foreseen=self.foresight.restores)
+        writes = orphans_mod.RemovalWrites(self.store, foresight=self.foresight)
         with self._recording(template):
             removal = orphans_mod.orphan_removal(
                 info,
@@ -1235,14 +1227,6 @@ class _Walk:
         return self.foresight.workspace.recording(
             _effects_of(self.result.effects, stage_name).workspace
         )
-
-    @property
-    def _lock_stores(self) -> lock.ForeseenStores:
-        """How the walk's reads of locks keep the listings a lock an older pivot wrote holds
-        inline, which the run's reads store in the cache: in the walk's model of the cache,
-        writing nothing, the store's staging and every such read reading the workspace through
-        the walk's view."""
-        return lock.ForeseenStores(self.foresight.published, self.foresight.workspace)
 
     @contextlib.contextmanager
     def _stores_of(self, stage_name: str) -> Iterator[None]:
@@ -1331,7 +1315,7 @@ class _Walk:
             tracked=self.tracked,
             remote=None if self.rows is None else self.rows.row,
             published=self.foresight.published,
-            foresee=self._lock_stores,
+            foresee=self.foresight.lock_stores(),
         )
         self._record(step.name, decided.decision, decided)
         return decided.decision.explanation
@@ -1356,7 +1340,8 @@ class _Walk:
 
     def _prepare(self, info: RegistryStageInfo) -> decision_inputs.Prepared:
         """The stage ``info`` registers, prepared as the run prepares it, holding
-        ``fingerprinting`` (``decision_inputs.prepare_held``)."""
+        ``fingerprinting`` (``decision_inputs.prepare_held``), each code file the run's start
+        restores taking the restore's digest (``decision_inputs.restored_code``)."""
         return decision_inputs.prepare_held(
             self.fingerprinting,
             self.pipeline,
@@ -1364,6 +1349,7 @@ class _Walk:
             overrides=self.overrides,
             project_root=self.project_root,
             view=self.foresight.workspace,
+            restored=decision_inputs.restored_code(self.tracked),
         )
 
     def _prepare_kept(self, info: RegistryStageInfo) -> decision_inputs.Prepared:
@@ -1407,6 +1393,9 @@ class _WalkInputs(NamedTuple):
     # ``start.Start.removes``; False for the stage-only walk, which expands nothing
     removes: bool
     tracked: Mapping[str, PvtData] | None
+    # The workspace as the run's start finds it once step 4 ran, through which each directory of
+    # ``tracked`` is read (``start.Start.tracked_view``)
+    tracked_view: state_dir_mod.View
     # The missing tracked files the plan's restore brings back before any stage reads them, each
     # directory those restores make writable and each entry they delete, which the walk's reads
     # find as the run's do
@@ -1443,9 +1432,9 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
     shown: Callable[[str], bool] | None = None,
     remote_reads: RemoteReads | None = None,
 ) -> WalkResult:
-    """Walk ``order`` (``walk_plan``, ``walk_run_cache``); ``foresee_downloads`` is
-    ``_WalkRows``' ``foresee``, ``shown`` is ``_Walk.shown``, and ``remote_reads`` is
-    ``walk_plan``'s."""
+    """Walk ``order`` (``walk_plan``, ``walk_run_cache``); ``foresee_downloads`` gives
+    ``_WalkRows`` the walk's view as its ``prediction``, ``shown`` is ``_Walk.shown``, and
+    ``remote_reads`` is ``walk_plan``'s."""
     with state_dir_mod.entry_invocation(pipeline.resolved_state_dirs):
         if inputs.refusal is None:
             store = _make_workspace_store(pipeline)
@@ -1492,7 +1481,7 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
             else functools.partial(_object_bytes, remote_reads),
         )
         result = (
-            no_walk()._replace(remote_reads=remote_reads, published=published)
+            no_walk()._replace(remote_reads=remote_reads)
             if known is None
             else WalkResult(
                 dict(known.explanations),
@@ -1508,9 +1497,8 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
                 dict(known.effects),
                 remote_reads,
                 dict(known.removed),
-                workspace_mod.Foreseen.empty(),
+                lock.ForeseenStores.apart(None),
                 set[str](),
-                published,
             )
         )
         read_listings: explain.ReadListings = {}
@@ -1540,6 +1528,7 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
                 files=tracked_files,
                 trie=None if tracked_files is None else _tracked_trie(tracked_files),
                 restored=None if restoring is None else explain.RestoredTracked.of(restoring, view),
+                start=inputs.tracked_view,
             ),
             rows=None
             if remote is None or remote_reads is None or store.cache_dir is None
@@ -1550,7 +1539,7 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
                 listings=result.listings,
                 effects=result.effects,
                 published=published,
-                foresee=view if foresee_downloads else None,
+                prediction=view if foresee_downloads else None,
             ),
             foresight=settle.Foresight(
                 published,
@@ -1599,7 +1588,7 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
                 refused=mapped["refused"],
                 waits_on={t: mapped["waits_on"][t] for t in templates if t in mapped["waits_on"]},
             ),
-            workspace=walk.foresight.workspace,
+            stores=walk.foresight.lock_stores(),
             held_back=walk.held_back,
         )
 
@@ -1677,6 +1666,7 @@ def walk_plan(  # noqa: PLR0913 - the plan beside the run's options
                 no_commit=plan.no_commit,
                 removes=plan.removes,
                 tracked=plan.tracked,
+                tracked_view=plan.tracked_view,
                 restorable=plan.found.restorable_tracked,
                 refusal=plan.refusal,
                 links_refused=plan.links_refused,
@@ -1742,6 +1732,9 @@ def walk_run_cache(  # noqa: PLR0913 - the walk's options
                     no_commit=False,
                     removes=False,
                     tracked=None,
+                    # Its only tracked paths are those ``restorable`` brings back, each read from
+                    # the listing that restore read (``explain.RestoredTracked.listings``)
+                    tracked_view=workspace_mod.Foreseen.empty(),
                     restorable=restorable,
                     refusal=None,
                     links_refused=None,
@@ -2408,8 +2401,8 @@ def find_orphaned_lock_files(
             continue
         stages_dir = explain.stages_dir(templates[template], default_state_dir)
         try:
-            lock_data = lock.StageLock(instance, stages_dir).read(
-                view=view, warn_old_format=False, foresee=None
+            lock_data = lock.StageLock(instance, stages_dir).read_through(
+                view, warn_old_format=False
             )
         except OSError:
             lock_data = None

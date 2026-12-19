@@ -499,7 +499,8 @@ def restorable_tracked_files(
 ) -> RestorableTracked:
     """The paths of ``tracked`` (the checkout's discovered ``.pvt`` files) the workspace lacks
     whose objects the cache at ``cache_dir`` (the cache object root) holds: a file's object, or
-    a directory's listing and every file object it names; with each directory that the restore
+    a directory's listing and every file object it names; with each directory's listing, read
+    on the disk as checkout finds it, each directory that the restore
     with ``checkout_modes`` links as the cache's whole tree, each directory the restores make
     writable and each entry they delete. A checkout with no targets restores them before any
     stage reads them, so its expansion of the mapped stages (``expand_mapped_stages``'s
@@ -533,6 +534,7 @@ def restorable_tracked_files(
         checkout_modes,
     )
     files = dict[str, track_mod.PvtData]()
+    listings: dict[str, listing.DirListing] = {}
     linked = set[str]()
     foreseen: cache_mod.ForeseenRestores | None = None
     effects = workspace.Effects.none()
@@ -545,7 +547,11 @@ def restorable_tracked_files(
         if types.is_dir_hash(record):
             try:
                 members = track_mod.tracked_members(
-                    pathlib.Path(path), data, cache_dir, published=cache_mod.Published(cache_dir)
+                    pathlib.Path(path),
+                    data,
+                    cache_dir,
+                    published=cache_mod.Published(cache_dir),
+                    view=workspace.DISK,
                 )
             except (exceptions.ListingMissingError, exceptions.CorruptListingError):
                 continue
@@ -577,11 +583,13 @@ def restorable_tracked_files(
         if present:
             continue
         files[path] = data
+        if members is not None:
+            listings[path] = members
         if foresight.linked:
             linked.add(path)
     writable = frozenset[pathlib.Path]() if foreseen is None else foreseen.workspace.bits()
     return tracked_restore.RestorableTracked(
-        files, frozenset(linked), writable, frozenset(effects.removed)
+        files, listings, frozenset(linked), writable, frozenset(effects.removed)
     )
 
 

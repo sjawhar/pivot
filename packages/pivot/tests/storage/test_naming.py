@@ -57,7 +57,7 @@ def test_a_foreseen_make_of_missing_levels_meets_the_error_the_make_meets(
     directory = _MAKE_FAULTS[fault](tmp_path)
 
     with pytest.raises(OSError) as foreseen:
-        _helper_make(naming._RegistrationWrites(foresee=True), method, directory)
+        _helper_make(naming._RegistrationWrites(made=False), method, directory)
     with pytest.raises(OSError) as met:
         _helper_make(naming._RegistrationWrites(), method, directory)
 

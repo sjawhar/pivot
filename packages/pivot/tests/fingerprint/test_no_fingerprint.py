@@ -12,6 +12,7 @@ import pytest
 from tests import helpers
 
 from pivot import (
+    code_files,
     compose,
     decorators,
     discovery,
@@ -19,10 +20,9 @@ from pivot import (
     fingerprint,
     loaders,
     project,
-    registry,
     state_dir,
 )
-from pivot.storage import cache, state
+from pivot.storage import cache, state, workspace
 from pivot.storage import store as store_mod
 from pivot.types import ArtifactIdentity, ArtifactRef, ArtifactTag
 
@@ -128,7 +128,7 @@ def _make_stage_info(
         "declared_code_files": (
             tuple(
                 str(code_file.spelled.absolute())
-                for code_file in registry.code_files(
+                for code_file in code_files.code_files(
                     func, code_deps, project.get_project_root(), func.__name__
                 )
             )
@@ -154,6 +154,16 @@ def _apply_deferred_writes(
 def _read_output(stage_info: WorkerStageInfo, ref: ArtifactRef) -> str:
     store = store_mod.store_from_spec(stage_info["store_spec"])
     return store.checkout(ref).read_text()
+
+
+def _file_entries(
+    func: Callable[..., object], code_deps: list[str], stage_name: str
+) -> dict[str, str]:
+    """The ``file:`` entries a fingerprint computed on the disk gives a ``@no_fingerprint``
+    stage's code files (``code_files.file_entries``)."""
+    return code_files.file_entries(
+        func, code_deps, project.get_project_root(), stage_name, workspace.DISK, None, None
+    ).entries
 
 
 @pytest.fixture
@@ -194,7 +204,7 @@ def test_no_fingerprint_stage_skips_when_unchanged(
     output_queue: mp.Queue[OutputMessage],
     tmp_path: pathlib.Path,
 ) -> None:
-    fingerprint_map = registry._compute_file_fingerprint(_helper_no_fingerprint_stage, [], "no_fp")
+    fingerprint_map = _file_entries(_helper_no_fingerprint_stage, [], "no_fp")
     out = _output_ref("no_fp")
     stage_info = _make_stage_info(
         _helper_no_fingerprint_stage,
@@ -231,7 +241,7 @@ def test_no_fingerprint_reruns_on_source_file_change(
     spec.loader.exec_module(mod)
     decorators.no_fingerprint()(mod.stage_func)
 
-    fp1 = registry._compute_file_fingerprint(mod.stage_func, [], "src_fp")
+    fp1 = _file_entries(mod.stage_func, [], "src_fp")
     assert any(k.startswith("file:") for k in fp1), "Fingerprint should include file: keys"
 
     out = _output_ref("src_fp")
@@ -253,7 +263,7 @@ def test_no_fingerprint_reruns_on_source_file_change(
     spec2.loader.exec_module(mod2)
     decorators.no_fingerprint()(mod2.stage_func)
 
-    fp2 = registry._compute_file_fingerprint(mod2.stage_func, [], "src_fp")
+    fp2 = _file_entries(mod2.stage_func, [], "src_fp")
     assert fp1 != fp2, "Fingerprint should change when source file is modified"
 
     stage_info_changed = _make_stage_info(
@@ -276,7 +286,7 @@ def test_no_fingerprint_reruns_on_code_deps_change(
     (tmp_path / "helper.py").write_text("value = 1\n")
 
     stage_func = helpers.project_module(tmp_path, _CODE_DEP_STAGES).with_code_dep
-    fingerprint_map = registry._compute_file_fingerprint(stage_func, ["helper.py"], "no_fp_dep")
+    fingerprint_map = _file_entries(stage_func, ["helper.py"], "no_fp_dep")
     assert "file:helper.py" in fingerprint_map, "Fingerprint should include helper.py"
 
     out = _output_ref("no_fp_dep")
@@ -293,7 +303,7 @@ def test_no_fingerprint_reruns_on_code_deps_change(
     _apply_deferred_writes("no_fp_dep", stage_info, result1)
 
     (tmp_path / "helper.py").write_text("value = 2\n")
-    fingerprint_changed = registry._compute_file_fingerprint(stage_func, ["helper.py"], "no_fp_dep")
+    fingerprint_changed = _file_entries(stage_func, ["helper.py"], "no_fp_dep")
     stage_info_changed = _make_stage_info(
         stage_func,
         tmp_path,
@@ -315,7 +325,7 @@ def test_no_fingerprint_skip_unrelated_change(
     output_queue: mp.Queue[OutputMessage],
     tmp_path: pathlib.Path,
 ) -> None:
-    fingerprint_map = registry._compute_file_fingerprint(_helper_no_fingerprint_stage, [], "no_fp")
+    fingerprint_map = _file_entries(_helper_no_fingerprint_stage, [], "no_fp")
 
     out = _output_ref("no_fp")
     stage_info = _make_stage_info(
@@ -343,9 +353,7 @@ def test_no_fingerprint_mixed_pipeline(
     ast_fingerprint = fingerprint.get_stage_fingerprint_cached(
         "ast_stage", _helper_ast_fingerprint_stage
     )
-    no_fp_fingerprint = registry._compute_file_fingerprint(
-        _helper_no_fingerprint_stage, [], "no_fp"
-    )
+    no_fp_fingerprint = _file_entries(_helper_no_fingerprint_stage, [], "no_fp")
 
     ast_out = _output_ref("ast_stage")
     no_fp_out = _output_ref("no_fp")
@@ -386,7 +394,7 @@ def test_no_fingerprint_missing_code_deps_file(
     monkeypatch.setattr("pivot.project._project_root_cache", tmp_path)
     stage_func = helpers.project_module(tmp_path, _CODE_DEP_STAGES).missing_dep
     with pytest.raises(FileNotFoundError, match="nonexistent.py"):
-        registry._compute_file_fingerprint(stage_func, ["nonexistent.py"], "missing_dep")
+        _file_entries(stage_func, ["nonexistent.py"], "missing_dep")
 
 
 @pytest.mark.parametrize(

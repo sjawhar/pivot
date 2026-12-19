@@ -641,7 +641,7 @@ def test_a_lock_without_bits_whose_outputs_are_unavailable_gives_the_no_bits_rea
     helpers.register_test_stage(_helper_make, name="make")
     executor.run(pipeline=mock_discovery)
     stage_lock = lock.StageLock("test/make", lock.get_stages_dir(mock_discovery.root / ".pivot"))
-    locked = stage_lock.read(view=workspace_mod.DISK, foresee=None)
+    locked = stage_lock.read(foresee=None)
     assert locked is not None
     locked["output_hashes"] = {
         identity: FileHash(hash=record["hash"], isexec=None)
@@ -1007,6 +1007,8 @@ def test_find_tracked_hash_exact_match() -> None:
         tracked_trie,
         None,
         published=_NO_DOWNLOADS,
+        view=workspace_mod.DISK,
+        restored=None,
     )
 
     assert result is not None
@@ -1025,6 +1027,8 @@ def test_find_tracked_hash_reads_a_member_from_the_committed_listing(
         tracked["tracked_trie"],
         None,
         published=_NO_DOWNLOADS,
+        view=workspace_mod.DISK,
+        restored=None,
     )
 
     assert result == {"hash": _B_CSV_HASH, "isexec": False}
@@ -1047,6 +1051,8 @@ def test_find_tracked_hash_carries_a_members_bit(
         tracked["tracked_trie"],
         None,
         published=_NO_DOWNLOADS,
+        view=workspace_mod.DISK,
+        restored=None,
     )
 
     assert result == {"hash": _B_CSV_HASH, "isexec": isexec}
@@ -1065,6 +1071,8 @@ def test_find_tracked_hash_reads_a_member_from_the_cache_without_a_committed_lis
         tracked["tracked_trie"],
         tracked["cache_dir"],
         published=_NO_DOWNLOADS,
+        view=workspace_mod.DISK,
+        restored=None,
     )
 
     assert result == {"hash": _B_CSV_HASH, "isexec": False}
@@ -1086,6 +1094,8 @@ def test_find_tracked_hash_has_no_hash_for_a_member_when_no_listing_exists(
             tracked["tracked_trie"],
             tracked["cache_dir"],
             published=_NO_DOWNLOADS,
+            view=workspace_mod.DISK,
+            restored=None,
         )
         is None
     )
@@ -1100,6 +1110,8 @@ def test_find_tracked_hash_not_tracked() -> None:
             pygtrie.Trie(),
             None,
             published=_NO_DOWNLOADS,
+            view=workspace_mod.DISK,
+            restored=None,
         )
         is None
     )
@@ -1118,6 +1130,8 @@ def test_find_tracked_hash_not_in_listing(
             tracked["tracked_trie"],
             tracked["cache_dir"],
             published=_NO_DOWNLOADS,
+            view=workspace_mod.DISK,
+            restored=None,
         )
         is None
     )
@@ -1141,6 +1155,8 @@ def test_find_tracked_hash_refuses_an_edited_committed_listing_the_cache_cannot_
             tracked["tracked_trie"],
             tracked["cache_dir"],
             published=_NO_DOWNLOADS,
+            view=workspace_mod.DISK,
+            restored=None,
         )
 
 
@@ -1189,6 +1205,8 @@ def test_find_tracked_hash_reads_past_a_refused_committed_listing_one_a_row_read
                 tracked["tracked_trie"],
                 tracked["cache_dir"],
                 published=published,
+                view=workspace_mod.DISK,
+                restored=None,
             )
             for _ in range(2)
         ]
@@ -1199,6 +1217,8 @@ def test_find_tracked_hash_reads_past_a_refused_committed_listing_one_a_row_read
             tracked["tracked_trie"],
             tracked["cache_dir"],
             published=_NO_DOWNLOADS,
+            view=workspace_mod.DISK,
+            restored=None,
         )
 
     assert predicted == [{"hash": _B_CSV_HASH, "isexec": False}] * 2
@@ -1225,6 +1245,8 @@ def test_find_tracked_hash_reads_a_member_from_an_old_directory_pvt_with_one_war
             tracked["tracked_trie"],
             tracked["cache_dir"],
             published=_NO_DOWNLOADS,
+            view=workspace_mod.DISK,
+            restored=None,
         )
 
     assert result == {"hash": _B_CSV_HASH, "isexec": False}

@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 
     import pygtrie
 
+    from pivot.executor import settle
     from pivot.storage import store as store_mod
 
 
@@ -48,10 +49,9 @@ def current_keys(
     *,
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path,
-    view: state_dir_mod.View,
 ) -> list[tuple[str, str]]:
     """The keys of directory output ``source`` by the lock ``producer`` has now, the cache read
-    as it stands and the workspace through ``view`` (``expansion.read_keys``): what the run reads
+    as it stands and the workspace on the disk (``expansion.read_keys``): what the run reads
     again before it removes the instances whose key left its plan (``orphans_to_remove``). Its
     read of a lock an older pivot wrote stores that lock's inline listings in the cache; a
     prediction's walk reads the producer's lock as it decided it (``status._Walk._source_keys``).
@@ -63,13 +63,11 @@ def current_keys(
     return expansion.read_keys(
         source,
         producer,
-        expansion.stage_lock(producer, default_state_dir).read(
-            view=view, cache_dir=cache_dir, foresee=None
-        ),
+        expansion.stage_lock(producer, default_state_dir).read(cache_dir=cache_dir, foresee=None),
         default_state_dir=default_state_dir,
         cache_dir=cache_dir,
         published=cache.Published(cache_dir),
-        view=view,
+        view=workspace.DISK,
     )
 
 
@@ -288,7 +286,6 @@ def instance_records(
         cache_dir=cache_dir,
         warn_old_format=False,
         warn_newer_format=False,
-        view=lock.view_of(foresee),
         foresee=foresee,
     )
     records = dict[pathlib.Path, types.NoCommitRecord]()
@@ -398,15 +395,15 @@ def no_longer_mapped(stage: str) -> str:
 class RemovalWrites:
     """Each write point of a removal of instances no plan holds, one method each, in the one
     sequence the run's engine and each prediction's walk take (``orphans_to_remove``,
-    ``orphan_removal``): made, as the run makes it, or foreseen (``foreseen`` given), as a
-    prediction checks it.
+    ``orphan_removal``): made, as the run makes it, or foreseen (the walk's ``foresight``
+    given), as a prediction checks it.
 
     A foreseen write makes nothing: it raises the error the write meets as reads tell, so the
     removal ends where and as the run's ends, with the run's warning. What only the write tells
     (another writer holding the database past the wait, a full disk or database, a change
     between the read and the write) is the run's alone. A foreseen lock holds nothing and waits
     for no other process. Each foreseen write reads the workspace through the walk's view
-    (``view``, ``cache.ForeseenRestores.workspace``), and each entry the foreseen removal of the
+    (``view``, ``settle.Foresight.workspace``), and each entry the foreseen removal of the
     outputs or of the files deletes before whatever it meets next joins that view as it is
     deleted, with each write bit its chmods set, as the run keeps them."""
 
@@ -415,11 +412,16 @@ class RemovalWrites:
         store: store_mod.WorkspaceStore,
         *,
         stop: threading.Event | None = None,
-        foreseen: cache.ForeseenRestores | None = None,
+        foresight: settle.Foresight | None = None,
     ) -> None:
         self._store: store_mod.WorkspaceStore = store
         self._stop: threading.Event | None = stop
-        self._foreseen: cache.ForeseenRestores | None = foreseen
+        self._foresight: settle.Foresight | None = foresight
+
+    @property
+    def _foreseen(self) -> cache.ForeseenRestores | None:
+        """The walk's foreseen restores, a prediction's; None for the run."""
+        return None if self._foresight is None else self._foresight.restores
 
     @property
     def view(self) -> state_dir_mod.View:
@@ -427,14 +429,11 @@ class RemovalWrites:
         disk."""
         return workspace.DISK if self._foreseen is None else self._foreseen.workspace
 
-    def lock_stores(self, published: cache.Published) -> lock.ForeseenStores | None:
+    def lock_stores(self) -> lock.ForeseenStores | None:
         """How the removal's lock reads keep the listings a lock an older pivot wrote holds
         inline (``lock.StageLock.read``): the run's store them in the cache and read the disk
-        (None); a prediction's keep them in ``published``, the walk's model of the cache, writing
-        nothing, the store's staging and the read itself reading through the walk's view."""
-        if self._foreseen is None:
-            return None
-        return lock.ForeseenStores(published, self._foreseen.workspace)
+        (None); a prediction's are its walk's (``settle.Foresight.lock_stores``)."""
+        return None if self._foresight is None else self._foresight.lock_stores()
 
     def hold(
         self, lock_dir: pathlib.Path, requests: list[artifact_lock.LockRequest]
@@ -516,7 +515,6 @@ def orphans_to_remove(  # noqa: PLR0913 - the template and its plan beside where
     project_root: pathlib.Path,
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path,
-    published: cache.Published,
 ) -> Iterator[list[str]]:
     """The instances of ``template`` the run that expands it removes, sorted, given while READ
     on its source, a directory output of ``producer``, is held: each orphaned instance
@@ -536,14 +534,14 @@ def orphans_to_remove(  # noqa: PLR0913 - the template and its plan beside where
     removal alone, after the template expanded. ``exceptions.RunStopped``, which the run's hold
     raises once the run stops, passes. The scans read each instance's lock as ``writes`` reads
     one (``RemovalWrites.lock_stores``), a prediction's keeping an older pivot's inline listings
-    in ``published``, the walk's model of the cache."""
+    in its walk's model of the cache."""
     name = template["info"]["name"]
     if not removes or not orphaned_instances(
         template,
         planned,
         default_state_dir=default_state_dir,
         cache_dir=cache_dir,
-        foresee=writes.lock_stores(published),
+        foresee=writes.lock_stores(),
     ):
         yield []
         return
@@ -571,7 +569,7 @@ def orphans_to_remove(  # noqa: PLR0913 - the template and its plan beside where
                     {*planned, *expansion.listed_instances(name, keys)},
                     default_state_dir=default_state_dir,
                     cache_dir=cache_dir,
-                    foresee=writes.lock_stores(published),
+                    foresee=writes.lock_stores(),
                 )
             )
         )
@@ -649,13 +647,14 @@ def orphan_removal(  # noqa: PLR0913 - the instance beside the run's locks and w
     between the scan and the lock, makes these files that variant's. It lists the instance's
     files under the lock too, so a lock or listing written since the scan goes with them. Each
     read of its lock keeps the listings an older pivot's lock holds inline as ``writes`` keeps
-    them (``RemovalWrites.lock_stores``: a prediction's, in ``published``). Its outputs go at the
-    paths its lock and ``nocommit:`` records prove it wrote (``orphan_outputs``). An output holding
-    a user's file (``ownership.refuse_output_replacements``, each output's own ``*.pvt`` files
-    being members of its claims, every ``*.pvt`` read as ``published`` leaves the cache), a legacy
-    record with no paths, a lock or record that cannot be read, a lock that cannot be taken or a
-    write that fails keeps the instance, with a warning: None. ``exceptions.RunStopped``, which
-    the run's hold raises once the run stops, passes, and the instance stays."""
+    them (``RemovalWrites.lock_stores``: a prediction's, in its walk's model of the cache). Its
+    outputs go at the paths its lock and ``nocommit:`` records prove it wrote
+    (``orphan_outputs``). An output holding a user's file
+    (``ownership.refuse_output_replacements``, each output's own ``*.pvt`` files being members of
+    its claims, every ``*.pvt`` read as ``published`` leaves the cache), a legacy record with no
+    paths, a lock or record that cannot be read, a lock that cannot be taken or a write that fails
+    keeps the instance, with a warning: None. ``exceptions.RunStopped``, which the run's hold
+    raises once the run stops, passes, and the instance stays."""
     of = info["name"]
     state_dir = registry.get_stage_state_dir(info, default_state_dir)
     stage_lock = lock.StageLock(instance, lock.get_stages_dir(state_dir))
@@ -665,7 +664,7 @@ def orphan_removal(  # noqa: PLR0913 - the instance beside the run's locks and w
             stage_lock,
             record_dirs,
             cache_dir=cache_dir,
-            foresee=writes.lock_stores(published),
+            foresee=writes.lock_stores(),
         )
         requests = [
             artifact_lock.LockRequest(
@@ -678,7 +677,7 @@ def orphan_removal(  # noqa: PLR0913 - the instance beside the run's locks and w
                 stage_lock,
                 record_dirs,
                 cache_dir=cache_dir,
-                foresee=writes.lock_stores(published),
+                foresee=writes.lock_stores(),
             )
             if found.membership != of:
                 _logger.info(

@@ -115,7 +115,7 @@ with state.StateDB(state_dir, readonly=True) as db:
             unsafe_fingerprint=False,
             instance_of=None,
         ),
-        lock.StageLock('stage', lock.get_stages_dir(state_dir)).read(view=workspace.DISK, foresee=None),
+        lock.StageLock('stage', lock.get_stages_dir(state_dir)).read(foresee=None),
         decision_inputs.Observer(
             store.WorkspaceStore(
                 project_root=root,

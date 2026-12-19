@@ -976,23 +976,28 @@ class _Protected(NamedTuple):
 def _metadata_controls(
     root: pathlib.Path,
     physical_root: pathlib.Path,
-    state_root: pathlib.Path,
+    state_dirs: tuple[pathlib.Path, ...],
     cache_root: pathlib.Path,
     layout: naming.StoreLayout,
 ) -> tuple[_Protected, ...]:
-    """Resolve controls once per logical/physical root, state/cache location and store layout:
-    each control path and where it resolves, then each other entry its resolution walks through
-    on the disk (``workspace.walked_entries``), named by the first control path whose walk meets
-    it. Replacing such an entry, or a directory holding it, cuts the control path off as
-    replacing the control path does: a symlink on the way, or a directory the walk leaves again
-    by ``..``. The refusal keeps every write of the run from removing one of them, so the disk
-    shows them as the run and every prediction alike find them. The state directory's control
-    paths are those of each readable state directory (``state_dir.readable_state_dirs``): a
-    removal reads and clears ``nocommit:`` records in the other one's database too.
+    """Resolve controls once per logical/physical root, readable state directories, cache
+    location and store layout: each control path and where it resolves, named by that control
+    path, then each other entry its resolution walks through on the disk
+    (``workspace.walked_entries``), named by the first control path whose walk meets it.
+    Replacing such an entry, or a directory holding it, cuts the control path off as replacing
+    the control path does: a symlink on the way, or a directory the walk leaves again by ``..``.
+    The refusal keeps every write of the run from removing one of them, so the disk shows them as
+    the run and every prediction alike find them. The state directory's control paths are those
+    of each readable state directory (``state_dirs``, ``state_dir.readable_state_dirs``, the
+    located one first): a removal reads and clears ``nocommit:`` records in the other one's
+    database too.
 
-    The physical root and layout are cache-key inputs: repointing a root or linked object store
-    must not reuse the controls resolved through its previous binding.
+    The physical root, the readable state directories and the layout are cache-key inputs:
+    repointing a root or linked object store, or a config change that moves the other state
+    directory (``core.state_dir`` and its fallback), must not reuse the controls resolved
+    through its previous binding.
     """
+    state_root = state_dirs[0]
     marker_is_state = state_root.resolve() == (root / ".pivot").resolve()
     controls = sorted(
         {
@@ -1001,27 +1006,30 @@ def _metadata_controls(
             *config_io.control_paths(root),
             *(
                 control
-                for state_dir in state_dir_mod.readable_state_dirs(state_root)
+                for state_dir in state_dirs
                 for control in state_dir_mod.control_paths(state_dir)
             ),
             lock.get_stages_dir(state_root),
             *naming.control_paths(cache_root, layout),
         }
     )
-    resolved = sorted(
-        {location for control in controls for location in (control, control.resolve())}
-    )
+    located = dict[pathlib.Path, pathlib.Path]()
+    for control in controls:
+        for location in (control, control.resolve()):
+            located.setdefault(location, control)
     walked = dict[pathlib.Path, pathlib.Path]()
     for control in controls:
         for entry in workspace.walked_entries(control):
             walked.setdefault(entry, control)
-    kept = set(resolved)
     return (
-        *(_Protected(path, os.fspath(path), os.path.join(path, ""), True) for path in resolved),
+        *(
+            _Protected(control, os.fspath(location), os.path.join(location, ""), True)
+            for location, control in sorted(located.items())
+        ),
         *(
             _Protected(control, os.fspath(entry), os.path.join(entry, ""), False)
             for entry, control in sorted(walked.items())
-            if entry not in kept
+            if entry not in located
         ),
     )
 
@@ -1048,7 +1056,11 @@ def control_path_refusal(
         else state_root / "cache"
     )
     protected = _metadata_controls(
-        root, physical_root, state_root, cache_root, naming.store_layout(cache_root)
+        root,
+        physical_root,
+        tuple(state_dir_mod.readable_state_dirs(state_root)),
+        cache_root,
+        naming.store_layout(cache_root),
     )
     refused = list[str]()
     for replacement in replacements:
@@ -1514,12 +1526,13 @@ def locked_output(
 ) -> LockedOutput:
     """What the stage's lock (``StageLock.read``) records for a registered output: nothing, with
     the error, when reading that lock raises ``OSError`` (``LockedOutput.unreadable``). The lock
-    is read with ``foresee``: a prediction's keeps the listings an older pivot's lock holds
-    inline in its model of the cache, which the output's listing reader reads, writing nothing;
-    None stores them in the cache."""
+    and its listings are read with ``foresee``, through its view (``lock.view_of``): a
+    prediction's keeps the listings an older pivot's lock holds inline in its model of the cache,
+    which the output's listing reader reads, writing nothing; None reads the disk and stores them
+    in the cache."""
     stage_lock = lock.StageLock(output.stage_name, lock.get_stages_dir(output.state_dir))
     try:
-        lock_data = stage_lock.read(cache_dir=cache_dir, view=workspace.DISK, foresee=foresee)
+        lock_data = stage_lock.read(cache_dir=cache_dir, foresee=foresee)
     except OSError as error:
         return LockedOutput(output.stage_name, output.state_dir, None, None, unreadable=error)
     output_hash = (
@@ -1533,7 +1546,7 @@ def locked_output(
         {output.identity: output_path},
         cache_dir,
         published=cache.Published(cache_dir) if foresee is None else foresee.published,
-        view=workspace.DISK,
+        view=lock.view_of(foresee),
     )
     return LockedOutput(output.stage_name, output.state_dir, output_hash, readers.get(output_path))
 
@@ -1553,7 +1566,8 @@ def saved_input_warnings(
     ``*.pvt``, so a project with none pays one walk per directory output. Only a run's start, its
     predictions and ``pivot status`` warn, so a stage whose lock raises ``OSError`` claims each
     ``*.pvt`` in its outputs (``members_reader``). Each lock is read with ``foresee``
-    (``locked_output``), the cache read as it leaves it.
+    (``locked_output``), the cache read as it leaves it and the workspace through its view
+    (``lock.view_of``).
     """
     outputs = registry_outputs(stages, store.resolve_display_path, default_state_dir)
     members_of = members_reader(
@@ -1569,6 +1583,6 @@ def saved_input_warnings(
             replacements,
             members_of,
             published=cache.Published(cache_dir) if foresee is None else foresee.published,
-            view=workspace.DISK,
+            view=lock.view_of(foresee),
         )
     ]

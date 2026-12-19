@@ -497,9 +497,9 @@ _STORAGE_LAYOUT_CASES: tuple[LayoutCase, ...] = (
         + "Choose a data path outside metadata; correct its .pvt sidecar or stage output declaration.",
     ),
     _layout(
-        "registry.code_files",
-        "from pivot import registry\n" + "def local():\n    return None\n",
-        "catch(lambda: registry.code_files(local, ['../' + field, '../other'], pathlib.Path.cwd(), 'p/s'))",
+        "code_files.code_files",
+        "from pivot import code_files\n" + "def local():\n    return None\n",
+        "catch(lambda: code_files.code_files(local, ['../' + field, '../other'], pathlib.Path.cwd(), 'p/s'))",
         "Stage 'p/s': the code_deps entry '../{field}'"
         + _CODE_REMEDY
         + "\nStage 'p/s': the code_deps entry '../other'"

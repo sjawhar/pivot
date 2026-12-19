@@ -16,7 +16,7 @@ import yaml
 from pivot import compose, config, executor, expansion, loaders, project, stage_def, status
 from pivot.config import io as config_io
 from pivot.remote import config as remote_config
-from pivot.storage import cache, workspace
+from pivot.storage import cache
 from pivot.types import LockData, NoCommitRecord, Recovery, StageStatus
 
 if TYPE_CHECKING:
@@ -400,9 +400,7 @@ def _plan_record(pipeline: compose.Pipeline) -> DirHash:
     producer = pipeline.get_stage("p/_stage_plan")
     record = expansion.recorded_directory(
         producer["outs"][0].identity,
-        expansion.stage_lock(producer, config.locate_state_dir()).read(
-            view=workspace.DISK, foresee=None
-        ),
+        expansion.stage_lock(producer, config.locate_state_dir()).read(foresee=None),
     )
     assert record is not None
     return record

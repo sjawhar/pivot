@@ -248,9 +248,7 @@ def _outcomes(stdout: str) -> dict[str, tuple[object, object]]:
 
 
 def _lock_data(clone: pathlib.Path, stage: str) -> types.LockData:
-    locked = lock.StageLock(stage, lock.get_stages_dir(clone / ".pivot")).read(
-        view=workspace.DISK, foresee=None
-    )
+    locked = lock.StageLock(stage, lock.get_stages_dir(clone / ".pivot")).read(foresee=None)
     assert locked is not None, f"{stage} has no lock in {clone}"
     return locked
 
@@ -731,12 +729,12 @@ def test_row_restore_after_state_dir_move_expands_and_pushes_current_members(
             "a.yaml",
             "c.yaml",
         ]
-        producer = lock.StageLock("p/plan", stages_dir).read(view=workspace.DISK, foresee=None)
+        producer = lock.StageLock("p/plan", stages_dir).read(foresee=None)
         assert producer is not None
         (directory,) = producer["output_hashes"].values()
         assert _bucket_read(bucket, keys.hash_to_key(_PREFIX, directory["hash"])) == current_listing
     for stage in set(committed_stages).difference({"p/plan"}):
-        locked = lock.StageLock(stage, stages_dir).read(view=workspace.DISK, foresee=None)
+        locked = lock.StageLock(stage, stages_dir).read(foresee=None)
         assert locked is not None
         assert "instance_of" in locked and locked["instance_of"] == stage.split("@")[0]
 

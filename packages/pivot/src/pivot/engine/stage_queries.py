@@ -128,7 +128,7 @@ def _decided_explanation(
     mode, where it leaves out the stages a missing input, a missing tracked file included,
     breaks, since a stage that run settles before ``stage`` can change what ``stage`` reads (a
     directory its restore makes writable, an instance an expansion removes), and a watch or
-    serve session's run, which is never a run given targets (``PredictedRunOptions.watching``).
+    serve session's run, which is never a run given targets (``PredictedRunOptions.session_run``).
     The options the run's start reads only to refuse (its resources and workers) go unread, as
     ``pivot status`` leaves them, and so does the cache the request names
     (``RunRequested.cache_dir``): the walk reads the cache the project's configuration locates.

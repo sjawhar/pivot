@@ -78,7 +78,8 @@ def commit_stages(
     database writes and its fingerprints use the directory its stages' locks are in. Where a run
     refuses before any stage on that state directory, the commit refuses with the same error
     before it records any stage (``state_dir.start_refusal``), and so where this user cannot
-    write the state database there (``state.open_state_database``).
+    write the state database there, or its filesystem refuses the ``flock()`` every write takes
+    (``state.open_state_database``).
     """
     with state_dir_mod.entry_invocation(pipeline.resolved_state_dirs):
         return _commit_stages(

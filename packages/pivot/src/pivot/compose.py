@@ -29,6 +29,7 @@ from typing import (
 from typing_extensions import is_typeddict
 
 from . import (
+    code_files,
     display,
     exceptions,
     fingerprint,
@@ -1334,7 +1335,9 @@ class Pipeline:
         )
         if node.no_fingerprint:
             self._validation_errors.extend(
-                registry.code_file_errors(original_func, node.code_deps, self._root, qualified_name)
+                code_files.code_file_errors(
+                    original_func, node.code_deps, self._root, qualified_name
+                )
             )
         self._stages.append(node)
 

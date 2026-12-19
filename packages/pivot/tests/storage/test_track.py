@@ -8,7 +8,7 @@ import xxhash
 import yaml
 
 from pivot import exceptions, types
-from pivot.storage import cache, listing, track
+from pivot.storage import cache, listing, track, workspace
 from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support
 
 _A = xxhash.xxh64(b"a").hexdigest()
@@ -602,7 +602,11 @@ def test_tracked_members_are_read_from_the_listing_file_beside_the_pvt(
 
     assert (
         track.tracked_members(
-            tmp_path / "images", _RECORD, cache_dir=None, published=cache.Published(None)
+            tmp_path / "images",
+            _RECORD,
+            cache_dir=None,
+            published=cache.Published(None),
+            view=workspace.DISK,
         )
         == _MEMBERS
     )
@@ -621,7 +625,11 @@ def test_tracked_members_fall_back_to_the_cache_object_at_the_directory_hash(
 
     assert (
         track.tracked_members(
-            tmp_path / "images", _RECORD, cache_dir, published=cache.Published(cache_dir)
+            tmp_path / "images",
+            _RECORD,
+            cache_dir,
+            published=cache.Published(cache_dir),
+            view=workspace.DISK,
         )
         == _MEMBERS
     )
@@ -636,7 +644,11 @@ def test_tracked_members_refuse_a_listing_file_that_does_not_hash_to_the_pvt(
 
     with pytest.raises(exceptions.CorruptListingError, match=r"images\.pvt\.listing"):
         track.tracked_members(
-            tmp_path / "images", _RECORD, cache_dir=None, published=cache.Published(None)
+            tmp_path / "images",
+            _RECORD,
+            cache_dir=None,
+            published=cache.Published(None),
+            view=workspace.DISK,
         )
 
 
@@ -809,7 +821,11 @@ def test_tracked_members_of_an_old_directory_pvt_are_the_files_it_lists(
 
     assert (
         track.tracked_members(
-            tmp_path / "images", pvt_data, cache_dir=None, published=cache.Published(None)
+            tmp_path / "images",
+            pvt_data,
+            cache_dir=None,
+            published=cache.Published(None),
+            view=workspace.DISK,
         )
         == _MEMBERS
     )

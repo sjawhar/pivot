@@ -1874,7 +1874,7 @@ with Pipeline("shadow") as pipeline:
 def _directory_record(root: pathlib.Path) -> types.DirHash:
     """The directory output's record in the stage lock `pivot repro` wrote."""
     data = lock.StageLock("shadow/split", lock.get_stages_dir(root / ".pivot")).read(
-        cache_dir=root / ".pivot" / "cache" / "files", view=workspace.DISK, foresee=None
+        cache_dir=root / ".pivot" / "cache" / "files", foresee=None
     )
     assert data is not None, "the stage wrote no lock"
     record = next(iter(data["output_hashes"].values()))

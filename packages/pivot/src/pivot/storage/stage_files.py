@@ -244,8 +244,7 @@ def restore_outputs_to_hashes(
     register: Callable[[], object] | None = None,
     recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
     published: cache.Published,
-    foreseen: cache.ForeseenRestores | None = None,
-    view: state_dir_mod.View | None = None,
+    through: state_dir_mod.View | cache.ForeseenRestores,
     stop: threading.Event | None = None,
 ) -> bool: ...
 
@@ -266,8 +265,7 @@ def restore_outputs_to_hashes(
     register: Callable[[], object] | None = None,
     recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
     published: cache.Published,
-    foreseen: cache.ForeseenRestores | None = None,
-    view: state_dir_mod.View | None = None,
+    through: state_dir_mod.View | cache.ForeseenRestores,
     stop: threading.Event | None = None,
 ) -> OutputRestoreResult: ...
 
@@ -287,8 +285,7 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
     register: Callable[[], object] | None = None,
     recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
     published: cache.Published,
-    foreseen: cache.ForeseenRestores | None = None,
-    view: state_dir_mod.View | None = None,
+    through: state_dir_mod.View | cache.ForeseenRestores,
     stop: threading.Event | None = None,
 ) -> bool | OutputRestoreResult:
     """Verify outputs match their recorded records and restore cacheable mismatches. A single
@@ -307,15 +304,15 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
     (``store.WorkspaceStore.restore_from_cache``). With no ``listing_lock``, ``recorded_by``
     supplies the words for hash, count and size refusals: ``listing.RUN_CACHE_ROW_RECORDS``
     for a run-cache row's records, a lock's or a ``.pvt``'s words by default. Reads through
-    ``listing_lock`` keep a lock's words. With ``restore`` off, a prediction's ``foreseen``
-    (what its earlier restores leave, which gains what these leave) raises what the restore of
+    ``listing_lock`` keep a lock's words. ``through`` says how the check reads the workspace: a
+    view, for a check that foresees no restore (a prediction's decision's, as the run's writes
+    before the stage leave it, or the disk, ``workspace.DISK``, the run's), or a prediction's
+    foreseen restores (what its earlier restores leave, which gains what these leave), read
+    through their ``workspace``, with which, with ``restore`` off, it raises what the restore of
     each output it would restore meets before it writes, as reads tell
     (``store.WorkspaceStore.restore_problem``), and stops where the restore stops, at the first
     output it cannot get or that holds empty directories its listing does not record: a
-    prediction of the restore ends as it ends. The workspace is read through ``foreseen``'s
-    ``workspace`` where it is given, else through ``view``, which only a caller with no
-    ``foreseen`` passes: a prediction's decision's, as the run's writes before the stage leave it,
-    or the disk (``workspace.DISK``), the run's. The check hashes an output as they leave it
+    prediction of the restore ends as it ends. The check hashes an output as they leave it
     (``_checked_hash``), the listing committed beside ``listing_lock`` is read through it
     (``_ListingOnce``), and the restore's checks read through it.
     ``published`` is what the run's downloads put into the cache before it reads
@@ -327,9 +324,12 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
     ``exceptions.RunStopped``. A listing that cannot be restored from is named once while the
     file the read took first is unchanged on disk (``_ListingOnce``).
     """
-    if foreseen is not None:
-        view = foreseen.workspace
-    assert view is not None, "a check that foresees no restore is given the view it reads through"
+    if isinstance(through, cache.ForeseenRestores):
+        foreseen: cache.ForeseenRestores | None = through
+        view: state_dir_mod.View = through.workspace
+    else:
+        foreseen = None
+        view = through
     unavailable = list[types.ArtifactRef]()
     empty_dirs_unrecorded = list[types.ArtifactRef]()
     to_restore = list[types.ArtifactRef]()

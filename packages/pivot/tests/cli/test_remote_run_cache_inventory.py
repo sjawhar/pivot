@@ -183,10 +183,7 @@ def test_a_v0_11_3_lock_reads_the_same(tmp_path: pathlib.Path) -> None:
     stages_dir = lock.get_stages_dir(root / ".pivot")
     shutil.copytree(_FIXTURE / "stages" / "fmt", stages_dir / "fmt")
 
-    read = {
-        name: lock.StageLock(name, stages_dir).read(view=workspace.DISK, foresee=None)
-        for name in _V0_11_3_LOCKS
-    }
+    read = {name: lock.StageLock(name, stages_dir).read(foresee=None) for name in _V0_11_3_LOCKS}
     plan_lock = lock.StageLock("fmt/plan", stages_dir)
     members = listing.read(
         plan_lock.output_listing_path(_PLAN), _PLAN_RECORD, None, view=workspace.DISK
