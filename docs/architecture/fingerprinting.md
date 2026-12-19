@@ -1484,19 +1484,21 @@ defined twice holds, those owners are named and decide by the rules that follow,
 key first (keys of different names nest, an entry being a name and an item, so their owners lie at
 or above the shortest name); an outer definition that made none of the objects, or that made two
 of them, does not decide. A function whose writes are built from its own `func:` key wraps another
-object whose value differs: reached through a method, it keeps the key of the function it wraps
-whether or not it applies `functools.wraps`, so where it applies it (its node a bound method whose
-`wr` edge reaches the other) it is to be reached through a module-level name; reached otherwise,
-where its node holds the other through the closure cells and defaults of its node and of each node
-they reach, there itself, as a partial's function or through an `lru_cache` wrapper, it takes
-`functools.wraps` (an object reached through a global is not held, and a module in a cell, which
-makes no node, wraps nothing). Classes made without a class statement take a class statement each;
-objects of one kind at one real source line take a definition of their own; two objects whose
-values differ take a rename where their writes are built from different keys, which meet only in
-the entry's text, or where they are defined at different places, at least one of them a real
-source line. Where no rule holds, Pivot cannot tell which object to change, and the error says so
-and gives only the StageParams fix. Where two causes meet in one entry, the error gives the fix of
-one, and the error that follows that fix gives the other's.
+object whose value differs: reached through a method, also where it is reached another way too, it
+keeps the key of the function it wraps whether or not it applies `functools.wraps`, so where it
+applies it (its node a bound method whose `wr` edge reaches the other) it is to be reached through a
+module-level name; reached only otherwise, where its node holds the other through the closure cells
+and defaults of its node and of each node they reach, there itself, as a partial's function or
+through an `lru_cache` wrapper, it takes `functools.wraps` (an object reached through a global is
+not held, and a module in a cell, which makes no node, wraps nothing). Classes made without a class
+statement take a class statement each; objects of one kind at one real source line take a
+definition of their own; two objects whose values differ take a rename where their writes are
+built from different keys, which meet only in the entry's text, or where they are definitions of
+one name at different places, each a real source line or a class made without a class statement
+(a wrapper that wraps no function has a place Pivot cannot see). Where no rule holds, Pivot cannot
+tell which object to change, and the error says so and gives only the StageParams fix. Where two
+causes meet in one entry, the error gives the fix of one, and the error that follows that fix gives
+the other's.
 Building the error indexes the reached nodes once per projection, so each owner's objects are found
 once. Under `core.unsafe_fingerprinting` the refusal is a warning and the manifest keeps the last
 write inside one node, the first reached at the join. Manifests cached under a

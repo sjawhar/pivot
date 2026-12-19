@@ -2895,7 +2895,7 @@ _TABLE_CASES = {
         ("func:pipeline._helper",),
         ("pipeline.py:5", "pipeline.py:11", "no source line"),
         None,
-        _RENAME,
+        _STAGE_PARAMS_ONLY,
     ),
     "a-second-definition-holding-the-first-in-a-default-reached-through-a-method": _Case(
         _helper_source(
@@ -2978,6 +2978,97 @@ _TABLE_CASES = {
         ),
         ("class:pipeline.Cfg",),
         ("no source line", "pipeline.py:5"),
+        None,
+        _RENAME,
+    ),
+    "two-lru-cache-wrappers-of-one-function-one-of-no-function": _Case(
+        _helper_source(
+            'str(F()) + ":" + str(G())',
+            """
+            import functools
+
+            def _helper():
+                return 1
+
+            F = functools.lru_cache(maxsize=1)(_helper)
+            G = functools.lru_cache(maxsize=2)(_helper)
+            del G.__wrapped__
+            """,
+        ),
+        ("func:pipeline._helper",),
+        ("no source line", "pipeline.py:5"),
+        None,
+        _STAGE_PARAMS_ONLY,
+    ),
+    "two-lru-cache-wrappers-one-factory-made-one-of-no-function": _Case(
+        _helper_source(
+            'str(F()) + ":" + str(G())',
+            """
+            import functools
+
+            def _helper():
+                return 1
+
+            def make(size):
+                return functools.lru_cache(maxsize=size)(_helper)
+
+            F = make(1)
+            G = make(2)
+            del G.__wrapped__
+            """,
+        ),
+        ("func:pipeline._helper",),
+        ("no source line", "pipeline.py:5"),
+        None,
+        _STAGE_PARAMS_ONLY,
+    ),
+    "a-wrapper-without-wraps-reached-through-a-method-and-a-global-method-first": _Case(
+        _helper_source(
+            'str(M()) + ":" + str(_FIRST(0)) + ":" + str(c(0))',
+            """
+            import types
+
+            def deco(f):
+                def wrapper(self, x=3):
+                    return f(self) + x
+
+                return wrapper
+
+            def c(self, x=1):
+                return x
+
+            _FIRST = c
+            c = deco(c)
+            M = types.MethodType(c, 0)
+            """,
+        ),
+        ("func:pipeline.c",),
+        ("pipeline.py:6", "pipeline.py:11"),
+        None,
+        _RENAME,
+    ),
+    "a-wrapper-without-wraps-reached-through-a-method-and-a-global-global-first": _Case(
+        _helper_source(
+            'str(c(0)) + ":" + str(_FIRST(0)) + ":" + str(M())',
+            """
+            import types
+
+            def deco(f):
+                def wrapper(self, x=3):
+                    return f(self) + x
+
+                return wrapper
+
+            def c(self, x=1):
+                return x
+
+            _FIRST = c
+            c = deco(c)
+            M = types.MethodType(c, 0)
+            """,
+        ),
+        ("func:pipeline.c",),
+        ("pipeline.py:6", "pipeline.py:11"),
         None,
         _RENAME,
     ),
@@ -3664,16 +3755,9 @@ _FIXED = {
         ("const:pipeline.Cfg.value", "const:pipeline.Cfg2.value"),
     ),
     "lru-cache-wrappers-of-two-equal-functions-beside-one-of-no-function": _Fixed(
-        _RENAME,
-        (
-            (
-                "@functools.lru_cache(maxsize=2)\ndef _helper():",
-                "@functools.lru_cache(maxsize=2)\ndef _helper2():",
-            ),
-            ("del _helper.__wrapped__", "del _helper2.__wrapped__"),
-            ("str(_helper())", "str(_helper2())"),
-        ),
-        ("default:pipeline._helper.cache_parameters", "default:pipeline._helper2.cache_parameters"),
+        _STAGE_PARAMS_ONLY,
+        _into_stage_params("_helper()", "third", 3),
+        ("default:pipeline._helper.cache_parameters",),
     ),
     "a-second-definition-holding-the-first-in-a-default-reached-through-a-method": _Fixed(
         _RENAME,
@@ -3706,6 +3790,34 @@ _FIXED = {
             ("str(Cfg.value)", "str(Cfg2.value)"),
         ),
         ("const:pipeline.Cfg.value", "const:pipeline.Cfg2.value"),
+    ),
+    "two-lru-cache-wrappers-of-one-function-one-of-no-function": _Fixed(
+        _STAGE_PARAMS_ONLY,
+        _into_stage_params("G()", "second", 1),
+        ("default:pipeline._helper.cache_parameters",),
+    ),
+    "two-lru-cache-wrappers-one-factory-made-one-of-no-function": _Fixed(
+        _STAGE_PARAMS_ONLY,
+        _into_stage_params("G()", "second", 1),
+        ("default:pipeline._helper.cache_parameters",),
+    ),
+    "a-wrapper-without-wraps-reached-through-a-method-and-a-global-method-first": _Fixed(
+        _RENAME,
+        (
+            ("c = deco(c)", "c2 = deco(c)"),
+            ("M = types.MethodType(c, 0)", "M = types.MethodType(c2, 0)"),
+            ("str(c(0))", "str(c2(0))"),
+        ),
+        ("default:pipeline.c.x", "default:pipeline.c2.x"),
+    ),
+    "a-wrapper-without-wraps-reached-through-a-method-and-a-global-global-first": _Fixed(
+        _RENAME,
+        (
+            ("c = deco(c)", "c2 = deco(c)"),
+            ("M = types.MethodType(c, 0)", "M = types.MethodType(c2, 0)"),
+            ("str(c(0))", "str(c2(0))"),
+        ),
+        ("default:pipeline.c.x", "default:pipeline.c2.x"),
     ),
     "row10-factory-class-methods-reached-in-another-order": _Fixed(
         _OWN_DEFINITION,

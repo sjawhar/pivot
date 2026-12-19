@@ -2202,16 +2202,20 @@ class _Held(typing.NamedTuple):
 class _Reached:
     """The nodes a projection reached (`_project`), indexed the first time a shared-key refusal
     looks for their owners (`_shared_key_owners`): the class and function nodes of each key, the
-    edges into each node, each node's children by the leading steps of their edges, and the
-    objects under each owner, each found once per projection."""
+    edges into each node, the functions reached as bound methods, each node's children by the
+    leading steps of their edges, and the objects under each owner, each found once per
+    projection."""
 
     def __init__(self, nodes: list[_Node]) -> None:
         self.nodes = nodes
         self.by_key = dict[str, list[_Node]]()
         self.into = dict[int, list[tuple[tuple[str, ...], _Node]]]()
+        self.bound = set[int]()
         for node in nodes:
             if node.kind in (_NodeKind.CLASS, _NodeKind.FUNCTION):
                 self.by_key.setdefault(node.key.partition("@")[0], []).append(node)
+            if type(node.obj) is types.MethodType:
+                self.bound.add(id(node.obj.__func__))
             for steps, child in node.children:
                 self.into.setdefault(id(child), []).append((steps, node))
         self._under = dict[int, frozenset[int]]()
@@ -2527,7 +2531,7 @@ def _shared_key_fix(
         shared if len(names) > 1 else shared[:-1], holders, reached
     )
     if owners:
-        advice = _parties_advice(owners)
+        advice = _parties_advice(owners, reached.bound)
         if advice is _SharedKeyAdvice.STAGE_PARAMS_ONLY:
             return advice, ""
         return advice, display.compose(
@@ -2538,7 +2542,8 @@ def _shared_key_fix(
             where=_owners_text([owner.obj for owner in owners], advice),
         )
     advice = _parties_advice(
-        [_Party(held.holder, held.node, held.key, held.observation) for held in holders]
+        [_Party(held.holder, held.node, held.key, held.observation) for held in holders],
+        reached.bound,
     )
     if advice is not _SharedKeyAdvice.OWN_DEFINITION:
         return advice, ""
@@ -2549,14 +2554,15 @@ def _shared_key_fix(
     )
 
 
-def _parties_advice(parties: list[_Party]) -> _SharedKeyAdvice:
+def _parties_advice(parties: list[_Party], bound: set[int]) -> _SharedKeyAdvice:
     """The fix for `parties`, by the first condition that holds: a wrapper's fix
-    (`_wrapper_advice`); a class statement each, where all are classes with no class statement; a
-    definition of its own, where all are of one kind at one source line; a rename, where two whose
-    values differ are renamed apart (`_renamed_apart`). Where none holds, Pivot cannot tell which
-    object to change. A fix that parts two of several objects leaves the others refused, and the
-    error that follows gives their fix."""
-    if advice := _wrapper_advice(parties):
+    (`_wrapper_advice`, where `bound` holds the functions reached as bound methods); a class
+    statement each, where all are classes with no class statement; a definition of its own, where
+    all are of one kind at one source line; a rename, where two whose values differ are renamed
+    apart (`_renamed_apart`). Where none holds, Pivot cannot tell which object to change. A fix
+    that parts two of several objects leaves the others refused, and the error that follows gives
+    their fix."""
+    if advice := _wrapper_advice(parties, bound):
         return advice
     objects = [party.obj for party in parties]
     if all(isinstance(obj, type) and _has_no_source(obj) for obj in objects):
@@ -2575,11 +2581,16 @@ def _parties_advice(parties: list[_Party]) -> _SharedKeyAdvice:
 
 def _renamed_apart(first: _Party, other: _Party) -> bool:
     """Whether renaming one of `first` and `other` gives each a key of its own: their writes are
-    built from different keys, which meet only in the entry's text, or they are defined at
-    different places, at least one of them a source line (two definitions of one name)."""
+    built from different keys, which meet only in the entry's text, or they are definitions of one
+    name at different places, each a source line or a class made without a class statement. A
+    wrapper that wraps no function has a place Pivot cannot see, so it is parted by no rename."""
     if first.key != other.key:
         return True
-    return _definition_site(first.obj) != _definition_site(other.obj)
+    sites = [_definition_site(party.obj) for party in (first, other)]
+    return sites[0] != sites[1] and all(
+        site is not None or (isinstance(party.obj, type) and _has_no_source(party.obj))
+        for site, party in zip(sites, (first, other), strict=True)
+    )
 
 
 def _node_key(node: _Node) -> str:
@@ -2637,18 +2648,18 @@ def _owners_text(owners: list[Any], advice: _SharedKeyAdvice) -> str:
     return f"defined at {', '.join(_definition_place(owner) for _, owner in sites)}"
 
 
-def _wrapper_advice(parties: list[_Party]) -> _SharedKeyAdvice | None:
+def _wrapper_advice(parties: list[_Party], bound: set[int]) -> _SharedKeyAdvice | None:
     """The fix where a function of `parties`, whose writes are built from its own `func:` key,
     wraps another whose value differs, by the edges the walk recorded; the fix gives the wrapper a
-    key of its own. A wrapper reached through a method keeps the key of the function it wraps
-    whether or not it applies `functools.wraps`: where it applies it (its node a bound method with
-    a `wr` edge to the other, itself or through an `lru_cache` wrapper), it is to be reached
-    through a module-level name. A wrapper reached otherwise and made without `functools.wraps`
-    that holds the other (`_holds_another`) takes `functools.wraps`. None where no function wraps
-    another."""
+    key of its own. A wrapper reached through a method (one of `bound`) keeps the key of the
+    function it wraps whether or not it applies `functools.wraps`, also where it is reached
+    another way too: where it applies it (its node a bound method with a `wr` edge to the other,
+    itself or through an `lru_cache` wrapper), it is to be reached through a module-level name. A
+    wrapper reached only otherwise and made without `functools.wraps` that holds the other
+    (`_holds_another`) takes `functools.wraps`. None where no function wraps another."""
     wrappers = [
         (
-            party.node,
+            party,
             {
                 id(other.obj)
                 for other in parties
@@ -2659,14 +2670,16 @@ def _wrapper_advice(parties: list[_Party]) -> _SharedKeyAdvice | None:
         if isinstance(party.obj, types.FunctionType) and party.key.startswith("func:")
     ]
     if any(
-        type(node.obj) is types.MethodType
-        and any(inner == ("wr",) and _is_another(below, others) for inner, below in node.children)
-        for node, others in wrappers
+        type(party.node.obj) is types.MethodType
+        and any(
+            inner == ("wr",) and _is_another(below, others) for inner, below in party.node.children
+        )
+        for party, others in wrappers
     ):
         return _SharedKeyAdvice.METHOD_WRAPPER
     if any(
-        type(node.obj) is not types.MethodType and _holds_another(node, others)
-        for node, others in wrappers
+        id(party.obj) not in bound and _holds_another(party.node, others)
+        for party, others in wrappers
     ):
         return _SharedKeyAdvice.WRAPPER
     return None
