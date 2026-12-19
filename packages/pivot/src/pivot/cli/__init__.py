@@ -618,12 +618,19 @@ class PivotGroup(click.Group):
             return None
 
         module_path, attr_name, _help = _LAZY_COMMANDS[cmd_name]
-        module = importlib.import_module(module_path)
-        if _freeze_after_command_import.get():
-            _freeze_after_command_import.set(False)
-            # What the command's import made lives until the console process exits, so the
-            # collector need not trace it again in each later full collection.
-            gc_mod.freeze()
+        if not _freeze_after_command_import.get():
+            return getattr(importlib.import_module(module_path), attr_name)
+        _freeze_after_command_import.set(False)
+        # What the command's import makes lives until the console process exits, so the
+        # collector need not trace it while the import runs, nor in each later full collection.
+        enabled = gc_mod.isenabled()
+        gc_mod.disable()
+        try:
+            module = importlib.import_module(module_path)
+        finally:
+            if enabled:
+                gc_mod.enable()
+        gc_mod.freeze()
         return getattr(module, attr_name)
 
     @override
