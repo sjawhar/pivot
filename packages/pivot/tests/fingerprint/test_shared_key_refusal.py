@@ -788,6 +788,52 @@ _REFUSED = {
         ),
         _DEFAULT_X,
     ),
+    "a-logger-default-beside-a-scalar-default": (
+        _helper_source(
+            _BOTH,
+            """
+            import logging
+
+            def _helper(x=logging.getLogger("probe.a")):
+                return 1
+
+            _FIRST = _helper
+
+            def _helper(x=3):
+                return x
+            """,
+        ),
+        _DEFAULT_X,
+    ),
+    "a-pipeline-input-default-beside-a-scalar-default": (
+        "from pivot import Pipeline, stage\n\n"
+        + 'with Pipeline("probe") as pipeline:\n'
+        + '    RAW = pipeline.input("t.csv")\n\n'
+        + "    def _helper(x=RAW):\n        return 1\n\n"
+        + "    _FIRST = _helper\n\n"
+        + "    def _helper(x=3):\n        return x\n\n"
+        + "    @stage\n    def result() -> str:\n"
+        + '        return str(_FIRST is not None) + ":" + str(_helper())\n\n'
+        + "    result()\n",
+        _DEFAULT_X,
+    ),
+    "a-logger-class-constant-beside-a-scalar-constant": (
+        _helper_source(
+            'str(_FIRST.SCALE.name) + ":" + str(Config.SCALE)',
+            """
+            import logging
+
+            class Config:
+                SCALE = logging.getLogger("probe.a")
+
+            _FIRST = Config
+
+            class Config:
+                SCALE = 3
+            """,
+        ),
+        "const:pipeline.Config.SCALE",
+    ),
 }
 
 
@@ -3047,38 +3093,24 @@ _TABLE_CASES = {
         None,
         _RENAME,
     ),
-    "a-logger-default-beside-a-scalar-default": _Case(
-        _helper_source(
-            _BOTH,
-            """
-            import logging
-
-            def _helper(x=logging.getLogger("probe.a")):
-                return 1
-
-            _FIRST = _helper
-
-            def _helper(x=3):
-                return x
-            """,
-        ),
+    "a-logger-default-beside-a-scalar-default": _refused_case(
+        "a-logger-default-beside-a-scalar-default",
         ("func:pipeline._helper",),
         ("pipeline.py:5", "pipeline.py:10"),
         None,
         _RENAME,
     ),
-    "a-pipeline-input-default-beside-a-scalar-default": _Case(
-        "from pivot import Pipeline, stage\n\n"
-        + 'with Pipeline("probe") as pipeline:\n'
-        + '    RAW = pipeline.input("t.csv")\n\n'
-        + "    def _helper(x=RAW):\n        return 1\n\n"
-        + "    _FIRST = _helper\n\n"
-        + "    def _helper(x=3):\n        return x\n\n"
-        + "    @stage\n    def result() -> str:\n"
-        + '        return str(_FIRST is not None) + ":" + str(_helper())\n\n'
-        + "    result()\n",
+    "a-pipeline-input-default-beside-a-scalar-default": _refused_case(
+        "a-pipeline-input-default-beside-a-scalar-default",
         ("func:pipeline._helper",),
         ("pipeline.py:6", "pipeline.py:11"),
+        None,
+        _RENAME,
+    ),
+    "a-logger-class-constant-beside-a-scalar-constant": _refused_case(
+        "a-logger-class-constant-beside-a-scalar-constant",
+        ("class:pipeline.Config",),
+        ("pipeline.py:5", "pipeline.py:10"),
         None,
         _RENAME,
     ),
@@ -3829,6 +3861,14 @@ _FIXED = {
         _RENAME,
         (("def _helper(x=3):", "def _helper2(x=3):"), ("str(_helper())", "str(_helper2())")),
         ("default:pipeline._helper2.x",),
+    ),
+    "a-logger-class-constant-beside-a-scalar-constant": _Fixed(
+        _RENAME,
+        (
+            ("class Config:\n    SCALE = 3", "class Config2:\n    SCALE = 3"),
+            ("str(Config.SCALE)", "str(Config2.SCALE)"),
+        ),
+        ("const:pipeline.Config2.SCALE",),
     ),
     "row10-factory-class-methods-reached-in-another-order": _Fixed(
         _OWN_DEFINITION,
