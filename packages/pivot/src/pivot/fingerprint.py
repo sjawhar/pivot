@@ -782,7 +782,9 @@ class _AbsenceKind(enum.Enum):
     HANDLES = "handles"  # a default of artifact handles, whose paths the registry records
     LOGGER = "logger"  # a `logging.Logger`, of which no state is read
     CODE = "code"  # a user function or class, recorded under its own code key
-    MODULE = "module"  # a module, imported by name or recorded by the attributes read on it
+    # a module: a library module, which a worker imports by the name the absence carries, or a
+    # user module, recorded by the attributes read on it, which carries none
+    MODULE = "module"
     EXTERNAL = "external"  # a library function or class, recorded under `ext:` by its name
     PARTIAL = "partial"  # a `functools.partial`, recorded under `partial:` by its arguments
 
@@ -794,6 +796,7 @@ class _Absence:
 
     kind: _AbsenceKind
     literal: object = None
+    name: str | None = None
 
 
 # What an object holds under a value entry's key: the text it writes, or an absence.
@@ -2428,11 +2431,13 @@ def _reach_words(path: tuple[str, ...]) -> str:
 
 def _same_observation(first: _Observation, other: _Observation) -> bool:
     """Whether two objects hold the same under one value entry's key: equal written texts, or
-    absences of one kind; an absence of a literal compares that literal as `equals_literal` does,
-    so `{1, 9}` equals `{9, 1}` and `(1,)` does not equal `(True,)`."""
+    absences of one kind that carry the same name, which only a library module's carries, so
+    `math` differs from `cmath` and from a user module; an absence of a literal compares that
+    literal as `equals_literal` does, so `{1, 9}` equals `{9, 1}` and `(1,)` does not equal
+    `(True,)`."""
     if isinstance(first, str) or isinstance(other, str):
         return first == other
-    if first.kind is not other.kind:
+    if first.kind is not other.kind or first.name != other.name:
         return False
     return first.kind is not _AbsenceKind.LITERAL or equals_literal(first.literal, other.literal)
 
@@ -5429,8 +5434,10 @@ def _process_captured_value(
     `parameter` names the parameter when the value is a default argument.
     A value that records no entry under the binding's own key (a function, a class, a module, a
     library callable, a partial, a logger) records an absence there instead, so that `_project`
-    compares it with what another object holds: under `default:` for a default argument, or where
-    `default` says the producer writes the binding's other values there, else under `const:`.
+    compares it with what another object holds there: under `default:` for a default argument, or
+    where `default` says the producer writes the binding's other values there, else under
+    `const:`. A scalar is written under `const:` even where `default` is set, so it never meets
+    an absence written under `default:`.
     """
     entries = _entries()
     prefix = "default" if default or parameter is not None else "const"
@@ -5455,14 +5462,21 @@ def _process_captured_value(
             if isinstance(value, type) and chain is not None:
                 _process_class_reads(chain, value, func, stage_name)
         case _ValueKind.MODULE:
-            _write_absence(f"{prefix}:{binding_ref}", _Absence(_AbsenceKind.MODULE))
             if not is_user_code(value):
-                # Its code is library code, not hashed; a worker imports it by name.
-                _mark_by_name(value.__name__, entries)
+                # Its code is library code, not hashed; a worker imports it by name, which its
+                # absence carries, so two library modules differ as two library callables do.
+                module_name = value.__name__
+                carried = module_name if isinstance(module_name, str) else None
+                _write_absence(
+                    f"{prefix}:{binding_ref}", _Absence(_AbsenceKind.MODULE, name=carried)
+                )
+                _mark_by_name(module_name, entries)
                 if chain is not None:
                     _process_user_submodules(chain, value, func, stage_name)
-            elif chain is not None:
-                _process_module_dependency(chain, value, func)
+            else:
+                _write_absence(f"{prefix}:{binding_ref}", _Absence(_AbsenceKind.MODULE))
+                if chain is not None:
+                    _process_module_dependency(chain, value, func)
         case _ValueKind.SCALAR:
             text = _immutable_value_text(value)
             assert text is not None

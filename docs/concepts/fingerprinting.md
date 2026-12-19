@@ -454,12 +454,14 @@ records no entry, but it still counts: two definitions whose defaults are the
 literals `(1,)` and `(2,)` differ. So does a default or class attribute that
 holds a function, a class, a module or a `functools.partial`: beside one that
 holds a value, or one that holds another of those kinds, it differs, while two
-that hold functions or classes, or two modules, are equal there (two library
-functions or two partials still compare by name and arguments). Objects whose
-values are all equal pass, such as a property's getter and setter, and so do
-`@overload` functions and functions that a decorator with arguments wraps under
-names of their own (`@retry(3)`, `@retry(5)`). Objects that differ only in code
-pass too, as Pivot hashes the code of each one.
+that hold functions or classes, or two modules of your project, are equal there
+(two library modules or library functions still compare by name, a library
+module differs from a module of your project, and two partials compare by
+arguments). Objects whose values are all equal pass, such as a property's
+getter and setter, and so do `@overload` functions and functions that a
+decorator with arguments wraps under names of their own (`@retry(3)`,
+`@retry(5)`). Objects that differ only in code pass too, as Pivot hashes the
+code of each one.
 
 Fix: give each object a name of its own; give each class one factory makes a
 class statement of its own, such as `class A:` and `class B:` at module level,

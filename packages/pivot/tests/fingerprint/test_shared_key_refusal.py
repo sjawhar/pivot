@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import logging
 import re
 import sys
@@ -1016,6 +1017,24 @@ _REFUSED = {
         ),
         "default:pipeline.Cfg.run.<wrapper>.__wrapped__",
     ),
+    "a-library-module-default-beside-another-library-module-default": (
+        _helper_source(
+            _BOTH,
+            """
+            import cmath
+            import math
+
+            def _helper(x=math):
+                return x.sqrt(4)
+
+            _FIRST = _helper
+
+            def _helper(x=cmath):
+                return x.sqrt(4)
+            """,
+        ),
+        _DEFAULT_X,
+    ),
 }
 
 
@@ -1906,6 +1925,67 @@ def _helper_write_files(
     for name, text in files:
         (root / name).write_text(text)
     monkeypatch.setitem(sys.modules, "config", types.ModuleType("config"))
+
+
+# A default of each kind of explicit absence; `_load` is `_LOAD_AS_CONFIG`'s, which makes a user
+# module of `cfg_u.py` (`_KIND_FILES`).
+_KIND_DEFAULTS = {
+    "function": "_double",
+    "user-module": '_load("cfg_u.py")',
+    "library-module": "math",
+    "library-function": "math.floor",
+    "partial": "functools.partial(_add, 1)",
+    "logger": 'logging.getLogger("probe.a")',
+    "pipeline-input": "RAW",
+    "literal": "(1,)",
+}
+_KIND_FILES = (("cfg_u.py", "LR = 1\n"),)
+_KIND_PAIRS = list(itertools.combinations(_KIND_DEFAULTS, 2))
+
+
+def _kind_pair_source(first: str, second: str) -> str:
+    """`_helper` defined with a default of kind `first` (`_KIND_DEFAULTS`), kept as `_FIRST`,
+    then defined with one of kind `second`; the stage reaches both."""
+    return (
+        "import functools\nimport logging\nimport math\n\nfrom pivot import Pipeline, stage\n"
+        + _LOAD_AS_CONFIG
+        + "\n\ndef _double(v):\n    return v * 2\n\n\ndef _add(a, b):\n    return a + b\n\n\n"
+        + 'with Pipeline("probe") as pipeline:\n'
+        + '    RAW = pipeline.input("t.csv")\n\n'
+        + f"    def _helper(x={_KIND_DEFAULTS[first]}):\n        return 1\n\n"
+        + "    _FIRST = _helper\n\n"
+        + f"    def _helper(x={_KIND_DEFAULTS[second]}):\n        return 2\n\n"
+        + "    @stage\n    def result() -> str:\n"
+        + '        return str(_FIRST is not None) + ":" + str(_helper is not None)\n\n'
+        + "    result()\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    _KIND_PAIRS,
+    ids=[f"{first}-beside-{second}" for first, second in _KIND_PAIRS],
+)
+def test_two_defaults_of_different_kinds_of_absence_refuse_the_stage(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, first: str, second: str
+) -> None:
+    """Absences of two kinds differ, a user module's and a library module's included."""
+    _helper_write_files(same_stat_project, monkeypatch, _KIND_FILES)
+
+    with pytest.raises(exceptions.PivotError, match=_helper_refusal(_DEFAULT_X)):
+        _helper_fingerprint(same_stat_project, monkeypatch, _kind_pair_source(first, second))
+
+
+@pytest.mark.parametrize("kind", _KIND_DEFAULTS)
+def test_two_defaults_of_one_kind_of_absence_are_fingerprinted(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """Absences of one kind that carry the same are equal, and neither enters the manifest."""
+    _helper_write_files(same_stat_project, monkeypatch, _KIND_FILES)
+
+    manifest = _helper_fingerprint(same_stat_project, monkeypatch, _kind_pair_source(kind, kind))
+
+    assert _DEFAULT_X not in manifest, sorted(manifest)
 
 
 def test_a_function_that_holds_a_module_in_a_cell_is_no_wrapper(
@@ -3471,6 +3551,13 @@ _TABLE_CASES = {
         + "pipeline.py:18.",
         _RENAME,
     ),
+    "a-library-module-default-beside-another-library-module-default": _refused_case(
+        "a-library-module-default-beside-another-library-module-default",
+        ("func:pipeline._helper",),
+        ("pipeline.py:6", "pipeline.py:11"),
+        None,
+        _RENAME,
+    ),
 }
 
 
@@ -4295,6 +4382,13 @@ _FIXED = {
                 "class Cfg2:\n    def run(self, v):\n        return v + 1",
             ),
             ("str(Cfg().run(1))", "str(Cfg2().run(1))"),
+        ),
+    ),
+    "a-library-module-default-beside-another-library-module-default": _Fixed(
+        _RENAME,
+        (
+            ("def _helper(x=cmath):", "def _helper2(x=cmath):"),
+            ("str(_helper())", "str(_helper2())"),
         ),
     ),
     "row10-factory-class-methods-reached-in-another-order": _Fixed(
