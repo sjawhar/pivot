@@ -475,21 +475,32 @@ differences:
   such stage's remote-row download brings an object that another reads by hash,
   the run's outcome for the reader can depend on which settles first; a
   prediction gives the outcome of the execution order, as it does where a
-  failing stage ends a fail-fast run before a mapped stage expands.
+  failing stage ends a fail-fast run before a mapped stage expands. With more
+  than one worker, a stage the run starts just before a mapped stage expands can
+  read a path that expansion's removal deletes while the removal runs; a
+  prediction gives the outcome of the order, in which every mapped stage the run
+  reaches together expands, and removes, before any instance they add settles.
+- `pivot checkout` restores its tracked paths at once, and its expansion of the
+  mapped stages foresees them in the order it starts them, as if each ended
+  before the next began.
 - The run removes the instances no plan holds: before any stage, those a stage
   keeps from when it was mapped, and as each mapped stage expands, those whose
   key left its producer's listing. Every prediction takes the same removals with
-  their writes off (`expansion.orphan_removal`) and decides each later stage on
+  their writes off (`orphans.orphan_removal`) and decides each later stage on
   the workspace they leave; an instance the run keeps, for a user's file in its
-  output or a record it cannot read, keeps its files in the prediction too. A
-  removal's own steps are foreseen too: its output's restore lock, a backup a
-  killed removal left, the write bit it sets on a directory it must write in
-  (which a later restore there then finds), and, where deleting a directory fails
-  partway, the entries deleted before the failure, the rest going back. What
-  reads cannot tell is the run's alone: a filesystem that cannot rename a
-  directory aside, a mount point, a refusal of a security module or a file
-  attribute, a backup that cannot go back, and a failure of the writes after the
-  outputs (the instance's `nocommit:` records, lock and listings).
+  output or a record it cannot read, keeps its files in the prediction too. An
+  expansion whose producer's listing cannot be read again, or whose lock on the
+  producer's directory cannot be taken (its lock directory or lock file cannot be
+  opened), removes nothing, with a warning, in the run and in every prediction,
+  and the run goes on. A removal's own steps are foreseen too: its output's
+  restore lock, a backup a killed removal left, the write bit it sets on a
+  directory it must write in (which a later restore there then finds), and,
+  where deleting a directory fails partway, the entries deleted before the
+  failure, the rest going back. What reads cannot tell is the run's alone: a
+  filesystem that cannot rename a directory aside, a mount point, a refusal of a
+  security module or a file attribute, a backup that cannot go back, and a
+  failure of the writes after the outputs (the instance's `nocommit:` records,
+  lock and listings).
 - A prediction asks the remote for the size of an object only a row's download
   brings, where no listing records it, and reads the bytes of such an object it
   reads whole; the run downloads the object and makes neither request. Where

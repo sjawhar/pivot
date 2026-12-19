@@ -32,7 +32,8 @@ Tests: `uv run pytest packages/pivot/tests/remote -n auto`.
   (`keys.MAX_ROW_BYTES`, `keys.RowVersion`, `keys.read_row_body`) in `keys.py`; the existence
   strategy, which object names are cache objects, and a failed transfer as
   `TransferResult(success=False)` in `batch.py`. The question which objects a remote lacks
-  lives once too, in `batch.absent`. A check on one object belongs in the backend's per-object
+  lives once too, in `batch.unavailable` (`batch.absent` for a push, which counts an archived S3
+  object as held). A check on one object belongs in the backend's per-object
   coroutine.
 - No push skips an object because the `remote:` index lists it: the plain transfer
   (`sync._plan_push`, for `push_dry_run` too) and a row push ask the remote through

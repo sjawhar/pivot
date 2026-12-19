@@ -438,6 +438,14 @@ A connection the remote closes without an answer, and an answer that breaks off 
 failed requests like any other: the stage is named and runs, and the next stage asks the remote
 again. An object download whose answer times out still fails only that object.
 
+An S3 object archived in GLACIER or DEEP_ARCHIVE whose restore has not completed counts as
+held for a push, which does not send it again, but no row read can download it: `pivot
+repro`'s download is refused (403 `InvalidObjectState`), and `pivot status` and the other
+predictions, which read each object's storage class and restore state, name the same miss.
+Restore the object (`aws s3api restore-object`), or delete it and push it again. Glacier
+Instant Retrieval objects, and Cloud Storage objects in every storage class, serve reads at
+once.
+
 To clear a broken row:
 
 - A row this Pivot cannot read, or one that names other outputs than the stage declares (see

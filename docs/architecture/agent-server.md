@@ -207,15 +207,31 @@ is the full 64-hex key when inputs are known, otherwise null. `waits_on` names
 direct producers that must finish first, not every stale ancestor.
 
 Local rows are always considered when eligible. The query predicts with the
-serving session's run options, so it reads no remote run-cache row, as that
-session's runs read none, whatever `remote.run_cache` says. The query restores
+options of the run it predicts (below): a watch or serve session reads no remote
+run-cache row, whatever `remote.run_cache` says, and a one-shot `--tui` run reads
+none either; under that run's `--no-commit` the query plans a run that commits
+nothing (no instance is removed, and an expansion reads its producer's keys as
+that run reads them), under its `--force` one that forces every stage, and,
+across every pipeline with `--keep-going`, one that leaves out each stage a
+missing input breaks, and each target whose stage it leaves out. The query restores
 nothing and downloads no objects into the cache.
 
-The query predicts the session's next run: it walks the stages that run takes
-(every stage, or a targeted session's targets) and explains the stage from that
-walk, since a stage the run settles first can change what the stage reads, such
-as a directory its restore makes writable or an instance an expansion removes. A
-stage outside a targeted session's runs is explained by the walk of its own run.
+The query predicts one run. In a one-shot `pivot repro --tui` it is that
+command's own run, of its targets. In a watch or serve session it is the
+session's rerun of its targets, the run a reload starts: every stage for an
+untargeted session; for a targeted one, its targets and the stages of each
+`pipeline.py` it names, as the file holds them now; none where a reload left it
+no target. The query walks the stages that run takes, an instance target reached
+through its mapped stage, and explains the stage from that walk, since a stage
+the run settles first can change what the stage reads, such as a directory its
+restore makes writable or an instance an expansion removes. It does not predict
+an RPC `run` that names other stages, or a `run` with no stages, which runs every
+stage. A stage outside that run is explained by the walk of its own run, with
+the same options outside leave-out mode, and so is an instance target whose key
+its mapped stage's source no longer holds, which that walk refuses as `pivot
+status` refuses its name. The walk gives the warnings logged while it decides the
+stage and the stages its own run takes, and holds back every other stage's; it
+saves the file hashes it read, of every stage it walks, as `pivot status` does.
 
 `stage_completed` events returned by `events_since` also carry the additive
 `outcome` and `run_key` fields when a stage decision was made. They are absent
