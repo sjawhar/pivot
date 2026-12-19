@@ -13,6 +13,7 @@ import logging
 import os
 import pathlib
 import shlex
+import stat
 import typing
 from collections.abc import Callable, Iterator, Mapping
 
@@ -563,10 +564,61 @@ def effective_access(path: str | os.PathLike[str], mode: int) -> bool:
     ids its opens and writes use, so the read tells what the open meets also where the real ids
     differ (a setuid program); with the real ids where the platform offers no ``effective_ids``.
     On Linux ``effective_ids`` is exact only through ``faccessat2`` (Linux 5.8 and glibc 2.33 or
-    later): for a process whose real and effective ids differ, an older kernel or C library
-    answers from the file's owner, group and mode bits alone, with no access control list,
-    capability other than root's, or read-only mount."""
+    later). Without it, glibc answers from the file's owner, group and mode bits alone, with no
+    access control list, capability other than root's, or read-only mount, only for a
+    secure-exec process (a setuid or setgid program); any other process gets the plain
+    ``faccessat`` call, which reads the real ids (glibc ``sysdeps/unix/sysv/linux/faccessat.c``)."""
     return os.access(path, mode, effective_ids=_EFFECTIVE_IDS)
+
+
+class View(typing.Protocol):
+    """How a check reads the workspace: the disk itself, for the run (``storage.workspace.DISK``),
+    or the disk as the run's earlier writes leave it, for a prediction, which makes none of them
+    (``storage.workspace.Foreseen``: each entry those writes remove is absent, and each owner
+    write bit their chmods set counts). Every check a prediction shares with the run reads
+    through one."""
+
+    def removed(self, path: pathlib.Path) -> bool:
+        """Whether the run's earlier writes remove what a read through ``path`` reaches: the
+        entry, a directory above it, a link on the way, or the link's target."""
+        ...
+
+    def lexists(self, path: pathlib.Path) -> bool:
+        """Whether an entry stands at ``path`` (``os.path.lexists``)."""
+        ...
+
+    def lstat(self, path: pathlib.Path) -> os.stat_result:
+        """``os.lstat`` of ``path``; ``FileNotFoundError`` for an entry the writes remove."""
+        ...
+
+    def stat(self, path: pathlib.Path) -> os.stat_result:
+        """``os.stat`` of ``path``; ``FileNotFoundError`` where the writes remove what it
+        reaches (``removed``)."""
+        ...
+
+    def access(self, path: pathlib.Path, mode: int) -> bool:
+        """``effective_access`` of ``path``; False where the writes remove what it reaches."""
+        ...
+
+    def writable(self, directory: pathlib.Path) -> bool:
+        """Whether this user can write in and search ``directory`` (``writable``)."""
+        ...
+
+    def skipped(self, directory: pathlib.Path) -> Callable[[str, bool], bool] | None:
+        """The member filter (``ignore.MemberFilter``) naming each entry under ``directory`` the
+        writes remove, by relpath, for a hash or a walk of it to leave out before reading it;
+        None where they remove none there."""
+        ...
+
+
+def writable(directory: pathlib.Path, bit_kept: Callable[[pathlib.Path], bool]) -> bool:
+    """Whether this user can write in and search ``directory``, as ``effective_access`` reads
+    both, or can search it where a chmod of the run set its owner write bit before
+    (``bit_kept``, asked only where the write is refused): the one rule of every foreseen write
+    into a directory (``View.writable``)."""
+    return effective_access(directory, os.W_OK | os.X_OK) or (
+        bit_kept(directory) and effective_access(directory, os.X_OK)
+    )
 
 
 def nearest_entry_problem(path: pathlib.Path) -> tuple[pathlib.Path, str] | None:
@@ -1038,72 +1090,63 @@ def entry_on_read_only(path: pathlib.Path) -> bool:
     return on_read_only(path.parent if path.is_symlink() else path)
 
 
-def creation_errno(
-    directory: pathlib.Path, bit_set: Callable[[pathlib.Path], bool] | None = None
-) -> int | None:
-    """The error number a new entry in ``directory``, or below it, meets, as a read tells: a
-    filesystem mounted read-only, which the kernel answers first (``EROFS``), or a nearest
-    existing entry at or above it that is not a directory this user can write in and search
-    (``EACCES``, ``nearest_entry_problem``). ``bit_set``, a prediction's, tells whether a chmod
-    the run makes before it reaches this entry set the owner write bit of an existing directory
-    (``storage.removal.bit_kept`` on the walk's ``cache.ForeseenRestores.writable``): a nearest
-    directory with that bit that this user can search takes the new entry."""
+def creation_errno(directory: pathlib.Path, view: View) -> int | None:
+    """The error number a new entry in ``directory``, or below it, meets, as reads through
+    ``view`` tell: a filesystem mounted read-only, which the kernel answers first (``EROFS``), or
+    a nearest existing entry at or above it that is not a directory this user can write in and
+    search (``EACCES``, ``View.writable``), the run's earlier writes counting where ``view`` is a
+    prediction's: an entry they remove is not there, and a write bit they set counts."""
     if on_read_only(directory):
         return errno.EROFS
-    found = nearest_entry_problem(directory)
-    if found is None:
-        return None
-    nearest, _ = found
-    if (
-        bit_set is not None
-        and os.path.isdir(nearest)
-        and bit_set(nearest)
-        and effective_access(nearest, os.X_OK)
-    ):
-        return None
-    return errno.EACCES
+    for candidate in (directory, *directory.parents):
+        if not view.lexists(candidate):
+            continue
+        if is_dir(view, candidate) and view.writable(candidate):
+            return None
+        return errno.EACCES
+    return None
 
 
-def make_problem(
-    state_dir: pathlib.Path, bit_set: Callable[[pathlib.Path], bool] | None = None
-) -> OSError | None:
-    """The error ``make_state_dir`` meets making ``state_dir``, as reads tell, or None: the one
-    ``made_dirs_problem`` gives, with a prediction's ``bit_set``, but an entry standing at
-    ``state_dir`` or at a directory on the way (``EEXIST``), which ``make_state_dir`` passes over
-    as made."""
-    problem = made_dirs_problem(state_dir, bit_set)
+def is_dir(view: View, path: pathlib.Path) -> bool:
+    """``os.path.isdir`` of ``path`` read through ``view``."""
+    try:
+        return stat.S_ISDIR(view.stat(path).st_mode)
+    except (OSError, ValueError):
+        return False
+
+
+def make_problem(state_dir: pathlib.Path, view: View) -> OSError | None:
+    """The error ``make_state_dir`` meets making ``state_dir``, as reads through ``view`` tell,
+    or None: the one ``made_dirs_problem`` gives, but an entry standing at ``state_dir`` or at a
+    directory on the way (``EEXIST``), which ``make_state_dir`` passes over as made."""
+    problem = made_dirs_problem(state_dir, view)
     return None if problem is not None and problem.errno == errno.EEXIST else problem
 
 
-def made_dirs_problem(
-    directory: pathlib.Path, bit_set: Callable[[pathlib.Path], bool] | None = None
-) -> OSError | None:
+def made_dirs_problem(directory: pathlib.Path, view: View) -> OSError | None:
     """The error ``directory.mkdir(parents=True, exist_ok=True)`` meets (``config.make_dirs``),
-    as reads tell, or None: a NUL byte in the path (``nul_problem``); else the make of each
-    missing directory from the nearest one that exists, named by the one it fails at. An entry
-    there other than a directory, symlinks followed, is ``EEXIST``; a walk to it that fails (a
-    file or a symlink loop on the way, a directory this user cannot search) fails the make
-    alike; a new directory meets ``creation_errno`` of the directory it goes in, with a
-    prediction's ``bit_set``."""
+    as reads through ``view`` tell, or None: a NUL byte in the path (``nul_problem``); else the
+    make of each missing directory from the nearest one that exists, named by the one it fails
+    at. An entry there other than a directory, symlinks followed, is ``EEXIST``; a walk to it that
+    fails (a file or a symlink loop on the way, a directory this user cannot search) fails the
+    make alike; a new directory meets ``creation_errno`` of the directory it goes in."""
     if (problem := nul_problem(directory)) is not None:
         return problem
-    return _made_dirs_problem(directory, bit_set)
+    return _made_dirs_problem(directory, view)
 
 
-def _made_dirs_problem(
-    directory: pathlib.Path, bit_set: Callable[[pathlib.Path], bool] | None
-) -> OSError | None:
+def _made_dirs_problem(directory: pathlib.Path, view: View) -> OSError | None:
     try:
-        os.lstat(directory)
+        view.lstat(directory)
     except FileNotFoundError:
         parent = directory.parent
-        if not os.path.isdir(parent):
-            return _made_dirs_problem(parent, bit_set)
-        number = creation_errno(parent, bit_set)
+        if not is_dir(view, parent):
+            return _made_dirs_problem(parent, view)
+        number = creation_errno(parent, view)
         return None if number is None else os_error(number, directory)
     except OSError as error:
         return OSError(error.errno, error.strerror, os.fspath(directory))
-    return None if os.path.isdir(directory) else os_error(errno.EEXIST, directory)
+    return None if is_dir(view, directory) else os_error(errno.EEXIST, directory)
 
 
 def os_error(number: int, path: str | os.PathLike[str]) -> OSError:

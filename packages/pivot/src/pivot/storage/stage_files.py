@@ -6,14 +6,15 @@ import pathlib
 from typing import TYPE_CHECKING, Literal, NamedTuple, overload
 
 from pivot import exceptions, metrics, read_warnings, types
-from pivot.storage import cache, listing, ownership, path_forms, track
+from pivot.storage import cache, listing, ownership, track, workspace
 from pivot.types import FileHashEntry, HashInfo, LockData, is_dir_hash
 
 if TYPE_CHECKING:
     import threading
     from collections.abc import Callable, Mapping
 
-    from pivot import explain
+    from pivot import ignore
+    from pivot import state_dir as state_dir_mod
     from pivot.storage import lock, state
     from pivot.storage import store as store_mod
 
@@ -182,22 +183,6 @@ class _ListingOnce:
 _LISTING_CHECK = "listing"
 
 
-def after_removals(
-    directory: pathlib.Path, members: listing.DirListing, removed: explain.RemovedPaths
-) -> listing.HashedDirectory | None:
-    """The directory at ``directory``, which holds the tree ``members`` lists, hashed once the
-    run's removals of instances no plan holds delete each entry of ``removed`` it holds: the
-    entry and every member below it leave it, and a directory that held nothing else stays,
-    empty (``cache.filter_listing``). None for a directory that holds none. The hash of a
-    directory follows no symlink below it, so an entry counts by where it stands
-    (``RemovedPaths.entries``)."""
-    root = path_forms.resolved(directory).parts
-    if not removed.entries.has_subtrie(root):
-        return None
-    gone = {"/".join(parts[len(root) :]) for parts in removed.entries.keys(prefix=root)}
-    return cache.filter_listing(members, lambda relpath, _is_dir: relpath in gone)
-
-
 def _checked_hash(  # noqa: PLR0913 - the output beside where its check reads it
     output_path: pathlib.Path,
     store: store_mod.WorkspaceStore,
@@ -205,37 +190,35 @@ def _checked_hash(  # noqa: PLR0913 - the output beside where its check reads it
     file_hash_entries: list[FileHashEntry] | None,
     published: cache.Published,
     listed: Callable[[], listing.DirListing | None] | None,
-    removed: explain.RemovedPaths | None,
+    view: state_dir_mod.View,
 ) -> tuple[HashInfo | None, listing.DirListing | None]:
     """The output at ``output_path`` as an output check hashes it (``hash_output``, with
     ``published`` and the listing ``listed`` reads), its directory's listing; None for both
-    where it cannot be read. With a prediction's ``removed``, the paths the run's removals of
-    instances no plan holds delete first, as they leave it: an output that is or lies inside
-    one is missing, and a directory that holds one is hashed without it (``after_removals``).
-    ``file_hash_entries`` receives the entry of each file read."""
-    if removed is not None and removed.deletes(output_path):
+    where it cannot be read. Read through ``view``: where a prediction's view records the run's
+    removals before it, an output they remove (``View.removed``) is missing, and a directory is
+    hashed leaving out each entry they remove there, unread (``View.skipped``), as the run
+    hashes what they leave. ``file_hash_entries`` receives the entry of each file read."""
+    if view.removed(output_path):
         return None, None
     read = list[tuple[pathlib.Path, os.stat_result, str]]()
     try:
-        hashed = hash_output(
+        return hash_output(
             output_path,
             state_db,
             cache_dir=store.cache_dir,
             pending=None if file_hash_entries is None else read,
             published=published,
             listed=listed,
+            skipped=view.skipped(output_path),
         )
     except OSError:
         # An output the check cannot read differs from its lock. A symlink it cannot classify
         # raises UnreadableLinkError instead, so a caller refuses rather than restoring over a
         # link that may be a user's.
-        hashed = None, None
-    if file_hash_entries is not None:
-        file_hash_entries.extend(cache.deferred_file_hash_entries(read))
-    if removed is None or hashed[1] is None:
-        return hashed
-    after = after_removals(output_path, hashed[1], removed)
-    return hashed if after is None else (after["record"], after["listing"])
+        return None, None
+    finally:
+        if file_hash_entries is not None:
+            file_hash_entries.extend(cache.deferred_file_hash_entries(read))
 
 
 @overload
@@ -255,7 +238,7 @@ def restore_outputs_to_hashes(
     recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
     published: cache.Published,
     foreseen: cache.ForeseenRestores | None = None,
-    removed: explain.RemovedPaths | None = None,
+    view: state_dir_mod.View = workspace.DISK,
     stop: threading.Event | None = None,
 ) -> bool: ...
 
@@ -277,7 +260,7 @@ def restore_outputs_to_hashes(
     recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
     published: cache.Published,
     foreseen: cache.ForeseenRestores | None = None,
-    removed: explain.RemovedPaths | None = None,
+    view: state_dir_mod.View = workspace.DISK,
     stop: threading.Event | None = None,
 ) -> OutputRestoreResult: ...
 
@@ -298,7 +281,7 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
     recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
     published: cache.Published,
     foreseen: cache.ForeseenRestores | None = None,
-    removed: explain.RemovedPaths | None = None,
+    view: state_dir_mod.View = workspace.DISK,
     stop: threading.Event | None = None,
 ) -> bool | OutputRestoreResult:
     """Verify outputs match their recorded records and restore cacheable mismatches. A single
@@ -322,10 +305,10 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
     each output it would restore meets before it writes, as reads tell
     (``store.WorkspaceStore.restore_problem``), and stops where the restore stops, at the first
     output it cannot get or that holds empty directories its listing does not record: a
-    prediction of the restore ends as it ends. A prediction's ``removed`` holds the paths the
-    run's removals of instances no plan holds delete before the stage settles (the run's is
-    None, as it reads the disk they left): the check hashes an output as they leave it
-    (``_checked_hash``) and the restore's ownership checks read them as gone.
+    prediction of the restore ends as it ends. A prediction's ``view`` reads the workspace as the
+    run's writes before the stage leave it (the run's is the disk, ``workspace.DISK``): the check
+    hashes an output as they leave it (``_checked_hash``) and the restore's checks read through
+    it.
     ``published`` is what the run's downloads put into the cache before it reads
     (``cache.Published``; the run's is empty): the check hashes an output as they leave it, with
     the listing it compares with read first for the size of an object a link names, asks the
@@ -335,7 +318,6 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
     ``exceptions.RunStopped``. A listing that cannot be restored from is named once while the
     file the read took first is unchanged on disk (``_ListingOnce``).
     """
-    removals = removed if removed is not None and removed.entries else None
     unavailable = list[types.ArtifactRef]()
     empty_dirs_unrecorded = list[types.ArtifactRef]()
     to_restore = list[types.ArtifactRef]()
@@ -356,7 +338,7 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
                 file_hash_entries,
                 published,
                 None if listed is None else listed.read,
-                removals,
+                view,
             )
             if actual_hash == expected_hash:
                 continue
@@ -383,7 +365,6 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
                             claims=claims,
                             foreseen=foreseen,
                             published=published,
-                            removed=removals,
                         )
                     continue
                 restored = list[tuple[pathlib.Path, os.stat_result, str]]()
@@ -427,6 +408,7 @@ def hash_output(
     pending: list[tuple[pathlib.Path, os.stat_result, str]] | None = None,
     published: cache.Published,
     listed: Callable[[], listing.DirListing | None] | None = None,
+    skipped: ignore.MemberFilter | None = None,
 ) -> tuple[HashInfo, listing.DirListing | None]:
     """Compute output hash without saving to cache, with a directory's listing (None for a
     file).
@@ -435,7 +417,9 @@ def hash_output(
     ``pending`` receives the file-hash entry of each file read, as ``cache.hash_file`` says.
     The output is hashed as the run's downloads leave it (``published``; the run's is empty), a
     directory with the listing ``listed`` reads for the size of an object a link names
-    (``cache.hash_directory``, ``cache.hash_file_record``).
+    (``cache.hash_directory``, ``cache.hash_file_record``), leaving out unread each member
+    ``skipped`` names, a prediction's, the members the run removes before the check
+    (``state_dir.View.skipped``).
     """
     if path.is_dir():
         hashed = cache.hash_directory(
@@ -445,6 +429,7 @@ def hash_output(
             pending=pending,
             published=published,
             listed=listed,
+            ignored=skipped,
         )
         return hashed["record"], hashed["listing"]
     return cache.hash_file_record(path, state_db, pending=pending, published=published), None
@@ -488,6 +473,7 @@ def hash_dependencies(
     *,
     hashed_dirs: dict[str, listing.HashedDirectory] | None = None,
     published: cache.Published | None = None,
+    view: state_dir_mod.View = workspace.DISK,
 ) -> tuple[dict[str, HashInfo], list[str], list[str], list[FileHashEntry]]:
     """Hash all dependencies and collect file-hash cache write-backs.
 
@@ -502,7 +488,8 @@ def hash_dependencies(
     writable ``state_db`` saves them itself. ``hashed_dirs`` receives each directory
     dependency, by hash, so the lock writer has its listing. ``published``, a decision's, hashes
     each dependency as the run's downloads leave it (``store.WorkspaceStore.hash_artifact``); a
-    caller outside a decision passes none, which answers as an empty one (the run's) does.
+    caller outside a decision passes none, which answers as an empty one (the run's) does. A
+    directory dependency is hashed through ``view`` (``store.WorkspaceStore.hash_artifact``).
     """
     _t = metrics.start()
     hashes = dict[str, HashInfo]()
@@ -514,7 +501,12 @@ def hash_dependencies(
         key = types.identity_key(ref.identity)
         try:
             hashes[key] = store.hash_artifact(
-                ref, state_db, pending=pending, hashed_dirs=hashed_dirs, published=published
+                ref,
+                state_db,
+                pending=pending,
+                hashed_dirs=hashed_dirs,
+                published=published,
+                view=view,
             )
         except FileNotFoundError:
             missing.append(key)

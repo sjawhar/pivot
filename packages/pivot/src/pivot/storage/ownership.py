@@ -36,14 +36,13 @@ import lmdb
 from pivot import config, display, exceptions, project, types
 from pivot import state_dir as state_dir_mod
 from pivot.config import io as config_io
-from pivot.storage import cache, listing, lock, naming, path_forms, state, track
+from pivot.storage import cache, listing, lock, naming, path_forms, state, track, workspace
 
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
 
-    from pivot import explain
     from pivot.registry import RegistryStageInfo
     from pivot.storage.store import WorkspaceStore
 
@@ -148,9 +147,9 @@ class ForcedRestore(TypedDict):
     decision's for a stage output a prediction restores; for every other restore, which no
     download precedes, the cache at its object root as it stands. A sidecar read takes it here,
     never through ``claims``."""
-    removed: NotRequired[explain.RemovedPaths]
-    """The paths the run's removals of instances no plan holds delete before a prediction's
-    restore, which its checks read as gone (``_gone``); none for every other restore."""
+    view: NotRequired[state_dir_mod.View]
+    """How the restore's checks read the workspace: a prediction's restore's, as the run's
+    writes before it leave it; the disk (``workspace.DISK``) for every other restore."""
     written: NotRequired[StageMembers]
     """The ``*.pvt`` members a stage is about to write there."""
     metadata_checked: NotRequired[tuple[pathlib.Path, pathlib.Path]]
@@ -531,31 +530,26 @@ def paths_overlap(path_a: pathlib.Path, path_b: pathlib.Path) -> bool:
     )
 
 
-def _lstat_mode(path: str | pathlib.Path) -> int | None:
-    """``os.lstat(path).st_mode``, None when nothing is at ``path``, or 0 when ``lstat`` fails
-    otherwise.
+def _lstat_mode(path: str | pathlib.Path, view: state_dir_mod.View) -> int | None:
+    """``lstat(path).st_mode`` read through ``view``, None when nothing is at ``path``, or 0 when
+    ``lstat`` fails otherwise.
 
     The walk below asks this first, so a path where nothing is costs one system call. Every
     other answer goes on to the ``pathlib`` predicates the walk has always used, which decide
     (and raise) as before: 0 is no file type, so it always goes on.
     """
     try:
-        return os.lstat(path).st_mode
+        return view.lstat(pathlib.Path(path)).st_mode
     except FileNotFoundError:
         return None
     except (OSError, ValueError):
         return 0
 
 
-def _gone(removed: explain.RemovedPaths | None, path: pathlib.Path) -> bool:
-    """Whether the run's removals of instances no plan holds, which a prediction gives as
-    ``removed``, delete the entry at ``path`` before the check that reads it: it is, or lies
-    inside, a removed path, by its path or where its entry stands (``RemovedPaths.at``). The
-    entry, not what a symlink there names: the walk below reads entries as ``lstat`` does."""
-    if removed is None or not removed.at:
-        return False
-    entry = path_forms.resolved(path.parent) / path.name
-    return path_forms.enclosing(removed.at, path, entry) is not None
+def _member(directory: str, name: str) -> str:
+    """The relpath of ``name`` in the directory ``directory`` (``"."``, the walk's root, or a
+    relpath under it)."""
+    return name if directory == "." else f"{directory}/{name}"
 
 
 def is_stage_member(
@@ -585,12 +579,16 @@ def _is_member(
     return data is None or _current_hash(located, published) in members[pvt_path]
 
 
-def _read_sidecar(path: pathlib.Path, published: cache.Published) -> track.PvtData | None:
-    """The ``.pvt`` at ``path`` as the run reads it once its downloads ran
-    (``track.read_pvt_file``): a symlink to an object a download publishes, which the cache
-    lacks now, reads that object's bytes (``cache.Published.linked_bytes``,
-    ``track.read_pvt_bytes``); None where those bytes are not read either."""
-    data = track.read_pvt_file(path)
+def _read_sidecar(
+    path: pathlib.Path, published: cache.Published, view: state_dir_mod.View
+) -> track.PvtData | None:
+    """The ``.pvt`` at ``path`` as the run reads it once its downloads and its writes before the
+    read ran (``track.read_pvt_file``): a symlink whose resolution the writes remove reads
+    nothing, as the run's read of a link left dangling (``View.removed``); a symlink to an object
+    a download publishes, which the cache lacks now, reads that object's bytes
+    (``cache.Published.linked_bytes``, ``track.read_pvt_bytes``); None where those bytes are not
+    read either."""
+    data = None if view.removed(path) else track.read_pvt_file(path)
     if data is not None or not path.is_symlink():
         return data
     linked = published.linked_bytes(path)
@@ -604,23 +602,23 @@ def _find_sidecars(  # noqa: PLR0913 - the walk's bounds beside what it reads
     found: dict[pathlib.Path, OutputOverlap],
     checked: set[str],
     published: cache.Published,
-    removed: explain.RemovedPaths | None,
+    view: state_dir_mod.View,
 ) -> None:
     """Add to ``found`` each sidecar that claims ``output_path`` or a directory above it, up to
     the project root ``root``, read as the run's downloads leave it (``published``,
-    ``_read_sidecar``) and its removals before it (a prediction's ``removed``, ``_gone``); a
-    tracked path's own restore looks at none. ``checked`` holds the paths already looked at."""
+    ``_read_sidecar``) and through ``view``; a tracked path's own restore looks at none.
+    ``checked`` holds the paths already looked at."""
     root_prefix = os.path.join(root, "")
     # Normalized absolute strings: is_relative_to is a prefix test, parent is dirname
     current = str(output_path) if replacement["kind"] is not ReplacementKind.TRACKED else root
     while current != root and current.startswith(root_prefix) and current not in checked:
         checked.add(current)
         # The sidecar get_pvt_path names: the path's own name with ".pvt" appended
-        if _lstat_mode(current + ".pvt") is not None:
+        if _lstat_mode(current + ".pvt", view) is not None:
             current_path = pathlib.Path(current)
             pvt_path = track.get_pvt_path(current_path)
-            if (pvt_path.is_file() or pvt_path.is_symlink()) and not _gone(removed, pvt_path):
-                data = _read_sidecar(pvt_path, published)
+            if pvt_path.is_file() or pvt_path.is_symlink():
+                data = _read_sidecar(pvt_path, published, view)
                 if data is None or pvt_path.parent / data["path"] == current_path:
                     found[pvt_path] = SidecarOverlap(
                         tracked_path=None if data is None else current_path,
@@ -636,13 +634,13 @@ def _find_in_tree(  # noqa: PLR0913 - the walk's place beside what it reads
     members_of: Callable[[pathlib.Path], StageMembers] | None,
     found: dict[pathlib.Path, OutputOverlap],
     published: cache.Published,
-    removed: explain.RemovedPaths | None,
+    view: state_dir_mod.View,
     moved_to: pathlib.Path | None = None,
 ) -> None:
     """Add to ``found`` each ``*.pvt`` under ``output_path`` that is not one of its members, read
     as the run's downloads leave it (``published``, ``_read_sidecar``, ``_is_member``), and each
-    directory there Pivot cannot read, but each the run's removals delete before it (a
-    prediction's ``removed``, ``_gone``).
+    directory there Pivot cannot read, each read through ``view``: a prediction's leaves out,
+    unread, each entry the run's writes before it remove (``View.skipped``).
 
     ``moved_to`` is where the entry at ``output_path`` is now, when a restore has renamed it
     aside to swap the restored one in: the walk reads it there, and still names each file at its
@@ -650,24 +648,26 @@ def _find_in_tree(  # noqa: PLR0913 - the walk's place beside what it reads
     """
     walked = output_path if moved_to is None else moved_to
     # A file output, or nothing, is the common case: one lstat answers it
-    mode = _lstat_mode(walked)
+    mode = _lstat_mode(walked, view)
     if mode is None or stat.S_ISREG(mode):
         return
     if not stat.S_ISDIR(mode) and (not walked.is_dir() or walked.is_symlink()):
         return
-    if _gone(removed, walked):
-        return
+    skipped = view.skipped(walked)
     members: StageMembers | None = None
     unreadable = list[OSError]()
-    for dirpath, _dirnames, filenames in os.walk(walked, onerror=unreadable.append):
-        for name in filenames:
+    for dirpath, dirnames, filenames in os.walk(walked, onerror=unreadable.append):
+        names = filenames
+        if skipped is not None:
+            relative = os.path.relpath(dirpath, walked)
+            dirnames[:] = [name for name in dirnames if not skipped(_member(relative, name), True)]
+            names = [name for name in filenames if not skipped(_member(relative, name), False)]
+        for name in names:
             if not name.endswith(".pvt"):
                 continue
             located = pathlib.Path(dirpath) / name
-            if _gone(removed, located):
-                continue
             pvt_path = located if moved_to is None else output_path / located.relative_to(moved_to)
-            data = _read_sidecar(located, published)
+            data = _read_sidecar(located, published, view)
             if members is None:
                 members = members_of(output_path) if members_of is not None else {}
             if _is_member(pvt_path, data, members, located, published):
@@ -679,7 +679,7 @@ def _find_in_tree(  # noqa: PLR0913 - the walk's place beside what it reads
             )
     # A directory os.walk could not enter may hide a tracked file; block it, never skip it.
     for error in unreadable:
-        if error.filename is None or _gone(removed, pathlib.Path(error.filename)):
+        if error.filename is None or view.removed(pathlib.Path(error.filename)):
             continue
         blocked = pathlib.Path(error.filename)
         if moved_to is not None:
@@ -695,13 +695,12 @@ def find_output_overlaps(
     members_of: Callable[[pathlib.Path], StageMembers] | None = None,
     *,
     published: cache.Published,
-    removed: explain.RemovedPaths | None = None,
+    view: state_dir_mod.View = workspace.DISK,
 ) -> list[OutputOverlap]:
     """Find what replacing each path would remove or orphan: a user ``.pvt`` sidecar, or a
     directory Pivot cannot read, each ``.pvt`` read as the run's downloads leave the cache
-    (``published``; the run's is empty), and the workspace as the run's removals of instances no
-    plan holds leave it (a prediction's ``removed``, the paths they delete first: each entry
-    that is or lies inside one is gone; the run's is None).
+    (``published``; the run's is empty), and the workspace through ``view``: a prediction's, as
+    the run's writes before it leave it; the disk for the run.
 
     Looks only where a replacement reaches. For a stage output or a destination, at the path and
     at each directory above it up to the project root, the sidecar Pivot would write for that
@@ -723,8 +722,8 @@ def find_output_overlaps(
     checked = set[str]()
     for replacement in replacements:
         output_path = normalized(replacement["path"])
-        _find_sidecars(root, replacement, output_path, found, checked, published, removed)
-        _find_in_tree(output_path, replacement, members_of, found, published, removed)
+        _find_sidecars(root, replacement, output_path, found, checked, published, view)
+        _find_in_tree(output_path, replacement, members_of, found, published, view)
     return sorted(found.values(), key=overlap_path)
 
 
@@ -787,13 +786,13 @@ def refuse_output_replacements(
     members_of: Callable[[pathlib.Path], StageMembers] | None = None,
     *,
     published: cache.Published,
-    removed: explain.RemovedPaths | None = None,
+    view: state_dir_mod.View = workspace.DISK,
 ) -> None:
     """Fail, naming each one, before replacing these paths would remove a user's sidecar, read
-    as the run's downloads leave the cache (``published``) and its removals of instances no plan
-    holds leave the workspace (a prediction's ``removed``; ``find_output_overlaps``)."""
+    as the run's downloads leave the cache (``published``) and through ``view``
+    (``find_output_overlaps``)."""
     overlaps = find_output_overlaps(
-        project_root, replacements, members_of, published=published, removed=removed
+        project_root, replacements, members_of, published=published, view=view
     )
     if overlaps:
         raise ownership_error(project_root, overlaps)
@@ -881,17 +880,16 @@ def _restore_overlaps(
     project_root: pathlib.Path, target: ForcedRestore, entry: pathlib.Path
 ) -> list[OutputOverlap]:
     """Find user-owned files the restore of ``target`` removes from ``entry``, each ``.pvt``
-    read in the cache its target names (``ForcedRestore.published``) and the workspace as the
-    run's removals before a prediction's restore leave it (``ForcedRestore.removed``: an entry
-    they delete holds nothing); the stage's claims are read only where a ``*.pvt`` is found
-    under the path (``ForcedRestore.claims``).
+    read in the cache its target names (``ForcedRestore.published``) and the workspace through
+    its view (``ForcedRestore.view``); the stage's claims are read only where a ``*.pvt`` is
+    found under the path (``ForcedRestore.claims``).
 
     ``entry`` is either the target path before its replacement or the old directory renamed aside
     for its swap. In the latter case, ``moved_to`` makes each reported path read as where it was
     beneath the target, not the temporary backup name.
     """
-    removed = target["removed"] if "removed" in target else None
-    if not (entry.exists() or entry.is_symlink()) or _gone(removed, entry):
+    view = target["view"] if "view" in target else workspace.DISK
+    if not view.lexists(entry):
         return []
     replacement = target["replacement"]
     output_path = normalized(replacement["path"])
@@ -906,7 +904,7 @@ def _restore_overlaps(
         found,
         set[str](),
         published,
-        removed,
+        view,
     )
     _find_in_tree(
         output_path,
@@ -914,7 +912,7 @@ def _restore_overlaps(
         functools.partial(_restore_members, target, moved_to=moved_to),
         found,
         published,
-        removed,
+        view,
         moved_to,
     )
     return sorted(found.values(), key=overlap_path)

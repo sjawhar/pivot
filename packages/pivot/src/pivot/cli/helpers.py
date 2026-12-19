@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from pivot.expansion import Expansion
     from pivot.registry import PipelineLike, RegistryStageInfo
     from pivot.remote.run_cache import RemoteRef, RowPush
+    from pivot.state_dir import View
     from pivot.status import RemoteReads, WalkResult
     from pivot.storage import listing, track
     from pivot.storage.store import WorkspaceStore
@@ -380,16 +381,19 @@ def refuse_as_the_pool_start(pipeline: PipelineLike, walked: WalkResult) -> None
 
 def run_removed_instances(
     targets: list[str] | None, remote: RemoteRef | None, remote_reads: RemoteReads | None
-) -> dict[str, str]:
+) -> tuple[dict[str, str], View]:
     """The instances no plan holds that a ``pivot repro`` of ``targets``, names as ``pivot
     status`` takes them, removes (``status.removed_instances``), each with its mapped stage or
     stage, by the plan that run starts with (``predicted_start``) and that plan's walk
     (``status.walk_plan``), both made silently on a copy of the pipeline, so the instances the
-    command's own walk added stay; none where that run refuses before any stage. The walk reads
-    the command's run-cache remote ``remote``, as the run reads its rows, so a producer the run
-    restores from a remote row expands its mapped stage here too, through the command's own
-    walk's reads of it (``remote_reads``): it reads no object's size or bytes again, and no row
-    of a remote that walk found unreachable. A file that cannot be read (``OSError``) counts as
+    command's own walk added stay; none where that run refuses before any stage. Beside them,
+    that walk's view of the workspace as the run's writes leave it (``WalkResult.workspace``),
+    which every removal it foresees, kept or failed partway, deletes from; the disk
+    (``workspace.DISK``) where that run refuses before any stage. The walk reads the command's
+    run-cache remote ``remote``, as the run reads its rows, so a producer the run restores from a
+    remote row expands its mapped stage here too, through the command's own walk's reads of it
+    (``remote_reads``): it reads no row, size or bytes that walk read, and no row of a remote that
+    walk found unreachable. A file that cannot be read (``OSError``) counts as
     such a refusal where the start raises it. The walk's expansion of a mapped stage fails that
     stage with such an error, as the run's does (``expansion.plan_reached``), so the stage loses
     no orphan. An instance whose lock cannot be read raises nothing there: the run adds it, fails
@@ -398,11 +402,12 @@ def run_removed_instances(
     refuses."""
     from pivot import compose
     from pivot import status as status_mod
+    from pivot.storage import workspace
     from pivot.types import OnError
 
     pipeline = get_pipeline()
     if not isinstance(pipeline, compose.Pipeline):
-        return {}
+        return {}, workspace.DISK
     named = (
         None
         if targets is None
@@ -426,11 +431,11 @@ def run_removed_instances(
             pipeline=copy,
         )
     except (exceptions.PivotError, OSError):
-        return {}
+        return {}, workspace.DISK
     walked = status_mod.walk_plan(
         copy, started, remote, force=False, writes=False, remote_reads=remote_reads
     )
-    return status_mod.removed_instances(copy, walked)
+    return status_mod.removed_instances(copy, walked), walked.workspace
 
 
 def get_workspace_store() -> WorkspaceStore | None:
@@ -516,7 +521,7 @@ def restorable_tracked_files(
     from pivot import config, types
     from pivot.executor import tracked_restore
     from pivot.storage import cache as cache_mod
-    from pivot.storage import naming
+    from pivot.storage import naming, workspace
     from pivot.storage import track as track_mod
 
     project_root = project.get_project_root()
@@ -554,7 +559,9 @@ def restorable_tracked_files(
         ):
             continue
         if foreseen is None:
-            foreseen = cache_mod.ForeseenRestores(links_refused, set[pathlib.Path](), state_dir())
+            foreseen = cache_mod.ForeseenRestores(
+                links_refused, workspace.Foreseen.empty(), state_dir()
+            )
         foresight = tracked_restore.foresee_restore(
             pathlib.Path(path),
             record,
@@ -569,7 +576,7 @@ def restorable_tracked_files(
         files[path] = data
         if foresight.linked:
             linked.add(path)
-    writable = frozenset[pathlib.Path]() if foreseen is None else frozenset(foreseen.writable)
+    writable = frozenset[pathlib.Path]() if foreseen is None else foreseen.workspace.bits()
     return tracked_restore.RestorableTracked(files, frozenset(linked), writable)
 
 

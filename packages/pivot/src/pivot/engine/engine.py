@@ -606,61 +606,26 @@ def _read_map_keys(
     return found.keys
 
 
-def _hold_locks(
-    lock_dir: pathlib.Path,
-    requests: list[artifact_lock.LockRequest],
-    *,
-    stop: threading.Event | None,
-) -> artifact_lock.LockHandle:
-    """The artifact locks of ``requests`` in ``lock_dir``, taken for a removal of instances no
-    plan holds (``orphans.Hold``); once ``stop``, the run's, is set, the wait for them ends
-    with ``exceptions.RunStopped``."""
-    return artifact_lock.LocalFlockLockService(lock_dir).acquire_many(requests, stop=stop)
-
-
-def _apply_removal(
-    store: store_mod.WorkspaceStore,
-    instance: str,
-    state_dir: pathlib.Path,
-    removal: orphans.OrphanRemoval,
-) -> None:
-    """Delete what ``removal`` of ``instance``, whose stage keeps its state in ``state_dir``,
-    names: its outputs (``WorkspaceStore.remove_outputs``, which checks each again just before
-    it removes it), then every ``nocommit:`` record, then its listings, restart proof and lock,
-    the lock last (``lock.remove_stage_files``), so a removal cut short leaves what names the
-    instance to the next run. The cache keeps every object."""
-    store.remove_outputs(instance, removal.paths, removal.claims, state_dir=state_dir)
-    for directory in removal.record_dirs:
-        with state_mod.StateDB(directory) as state_db:
-            state_db.apply_deferred_writes(
-                instance, types.DeferredWrites(clear_no_commit_record=True)
-            )
-    lock.remove_stage_files(removal.files)
-
-
 def _remove_orphan(
     info: RegistryStageInfo,
     instance: str,
     why: str,
     *,
-    store: store_mod.WorkspaceStore,
+    writes: orphans.RemovalWrites,
     project_root: pathlib.Path,
     files_dir: pathlib.Path,
     default_state_dir: pathlib.Path,
-    stop: threading.Event | None = None,
 ) -> bool:
     """Remove ``instance``, an instance of ``info``'s stage that no plan holds, by the decision
-    each prediction takes too (``orphans.orphan_removal``: ``why`` says which kind, for the
-    warning), holding WRITE on its outputs (``_hold_locks``) while it decides and deletes
-    (``_apply_removal``); return whether it went. Once ``stop``, the run's, is set, the wait for
-    WRITE ends with ``exceptions.RunStopped``, which passes, and the instance stays."""
-    state_dir = registry.get_stage_state_dir(info, default_state_dir)
+    and the writes each prediction takes too (``orphans.orphan_removal``: ``why`` says which
+    kind, for the warning), each write made through ``writes``, the run's; return whether it
+    went. Once the run's stop is set, the wait for WRITE on its outputs ends with
+    ``exceptions.RunStopped``, which passes, and the instance stays."""
     removal = orphans.orphan_removal(
         info,
         instance,
         why,
-        hold=functools.partial(_hold_locks, stop=stop),
-        apply=functools.partial(_apply_removal, store, instance, state_dir),
+        writes=writes,
         project_root=project_root,
         cache_dir=files_dir,
         default_state_dir=default_state_dir,
@@ -678,11 +643,11 @@ def _remove_orphans(
 ) -> list[str]:
     """Remove each instance of ``template`` the expansion over ``keys``, the listing this run
     expanded it from, removes (``orphans.orphans_to_remove``, ``_remove_orphan``), holding READ
-    on its producer's directory (``_hold_locks``) from the read of the producer's listing as it
-    stands now (``orphans.current_keys``) until every removal ends; return those removed, sorted.
-    Once ``stop``, the run's, is set, a wait for that lock or for one removal's ends the removals
-    (``exceptions.RunStopped``): those made before it are returned, and the rest stay for a later
-    run.
+    on its producer's directory (``orphans.RemovalWrites.hold``) from the read of the producer's
+    listing as it stands now (``orphans.current_keys``) until every removal ends; return those
+    removed, sorted. Once ``stop``, the run's, is set, a wait for that lock or for one removal's
+    ends the removals (``exceptions.RunStopped``): those made before it are returned, and the
+    rest stay for a later run.
     """
     name = template["info"]["name"]
     default_state_dir = map_run.default_state_dir
@@ -690,6 +655,7 @@ def _remove_orphans(
     source = template["source"]
     producer = map_run.all_stages[source.producer]
     removed = list[str]()
+    writes = orphans.RemovalWrites(map_run.store, stop=stop)
     try:
         with orphans.orphans_to_remove(
             template,
@@ -702,7 +668,7 @@ def _remove_orphans(
                 default_state_dir=default_state_dir,
                 cache_dir=files_dir,
             ),
-            hold=functools.partial(_hold_locks, stop=stop),
+            writes=writes,
             no_commit=map_run.no_commit,
             project_root=map_run.project_root,
             default_state_dir=default_state_dir,
@@ -714,11 +680,10 @@ def _remove_orphans(
                         template["info"],
                         instance,
                         orphans.KEY_LEFT_THE_PLAN,
-                        store=map_run.store,
+                        writes=writes,
                         project_root=map_run.project_root,
                         files_dir=files_dir,
                         default_state_dir=default_state_dir,
-                        stop=stop,
                     )
                 except exceptions.RunStopped:
                     break
@@ -746,17 +711,17 @@ def _remove_old_instances(
     (``exceptions.RunStopped``): those made before it are returned, and the rest stay for a later
     run."""
     removed = dict[str, list[str]]()
+    writes = orphans.RemovalWrites(store, stop=stop)
     for instance, stage in old.items():
         try:
             gone = _remove_orphan(
                 stages[stage],
                 instance,
                 orphans.no_longer_mapped(stage),
-                store=store,
+                writes=writes,
                 project_root=project_root,
                 files_dir=files_dir,
                 default_state_dir=default_state_dir,
-                stop=stop,
             )
         except exceptions.RunStopped:
             break
@@ -2082,10 +2047,12 @@ class Engine:
         session's targets, an instance target as given, and the stages of each ``pipeline.py``
         it names, that the pipeline still holds (``_current_targets``). Across all pipelines
         with keep-going, the stages a missing dependency breaks are left out, as the disk holds
-        their inputs now (``engine.graph.get_runnable_stages``), unless that leaves none, when
-        every stage stays, and so is each target whose stage is left out; any other run checks
-        dependencies when it starts. The RPC ``explain`` of a session predicts the run of these
-        (``predicted_run``)."""
+        their inputs now (``engine.graph.get_runnable_stages``), a tracked file the start's own
+        pass finds missing counted as missing wherever a stage reads it, inside a directory it
+        reads too (``start.leave_out_tracked``, which restores nothing, as a session's run
+        restores none), unless that leaves none, when every stage stays, and so is each target
+        whose stage is left out; any other run checks dependencies when it starts. The RPC
+        ``explain`` of a session predicts the run of these (``predicted_run``)."""
         pipeline = self._require_pipeline()
         templates = pipeline.list_templates()
         instances = {name for template in templates for name in pipeline.instances_of(template)}
@@ -2102,8 +2069,14 @@ class Engine:
                 pipeline_name=pipeline.name,
                 input_bindings=pipeline.input_bindings,
             )
+            found = start_mod.leave_out_tracked(all_stages, checkout_missing=False)
             runnable = engine_graph.get_runnable_stages(
-                all_stages, store, all_pipelines=True, on_error=self._session_on_error
+                all_stages,
+                store,
+                all_pipelines=True,
+                on_error=self._session_on_error,
+                missing_tracked=found.missing.paths,
+                restored_tracked=found.restored,
             )
             left_out = runnable.left_out
             stages = list(runnable.stages or all_stages)
