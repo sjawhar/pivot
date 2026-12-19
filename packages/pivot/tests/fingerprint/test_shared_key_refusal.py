@@ -834,6 +834,48 @@ _REFUSED = {
         ),
         "const:pipeline.Config.SCALE",
     ),
+    "a-literal-tuple-default-beside-a-logger-default": (
+        _helper_source(
+            _BOTH,
+            """
+            import logging
+
+            def _helper(x=(1,)):
+                return x
+
+            _FIRST = _helper
+
+            def _helper(x=logging.getLogger("probe.a")):
+                return 1
+            """,
+        ),
+        _DEFAULT_X,
+    ),
+    "a-literal-tuple-default-beside-a-pipeline-input-default": (
+        "from pivot import Pipeline, stage\n\n"
+        + 'with Pipeline("probe") as pipeline:\n'
+        + '    RAW = pipeline.input("t.csv")\n\n'
+        + "    def _helper(x=(1,)):\n        return x\n\n"
+        + "    _FIRST = _helper\n\n"
+        + "    def _helper(x=RAW):\n        return 1\n\n"
+        + "    @stage\n    def result() -> str:\n"
+        + '        return str(_FIRST()) + ":" + str(_helper())\n\n'
+        + "    result()\n",
+        _DEFAULT_X,
+    ),
+    "a-pipeline-input-default-beside-a-logger-default": (
+        "import logging\n"
+        + "from pivot import Pipeline, stage\n\n"
+        + 'with Pipeline("probe") as pipeline:\n'
+        + '    RAW = pipeline.input("t.csv")\n\n'
+        + "    def _helper(x=RAW):\n        return 1\n\n"
+        + "    _FIRST = _helper\n\n"
+        + '    def _helper(x=logging.getLogger("probe.a")):\n        return 2\n\n'
+        + "    @stage\n    def result() -> str:\n"
+        + '        return str(_FIRST is not None) + ":" + str(_helper())\n\n'
+        + "    result()\n",
+        _DEFAULT_X,
+    ),
 }
 
 
@@ -995,6 +1037,36 @@ _ACCEPTED: dict[str, tuple[str, dict[str, str]]] = {
             _OPS = functools.partial(_apply, (make(0.1), make(0.01)))
             """,
         ),
+        {},
+    ),
+    "two-logger-defaults-of-different-names": (
+        _helper_source(
+            _BOTH,
+            """
+            import logging
+
+            def _helper(x=logging.getLogger("probe.a")):
+                return 1
+
+            _FIRST = _helper
+
+            def _helper(x=logging.getLogger("probe.b")):
+                return 2
+            """,
+        ),
+        {},
+    ),
+    "two-pipeline-input-defaults": (
+        "from pivot import Pipeline, stage\n\n"
+        + 'with Pipeline("probe") as pipeline:\n'
+        + '    RAW = pipeline.input("t.csv")\n'
+        + '    OTHER = pipeline.input("u.csv")\n\n'
+        + "    def _helper(x=RAW):\n        return 1\n\n"
+        + "    _FIRST = _helper\n\n"
+        + "    def _helper(x=OTHER):\n        return 2\n\n"
+        + "    @stage\n    def result() -> str:\n"
+        + '        return str(_FIRST is not None) + ":" + str(_helper is not None)\n\n'
+        + "    result()\n",
         {},
     ),
 }
@@ -3114,6 +3186,27 @@ _TABLE_CASES = {
         None,
         _RENAME,
     ),
+    "a-literal-tuple-default-beside-a-logger-default": _refused_case(
+        "a-literal-tuple-default-beside-a-logger-default",
+        ("func:pipeline._helper",),
+        ("pipeline.py:5", "pipeline.py:10"),
+        None,
+        _RENAME,
+    ),
+    "a-literal-tuple-default-beside-a-pipeline-input-default": _refused_case(
+        "a-literal-tuple-default-beside-a-pipeline-input-default",
+        ("func:pipeline._helper",),
+        ("pipeline.py:6", "pipeline.py:11"),
+        None,
+        _RENAME,
+    ),
+    "a-pipeline-input-default-beside-a-logger-default": _refused_case(
+        "a-pipeline-input-default-beside-a-logger-default",
+        ("func:pipeline._helper",),
+        ("pipeline.py:7", "pipeline.py:12"),
+        None,
+        _RENAME,
+    ),
 }
 
 
@@ -3869,6 +3962,30 @@ _FIXED = {
             ("str(Config.SCALE)", "str(Config2.SCALE)"),
         ),
         ("const:pipeline.Config2.SCALE",),
+    ),
+    "a-literal-tuple-default-beside-a-logger-default": _Fixed(
+        _RENAME,
+        (
+            (
+                'def _helper(x=logging.getLogger("probe.a")):',
+                'def _helper2(x=logging.getLogger("probe.a")):',
+            ),
+            ("str(_helper())", "str(_helper2())"),
+        ),
+    ),
+    "a-literal-tuple-default-beside-a-pipeline-input-default": _Fixed(
+        _RENAME,
+        (("def _helper(x=RAW):", "def _helper2(x=RAW):"), ("str(_helper())", "str(_helper2())")),
+    ),
+    "a-pipeline-input-default-beside-a-logger-default": _Fixed(
+        _RENAME,
+        (
+            (
+                'def _helper(x=logging.getLogger("probe.a")):',
+                'def _helper2(x=logging.getLogger("probe.a")):',
+            ),
+            ("str(_helper())", "str(_helper2())"),
+        ),
     ),
     "row10-factory-class-methods-reached-in-another-order": _Fixed(
         _OWN_DEFINITION,
