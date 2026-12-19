@@ -3,13 +3,14 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import inspect
+import os
 import pathlib
 import threading
 from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
 
 from pivot import exceptions, explain, loaded_source, reads, registry, run_history, skip, types
 from pivot.remote import run_cache
-from pivot.storage import cache, listing, lock, stage_files, state, workspace
+from pivot.storage import cache, listing, lock, stage_files, state
 from pivot.types import (
     ArtifactIdentity,
     FileHashEntry,
@@ -55,13 +56,18 @@ class StageCode(NamedTuple):
 
 
 def stage_code(
-    pipeline: registry.PipelineLike, info: registry.RegistryStageInfo, project_root: pathlib.Path
+    pipeline: registry.PipelineLike,
+    info: registry.RegistryStageInfo,
+    project_root: pathlib.Path,
+    *,
+    view: state_dir_mod.View,
 ) -> StageCode:
     """The fingerprint of the stage ``info`` registers, from ``pipeline`` and the loaded-source
     records of its load: the one function the run's settle, the prediction walk and
     ``pivot commit`` take a stage's code from. What the fingerprint sets in ``info`` beside the
     manifest (``unsafe_fingerprint``, ``read_submodules``) is read at once, so the worker gets
-    what this fingerprint set, whatever a later one sets there.
+    what this fingerprint set, whatever a later one sets there. The source check finds the
+    stage's module through ``view`` (``source_marked_fingerprint``).
 
     Raises:
         PivotError: The stage's definition cannot be fingerprinted.
@@ -89,6 +95,7 @@ def stage_code(
         no_fingerprint=info["no_fingerprint"],
         declared_code_files=declared,
         project_root=project_root,
+        view=view,
         sources_token=token,
         sources=sources,
     )
@@ -101,11 +108,14 @@ def used_modules(
     declared_code_files: tuple[str, ...],
     manifest: dict[str, str],
     project_root: pathlib.Path,
+    view: state_dir_mod.View,
 ) -> tuple[dict[str, str], set[str]]:
     """The entries of ``manifest`` a source check reads, and the user modules the stage's code
     is: a ``@no_fingerprint`` stage's declared files (its loaders' entries kept, the files that
     no run read marked unreadable), else the module that defines ``func`` when pivot holds a
-    record of it or it lies in ``project_root``."""
+    record of it or its file, resolved through ``view`` (``View.resolve``: a prediction's, as
+    the run's writes before the stage leave the workspace; the disk for the run), lies in
+    ``project_root``."""
     if no_fingerprint:
         files = set(declared_code_files)
         # The body contributes only file hashes; code and owner entries belong to loaders.
@@ -123,7 +133,7 @@ def used_modules(
         used.add(stage_func.__module__)
         return manifest, used
     stage_file = inspect.getsourcefile(stage_func)
-    if isinstance(stage_file, str) and pathlib.Path(stage_file).resolve().is_relative_to(
+    if isinstance(stage_file, str) and view.resolve(pathlib.Path(stage_file)).is_relative_to(
         project_root
     ):
         used.add(stage_func.__module__)
@@ -138,16 +148,17 @@ def source_marked_fingerprint(  # noqa: PLR0913 - the parts of a stage its sourc
     no_fingerprint: bool,
     declared_code_files: tuple[str, ...],
     project_root: pathlib.Path,
+    view: state_dir_mod.View,
     sources_token: str,
     sources: dict[str, str] | None,
 ) -> dict[str, str]:
     """``manifest`` with the marks of the user modules the stage uses that changed after pivot
     loaded them or whose source pivot cannot read (``loaded_source.check_stage`` against the
     loaded-source records ``sources_token`` and ``sources``); ``manifest`` itself when none
-    does."""
+    does. The stage's own module is found through ``view`` (``used_modules``)."""
     outputs = {types.identity_key(out.identity) for out in outs}
     checked_manifest, used = used_modules(
-        func, no_fingerprint, declared_code_files, manifest, project_root
+        func, no_fingerprint, declared_code_files, manifest, project_root, view
     )
     edited, unreadable = loaded_source.check_stage(
         checked_manifest, outputs, used, sources_token, sources
@@ -175,10 +186,12 @@ def prepare(
     *,
     overrides: parameters.ParamsOverrides | None,
     project_root: pathlib.Path,
+    view: state_dir_mod.View,
 ) -> Prepared:
-    """The stage ``info`` registers, built from that registry entry, its code (``stage_code``)
-    and ``overrides``. The fingerprint comes first: it sets the entry's ``unsafe_fingerprint``."""
-    code = stage_code(pipeline, info, project_root)
+    """The stage ``info`` registers, built from that registry entry, its code (``stage_code``,
+    its source check reading through ``view``) and ``overrides``. The fingerprint comes first:
+    it sets the entry's ``unsafe_fingerprint``."""
+    code = stage_code(pipeline, info, project_root, view=view)
     return Prepared(
         skip.DecisionStage.of(info, fingerprint=code.effective, overrides=overrides), code
     )
@@ -195,14 +208,16 @@ def prepare_held(  # noqa: PLR0913 - the lock and the stop flag beside the stage
     *,
     overrides: parameters.ParamsOverrides | None,
     project_root: pathlib.Path,
+    view: state_dir_mod.View,
     stop: threading.Event | None = None,
 ) -> Prepared:
     """``prepare``, holding ``fingerprinting`` where given (``engine.Engine.fingerprinting``): how
-    the run's settle, the prediction walk and ``pivot commit`` prepare a stage. With ``stop``, the
-    run's, a wait for the lock ends with ``exceptions.RunStopped`` once it is set, as a settle's
-    waits for an artifact lock and the naming lock end; a free lock is taken while it is set."""
+    the run's settle, the prediction walk and ``pivot commit`` prepare a stage, the walk's
+    through its view and the others' through the disk (``view``). With ``stop``, the run's, a
+    wait for the lock ends with ``exceptions.RunStopped`` once it is set, as a settle's waits for
+    an artifact lock and the naming lock end; a free lock is taken while it is set."""
     if fingerprinting is None:
-        return prepare(pipeline, info, overrides=overrides, project_root=project_root)
+        return prepare(pipeline, info, overrides=overrides, project_root=project_root, view=view)
     if stop is None:
         fingerprinting.acquire()
     else:
@@ -212,7 +227,7 @@ def prepare_held(  # noqa: PLR0913 - the lock and the stop flag beside the stage
                     f"stopped while waiting to fingerprint stage {info['name']}"
                 )
     try:
-        return prepare(pipeline, info, overrides=overrides, project_root=project_root)
+        return prepare(pipeline, info, overrides=overrides, project_root=project_root, view=view)
     finally:
         fingerprinting.release()
 
@@ -281,7 +296,7 @@ def try_skip_via_run_cache(  # noqa: PLR0913 - the row's restore beside how far 
     restore: bool = True,
     published: cache.Published,
     foreseen: cache.ForeseenRestores | None = None,
-    view: state_dir_mod.View = workspace.DISK,
+    view: state_dir_mod.View,
     stop: threading.Event | None = None,
 ) -> RunCacheSkipResult | None:
     """Restore all cached outputs from the run-cache row ``entry``: the local one
@@ -293,9 +308,9 @@ def try_skip_via_run_cache(  # noqa: PLR0913 - the row's restore beside how far 
     before it restores (``cache.Published``; the run's is empty): the read objects' check and the
     restore read the cache as they leave it (``reads.unavailable``,
     ``stage_files.restore_outputs_to_hashes``). The outputs' check reads the workspace through
-    ``view``: a prediction's, as the run's writes before the stage leave it; the disk for the
-    run. Once ``stop`` is set, a wait for an output's restore lock ends with
-    ``exceptions.RunStopped``.
+    ``view``: a prediction's, as the run's writes before the stage leave it (with ``foreseen``,
+    its ``workspace``); the disk (``workspace.DISK``) for the run. Once ``stop`` is set, a wait
+    for an output's restore lock ends with ``exceptions.RunStopped``.
 
     No lock records the entry's outputs until one is written (never, under ``--no-commit``), so
     each restore records the ``*.pvt`` members it writes as the stage's (``claims``) first. An
@@ -367,16 +382,22 @@ def restored_lock_data(
 
 
 def _unavailable_outputs_reason(
-    store: store_mod.WorkspaceStore, unavailable: list[types.ArtifactRef]
+    store: store_mod.WorkspaceStore,
+    unavailable: list[types.ArtifactRef],
+    view: state_dir_mod.View,
 ) -> str:
-    """Say why a stage whose lock is current must still run to regenerate ``unavailable``."""
+    """Say why a stage whose lock is current must still run to regenerate ``unavailable``: a
+    metric output is changed where its path reaches an entry, symlinks followed, as ``view``
+    reads the workspace (a prediction's, as the run's writes before the stage leave it; the disk
+    for the run), else missing."""
     if any(ref.tag is not types.ArtifactTag.METRIC for ref in unavailable):
         return explain.OUTPUTS_MISSING_REASON
     changed = list[str]()
     missing = list[str]()
     for ref in unavailable:
         key = types.identity_key(ref.identity)
-        (changed if store.resolve_display_path(ref).exists() else missing).append(key)
+        present = view.access(store.resolve_display_path(ref), os.F_OK)
+        (changed if present else missing).append(key)
     reasons = list[str]()
     if changed:
         reasons.append(f"Metric output changed: {', '.join(changed)}")
@@ -385,12 +406,15 @@ def _unavailable_outputs_reason(
     return "; ".join(reasons)
 
 
-def _current_stage_lock(stage_name: str, state_dir: pathlib.Path) -> lock.StageLock:
+def _current_stage_lock(
+    stage_name: str, state_dir: pathlib.Path, view: state_dir_mod.View
+) -> lock.StageLock:
     """A ``StageLock`` on the stages directory of the stage's current lock in ``state_dir`` or
-    the project's other state directory (``lock.current_stages_dir``), for a caller that read
-    the lock already: its ``path``, listings and restart proof are those of that lock."""
+    the project's other state directory, as ``view`` reads both (``lock.current_stages_dir``),
+    for a caller that read the lock already: its ``path``, listings and restart proof are those
+    of that lock."""
     return lock.StageLock(
-        stage_name, lock.current_stages_dir(lock.get_stages_dir(state_dir), stage_name)
+        stage_name, lock.current_stages_dir(lock.get_stages_dir(state_dir), stage_name, view)
     )
 
 
@@ -413,7 +437,7 @@ class Observer:
         file_hash_entries: list[FileHashEntry] | None = None,
         unreadable_listings: Mapping[ArtifactIdentity, str] | None = None,
         restored: explain.RestoredTracked | None = None,
-        view: state_dir_mod.View = workspace.DISK,
+        view: state_dir_mod.View,
         remote: RemoteRead | None = None,
         claims: ownership.StageClaims | None = None,
         hashed_dirs: dict[str, listing.HashedDirectory] | None = None,
@@ -498,7 +522,7 @@ class Observer:
         self, name: str, outs: Sequence[types.ArtifactRef], lock_data: LockData
     ) -> str | None:
         return lock.current_lock_restart_reason(
-            lock.get_stages_dir(self.state_dir), name, outs, lock_data
+            lock.get_stages_dir(self.state_dir), name, outs, lock_data, self.view
         )
 
     def unavailable_reads(self, lock_data: LockData) -> UnavailableReads | None:
@@ -508,7 +532,7 @@ class Observer:
         self, stage: skip.DecisionStage, lock_data: LockData
     ) -> stage_files.OutputRestoreResult:
         listing_lock = (
-            _current_stage_lock(stage.name, self.state_dir)
+            _current_stage_lock(stage.name, self.state_dir, self.view)
             if "older_format" not in lock_data
             and any(types.is_dir_hash(record) for record in lock_data["output_hashes"].values())
             else None
@@ -529,7 +553,7 @@ class Observer:
         )
 
     def unavailable_outputs_reason(self, unavailable: list[types.ArtifactRef]) -> str:
-        return _unavailable_outputs_reason(self.store, unavailable)
+        return _unavailable_outputs_reason(self.store, unavailable, self.view)
 
     def local_row(
         self,
@@ -660,10 +684,12 @@ class Producers:
         *,
         resolved: explain.ResolvedListingLookup | None = None,
         published: cache.Published,
+        view: state_dir_mod.View,
     ) -> dict[ArtifactIdentity, HashInfo]:
         """The hash of each of ``deps`` a recorded result gives: an output's, and a file's of a
         directory output, from the directory's listing as the run reads it once its downloads ran
-        (``explain.listed_file_hashes`` with ``published``, each listing read once).
+        (``explain.listed_file_hashes`` with ``published``, each listing read once, beside its
+        producer's current lock as ``view`` reads it).
         ``unreadable`` receives why for each dependency on a listing that cannot be used; any
         other dependency is left to be hashed from the disk."""
         refs = list(deps)
@@ -681,6 +707,7 @@ class Producers:
                 resolved=resolved,
                 read=self.read,
                 published=published,
+                view=view,
             )
         )
         return hashes
@@ -856,10 +883,11 @@ class Step:
         comes after none."""
         self.decision = decision
 
-    def read_lock(self) -> tuple[lock.StageLock, LockData | None]:
-        """The stage's lock and what it records, None for a stage that has not run."""
+    def read_lock(self, view: state_dir_mod.View) -> tuple[lock.StageLock, LockData | None]:
+        """The stage's lock and what it records, read through ``view``, None for a stage that
+        has not run."""
         stage_lock = lock.StageLock(self.name, lock.get_stages_dir(self.state_dir))
-        return stage_lock, stage_lock.read(cache_dir=self.store.cache_dir)
+        return stage_lock, stage_lock.read(cache_dir=self.store.cache_dir, view=view)
 
     def decide(  # noqa: PLR0913 - the observer's sources beside the decision's own inputs
         self,
@@ -873,7 +901,7 @@ class Step:
         unreadable_listings: Mapping[ArtifactIdentity, str] | None = None,
         tracked: TrackedFiles = UNTRACKED,
         remote: RemoteRead | None = None,
-        view: state_dir_mod.View = workspace.DISK,
+        view: state_dir_mod.View,
         published: cache.Published,
     ) -> Decided:
         """Open the stage's state database (``open_db``, after the settle's artifact locks, as the
@@ -890,7 +918,7 @@ class Step:
         self.tell(None)
         state_db = open_db()
         try:
-            stage_lock, lock_data = self.read_lock()
+            stage_lock, lock_data = self.read_lock(view)
         except Exception:  # noqa: BLE001 - any error reading the lock, which the run meets later
             if not waits_on:
                 raise

@@ -29,7 +29,7 @@ from pivot import (
 from pivot import fingerprint as fingerprint_mod
 from pivot import state_dir as state_dir_mod
 from pivot.executor import settle
-from pivot.storage import artifact_lock, cache, listing, lock, naming, stage_files
+from pivot.storage import artifact_lock, cache, listing, lock, naming, stage_files, workspace
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import ArtifactTag, DeferredWrites, HashInfo, LockData
@@ -219,6 +219,7 @@ def _commit_stages(
                 project_root,
                 stage_lock=production_lock,
                 published=cache.Published(store.cache_dir),
+                view=workspace.DISK,
             )
 
             # 5. Hash and publish every output before the naming unit, so a large output's
@@ -619,9 +620,11 @@ def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
             stage_info,
             overrides=overrides,
             project_root=step.project_root,
+            view=workspace.DISK,
         ),
         None,
         published=published,
+        view=workspace.DISK,
     )
     params = opened.params
     if isinstance(params, skip.Decision):
@@ -629,7 +632,7 @@ def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
     stage_db = open_db(step.state_dir)
     hashed_dirs = dict[str, listing.HashedDirectory]()
     dep_hashes, missing, unreadable, _ = stage_files.hash_dependencies(
-        stage_info["deps"], step.store, stage_db, hashed_dirs=hashed_dirs
+        stage_info["deps"], step.store, stage_db, hashed_dirs=hashed_dirs, view=workspace.DISK
     )
     run_record = stage_db.get_no_commit_record(step.name)
     if stale_only:
@@ -639,6 +642,7 @@ def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
             stage,
             functools.partial(open_db, step.state_dir),
             known={types.identity_from_key(key): info for key, info in dep_hashes.items()},
+            view=workspace.DISK,
             published=published,
         )
         decision = decided.decision
@@ -653,7 +657,7 @@ def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
         if decision.outcome in ("skip", "restore") and not records_a_run:
             return None
     else:
-        stage_lock, previous_lock = step.read_lock()
+        stage_lock, previous_lock = step.read_lock(workspace.DISK)
     if missing:
         return skip.missing_deps_reason(missing)
     if unreadable:

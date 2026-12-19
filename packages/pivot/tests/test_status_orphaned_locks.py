@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import shutil
 from typing import TYPE_CHECKING
 
 from pivot import config, expansion, loaders, status
@@ -15,6 +16,7 @@ if TYPE_CHECKING:
 
     import pytest
 
+    from pivot import state_dir as state_dir_mod
     from pivot.registry import PipelineLike as Pipeline
     from pivot.storage.listing import HashedDirectory
 
@@ -72,7 +74,7 @@ def _hashed_tree(root: pathlib.Path) -> HashedDirectory:
     """A real one-file directory, hashed as a stage hashes a directory output or input."""
     root.mkdir(parents=True)
     (root / "part.csv").write_text("a,b\n")
-    return cache.hash_directory(root)
+    return cache.hash_directory(root, view=workspace.DISK)
 
 
 def _write_lock(
@@ -210,3 +212,38 @@ def test_find_orphaned_lock_files_scans_default_dir_without_stages(
         "deleted/train",
         "deleted/train=images.listing",
     ]
+
+
+def _helper_reported(pipeline: Pipeline, view: state_dir_mod.View) -> list[str]:
+    """The lock files ``pivot status`` reports for a project with no stage, read through
+    ``view``."""
+    return status.find_orphaned_lock_files({}, pipeline, {}, expansion.empty_expansion(), view)
+
+
+def test_find_orphaned_lock_files_reads_a_lock_link_into_a_removed_output_as_absent(
+    set_project_root: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    test_pipeline: Pipeline,
+) -> None:
+    """``.pivot/stages/old.lock`` is a symlink to ``../../data/S@a/old.lock``, and no stage is
+    named ``old``. ``data/S@a`` is the output of an old instance, which the run removes first:
+    the link then dangles, and the run's report names no ``old``. ``pivot status`` reads the
+    report through the view of that removal and names none either."""
+    default_state_dir = set_project_root / ".pivot"
+    monkeypatch.setattr(config, "locate_state_dir", lambda: default_state_dir)
+    removed = set_project_root / "data" / "S@a"
+    removed.mkdir(parents=True)
+    (removed / "old.lock").write_text("")
+    stages_dir = lock.get_stages_dir(default_state_dir)
+    stages_dir.mkdir(parents=True)
+    (stages_dir / "old.lock").symlink_to("../../data/S@a/old.lock")
+    view = workspace.Foreseen.empty()
+    view.remove([removed])
+
+    before = _helper_reported(test_pipeline, workspace.DISK)
+    foreseen = _helper_reported(test_pipeline, view)
+    shutil.rmtree(removed)
+    after = _helper_reported(test_pipeline, workspace.DISK)
+
+    assert before == ["old"]
+    assert foreseen == after == []

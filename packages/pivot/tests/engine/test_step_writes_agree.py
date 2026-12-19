@@ -50,10 +50,11 @@ covering set of the faults the steps' reads show (``start_faults._helper_coverin
 each path, each fault at least once, and each fault of ``_ROW_RESTORE_FAULTS`` at
 test/_helper_remote's output and at that output's directory (``_helper_row_restore_cases``);
 the write-only faults and status's silent start likewise each make a covering set of theirs.
-``PIVOT_DIFFERENTIAL_SEEDS=N`` runs the faults 0 to N-1 of ``_FULL``, and
-``PIVOT_DIFFERENTIAL_SEEDS=A:B`` faults A to B-1, each at each path, and under either value the
-write-only faults and status's silent start each at each path; a range that is empty or
-reaches past ``_FULL`` fails ``test_step_writes_fixed_cases_cover_every_path_and_fault``.
+``PIVOT_DIFFERENTIAL_SEEDS=N`` makes the faults 0 to N-1 of ``_FULL`` at each path, and
+``PIVOT_DIFFERENTIAL_SEEDS=A:B`` faults A to B-1, each other fault still at its paths of the
+covering set; under either value the write-only faults and status's silent start are each made
+at each path. A range that is empty or reaches past ``_FULL`` fails
+``test_step_writes_fixed_cases_cover_every_path_and_fault``.
 """
 
 from __future__ import annotations
@@ -84,6 +85,7 @@ from pivot.remote import sync as transfer
 from pivot.storage import cache, lock, naming
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
+from pivot.storage import workspace as workspace_mod
 from pivot.types import DeferredWrites, OnError, StageStatus
 from tests import helpers
 from tests.engine import test_start_writes_agree as start_faults
@@ -244,7 +246,7 @@ def _helper_only_on_the_remote(root: pathlib.Path, pipeline: compose.Pipeline, u
     the one whose rows every command reads (``remote.run_cache``)."""
     cache_dir = config.get_cache_dir()
     stage_lock = lock.StageLock(_REMOTE_STAGE, lock.get_stages_dir(root / ".pivot"))
-    locked = stage_lock.read(cache_dir=cache_dir / "files")
+    locked = stage_lock.read(cache_dir=cache_dir / "files", view=workspace_mod.DISK)
     assert locked is not None, f"{_REMOTE_STAGE} is committed"
     with state_mod.StateDB(config.get_state_dir()) as db:
         pushed = transfer.push(
@@ -556,6 +558,7 @@ def _helper_expand(
         functools.partial(engine_mod._read_map_keys, source, map_run, decided),
         keys_by_source=map_run.keys,
         checks=map_run.checks,
+        view=workspace_mod.DISK,
     )
     added = expansion.add_instances(pipeline, name, reached.planned)
     if isinstance(added, str):
@@ -634,6 +637,7 @@ def _helper_settle_all(
                     info,
                     overrides=started.overrides,
                     project_root=root,
+                    view=workspace_mod.DISK,
                     stop=stop,
                 ),
                 run_id="the-run",
@@ -1105,6 +1109,9 @@ _FULL = list(start_faults._FAULTS)
 # Each fault runs in the normal test job too, at its paths of the covering set
 _CASES = helpers.seeded_cases(_FULL, _FULL)
 
+# The faults of the range PIVOT_DIFFERENTIAL_SEEDS names, which are made at each path
+_SEEDED = helpers.seeded_cases(_FULL, [])
+
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
 @pytest.mark.parametrize("fault", _CASES)
@@ -1112,17 +1119,18 @@ def test_each_step_ends_as_the_runs_under_each_read_fault(
     tmp_path: pathlib.Path, baseline: _Baseline, fault: str
 ) -> None:
     """Under ``fault``, made at each path a mode reads (or, for a read-only mount, touches) in its
-    steps (``start_faults._helper_to_make``: in the normal test job, its paths of one covering
-    set), each stage and mapped stage the run reaches ends alike in the dry run, status and, for
-    a stage that reads no stage's output, ``pivot commit``'s step (the module docstring). Each
-    fault of ``_ROW_RESTORE_FAULTS``, each one a fault of ``start_faults._FAULTS``, fails
+    steps (``start_faults._helper_to_make``: unless ``fault`` is of the range
+    ``PIVOT_DIFFERENTIAL_SEEDS`` names, its paths of one covering set), each stage and mapped
+    stage the run reaches ends alike in the dry run, status and, for a stage that reads no
+    stage's output, ``pivot commit``'s step (the module docstring). Each fault of
+    ``_ROW_RESTORE_FAULTS``, each one a fault of ``start_faults._FAULTS``, fails
     test/_helper_remote's step after its decision from the remote's row at one path at least."""
     unknown = _ROW_RESTORE_FAULTS - set(start_faults._FAULTS)
     assert unknown == set(), f"{sorted(unknown)} are no faults of start_faults._FAULTS"
     project = baseline.project
     every = _helper_cases(project, baseline.fault_free)
     kept = _helper_row_restore_cases(project, every)
-    made = start_faults._helper_to_make(every, kept)
+    made = start_faults._helper_to_make(every, kept, whole=fault in _SEEDED)
     cases = [relative for name, relative in made if name == fault]
     departures = list[str]()
     row_failed = list[str]()
@@ -1145,6 +1153,11 @@ def test_each_step_ends_as_the_runs_under_each_read_fault(
 # =============================================================================
 
 
+# A write of the restore from test/_helper_row's local row: its failure fails that stage's step
+# after its `run_cache` decision, whichever paths the covering set takes
+_PINNED_WRITE = ("ENOSPC", "data/test/_helper_row.txt")
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
 def test_a_fault_only_the_write_tells_is_the_runs_own_in_its_steps(
     tmp_path: pathlib.Path, baseline: _Baseline
@@ -1152,11 +1165,17 @@ def test_a_fault_only_the_write_tells_is_the_runs_own_in_its_steps(
     """``ENOSPC`` and ``EIO`` at each path the run writes in its steps (an artifact lock, a
     restore's output, the lock a row restore writes, the completion's database): each is the
     run's own failure, recorded in ``own``, and the dry run and status, which make no such
-    write, end as they end without it."""
+    write, end as they end without it. ``_PINNED_WRITE`` is made in every run: the run fails
+    test/_helper_row with it, keeping its outcome and run key, and ends each other stage as
+    without it."""
     project, fault_free = baseline.project, baseline.fault_free
     own = dict[tuple[str, str], _Ended]()
     written = fault_free.run.recorder.step_writes
-    for name, relative in start_faults._helper_to_make(start_faults._helper_write_cases(written)):
+    for name, relative in start_faults._helper_to_make(
+        start_faults._helper_write_cases(written),
+        [_PINNED_WRITE],
+        whole=helpers.seeded_range() is not None,
+    ):
         faults = {relative: start_faults._WRITE_ONLY_BY_NAME[name]}
         run = _helper_mode(project, tmp_path / "run", _helper_run_mode, write_faults=faults)
         dry = _helper_mode(project, tmp_path / "dry", _helper_dry_mode, write_faults=faults)
@@ -1165,12 +1184,18 @@ def test_a_fault_only_the_write_tells_is_the_runs_own_in_its_steps(
         assert dry.recorder.faulted == []
         if run.recorder.faulted:
             own[name, relative] = run.ended
-    changed = [
-        fault
-        for fault, ended in own.items()
-        if ended.stages != fault_free.run.ended.stages or ended.raised is not None
-    ]
-    assert changed != [], own
+    _, outcome, _, run_key, waits_on = fault_free.run.ended.stages[_ROW_STAGE]
+    reason = f"{os.strerror(errno.ENOSPC)}: <root>/{_PINNED_WRITE[1]}"
+    assert _PINNED_WRITE in own, own
+    ended = own[_PINNED_WRITE]
+    assert (ended.start, ended.stages, ended.raised) == (
+        fault_free.run.ended.start,
+        {
+            **fault_free.run.ended.stages,
+            _ROW_STAGE: ("decided", outcome, reason, run_key, waits_on),
+        },
+        None,
+    ), ended
 
 
 # =============================================================================
@@ -1235,7 +1260,7 @@ def _helper_unreadable_made(where: pathlib.Path) -> tuple[str, ...]:
     at ``where``, which every checkout mode opens to restore it; nothing is mounted read-only."""
     cache_dir = where / _CACHE / "files"
     lock_data = lock.StageLock(_MAKE, lock.get_stages_dir(where / ".pivot")).read(
-        cache_dir=cache_dir
+        cache_dir=cache_dir, view=workspace_mod.DISK
     )
     assert lock_data is not None, "test/_helper_make is committed"
     (locked,) = lock_data["output_hashes"].values()
@@ -1359,6 +1384,11 @@ def _helper_silent_departures(run: _Ran, status: _Ran) -> list[str]:
     return [f"run {run.ended.start}, status {status.ended.start} {status.ended.stages}"]
 
 
+# A fault of status's silent start that refuses the run's start and status's with one error,
+# whichever paths the covering set takes
+_PINNED_REFUSAL = ("directory_for_file", "params.yaml")
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
 def test_status_starts_silently_as_the_run_starts_under_each_read_fault(
     tmp_path: pathlib.Path, baseline: _Baseline
@@ -1367,17 +1397,23 @@ def test_status_starts_silently_as_the_run_starts_under_each_read_fault(
     (``start.decision_plan``) reads, and a read-only mount at each directory it touches
     (``start_faults._helper_to_make``: in the normal test job, a covering set of them), status
     ends as the run's start refuses it, or each stage the run reaches ends alike
-    (``_helper_silent_departures``)."""
+    (``_helper_silent_departures``). ``_PINNED_REFUSAL`` is made in every run: both refuse with
+    the error of reading a directory as params.yaml."""
     project = baseline.project
     silent = _helper_silent_reads(project, tmp_path / "silent")
-    cases = start_faults._helper_to_make(_helper_silent_cases(project, silent))
+    cases = start_faults._helper_to_make(
+        _helper_silent_cases(project, silent),
+        [_PINNED_REFUSAL],
+        whole=helpers.seeded_range() is not None,
+    )
     departures = list[str]()
-    refused = list[tuple[str, str]]()
+    starts = dict[tuple[str, str], tuple[start_faults._Outcome, start_faults._Outcome]]()
     for name, relative in cases:
         made = functools.partial(start_faults._helper_at, start_faults._FAULTS[name], relative)
         run = _helper_mode(project, tmp_path / "run", _helper_run_mode, fault=made)
         status = _helper_mode(project, tmp_path / "status", _helper_status_mode, fault=made)
         start_faults._helper_discard(tmp_path / "run", tmp_path / "status")
+        starts[name, relative] = (run.ended.start, status.ended.start)
         error = run.ended.error
         if error is not None and any(
             error is refusal
@@ -1390,13 +1426,15 @@ def test_status_starts_silently_as_the_run_starts_under_each_read_fault(
             # cannot be made fails at the state-directory check every surface makes first, which
             # stays compared
             continue
-        if run.ended.start.kind != "started":
-            refused.append((name, relative))
         departures.extend(
             f"{name} at {relative}: {departure}"
             for departure in _helper_silent_departures(run, status)
         )
-    assert refused != [], cases
+    unread = f"[Errno {errno.EISDIR}] {os.strerror(errno.EISDIR)}: '<root>/params.yaml'"
+    refusal = start_faults._Outcome(
+        "raised", ("ParamsError", f"Failed to read <root>/params.yaml: {unread}")
+    )
+    assert starts.get(_PINNED_REFUSAL) == (refusal, refusal), starts
     assert departures == [], "\n".join(departures)
 
 
@@ -1412,8 +1450,8 @@ def test_step_writes_fixed_cases_cover_every_path_and_fault(
     test job makes hold, of the faults the steps' reads show, each fault of
     ``start_faults._FAULTS`` and one at each path, each fault of ``_ROW_RESTORE_FAULTS`` at
     test/_helper_remote's output or its directory among them; of the write-only faults, each and
-    one at each path the run writes in its steps; and of status's silent start, each fault and
-    one at each path."""
+    one at each path the run writes in its steps, ``_PINNED_WRITE`` among them; and of status's
+    silent start, each fault and one at each path, ``_PINNED_REFUSAL`` among them."""
     outside = helpers.seeded_range_outside(_FULL)
     assert outside is None, outside
     project, fault_free = baseline.project, baseline.fault_free
@@ -1421,14 +1459,17 @@ def test_step_writes_fixed_cases_cover_every_path_and_fault(
     kept = _helper_row_restore_cases(project, every)
     made = start_faults._helper_covering(every, kept)
     written = fault_free.run.recorder.step_writes
-    made_writes = start_faults._helper_covering(start_faults._helper_write_cases(written))
+    writes = start_faults._helper_write_cases(written)
+    made_writes = start_faults._helper_covering(writes, [_PINNED_WRITE])
     silent = _helper_silent_cases(project, _helper_silent_reads(project, tmp_path / "silent"))
-    made_silent = start_faults._helper_covering(silent)
+    made_silent = start_faults._helper_covering(silent, [_PINNED_REFUSAL])
 
     assert {name for name, _ in made} == set(start_faults._FAULTS)
     assert {relative for _, relative in made} == {relative for _, relative in every}
     assert {name for name, _ in kept} == _ROW_RESTORE_FAULTS
+    assert _PINNED_WRITE in writes
     assert {name for name, _ in made_writes} == set(start_faults._WRITE_ONLY_BY_NAME)
     assert {relative for _, relative in made_writes} == written
+    assert _PINNED_REFUSAL in silent
     assert {name for name, _ in made_silent} == {name for name, _ in silent}
     assert {relative for _, relative in made_silent} == {relative for _, relative in silent}

@@ -14,6 +14,7 @@ from pivot import decision_inputs, exceptions, loaders, parameters, run_history,
 from pivot import explain as explain_mod
 from pivot.remote import run_cache
 from pivot.storage import cache, lock, stage_files, state
+from pivot.storage import workspace as workspace_mod
 from pivot.types import (
     ArtifactIdentity,
     ArtifactRef,
@@ -676,7 +677,7 @@ def _helper_read_lock(
     if document is not None:
         stage_lock.path.parent.mkdir(parents=True)
         stage_lock.path.write_text(yaml.safe_dump(document))
-    return stage_lock.read()
+    return stage_lock.read(view=workspace_mod.DISK)
 
 
 def test_check_stage_changes_a_lock_without_executable_bits(tmp_path: pathlib.Path) -> None:
@@ -1552,13 +1553,18 @@ def test_decide_reads_the_remote_row_only_when_no_local_row_is_filed(
     key = _NO_DEPS_RUN_KEY
     asked = list[str]()
     with state.StateDB(tmp_path / ".pivot") as db:
-        file_row(db, run_history.local_run_cache_key(key), workspace.hash_artifact(_OUT_REF, db))
+        file_row(
+            db,
+            run_history.local_run_cache_key(key),
+            workspace.hash_artifact(_OUT_REF, db, view=workspace_mod.DISK),
+        )
         observer = decision_inputs.Observer(
             workspace,
             db,
             state_dir=tmp_path / ".pivot",
             project_root=tmp_path,
             published=cache.Published(workspace.cache_dir),
+            view=workspace_mod.DISK,
             remote=functools.partial(_helper_read_remote, asked),
         )
 
@@ -1681,7 +1687,7 @@ def test_decide_declines_an_owner_bit_change_of_a_dependency(
     path.write_text("produced")
     path.chmod(0o644)
     with state.StateDB(tmp_path / ".pivot") as db:
-        hashed = workspace.hash_artifact(dep, db)
+        hashed = workspace.hash_artifact(dep, db, view=workspace_mod.DISK)
         locked = _helper_last_lock(dep_hashes={dep.identity: hashed})
         locked["output_hashes"] = {}
         path.chmod(mode)
@@ -1695,6 +1701,7 @@ def test_decide_declines_an_owner_bit_change_of_a_dependency(
                 state_dir=tmp_path / ".pivot",
                 project_root=tmp_path,
                 published=cache.Published(workspace.cache_dir),
+                view=workspace_mod.DISK,
             ),
             force=False,
         )

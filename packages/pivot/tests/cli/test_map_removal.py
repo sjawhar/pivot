@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from typing import TYPE_CHECKING
 
 import pytest
@@ -791,6 +792,39 @@ def test_status_promises_an_orphans_removal_exactly_when_the_run_removes_it(
     assert named[stage] == outcome, shown
     locks = [line for line in shown.get("suggestions", []) if "lock" in line]
     assert locks == reported, shown
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root unlinks whatever the mode")
+def test_status_reports_the_lock_files_a_removal_that_fails_partway_leaves(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Key b left `p/plan`'s listing, and `core.state_dir` moved to `.state` with every lock and
+    listing, while a copy of `p/pack@b`'s lock stays in the old `.pivot/stages/p`, which this
+    user cannot write. The run removes `p/cut@b`; its removal of `p/pack@b` unlinks the listing
+    and the lock in `.state/stages`, then fails at the copy and keeps the instance. `pivot status`
+    before the run promises `p/cut@b` alone, and its report of the lock and listing files of
+    removed stages counts those the run leaves in `.state/stages`: none, as the two it unlinked
+    before the failure are gone."""
+    root, home = map_removal_project.dropped_by_the_producer_alone(tmp_path)
+    map_removal_project.move_state_dir(root, home)
+    old = root / ".pivot" / "stages"
+    new = root / ".state" / "stages"
+    new.parent.mkdir(exist_ok=True)
+    shutil.move(old, new)
+    (old / "p").mkdir(parents=True)
+    shutil.copy2(new / "p" / "pack@b.lock", old / "p" / "pack@b.lock")
+    (old / "p").chmod(0o555)
+
+    shown = json.loads(
+        map_removal_project.stdout(helpers.run_pivot(root, home, "status", "--json"))
+    )
+    ran = helpers.run_pivot(root, home, "repro")
+
+    promised = sorted(row["name"] for row in shown["stages"] if row["status"] == "orphaned")
+    reported = [line for line in shown.get("suggestions", []) if "orphaned lock or listing" in line]
+    left = sorted(str(path.relative_to(new)) for path in new.glob("p/*@b[.=]*"))
+    assert (promised, reported, left) == (["p/cut@b"], [], []), ran.stdout + ran.stderr
+    assert (old / "p" / "pack@b.lock").is_file(), ran.stdout + ran.stderr
 
 
 def test_a_no_commit_record_in_the_old_state_directory_is_removed_from_it(

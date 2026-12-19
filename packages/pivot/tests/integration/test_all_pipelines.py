@@ -18,7 +18,7 @@ import xxhash
 
 import pivot_tui.run
 from pivot import cli
-from pivot.storage import cache, lock, mounts, naming, track
+from pivot.storage import cache, lock, mounts, naming, track, workspace
 from tests import helpers
 from tests.conftest import isolated_pivot_dir
 
@@ -82,8 +82,8 @@ def test_repro_all_writes_every_lock_to_the_project_state_dir(
         assert result.exit_code == 0, f"Expected success, got: {result.output}"
 
         stages_dir = lock.get_stages_dir(cwd / ".pivot")
-        assert lock.StageLock("alpha/stage_a", stages_dir).read() is not None
-        assert lock.StageLock("beta/stage_b", stages_dir).read() is not None
+        assert lock.StageLock("alpha/stage_a", stages_dir).read(view=workspace.DISK) is not None
+        assert lock.StageLock("beta/stage_b", stages_dir).read(view=workspace.DISK) is not None
         assert not (cwd / "beta" / ".pivot").exists(), "no sub-pipeline state directory"
 
 
@@ -128,7 +128,9 @@ def test_commit_all_after_no_commit_run(runner: CliRunner, tmp_path: pathlib.Pat
         assert commit_result.exit_code == 0, f"commit failed: {commit_result.output}"
 
         beta_lock = lock.StageLock("beta/stage_b", lock.get_stages_dir(cwd / ".pivot"))
-        assert beta_lock.read() is not None, "Production lock not in the project state dir"
+        assert beta_lock.read(view=workspace.DISK) is not None, (
+            "Production lock not in the project state dir"
+        )
 
 
 def test_all_flag_with_single_pipeline(runner: CliRunner, tmp_path: pathlib.Path) -> None:

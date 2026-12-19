@@ -391,7 +391,10 @@ class S3Remote:
 
     async def _head(self, s3: S3Client, hash_: str, error: str) -> HeadObjectOutputTypeDef | None:
         """S3's answer to a HEAD of the cache object ``hash_``, None when S3 has no such object;
-        other failures raise ``S3 <error>: <cause>``."""
+        a request that ends in botocore's ``ConnectionError`` after ``remote.retries`` retries
+        raises ``RemoteUnreachableError``, as ``_get_object``'s does, so a caller that asks S3
+        no more after one such failure stops at a HEAD too; other failures raise
+        ``S3 <error>: <cause>``."""
         from botocore import exceptions as botocore_exc
 
         try:
@@ -407,9 +410,11 @@ class S3Remote:
             raise exceptions.RemoteConnectionError(f"S3 {error}: {e}") from e
         except botocore_exc.NoCredentialsError as e:
             raise exceptions.RemoteConnectionError(_AUTH_ERROR_MESSAGE) from e
+        except botocore_exc.ConnectionError as e:
+            raise exceptions.RemoteUnreachableError(f"Cannot reach S3: {e}") from e
 
     async def _head_exists(self, s3: S3Client, hash_: str, error: str) -> bool:
-        """HEAD the cache object ``hash_``; other failures raise ``S3 <error>: <cause>``."""
+        """HEAD the cache object ``hash_`` (``_head``, failing as it fails)."""
         return await self._head(s3, hash_, error) is not None
 
     async def _head_readable(self, s3: S3Client, hash_: str) -> batch.Held:
@@ -429,15 +434,9 @@ class S3Remote:
         return _served(storage_class, archive_status, restored)
 
     async def _head_size(self, s3: S3Client, hash_: str) -> int | None:
-        """The size of the cache object ``hash_`` from a HEAD (``_head``), None when S3 has no
-        such object; a request that ends in botocore's ``ConnectionError`` after
-        ``remote.retries`` retries raises ``RemoteUnreachableError``, as ``_get_object``'s does."""
-        from botocore import exceptions as botocore_exc
-
-        try:
-            head = await self._head(s3, hash_, f"HEAD error for {hash_}")
-        except botocore_exc.ConnectionError as exc:
-            raise exceptions.RemoteUnreachableError(f"Cannot reach S3: {exc}") from exc
+        """The size of the cache object ``hash_`` from a HEAD (``_head``, failing as it fails),
+        None when S3 has no such object."""
+        head = await self._head(s3, hash_, f"HEAD error for {hash_}")
         return None if head is None else head["ContentLength"]
 
     async def _objects(

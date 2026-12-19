@@ -11,6 +11,7 @@ import yaml
 from pivot import decision_inputs, executor, loaders, stage_def
 from pivot.storage import cache, lock, state
 from pivot.storage import store as store_mod
+from pivot.storage import workspace as workspace_mod
 from pivot.types import ArtifactIdentity, ArtifactRef, ArtifactTag
 from tests import helpers
 
@@ -249,7 +250,9 @@ def test_missing_lock_file_triggers_full_run(
     # Verify no lock file exists
     stages_dir = lock.get_stages_dir(tmp_path / ".pivot")
     stage_lock = lock.StageLock("test_stage", stages_dir)
-    assert stage_lock.read() is None, "Lock file should not exist before first run"
+    assert stage_lock.read(view=workspace_mod.DISK) is None, (
+        "Lock file should not exist before first run"
+    )
 
     # First run: must execute (no lock file)
     result1, _ = helpers.settle_and_execute("test_stage", stage_info, worker_env, output_queue)
@@ -258,7 +261,9 @@ def test_missing_lock_file_triggers_full_run(
     assert counter_file.read_text() == "1", "Stage should have executed once"
 
     # Lock file should now exist
-    assert stage_lock.read() is not None, "Lock file should exist after first run"
+    assert stage_lock.read(view=workspace_mod.DISK) is not None, (
+        "Lock file should exist after first run"
+    )
 
     # Apply deferred writes (coordinator behavior)
     _apply_deferred_writes("test_stage", stage_info, result1)
@@ -547,11 +552,13 @@ def test_a_repro_writes_no_generation_and_reads_an_older_lock_that_holds_one(
             assert "dep_generations" not in document, name
 
     older = lock.StageLock("test/consumer", stages_dir)
-    current = older.read()
+    current = older.read(view=workspace_mod.DISK)
     assert current is not None
     assert list(current["dep_hashes"]) == [ArtifactIdentity("test/producer", None)]
     older.path.write_text(older.path.read_text() + generations)
-    assert older.read() is not None, "a lock that holds dep_generations reads"
+    assert older.read(view=workspace_mod.DISK) is not None, (
+        "a lock that holds dep_generations reads"
+    )
     again = executor.run(pipeline=mock_discovery)
 
     assert (again["test/consumer"]["status"], again["test/consumer"]["reason"]) == (

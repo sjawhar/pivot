@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 from pivot import cli, config, project, types
 from pivot.cli import _checkout_restore
 from pivot.remote import storage as remote_storage
-from pivot.storage import cache, listing, ownership, state, track
+from pivot.storage import cache, listing, ownership, state, track, workspace
 
 if TYPE_CHECKING:
     import click.testing
@@ -279,6 +279,7 @@ def _helper_restore_only_missing(root: pathlib.Path, v2_hash: types.DirHash) -> 
             restored=v2_hash,
             claims=None,
             published=cache.Published(cache_dir),
+            view=workspace.DISK,
         ),
     )
     return outcome.result
@@ -388,7 +389,7 @@ def test_checkout_only_missing_takes_unchanged_hashes_from_state_db(
     """Copied files whose StateDB entry still matches (as after `pivot status`) are not read."""
     data_dir = _helper_track_directory(project.get_project_root())
     with state.StateDB(config.get_state_dir()) as db:
-        _ = cache.hash_directory(data_dir, db)
+        _ = cache.hash_directory(data_dir, db, view=workspace.DISK)
     opened = mocker.patch.object(cache, "open", create=True, side_effect=open)
 
     result = runner.invoke(cli.cli, ["checkout", "--only-missing", "data/ext"])

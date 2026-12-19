@@ -315,7 +315,7 @@ def test_hash_directory(tmp_path: pathlib.Path) -> None:
     (test_dir / "a.txt").write_text("content a")
     (test_dir / "b.txt").write_text("content b")
 
-    hashed = cache.hash_directory(test_dir)
+    hashed = cache.hash_directory(test_dir, view=workspace.DISK)
 
     assert len(hashed["record"]["hash"]) == 16
     assert hashed["record"]["nfiles"] == 2
@@ -336,7 +336,9 @@ def test_hash_directory_warns_about_left_out_symlinks(
     (test_dir / "nested" / "other.txt").symlink_to(target)
 
     with caplog.at_level(logging.WARNING, logger="pivot.storage.cache"):
-        members = cache.hash_directory(test_dir, warn_left_out_symlinks=True)["listing"]
+        members = cache.hash_directory(test_dir, warn_left_out_symlinks=True, view=workspace.DISK)[
+            "listing"
+        ]
 
     assert [entry["relpath"] for entry in members["files"]] == ["target.txt"]
     assert [record.getMessage() for record in caplog.records] == [
@@ -356,7 +358,7 @@ def test_hash_directory_rehash_is_silent_about_left_out_symlinks(
     (test_dir / "link.txt").symlink_to(test_dir / "target.txt")
 
     with caplog.at_level(logging.WARNING, logger="pivot.storage.cache"):
-        cache.hash_directory(test_dir)
+        cache.hash_directory(test_dir, view=workspace.DISK)
 
     assert caplog.records == []
 
@@ -369,7 +371,7 @@ def test_hash_directory_hashes_cache_object_links_by_target(
     source.mkdir()
     (source / "keep.txt").write_text("keep")
     cache_dir = tmp_path / "cache"
-    expected = cache.hash_directory(source)
+    expected = cache.hash_directory(source, view=workspace.DISK)
     cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
     linked = tmp_path / "linked"
     linked.mkdir()
@@ -378,7 +380,9 @@ def test_hash_directory_hashes_cache_object_links_by_target(
     )
 
     with caplog.at_level(logging.WARNING, logger="pivot.storage.cache"):
-        result = cache.hash_directory(linked, cache_dir=cache_dir, warn_left_out_symlinks=True)
+        result = cache.hash_directory(
+            linked, cache_dir=cache_dir, warn_left_out_symlinks=True, view=workspace.DISK
+        )
 
     assert result == expected
     assert caplog.records == []
@@ -392,16 +396,18 @@ def test_hash_directory_leaves_out_links_to_hash_named_files_outside_the_cache(
     source.mkdir()
     (source / "keep.txt").write_text("keep")
     cache_dir = tmp_path / "cache"
-    members = cache.hash_directory(source)["listing"]
+    members = cache.hash_directory(source, view=workspace.DISK)["listing"]
     cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
     linked = tmp_path / "linked"
     linked.mkdir()
     (linked / "keep.txt").symlink_to(cache.get_cache_path(cache_dir, members["files"][0]["hash"]))
 
-    assert cache.hash_directory(linked, cache_dir=tmp_path / "other-cache")["listing"] == (
-        listing.DirListing(files=[], empty_dirs=[])
+    assert cache.hash_directory(linked, cache_dir=tmp_path / "other-cache", view=workspace.DISK)[
+        "listing"
+    ] == (listing.DirListing(files=[], empty_dirs=[]))
+    assert cache.hash_directory(linked, view=workspace.DISK)["listing"] == listing.DirListing(
+        files=[], empty_dirs=[]
     )
-    assert cache.hash_directory(linked)["listing"] == listing.DirListing(files=[], empty_dirs=[])
 
 
 def test_hash_directory_relative_paths(tmp_path: pathlib.Path) -> None:
@@ -412,7 +418,7 @@ def test_hash_directory_relative_paths(tmp_path: pathlib.Path) -> None:
     subdir = test_dir / "subdir"
     subdir.mkdir()
     (subdir / "nested.txt").write_text("nested")
-    members = cache.hash_directory(test_dir)["listing"]
+    members = cache.hash_directory(test_dir, view=workspace.DISK)["listing"]
 
     relpaths = [e["relpath"] for e in members["files"]]
     assert "file.txt" in relpaths
@@ -427,7 +433,7 @@ def test_hash_directory_sorted_listing(tmp_path: pathlib.Path) -> None:
     (test_dir / "z.txt").write_text("z")
     (test_dir / "a.txt").write_text("a")
     (test_dir / "m.txt").write_text("m")
-    members = cache.hash_directory(test_dir)["listing"]
+    members = cache.hash_directory(test_dir, view=workspace.DISK)["listing"]
 
     relpaths = [e["relpath"] for e in members["files"]]
     assert relpaths == sorted(relpaths)
@@ -441,8 +447,8 @@ def test_hash_directory_deterministic(tmp_path: pathlib.Path) -> None:
         d.mkdir()
         (d / "file.txt").write_text("same content")
 
-    hash1 = cache.hash_directory(dir1)["record"]["hash"]
-    hash2 = cache.hash_directory(dir2)["record"]["hash"]
+    hash1 = cache.hash_directory(dir1, view=workspace.DISK)["record"]["hash"]
+    hash2 = cache.hash_directory(dir2, view=workspace.DISK)["record"]["hash"]
 
     assert hash1 == hash2
 
@@ -452,7 +458,7 @@ def test_hash_directory_includes_size(tmp_path: pathlib.Path) -> None:
     test_dir = tmp_path / "mydir"
     test_dir.mkdir()
     (test_dir / "file.txt").write_text("hello")
-    members = cache.hash_directory(test_dir)["listing"]
+    members = cache.hash_directory(test_dir, view=workspace.DISK)["listing"]
 
     assert members["files"][0]["size"] == 5
 
@@ -463,7 +469,7 @@ def test_hash_directory_skips_symlinks(tmp_path: pathlib.Path) -> None:
     test_dir.mkdir()
     (test_dir / "real.txt").write_text("content")
     (test_dir / "link.txt").symlink_to(test_dir / "real.txt")
-    members = cache.hash_directory(test_dir)["listing"]
+    members = cache.hash_directory(test_dir, view=workspace.DISK)["listing"]
 
     relpaths = [e["relpath"] for e in members["files"]]
     assert "real.txt" in relpaths
@@ -480,7 +486,7 @@ def test_hash_directory_marks_executable(tmp_path: pathlib.Path) -> None:
     executable.write_text("#!/bin/bash")
     executable.chmod(executable.stat().st_mode | stat.S_IXUSR)
 
-    members = cache.hash_directory(test_dir)["listing"]
+    members = cache.hash_directory(test_dir, view=workspace.DISK)["listing"]
 
     members_by_path = {e["relpath"]: e for e in members["files"]}
     assert members_by_path["regular.txt"]["isexec"] is False
@@ -499,7 +505,7 @@ def test_hash_directory_raises_on_unreadable_subdirs(tmp_path: pathlib.Path) -> 
 
     try:
         with pytest.raises(PermissionError):
-            cache.hash_directory(test_dir)
+            cache.hash_directory(test_dir, view=workspace.DISK)
     finally:
         unreadable.chmod(0o755)
 
@@ -522,7 +528,7 @@ def test_hash_directory_handles_deleted_file(
         return original_hash_contents(path, size)
 
     monkeypatch.setattr(cache, "_hash_contents", hash_contents_after_delete)
-    members = cache.hash_directory(test_dir)["listing"]
+    members = cache.hash_directory(test_dir, view=workspace.DISK)["listing"]
     assert len(members["files"]) == 1
     assert members["files"][0]["relpath"] == "keep.txt"
 
@@ -1126,6 +1132,7 @@ def test_a_siblings_sweep_never_removes_a_backup_under_its_check(
         restored=hashes["one"],
         claims=None,
         published=cache.Published(cache_dir),
+        view=workspace.DISK,
     )
 
     def sibling_sweeps_then_check(entry: pathlib.Path) -> None:
@@ -1731,7 +1738,7 @@ def _helper_commit_same_new_outputs_at_barrier(
             (out / "sub" / "tool").write_text(content)
             executable = kind == "dir-mixed-exec" and worker % 2 == 0
             (out / "sub" / "tool").chmod(0o755 if executable else 0o644)
-            output_hash = cache.hash_directory(out)
+            output_hash = cache.hash_directory(out, view=workspace.DISK)
         barrier.wait()
         try:
             cache.store_hashed_output(
@@ -1877,6 +1884,7 @@ def test_directory_restore_keeps_a_fresh_backup_that_gained_a_tracked_file(
         restored=output_hash,
         claims=None,
         published=cache.Published(cache_dir),
+        view=workspace.DISK,
     )
 
     def check(entry: pathlib.Path) -> None:
@@ -2541,7 +2549,7 @@ def test_hash_directory_includes_every_file(tmp_path: pathlib.Path) -> None:
     test_dir.mkdir()
     _helper_write_tree(test_dir)
 
-    members = cache.hash_directory(test_dir)["listing"]
+    members = cache.hash_directory(test_dir, view=workspace.DISK)["listing"]
 
     relpaths = {entry["relpath"] for entry in members["files"]}
     assert relpaths == {"keep.txt", *_TOOLING_RELPATHS}
@@ -2552,10 +2560,10 @@ def test_editing_any_file_changes_directory_hash(tmp_path: pathlib.Path, relpath
     test_dir = tmp_path / "mydir"
     test_dir.mkdir()
     _helper_write_tree(test_dir)
-    before = cache.hash_directory(test_dir)["record"]["hash"]
+    before = cache.hash_directory(test_dir, view=workspace.DISK)["record"]["hash"]
 
     (test_dir / relpath).write_text("edited")
-    after = cache.hash_directory(test_dir)["record"]["hash"]
+    after = cache.hash_directory(test_dir, view=workspace.DISK)["record"]["hash"]
 
     assert after != before, f"editing {relpath} must change the directory hash"
 
@@ -3531,7 +3539,10 @@ def test_symlinked_entry_keeps_its_mode_when_the_same_bytes_are_cached_executabl
     cache.save_to_cache(tool, cache_dir)
 
     assert not os.access(plain / "run.sh", os.X_OK)
-    assert cache.hash_directory(plain, cache_dir=cache_dir)["record"] == plain_hash
+    assert (
+        cache.hash_directory(plain, cache_dir=cache_dir, view=workspace.DISK)["record"]
+        == plain_hash
+    )
     assert os.access(tool / "run.sh", os.X_OK)
     assert not (tool / "run.sh").is_symlink()
 
@@ -3554,7 +3565,9 @@ def test_symlink_tree_keeps_a_tree_another_writer_published_first(
     touches the tree the first published."""
     cache_dir = tmp_path / "cache"
     first, second = _helper_same_tree_twice(tmp_path)
-    tree = cache.tree_path(cache_dir, cache.hash_directory(second)["record"]["hash"])
+    tree = cache.tree_path(
+        cache_dir, cache.hash_directory(second, view=workspace.DISK)["record"]["hash"]
+    )
     real_rename = pathlib.Path.rename
     published = list[int]()
 
@@ -3588,7 +3601,7 @@ def test_symlink_tree_appears_only_once_complete(
     object."""
     cache_dir = tmp_path / "cache"
     out, _ = _helper_same_tree_twice(tmp_path)
-    hashed = cache.hash_directory(out)
+    hashed = cache.hash_directory(out, view=workspace.DISK)
     tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
     objects = {
         entry["relpath"]: cache.get_cache_path(cache_dir, entry["hash"])
@@ -3635,7 +3648,9 @@ def test_symlink_tree_publish_removes_a_killed_publishers_copy(tmp_path: pathlib
     cache name, never under it; the next publish into that directory removes the build."""
     cache_dir = tmp_path / "cache"
     out, _ = _helper_same_tree_twice(tmp_path)
-    tree = cache.tree_path(cache_dir, cache.hash_directory(out)["record"]["hash"])
+    tree = cache.tree_path(
+        cache_dir, cache.hash_directory(out, view=workspace.DISK)["record"]["hash"]
+    )
     process = multiprocessing.get_context("spawn").Process(
         target=_helper_crash_during_tree_build, args=(out, cache_dir)
     )
@@ -3693,9 +3708,9 @@ def test_symlink_tree_publish_keeps_a_live_publishers_copy_it_cannot_see(
     for i in range(200):
         (src / f"d{i % 10}").mkdir(parents=True, exist_ok=True)
         (src / f"d{i % 10}" / f"f{i}.txt").write_text(f"{i}\n")
-    theirs = cache.hash_directory(src)
+    theirs = cache.hash_directory(src, view=workspace.DISK)
     ours_src, _ = _helper_same_tree_twice(tmp_path)
-    ours = cache.hash_directory(ours_src)
+    ours = cache.hash_directory(ours_src, view=workspace.DISK)
     ctx = multiprocessing.get_context("spawn")
     exited = ctx.Process(target=int)
     exited.start()
@@ -3713,8 +3728,14 @@ def test_symlink_tree_publish_keeps_a_live_publishers_copy_it_cannot_see(
         publisher.join(timeout=60)
 
     assert publisher.exitcode == 0
-    assert cache.hash_directory(prefix / "cdef0123456789")["record"] == theirs["record"]
-    assert cache.hash_directory(prefix / "99990123456789")["record"] == ours["record"]
+    assert (
+        cache.hash_directory(prefix / "cdef0123456789", view=workspace.DISK)["record"]
+        == theirs["record"]
+    )
+    assert (
+        cache.hash_directory(prefix / "99990123456789", view=workspace.DISK)["record"]
+        == ours["record"]
+    )
     assert not [p for p in prefix.iterdir() if p.name.startswith(cache._CACHE_TEMP_PREFIX)]
 
 
@@ -3751,7 +3772,9 @@ def test_symlink_restore_goes_file_by_file_past_a_tree_left_with_files_missing(
     )
 
     assert not out.is_symlink()
-    assert cache.hash_directory(out, cache_dir=cache_dir)["record"] == output_hash
+    assert (
+        cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)["record"] == output_hash
+    )
     assert not (tree / "c.txt").exists()
     assert not cache._tree_layout_marker(tree).exists()
 
@@ -3841,7 +3864,9 @@ def test_symlink_restore_goes_file_by_file_past_a_tree_an_older_pivot_marked(
     )
 
     assert not out.is_symlink()
-    assert cache.hash_directory(out, cache_dir=cache_dir)["record"] == output_hash
+    assert (
+        cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)["record"] == output_hash
+    )
     assert old_mark.exists()
     assert not cache._tree_layout_marker(tree).exists()
 
@@ -3891,7 +3916,9 @@ def test_symlink_restore_records_file_by_file_bytes_not_stale_same_size_bytes(
 
     assert (out / "c.txt").read_text() == "c.txt " * 100
     assert not out.is_symlink()
-    assert cache.hash_directory(out, cache_dir=cache_dir)["record"] == output_hash
+    assert (
+        cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)["record"] == output_hash
+    )
     recorded_names = {path.name for path, _, _ in recorded}
     assert recorded_names == {"a.txt", "b.txt", "c.txt"}, recorded_names
     with state.StateDB(tmp_path / "state") as state_db:
@@ -3917,7 +3944,9 @@ def test_symlink_restore_goes_file_by_file_past_a_tree_with_a_file_cut_short(
     )
 
     assert not out.is_symlink()
-    assert cache.hash_directory(out, cache_dir=cache_dir)["record"] == output_hash
+    assert (
+        cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)["record"] == output_hash
+    )
 
 
 def test_symlink_restore_goes_file_by_file_past_a_damaged_tree_it_cannot_lock(
@@ -3942,7 +3971,9 @@ def test_symlink_restore_goes_file_by_file_past_a_damaged_tree_it_cannot_lock(
     )
 
     assert not out.is_symlink()
-    assert cache.hash_directory(out, cache_dir=cache_dir)["record"] == output_hash
+    assert (
+        cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)["record"] == output_hash
+    )
     assert not (tree / "c.txt").exists()
     assert not cache._tree_layout_marker(tree).exists()
 
@@ -3972,7 +4003,9 @@ def test_symlink_commit_repairs_a_tree_that_lost_a_file_while_it_was_copied(
     tree = cache.tree_path(cache_dir, output_hash["hash"])
     assert out.resolve() == tree.resolve()
     assert (tree / "sub" / "f.txt").read_text() == "same"
-    assert cache.hash_directory(out, cache_dir=cache_dir)["record"] == output_hash
+    assert (
+        cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)["record"] == output_hash
+    )
     assert cache._tree_layout_marker(tree).exists()
     lost_object = cache.get_cache_path(cache_dir, xxhash.xxh64(b"same").hexdigest())
     assert os.lstat(tree / "sub" / "f.txt").st_ino == os.lstat(lost_object).st_ino
@@ -4019,7 +4052,7 @@ def _helper_hash_target(tmp_path: pathlib.Path, what: str) -> pathlib.Path:
 def _helper_hash(target: pathlib.Path, what: str, state_db: state.StateDB | None = None) -> str:
     if what == "file":
         return cache.hash_file(target, state_db)[0]
-    return cache.hash_directory(target, state_db)["record"]["hash"]
+    return cache.hash_directory(target, state_db, view=workspace.DISK)["record"]["hash"]
 
 
 @pytest.mark.parametrize("what", ["file", "directory"])
@@ -4225,7 +4258,9 @@ def test_concurrent_restores_go_file_by_file_past_one_damaged_tree(tmp_path: pat
             assert not cache._tree_layout_marker(tree).exists()
             for i in range(n_procs):
                 assert (
-                    cache.hash_directory(root / f"out{i}", cache_dir=cache_dir)["record"]
+                    cache.hash_directory(
+                        root / f"out{i}", cache_dir=cache_dir, view=workspace.DISK
+                    )["record"]
                     == output_hash
                 )
 
@@ -4265,7 +4300,7 @@ def test_concurrent_commits_repair_one_damaged_tree_once(tmp_path: pathlib.Path)
             assert sorted(p.name for p in tree.iterdir()) == sorted(
                 e["relpath"] for e in members["files"]
             )
-            assert cache.hash_directory(tree)["record"] == output_hash
+            assert cache.hash_directory(tree, view=workspace.DISK)["record"] == output_hash
             assert cache._tree_layout_marker(tree).read_bytes() == listing.encode(members)
             assert tree.stat().st_mode & 0o777 == 0o555
 
@@ -4273,7 +4308,7 @@ def test_concurrent_commits_repair_one_damaged_tree_once(tmp_path: pathlib.Path)
 def _helper_hashed_tree(src: pathlib.Path) -> listing.HashedDirectory:
     (src / "sub").mkdir(parents=True)
     (src / "sub" / "f.txt").write_text(f"{src.name}\n")
-    return cache.hash_directory(src)
+    return cache.hash_directory(src, view=workspace.DISK)
 
 
 def test_tree_publish_uses_a_prefix_lock_this_user_cannot_write(tmp_path: pathlib.Path) -> None:
@@ -4291,7 +4326,10 @@ def test_tree_publish_uses_a_prefix_lock_this_user_cannot_write(tmp_path: pathli
     second_hashed = _helper_hashed_tree(second)
     cache._publish_tree(second, prefix / "00000000000002", second_hashed["listing"], cache_dir)
 
-    assert cache.hash_directory(prefix / "00000000000002")["record"] == second_hashed["record"]
+    assert (
+        cache.hash_directory(prefix / "00000000000002", view=workspace.DISK)["record"]
+        == second_hashed["record"]
+    )
 
 
 def test_prefix_lock_is_writable_by_whoever_can_write_its_directory(
@@ -4336,7 +4374,10 @@ def test_sweep_reports_and_skips_a_temporary_entry_it_cannot_remove(
     with caplog.at_level(logging.WARNING, logger="pivot.storage.cache"):
         cache._publish_tree(src, prefix / "00000000000001", hashed["listing"], cache_dir)
 
-    assert cache.hash_directory(prefix / "00000000000001")["record"] == hashed["record"]
+    assert (
+        cache.hash_directory(prefix / "00000000000001", view=workspace.DISK)["record"]
+        == hashed["record"]
+    )
     assert stuck.is_dir()
     assert str(stuck) in caplog.text
 
@@ -4459,7 +4500,10 @@ def test_cache_writes_go_on_where_the_filesystem_refuses_flock(
     assert cache_path.read_text() == "content"
     tree = cache.tree_path(tmp_path / "cache", output_hash["hash"])
     assert out.resolve() == tree.resolve()
-    assert cache.hash_directory(out, cache_dir=tmp_path / "cache")["record"] == output_hash
+    assert (
+        cache.hash_directory(out, cache_dir=tmp_path / "cache", view=workspace.DISK)["record"]
+        == output_hash
+    )
 
 
 def test_cache_write_raises_a_flock_failure_that_is_not_a_refusal(
@@ -4662,7 +4706,7 @@ def test_restore_directory_copy_mode(tmp_path: pathlib.Path) -> None:
     cache_dir.mkdir()
 
     # Hash and cache individual files (not using SYMLINK mode).
-    hashed = cache.hash_directory(src_dir)
+    hashed = cache.hash_directory(src_dir, view=workspace.DISK)
     output_hash = hashed["record"]
     members = hashed["listing"]
 
@@ -4759,8 +4803,8 @@ def test_hash_directory_without_empty_dirs_records_an_empty_directory_list(
     empty = tmp_path / "empty"
     empty.mkdir()
 
-    hashed = cache.hash_directory(tree)
-    empty_hashed = cache.hash_directory(empty)
+    hashed = cache.hash_directory(tree, view=workspace.DISK)
+    empty_hashed = cache.hash_directory(empty, view=workspace.DISK)
 
     assert hashed["listing"]["empty_dirs"] == []
     assert hashed["record"]["nfiles"] == 2
@@ -4775,10 +4819,10 @@ def test_hash_directory_records_deepest_empty_dirs(tmp_path: pathlib.Path) -> No
     """An empty directory is part of a listing: only the deepest of a chain is recorded."""
     tree = tmp_path / "out"
     _helper_write_pinned_tree(tree)
-    before = cache.hash_directory(tree)
+    before = cache.hash_directory(tree, view=workspace.DISK)
     _helper_add_empty_dirs(tree)
 
-    hashed = cache.hash_directory(tree)
+    hashed = cache.hash_directory(tree, view=workspace.DISK)
 
     assert hashed["listing"]["empty_dirs"] == ["bundle/classifier_source", "sub/x/y"]
     assert [entry["relpath"] for entry in hashed["listing"]["files"]] == ["a.txt", "sub/b.bin"]
@@ -4795,7 +4839,7 @@ def test_hash_directory_counts_directory_holding_only_left_out_symlink_as_empty(
     (tree / "keep.txt").write_text("keep")
     (tree / "links" / "keep.txt").symlink_to(tree / "keep.txt")
 
-    hashed = cache.hash_directory(tree)
+    hashed = cache.hash_directory(tree, view=workspace.DISK)
 
     assert hashed["listing"]["empty_dirs"] == ["links"]
 
@@ -4826,7 +4870,10 @@ def test_directory_output_keeps_empty_dirs_through_cache_and_restore(
     assert cache.restore_from_cache(output, output_hash, cache_dir, checkout_mode=mode)
 
     assert _helper_dir_set(output) == expected_dirs
-    assert cache.hash_directory(output, cache_dir=cache_dir)["record"] == output_hash
+    assert (
+        cache.hash_directory(output, cache_dir=cache_dir, view=workspace.DISK)["record"]
+        == output_hash
+    )
 
 
 def test_restore_directory_rejects_empty_dir_path_traversal(tmp_path: pathlib.Path) -> None:
@@ -4881,7 +4928,10 @@ def test_restore_from_cache_restores_file_by_file_past_legacy_tree_extra_empty_d
     assert cache.restore_from_cache(output, output_hash, cache_dir, checkout_modes=modes)
 
     assert _helper_dir_set(output) == set()
-    assert cache.hash_directory(output, cache_dir=cache_dir)["record"] == output_hash
+    assert (
+        cache.hash_directory(output, cache_dir=cache_dir, view=workspace.DISK)["record"]
+        == output_hash
+    )
     assert _helper_dir_set(tree_path) == {"stale", "stale/deep"}
 
 
@@ -4901,7 +4951,10 @@ def test_save_to_cache_symlink_repairs_legacy_tree_empty_dirs(tmp_path: pathlib.
     assert cache.save_to_cache(second, cache_dir, checkout_modes=modes) == output_hash
 
     assert _helper_dir_set(second) == set()
-    assert cache.hash_directory(second, cache_dir=cache_dir)["record"] == output_hash
+    assert (
+        cache.hash_directory(second, cache_dir=cache_dir, view=workspace.DISK)["record"]
+        == output_hash
+    )
 
 
 def _helper_tree_listing(root: pathlib.Path) -> list[str]:
@@ -4928,7 +4981,10 @@ def test_symlink_tree_leaves_out_user_symlinks(tmp_path: pathlib.Path) -> None:
     assert cache.restore_from_cache(output, output_hash, cache_dir, checkout_modes=modes)
 
     assert _helper_tree_listing(output) == ["keep.txt", "links"]
-    assert cache.hash_directory(output, cache_dir=cache_dir)["record"] == output_hash
+    assert (
+        cache.hash_directory(output, cache_dir=cache_dir, view=workspace.DISK)["record"]
+        == output_hash
+    )
 
 
 def test_restore_from_cache_restores_file_by_file_past_legacy_tree_unlisted_files(
@@ -4955,7 +5011,10 @@ def test_restore_from_cache_restores_file_by_file_past_legacy_tree_unlisted_file
     assert cache.restore_from_cache(output, output_hash, cache_dir, checkout_modes=modes)
 
     assert _helper_tree_listing(output) == ["keep.txt"]
-    assert cache.hash_directory(output, cache_dir=cache_dir)["record"] == output_hash
+    assert (
+        cache.hash_directory(output, cache_dir=cache_dir, view=workspace.DISK)["record"]
+        == output_hash
+    )
     assert _helper_tree_listing(tree_path) == ["keep.txt", "link.txt", "linked", "linked/big.bin"]
 
 
@@ -5022,7 +5081,7 @@ def test_restore_missing_in_directory_recreates_missing_empty_dir(tmp_path: path
 
     assert outcome == cache.MissingRestore(restored=0, missing=0, local_changes=[], replace=False)
     assert (output / "empty").is_dir()
-    assert cache.hash_directory(output)["record"] == output_hash
+    assert cache.hash_directory(output, view=workspace.DISK)["record"] == output_hash
 
 
 def test_only_missing_refuses_a_tracked_member_that_lands_after_its_scan(
@@ -5044,6 +5103,7 @@ def test_only_missing_refuses_a_tracked_member_that_lands_after_its_scan(
         restored=output_hash,
         claims=None,
         published=cache.Published(cache_dir),
+        view=workspace.DISK,
         restored_members=members,
     )
     landed = False
@@ -5144,7 +5204,7 @@ def test_walk_artifact_members_deep_directory_refuses_by_name(tmp_path: pathlib.
     root = tmp_path / "d"
     with recursion_gc_cases._helper_storage_directory(root, 1200) as leaf:
         with pytest.raises(exceptions.CacheError) as error:
-            cache.walk_artifact_members(str(root), "", None, [], [], [])
+            cache.walk_artifact_members(str(root), "", None, [], [], [], view=workspace.DISK)
         assert str(error.value) == f"Directory '{root}' is nested too deep to scan"
         deep_input_support.assert_no_generic_report(str(error.value))
         assert leaf.read_bytes() == b"keep"
@@ -5160,7 +5220,7 @@ def test_walk_artifact_members_stack_allowed_directory_keeps_members(
     with recursion_gc_cases._helper_storage_directory(root, depth):
         files = list[tuple[str, os.DirEntry[str]]]()
         dirs = list[str]()
-        cache.walk_artifact_members(str(root), "", None, files, dirs, [])
+        cache.walk_artifact_members(str(root), "", None, files, dirs, [], view=workspace.DISK)
         assert [name for name, _ in files] == ["a/" * depth + "leaf.txt"]
         assert len(dirs) == depth
 
@@ -5204,18 +5264,20 @@ def _helper_unreadable_prefix(path: pathlib.Path) -> None:
     path.parent.chmod(0o300)
 
 
-def _helper_killed_temporary(path: pathlib.Path) -> None:
+def _helper_pivot_temporary(age: float, path: pathlib.Path) -> None:
     """``path``'s prefix directory, this user's at mode 0o555, holding its lock, which records no
-    sweep within the hour, and a temporary a killed pivot left; both untouched for two hours."""
+    sweep within the hour, untouched for two hours, and a temporary of pivot's untouched for
+    ``age`` seconds: a killed pivot's, whatever its age, as no live process holds the lock."""
     prefix = path.parent
     prefix.mkdir()
     lock = prefix / cache.PREFIX_LOCK
     lock.write_text("")
+    swept = time.time() - 2 * 3600
+    os.utime(lock, (swept, swept))
     temporary = prefix / ".pivot_tmp_killed0123"
     temporary.write_text("")
-    killed = time.time() - 2 * 3600
-    for entry in (lock, temporary):
-        os.utime(entry, (killed, killed))
+    touched = time.time() - age
+    os.utime(temporary, (touched, touched))
     prefix.chmod(0o555)
 
 
@@ -5235,12 +5297,21 @@ _STAGING_FAULTS: dict[str, Callable[[pathlib.Path], object]] = {
     ),
     "a lock this user cannot read": _helper_unreadable_lock,
     "a prefix this user cannot read": _helper_unreadable_prefix,
-    "a killed pivot's temporary in a prefix this user cannot write": _helper_killed_temporary,
+    "a killed pivot's temporary in a prefix this user cannot write": functools.partial(
+        _helper_pivot_temporary, 2 * 3600
+    ),
+    "a killed pivot's temporary made a moment ago in a prefix this user cannot write": (
+        functools.partial(_helper_pivot_temporary, 0)
+    ),
 }
-# The faults the staging passes: the sweep of a killed pivot's temporary sets the owner write
-# bit of a prefix directory this user owns
+# The faults the staging passes: the sweep of a killed pivot's temporary, whatever its age, sets
+# the owner write bit of a prefix directory this user owns
 _STAGING_PASSES = frozenset(
-    {"nothing", "a killed pivot's temporary in a prefix this user cannot write"}
+    {
+        "nothing",
+        "a killed pivot's temporary in a prefix this user cannot write",
+        "a killed pivot's temporary made a moment ago in a prefix this user cannot write",
+    }
 )
 
 
@@ -5270,6 +5341,39 @@ def test_staging_problem_is_the_error_staging_the_object_meets(
         None if error is None else (error.errno, str(error.filename)) for error in (foreseen, met)
     ] == [None if met is None else (met.errno, str(met.filename))] * 2
     assert (met is None) == (fault in _STAGING_PASSES), met
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes in a directory whatever its mode")
+def test_staging_problem_foresees_no_sweep_where_the_filesystem_refuses_flock(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A filesystem that refuses flock() (ENOSYS) lets staging take no exclusive lock, so it
+    skips the sweep, though the prefix lock records none within the hour, and goes on without
+    the shared lock. The killed pivot's temporary stays, the prefix directory, this user's at
+    mode 0o555, keeps its owner write bit clear, and the temporary file cannot be made (EACCES).
+    The prediction tries the same exclusive lock (``cache._sweep_lock_free``), is refused, and
+    foresees no sweep and the same error, named by the directory, as the file's own name is
+    random."""
+    path = _helper_object_path(tmp_path)
+    _helper_pivot_temporary(2 * 3600, path)
+
+    def _refuse(fd: int, operation: int) -> None:
+        raise OSError(errno.ENOSYS, os.strerror(errno.ENOSYS))
+
+    monkeypatch.setattr(fcntl, "flock", _refuse)
+
+    foreseen = cache.staging_problem(path, workspace.Foreseen.empty())
+    met: OSError | None = None
+    try:
+        with cache.staged_cache_file(path):
+            pass
+    except OSError as error:
+        met = error
+
+    assert foreseen is not None and met is not None, (foreseen, met)
+    assert (foreseen.errno, foreseen.filename) == (errno.EACCES, str(path.parent))
+    assert (met.errno, pathlib.Path(met.filename).parent) == (errno.EACCES, path.parent)
+    assert sorted(os.listdir(path.parent)) == [cache.PREFIX_LOCK, ".pivot_tmp_killed0123"]
 
 
 def test_staging_problem_on_a_read_only_mount_names_the_lock(
@@ -5767,6 +5871,42 @@ def test_restore_problem_foresees_a_hard_link_across_devices(
     assert not path.exists()
 
 
+def test_restore_problem_takes_where_links_land_from_the_directory_the_run_leaves(
+    tmp_path: pathlib.Path, other_device_dir: pathlib.Path
+) -> None:
+    """data/T@x, an old instance's output the run removes first, is a symlink to a directory on
+    another device than the cache. Once the run removed the link, a HARDLINK restore of
+    data/T@x/f.txt makes data/T@x a directory beside the cache's device and links there. The
+    prediction, whose view records the removal, takes where the links land from the nearest
+    directory that stands then, data (``cache._link_place``), not from the link's target, and
+    foresees the link, not EXDEV."""
+    source = tmp_path / "source.txt"
+    source.write_text("content")
+    source.chmod(0o644)
+    cache_dir = tmp_path / "cache" / "files"
+    stored = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
+    record: FileHash = {"hash": stored["hash"], "isexec": False}
+    old = tmp_path / "data" / "T@x"
+    old.parent.mkdir()
+    old.symlink_to(other_device_dir)
+    path = old / "f.txt"
+    view = workspace.Foreseen.empty()
+    view.remove([old])
+    modes = [cache.CheckoutMode.HARDLINK]
+    state_dir = tmp_path / ".pivot"
+
+    foreseen = cache.restore_problem(
+        path, record, cache_dir, cache.ForeseenRestores({}, view, state_dir), checkout_modes=modes
+    )
+    old.unlink()
+    restored = cache.restore_from_cache(
+        path, record, cache_dir, checkout_modes=modes, state_dir=state_dir
+    )
+
+    assert (foreseen, restored) == (None, True)
+    assert os.path.samefile(path, cache.get_cache_path(cache_dir, record["hash"]))
+
+
 def _helper_restores_beside_a_refused_rename(
     monkeypatch: pytest.MonkeyPatch,
     path: pathlib.Path,
@@ -5957,8 +6097,8 @@ def _helper_links_to_lost_objects(
     a link; then the cache loses every object. Returns the cache, the workspace and each lost
     object's listing entry, by relpath."""
     files = tmp_path / "cache"
-    workspace = tmp_path / "work"
-    (workspace / "dir").mkdir(parents=True)
+    work = tmp_path / "work"
+    (work / "dir").mkdir(parents=True)
     entries = dict[str, DirManifestEntry]()
     for relpath, data in (("dir/a.txt", b"a\n"), ("dir/b.txt", b"bb\n"), ("single.txt", b"c\n")):
         source = tmp_path / "source"
@@ -5966,13 +6106,13 @@ def _helper_links_to_lost_objects(
         record = cache.save_to_cache(source, files, checkout_mode=cache.CheckoutMode.COPY)
         assert not is_dir_hash(record)
         target = cache.get_cache_path(pathlib.Path(os.path.realpath(files)), record["hash"])
-        (workspace / relpath).symlink_to(target)
+        (work / relpath).symlink_to(target)
         entries[relpath] = DirManifestEntry(
             relpath=relpath.removeprefix("dir/"), hash=record["hash"], size=len(data), isexec=False
         )
     shutil.rmtree(files)
     files.mkdir()
-    return files, workspace, entries
+    return files, work, entries
 
 
 def test_a_link_to_an_object_a_download_publishes_is_hashed_as_that_objects_file(
@@ -5984,7 +6124,7 @@ def test_a_link_to_an_object_a_download_publishes_is_hashed_as_that_objects_file
     (``cache.Published``) counts each link so: a directory member with the size its listing
     records and no execute bit, a single file by its object. A link to an object no download
     publishes, or one whose listing size nobody read, stays out of the hash, as it does now."""
-    files, workspace, entries = _helper_links_to_lost_objects(tmp_path)
+    files, work, entries = _helper_links_to_lost_objects(tmp_path)
     members = [entries["dir/a.txt"], entries["dir/b.txt"]]
     listed = listing.DirListing(files=members, empty_dirs=[])
     published = cache.Published(files)
@@ -5995,12 +6135,20 @@ def test_a_link_to_an_object_a_download_publishes_is_hashed_as_that_objects_file
     sizeless = cache.Published(files)
     sizeless.add_row([entry["hash"] for entry in members], {})
 
-    now = cache.hash_directory(workspace / "dir", cache_dir=files)
-    foreseen = cache.hash_directory(workspace / "dir", cache_dir=files, published=published)
-    unsized = cache.hash_directory(workspace / "dir", cache_dir=files, published=sizeless)
-    single = cache.hash_file_record(workspace / "single.txt", published=published)
+    now = cache.hash_directory(work / "dir", cache_dir=files, view=workspace.DISK)
+    foreseen = cache.hash_directory(
+        work / "dir", cache_dir=files, published=published, view=workspace.Foreseen.empty()
+    )
+    unsized = cache.hash_directory(
+        work / "dir", cache_dir=files, published=sizeless, view=workspace.Foreseen.empty()
+    )
+    single = cache.hash_file_record(
+        work / "single.txt", published=published, view=workspace.Foreseen.empty()
+    )
     with pytest.raises(FileNotFoundError):
-        cache.hash_file_record(workspace / "single.txt", published=sizeless)
+        cache.hash_file_record(
+            work / "single.txt", published=sizeless, view=workspace.Foreseen.empty()
+        )
 
     assert now["listing"]["files"] == []
     assert foreseen["listing"] == listed
@@ -6014,7 +6162,7 @@ def test_a_link_to_an_object_whose_path_an_entry_holds_is_not_foreseen(
     """A download keeps an entry that stands at its object's path (``publish_cache_object``), a
     symlink to nothing here, so the link stays a link to no object after it: a prediction's hash
     of the file fails as the run's does."""
-    files, workspace, entries = _helper_links_to_lost_objects(tmp_path)
+    files, work, entries = _helper_links_to_lost_objects(tmp_path)
     single = entries["single.txt"]["hash"]
     held = cache.get_cache_path(files, single)
     held.parent.mkdir()
@@ -6023,7 +6171,9 @@ def test_a_link_to_an_object_whose_path_an_entry_holds_is_not_foreseen(
     published.add_row([single], {})
 
     with pytest.raises(FileNotFoundError):
-        cache.hash_file_record(workspace / "single.txt", published=published)
+        cache.hash_file_record(
+            work / "single.txt", published=published, view=workspace.Foreseen.empty()
+        )
 
 
 def test_a_published_object_takes_its_size_from_a_download_then_the_checked_listing_then_the_remote(

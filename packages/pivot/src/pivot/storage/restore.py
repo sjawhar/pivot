@@ -23,7 +23,7 @@ from pivot import (
     yaml_config,
 )
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, listing, lock, naming, ownership, state, track
+from pivot.storage import cache, listing, lock, naming, ownership, state, track, workspace
 from pivot.types import HashInfo, is_dir_hash
 
 if TYPE_CHECKING:
@@ -737,7 +737,7 @@ def _read_claims(
     stage_lock = lock.StageLock(
         stage_target["stage_name"], lock.get_stages_dir(stage_target["state_dir"])
     )
-    lock_data = stage_lock.read(cache_dir=files_dir)
+    lock_data = stage_lock.read(cache_dir=files_dir, view=workspace.DISK)
     paths = dict[types.ArtifactIdentity, pathlib.Path]()
     if lock_data is not None:
         recorded_paths = (
@@ -814,6 +814,7 @@ def _restore_targets(
                     restored=restored,
                     claims=None,
                     published=published,
+                    view=workspace.DISK,
                 )
             elif stage_target is not None:
                 restore = ownership.ForcedRestore(
@@ -821,6 +822,7 @@ def _restore_targets(
                     restored=restored,
                     claims=claims,
                     published=published,
+                    view=workspace.DISK,
                 )
             else:
                 restore = ownership.ForcedRestore(
@@ -828,6 +830,7 @@ def _restore_targets(
                     restored=restored,
                     claims=None,
                     published=published,
+                    view=workspace.DISK,
                 )
             # The listing at the revision names a restored directory's files
             members = target_info["members"].get(rel_path)
@@ -891,7 +894,7 @@ def restore_targets_from_revision(
         ownership.forced_restore_refusal(proj_root, restores.values())
         if force
         else ownership.control_path_refusal(
-            proj_root, (target["replacement"] for target in restores.values())
+            proj_root, (target["replacement"] for target in restores.values()), workspace.DISK
         )
     )
     if refusal is not None:

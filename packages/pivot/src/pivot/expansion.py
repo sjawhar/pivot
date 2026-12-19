@@ -34,11 +34,13 @@ from pivot import (
     types,
 )
 from pivot.storage import cache, listing, lock, ownership
+from pivot.storage import workspace as workspace_mod
 
 if TYPE_CHECKING:
     import pathlib
     from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
+    from pivot import state_dir
     from pivot.explain import ResolvedListingLookup
     from pivot.storage import store as store_mod
 
@@ -77,12 +79,11 @@ class Expansion(TypedDict):
             and adds the instances as here. A template mapped over the instances of one of them,
             directly or through other templates, is not in it: the run blocks that template.
         waits_on: Each template of ``not_expanded`` that is not ``refused``, with the stages and
-            templates it waits on. A prediction walk (``status``) names the producer of each
-            dependency the template declares that is not current, in the order it declares them:
-            a template it is mapped over that is left unexpanded, its source's producer, or the
-            producer of an input its instances share. ``expand_current``, which reads only
-            whether each template's producer is current, names each template it is mapped over
-            that is left unexpanded, else its source's producer (``waited_on``).
+            templates it waits on, as a prediction walk (``status``) names them: the producer of
+            each dependency the template declares that is not current, in the order it declares
+            them: a template it is mapped over that is left unexpanded, its source's producer, or
+            the producer of an input its instances share. ``expand_current``, which reads only
+            whether each template's producer is current, names none.
     """
 
     expanded: dict[str, list[str]]
@@ -102,9 +103,11 @@ def empty_expansion() -> Expansion:
 
 class InstanceChecks(NamedTuple):
     """What a run checks a template's instances against before it adds them
-    (``plan_instances``). The run (``engine``) builds one from its targets and its start, each
-    prediction of the run takes the same from the same start, and ``pivot status`` builds one
-    that refuses nothing (``refuses``)."""
+    (``plan_instances``). The run (``engine``) builds one from its targets and its start, and
+    each prediction of the run takes the same from the same start. A decision plan
+    (``engine.start.decision_plan``), which takes none of the start's own refusals, takes them
+    too, from the options of the run it predicts: a template they refuse is a step of that
+    template, which the run fails alone, going on with the others."""
 
     wanted: dict[str, dict[str, set[str]]]
     """The keys each template expands when the run's targets name instances, each with the
@@ -116,9 +119,6 @@ class InstanceChecks(NamedTuple):
     stage reads them; none in any other run, which stops on a missing tracked file."""
     allow_uncached_incremental: bool
     force: bool
-    refuses: bool = True
-    """Whether an instance's output over a missing tracked file or its incremental output
-    refuses the template, as in a run; a surface that names outcomes takes neither."""
 
 
 class Reached(NamedTuple):
@@ -138,15 +138,16 @@ def plan_reached(
     *,
     keys_by_source: dict[types.ArtifactIdentity, list[tuple[str, str]]],
     checks: InstanceChecks,
+    view: state_dir.View,
 ) -> Reached:
     """The step that expands ``template`` once its producer is current, which the run's engine
     and each walk of a prediction share: the keys of its source, read by ``read`` from the
     producer's current lock (the one the run just wrote or matched, or the one the walk decided)
     and its listing, or from the workspace under ``--no-commit``, once for a source
-    (``keys_by_source``), then the instances ``plan_instances`` plans over ``checks``. A read that
-    raises ``OSError`` or a ``PivotError`` fails the template with its reason
-    (``lookup_refusal_reason``, ``refusal_reason``). The instances are added next
-    (``add_instances``)."""
+    (``keys_by_source``), then the instances ``plan_instances`` plans over ``checks``, reading
+    the workspace through ``view``. A read that raises ``OSError`` or a ``PivotError`` fails the
+    template with its reason (``lookup_refusal_reason``, ``refusal_reason``). The instances are
+    added next (``add_instances``)."""
     source = template["source"]
     keys = keys_by_source.get(source)
     if keys is None:
@@ -162,7 +163,7 @@ def plan_reached(
     unknown = sorted(
         {target for key, targets in wanted.items() if key not in present for target in targets}
     )
-    return Reached(plan_instances(template, keys, checks), keys, unknown)
+    return Reached(plan_instances(template, keys, checks, view=view), keys, unknown)
 
 
 def add_instances(
@@ -255,13 +256,18 @@ def lookup_refusal_reason(producer: str, error: OSError) -> str:
 
 
 def plan_instances(
-    template: registry.MapTemplate, keys: list[tuple[str, str]], checks: InstanceChecks
+    template: registry.MapTemplate,
+    keys: list[tuple[str, str]],
+    checks: InstanceChecks,
+    *,
+    view: state_dir.View,
 ) -> list[tuple[str, str]] | str:
     """The (key, file key) of each instance a run adds for ``template``, of the (key, file key)
     ``keys`` of each file of its source, or why the run fails the template, in the words the run
     gives. The one owner of what a run checks before it adds a template's instances: the run
-    (``engine``) and each walk of its predictions (``status.walk_plan``) call it through
-    ``plan_reached`` with the same ``checks``, so both fail the same templates.
+    (``engine``) and each walk of its predictions (``status.walk_plan``,
+    ``status.walk_decisions``) call it through ``plan_reached`` with the same ``checks``, so all
+    fail the same templates.
 
     When the run's targets name instances of ``template`` (``checks.wanted``), only their keys
     are kept, and a named key no file has fails the template, as `pivot status` refuses the
@@ -269,10 +275,12 @@ def plan_instances(
     output is, lies inside or contains a missing tracked file, whose sidecar its write would
     delete (``ownership.tracked_output_refusal``), and when an incremental output on disk is not
     in the cache or was restarted by an older pivot (``incremental_checks.incremental_refusal``),
-    each given by ``refusal_reason``. An instance whose lock raises ``OSError`` fails none of
-    them: the run adds it, and its own decision gives it ``cannot_run``. Adding the instances can
-    still fail, on a name or an output path another stage holds
-    (``registry.StageRegistry.expand``).
+    each given by ``refusal_reason``. Both read the workspace through ``view``: the disk, for the
+    run (``storage.workspace.DISK``), or the walk's view, for a prediction, where each entry the
+    run removes first is absent, as the run finds it when it expands the template. An instance
+    whose lock raises ``OSError`` fails none of them: the run adds it, and its own decision gives
+    it ``cannot_run``. Adding the instances can still fail, on a name or an output path another
+    stage holds (``registry.StageRegistry.expand``).
     """
     name = template["info"]["name"]
     if name in checks.wanted:
@@ -296,16 +304,18 @@ def plan_instances(
                 checks.missing_tracked,
                 ownership.stage_output_paths(project_root, planned),
                 project_root,
+                view=view,
             )
-            if checks.missing_tracked.paths and checks.refuses
+            if checks.missing_tracked.paths
             else None
         )
-        if refusal is None and checks.refuses:
+        if refusal is None:
             refusal = incremental_checks.incremental_refusal(
                 list(planned),
                 planned,
                 allow_uncached_incremental=checks.allow_uncached_incremental,
                 force=checks.force,
+                view=view,
             )
     except exceptions.PivotError as error:
         # An error a check raises fails the template with it, as a refusal does
@@ -327,22 +337,26 @@ def _unknown_keys_reason(template: str, missing: list[str], wanted: dict[str, se
 
 
 def workspace_keys(
-    directory: pathlib.Path, *, project_root: pathlib.Path, cache_dir: pathlib.Path | None
+    directory: pathlib.Path,
+    *,
+    project_root: pathlib.Path,
+    cache_dir: pathlib.Path | None,
+    view: state_dir.View,
 ) -> list[tuple[str, str]]:
     """The (instance key, file key) of each file of a template's source directory as the
-    workspace holds it at ``directory``, hashed as recording a listing hashes it
-    (``cache.hash_directory``, ``cache_dir`` the object root). A ``--no-commit`` run writes no
-    listing, so once the producer has finished it reads the keys here, holding the READ lock on
-    the directory (``engine``); its dry run reads here, with no lock, the keys of a directory
-    whose listing neither the committed file nor the cache holds in a usable form, of a producer
-    the run skips (``expand_current``'s ``workspace``).
+    workspace holds it at ``directory``, read through ``view``, hashed as recording a listing
+    hashes it (``cache.hash_directory``, ``cache_dir`` the object root). A ``--no-commit`` run
+    writes no listing, so once the producer has finished it reads the keys here, holding the READ
+    lock on the directory (``engine``); its dry run reads here, with no lock, the keys of a
+    directory whose listing neither the committed file nor the cache holds in a usable form, of a
+    producer the run skips (``source_keys``' ``workspace``).
 
     Raises:
         ListingMissingError: The directory is missing.
         PipelineConfigError: A file's key cannot name a stage, or two files share a key.
     """
     try:
-        hashed = cache.hash_directory(directory, cache_dir=cache_dir)
+        hashed = cache.hash_directory(directory, view=view, cache_dir=cache_dir)
     except FileNotFoundError:
         shown = project.to_relative_path(directory, project_root)
         raise exceptions.ListingMissingError(f"the directory {shown} is missing") from None
@@ -470,12 +484,13 @@ def read_keys(  # noqa: PLR0913 - the source and its producer beside where its l
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path | None,
     published: cache.Published,
+    view: state_dir.View,
 ) -> list[tuple[str, str]]:
     """The (instance key, file key) of each file of directory output ``source``, by the listing
     ``producer``'s lock (``lock_data``) records for it: the listing committed beside the lock
-    that is current (``lock.current_stages_dir``), else the cache's copy as the run's downloads
-    leave it, also past a committed listing the read refuses (``listing.read`` with
-    ``published``; the run's is empty).
+    that is current (``lock.current_stages_dir``, chosen through ``view``), else the cache's copy
+    as the run's downloads leave it, also past a committed listing the read refuses
+    (``listing.read`` with ``published``; the run's is empty).
 
     Raises:
         ListingMissingError: The lock records no such directory, or neither the committed
@@ -490,10 +505,8 @@ def read_keys(  # noqa: PLR0913 - the source and its producer beside where its l
             + f"'{types.identity_key(source)}'"
         )
     stages_dir = lock.get_stages_dir(registry.get_stage_state_dir(producer, default_state_dir))
-    committed = lock.committed_listing(
-        lock_data,
-        listing.output_listing_path(lock.current_stages_dir(stages_dir, producer["name"]), source),
-    )
+    current = lock.current_stages_dir(stages_dir, producer["name"], view)
+    committed = lock.committed_listing(lock_data, listing.output_listing_path(current, source))
     return keys_of(listing.read(committed, record, cache_dir, published=published))
 
 
@@ -522,16 +535,6 @@ def waits_reason(producer: str, why: str) -> str:
     the second gate of an expansion (``upstream_reason``). A prediction walk joins one for each
     such stage the template waits on."""
     return display.compose("waits for '{producer}': {why}", producer=producer, why=why)
-
-
-def waited_on(template: registry.MapTemplate, not_expanded: Collection[str]) -> list[str]:
-    """The stages that ``template``, not expanded while it waits, waits on (``Expansion``'s
-    ``waits_on``): each template it is mapped over that is not expanded either, of
-    ``not_expanded``, else its source's producer."""
-    upstream = [
-        dep for dep in template["mapped_deps"].values() if dep is not None and dep in not_expanded
-    ]
-    return list(dict.fromkeys(upstream or [template["source"].producer]))
 
 
 def expand_current(
@@ -565,6 +568,8 @@ def expand_current(
     committed listing still refuses). If none of these holds the listing, it is named in
     ``listings`` for every template mapped over that source, the ones that reuse its read
     included.
+    A template left waiting names no stage it waits on (``Expansion``'s ``waits_on``): only a
+    prediction walk, which decides each stage, names them.
     A source whose listing lookup raises ``OSError`` leaves its templates unexpanded and refused
     (``lookup_refusal_reason``), as a run fails them, and the templates after them still expand;
     ``listing_errors``, which only checkout passes, receives that ``OSError``, by source. A
@@ -581,7 +586,6 @@ def expand_current(
         why = upstream_reason(template, result["expanded"])
         if why is not None:
             result["not_expanded"][name] = why
-            result["waits_on"][name] = waited_on(template, result["not_expanded"])
             continue
         if unfingerprinted is not None and producer in unfingerprinted:
             result["not_expanded"][name] = unfingerprinted[producer]
@@ -591,7 +595,6 @@ def expand_current(
             result["not_expanded"][name] = waits_reason(
                 producer, waiting[producer] if producer in waiting else NOT_RUN
             )
-            result["waits_on"][name] = waited_on(template, result["not_expanded"])
             continue
         read = read_by_source.get(source)
         if read is None:
@@ -606,6 +609,7 @@ def expand_current(
                         published=cache.Published(cache_dir),
                         resolved=resolved,
                         workspace=None,
+                        view=workspace_mod.DISK,
                     ),
                     fetched,
                     cache_dir,
@@ -660,7 +664,8 @@ def mapped_order(pipeline: registry.PipelineLike) -> list[str]:
 
 
 def _in_order(result: Expansion, names: list[str]) -> Expansion:
-    """``result`` with the templates of each field in the order of ``names``."""
+    """``result``, an expansion of ``expand_current``, which names no ``waits_on``, with the
+    templates of each field in the order of ``names``."""
     return Expansion(
         expanded={name: result["expanded"][name] for name in names if name in result["expanded"]},
         listed={name: result["listed"][name] for name in names if name in result["listed"]},
@@ -669,7 +674,7 @@ def _in_order(result: Expansion, names: list[str]) -> Expansion:
         },
         listings={name: result["listings"][name] for name in names if name in result["listings"]},
         refused=result["refused"],
-        waits_on={name: result["waits_on"][name] for name in names if name in result["waits_on"]},
+        waits_on={},
     )
 
 
@@ -695,6 +700,7 @@ def source_keys(  # noqa: PLR0913 - the source and its producer beside where its
     published: cache.Published,
     resolved: ResolvedListingLookup | None,
     workspace: store_mod.WorkspaceStore | None,
+    view: state_dir.View,
 ) -> SourceKeys:
     """The (key, file key) of each file of directory output ``source`` of ``producer``, whose
     lock is ``lock_data``, as ``expand_current`` reads them: for a producer the run-cache walk
@@ -703,7 +709,8 @@ def source_keys(  # noqa: PLR0913 - the source and its producer beside where its
     file; for any other, ``read_keys``. The cache is read as the run's downloads leave it
     (``published``, the walk's; the run's is empty), so a listing a row's read downloaded stands
     in for the object the cache lacks, past a committed file that is missing or refused alike.
-    Then ``workspace``. A listing the walk read is checked against the record as the run's read
+    Then ``workspace`` (``workspace_keys``). The workspace and the stages directories are read
+    through ``view``. A listing the walk read is checked against the record as the run's read
     of that cache object checks it (``listing.read_downloaded``). Or why its templates cannot
     expand, with the record of a listing that none holds, including the words for hash, count
     and size refusals: a run-cache row's for a producer the walk resolved from a row, its lock's
@@ -731,6 +738,7 @@ def source_keys(  # noqa: PLR0913 - the source and its producer beside where its
                 default_state_dir=default_state_dir,
                 cache_dir=cache_dir,
                 published=published,
+                view=view,
             ),
             None,
         )
@@ -742,6 +750,7 @@ def source_keys(  # noqa: PLR0913 - the source and its producer beside where its
                     workspace.resolve_display_path(output),
                     project_root=project.get_project_root(),
                     cache_dir=cache_dir,
+                    view=view,
                 )
             except (exceptions.ListingMissingError, exceptions.PipelineConfigError) as error:
                 return SourceKeys(error, None)

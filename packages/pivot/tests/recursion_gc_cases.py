@@ -59,7 +59,7 @@ from pivot.remote import run_cache
 from pivot.show import common as show_common
 from pivot.show import data, metrics
 from pivot.show import params as show_params
-from pivot.storage import cache, gc, lock, naming, restore, state, track
+from pivot.storage import cache, gc, lock, naming, restore, state, track, workspace
 from pivot.types import (
     ChangeType,
     DataDiffResult,
@@ -945,7 +945,7 @@ def _helper_with_safeloader(call: _Call) -> object:
 
 def _helper_run_w17(root: pathlib.Path) -> None:
     with _helper_storage_directory(root, 1200):
-        cache.walk_artifact_members(str(root), "", None, [], [], [])
+        cache.walk_artifact_members(str(root), "", None, [], [], [], view=workspace.DISK)
 
 
 def _helper_prepare_w17(path: pathlib.Path) -> _Call:
@@ -959,7 +959,9 @@ def _helper_check_file_not_found(outcome: _Outcome) -> None:
 def _helper_error_w17(path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
     missing = str(path.with_suffix(".missing"))
     return (
-        functools.partial(cache.walk_artifact_members, missing, "", None, [], [], []),
+        functools.partial(
+            cache.walk_artifact_members, missing, "", None, [], [], [], view=workspace.DISK
+        ),
         _helper_check_file_not_found,
     )
 
@@ -1097,7 +1099,8 @@ def _helper_prepare_w28a(path: pathlib.Path) -> _Call:
     stage_lock.path.parent.mkdir(parents=True, exist_ok=True)
     stage_lock.path.write_text(_helper_storage_yaml(550))
     return functools.partial(
-        _helper_with_safeloader, functools.partial(stage_lock._load, warn=True)
+        _helper_with_safeloader,
+        functools.partial(stage_lock._load, warn=True, view=workspace.DISK),
     )
 
 
@@ -1107,7 +1110,10 @@ def _helper_error_w28a(path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase
     stage_lock.path.parent.mkdir(parents=True, exist_ok=True)
     stage_lock.path.write_text(": [\n")
     return _helper_error(
-        functools.partial(_helper_with_safeloader, functools.partial(stage_lock._load, warn=True)),
+        functools.partial(
+            _helper_with_safeloader,
+            functools.partial(stage_lock._load, warn=True, view=workspace.DISK),
+        ),
         (None, None, ""),
     )
 

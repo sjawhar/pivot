@@ -691,6 +691,7 @@ def test_workspace_store_restore_records_pvt_members_before_writing_them(
         recorder=record,
         cache_dir=None,
         published=cache.Published(None),
+        view=workspace.DISK,
     )
     assert (
         workspace_store.restore_from_cache(
@@ -968,8 +969,8 @@ def test_metadata_layout_controls_are_built_once_for_the_same_layout(
     monkeypatch.setattr(naming, "control_paths", counted)
     replacement = ownership.stage_output(tmp_path / "out", "p/out")
 
-    assert ownership.control_path_refusal(tmp_path, [replacement]) is None
-    assert ownership.control_path_refusal(tmp_path, [replacement]) is None
+    assert ownership.control_path_refusal(tmp_path, [replacement], workspace.DISK) is None
+    assert ownership.control_path_refusal(tmp_path, [replacement], workspace.DISK) is None
 
     assert len(reads) == 1, "the same metadata layout was resolved again"
 
@@ -985,6 +986,7 @@ def test_preflighted_stage_swap_reuses_metadata_but_rechecks_user_files(
         restored=None,
         claims=None,
         published=cache.Published(tmp_path / ".pivot" / "cache" / "files"),
+        view=workspace.DISK,
     )
     assert ownership.forced_restore_refusal(tmp_path, [target]) is None
     if user_file_lands:
@@ -1182,7 +1184,7 @@ def test_a_directory_restore_whose_tree_lookup_fails_leaves_no_write_bit_for_a_l
     directory keeps its mode, so a later restore of another stage's file output there cannot write
     in it. A prediction of both restores, sharing one ``foreseen``, fails each as the run does: the
     stale removal's chmod its checks before the call read is recorded only where the call makes
-    it (``cache.restore_problem``'s ``stale_writable``)."""
+    it (``cache.restore_problem``'s ``stale_cleanup``)."""
     cache_dir = tmp_path / "cache" / "files"
     modes = [config.CheckoutMode.SYMLINK, config.CheckoutMode.COPY]
     workspace_store = store.WorkspaceStore(
@@ -1267,18 +1269,15 @@ def _helper_removal_met(
 @pytest.mark.skipif(os.geteuid() == 0, reason="root writes in any directory")
 @pytest.mark.usefixtures("set_project_root")
 @pytest.mark.parametrize(
-    ("unwritable", "said", "left", "gone"),
+    ("unwritable", "said", "left"),
     [
         pytest.param(
             "included/.pivot/locks",
             ("PermissionError", errno.EACCES, "included/.pivot/locks"),
             True,
-            [],
             id="stage-lock-directory-unwritable",
         ),
-        pytest.param(
-            ".pivot/locks", None, False, ["data/look@x.txt"], id="project-lock-directory-unwritable"
-        ),
+        pytest.param(".pivot/locks", None, False, id="project-lock-directory-unwritable"),
     ],
 )
 def test_an_instance_removal_is_foreseen_under_the_restore_lock_its_stage_s_state_directory_holds(
@@ -1286,7 +1285,6 @@ def test_an_instance_removal_is_foreseen_under_the_restore_lock_its_stage_s_stat
     unwritable: str,
     said: tuple[str, int, str] | None,
     left: bool,
-    gone: list[str],
 ) -> None:
     """Instance look@x keeps its state in a state directory of its own (``included/.pivot``, a
     mapped stage of an included pipeline with its own root), not the project's (``.pivot``). The
@@ -1294,7 +1292,7 @@ def test_an_instance_removal_is_foreseen_under_the_restore_lock_its_stage_s_stat
     (``WorkspaceStore.remove_outputs``), and so does the prediction
     (``WorkspaceStore.remove_outputs_problem``, given that directory): where only the stage's
     lock directory refuses the lock, both refuse and the output stays; where only the project's
-    does, both remove the output."""
+    does, both remove the output, and the prediction's view reads it gone."""
     cache_dir = tmp_path / "cache" / "files"
     workspace_store = store.WorkspaceStore(tmp_path, "pipe", {}, cache_dir=cache_dir)
     output = tmp_path / "data" / "look@x.txt"
@@ -1310,20 +1308,68 @@ def test_an_instance_removal_is_foreseen_under_the_restore_lock_its_stage_s_stat
         recorder=None,
         cache_dir=cache_dir,
         published=cache.Published(cache_dir),
+        view=workspace.DISK,
     )
     foreseen = cache.ForeseenRestores({}, workspace.Foreseen.empty(), project_state_dir)
-    removed = list[pathlib.Path]()
 
     (tmp_path / unwritable).chmod(0o555)
     predicted = workspace_store.remove_outputs_problem(
-        "look@x", [output], claims, foreseen=foreseen, removed=removed, state_dir=stage_state_dir
+        "look@x", [output], claims, foreseen=foreseen, state_dir=stage_state_dir
     )
+    seen = foreseen.workspace.lexists(output)
     met = _helper_removal_met(workspace_store, output, claims, stage_state_dir)
 
     assert str(predicted) == str(met)
     assert _helper_lock_refusal(predicted, tmp_path) == said
-    assert output.exists() is left
-    assert [path.relative_to(tmp_path).as_posix() for path in removed] == gone
+    assert (seen, output.exists()) == (left, left)
+
+
+@pytest.mark.usefixtures("set_project_root")
+def test_a_restore_below_a_removed_link_into_the_state_directory_meets_no_control_path(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The directory holding a stage's file output is a symlink into `.pivot/stages`, a control
+    path, as an old instance's output committed in symlink mode links into the cache, and the
+    run removes that link before the stage restores. The run's restore then makes the directory
+    afresh and meets no control path; the prediction, whose view records the link removed,
+    foresees the restore as the run makes it, where the disk read refuses it as a control path."""
+    (tmp_path / ".pivot" / "stages").mkdir(parents=True)
+    workspace_store = helpers.workspace_store(tmp_path, {})
+    assert workspace_store.cache_dir is not None
+    ref = helpers.artifact_ref(helpers.WORKER_STAGE)
+    output = workspace_store.resolve_display_path(ref)
+    source = tmp_path / "source.txt"
+    source.write_text("restored\n")
+    output_hash = cache.save_to_cache(source, workspace_store.cache_dir)
+    link = output.parent
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(tmp_path / ".pivot" / "stages", target_is_directory=True)
+    published = cache.Published(workspace_store.cache_dir)
+    view = workspace.Foreseen.empty()
+    view.remove([link])
+
+    with pytest.raises(exceptions.OutputOwnershipError):
+        workspace_store.restore_problem(
+            ref,
+            output_hash,
+            foreseen=cache.ForeseenRestores({}, workspace.Foreseen.empty(), tmp_path / ".pivot"),
+            published=published,
+        )
+    workspace_store.restore_problem(
+        ref,
+        output_hash,
+        foreseen=cache.ForeseenRestores({}, view, tmp_path / ".pivot"),
+        published=published,
+    )
+    link.unlink()
+    workspace_store.restore_problem(
+        ref,
+        output_hash,
+        foreseen=cache.ForeseenRestores({}, workspace.Foreseen.empty(), tmp_path / ".pivot"),
+        published=published,
+    )
+    assert workspace_store.restore_from_cache(ref, output_hash, published=published) is True
+    assert output.read_text() == "restored\n"
 
 
 def test_metadata_controls_use_the_layout_captured_for_the_cache_key(
@@ -1366,7 +1412,7 @@ def test_metadata_overlap_does_not_enumerate_target_path_parents(
 
     monkeypatch.setattr(pathlib.Path, "is_relative_to", reject_target_parent_walk)
 
-    assert ownership.control_path_refusal(tmp_path, [replacement]) is None
+    assert ownership.control_path_refusal(tmp_path, [replacement], workspace.DISK) is None
 
 
 @pytest.mark.parametrize(
@@ -1386,6 +1432,6 @@ def test_metadata_string_boundaries_preserve_components(
 ) -> None:
     replacement = ownership.stage_output(tmp_path / relative, "p/out")
 
-    refusal = ownership.control_path_refusal(tmp_path, [replacement])
+    refusal = ownership.control_path_refusal(tmp_path, [replacement], workspace.DISK)
 
     assert (refusal is not None) == refused

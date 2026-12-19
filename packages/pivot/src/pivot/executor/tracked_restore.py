@@ -22,7 +22,7 @@ import pathlib
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from pivot import config, exceptions, types
-from pivot.storage import cache, ownership, track
+from pivot.storage import cache, ownership, track, workspace
 
 if TYPE_CHECKING:
     import os
@@ -76,9 +76,14 @@ class RestorableTracked(NamedTuple):
     """Each directory of ``files`` that the restore links as the cache's whole tree, a symlink
     to that tree (``Foresight.linked``)."""
     writable: frozenset[pathlib.Path]
-    """Each directory whose owner write bit the restores set (``cache.ForeseenRestores.writable``):
-    those of ``files`` and, under `pivot checkout --force`, those that replace the tracked paths
-    present. The stages' restores after them start from them."""
+    """Each directory whose owner write bit the restores set (``workspace.Foreseen.bits`` of the
+    restores' ``cache.ForeseenRestores.workspace``): those of ``files`` and, under
+    `pivot checkout --force`, those that replace the tracked paths present. The stages' restores
+    after them start from them."""
+    removed: frozenset[pathlib.Path]
+    """Each entry the restores delete (a killed restore's leftover they clear first), which the
+    workspace no longer holds for the stages after them: those of every restore started, whatever
+    it meets after (``foresee_restore``)."""
 
 
 class _Source(NamedTuple):
@@ -165,6 +170,7 @@ def restore_tracked(
         restored=source.hash,
         claims=None,
         published=cache.Published(cache_dir),
+        view=workspace.DISK,
     )
     if source.members is not None:
         target["restored_members"] = source.members
@@ -211,9 +217,9 @@ def check_tracked(
     restore's own source (``_source``) must be found (an unavailable listing fails, a missing one
     is absent). Then it foresees ``cache.restore_from_cache`` itself, which ``restore_tracked``
     calls with no check of its own first (``foresee_restore``, with the caller's ``foreseen``,
-    whose ``writable`` this path's chmods join only where it comes back, since the run attempts
-    no other path): an object the call finds missing where it returns False leaves the path
-    absent; an ``OSError`` fails the restore (``_failed``); and a refusal (a ``CacheError``: a
+    whose ``workspace`` keeps this path's write bits only where it comes back, since the run
+    attempts no other path): an object the call finds missing where it returns False leaves the
+    path absent; an ``OSError`` fails the restore (``_failed``); and a refusal (a ``CacheError``: a
     link into a cache whose links the run's registration refuses, with no COPY among
     ``checkout_modes``, or a link to an object whose owner execute bit is not the one its record
     holds) is raised, as the restore raises it. ``Check.linked`` says whether the restore links
@@ -281,33 +287,40 @@ def foresee_restore(  # noqa: PLR0913 - the path's record beside where and how i
     join ``foreseen.workspace`` only
     where the restore meets nothing: the run's plan (``check_tracked``) and `pivot checkout`'s
     expansion (``cli.helpers.restorable_tracked_files``) each give the restores they start after
-    it the bits of the ones that come back. A present file that already is the checkout of a mode
-    the restore tries is left as it is, setting no bit (``cache.restore_problem``)."""
+    it the bits of the ones that come back. Each entry the call deletes joins
+    ``foreseen.workspace`` whatever it meets after, as the run keeps that removal. A present file
+    that already is the checkout of a mode the restore tries is left as it is, setting no bit
+    (``cache.restore_problem``)."""
+    trial = foreseen._replace(workspace=foreseen.workspace.trial())
     target = ownership.ForcedRestore(
         replacement=ownership.tracked_restore(path),
         restored=record,
         claims=None,
         published=cache.Published(cache_dir),
+        view=trial.workspace,
     )
     if members is not None:
         target["restored_members"] = members
-    trial = foreseen._replace(workspace=foreseen.workspace.trial())
+    effects = workspace.Effects.none()
     try:
-        problem = cache.restore_problem(
-            path,
-            record,
-            cache_dir,
-            trial,
-            members=members,
-            checkout_modes=checkout_modes,
-            before_swap=functools.partial(ownership.refuse_swap, project_root, target),
-            held_only=True,
-        )
+        with trial.workspace.recording(effects):
+            problem = cache.restore_problem(
+                path,
+                record,
+                cache_dir,
+                trial,
+                members=members,
+                checkout_modes=checkout_modes,
+                before_swap=functools.partial(ownership.refuse_swap, project_root, target),
+                held_only=True,
+            )
         if problem is not None:
             return Foresight(problem, linked=False)
         tree = _linked_tree(_Source(record, members), cache_dir, checkout_modes, foreseen.refused)
     except OSError as error:
         return Foresight(error, linked=False)
+    finally:
+        foreseen.workspace.remove(effects.removed)
     foreseen.workspace.add_bits(trial.workspace.bits())
     return Foresight(None, linked=tree is not None)
 

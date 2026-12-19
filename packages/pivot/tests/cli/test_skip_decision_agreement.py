@@ -3,7 +3,7 @@
 
 The tests of ``_FIXED`` run their fixed cases in the normal test job, which between them reach
 each fault, read site and mode the cases of the full grid (``_FULL``) reach.
-``PIVOT_DIFFERENTIAL_SEEDS=N`` runs cases 0 to N-1 of the full grid in place of the fixed cases,
+``PIVOT_DIFFERENTIAL_SEEDS=N`` runs, beside the fixed cases, cases 0 to N-1 of the full grid,
 and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; a range that is empty or reaches past the
 grid fails ``test_skip_decision_fixed_cases_cover_every_fault_site_and_mode``.
 """
@@ -38,7 +38,7 @@ import pivot
 from pivot import api, compose, discovery, parameters, run_history, skip, stage_def, types
 from pivot.engine import agent_rpc, engine, sinks, sources
 from pivot.remote import keys
-from pivot.storage import cache, listing, lock, state
+from pivot.storage import cache, listing, lock, state, workspace
 from tests import helpers
 from tests.cli import keep_going_agreement
 from tests.cli import test_cli_params as params_tests
@@ -59,17 +59,23 @@ class Seen(NamedTuple):
 
 
 class _Ran(dict[str, Seen]):
+    """The run of ``proc``: each stage it decides, by the outcome and run key its completion
+    carries. A mapped stage of ``refused``, whose expansion the run refuses, fails with no outcome
+    or run key of its own: it cannot run. Any other completion without them raises."""
+
     stderr: str
     events: list[dict[str, Any]]
     returncode: int
 
-    def __init__(self, proc: subprocess.CompletedProcess[str]) -> None:
+    def __init__(
+        self, proc: subprocess.CompletedProcess[str], refused: Collection[str] = ()
+    ) -> None:
         events = helpers.jsonl_events(proc.stdout)
         super().__init__(
             {
-                # A mapped stage whose expansion the run refuses fails with no outcome or run
-                # key of its own: it cannot run
-                event["stage"]: _seen({"outcome": "cannot_run", "run_key": None, **event}, [])
+                event["stage"]: _refused_expansion(event)
+                if event["stage"] in refused
+                else _seen(event, [])
                 for event in events
                 # A stage the run blocks behind a failure is never decided: it has no outcome
                 if event["type"] == "stage_complete" and event["status"] != "blocked"
@@ -78,6 +84,13 @@ class _Ran(dict[str, Seen]):
         self.stderr = proc.stderr
         self.events = events
         self.returncode = proc.returncode
+
+
+def _refused_expansion(event: dict[str, Any]) -> Seen:
+    """The completion ``event`` of a mapped stage whose expansion the run refuses: a failure with
+    no outcome or run key."""
+    assert (event["status"], "outcome" in event, "run_key" in event) == ("failed", False, False)
+    return Seen("cannot_run", None, [])
 
 
 class _Predicted(dict[str, dict[str, Seen]]):
@@ -690,6 +703,7 @@ def _prediction(
     unshown: str | None = None,
     refused: bool = False,
     unforeseen: Mapping[str, Seen] | None = None,
+    refused_expansions: Collection[str] = (),
 ) -> dict[str, dict[str, Seen]]:
     """Every surface's prediction. With ``unshown``, each ``--explain`` surface must refuse to
     show a change (``_assert_unshown``) and gives no prediction. With ``refused``, the run
@@ -701,7 +715,8 @@ def _prediction(
     project: where the dry run refuses, which only a ``refused`` one may, that run refuses as it
     does (``_assert_leave_out_refused``); else that run agrees with each row the dry run shows
     (``_assert_leave_out_agrees``), but that it gives each stage of ``unforeseen`` the outcome
-    and run key named there, which no prediction can foresee."""
+    and run key named there, which no prediction can foresee. That run refuses the expansion of
+    each mapped stage of ``refused_expansions`` (``_Ran``)."""
     predicted = _Predicted(root)
     allow_missing = "--allow-missing" in extra
     force = "--force" in extra
@@ -767,7 +782,10 @@ def _prediction(
         with tempfile.TemporaryDirectory(dir=root.parent) as scratch:
             copied = pathlib.Path(scratch) / "project"
             shutil.copytree(root, copied, symlinks=True, copy_function=_copy_file)
-            ran = _Ran(_cli(copied, "repro", "--all", "--keep-going", "--json", *extra))
+            ran = _Ran(
+                _cli(copied, "repro", "--all", "--keep-going", "--json", *extra),
+                refused_expansions,
+            )
         if refused and proc.returncode != 0:
             _assert_leave_out_refused(proc, ran, roots=(root, copied))
         else:
@@ -795,23 +813,23 @@ def _prediction(
             "cannot_run": "would fail",
             "waits": "would wait",
         }
-        shown = dict(
-            re.findall(
-                r"^  ([^:\n]+): (would skip|would restore|would run|would fail|would wait|would expand) \(",
-                text.stdout,
-                re.MULTILINE,
-            )
-        )
+        listed = "|".join([*words.values(), "would expand", "would be blocked"])
+        shown = dict(re.findall(rf"^  ([^:\n]+): ({listed}) \(", text.stdout, re.MULTILINE))
         for name, seen in reference.items():
-            # A mapped stage that waits shows as one the run would expand; one whose expansion
-            # its steps refuse shows as one that would fail
+            # A mapped stage that waits shows as one the run would expand, or as one it blocks
+            # where the dry run's row names what it waits on (``cli.status.BLOCKED_ROW``); one
+            # whose expansion its steps refuse shows as one that would fail
             mapped = (
                 seen.outcome == "waits"
                 and "status" in predicted.rows
                 and name in predicted.rows["status"]
                 and predicted.rows["status"][name]["status"] == "not_expanded"
             )
-            assert shown[name] == ("would expand" if mapped else words[seen.outcome])
+            blocked = mapped and "waits_on" in predicted.rows["dry_run"][name]
+            expected = (
+                "would be blocked" if blocked else "would expand" if mapped else words[seen.outcome]
+            )
+            assert shown[name] == expected, (name, text.stdout)
     if any(seen.outcome == "waits" for seen in reference.values()):
         scratch = pathlib.Path(tempfile.mkdtemp(dir=root.parent))
         predicted.before_run = scratch / "project"
@@ -825,8 +843,12 @@ def _run(
     targets: Sequence[str] = (),
     run_mode: bool = False,
     extra: tuple[str, ...] = (),
+    refused_expansions: Collection[str] = (),
 ) -> dict[str, Seen]:
-    ran = _Ran(_cli(root, "run" if run_mode else "repro", *targets, "--json", *extra))
+    """The run of ``root`` (``_Ran``), which refuses the expansion of each mapped stage of
+    ``refused_expansions``; it exits 1 exactly when it fails a stage."""
+    command = "run" if run_mode else "repro"
+    ran = _Ran(_cli(root, command, *targets, "--json", *extra), refused_expansions)
     _exits_as_it_fails(ran)
     return ran
 
@@ -1172,6 +1194,7 @@ def test_a_deleted_metric_output_is_run_even_when_the_cache_holds_its_bytes(
     output.unlink()
     predicted = _prediction(root)
     _outcome(predicted, {"test/value": "run"})
+    _reason(predicted, "test/value", "Metric output missing: test/value")
     assert_agree(predicted, _run(root))
 
 
@@ -1271,11 +1294,20 @@ def test_a_locked_param_too_deep_to_compare_is_changed(
     """A locked param nested past the C JSON encoder's depth cannot equal the current params, so
     the lock does not match: the seed's local row at the current key restores the stage, and with
     no row the stage runs. Each ``--explain`` surface refuses to show the change, naming the
-    stage and the key."""
+    stage and the key. In each case `stage_decisions` decides a copy with no row: it runs the
+    stage at the key, for changed params."""
     root, run_keys = seeds.copy(tmp_path)
     key = run_keys["test/value"]
     rows(root)
     _deep_lock_param(root, "test/value", "value", _TOO_DEEP_TO_COMPARE)
+    # The normal test job runs the local-row case alone, so this holds there what only the
+    # no-row case's prediction holds
+    bare = tmp_path / "no-row"
+    shutil.copytree(root, bare, symlinks=True)
+    _drop_local_rows(bare)
+    assert [(row["outcome"], row["run_key"], row["reason"]) for row in _api_rows(bare)] == [
+        ("run", key, "Params changed")
+    ]
     predicted = _prediction(
         root, unshown="Parameter 'value' of stage 'test/value' is nested too deep to "
     )
@@ -1627,8 +1659,10 @@ def test_a_remote_object_whose_bytes_fail_their_hash_is_the_one_difference(
     key = run_keys["p/first"]
     # The leave-out run, as the run, reads the bytes, finds they fail their hash and runs p/first
     predicted = _prediction(made.b, unforeseen={"p/first": Seen("run", key, [])})
-    # The session's run reads no remote row, so the corrupt object leaves it as
-    # test_a_remote_row_is_run_cache_from_the_remote runs it
+    # The session that serves the RPC reads no remote row (`Engine.session_request`), and only a
+    # row's restore reads the remote's objects, so the corrupt object cannot reach its run:
+    # test_a_remote_row_is_run_cache_from_the_remote runs that session on the same clone B,
+    # where a read of the row would restore p/first, and finds every stage run.
     _pop_rpc_reading_no_remote_row(predicted, run_keys)
     _outcome(predicted, dict.fromkeys(shared._CHAIN, "run_cache"))
     ran = _run(made.b)
@@ -2293,10 +2327,28 @@ def test_absent_objects_read_by_hash_are_run(
 def test_dry_run_allow_missing_with_absent_objects_read_by_hash_is_run(
     tmp_path: pathlib.Path, remote_seeds: _RemoteSeeds, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    root, _ = remote_seeds.missing_read(tmp_path, monkeypatch, _helper_index_nothing)
-    predicted = _prediction(root, extra=("--allow-missing",))
+    """The first case of the test above, which the normal test job does not run, with
+    `--allow-missing` on each surface that takes it: each runs test/read, as the run does.
+    `pivot status` decides it alike and names `pivot pull` as its recovery. No prediction asks
+    the remote anything: the remote sees one request, the run's read of the object."""
+    root, remote = remote_seeds.missing_read(tmp_path, monkeypatch, _helper_index_nothing)
+    pin = (root / "data/raw/pin.txt").read_text()
+    bucket = urllib.parse.urlsplit(remote.url).netloc
+    read = f"GET /{bucket}/{keys.hash_to_key(shared._PREFIX, pin)} HTTP/1.1"
+    with _serving(_RecordingServer(remote.env["AWS_ENDPOINT_URL"])) as server:
+        monkeypatch.setenv("AWS_ENDPOINT_URL", f"http://127.0.0.1:{server.server_port}")
+        predicted = _prediction(root, extra=("--allow-missing",))
+        status = _cli(root, "status", "--json")
+        predicting = list(server.requests)
+        ran = _run(root)
+    assert predicting == [], predicting
+    assert server.requests == [read], server.requests
     _outcome(predicted, {"test/read": "run"})
-    assert_agree(predicted, _run(root))
+    helpers.ok(status)
+    (row,) = json.loads(status.stdout)["stages"]
+    assert (row["name"], _seen(row, row["upstream_stale"])) == ("test/read", ran["test/read"])
+    assert row["recovery"] == "pull_reads"
+    assert_agree(predicted, ran)
 
 
 def test_read_objects_known_on_the_current_remote_are_skip(
@@ -2723,8 +2775,9 @@ def test_a_stage_reading_a_path_of_a_mapped_stage_the_run_never_expands_is_decid
     the file that instance x of the last of them holds from an earlier run, and its code changed,
     so the run runs it. Every surface shows each stage and mapped stage that waits as `waits`,
     with no run key, and test/use@k as the run decides it, at the run's key: no `waits` on a
-    mapped stage the run never expands. In the control test/plan is current, so test/pack expands
-    and keeps test/pack@x, and every surface agrees with the run."""
+    mapped stage the run never expands. The dry run lists each mapped stage the run blocks as
+    one it blocks, naming what it waits on. In the control test/plan is current, so test/pack
+    expands and keeps test/pack@x, and every surface agrees with the run."""
     root, _ = seeds.copy(tmp_path, pipeline)
     arrange(root)
     _reader_changed(root)
@@ -2739,6 +2792,11 @@ def test_a_stage_reading_a_path_of_a_mapped_stage_the_run_never_expands_is_decid
         if event["type"] == "stage_complete" and event["status"] == "blocked"
     }
     assert blocked == set(waiting)
+    assert isinstance(predicted, _Predicted)
+    shown_blocked = {name for name, row in predicted.rows["dry_run"].items() if "waits_on" in row}
+    assert shown_blocked == {
+        name for name in blocked if predicted.rows["status"][name]["status"] == "not_expanded"
+    }
     for surface, rows in predicted.items():
         assert rows == {**ran, **waiting}, surface
 
@@ -2837,10 +2895,10 @@ def test_a_mapped_stage_reading_a_stage_that_cannot_run_waits_and_removes_nothin
     Where test/xs's params do not validate, test/plan is current but test/xs cannot run: with
     `--keep-going` the run fails test/xs, blocks test/pack, and so neither expands it nor removes
     test/pack@x, and runs test/use@k. Every surface shows test/pack as `waits` on test/xs, with
-    no instance (`pivot status --json`: status `not_expanded`), foresees no removal, and decides
-    test/use@k as the run does. In the control test/xs is current: test/pack expands over a and
-    b and removes test/pack@x, and test/use@k cannot run, its input gone, on every surface and in
-    the run."""
+    no instance (`pivot status --json`: status `not_expanded`), the dry run lists it as one the
+    run blocks, naming test/xs, every surface foresees no removal, and decides test/use@k as the
+    run does. In the control test/xs is current: test/pack expands over a and b and removes
+    test/pack@x, and test/use@k cannot run, its input gone, on every surface and in the run."""
     root, _ = seeds.copy(tmp_path, "removable_shared")
     _params(root, {"test/plan": {"value": "a b"}, "test/names": {"value": "k"}})
     _seed(root, "test/plan")
@@ -2869,6 +2927,8 @@ def test_a_mapped_stage_reading_a_stage_that_cannot_run_waits_and_removes_nothin
         assert rows["test/use@k"] == ran["test/use@k"], surface
     statuses = {name: predicted.rows["status"][name]["status"] for name in waiting}
     assert statuses == dict.fromkeys(waiting, "not_expanded")
+    shown_blocked = {name for name, row in predicted.rows["dry_run"].items() if "waits_on" in row}
+    assert shown_blocked == set(waiting)
     assert ("test/pack@x" in would_remove) is removed, would_remove
     assert ("test/pack@x" in orphaned) is removed, orphaned
     assert (root / _REMOVABLE).exists() is not removed
@@ -2951,8 +3011,8 @@ def test_a_mapped_stage_whose_expansion_its_steps_refuse_cannot_run(
     _params(root, {"test/plan": {"value": "a b x c@d"}, "test/names": {"value": "k"}})
     _seed(root, "test/plan")
     _reader_changed(root)
-    predicted = _prediction(root, extra=("--keep-going",))
-    ran = _run(root, extra=("--keep-going",))
+    predicted = _prediction(root, extra=("--keep-going",), refused_expansions=("test/pack",))
+    ran = _run(root, extra=("--keep-going",), refused_expansions=("test/pack",))
     assert isinstance(ran, _Ran)
     assert {name: seen.outcome for name, seen in ran.items()} == {
         "test/plan": "skip",
@@ -3062,7 +3122,7 @@ def _assert_commit_locks(
         stage: (decided[stage]["outcome"], decided[stage]["run_key"]) for stage in run_keys
     } == {stage: ("skip", run_key) for stage, run_key in run_keys.items()}
     for stage in run_keys:
-        locked = lock.StageLock(stage, root / ".pivot" / "stages").read()
+        locked = lock.StageLock(stage, root / ".pivot" / "stages").read(view=workspace.DISK)
         assert locked is not None, stage
         assert [record["hash"] for record in locked["output_hashes"].values()] == [
             outputs[stage]
@@ -3207,13 +3267,18 @@ _REACHED_ELSEWHERE: dict[str, Callable[..., None]] = {
 }
 
 
-def test_skip_decision_fixed_cases_cover_every_fault_site_and_mode() -> None:
+def test_skip_decision_fixed_cases_cover_every_fault_site_and_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The fixed cases of each test of ``_FIXED``, a test of this module, are cases of the full
     grid, one or more of each, and they reach, with the tests outside the grid that
     ``_REACHED_ELSEWHERE`` names, each fault, read site and mode a case of the full grid
-    reaches. Surfaces are not among them: each case of a test runs the surfaces each other case
-    of it runs. A set ``PIVOT_DIFFERENTIAL_SEEDS`` names one or more cases of the full grid and
-    none past it."""
+    reaches. Each test ``_REACHED_ELSEWHERE`` names is a test function of this module with no
+    mark, so every run that collects this module runs it whole. Surfaces are not among them:
+    each case of a test runs the surfaces each other case of it runs. A set
+    ``PIVOT_DIFFERENTIAL_SEEDS`` names one or more cases of the full grid and none past it, and
+    the tests run those beside their fixed cases (``_cases``): a range of one case that is not
+    fixed runs it and every fixed case."""
     outside = helpers.seeded_range_outside(_FULL)
     assert outside is None, outside
     ids = dict[str, set[str]]()
@@ -3225,7 +3290,20 @@ def test_skip_decision_fixed_cases_cover_every_fault_site_and_mode() -> None:
         assert fixed, test
         assert sorted(fixed - ids[test]) == [], test
     assert {test.__name__ for test in _REACHED_ELSEWHERE.values()}.isdisjoint(ids)
+    for label, test in _REACHED_ELSEWHERE.items():
+        assert test.__name__.startswith("test_"), label
+        assert globals().get(test.__name__) is test, label
+        assert getattr(test, "pytestmark", []) == [], label
     reached = set(_REACHED_ELSEWHERE).union(
         *(case.reaches for case in _FULL if case.id in _FIXED[case.test])
     )
     assert sorted(set[str]().union(*(case.reaches for case in _FULL)) - reached) == []
+    named = next(index for index, case in enumerate(_FULL) if case.id not in _FIXED[case.test])
+    monkeypatch.setenv(helpers.SEEDS_VARIABLE, f"{named}:{named + 1}")
+    taken = {
+        (test, param.id)
+        for test in _FIXED
+        for param in _cases(test, [pytest.param(id=case.id) for case in _FULL if case.test == test])
+    }
+    expected = {(case.test, case.id) for case in _FULL if case.id in _FIXED[case.test]}
+    assert taken == {*expected, (_FULL[named].test, _FULL[named].id)}

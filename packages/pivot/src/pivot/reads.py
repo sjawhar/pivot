@@ -38,7 +38,7 @@ from pivot import exceptions, project, stage_io, types
 from pivot import state_dir as state_dir_mod
 from pivot.remote import config as remote_config
 from pivot.remote import sync
-from pivot.storage import cache, lock, state
+from pivot.storage import cache, lock, state, workspace
 
 if TYPE_CHECKING:
     import pathlib
@@ -134,7 +134,7 @@ def output_hash(
     project_root = project.get_project_root() if root is None else root
     stages_dir = lock.get_stages_dir(state_dir_mod.locate_state_dir(project_root))
     lock_data = lock.StageLock(stage_name, stages_dir).read(
-        warn_old_format=False, warn_newer_format=False
+        warn_old_format=False, warn_newer_format=False, view=workspace.DISK
     )
     if lock_data is None:
         raise exceptions.OutputMissingError(f"Stage '{stage_name}' has no lock in {stages_dir}")

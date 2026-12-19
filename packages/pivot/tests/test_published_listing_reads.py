@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from pivot import exceptions, explain, loaders, types
-from pivot.storage import cache, listing, lock, stage_files
+from pivot.storage import cache, listing, lock, stage_files, workspace
 from tests import helpers
 from tests import test_status_run_cache_walk as walk
 from tests.cli import test_shared_run_cache as shared
@@ -228,6 +228,7 @@ def test_a_downloaded_listing_that_does_not_fit_its_record_is_refused_in_the_run
         unreadable,
         resolved=lambda _directory, _hash: explain.WalkListing(downloaded),
         published=cache.Published(files),
+        view=workspace.DISK,
     )
     with caplog.at_level(logging.WARNING, logger="pivot.storage.stage_files"):
         checked = stage_files.restore_outputs_to_hashes(
@@ -239,6 +240,7 @@ def test_a_downloaded_listing_that_does_not_fit_its_record_is_refused_in_the_run
             report_changes=True,
             recorded_by=listing.RUN_CACHE_ROW_RECORDS,
             published=published,
+            view=workspace.DISK,
         )
 
     place = named.format(path=cache.get_cache_path(files, record["hash"]), hash=record["hash"])

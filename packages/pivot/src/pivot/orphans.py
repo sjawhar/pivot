@@ -48,10 +48,12 @@ def current_keys(
     *,
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path,
+    view: state_dir_mod.View,
 ) -> list[tuple[str, str]]:
     """The keys of directory output ``source`` by the lock ``producer`` has now, the cache read
-    as it stands (``expansion.read_keys``): what the run reads again before it removes the
-    instances whose key left its plan (``orphans_to_remove``).
+    as it stands and the workspace through ``view`` (``expansion.read_keys``; a prediction's
+    walk's, the disk for the run): what the run reads again before it removes the instances whose
+    key left its plan (``orphans_to_remove``).
 
     Raises:
         OSError: The lock or the listing cannot be looked up.
@@ -60,21 +62,26 @@ def current_keys(
     return expansion.read_keys(
         source,
         producer,
-        expansion.stage_lock(producer, default_state_dir).read(cache_dir=cache_dir),
+        expansion.stage_lock(producer, default_state_dir).read(view=view, cache_dir=cache_dir),
         default_state_dir=default_state_dir,
         cache_dir=cache_dir,
         published=cache.Published(cache_dir),
+        view=view,
     )
 
 
 def instance_files(
-    stages: Iterable[registry.RegistryStageInfo], *, default_state_dir: pathlib.Path
+    stages: Iterable[registry.RegistryStageInfo],
+    *,
+    default_state_dir: pathlib.Path,
+    view: state_dir_mod.View,
 ) -> dict[str, list[pathlib.Path]]:
     """Each instance of a stage of ``stages`` (a template's info, or a stage that was mapped)
     that keeps a file beside its lock, by name: its locks, listings and restart proofs, every
     lock last (``lock.instance_files``), in its stage's state directory's stages directory and in
     the project's other one, of the 0.5.2 layout, when it has one
-    (``state_dir.other_stages_dir_for``). Each directory is listed once."""
+    (``state_dir.other_stages_dir_for``), each file as ``view`` reads it. Each directory is
+    listed once."""
     names = dict[pathlib.Path, set[str]]()
     for info in stages:
         stages_dir = lock.get_stages_dir(registry.get_stage_state_dir(info, default_state_dir))
@@ -83,7 +90,9 @@ def instance_files(
     for stages_dir, stage_names in names.items():
         other = state_dir_mod.other_stages_dir_for(stages_dir)
         found.update(
-            lock.instance_files([stages_dir] if other is None else [stages_dir, other], stage_names)
+            lock.instance_files(
+                [stages_dir] if other is None else [stages_dir, other], stage_names, view
+            )
         )
     return found
 
@@ -123,6 +132,7 @@ def orphaned_instances(
     *,
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path,
+    view: state_dir_mod.View,
 ) -> dict[str, str]:
     """The instances of ``template`` not in ``keep``, the instances its producer's listing
     holds, sorted, each mapped to ``template``: each that keeps a file beside a lock
@@ -131,7 +141,11 @@ def orphaned_instances(
     that listing, so the run that expands ``template`` removes it."""
     info = template["info"]
     return _recorded_instances(
-        {info["name"]: info}, keep, default_state_dir=default_state_dir, cache_dir=cache_dir
+        {info["name"]: info},
+        keep,
+        default_state_dir=default_state_dir,
+        cache_dir=cache_dir,
+        view=view,
     )
 
 
@@ -210,6 +224,7 @@ def instance_paths(
     project_root: pathlib.Path,
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path,
+    view: state_dir_mod.View,
 ) -> pygtrie.Trie[str]:
     """Each workspace path an existing instance of ``template`` holds, in both forms
     (``path_forms.forms_trie``): of each instance the orphan scan finds, keeping none
@@ -219,7 +234,11 @@ def instance_paths(
     info = template["info"]
     paths = list[str]()
     for instance, found in _found_instances(
-        {info["name"]: info}, (), default_state_dir=default_state_dir, cache_dir=cache_dir
+        {info["name"]: info},
+        (),
+        default_state_dir=default_state_dir,
+        cache_dir=cache_dir,
+        view=view,
     ).items():
         try:
             outputs = orphan_outputs(instance, found.lock_data, found.records.values())
@@ -247,13 +266,20 @@ class InstanceRecords(NamedTuple):
 
 
 def instance_records(
-    stage_lock: lock.StageLock, record_dirs: Iterable[pathlib.Path], *, cache_dir: pathlib.Path
+    stage_lock: lock.StageLock,
+    record_dirs: Iterable[pathlib.Path],
+    *,
+    cache_dir: pathlib.Path,
+    view: state_dir_mod.View,
 ) -> InstanceRecords:
-    """The lock of an instance, ``stage_lock``, and its `nocommit:` record in each of
+    """The lock of an instance, ``stage_lock``, read through ``view``, and its `nocommit:`
+    record in each of
     ``record_dirs`` that holds one, by state directory: what ``orphan_outputs`` reads its
     outputs' paths from, and what ``expansion.recorded_instance_of`` decides its membership
     from."""
-    lock_data = stage_lock.read(cache_dir=cache_dir, warn_old_format=False, warn_newer_format=False)
+    lock_data = stage_lock.read(
+        cache_dir=cache_dir, warn_old_format=False, warn_newer_format=False, view=view
+    )
     records = dict[pathlib.Path, types.NoCommitRecord]()
     for directory in record_dirs:
         with state_mod.open_readonly(directory, create=False) as state_db:
@@ -270,12 +296,13 @@ def _recorded_instances(
     *,
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path,
+    view: state_dir_mod.View,
 ) -> dict[str, str]:
     """Each instance ``_found_instances`` finds, sorted, mapped to its stage."""
     return {
         instance: instance.rpartition("@")[0]
         for instance in _found_instances(
-            stages, excluded, default_state_dir=default_state_dir, cache_dir=cache_dir
+            stages, excluded, default_state_dir=default_state_dir, cache_dir=cache_dir, view=view
         )
     }
 
@@ -286,6 +313,7 @@ def _found_instances(
     *,
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path,
+    view: state_dir_mod.View,
 ) -> dict[str, InstanceRecords]:
     """Each ``<stage>@<key>`` of a stage of ``stages``, not in ``excluded``, that keeps a file
     beside a lock (``instance_files``) or has a ``nocommit:`` record (``no_commit_record_dirs``)
@@ -295,7 +323,7 @@ def _found_instances(
     files again under the lock it takes on its outputs (``orphan_removal``), so nothing this
     scan read is passed to it."""
     infos = list(stages.values())
-    files = instance_files(infos, default_state_dir=default_state_dir)
+    files = instance_files(infos, default_state_dir=default_state_dir, view=view)
     record_dirs = no_commit_record_dirs(infos, default_state_dir=default_state_dir)
     instances = dict[str, InstanceRecords]()
     for instance in sorted(set(files).union(record_dirs).difference(excluded)):
@@ -306,6 +334,7 @@ def _found_instances(
                 lock.StageLock(instance, lock.get_stages_dir(state_dir)),
                 record_dirs.get(instance, []),
                 cache_dir=cache_dir,
+                view=view,
             )
         except (exceptions.PivotError, state_mod.StateDBError, lmdb.Error, OSError):
             continue
@@ -320,6 +349,7 @@ def old_instances(
     *,
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path,
+    view: state_dir_mod.View,
 ) -> dict[str, str]:
     """Each instance that a stage of ``stages``, none of them mapped, keeps from when it was,
     sorted, each mapped to that stage: each ``<stage>@<key>`` that keeps a file beside a lock
@@ -330,7 +360,7 @@ def old_instances(
     (``orphan_outputs``), and ``pivot status`` and ``pivot repro --dry-run`` name each first, by
     this one rule."""
     return _recorded_instances(
-        stages, registered, default_state_dir=default_state_dir, cache_dir=cache_dir
+        stages, registered, default_state_dir=default_state_dir, cache_dir=cache_dir, view=view
     )
 
 
@@ -358,7 +388,7 @@ class RemovalWrites:
     for no other process. Each foreseen write reads the workspace through the walk's view
     (``view``, ``cache.ForeseenRestores.workspace``), and each entry the foreseen removal of the
     outputs or of the files deletes before whatever it meets next joins that view as it is
-    deleted (``removed`` too), with each write bit its chmods set, as the run keeps them."""
+    deleted, with each write bit its chmods set, as the run keeps them."""
 
     def __init__(
         self,
@@ -370,9 +400,6 @@ class RemovalWrites:
         self._store: store_mod.WorkspaceStore = store
         self._stop: threading.Event | None = stop
         self._foreseen: cache.ForeseenRestores | None = foreseen
-        self.removed: list[pathlib.Path] = list[pathlib.Path]()
-        """Foreseen: each entry the removals of outputs and files delete, in the order they
-        delete them."""
 
     @property
     def view(self) -> state_dir_mod.View:
@@ -411,7 +438,6 @@ class RemovalWrites:
             removal.paths,
             removal.claims,
             foreseen=self._foreseen,
-            removed=self.removed,
             state_dir=removal.state_dir,
         )
         if problem is not None:
@@ -446,7 +472,6 @@ class RemovalWrites:
             if problem is not None:
                 raise problem
             if present:
-                self.removed.append(path)
                 view.remove([path])
 
 
@@ -482,7 +507,11 @@ def orphans_to_remove(  # noqa: PLR0913 - the template and its plan beside where
     raises once the run stops, passes."""
     name = template["info"]["name"]
     if no_commit or not orphaned_instances(
-        template, planned, default_state_dir=default_state_dir, cache_dir=cache_dir
+        template,
+        planned,
+        default_state_dir=default_state_dir,
+        cache_dir=cache_dir,
+        view=writes.view,
     ):
         yield []
         return
@@ -510,6 +539,7 @@ def orphans_to_remove(  # noqa: PLR0913 - the template and its plan beside where
                     {*planned, *expansion.listed_instances(name, keys)},
                     default_state_dir=default_state_dir,
                     cache_dir=cache_dir,
+                    view=writes.view,
                 )
             )
         )
@@ -598,7 +628,7 @@ def orphan_removal(  # noqa: PLR0913 - the instance beside the run's locks and w
     stage_lock = lock.StageLock(instance, lock.get_stages_dir(state_dir))
     record_dirs = state_dir_mod.readable_state_dirs(state_dir)
     try:
-        before = instance_records(stage_lock, record_dirs, cache_dir=cache_dir)
+        before = instance_records(stage_lock, record_dirs, cache_dir=cache_dir, view=writes.view)
         requests = [
             artifact_lock.LockRequest(
                 key=types.identity_key(identity), mode=artifact_lock.LockMode.WRITE
@@ -606,7 +636,7 @@ def orphan_removal(  # noqa: PLR0913 - the instance beside the run's locks and w
             for identity in orphan_outputs(instance, before.lock_data, before.records.values())
         ]
         with writes.hold(state_dir / "locks", requests):
-            found = instance_records(stage_lock, record_dirs, cache_dir=cache_dir)
+            found = instance_records(stage_lock, record_dirs, cache_dir=cache_dir, view=writes.view)
             if found.membership != of:
                 _logger.info(
                     "Keeping '%s', %s: what it records now names no instance of '%s'",
@@ -619,7 +649,9 @@ def orphan_removal(  # noqa: PLR0913 - the instance beside the run's locks and w
                 instance,
                 stage_lock,
                 found,
-                files=instance_files([info], default_state_dir=default_state_dir).get(instance, []),
+                files=instance_files(
+                    [info], default_state_dir=default_state_dir, view=writes.view
+                ).get(instance, []),
                 state_dir=state_dir,
                 project_root=project_root,
                 cache_dir=cache_dir,
@@ -691,6 +723,7 @@ def _removal_of(  # noqa: PLR0913 - what the instance records beside where its f
             stage_lock, lock_data, committed_paths, cache_dir, published=published
         ),
         published=published,
+        view=view,
     )
     ownership.refuse_output_replacements(
         project_root,

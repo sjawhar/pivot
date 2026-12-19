@@ -86,7 +86,7 @@ async def collect_hashes(hashes: AsyncIterator[str], metric: str) -> set[str]:
 
 
 async def unavailable(
-    remote: protocol.RemoteStorage, hashes: list[str], jobs: int, *, readable: bool = False
+    remote: protocol.RowSource, hashes: list[str], jobs: int, *, readable: bool = False
 ) -> Unavailable | exceptions.RemoteError:
     """Which of ``hashes`` the remote itself says it lacks, ``jobs`` requests at once (the
     ``remote:`` index is never read), or the error of the request. With ``readable`` it is asked
@@ -174,8 +174,11 @@ def _failed_request(
 ) -> exceptions.RemoteConnectionError:
     """The error of one request about the remote's objects that raised ``error``: a
     ``RemoteConnectionError`` whose message starts with ``label`` (the backend's name) and
-    ``operation``, caused by ``error``."""
-    failed = exceptions.RemoteConnectionError(f"{label} {operation} failed: {error}")
+    ``operation``, caused by ``error``; a ``RemoteUnreachableError`` where ``error`` is one, so
+    the caller stops asking a remote no connection could be made to (``run_cache.unreachable``)."""
+    unreachable = isinstance(error, exceptions.RemoteUnreachableError)
+    kind = exceptions.RemoteUnreachableError if unreachable else exceptions.RemoteConnectionError
+    failed = kind(f"{label} {operation} failed: {error}")
     failed.__cause__ = error
     return failed
 

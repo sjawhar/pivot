@@ -11,8 +11,8 @@ each ``--dry-run`` and ``--explain`` of ``repro`` and ``run``, the leave-out dry
 Two tests run a covering set of their cases in the normal test job: the database that this user
 cannot write, each of its forms with a part of the surfaces (``_DATABASE_FULL``), and the mapped
 stage, each state on a fresh or a seeded project (``_MAPPED_FULL``). ``PIVOT_DIFFERENTIAL_SEEDS=N``
-runs cases 0 to N-1 of the full grid (``_FULL``, both tests' grids in turn) in place of the fixed
-cases, and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1. A value that is neither fails the run.
+runs, beside the fixed cases, cases 0 to N-1 of the full grid (``_FULL``, both tests' grids in
+turn), and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1. A value that is neither fails the run.
 Every module a test file imports reads the one variable, so each module takes the part of the
 range inside its own grid, and only the coverage test of the module being run fails on a range
 that is empty or reaches past its grid.

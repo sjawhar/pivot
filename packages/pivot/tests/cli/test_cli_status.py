@@ -38,9 +38,10 @@ from pivot import status as status_mod
 from pivot.cli import console
 from pivot.cli import status as cli_status
 from pivot.remote import run_cache
-from pivot.storage import cache, lock, state, track
+from pivot.storage import cache, lock, state, track, workspace
 from pivot.types import RemoteSyncInfo
 from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support
+from tests import test_orphan_removal as orphan_removal
 from tests.cli import map_removal_project
 
 if TYPE_CHECKING:
@@ -2427,7 +2428,7 @@ def _helper_warned_project(runner: click.testing.CliRunner, root: pathlib.Path) 
         (root / "data" / "raw" / f"{stage.removeprefix('p/')}.txt").write_text("edited")
     tree_lock = lock.StageLock("p/tree", stages_dir)
     files = root / ".pivot" / "cache" / "files"
-    lock_data = tree_lock.read(cache_dir=files)
+    lock_data = tree_lock.read(cache_dir=files, view=workspace.DISK)
     assert lock_data is not None, "p/tree is committed"
     ((identity, record),) = lock_data["output_hashes"].items()
     assert types.is_dir_hash(record), "p/tree records a directory"
@@ -2769,6 +2770,154 @@ def test_status_explain_labels_each_unexpanded_mapped_stage_as_repro_explain_doe
         assert shown[template] == predicted[template], (shown, predicted)
 
 
+# ``test_orphan_removal._COUNTED`` with p/count registered again under the same name with no map,
+# reading p/plan's whole directory; p/split reads what p/count@a wrote and writes a directory, over
+# which p/part is mapped
+_SPLIT_OVER_AN_OLD_INSTANCE_PIPELINE = """\
+import pathlib
+from typing import Annotated
+
+from pivot import Pipeline, directory, loaders, stage
+
+
+@stage
+def plan(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
+
+
+@stage
+def count(files: dict[str, dict[str, int]]) -> dict[str, int]:
+    return {"count": len(files)}
+
+
+@stage
+def split(
+    held: pathlib.Path,
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {"y.yaml": {"value": len(held.read_text())}}
+
+
+@stage
+def part(entry: dict[str, int]) -> dict[str, int]:
+    return {"part": entry["value"]}
+
+
+with Pipeline("p") as pipeline:
+    count(plan(pipeline.input("plan.yaml", t=dict[str, int])))
+    part(pipeline.map(split(pipeline.input("held", path="data/p/count@a.yaml", t=pathlib.Path))))
+"""
+
+
+def _helper_split_over_an_old_instance(runner: click.testing.CliRunner, root: pathlib.Path) -> None:
+    """p/plan and p/count committed over key a (`pivot commit`, which runs nothing) with p/count
+    mapped (``test_orphan_removal._COUNTED``), so p/count@a keeps its lock and output. Then
+    ``_SPLIT_OVER_AN_OLD_INSTANCE_PIPELINE``, with p/split and p/part committed over p/split's
+    keys y and z, then p/split over y alone: p/part@z keeps its lock and output, and its key left
+    p/split's listing."""
+    (root / "pipeline.py").write_text(orphan_removal._COUNTED)
+    orphan_removal._plan_files(root, ("a",))
+    (root / "data" / "p" / "count@a.yaml").write_text("count: 1\n")
+    committed = [runner.invoke(cli.cli, ["commit", target]) for target in ("p/plan", "p/count")]
+    (root / "pipeline.py").write_text(_SPLIT_OVER_AN_OLD_INSTANCE_PIPELINE)
+    split = root / "data" / "p" / "split"
+    split.mkdir()
+    for key in ("y", "z"):
+        (split / f"{key}.yaml").write_text("value: 1\n")
+        (root / "data" / "p" / f"part@{key}.yaml").write_text("part: 1\n")
+    committed.extend(runner.invoke(cli.cli, ["commit", target]) for target in ("p/split", "p/part"))
+    (split / "z.yaml").unlink()
+    committed.append(runner.invoke(cli.cli, ["commit", "p/split"]))
+    assert [result.exit_code for result in committed] == [0] * 5, [r.output for r in committed]
+
+
+def _helper_reports(stdout: str) -> tuple[list[str], list[str]]:
+    """The orphan rows and the lock-file report of `pivot status --json`'s ``stdout``."""
+    document = json.loads(stdout)
+    return (
+        [row["name"] for row in document["stages"] if row["status"] == "orphaned"],
+        [line for line in document.get("suggestions", []) if "lock" in line],
+    )
+
+
+def test_status_of_a_mapped_stage_the_whole_plan_leaves_unexpanded_shows_the_targets_expansion(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """p/count is registered again with no map, so the run of every stage removes p/count@a
+    before any stage: p/split, which reads its output, cannot run, and p/part stays unexpanded.
+    A run of p/part removes no instance of p/count, skips p/split, expands p/part over y and
+    removes p/part@z. Both forms of `pivot status p/part` show p/split and p/part@y with the dry
+    run's outcomes, from the expansion of the targets' walk, which the walk of every stage for
+    the orphan and lock-file reports (``cli.status``), on a copy of the pipeline, leaves
+    registered. They name p/part@z orphaned, as the dry run's removals do, and count p/count@a's
+    files among those of removed stages, which `pivot status` names orphaned instead."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_split_over_an_old_instance(runner, root)
+        old = map_removal_project.instance_files(root, "p/count@a")
+        shown = runner.invoke(cli.cli, ["status", "p/part", "--json"])
+        text = runner.invoke(cli.cli, ["status", "p/part"])
+        predicted = runner.invoke(cli.cli, ["repro", "p/part", "--dry-run", "--json"])
+        untargeted = runner.invoke(cli.cli, ["status", "--json"])
+
+    results = (shown, text, predicted, untargeted)
+    exits = [(result.exit_code, repr(result.exception)) for result in results]
+    assert exits == [(0, "None")] * 4, [r.output for r in results]
+    assert old != []
+    document = json.loads(shown.stdout)
+    dry_run = json.loads(predicted.stdout)
+    outcomes = {row["name"]: row["outcome"] for row in document["stages"] if "outcome" in row}
+    assert outcomes == {name: stage["outcome"] for name, stage in dry_run["stages"].items()}
+    assert outcomes == {"p/split": "skip", "p/part@y": "skip"}
+    assert list(dry_run["would_remove"]) == ["p/part@z"]
+    assert {
+        "targeted": _helper_reports(shown.stdout),
+        "untargeted": _helper_reports(untargeted.stdout),
+    } == {
+        "targeted": (["p/part@z"], [map_removal_project.removed_stage_report(len(old))]),
+        "untargeted": (["p/count@a"], []),
+    }
+    assert text.stdout.splitlines()[:3] == [
+        "Pipeline Status",
+        "  2 stages: 2 cached, 0 stale",
+        "  1 orphaned instance of mapped stages",
+    ]
+
+
+def test_dry_run_shows_a_mapped_stage_the_run_holds_back_behind_a_stage_it_fails_as_blocked(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """p/count is registered again with no map, so the run of every stage removes p/count@a
+    before any stage: p/split, which reads its output, cannot run, so the run blocks p/part,
+    mapped over p/split's directory, and never expands it. `pivot repro --dry-run` lists p/part
+    as a stage the run blocks, waiting on p/split, in its text and its JSON document, and `pivot
+    status --explain` labels it so, with the reason `pivot status --json` gives it."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_split_over_an_old_instance(runner, root)
+        shown = runner.invoke(cli.cli, ["status", "--json"])
+        dry_json = runner.invoke(cli.cli, ["repro", "--dry-run", "--json"])
+        dry_text = runner.invoke(cli.cli, ["repro", "--dry-run"])
+        explained = runner.invoke(cli.cli, ["status", "--explain"])
+
+    results = (shown, dry_json, dry_text, explained)
+    assert [result.exit_code for result in results] == [0] * 4, [r.output for r in results]
+    rows = {row["name"]: row for row in json.loads(shown.stdout)["stages"]}
+    assert (rows["p/split"]["outcome"], rows["p/part"]["status"]) == ("cannot_run", "not_expanded")
+    reason = rows["p/part"]["reason"]
+    assert json.loads(dry_json.stdout)["stages"]["p/part"] == {
+        "would_run": True,
+        "reason": reason,
+        "outcome": "waits",
+        "run_key": None,
+        "waits_on": ["p/split"],
+    }
+    assert f"  p/part: would be blocked ({reason})" in dry_text.stdout.splitlines(), dry_text.stdout
+    assert helpers.explained_stages(explained.stderr)["p/part"] == {
+        "Status": "WILL BE BLOCKED",
+        "Reason": reason,
+    }
+
+
 @pytest.mark.parametrize("modes", [["hardlink"], ["hardlink", "symlink"]])
 def test_status_names_the_link_refusal_the_run_meets_restoring_an_edited_output(
     runner: click.testing.CliRunner,
@@ -2885,7 +3034,9 @@ def test_status_foresees_a_refused_cache_copied_file_by_file_with_symlink_first(
             (root / relative).write_text(text)
         committed = runner.invoke(cli.cli, ["commit"])
         assert committed.exit_code == 0, committed.output
-        locked = lock.StageLock("p/plan", lock.get_stages_dir(root / ".pivot")).read()
+        locked = lock.StageLock("p/plan", lock.get_stages_dir(root / ".pivot")).read(
+            view=workspace.DISK
+        )
         assert locked is not None
         (record,) = locked["output_hashes"].values()
         assert "nfiles" in record

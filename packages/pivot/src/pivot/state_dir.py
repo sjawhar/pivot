@@ -610,6 +610,23 @@ class View(typing.Protocol):
         None where they remove none there."""
         ...
 
+    def resolve(self, path: pathlib.Path) -> pathlib.Path:
+        """``os.path.realpath`` of ``path`` once the writes ran: an entry they remove, and all
+        below it, is absent, and realpath goes on past it by name, as past any missing
+        component, so a link they remove, or one whose target they remove, dangles."""
+        ...
+
+    def resolve_problem(self, path: pathlib.Path) -> OSError | None:
+        """The error the kernel meets resolving ``path`` as an open that makes its entry where
+        none stands walks it (``O_CREAT``, each symlink followed, the last one included), once
+        the writes ran; None where the walk reaches the directory of the entry ``resolve``
+        names, whether that entry stands there or not. These are the steps ``resolve`` takes by
+        name: ``ENOENT`` at a missing or removed component with more after it, ``ENOTDIR`` at one
+        that is no directory, ``EACCES`` at a directory this user cannot search, ``ELOOP`` at a
+        loop or past 40 links; and ``EISDIR`` where the entry's name is written as a directory (a
+        trailing slash, ``.`` or ``..``), which such an open refuses whatever stands there."""
+        ...
+
 
 def writable(directory: pathlib.Path, bit_kept: Callable[[pathlib.Path], bool]) -> bool:
     """Whether this user can write in and search ``directory``, as ``effective_access`` reads

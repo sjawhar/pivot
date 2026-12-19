@@ -251,7 +251,8 @@ class Foresight(NamedTuple):
 
     published: cache.Published
     """What the run's downloads put into the cache before each read the walk foresees: the
-    remote rows the walk read, from the stage that read each on (``status._Downloads``)."""
+    remote rows the walk read, from the stage that read each on (``status._WalkRows``, its one
+    writer)."""
     restores: cache.ForeseenRestores
     """What the walk's foreseen restores leave for its later ones (``cache.restore_problem``)."""
 
@@ -411,7 +412,7 @@ class StepWrites:
                 claims=claims,
                 published=self.published,
                 foreseen=self.restores,
-                view=self.view,
+                view=self.restores.workspace,
             )
         run = self.run
         return stage_files.restore_outputs_to_hashes(
@@ -433,6 +434,7 @@ class StepWrites:
                 stop=run.stop,
             ),
             published=self.published,
+            view=workspace_mod.DISK,
             stop=run.stop,
         )
 
@@ -467,6 +469,7 @@ class StepWrites:
                 state_dir=self.run.project_state_dir,
                 claims=claims,
                 published=self.published,
+                view=workspace_mod.DISK,
                 stop=self.run.stop,
             )
         assert self.restores is not None, "a step that foresees a restore has the walk's"
@@ -479,7 +482,7 @@ class StepWrites:
             restore=False,
             published=self.published,
             foreseen=self.restores,
-            view=self.view,
+            view=self.restores.workspace,
         )
 
     def write_lock(  # noqa: PLR0913 - the row's restore beside the lock it writes
@@ -572,6 +575,7 @@ def open_step(  # noqa: PLR0913 - where the stage's producers stand beside its s
     selected: Collection[str] | None = None,
     resolved: explain.ResolvedListingLookup | None = None,
     published: cache.Published,
+    view: state_dir_mod.View,
 ) -> Opened:
     """Open ``step``'s stage, as the run's settle, each prediction of the run and ``pivot commit``
     open it: its state directory made (``writes``; none for a commit, whose database open makes
@@ -580,7 +584,8 @@ def open_step(  # noqa: PLR0913 - where the stage's producers stand beside its s
     hash of each dependency its producer's decided result gives (``producers``, of the
     ``selected`` producers alone where given, a listing of one a row resolves read through
     ``resolved``, a listing read as the run's downloads leave the cache, ``published``:
-    ``decision_inputs.Producers.hashes``), and its params (``skip.effective_params``), which come
+    ``decision_inputs.Producers.hashes``, each listing beside its producer's current lock as
+    ``view`` reads it), and its params (``skip.effective_params``), which come
     from its definition and ``params.yaml`` alone, so the settle checks them before it takes any
     lock.
     Raises:
@@ -604,6 +609,7 @@ def open_step(  # noqa: PLR0913 - where the stage's producers stand beside its s
             unreadable,
             resolved=resolved,
             published=published,
+            view=view,
         )
     )
     return Opened(prepared, known, unreadable, skip.effective_params(stage, force=step.force))
@@ -777,6 +783,7 @@ class _Settle:
             selected=self.selected,
             resolved=self.resolved,
             published=self.writes.published,
+            view=self.writes.view,
         )
         stage = opened.prepared.stage
         if isinstance(opened.params, skip.Decision):
@@ -1010,6 +1017,7 @@ class _Settle:
             self.writes.member_recorder(self.step.project_root, self.state_dir, self.stage.name),
             stage_lock=decided.stage_lock,
             published=self.writes.published,
+            view=self.writes.view,
         )
 
     def _record_membership(

@@ -21,7 +21,7 @@ from conftest import isolated_pivot_dir
 from pivot import api, cli, compose, discovery, executor, types
 from pivot.engine import agent_rpc
 from pivot.engine import engine as engine_mod
-from pivot.storage import artifact_lock, cache, lock, state
+from pivot.storage import artifact_lock, cache, lock, state, workspace
 from pivot.storage import store as store_mod
 from tests import helpers
 
@@ -113,7 +113,7 @@ def test_commit_no_args_commits_stale_stages(
     # Verify production lock was written with output hashes
     stage_lock = _process_lock(mock_discovery)
     assert stage_lock.path.exists(), "Production lock should be written"
-    lock_data = stage_lock.read()
+    lock_data = stage_lock.read(view=workspace.DISK)
     assert lock_data is not None, "Lock data should be readable"
     assert list(lock_data["output_hashes"]) == [types.ArtifactIdentity("test/process", None)], (
         "Lock should record exactly the stage's single output"
@@ -148,7 +148,7 @@ def test_commit_specific_stage_unconditionally_commits(
     assert "test/process" in result.output
 
     # Verify lock was actually re-written (not just left from previous run)
-    lock_data = stage_lock.read()
+    lock_data = stage_lock.read(view=workspace.DISK)
     assert lock_data is not None, "Lock data should be readable after re-commit"
     assert lock_data["output_hashes"], "Lock should have output hashes after re-commit"
 
@@ -246,7 +246,7 @@ def test_commit_after_no_commit_run_writes_lock(
 
     # Verify production lock was written
     assert stage_lock.path.exists(), "Lock should be written after commit"
-    lock_data = stage_lock.read()
+    lock_data = stage_lock.read(view=workspace.DISK)
     assert lock_data is not None, "Lock data should be readable"
     assert lock_data["output_hashes"], "Lock should have output hashes"
 
@@ -1281,7 +1281,7 @@ def _helper_inputs_key(
     input's name with the hash and executable bit of the bytes on disk there, and its one output,
     under the stage's name, restorable from the run cache unless ``cached`` is false."""
     function = stage.rpartition("/")[2]
-    raw = cache.hash_file_record(root / "data" / "raw" / f"{function}.txt")
+    raw = cache.hash_file_record(root / "data" / "raw" / f"{function}.txt", view=workspace.DISK)
     record = {
         "code_manifest": pipeline.ensure_fingerprint(stage),
         "deps": [[f"{function}.txt", None, raw["hash"], raw["isexec"]]],
@@ -1961,7 +1961,9 @@ def test_named_commit_still_commits_a_stage_whose_lock_an_older_pivot_rewrote(
 
         assert result.exit_code == 0, result.output
         assert _helper_reported(result.output) == {"Committed": ["p/grow"]}, result.output
-        written = lock.StageLock("p/grow", _helper_grow_lock(root).parent.parent).read()
+        written = lock.StageLock("p/grow", _helper_grow_lock(root).parent.parent).read(
+            view=workspace.DISK
+        )
         assert written is not None
         assert "older_format" not in written, written
 
@@ -2030,6 +2032,107 @@ def test_a_committed_row_lives_as_long_as_a_runs_row_of_its_age(
 
         assert summary in back.output, back.output
         assert (root / "data" / "demo" / "copy.txt").read_text() == "TARGET"
+
+
+# =============================================================================
+# Mapped stages: commit removes nothing
+# =============================================================================
+
+
+# p/count is mapped over p/plan's files, each instance writing data/p/count@<key>.yaml
+_COUNTED = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, loaders, stage
+
+
+@stage
+def plan(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
+
+
+@stage
+def count(entry: dict[str, int]) -> dict[str, int]:
+    return {"count": 1}
+
+
+with Pipeline("p") as pipeline:
+    count(pipeline.map(plan(pipeline.input("plan.yaml", t=dict[str, int]))))
+"""
+
+# p/count registered again under the same name with no map, reading p/plan's whole directory;
+# p/look reads what p/count@a wrote and writes a directory, and p/use is mapped over its files
+_LOOKED_OVER = """\
+import pathlib
+from typing import Annotated
+
+from pivot import Pipeline, directory, loaders, stage
+
+
+@stage
+def plan(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
+
+
+@stage
+def count(files: dict[str, dict[str, int]]) -> dict[str, int]:
+    return {"count": len(files)}
+
+
+@stage
+def look(
+    seen: pathlib.Path,
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {"y.yaml": {"value": int(seen.exists())}}
+
+
+@stage
+def use(entry: dict[str, int]) -> dict[str, int]:
+    return entry
+
+
+with Pipeline("p") as pipeline:
+    count(plan(pipeline.input("plan.yaml", t=dict[str, int])))
+    use(pipeline.map(look(pipeline.input("seen", path="data/p/count@a.yaml", t=pathlib.Path))))
+"""
+
+
+def test_bare_commit_commits_a_mapped_stage_over_a_reader_of_an_old_instances_output(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """p/count was mapped over p/plan's files and is not now, so p/count@a is an instance a run
+    removes before any stage. p/look reads p/count@a's output, which `pivot commit` leaves on
+    disk, as it removes nothing: it commits p/count and p/look, then expands p/use, mapped over
+    p/look's directory, as a run would, removing nothing either, and commits p/use@y."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "pipeline.py").write_text(_COUNTED)
+        (root / "data" / "raw").mkdir(parents=True)
+        (root / "data" / "raw" / "plan.yaml").write_text("a: 1\n")
+        (root / "data" / "p" / "plan").mkdir(parents=True)
+        (root / "data" / "p" / "plan" / "a.yaml").write_text("value: 1\n")
+        seen = root / "data" / "p" / "count@a.yaml"
+        seen.write_text("count: 1\n")
+        for target in ("p/plan", "p/count"):
+            committed = runner.invoke(cli.cli, ["commit", target])
+            assert committed.exit_code == 0, committed.output
+        (root / "pipeline.py").write_text(_LOOKED_OVER)
+        (root / "data" / "p" / "count.yaml").write_text("count: 1\n")
+        (root / "data" / "p" / "look").mkdir()
+        (root / "data" / "p" / "look" / "y.yaml").write_text("value: 1\n")
+        (root / "data" / "p" / "use@y.yaml").write_text("value: 1\n")
+
+        result = runner.invoke(cli.cli, ["commit"])
+        locks = sorted(path.name for path in (root / ".pivot" / "stages" / "p").glob("*.lock"))
+        kept = seen.is_file()
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == "Committed 3 stage(s):\n  p/count\n  p/look\n  p/use@y\n"
+    assert locks == ["count.lock", "count@a.lock", "look.lock", "plan.lock", "use@y.lock"]
+    assert kept, "commit removes no instance"
 
 
 # =============================================================================

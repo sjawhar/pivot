@@ -15,7 +15,7 @@ from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
 from pivot.remote import config as remote_config
 from pivot.remote import sync as transfer
-from pivot.storage import cache, listing, lock, track
+from pivot.storage import cache, listing, lock, track, workspace
 from pivot.types import HashInfo, LockData, PipelineStatus, PipelineStatusInfo, is_dir_hash
 
 if TYPE_CHECKING:
@@ -195,7 +195,7 @@ def _get_stage_lock_hashes(
     state_dir = registry.get_stage_state_dir(stage_info, default_state_dir)
     files_dir = config.locate_cache_dir() / "files"
     stage_lock = lock.StageLock(stage_name, lock.get_stages_dir(state_dir))
-    lock_data = stage_lock.read(cache_dir=files_dir)
+    lock_data = stage_lock.read(cache_dir=files_dir, view=workspace.DISK)
     if lock_data is None:
         return {}, {}
 
@@ -250,7 +250,7 @@ def _get_stage_lock_hashes(
                     producer_lock = lock.StageLock(identity.producer, producer_dir)
                     producer_locks[identity.producer] = (
                         producer_lock,
-                        producer_lock.read(cache_dir=files_dir),
+                        producer_lock.read(cache_dir=files_dir, view=workspace.DISK),
                     )
                 producer_lock, producer_data = producer_locks[identity.producer]
                 committed = producer_lock.output_listing_path(identity)
@@ -351,7 +351,7 @@ def _get_stage_missing_hashes(
         info = cli_helpers.get_stage(stage_name)
         stage_dir = registry.get_stage_state_dir(info, config.locate_state_dir())
         record = lock.StageLock(stage_name, lock.get_stages_dir(stage_dir)).read(
-            cache_dir=config.locate_cache_dir() / "files"
+            cache_dir=config.locate_cache_dir() / "files", view=workspace.DISK
         )
         if record is not None and "reads" in record:
             for content_hash in record["reads"]:

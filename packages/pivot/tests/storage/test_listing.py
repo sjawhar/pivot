@@ -16,7 +16,7 @@ import pytest
 import xxhash
 
 from pivot import exceptions, types
-from pivot.storage import cache, listing, lock
+from pivot.storage import cache, listing, lock, workspace
 from tests import xxh64_forge
 
 if TYPE_CHECKING:
@@ -172,7 +172,7 @@ def test_a_directory_hash_is_the_hash_of_its_listing(tmp_path: pathlib.Path) -> 
     (root / "bin" / "run.sh").write_bytes(b"#!/bin/sh\n")
     (root / "bin" / "run.sh").chmod(0o755)
 
-    hashed = cache.hash_directory(root)
+    hashed = cache.hash_directory(root, view=workspace.DISK)
 
     expected = f"{_A} 1 - a.txt\n{_RUN} 10 x bin/run.sh\n- - - empty/\n".encode()
     assert hashed["data"] == expected

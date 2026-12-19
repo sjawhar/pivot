@@ -84,6 +84,7 @@ from pivot.storage import (
     ownership,
     stage_files,
     state,
+    workspace,
 )
 from pivot.storage import store as store_mod
 from pivot.types import (
@@ -596,6 +597,7 @@ def _untrusted_modules(
         stage_info["declared_code_files"],
         fingerprint_manifest,
         project_root,
+        workspace.DISK,
     )
     if not stage_info["no_fingerprint"]:
         used.update(stage_imports.imported)
@@ -1296,7 +1298,9 @@ def _execute_stage(
                         StateChange(kind=OutputMessageKind.STATE, stage=stage_name, state="running")
                     )
                 with stage_io.PIVOT_IO:
-                    lock_data = production_lock.read(cache_dir=store.cache_dir, warn=False)
+                    lock_data = production_lock.read(
+                        cache_dir=store.cache_dir, warn=False, view=workspace.DISK
+                    )
 
                 with _open_state_db(state_dir) as state_db:
                     # The *.pvt files the stage claims in its outputs: its lock's, and its
@@ -1313,6 +1317,7 @@ def _execute_stage(
                         ),
                         stage_lock=production_lock,
                         published=cache.Published(store.cache_dir),
+                        view=workspace.DISK,
                     )
                     hashed_dirs = dict[str, listing.HashedDirectory]()
                     dep_hashes, missing, unreadable, file_hash_entries = (
@@ -1325,6 +1330,7 @@ def _execute_stage(
                                 else []
                             ),
                             hashed_dirs=hashed_dirs,
+                            view=workspace.DISK,
                         )
                     )
 
@@ -1703,6 +1709,7 @@ def effective_source_fingerprint(
         no_fingerprint=stage_info["no_fingerprint"],
         declared_code_files=stage_info["declared_code_files"],
         project_root=stage_info["project_root"],
+        view=workspace.DISK,
         sources_token=stage_info["loaded_sources_token"],
         sources=stage_info["loaded_sources"] if "loaded_sources" in stage_info else None,
     )
@@ -2790,11 +2797,16 @@ def _hash_output_paths(
             raise exceptions.OutputMissingError(f"Stage did not produce output: {path}")
         if path.is_dir():
             output_hashes[types.identity_key(ref.identity)] = cache.hash_directory(
-                path, state_db, cache_dir=cache_dir, warn_left_out_symlinks=True, pending=pending
+                path,
+                state_db,
+                cache_dir=cache_dir,
+                warn_left_out_symlinks=True,
+                pending=pending,
+                view=workspace.DISK,
             )["record"]
         else:
             output_hashes[types.identity_key(ref.identity)] = cache.hash_file_record(
-                path, state_db, pending=pending
+                path, state_db, pending=pending, view=workspace.DISK
             )
     return output_hashes
 

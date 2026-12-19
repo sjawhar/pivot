@@ -18,8 +18,8 @@ under fail-fast, a stage that fails can stop a stage settling beside it.
 
 The fixed cases (``_FIXED``) run in the normal test job: each place the run first reads, each
 fault on a lock, and the commands that act on the files beside one fault.
-``PIVOT_DIFFERENTIAL_SEEDS=N`` runs cases 0 to N-1 of the full grid (``_FULL``) in place of the
-fixed cases, and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; a range that is empty or
+``PIVOT_DIFFERENTIAL_SEEDS=N`` runs, beside the fixed cases, cases 0 to N-1 of the full grid
+(``_FULL``), and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; a range that is empty or
 reaches past the grid fails the run, in its coverage test
 (``test_unreadable_lock_fixed_cases_cover_every_place_and_fault``).
 """

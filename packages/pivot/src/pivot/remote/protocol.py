@@ -15,15 +15,11 @@ if TYPE_CHECKING:
     from pivot.types import TransferResult
 
 
-class RemoteStorage(Protocol):
-    """Content-addressed cache storage behind an s3:// or gs:// URL."""
-
-    @property
-    def url(self) -> str:
-        """Normalized URL for identity comparison."""
-        ...
-
-    async def exists(self, cache_hash: str) -> bool: ...
+class RowSource(Protocol):
+    """What a check of a run-cache row asks of a remote (``run_cache.lookup_row``): the row's
+    bytes, which objects the remote holds, and the bytes of listings. A backend answers from the
+    remote itself; a prediction answers each question its command asked before as the remote
+    answered it then (``status.RowAnswers``)."""
 
     async def bulk_exists(self, hashes: list[str], concurrency: int = ...) -> dict[str, bool]:
         """Whether the remote holds each cache object of ``hashes``, ``concurrency`` requests at
@@ -40,6 +36,34 @@ class RemoteStorage(Protocol):
         cannot read now. A backend whose every stored object a download reads gives
         ``bulk_exists``'s answer."""
         ...
+
+    async def read_batch[T](
+        self, readings: Mapping[str, keys.Reading[T]], concurrency: int = ...
+    ) -> tuple[list[TransferResult], dict[str, T]]:
+        """Give each cache object of ``readings`` to its reading as its bytes come
+        (``keys.Reading``), ``concurrency`` at once, writing nothing to disk; once an object's
+        bytes have all come and hash to its key, take its reading's result. Returns every read's
+        result, a failed one as ``RemoteStorage.download_batch`` reports it, and each result
+        taken, by hash."""
+        ...
+
+    async def get_run_cache_body(self, stage_name: str, run_key: str) -> bytes | None:
+        """The row's bytes alone, or None when there is no row: a read that writes nothing back
+        needs no version, so it takes the fewest requests the backend allows. A row over
+        ``keys.MAX_ROW_BYTES`` and any failure raise as ``RemoteStorage.get_run_cache_entry``'s
+        do."""
+        ...
+
+
+class RemoteStorage(RowSource, Protocol):
+    """Content-addressed cache storage behind an s3:// or gs:// URL."""
+
+    @property
+    def url(self) -> str:
+        """Normalized URL for identity comparison."""
+        ...
+
+    async def exists(self, cache_hash: str) -> bool: ...
 
     def iter_hashes(self) -> AsyncIterator[str]: ...
 
@@ -70,15 +94,6 @@ class RemoteStorage(Protocol):
         readonly: bool = False,
     ) -> list[TransferResult]: ...
 
-    async def read_batch[T](
-        self, readings: Mapping[str, keys.Reading[T]], concurrency: int = ...
-    ) -> tuple[list[TransferResult], dict[str, T]]:
-        """Give each cache object of ``readings`` to its reading as its bytes come
-        (``keys.Reading``), ``concurrency`` at once, writing nothing to disk; once an object's
-        bytes have all come and hash to its key, take its reading's result. Returns every read's
-        result, a failed one as ``download_batch`` reports it, and each result taken, by hash."""
-        ...
-
     async def object_sizes(
         self, hashes: list[str], concurrency: int = ...
     ) -> tuple[list[TransferResult], dict[str, int | None]]:
@@ -102,12 +117,6 @@ class RemoteStorage(Protocol):
         error with its bytes unread; otherwise, ``keys.read_row_body`` refuses the row if it
         reads one byte past the cap. Any other read failure raises the backend's ``RemoteError``.
         """
-        ...
-
-    async def get_run_cache_body(self, stage_name: str, run_key: str) -> bytes | None:
-        """The row's bytes alone, or None when there is no row: a read that writes nothing back
-        needs no version, so it takes the fewest requests the backend allows. A row over
-        ``keys.MAX_ROW_BYTES`` and any failure raise as ``get_run_cache_entry``'s do."""
         ...
 
     async def replace_run_cache_entry(

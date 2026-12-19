@@ -14,7 +14,7 @@ from pivot.cli import _checkout_restore, completion
 from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
 from pivot.cli import targets as cli_targets
-from pivot.storage import cache, listing, lock, ownership, state, track
+from pivot.storage import cache, listing, lock, ownership, state, track, workspace
 from pivot.types import is_dir_hash
 
 if TYPE_CHECKING:
@@ -48,7 +48,7 @@ def _get_stage_output_info(
 
         stage_state_dir = registry.get_stage_state_dir(stage_info, config.locate_state_dir())
         stage_lock = lock.StageLock(stage_name, lock.get_stages_dir(stage_state_dir))
-        lock_data = stage_lock.read(cache_dir=cache_dir)
+        lock_data = stage_lock.read(cache_dir=cache_dir, view=workspace.DISK)
         if lock_data:
             for identity, out_hash in lock_data["output_hashes"].items():
                 if identity not in cached_identities:

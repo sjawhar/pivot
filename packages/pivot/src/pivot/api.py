@@ -165,11 +165,11 @@ def stage_decisions(
     one whose step failed after its decision returned, which keeps that decision's outcome, run
     key and source, with the error as its reason. One case names a stage that is no direct
     producer: a stage that reads a path an existing instance of a waiting mapped stage holds, by
-    that instance's lock, waits on that mapped stage, whose expansion may remove the path, where
-    the run can still expand it. A mapped stage that waits names the producer of each input it
-    declares that is not current, in the order it declares them: a mapped stage it is mapped
-    over that is not expanded, its producer, or the producer of an input its instances share.
-    Other outcomes have no waits.
+    that instance's lock or its ``nocommit:`` records, waits on that mapped stage, whose
+    expansion may remove the path, where the run can still expand it. A mapped stage that waits
+    names the producer of each input it declares that is not current, in the order it declares
+    them: a mapped stage it is mapped over that is not expanded, its producer, or the producer of
+    an input its instances share. Other outcomes have no waits.
 
     Each target names a stage, a mapped stage or an instance (``<mapped stage>@<key>``) as every
     command takes it (``names.resolve_target``): by its whole name, or by the part after a ``/``

@@ -24,7 +24,7 @@ from typing import (
 import yaml
 
 from pivot import config, exceptions, gc_guard, project, read_warnings, types
-from pivot.storage import cache, listing, mounts, regular_file
+from pivot.storage import cache, listing, mounts, regular_file, workspace
 
 logger = logging.getLogger(__name__)
 
@@ -470,11 +470,11 @@ def hash_tracked(
     if kind is None:
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
     if kind == "directory":
-        record = cache.hash_directory(path, state_db, cache_dir=cache_dir, pending=pending)[
-            "record"
-        ]
+        record = cache.hash_directory(
+            path, state_db, cache_dir=cache_dir, pending=pending, view=workspace.DISK
+        )["record"]
     else:
-        record = cache.hash_file_record(path, state_db, pending=pending)
+        record = cache.hash_file_record(path, state_db, pending=pending, view=workspace.DISK)
     return types.hash_and_bit(record)
 
 

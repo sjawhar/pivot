@@ -14,7 +14,7 @@ its own, which takes a mount the test cannot make for a command it starts
 in tests/integration/test_all_pipelines.py fakes the mount table in process).
 
 The fixed seeds run in the normal test job. ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs seeds 0 to N-1
-instead, and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` seeds A to B-1, for a long run.
+beside them, and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` seeds A to B-1, for a long run.
 """
 
 from __future__ import annotations
@@ -83,9 +83,11 @@ _REMOTE = "s3://bucket/differential"
 
 
 def _seeds() -> list[int]:
-    """The fixed seeds, or the seeds ``PIVOT_DIFFERENTIAL_SEEDS`` names (``N`` or ``A:B``)."""
+    """The fixed seeds, then each seed ``PIVOT_DIFFERENTIAL_SEEDS`` names (``N`` or ``A:B``) that
+    is not one of them."""
     named = helpers.seeded_range()
-    return list(_FIXED_SEEDS) if named is None else list(range(*named))
+    seeded = [] if named is None else [seed for seed in range(*named) if seed not in _FIXED_SEEDS]
+    return [*_FIXED_SEEDS, *seeded]
 
 
 # =============================================================================
@@ -646,7 +648,8 @@ def test_dry_run_keep_going_fixed_seeds_cover_every_kind() -> None:
     compared as the restore reads it: among them a file, a member of a directory and a whole
     directory that the restore brings back for the stage reading it (``_restored_read``), and
     a FIFO in its place; and a FIFO stands where a tracked path a stage reads was
-    (``_fifo_read``)."""
+    (``_fifo_read``). The seeds this run takes (``_seeds``) hold each fixed seed."""
+    assert [seed for seed in _FIXED_SEEDS if seed not in _seeds()] == []
     cases = [keep_going_cases.generate(seed, locked_out=True) for seed in _FIXED_SEEDS]
     tracked = [
         (case, change)

@@ -17,6 +17,7 @@ import pytest
 
 from pivot import exceptions, loaders, types
 from pivot.storage import workspace
+from tests import helpers
 
 
 class _LockMode(enum.IntEnum):
@@ -575,6 +576,107 @@ def test_flock_takes_its_locks_when_another_settle_makes_their_directory_meanwhi
     assert _flock_mod.acquire_problem(lock_dir, requests, workspace.DISK) is None
     with _FlockLockService(lock_dir).acquire_many(requests):
         assert not _helper_free_at_once(lock_dir, "first"), "the run took no lock"
+
+
+def test_flock_opens_a_fifo_at_a_lock_name_on_a_read_only_mount_as_its_predictions_foresee(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A FIFO stands at the lock file's name on a filesystem mounted read-only. The kernel refuses
+    a write open on a read-only mount only for a regular file, a directory or a link, so the run's
+    open of the FIFO to read and write passes and the run takes the lock; the check its
+    predictions make (``acquire_problem``) foresees no error. This process cannot mount: the mount
+    is read-only as ``os.statvfs`` reports it (``helpers.mount_read_only``), and the run's open
+    meets the real filesystem under it."""
+    lock_dir = tmp_path / "locks"
+    lock_dir.mkdir()
+    os.mkfifo(lock_dir / hashlib.sha256(b"first").hexdigest())
+    requests = [_helper_make_request("first", _FlockLockMode.WRITE)]
+    helpers.mount_read_only(monkeypatch, lock_dir)
+
+    predicted = _flock_mod.acquire_problem(lock_dir, requests, workspace.DISK)
+
+    assert predicted is None, f"the prediction refused: {predicted}"
+    with _FlockLockService(lock_dir).acquire_many(requests):
+        assert not _helper_free_at_once(lock_dir, "first"), "the run took no lock"
+
+
+def _helper_opened(path: pathlib.Path) -> int | None:
+    """The error number the run's open of the lock file ``path`` meets (``O_CREAT | O_RDWR``, mode
+    0o644, as ``LocalFlockLockService.acquire_many`` opens it), or None where it opens."""
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+    except OSError as error:
+        return error.errno
+    os.close(fd)
+    return None
+
+
+def _helper_errno(problem: OSError | None) -> int | None:
+    return None if problem is None else problem.errno
+
+
+def test_flock_foresees_a_lock_link_through_a_link_its_run_removes_first(
+    tmp_path: pathlib.Path,
+) -> None:
+    """T@y's lock file in ``state/locks`` links to ``../../data/S@a/w.lock``, and ``data/S@a`` is
+    a symlink to a writable directory that holds no ``w.lock``, which the run removes before it
+    takes the lock (an old instance's output). The run's open then finds nothing (``ENOENT``),
+    and so does the check its prediction makes (``acquire_problem``) through the view of that
+    removal, in which the link dangles."""
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "data").mkdir()
+    removed = tmp_path / "data" / "S@a"
+    removed.symlink_to(real)
+    lock_dir = tmp_path / "state" / "locks"
+    lock_dir.mkdir(parents=True)
+    link = _flock_mod.lock_path(lock_dir, "data/T@y")
+    link.symlink_to("../../data/S@a/w.lock")
+    view = workspace.Foreseen.empty()
+    view.remove([removed])
+
+    predicted = _flock_mod.acquire_problem(
+        lock_dir, [_helper_make_request("data/T@y", _FlockLockMode.WRITE)], view
+    )
+    removed.unlink()
+    opened = _helper_opened(link)
+
+    assert (_helper_errno(predicted), opened) == (errno.ENOENT, errno.ENOENT)
+    assert predicted is not None
+    assert predicted.filename == str(link)
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        pytest.param("{name}/", errno.EISDIR, id="itself-as-a-directory"),
+        pytest.param("x.lock/", errno.EISDIR, id="missing-as-a-directory"),
+        pytest.param("../f/", errno.EISDIR, id="file-as-a-directory"),
+        pytest.param("nothere/../w.lock", errno.ENOENT, id="dotdot-past-a-missing-name"),
+        pytest.param("../f/../w.lock", errno.ENOTDIR, id="dotdot-past-a-file"),
+        pytest.param("d/../w.lock", None, id="dotdot-past-a-directory"),
+        pytest.param("../real/x.lock", None, id="missing-in-a-directory"),
+    ],
+)
+def test_flock_foresees_the_open_of_a_lock_link_written_by_name(
+    tmp_path: pathlib.Path, body: str, expected: int | None
+) -> None:
+    """A lock file that is a symlink whose body names its target by name alone: a trailing
+    slash, which makes the open refuse to create a file (``EISDIR``) whatever stands there, or a
+    ``..`` past a component that is missing or no directory, which the kernel's walk refuses
+    where ``os.path.realpath`` goes on. The check the run's predictions make (``open_problem``)
+    meets the error the run's open meets, or none where the open makes the file."""
+    (tmp_path / "f").write_text("")
+    (tmp_path / "real").mkdir()
+    lock_dir = tmp_path / "locks"
+    (lock_dir / "d").mkdir(parents=True)
+    link = _flock_mod.lock_path(lock_dir, "first")
+    link.symlink_to(body.format(name=link.name))
+
+    predicted = _flock_mod.open_problem(link, workspace.DISK)
+    opened = _helper_opened(link)
+
+    assert (_helper_errno(predicted), opened) == (expected, expected)
 
 
 def test_flock_crash_recovery_fd_close(tmp_path: pathlib.Path) -> None:

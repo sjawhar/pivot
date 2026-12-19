@@ -4,7 +4,6 @@ import errno
 import functools
 import logging
 import os
-import pathlib
 import stat
 import time
 from typing import TYPE_CHECKING
@@ -17,6 +16,7 @@ from pivot.types import HashInfo, is_dir_hash
 from tests import helpers
 
 if TYPE_CHECKING:
+    import pathlib
     from collections.abc import Callable
 
     from pivot.types import FileHash
@@ -59,6 +59,7 @@ def _helper_cleanup_case(
         restored=record,
         claims=None,
         published=cache.Published(cache_dir),
+        view=workspace.DISK,
     )
     if members is not None:
         target["restored_members"] = members
@@ -693,11 +694,11 @@ def _helper_stage_prediction(
     modes: list[cache.CheckoutMode],
 ) -> tuple[str, object, object] | bool | None:
     """What the prediction of that restore says, as ``store.WorkspaceStore.restore_problem``
-    makes it: the same checks, through ``foreseen``, then ``cache.restore_problem`` with the bits
-    those checks foresaw the removal of stale temporaries setting."""
-    stale_writable = set[pathlib.Path]()
+    makes it: the same checks, through ``foreseen``, then ``cache.restore_problem`` with the
+    deletions and bits those checks foresaw the removal of stale temporaries making."""
+    stale_cleanup = workspace.Effects.none()
     problem = cache.restore_preflight_problem(
-        path, record, cache_dir, foreseen, checkout_modes=modes, stale_writable=stale_writable
+        path, record, cache_dir, foreseen, checkout_modes=modes, stale_cleanup=stale_cleanup
     )
     if problem is None:
         problem = cache.restore_problem(
@@ -707,7 +708,7 @@ def _helper_stage_prediction(
             foreseen,
             members=members,
             checkout_modes=modes,
-            stale_writable=stale_writable,
+            stale_cleanup=stale_cleanup,
         )
     return _helper_said(problem)
 

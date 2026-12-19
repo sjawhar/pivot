@@ -32,7 +32,7 @@ import yaml
 from aiobotocore import client as aiobotocore_client
 from botocore import exceptions as botocore_exc
 
-from pivot import api, cli, discovery, exceptions, skip, status, types
+from pivot import api, cli, discovery, exceptions, loaders, skip, status, types
 from pivot.engine import graph as engine_graph
 from pivot.remote import batch, keys, run_cache, storage
 from pivot.storage import cache, listing, lock, state, workspace
@@ -1304,7 +1304,7 @@ def _marked(root: pathlib.Path, all_stages: dict[str, RegistryStageInfo]) -> Non
     """Give p/first the lock a run that imported a module its fingerprint does not cover
     writes: its lock, with a rerun mark in its code manifest."""
     stage_lock = lock.StageLock("p/first", lock.get_stages_dir(root / ".pivot"))
-    locked = stage_lock.read()
+    locked = stage_lock.read(view=workspace.DISK)
     assert locked is not None
     locked["code_manifest"] = {
         **locked["code_manifest"],
@@ -2575,6 +2575,111 @@ def test_a_listed_object_whose_head_fails_leaves_the_rows_other_downloads_forese
     _helper_assert_every_agrees(predicted, ran)
 
 
+def _helper_object_keys(root: pathlib.Path, stage: str) -> frozenset[str]:
+    """The bucket key of the object of each file ``stage``'s outputs hold in the workspace, a
+    directory's listing object left out."""
+    files = list[pathlib.Path]()
+    for _, path in _helper_outputs(root, stage).values():
+        files.extend(sorted(path.iterdir()) if path.is_dir() else [path])
+    return frozenset(
+        keys.hash_to_key(shared._PREFIX, cache.hash_file(file, None)[0]) for file in files
+    )
+
+
+async def _helper_unreachable_for(
+    real: Callable[..., Awaitable[object]],
+    unreached: frozenset[str],
+    client: object,
+    operation: str,
+    params: dict[str, object],
+) -> object:
+    """An S3 API call (``AioBaseClient._make_api_call``, ``real``) where no connection can be
+    made for a HEAD or a GET of the object at a key of ``unreached``, as botocore reports a
+    refused connection; every other call goes to the remote."""
+    if operation in ("HeadObject", "GetObject") and params.get("Key") in unreached:
+        raise botocore_exc.EndpointConnectionError(endpoint_url=restores._REFUSED)
+    return await real(client, operation, params)
+
+
+def _helper_archive_f03(bucket: helpers.S3Bucket, root: pathlib.Path) -> None:
+    """Store p/a's object of f03.txt again in Intelligent-Tiering, whose tier no listing shows,
+    so a prediction's check of p/a's row HEADs it (``batch.bulk_readable``)."""
+    made = root / "data" / "p" / "a" / "f03.txt"
+    bucket.client.put_object(
+        Bucket=bucket.name,
+        Key=keys.hash_to_key(shared._PREFIX, cache.hash_file(made, None)[0]),
+        Body=made.read_bytes(),
+        StorageClass="INTELLIGENT_TIERING",
+    )
+
+
+def _helper_keep_classes(bucket: helpers.S3Bucket, root: pathlib.Path) -> None:
+    """Leave each object in the class its push stored it in."""
+    del bucket, root
+
+
+@pytest.mark.parametrize(
+    ("pipeline", "stages", "arrange"),
+    [
+        pytest.param(
+            _PAIR_PIPELINE, ("p/left", "p/right"), _helper_keep_classes, id="checked-by-head"
+        ),
+        pytest.param(
+            _WIDE_DIRECTORY_AND_FILE_PIPELINE,
+            ("p/a", "p/b"),
+            _helper_archive_f03,
+            id="checked-by-listing",
+        ),
+    ],
+)
+def test_a_row_whose_objects_cannot_be_reached_ends_every_read_of_the_remote(  # noqa: PLR0913 - the fixtures beside the case
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    bucket: helpers.S3Bucket,
+    mocker: MockerFixture,
+    pipeline: str,
+    stages: tuple[str, str],
+    arrange: Callable[[helpers.S3Bucket, pathlib.Path], None],
+) -> None:
+    """Two independent stages pushed their rows; this clone has neither lock, output, object nor
+    local row. The remote answers each row read and listing, but no connection can be made for
+    any request of an object a stage wrote. The first stage's row is read; its objects are
+    checked by a HEAD each (one object), or by a listing (p/a's 60), where the run asks no HEAD
+    and each prediction HEADs the object in Intelligent-Tiering. Either way the run (its HEAD,
+    or its downloads) and every prediction (its HEAD) find the remote unreachable: the row is an
+    `unreachable` miss, the stage runs, and no command reads the second stage's row, which runs
+    too."""
+    url = bucket.remote.url
+    first, second = stages
+    with _clone(runner, tmp_path, url, pipeline) as root:
+        _helper_config(root, url)
+        _invoke(runner, "repro", "--push")
+        unreached = _helper_object_keys(root, first) | _helper_object_keys(root, second)
+        arrange(bucket, root)
+        for stage in stages:
+            shared._stage_lock_path(root, stage).unlink()
+        shutil.rmtree(root / "data" / "p")
+        shutil.rmtree(root / ".pivot" / "cache" / "files")
+        shutil.rmtree(root / ".pivot" / "state.lmdb")
+        real = vars(aiobotocore_client.AioBaseClient)["_make_api_call"]
+        mocker.patch.object(
+            aiobotocore_client.AioBaseClient,
+            "_make_api_call",
+            autospec=True,
+            side_effect=functools.partial(_helper_unreachable_for, real, unreached),
+        )
+        calls = _record(mocker, url)
+        missed = mocker.spy(run_cache, "describe_miss")
+        predicted, ran = _helper_every_outcome(runner, root)
+
+    assert {stage: outcome for stage, (outcome, _) in ran.items()} == dict.fromkeys(stages, "run")
+    _helper_assert_every_agrees(predicted, ran)
+    assert {stage for stage, _ in restores._rows_read(calls)} == {first}
+    assert {(call.args[0], call.args[3].kind) for call in missed.call_args_list} == {
+        (first, "unreachable")
+    }
+
+
 def test_a_downloaded_listing_is_checked_against_the_record_that_reads_it(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
@@ -3236,6 +3341,241 @@ def test_status_of_a_target_counts_the_orphan_a_start_removal_lets_an_expansion_
     assert (outcomes["targeted"]["p/a"], outcomes["untargeted"]["p/a"]) == ("run", "skip"), outcomes
 
 
+# ``_S_PLAIN_BESIDE_PLOTS_READ``'s p/plan and p/s, with p/a reading HELD (plots/p, or p/s@a's plot
+# in it) and p/t reading in.txt: each writes value 1, whatever it reads, p/t as the directory
+# k1.yaml and p/a as A_OUTPUT says (that directory, or the one file), so p/t's row and p/a's name
+# one object, and one listing where both write the directory; p/m is mapped over p/t's directory,
+# and p/a comes before p/t in the order
+_TWIN_READERS_PIPELINE = """\
+import pathlib
+from typing import Annotated
+
+from pivot import Pipeline, directory, loaders, stage
+
+
+@stage
+def plan(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
+
+
+@stage
+def s(files: dict[str, dict[str, int]]) -> dict[str, int]:
+    return {"s": len(files)}
+
+
+@stage
+def a(held: pathlib.Path) -> A_OUTPUT:
+    return A_VALUE
+
+
+@stage
+def t(
+    text: str,
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {"k1.yaml": {"value": 1}}
+
+
+@stage
+def m(entry: dict[str, int]) -> dict[str, int]:
+    return {"m": entry["value"]}
+
+
+with Pipeline("p") as pipeline:
+    s(plan(pipeline.input("plan.yaml", t=dict[str, int])))
+    a(pipeline.input("held", path="HELD", t=pathlib.Path))
+    m(pipeline.map(t(pipeline.input("in.txt", t=str))))
+"""
+# What p/a writes: the directory p/t writes, or one file holding the bytes of its one member
+_A_DIRECTORY = (
+    "Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]",
+    '{"k1.yaml": {"value": 1}}',
+)
+_A_FILE = ("dict[str, int]", '{"value": 1}')
+
+
+@pytest.mark.parametrize(
+    ("held", "writes", "made", "committed"),
+    [
+        pytest.param(
+            "plots/p/s@a.yaml",
+            _A_DIRECTORY,
+            {},
+            ("p/plan", "p/t", "p/m"),
+            id="reads-the-old-instances-output",
+        ),
+        pytest.param(
+            "plots/p",
+            _A_DIRECTORY,
+            {"data/p/a/k1.yaml": "value: 1\n"},
+            ("p/plan", "p/a", "p/t", "p/m"),
+            id="matches-its-lock-once-it-is-removed",
+        ),
+        pytest.param(
+            "plots/p", _A_FILE, {}, ("p/plan", "p/t", "p/m"), id="has-no-row-once-it-is-removed"
+        ),
+    ],
+)
+def test_status_of_targets_reports_the_removal_a_rows_own_downloads_allow_its_report_walk(  # noqa: PLR0913 - the fixtures beside the case
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    bucket: helpers.S3Bucket,
+    held: str,
+    writes: tuple[str, str],
+    made: dict[str, str],
+    committed: tuple[str, ...],
+) -> None:
+    """Clone A ran every stage with p/s@a's plot in plots/p and pushed its rows and objects: p/a's
+    row and p/t's name one object O, and one listing L where p/a writes p/t's directory. In clone
+    B, p/s was mapped into plots/p and p/s@a keeps its lock and plot while p/s is now a plain
+    stage; p/m@k1 and p/m@z keep theirs, committed over a p/t directory holding k1 and z; p/t has
+    no lock, p/a has none or one that records plots/p without p/s@a's plot, and the cache and the
+    local rows are gone. `pivot status p/a p/t --remote-run-cache` walks its targets, whose plan
+    keeps p/s@a: p/a's row read foresees O's download (and L's), so p/t's foresees none of them.
+    Its walk of every stage for its lock-file report (``cli.status``) removes p/s@a first, as the
+    run of every stage does, so p/a reads no row: it cannot run without p/s@a's plot, matches its
+    lock, or finds no row at its new key. There p/t's row read, from the remote's answers the
+    targets' walk took, foresees the downloads into that walk's own model of the cache, so p/t is
+    restored and p/m expands over k1: the report counts p/m@z's files beside p/s@a's, the two
+    instances the untargeted command names orphaned. The run of every stage restores p/t from its
+    row and removes p/m@z."""
+    url = bucket.remote.url
+    output, value = writes
+    pipeline = (
+        _TWIN_READERS_PIPELINE.replace("HELD", held)
+        .replace("A_OUTPUT", output)
+        .replace("A_VALUE", value)
+    )
+    files = {**_IN_FILES, "data/raw/plan.yaml": "a: 1\n", "plots/p/notes.txt": "mine\n"}
+    _pushed_clone(runner, tmp_path, url, pipeline, {**files, "plots/p/s@a.yaml": "s: 1\n"})
+    pushed = _pushed_keys(bucket)
+    with _clone(runner, tmp_path, url, pipeline, files) as root:
+        _helper_config(root, url)
+        orphan_removal._plan_files(root, ("a",))
+        outputs = {
+            **made,
+            "data/p/t/k1.yaml": "value: 1\n",
+            "data/p/t/z.yaml": "value: 1\n",
+            "data/p/m@k1.yaml": "m: 1\n",
+            "data/p/m@z.yaml": "m: 1\n",
+        }
+        for relpath, text in outputs.items():
+            (root / relpath).parent.mkdir(parents=True, exist_ok=True)
+            (root / relpath).write_text(text)
+        for target in committed:
+            _invoke(runner, "commit", target)
+        (root / "pipeline.py").write_text(_S_MAPPED_INTO_PLOTS)
+        (root / "plots" / "p" / "s@a.yaml").write_text("s: 1\n")
+        _invoke(runner, "commit", "p/s")
+        (root / "pipeline.py").write_text(pipeline)
+        for name in map_removal_project.instance_files(root, "p/t"):
+            (root / ".pivot" / "stages" / name).unlink()
+        shutil.rmtree(root / "data" / "p" / "t")
+        shutil.rmtree(root / ".pivot" / "cache" / "files")
+        _helper_drop_local_rows(root)
+        removed = [
+            path
+            for instance in ("p/m@z", "p/s@a")
+            for path in map_removal_project.instance_files(root, instance)
+        ]
+        targeted = _invoke(runner, "status", "p/a", "p/t", "--remote-run-cache", "--json")
+        untargeted = _invoke(runner, "status", "--remote-run-cache", "--json")
+        ran = runner.invoke(cli.cli, ["repro", "--remote-run-cache", "--jsonl", "--keep-going"])
+        completed = helpers.completed_stages(ran.stdout)
+        left = map_removal_project.instance_files(root, "p/m@z")
+
+    shown = {
+        row["name"]: row
+        for row in json.loads(targeted.stdout)["stages"]
+        if row["name"] in ("p/a", "p/t")
+    }
+    assert shown == {stage: _hit(stage, pushed[stage]) for stage in ("p/a", "p/t")}
+    assert {"targeted": _helper_reports(targeted), "untargeted": _helper_reports(untargeted)} == {
+        "targeted": ([], [map_removal_project.removed_stage_report(len(removed))]),
+        "untargeted": (["p/m@z", "p/s@a"], []),
+    }
+    assert (completed["p/t"]["outcome"], left) == ("run_cache", []), ran.output
+
+
+# p/w writes in.txt upper-cased; p/t reads by hash the object pin.txt names and writes it under each
+# name names.txt lists, as a directory; p/m is mapped over p/t's directory. p/w comes before p/t in
+# the order, and neither reads the other's output
+_READ_BESIDE_PIPELINE = """\
+from typing import Annotated
+
+import pivot
+from pivot import Pipeline, directory, stage
+
+
+@stage
+def w(text: str) -> str:
+    return text.upper()
+
+
+@stage
+def t(pin: str, names: str) -> Annotated[dict[str, str], directory]:
+    held = pivot.read_by_hash(pin.strip()).read_text()
+    return {f"{name}.txt": held for name in names.split()}
+
+
+@stage
+def m(entry: str) -> str:
+    return entry
+
+
+with Pipeline("p") as pipeline:
+    w(pipeline.input("in.txt", t=str))
+    m(pipeline.map(t(pipeline.input("pin.txt", t=str), pipeline.input("names.txt", t=str))))
+"""
+
+
+def test_status_of_a_target_decides_it_again_after_an_earlier_unordered_stages_row_download(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, bucket: helpers.S3Bucket
+) -> None:
+    """p/t's lock matches and records that its run read p/w's object O by hash; p/m, mapped over
+    p/t's directory, keeps p/m@z from a run over names k and z, and p/t's last run, alone, was over
+    k. The remote holds p/w's row and no row of p/t; p/w has no lock, and the cache and the local
+    rows are gone. The run of every stage reads p/w's row first, whose download brings O back, so
+    p/t skips, p/m expands over k and p/m@z is removed. The walk of p/t's closure never reaches
+    p/w, so `pivot status p/t` shows p/t run; its walk of every stage for its lock-file report
+    (``cli.status``) decides p/t again after p/w's row read, so there p/t skips, p/m expands, and
+    the report counts p/m@z's files, the one instance the untargeted command names orphaned."""
+    url = bucket.remote.url
+    files = {**_IN_FILES, "data/raw/pin.txt": "", "data/raw/names.txt": "k z\n"}
+    with _clone(runner, tmp_path, url, _READ_BESIDE_PIPELINE, files) as root:
+        _helper_config(root, url)
+        _invoke(runner, "repro", "p/w")
+        (read,) = shared._output_hashes(root, "p/w")
+        (root / "data" / "raw" / "pin.txt").write_text(read + "\n")
+        _invoke(runner, "repro")
+        (root / "data" / "raw" / "names.txt").write_text("k\n")
+        _invoke(runner, "repro", "p/t")
+        _invoke(runner, "push", "--remote-run-cache")
+        for key in shared._bucket_keys(bucket, f"{shared._PREFIX}ac/p/t/"):
+            bucket.client.delete_object(Bucket=bucket.name, Key=key)
+        shared._stage_lock_path(root, "p/w").unlink()
+        (root / "data" / "p" / "w.txt").unlink()
+        shutil.rmtree(root / ".pivot" / "cache" / "files")
+        _helper_drop_local_rows(root)
+        removed = map_removal_project.instance_files(root, "p/m@z")
+        targeted = _invoke(runner, "status", "p/t", "--remote-run-cache", "--json")
+        untargeted = _invoke(runner, "status", "--remote-run-cache", "--json")
+        ran = runner.invoke(cli.cli, ["repro", "--remote-run-cache", "--jsonl"])
+        completed = helpers.completed_stages(ran.stdout)
+        left = map_removal_project.instance_files(root, "p/m@z")
+
+    assert removed != []
+    shown = {row["name"]: row["outcome"] for row in json.loads(targeted.stdout)["stages"]}
+    assert shown["p/t"] == "run", shown
+    assert {"targeted": _helper_reports(targeted), "untargeted": _helper_reports(untargeted)} == {
+        "targeted": ([], [map_removal_project.removed_stage_report(len(removed))]),
+        "untargeted": (["p/m@z"], []),
+    }
+    outcomes = {stage: completed[stage]["outcome"] for stage in ("p/w", "p/t")}
+    assert (outcomes, left) == ({"p/w": "run_cache", "p/t": "skip"}, []), ran.output
+
+
 def _helper_row_kept(bucket: helpers.S3Bucket, stage: str, run_key: str) -> None:
     """Leave the remote's row of ``stage`` as clone A pushed it, at ``run_key``: a hit."""
 
@@ -3275,8 +3615,9 @@ def test_status_of_a_target_reads_each_row_its_targets_walk_read_once(  # noqa: 
     the remote's row of p/left is a hit, gone, or names an object the remote lost. `pivot status
     p/left --remote-run-cache` reads p/left's row in the walk of its target, then walks every
     stage again for its orphan and lock-file reports (``cli.status``), deciding p/left again:
-    that walk takes p/left's row as the first walk read it (``status.RemoteReads.rows``) and
-    reads only p/right's, which the first walk never reached. A miss is named once."""
+    that walk reads p/left's row through the first walk's record of the remote's answers
+    (``status.RemoteReads.answers``), asking the remote nothing, and asks it only for p/right's,
+    which the first walk never reached. A miss is named once."""
     url = bucket.remote.url
     _pushed_clone(runner, tmp_path, url, _PAIR_PIPELINE)
     pushed = _pushed_keys(bucket)
@@ -3321,10 +3662,11 @@ def test_a_later_walk_takes_a_row_answer_through_its_own_model_of_the_cache(
     """Clone A pushed p/early's and p/late's rows, which name one object O; clone B has no lock,
     local row or cache. `pivot status p/late --remote-run-cache` walks p/late, whose row's read
     foresees O's download, then every stage again through that walk's reads (``cli.status``):
-    there p/early's row read foresees O's download first, and p/late takes its row's answer
-    without reading it again (``status.RemoteReads.rows``). The run's read of p/late's row then
-    finds O in the cache, so that walk foresees no download of O by p/late and records no remote
-    index entry of it for p/late: O is downloaded, and indexed, once."""
+    there p/early's row read foresees O's download first, and p/late's row read takes the
+    remote's answers without asking it again (``status.RemoteReads.answers``), checked against
+    that walk's own model of the cache: the run's read of p/late's row there finds O in the cache,
+    so that walk foresees no download of O by p/late and records no remote index entry of it for
+    p/late: O is downloaded, and indexed, once."""
     url = bucket.remote.url
     _pushed_clone(runner, tmp_path, url, _SAME_BYTES_PAIR_PIPELINE)
     with _clone(runner, tmp_path, url, _SAME_BYTES_PAIR_PIPELINE) as root:
@@ -3356,6 +3698,114 @@ def test_a_later_walk_takes_a_row_answer_through_its_own_model_of_the_cache(
         "p/early": "run_cache",
         "p/late": "run_cache",
     }
+
+
+# p/one writes one file, the object _ONE_OBJECT; its row is at _ONE_KEY
+_ONE_OBJECT = "4" * 16
+_ONE_KEY = "5" * 64
+_ONE_ROW = json.dumps(
+    {"run_id": "r", "output_hashes": [{"path": "p/one", "hash": _ONE_OBJECT, "isexec": False}]}
+).encode()
+
+
+def _helper_one_stage() -> skip.DecisionStage:
+    """p/one, whose one output is a file."""
+    return skip.DecisionStage(
+        name="p/one",
+        fingerprint={},
+        params_instance=None,
+        overrides=None,
+        deps={},
+        outs=[
+            types.ArtifactRef(
+                identity=types.ArtifactIdentity("p/one", None),
+                format=loaders.Text(),
+                python_type=str,
+                tag=types.ArtifactTag.DATA,
+            )
+        ],
+        incremental=False,
+        unsafe_fingerprint=False,
+        instance_of=None,
+    )
+
+
+def _helper_readable(held: bool, hashes: list[str], concurrency: int) -> dict[str, batch.Held]:
+    """A backend's ``bulk_readable`` whose answer for each object of ``hashes`` is ``held``."""
+    del concurrency
+    return dict.fromkeys(hashes, held)
+
+
+def _helper_one_read(
+    remote_reads: status.RemoteReads, cache_dir: pathlib.Path, held: list[str]
+) -> tuple[str, list[str]]:
+    """What a walk whose model of the cache at ``cache_dir`` holds ``held`` finds reading p/one's
+    row through ``remote_reads`` (``status._WalkRows``, foreseeing the run's downloads): ``hit``
+    or the miss's kind, and each object the run's read of the row downloads."""
+    published = cache.Published(cache_dir)
+    published.add_row(held, {})
+    rows = status._WalkRows(
+        remote_reads,
+        cache_dir,
+        jobs=1,
+        listings={},
+        effects={},
+        published=published,
+        foresee=workspace.Foreseen.empty(),
+    )
+    found, landed = rows.row(_helper_one_stage(), _ONE_KEY)
+    assert found is not None
+    return ("hit" if isinstance(found, run_cache.RowHit) else found.kind), landed
+
+
+@pytest.mark.parametrize(
+    ("remote_holds", "first_held", "second_held", "expected"),
+    [
+        pytest.param(
+            True,
+            [_ONE_OBJECT],
+            list[str](),
+            [("hit", list[str]()), ("hit", [_ONE_OBJECT])],
+            id="later-model-lacks-what-the-first-held",
+        ),
+        pytest.param(
+            False,
+            list[str](),
+            [_ONE_OBJECT],
+            [("object_missing", list[str]()), ("hit", list[str]())],
+            id="later-model-holds-what-the-remote-lacks",
+        ),
+    ],
+)
+def test_each_walk_checks_a_row_against_its_own_model_through_the_commands_answers(  # noqa: PLR0913 - the fixtures beside the case
+    mocker: MockerFixture,
+    tmp_path: pathlib.Path,
+    remote_holds: bool,
+    first_held: list[str],
+    second_held: list[str],
+    expected: list[tuple[str, list[str]]],
+) -> None:
+    """Two walks of one command read p/one's row, which names one object O, through one record
+    of the remote's answers (``status.RemoteReads``), as `pivot status`'s walks do, each with its
+    own model of the cache. Each checks the row against its own model: a walk whose model lacks
+    the O the other's held foresees O's download, and one whose model holds an O the remote lacks
+    finds the row a hit where the other found O missing. The remote is asked for the row once
+    and about O once."""
+    remote = mocker.Mock(spec=storage.S3Remote)
+    remote.get_run_cache_body = mocker.AsyncMock(return_value=_ONE_ROW)
+    remote.bulk_readable = mocker.AsyncMock(
+        side_effect=functools.partial(_helper_readable, remote_holds)
+    )
+    mocker.patch("pivot.remote.protocol.open_remote", return_value=remote)
+    remote_reads = status.RemoteReads.of(run_cache.RemoteRef("origin", "s3://bucket/cache"), 1)
+    cache_dir = tmp_path / "files"
+    cache_dir.mkdir()
+
+    found = [_helper_one_read(remote_reads, cache_dir, held) for held in (first_held, second_held)]
+
+    assert found == expected
+    remote.get_run_cache_body.assert_awaited_once()
+    remote.bulk_readable.assert_awaited_once()
 
 
 def _helper_orphaned_cut(runner: click.testing.CliRunner, root: pathlib.Path) -> None:
@@ -4054,7 +4504,7 @@ def test_a_later_walk_takes_on_the_earlier_walks_size_read_and_its_unreachable_f
         _, unreached = status.walk_decisions(
             pipeline, ["p/also"], resolved, _ref(url), single_stage=False, force=False
         )
-        looked_up = mocker.spy(run_cache, "lookup_row")
+        bodies = mocker.spy(storage.S3Remote, "get_run_cache_body")
         status.walk_decisions(
             pipeline,
             None,
@@ -4064,7 +4514,7 @@ def test_a_later_walk_takes_on_the_earlier_walks_size_read_and_its_unreachable_f
             force=False,
             remote_reads=unreached.remote_reads,
         )
-        read_after = [call.args[1] for call in looked_up.call_args_list]
+        read_after = [call.args[1] for call in bodies.call_args_list]
         completed = helpers.completed_stages(
             _invoke(runner, "repro", "--remote-run-cache", "--jsonl").stdout
         )

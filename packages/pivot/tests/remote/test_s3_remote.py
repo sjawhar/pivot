@@ -1053,6 +1053,81 @@ async def test_object_sizes_that_cannot_connect_is_unreachable(
     assert "Cannot reach S3" in result["error"], result
 
 
+async def _helper_exists(remote: remote_mod.S3Remote, hashes: list[str]) -> object:
+    """``exists`` of the first of ``hashes``."""
+    return await remote.exists(hashes[0])
+
+
+async def _helper_bulk_exists(remote: remote_mod.S3Remote, hashes: list[str]) -> object:
+    return await remote.bulk_exists(hashes)
+
+
+async def _helper_bulk_readable(remote: remote_mod.S3Remote, hashes: list[str]) -> object:
+    return await remote.bulk_readable(hashes)
+
+
+@pytest.mark.parametrize(
+    ("ask", "asked", "message"),
+    [
+        pytest.param(_helper_exists, 1, "Cannot reach S3: {cause}", id="exists"),
+        pytest.param(
+            _helper_bulk_exists,
+            1,
+            "S3 bulk_exists failed: Cannot reach S3: {cause}",
+            id="bulk-exists-by-head",
+        ),
+        pytest.param(
+            _helper_bulk_readable,
+            1,
+            "S3 bulk_exists failed: Cannot reach S3: {cause}",
+            id="bulk-readable-by-head",
+        ),
+        pytest.param(
+            _helper_bulk_readable,
+            batch.BULK_EXISTS_LIST_THRESHOLD,
+            "S3 bulk_exists failed: Cannot reach S3: {cause}",
+            id="bulk-readable-by-listing",
+        ),
+    ],
+)
+async def test_every_head_that_cannot_connect_is_unreachable(
+    mocker: MockerFixture,
+    ask: Callable[[remote_mod.S3Remote, list[str]], Awaitable[object]],
+    asked: int,
+    message: str,
+) -> None:
+    """Every HEAD that cannot connect to S3 raises RemoteUnreachableError, as a size read's
+    result and a download say no connection could be made: ``exists``'s, ``bulk_exists``' HEAD
+    of an object it asks for, and ``bulk_readable``'s, of an object it asks for and of a listed
+    one whose tier no listing shows (Intelligent-Tiering), a HEAD only a prediction sends. So a
+    caller that stops asking a remote no connection can be made to stops at a HEAD too."""
+    r = remote_mod.S3Remote("s3://bucket/prefix")
+    hashes = [f"a{i:015x}" for i in range(asked)]
+    error = botocore_exc.EndpointConnectionError(endpoint_url="http://127.0.0.1:9/b/files")
+    client = mocker.AsyncMock()
+    client.head_object = mocker.AsyncMock(side_effect=error)
+    paginator = mocker.MagicMock()
+    paginator.paginate = mocker.MagicMock(
+        side_effect=functools.partial(
+            _helper_listing,
+            [{"Key": keys.hash_to_key(r.prefix, hashes[0]), "StorageClass": "INTELLIGENT_TIERING"}]
+            + [
+                {"Key": keys.hash_to_key(r.prefix, h), "StorageClass": "STANDARD"}
+                for h in hashes[1:]
+            ],
+        )
+    )
+    client.get_paginator = mocker.Mock(return_value=paginator)
+    _helper_patch_s3_client(mocker, r, client)
+
+    with pytest.raises(exceptions.RemoteUnreachableError) as raised:
+        await ask(r, hashes)
+
+    assert str(raised.value) == message.format(cause=error)
+    head_keys = [call.kwargs["Key"] for call in client.head_object.await_args_list]
+    assert head_keys == [keys.hash_to_key(r.prefix, hashes[0])]
+
+
 async def _helper_head_refusing(refused: str, **request: str) -> dict[str, int]:
     """S3's answer to a HEAD (``head_object``) of a twelve-byte object: a refusal (403) for the
     key ``refused``."""

@@ -153,3 +153,71 @@ def test_a_prediction_checks_an_output_as_the_removals_before_it_leave_it(
     assert before is not None, "the check refuses what the removal deletes"
     assert foreseen is None, foreseen
     assert ran is None, ran
+
+
+def test_a_pvt_link_to_a_removed_directory_is_a_sidecar_the_replacement_counts(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The user's ``data/S/x.pvt`` links to ``data/N/sub@x``, a directory the run removes before
+    it replaces output ``data/S``. On the disk the link names a directory, which the ownership
+    walk passes over; once the run removed it, the link dangles, the walk lists it as a file, and
+    the replacement counts it as a sidecar it cannot read. The prediction, whose view records the
+    removal, counts it so too."""
+    output = tmp_path / "data" / "S"
+    output.mkdir(parents=True)
+    (output / "a.csv").write_text("a\n")
+    gone = tmp_path / "data" / "N" / "sub@x"
+    gone.mkdir(parents=True)
+    (output / "x.pvt").symlink_to("../N/sub@x")
+    view = workspace.Foreseen.empty()
+    view.remove([gone])
+
+    before = _helper_overlap_paths(tmp_path, output, workspace.DISK)
+    foreseen = _helper_overlap_paths(tmp_path, output, view)
+    gone.rmdir()
+    ran = _helper_overlap_paths(tmp_path, output, workspace.DISK)
+
+    assert before == []
+    assert foreseen == ran == [ownership.normalized(output) / "x.pvt"]
+
+
+def _helper_overlap_paths(
+    root: pathlib.Path, output: pathlib.Path, view: state_dir_mod.View
+) -> list[pathlib.Path]:
+    """Each path that blocks replacing stage p/s's ``output``, read through ``view``."""
+    overlaps = ownership.find_output_overlaps(
+        root,
+        [ownership.stage_output(output, "p/s")],
+        lambda _path: {},
+        published=cache.Published(root / ".pivot" / "cache" / "files"),
+        view=view,
+    )
+    return [ownership.overlap_path(overlap) for overlap in overlaps]
+
+
+def test_a_missing_tracked_path_through_a_removed_link_overlaps_no_output(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A missing tracked path ``data/T@x/sub/f.csv`` reaches output ``out/sub`` through the link
+    ``data/T@x``, which the run removes before it checks a mapped stage's planned instances. On
+    the disk the path resolves inside the output and refuses the instance; once the run removed
+    the link, it resolves nowhere and overlaps no output. The prediction, whose view records the
+    removal, refuses nothing either."""
+    (tmp_path / "out" / "sub").mkdir(parents=True)
+    link = tmp_path / "data" / "T@x"
+    link.parent.mkdir()
+    link.symlink_to(tmp_path / "out", target_is_directory=True)
+    missing = ownership.MissingTracked(
+        paths=[str(link / "sub" / "f.csv")], failed=frozenset(), checkout_attempted=False
+    )
+    outputs = {ownership.normalized(tmp_path / "out" / "sub"): "p/s"}
+    view = workspace.Foreseen.empty()
+    view.remove([link])
+
+    before = ownership.tracked_output_refusal(missing, outputs, tmp_path, view=workspace.DISK)
+    foreseen = ownership.tracked_output_refusal(missing, outputs, tmp_path, view=view)
+    link.unlink()
+    ran = ownership.tracked_output_refusal(missing, outputs, tmp_path, view=workspace.DISK)
+
+    assert isinstance(before, exceptions.TrackedFileMissingError)
+    assert (foreseen, ran) == (None, None)

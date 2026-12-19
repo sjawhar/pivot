@@ -27,7 +27,7 @@ import unicodedata
 from typing import TYPE_CHECKING
 
 from pivot import ignore
-from pivot.storage import cache
+from pivot.storage import cache, workspace
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -220,7 +220,7 @@ def test_an_input_hash_keeps_exactly_the_files_git_keeps(tmp_path: pathlib.Path)
         case = repo / name
         rules = ignore.IgnoreFilter(case)
         git_kept = kept_by_git[name]
-        whole = cache.hash_directory(case / _INPUT)
+        whole = cache.hash_directory(case / _INPUT, view=workspace.DISK)
         files = {entry["relpath"] for entry in whole["listing"]["files"]}
         member_filter = rules.member_filter(_INPUT)
         if member_filter is None:
@@ -229,7 +229,7 @@ def test_an_input_hash_keeps_exactly_the_files_git_keeps(tmp_path: pathlib.Path)
                 disagreements.append(f"{name} {data!r}: hashed whole, git keeps {git_kept}")
             continue
         filtered += 1
-        walked = cache.hash_directory(case / _INPUT, ignored=member_filter)
+        walked = cache.hash_directory(case / _INPUT, ignored=member_filter, view=workspace.DISK)
         kept = {entry["relpath"] for entry in walked["listing"]["files"]}
         if kept != git_kept:
             disagreements.append(

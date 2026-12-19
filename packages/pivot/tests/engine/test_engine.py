@@ -67,7 +67,7 @@ from pivot.engine.types import (
 from pivot.engine.worker_pool import WorkerPool
 from pivot.executor import admission, settle, worker
 from pivot.executor import core as executor_core
-from pivot.storage import artifact_lock, cache, listing, lock, stage_files
+from pivot.storage import artifact_lock, cache, listing, lock, stage_files, workspace
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import LockData, OnError, StageStatus
@@ -2801,12 +2801,15 @@ def _helper_current_lock(tmp_path: pathlib.Path, pipeline: Pipeline, stage_name:
                     stage_info["params"], stage_name, parameters.ParamsOverrides()
                 ),
                 dep_hashes={
-                    dep.identity: store.hash_artifact(dep, state_db)
+                    dep.identity: store.hash_artifact(dep, state_db, view=workspace.DISK)
                     for dep in stage_info["deps"].values()
                 },
                 output_hashes={
                     out.identity: stage_files.hash_output(
-                        output_path, state_db, published=cache.Published(store.cache_dir)
+                        output_path,
+                        state_db,
+                        published=cache.Published(store.cache_dir),
+                        view=workspace.DISK,
                     )[0]
                 },
             )
@@ -4270,7 +4273,7 @@ async def test_a_consumer_takes_the_output_hashes_its_producers_run_returned(
     for name in (_HELPER_FIRST, _HELPER_OTHER, _HELPER_SECOND, _HELPER_THIRD):
         _helper_current_lock(tmp_path, pipeline, name)
     first_lock = lock.StageLock(_HELPER_FIRST, lock.get_stages_dir(tmp_path / ".pivot"))
-    written = first_lock.read()
+    written = first_lock.read(view=workspace.DISK)
     assert written is not None
     first_lock.path.unlink()
     output = _helper_output_path(tmp_path, pipeline, _HELPER_FIRST)

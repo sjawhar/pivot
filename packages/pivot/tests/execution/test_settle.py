@@ -12,7 +12,6 @@ import contextlib
 import errno
 import functools
 import os
-import pathlib
 import threading
 from typing import TYPE_CHECKING, Any, NamedTuple, final, override
 
@@ -35,6 +34,7 @@ from tests import helpers
 
 if TYPE_CHECKING:
     import multiprocessing as mp
+    import pathlib
     from collections.abc import Callable, Iterator
 
     from pytest_mock import MockerFixture
@@ -264,7 +264,9 @@ class _Seen(NamedTuple):
 
 def _helper_seen(root: pathlib.Path) -> _Seen:
     output = helpers.worker_output_path(root)
-    locked = lock.StageLock(helpers.WORKER_STAGE, lock.get_stages_dir(root / ".pivot")).read()
+    locked = lock.StageLock(helpers.WORKER_STAGE, lock.get_stages_dir(root / ".pivot")).read(
+        view=workspace.DISK
+    )
     assert locked is not None, root
     return _Seen(output.read_text() if output.exists() else None, locked["dep_hashes"])
 
@@ -818,13 +820,13 @@ def _helper_foreseen_restore(
     foresees it through ``foreseen``: the checks before the call
     (``cache.restore_preflight_problem``), then the call itself (``cache.restore_problem``)."""
     modes = [cache.CheckoutMode.COPY]
-    stale_writable = set[pathlib.Path]()
+    stale_cleanup = workspace.Effects.none()
     problem = cache.restore_preflight_problem(
-        path, record, cache_dir, foreseen, checkout_modes=modes, stale_writable=stale_writable
+        path, record, cache_dir, foreseen, checkout_modes=modes, stale_cleanup=stale_cleanup
     )
     if problem is None:
         problem = cache.restore_problem(
-            path, record, cache_dir, foreseen, checkout_modes=modes, stale_writable=stale_writable
+            path, record, cache_dir, foreseen, checkout_modes=modes, stale_cleanup=stale_cleanup
         )
     if problem is not None:
         raise problem

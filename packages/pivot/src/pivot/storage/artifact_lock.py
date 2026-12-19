@@ -7,7 +7,6 @@ import errno
 import fcntl
 import hashlib
 import os
-import pathlib
 import stat
 import time
 from collections.abc import Callable
@@ -19,6 +18,7 @@ from pivot import state_dir as state_dir_mod
 from pivot.storage import workspace
 
 if TYPE_CHECKING:
+    import pathlib
     import threading
 
 
@@ -107,37 +107,57 @@ def acquire_problem(
 def open_problem(path: pathlib.Path, view: state_dir_mod.View) -> OSError | None:
     """The error an open of the lock file ``path`` to read and write, made where none is (mode
     0o644, ``LocalFlockLockService.acquire_many``, ``cache.restore_lock``, the state database's
-    write lock), meets, as reads through ``view`` tell, in the kernel's order: the walk to it,
-    then a directory or a socket there, then a read-only filesystem, then this user's access. A
-    new file needs its directory's (``state_dir.creation_errno``); a symlink to nothing makes its
-    target, so it needs the target's directory, and where that directory is missing the open
-    finds nothing (``ENOENT``)."""
+    write lock), meets, as reads through ``view`` tell, in the kernel's order: the walk to it;
+    the entry at ``path`` (``lstat``), followed where it is a symlink; then a directory or a
+    socket there; then, for a regular file alone, a read-only filesystem (the kernel refuses a
+    write open on one only for a regular file, a directory or a link, so a FIFO or a device
+    there opens); then this user's access. A new file needs its directory's
+    (``state_dir.creation_errno``). A symlink that reaches no entry makes one where its
+    resolution through ``view`` ends (``View.resolve``), so it needs that directory, and the
+    create's own walk can fail first (``View.resolve_problem``: a missing directory or link on
+    the way, one the run's writes before remove included, or a name written as a directory);
+    ``stat`` differs from that walk at the last name (``ENOTDIR`` for a body ``f/`` naming a
+    file, ``ELOOP`` for a link whose body names itself as a directory), so those go to it too."""
     try:
-        mode = view.stat(path).st_mode
+        mode = view.lstat(path).st_mode
     except FileNotFoundError:
-        directory = path.parent
-        if view.lexists(path):
-            directory = pathlib.Path(os.path.realpath(path)).parent
-            if not state_dir_mod.is_dir(view, directory):
-                return state_dir_mod.os_error(errno.ENOENT, path)
-        number = state_dir_mod.creation_errno(directory, view)
-        return None if number is None else state_dir_mod.os_error(number, path)
+        return _creation_problem(path, path.parent, view)
     except OSError as error:
         return error
+    if stat.S_ISLNK(mode):
+        try:
+            mode = view.stat(path).st_mode
+        except OSError as error:
+            if error.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                return error
+            problem = view.resolve_problem(path)
+            if problem is not None:
+                return problem
+            return _creation_problem(path, view.resolve(path).parent, view)
     if stat.S_ISDIR(mode):
         return state_dir_mod.os_error(errno.EISDIR, path)
     if stat.S_ISSOCK(mode):
         return state_dir_mod.os_error(errno.ENXIO, path)
-    try:
-        read_only = state_dir_mod.on_read_only(path)
-    except OSError:
-        # A filesystem that gives no statfs: no read tells a read-only mount there
-        read_only = False
-    if read_only:
-        return state_dir_mod.os_error(errno.EROFS, path)
+    if stat.S_ISREG(mode):
+        try:
+            read_only = state_dir_mod.on_read_only(path)
+        except OSError:
+            # A filesystem that gives no statfs: no read tells a read-only mount there
+            read_only = False
+        if read_only:
+            return state_dir_mod.os_error(errno.EROFS, path)
     if view.access(path, os.R_OK | os.W_OK):
         return None
     return state_dir_mod.os_error(errno.EACCES, path)
+
+
+def _creation_problem(
+    path: pathlib.Path, directory: pathlib.Path, view: state_dir_mod.View
+) -> OSError | None:
+    """The error the open of ``path`` meets making its file in ``directory``
+    (``state_dir.creation_errno``), named by ``path``, or None."""
+    number = state_dir_mod.creation_errno(directory, view)
+    return None if number is None else state_dir_mod.os_error(number, path)
 
 
 # ---------------------------------------------------------------------------

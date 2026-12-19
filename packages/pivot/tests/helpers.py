@@ -1,8 +1,9 @@
 """Test helpers shared by test modules: pipelines built with the compositional API or written as
 pipeline.py text, tracked files with no data or removed once tracked, a cache's whole-directory
-trees, a directory or a cache register as a read-only mount, a directory another user owns, a
-committed producer and consumer whose producer's restore then fails, the explanations' text, its
-summary, its Status labels' outcomes and `pivot status`'s Pipeline Status section read by field,
+trees, a directory or a cache register as a read-only mount, a directory another user owns, an
+``os.access`` that answers at one path as a setuid program's, a committed producer and consumer
+whose producer's restore then fails, the explanations' text, its summary, its Status labels'
+outcomes and `pivot status`'s Pipeline Status section read by field,
 a moto bucket that is a project's remote, git projects that the installed `pivot` runs in, the
 output of `pivot repro --jsonl` and its restore warnings, the dry run and the run of `pivot repro
 --all --keep-going`, the CLI's logging set up in this process and put back, sockets, a call that
@@ -72,6 +73,7 @@ from pivot import names as stage_names
 from pivot.executor import settle, worker
 from pivot.storage import cache, listing, lock, naming, state, store, track
 from pivot.storage import mounts as mounts_module
+from pivot.storage import workspace as workspace_mod
 from tests import shell_isolation
 
 if TYPE_CHECKING:
@@ -334,6 +336,42 @@ def stat_names_another_owner(monkeypatch: pytest.MonkeyPatch, *paths: pathlib.Pa
             )
 
 
+def _access_of_a_setuid_process(
+    access: Callable[..., bool],
+    marker: pathlib.Path,
+    rights: int,
+    effective_may: bool,
+    path: str | os.PathLike[str],
+    mode: int,
+    *,
+    dir_fd: int | None = None,
+    effective_ids: bool = False,
+    follow_symlinks: bool = True,
+) -> bool:
+    """``access``'s ``os.access``, but an ask of ``marker`` for one of ``rights``: granted to the
+    effective user alone where ``effective_may`` holds, else to the real user alone."""
+    if os.path.realpath(path) == os.path.realpath(marker) and mode & rights:
+        return effective_may == effective_ids
+    return access(
+        path, mode, dir_fd=dir_fd, effective_ids=effective_ids, follow_symlinks=follow_symlinks
+    )
+
+
+def access_as_a_setuid_process(
+    monkeypatch: pytest.MonkeyPatch, marker: pathlib.Path, rights: int, *, effective_may: bool
+) -> None:
+    """Make ``os.access``, in this process, answer as in a setuid program whose real and
+    effective users differ at ``marker``: an ask there for one of ``rights`` (``os.R_OK``,
+    ``os.W_OK``, ``os.X_OK``) is granted to the effective user, the one its opens and writes
+    take, alone where ``effective_may`` holds, and to the real user alone where it does not;
+    every other answer is the disk's. Only root can give a test process two such users."""
+    monkeypatch.setattr(
+        os,
+        "access",
+        functools.partial(_access_of_a_setuid_process, os.access, marker, rights, effective_may),
+    )
+
+
 def register_on_a_read_only_mount(
     monkeypatch: pytest.MonkeyPatch, cache_root: pathlib.Path
 ) -> None:
@@ -400,7 +438,7 @@ def locked_object(root: pathlib.Path) -> pathlib.Path:
     """The cache object of p/make's locked output in ``edited_producer``'s project at ``root``."""
     cache_dir = root / ".pivot" / "cache" / "files"
     lock_data = lock.StageLock("p/make", lock.get_stages_dir(root / ".pivot")).read(
-        cache_dir=cache_dir
+        cache_dir=cache_dir, view=workspace_mod.DISK
     )
     assert lock_data is not None, "p/make is committed"
     (locked,) = lock_data["output_hashes"].values()
@@ -471,6 +509,7 @@ EXPLAINED_OUTCOMES = {
     "WILL FAIL": "cannot_run",
     "WAITS": "waits",
     "NOT YET EXPANDED": "waits",
+    "WILL BE BLOCKED": "waits",
 }
 
 # The word of each outcome on a stage's line of a dry run's text (``_run_common.output_dry_run``),
@@ -2111,7 +2150,7 @@ def wait_for_child(pid: int, timeout: float, hung: str) -> int:
 
 SEEDS_VARIABLE = "PIVOT_DIFFERENTIAL_SEEDS"
 """Names a range of each full grid of the agreement and guard tests (``seeded_cases``), which a
-long run takes in place of the fixed cases the normal test job runs."""
+long run takes beside the fixed cases the normal test job runs."""
 
 
 def seeded_range() -> tuple[int, int] | None:
@@ -2125,15 +2164,16 @@ def seeded_range() -> tuple[int, int] | None:
 
 
 def seeded_cases[Case](full: Sequence[Case], fixed: Sequence[Case]) -> list[Case]:
-    """``fixed``, or the cases of ``full`` in the range ``PIVOT_DIFFERENTIAL_SEEDS`` names
-    (``seeded_range``), cut to ``full``. A test module that imports another takes that module's
-    cases too, under a range made for its own grid, so a range past ``full`` is refused by the
+    """``fixed``, then each case of ``full`` in the range ``PIVOT_DIFFERENTIAL_SEEDS`` names
+    (``seeded_range``), cut to ``full``, that ``fixed`` does not hold: a range of any width
+    leaves every fixed case in. A test module that imports another takes that module's cases
+    too, under a range made for its own grid, so a range past ``full`` is refused by the
     coverage test of the module being run (``seeded_range_outside``), not here."""
     named = seeded_range()
     if named is None:
         return list(fixed)
     begin, end = named
-    return list(full[max(begin, 0) : max(end, 0)])
+    return [*fixed, *(case for case in full[max(begin, 0) : max(end, 0)] if case not in fixed)]
 
 
 def seeded_range_outside(full: Sequence[object]) -> str | None:

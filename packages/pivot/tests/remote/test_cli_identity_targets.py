@@ -10,7 +10,7 @@ from pivot import cli, compose, config, executor
 from pivot.cli import helpers as cli_helpers
 from pivot.remote import storage as remote_storage
 from pivot.remote import sync
-from pivot.storage import cache, lock
+from pivot.storage import cache, lock, workspace
 from pivot.types import ArtifactIdentity
 
 if TYPE_CHECKING:
@@ -44,7 +44,9 @@ def test_push_fetch_pull_resolve_bare_and_qualified_stage_keys(
     stage_name = "test/_remote_train"
     ref = mock_discovery.get_stage(stage_name)["outs"][0]
     output_path = cli_helpers.require_workspace_store().resolve_display_path(ref)
-    stage_lock = lock.StageLock(stage_name, lock.get_stages_dir(config.get_state_dir())).read()
+    stage_lock = lock.StageLock(stage_name, lock.get_stages_dir(config.get_state_dir())).read(
+        view=workspace.DISK
+    )
     assert stage_lock is not None
     output_hash = stage_lock["output_hashes"][ArtifactIdentity(stage_name, "model")]["hash"]
     cache_path = cache.get_cache_path(config.get_cache_dir() / "files", output_hash)

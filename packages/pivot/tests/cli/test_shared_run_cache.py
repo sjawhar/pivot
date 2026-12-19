@@ -53,7 +53,7 @@ from gcloud.aio import storage as gcloud_storage
 
 from pivot import run_history, skip, types
 from pivot.remote import keys
-from pivot.storage import cache, listing, lock, state
+from pivot.storage import cache, listing, lock, state, workspace
 from tests import deep_input_support, helpers
 from tests.cli import keep_going_agreement, map_removal_project
 
@@ -248,7 +248,7 @@ def _outcomes(stdout: str) -> dict[str, tuple[object, object]]:
 
 
 def _lock_data(clone: pathlib.Path, stage: str) -> types.LockData:
-    locked = lock.StageLock(stage, lock.get_stages_dir(clone / ".pivot")).read()
+    locked = lock.StageLock(stage, lock.get_stages_dir(clone / ".pivot")).read(view=workspace.DISK)
     assert locked is not None, f"{stage} has no lock in {clone}"
     return locked
 
@@ -729,12 +729,12 @@ def test_row_restore_after_state_dir_move_expands_and_pushes_current_members(
             "a.yaml",
             "c.yaml",
         ]
-        producer = lock.StageLock("p/plan", stages_dir).read()
+        producer = lock.StageLock("p/plan", stages_dir).read(view=workspace.DISK)
         assert producer is not None
         (directory,) = producer["output_hashes"].values()
         assert _bucket_read(bucket, keys.hash_to_key(_PREFIX, directory["hash"])) == current_listing
     for stage in set(committed_stages).difference({"p/plan"}):
-        locked = lock.StageLock(stage, stages_dir).read()
+        locked = lock.StageLock(stage, stages_dir).read(view=workspace.DISK)
         assert locked is not None
         assert "instance_of" in locked and locked["instance_of"] == stage.split("@")[0]
 

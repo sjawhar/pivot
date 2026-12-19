@@ -11,7 +11,7 @@ import xxhash
 import yaml
 
 from pivot import exceptions, types
-from pivot.storage import cache, listing, ownership, state
+from pivot.storage import cache, listing, ownership, state, workspace
 from tests import helpers
 from tests import test_status_run_cache_walk as walk
 from tests.cli import test_shared_run_cache as shared
@@ -274,13 +274,16 @@ def test_a_downloaded_object_does_not_supply_a_missing_no_commit_claim(
         if recorded is None
         else types.NoCommitRecord(pvt_members={"out/value.txt.pvt": recorded})
     )
-    claims = ownership.stage_claims(tmp_path, {}, record, cache_dir=objects, published=published)
+    claims = ownership.stage_claims(
+        tmp_path, {}, record, cache_dir=objects, published=published, view=workspace.DISK
+    )
 
     target = ownership.ForcedRestore(
         replacement=ownership.stage_output(output, "p/b"),
         restored=None,
         claims=lambda: claims,
         published=published,
+        view=workspace.DISK,
     )
     assert claims["no_commit"] == {}
     refusal = ownership.forced_restore_refusal(tmp_path, [target])
@@ -312,7 +315,9 @@ def test_ownership_cache_fallback_reads_a_downloaded_listing(
         "restored": ({}, record),
     }
     locked, restored = sources[source]
-    claims = ownership.stage_claims(tmp_path, locked, None, cache_dir=objects, published=published)
+    claims = ownership.stage_claims(
+        tmp_path, locked, None, cache_dir=objects, published=published, view=workspace.DISK
+    )
 
     assert ownership.stage_members(output, claims, restored=restored) == {
         output / "value.txt.pvt": frozenset(["abcdef0000000002"])
@@ -339,7 +344,12 @@ def test_downloaded_ownership_listing_checks_the_record_that_reads_it(
     published.add_row(set[str](), {record["hash"]: members})
     output = tmp_path / "out"
     claims = ownership.stage_claims(
-        tmp_path, {output: record}, None, cache_dir=objects, published=published
+        tmp_path,
+        {output: record},
+        None,
+        cache_dir=objects,
+        published=published,
+        view=workspace.DISK,
     )
 
     assert ownership.stage_members(output, claims) == {}
@@ -370,6 +380,7 @@ def test_committed_ownership_listing_precedes_a_downloaded_snapshot(tmp_path: pa
         cache_dir=objects,
         listing_readers={output: functools.partial(listing.read, committed, record, objects)},
         published=published,
+        view=workspace.DISK,
     )
 
     assert ownership.stage_members(output, claims) == {
@@ -419,9 +430,13 @@ def test_a_linked_sidecar_is_read_from_the_bytes_the_download_brings(
     published, data = _helper_linked(objects, tmp_path / "b.pvt", text)
     replacements = [ownership.stage_output(output, "p/b")]
 
-    foreseen = ownership.find_output_overlaps(tmp_path, replacements, published=published)
+    foreseen = ownership.find_output_overlaps(
+        tmp_path, replacements, published=published, view=workspace.DISK
+    )
     _helper_download(objects, data)
-    ran = ownership.find_output_overlaps(tmp_path, replacements, published=cache.Published(objects))
+    ran = ownership.find_output_overlaps(
+        tmp_path, replacements, published=cache.Published(objects), view=workspace.DISK
+    )
 
     assert foreseen == ran
     assert bool(ran) is refused
@@ -440,11 +455,15 @@ def test_a_linked_pvt_in_an_output_is_refused_in_the_runs_words(tmp_path: pathli
     replacements = [ownership.stage_output(output, "p/b")]
 
     foreseen = ownership.find_output_overlaps(
-        tmp_path, replacements, lambda _path: {}, published=published
+        tmp_path, replacements, lambda _path: {}, published=published, view=workspace.DISK
     )
     _helper_download(objects, data)
     ran = ownership.find_output_overlaps(
-        tmp_path, replacements, lambda _path: {}, published=cache.Published(objects)
+        tmp_path,
+        replacements,
+        lambda _path: {},
+        published=cache.Published(objects),
+        view=workspace.DISK,
     )
 
     words = [str(ownership.ownership_error(tmp_path, overlaps)) for overlaps in (foreseen, ran)]
@@ -469,14 +488,54 @@ def test_a_linked_pvt_member_of_an_output_is_the_stages_as_the_run_reads_it(
     replacements = [ownership.stage_output(output, "p/b")]
 
     foreseen = ownership.find_output_overlaps(
-        tmp_path, replacements, lambda _path: members, published=published
+        tmp_path, replacements, lambda _path: members, published=published, view=workspace.DISK
     )
     _helper_download(objects, data)
     ran = ownership.find_output_overlaps(
-        tmp_path, replacements, lambda _path: members, published=cache.Published(objects)
+        tmp_path,
+        replacements,
+        lambda _path: members,
+        published=cache.Published(objects),
+        view=workspace.DISK,
     )
 
     assert foreseen == ran == []
+
+
+@pytest.mark.usefixtures("set_project_root")
+def test_a_sidecar_linked_through_a_removed_directory_reads_nothing_though_a_download_holds_it(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Output ``data/s``'s sidecar ``data/s.pvt`` links to ``data/N/sub@x/meta.pvt``, itself a
+    link to an object that an earlier row's read downloads, which tracks another path; the run
+    removes ``data/N/sub@x`` before the restore. Read on the disk now, the sidecar reaches that
+    object's bytes and tracks the other path, so it blocks nothing; once the run removed the
+    directory, it dangles, reads nothing and blocks the restore. The prediction, whose view
+    records the removal, reads nothing either, though the download brings the object."""
+    objects = tmp_path / ".pivot" / "cache" / "files"
+    gone = tmp_path / "data" / "N" / "sub@x"
+    gone.mkdir(parents=True)
+    published, _ = _helper_linked(objects, gone / "meta.pvt", _LINKED_TRACKER)
+    sidecar = tmp_path / "data" / "s.pvt"
+    sidecar.symlink_to("N/sub@x/meta.pvt")
+    replacements = [ownership.stage_output(tmp_path / "data" / "s", "p/s")]
+    view = workspace.Foreseen.empty()
+    view.remove([gone])
+
+    before = ownership.find_output_overlaps(
+        tmp_path, replacements, published=published, view=workspace.DISK
+    )
+    foreseen = ownership.find_output_overlaps(
+        tmp_path, replacements, published=published, view=view
+    )
+    shutil.rmtree(gone)
+    ran = ownership.find_output_overlaps(
+        tmp_path, replacements, published=published, view=workspace.DISK
+    )
+
+    assert before == []
+    assert [ownership.overlap_path(overlap) for overlap in foreseen] == [sidecar]
+    assert [ownership.overlap_path(overlap) for overlap in ran] == [sidecar]
 
 
 def _helper_swap_target(
@@ -484,12 +543,15 @@ def _helper_swap_target(
 ) -> ownership.ForcedRestore:
     """The restore of p/b's ``output``, which reads its ``.pvt`` files in ``view``, with stage
     claims that record nothing in the cache at ``objects``."""
-    claims = ownership.stage_claims(root, {}, None, cache_dir=objects, published=view)
+    claims = ownership.stage_claims(
+        root, {}, None, cache_dir=objects, published=view, view=workspace.DISK
+    )
     return ownership.ForcedRestore(
         replacement=ownership.stage_output(output, "p/b"),
         restored=None,
         claims=lambda: claims,
         published=view,
+        view=workspace.DISK,
     )
 
 
@@ -577,6 +639,7 @@ def _helper_run_side_target(root: pathlib.Path, output: pathlib.Path) -> ownersh
         restored=None,
         claims=claims,
         published=cache.Published(root / ".pivot" / "cache" / "files"),
+        view=workspace.DISK,
     )
 
 

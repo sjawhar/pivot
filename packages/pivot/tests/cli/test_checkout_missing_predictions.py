@@ -8,16 +8,16 @@ nothing and decides each stage as if each such file were present with its `.pvt`
 each way a stage reads it: the file or directory itself, a file of the directory's listing, a
 subdirectory of a restored directory, a directory that holds a restored path, and a path that
 reaches one through a symlink. A file the restore does not bring back stays missing, as in the
-run. A tracked file a stage reads itself, missing, its object missing from the cache, or a FIFO
-in its place, is the start-agreement grid's (``test_start_agreement``); here only the leave-out
-run's `--explain`, which that grid does not run, runs on it. Each test name holds
-``checkout_missing``.
+run, and so does a restored file that a removal of the run's start then deletes. A tracked file
+a stage reads itself, missing, its object missing from the cache, or a FIFO in its place, is the
+start-agreement grid's (``test_start_agreement``); here only the leave-out run's `--explain`,
+which that grid does not run, runs on it. Each test name holds ``checkout_missing``.
 
 The fixed cases run in the normal test job: each tree of ``_TREES`` with one leave-out
 prediction and one other (``_fixed``), each prediction on a share of the trees.
-``PIVOT_DIFFERENTIAL_SEEDS=N`` runs cases 0 to N-1 of the full grid (``_FULL``, each tree with
-each prediction) in place of the fixed cases, and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to
-B-1; a range that is empty or reaches past the grid fails the run, in its coverage test
+``PIVOT_DIFFERENTIAL_SEEDS=N`` runs, beside the fixed cases, cases 0 to N-1 of the full grid
+(``_FULL``, each tree with each prediction), and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1;
+a range that is empty or reaches past the grid fails the run, in its coverage test
 (``test_checkout_missing_fixed_cases_cover_every_tree_and_prediction``). Each case of the other
 tests sets up a tree of its own, and each runs in the normal test job.
 """
@@ -28,13 +28,14 @@ import json
 import shutil
 import stat
 import subprocess
-from typing import TYPE_CHECKING, NamedTuple, override
+from typing import TYPE_CHECKING, NamedTuple, cast, override
 
 import pytest
+import xxhash
 
 from pivot.storage import cache, track
 from tests import helpers
-from tests.cli import keep_going_agreement
+from tests.cli import keep_going_agreement, map_removal_project
 from tests.cli import test_dry_run_keep_going_generated as generated
 from tests.cli import test_skip_decision_agreement as agreement
 
@@ -526,6 +527,121 @@ def test_checkout_missing_leave_out_explain_agrees_with_the_run(
     completed = helpers.completed_stages(ran.stdout)
     outcome = completed[stage]["outcome"] if stage in completed else None
     assert outcome == tree.outcome, ran.stdout + ran.stderr
+
+
+# =============================================================================
+# A directory a stage reads, holding a restored path that a removal of the run deletes
+# =============================================================================
+
+# A .pvt naming meta.txt, a file that holds "m\n"
+_META_PVT = f"path: meta.txt\nhash: {xxhash.xxh64(b'm\n').hexdigest()}\nsize: 2\n"
+
+# demo/n/sub mapped over demo/n/plan's files: demo/n/sub@x writes the directory
+# data/demo/n/sub@x, holding meta.txt and its own member meta.txt.pvt, which names meta.txt
+_SUB_MAPPED_CODE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, loaders, stage
+
+
+@stage
+def plan(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
+
+
+@stage
+def sub(entry: dict[str, int]) -> Annotated[dict[str, str], directory]:
+    return {"meta.txt": "m\\n", "meta.txt.pvt": META_PVT}
+
+
+with Pipeline("demo/n") as pipeline:
+    sub(pipeline.map(plan(pipeline.input("plan.yaml", t=dict[str, int]))))
+""".replace("META_PVT", json.dumps(_META_PVT))
+
+# demo/n/sub registered again under the same name with no ``pipeline.map``, writing a plot, and
+# demo/listed reading the directory data/demo/n by path
+_SUB_PLAIN_CODE = """\
+import pathlib
+from typing import Annotated
+
+from pivot import Pipeline, loaders, plot, stage
+
+
+@stage
+def sub(
+    entries: dict[str, int],
+) -> Annotated[dict[str, int], plot, loaders.YAML[dict[str, int]]()]:
+    return {"sub": len(entries)}
+
+
+@stage
+def listed(folder: pathlib.Path) -> str:
+    return ",".join(sorted(entry.name for entry in folder.iterdir()))
+
+
+with Pipeline("demo/n") as inner:
+    sub(inner.input("plan.yaml", t=dict[str, int]))
+
+with Pipeline("demo") as pipeline:
+    listed(pipeline.input("n", path="data/demo/n", t=pathlib.Path))
+
+pipeline.include(inner)
+"""
+
+
+def test_checkout_missing_predictions_leave_out_a_restored_file_a_removal_of_the_run_deletes(
+    tmp_path: pathlib.Path, initialized: pathlib.Path
+) -> None:
+    """demo/n/sub was mapped over key x, and demo/n/sub@x wrote data/demo/n/sub@x holding
+    meta.txt and its own member meta.txt.pvt; demo/n/sub is now plain. Only the `nocommit:`
+    record of a `--no-commit` run of demo/n/sub@x, in .pivot, names it, and ``core.state_dir`` is
+    .state, whose database holds none: discovery of the tracked files reads the records of
+    .state alone, so meta.txt.pvt tracks meta.txt, which is missing. demo/listed reads
+    data/demo/n by path, and its lock records it holding notes.txt alone. With
+    --checkout-missing the run's start restores meta.txt, then removes demo/n/sub@x, which takes
+    meta.txt with it, so demo/listed skips. Each prediction hashes data/demo/n leaving out each
+    entry that removal deletes, the restored meta.txt among them, and agrees with the run it
+    predicts (``_assert_agree``)."""
+    root, home = _project(initialized, tmp_path / "predicting")
+    _write(root, "data/raw/plan.yaml", "x: 1\n")
+    (root / "pipeline.py").write_text(_SUB_MAPPED_CODE)
+    _seed(root, home)
+    helpers.ok(helpers.run_pivot(root, home, "repro", "--no-commit", "--force", "demo/n/sub@x"))
+    (root / ".pivot" / "stages" / "demo" / "n" / "sub@x.lock").unlink()
+    instance = root / "data" / "demo" / "n" / "sub@x"
+    map_removal_project.move_state_dir(root, home)
+    shutil.rmtree(root / "data" / "demo" / "n" / "plan")
+    _write(root, "data/demo/n/notes.txt", "notes")
+    (root / "pipeline.py").write_text(_SUB_PLAIN_CODE)
+    instance.rename(tmp_path / "aside")
+    helpers.ok(helpers.run_pivot(root, home, "repro", "demo/listed"))
+    (tmp_path / "aside").rename(instance)
+    (instance / "meta.txt").unlink()
+    every = _surfaces("demo/listed")
+    surfaces = {name: every[name] for name in ("dry_run", "leave_out_explain")}
+    copies = {
+        run: _project(root.parent, tmp_path / f"run-{index}")
+        for index, run in enumerate(dict.fromkeys(surface.run for surface in surfaces.values()))
+    }
+
+    predicted = {
+        name: helpers.run_pivot(root, home, *surface.prediction, "--checkout-missing")
+        for name, surface in surfaces.items()
+    }
+    ran = {
+        run: helpers.run_pivot(run_root, run_home, *run, "--checkout-missing")
+        for run, (run_root, run_home) in copies.items()
+    }
+
+    for name, surface in surfaces.items():
+        run_root, _ = copies[surface.run]
+        _assert_agree(name, predicted[name], surface, ran[surface.run], (root, run_root))
+    restoring_root, _ = copies[_RESTORING_RUN]
+    completed = helpers.completed_stages(ran[_RESTORING_RUN].stdout)
+    assert completed["demo/listed"]["outcome"] == "skip", ran[_RESTORING_RUN].stdout
+    assert not (restoring_root / "data" / "demo" / "n" / "sub@x").exists()
 
 
 # =============================================================================
@@ -1184,11 +1300,18 @@ def test_checkout_missing_checkout_leaves_out_a_directory_it_links_as_the_whole_
 def test_checkout_missing_fixed_cases_cover_every_tree_and_prediction() -> None:
     """The fixed cases (``_fixed``) are cases of the full grid and hold between them each tree of
     ``_TREES`` and each prediction of ``_surfaces``, which the full grid pairs with each tree;
-    and a set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid, at least one."""
+    the cases this run takes (``_tree_params``) hold each of them; and a set
+    ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid, at least one."""
     fixed = _fixed()
+    taken = {
+        (param.values[0], surface)
+        for param in _tree_params()
+        for surface in cast("tuple[str, ...]", param.values[1])
+    }
     outside = helpers.seeded_range_outside(_FULL)
 
     assert [str(pair) for pair in fixed if pair not in _FULL] == []
     assert {pair.surface for pair in _FULL} == set(_surfaces("test/read"))
     assert sorted(_covered(_FULL) - _covered(fixed)) == []
+    assert [str(pair) for pair in fixed if (pair.tree, pair.surface) not in taken] == []
     assert outside is None, outside

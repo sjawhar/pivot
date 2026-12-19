@@ -11,7 +11,7 @@ import click
 from pivot import config, discovery, display, git, project
 from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
-from pivot.storage import cache, listing, member_skip, naming, ownership, state
+from pivot.storage import cache, listing, member_skip, naming, ownership, state, workspace
 from pivot.storage import track as track_mod
 
 if TYPE_CHECKING:
@@ -206,7 +206,11 @@ def _track_single_path(
     listing_data: bytes | None = None
     if path.is_dir():
         hashed = cache.hash_directory(
-            path, cache_dir=cache_dir, warn_left_out_symlinks=warn_left_out_symlinks, pending=read
+            path,
+            cache_dir=cache_dir,
+            warn_left_out_symlinks=warn_left_out_symlinks,
+            pending=read,
+            view=workspace.DISK,
         )
         objects = [
             (path / entry["relpath"], entry["hash"], entry["isexec"])

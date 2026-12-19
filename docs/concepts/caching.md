@@ -488,7 +488,8 @@ with the outputs deleted before it gone. A removal deletes an instance's output
 paths in sorted order, in the run and in every prediction. A mapped stage that
 waits names no removal and no orphaned lock file, as it names no instance; a
 later stage that reads a path an existing instance of it holds, by that
-instance's lock, `waits` on that mapped stage where the run can still expand it.
+instance's lock or its `nocommit:` records, `waits` on that mapped stage where
+the run can still expand it.
 The run cannot expand a mapped stage that reads the output of a stage that is
 `cannot_run` or whose step fails, directly or through stages that wait: its
 producer, a mapped stage it is mapped over, or the producer of an input its
@@ -535,6 +536,10 @@ case of either class is in that class:
      hash, but for an object it reads whole (a `*.pvt` a symlink names, a
      directory listing an earlier row's read brought), whose digest the read
      checks. Only `pivot repro` detects that corruption in any other object.
+   - A remote object of a storage class a download can read (S3's STANDARD, for
+     one) whose GET a bucket policy denies is confirmed by the listing, so every
+     prediction foresees its restore, while the run's GET is refused and the
+     stage runs: no Pivot check reads GET permission before the run.
    - A prediction asks the remote for the size of an object only a row's download
      brings, where no listing records it, and reads the bytes of such an object
      it reads whole; the run downloads the object and makes neither request.
@@ -573,8 +578,9 @@ only the direct producers that are not current, not every stale ancestor: one
 whose outcome is `run`, `cannot_run` or `waits`, and one whose step fails after
 its decision returned, whatever its outcome. In one case it names a stage that
 is no direct producer: a stage that reads a path an existing instance of a
-waiting mapped stage holds, by that instance's lock, `waits` on that mapped
-stage, whose expansion may remove the path, where the run can still expand it.
+waiting mapped stage holds, by that instance's lock or its `nocommit:` records,
+`waits` on that mapped stage, whose expansion may remove the path, where the
+run can still expand it.
 A mapped stage that waits names the producer of each input it declares that is
 not current, in the order it declares them: a mapped stage it is mapped over
 that is not expanded, its producer, or the producer of an input its instances
@@ -649,7 +655,11 @@ makes no size request, since it downloads the object. For a GCS object stored wi
 a content encoding, that request streams the decoded bytes to count them. Where such
 a link is a `*.pvt` file an ownership check reads, the prediction reads that object's
 bytes from the remote into memory, as the run reads the file its download leaves.
-Size and byte results are memoized for the command. A failed size or byte request is
+The command keeps the remote's answer to each request it makes: each row's bytes,
+whether the remote holds each object a row names and whether a download can read it,
+each listing's bytes, and each size and byte result, so it sends no request twice.
+Each of its walks still checks each row it reads against the cache as that walk's
+own run leaves it. A failed size or byte request is
 named once and keeps every row hit already found. One that finds the remote
 unreachable ends the command's reads of that remote, as an unreachable row read
 does; any other failure is that object's alone. `pivot status` names each failed

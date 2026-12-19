@@ -560,7 +560,7 @@ def _stage_lock(clone: _Clone, stage_name: str = _STAGE) -> lock.StageLock:
 
 def _lock(clone: _Clone, stage_name: str = _STAGE) -> types.LockData | None:
     """The stage's lock in ``clone``, or None when it has none."""
-    return _stage_lock(clone, stage_name).read()
+    return _stage_lock(clone, stage_name).read(view=workspace.DISK)
 
 
 def _output(clone: _Clone, stage_name: str = _STAGE) -> pathlib.Path:
@@ -1044,14 +1044,20 @@ def test_a_lookup_reads_a_directory_listing_the_cache_holds_from_the_cache(
     assert _downloaded(calls) == []
 
 
-@pytest.mark.parametrize("foresee", [None, workspace.Foreseen.empty()], ids=["walk", "prediction"])
+def _helper_walk_foresight() -> None:
+    """The walk's lookup foresees no write."""
+
+
+@pytest.mark.parametrize(
+    "foresight", [_helper_walk_foresight, workspace.Foreseen.empty], ids=["walk", "prediction"]
+)
 def test_a_lookup_without_a_usable_temporary_directory_reads_its_listing_into_memory(
     remote: _Remote,
     clone_a: _Clone,
     clone_b: _Clone,
     output_queue: mp.Queue[types.OutputMessage],
     monkeypatch: pytest.MonkeyPatch,
-    foresee: workspace.Foreseen | None,
+    foresight: Callable[[], workspace.Foreseen | None],
 ) -> None:
     """Where no temporary directory can be made (``tempfile``'s directory is a file, as a full or
     unusable TMPDIR leaves it), a lookup (``lookup_row``) of a row whose directory listing the
@@ -1080,7 +1086,7 @@ def test_a_lookup_without_a_usable_temporary_directory_reads_its_listing_into_me
             clone_b.files,
             published=cache.Published(clone_b.files),
             listings=listings,
-            foresee=foresee,
+            foresee=foresight(),
             downloaded=foreseen,
         )
     )
@@ -3068,7 +3074,7 @@ def _marked_lock(clone: _Clone, output_queue: mp.Queue[types.OutputMessage]) -> 
     plain = _info(clone)
     _produce(clone, plain, output_queue)
     stage_lock = _stage_lock(clone)
-    locked = stage_lock.read()
+    locked = stage_lock.read(view=workspace.DISK)
     assert locked is not None
     locked["code_manifest"] = {
         **locked["code_manifest"],
@@ -4398,7 +4404,9 @@ def _no_row_project(root: pathlib.Path, url: str, cause: str) -> tuple[str, str]
 
 def _cached_outputs(root: pathlib.Path, stage_name: str) -> set[str]:
     """The object of each output of ``stage_name``'s lock in ``root`` but a metric."""
-    locked = lock.StageLock(stage_name, lock.get_stages_dir(root / ".pivot")).read()
+    locked = lock.StageLock(stage_name, lock.get_stages_dir(root / ".pivot")).read(
+        view=workspace.DISK
+    )
     assert locked is not None
     return {
         output["hash"]
