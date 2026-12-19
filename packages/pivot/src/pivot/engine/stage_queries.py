@@ -32,6 +32,7 @@ import anyio.to_thread
 from pivot import exceptions
 from pivot import registry as registry_mod
 from pivot.engine import graph as engine_graph
+from pivot.engine import start as start_mod
 from pivot.types import StageExplanation
 
 if TYPE_CHECKING:
@@ -80,7 +81,8 @@ async def explain(engine: Engine, pipeline: PipelineLike, stage: str) -> StageEx
     a one-shot engine's own run, else the session's rerun of the stages a reload reruns), as
     ``pivot status --explain`` says it with that run's remote, targets and options, decided
     afresh on a copy of the registry (``_decided_explanation``), as that run decides it from the
-    start.
+    start. The engine names that run in the worker thread too, off the event loop: a session's
+    rerun checks its stages' inputs on disk (``Engine.rerun_stages``).
 
     Raises:
         ValueError: ``stage`` names no stage, template or instance; an instance whose key the
@@ -108,7 +110,7 @@ async def explain(engine: Engine, pipeline: PipelineLike, stage: str) -> StageEx
                 copy,
                 stage,
                 template,
-                engine.predicted_run(),
+                engine.predicted_run,
             )
         )
 
@@ -118,27 +120,29 @@ def _decided_explanation(
     pipeline: PipelineLike,
     stage: str,
     template: str | None,
-    predicted: PredictedRun,
+    predicted_run: Callable[[], PredictedRun],
 ) -> StageExplanation:
     """``stage``'s explanation from the walk of ``pipeline``, a copy no other reader sees, with
     the rows of the remote the run reads: a stage's or an instance's, as decided; an expanded
     template's, by its instances; else the outcome and reason ``status.template_decision``
-    gives ``template``. The walk is of the run the engine predicts (``Engine.predicted_run``):
-    its targets as given, an instance target adding that instance alone, as the run adds it
-    (``expansion.mapped_targets``), its ``--force``, ``--no-commit`` and ``--checkout-missing``,
-    whose restore the walk foresees without a write, a run of named stages only (``pivot run``'s,
-    which hashes a dependency outside its targets from the workspace's bytes), and a one-shot
-    run's leave-out mode, where it leaves out the stages a missing input, a missing tracked file
-    included, breaks, since a stage that run settles before ``stage`` can change what ``stage``
-    reads (a directory its restore makes writable, an instance an expansion removes). The
-    options the run's start reads only to refuse (its resources and workers, and
-    ``--allow-uncached-incremental``) go unread, as ``pivot status`` leaves them. An instance
-    target whose key its mapped stage's source no longer holds fails that mapped stage with the
-    run's reason, as the run fails it (``expansion.plan_instances``), and the walk explains the
-    mapped stage and each instance of it so. A stage outside that run, an instance it does not
-    add among them, is explained by the walk of its own run with the same options, out of
-    leave-out mode, which refuses an instance whose key no file has as ``pivot status`` does;
-    so is every stage where that run takes none (a session whose targets a reload removed).
+    gives ``template``. The walk is of the run the engine predicts (``predicted_run``, asked
+    here): its targets as given, an instance target adding that instance alone, as the run adds
+    it (``expansion.mapped_targets``), its ``--force``, ``--no-commit`` and
+    ``--checkout-missing``, whose restore the walk foresees without a write, a run of named
+    stages only (``pivot run``'s, which hashes a dependency outside its targets from the
+    workspace's bytes), and a one-shot run's leave-out mode, where it leaves out the stages a
+    missing input, a missing tracked file included, breaks, since a stage that run settles
+    before ``stage`` can change what ``stage`` reads (a directory its restore makes writable,
+    an instance an expansion removes). The options the run's start reads only to refuse (its
+    resources and workers, and ``--allow-uncached-incremental``) go unread, as ``pivot status``
+    leaves them, and so does the cache the request names (``RunRequested.cache_dir``): the walk
+    reads the cache the project's configuration locates. An instance target whose key its
+    mapped stage's source no longer holds fails that mapped stage with the run's reason, as the
+    run fails it (``expansion.plan_instances``), and the walk explains the mapped stage and each
+    instance of it so. A stage outside that run, an instance it does not add among them, is
+    explained by the walk of its own run with the same options, out of leave-out mode, which
+    refuses an instance whose key no file has as ``pivot status`` does; so is every stage where
+    that run takes none (a session whose targets a reload removed).
 
     The session's walk gives the warnings logged while it decides ``stage`` and the stages and
     mapped stages its own run takes (``_in_closure``), which a query of ``stage`` gave before
@@ -155,18 +159,20 @@ def _decided_explanation(
     # a project module that shadows one of their imports fails only the command that reads one
     from pivot import status as status_mod
 
+    predicted = predicted_run()
     request = predicted.request
     remote = request["remote_run_cache"]
     templates = pipeline.list_templates()
+    options = start_mod.PredictedRunOptions(
+        no_commit=request["no_commit"], checkout_missing=request["checkout_missing"]
+    )
     run = functools.partial(
         _walked,
         pipeline,
         remote=remote,
         fingerprinting=fingerprinting,
-        no_commit=request["no_commit"],
         force=request["force"],
         single_stage=request["single_stage"],
-        checkout_missing=request["checkout_missing"],
     )
     try:
         walked = (
@@ -174,13 +180,12 @@ def _decided_explanation(
             if predicted.targets == []
             else run(
                 predicted.targets,
-                leave_out=predicted.leave_out,
-                refuses_unknown=False,
+                options._replace(leave_out=predicted.leave_out, refuses_unknown=False),
                 shown=functools.partial(_in_closure, _closure(pipeline, stage), stage, templates),
             )
         )
         if walked is None or not _decides(walked, stage, template):
-            walked = run([stage])
+            walked = run([stage], options)
     except exceptions.StageNotFoundError as unknown:
         raise ValueError(unknown.format_user_message()) from None
     if template is not None and template not in walked.mapped["expanded"]:
@@ -204,21 +209,17 @@ def _decided_explanation(
 def _walked(  # noqa: PLR0913 - the run's targets beside the walk's options
     pipeline: PipelineLike,
     targets: list[str] | None,
+    options: start_mod.PredictedRunOptions,
     *,
     remote: RemoteRef | None,
     fingerprinting: threading.Lock,
-    no_commit: bool,
     force: bool,
     single_stage: bool,
-    checkout_missing: bool,
-    leave_out: bool = False,
-    refuses_unknown: bool = True,
     shown: Callable[[str], bool] | None = None,
 ) -> WalkResult:
-    """The walk of a run of ``targets`` (None: every stage), as ``pivot status`` walks it
-    (``status.walk_decisions``), which saves the file hashes it read; ``single_stage``,
-    ``no_commit``, ``checkout_missing``, ``leave_out``, ``refuses_unknown`` and ``shown`` are
-    ``walk_decisions``'.
+    """The walk of a run of ``targets`` (None: every stage) with ``options``, as ``pivot
+    status`` walks it (``status.walk_decisions``), which saves the file hashes it read;
+    ``single_stage``, ``options`` and ``shown`` are ``walk_decisions``'.
 
     Raises:
         StageNotFoundError: As ``status.walk_decisions`` raises it.
@@ -238,10 +239,7 @@ def _walked(  # noqa: PLR0913 - the run's targets beside the walk's options
         single_stage=single_stage,
         force=force,
         fingerprinting=fingerprinting,
-        no_commit=no_commit,
-        leave_out=leave_out,
-        checkout_missing=checkout_missing,
-        refuses_unknown=refuses_unknown,
+        options=options,
         shown=shown,
     )
     return walked

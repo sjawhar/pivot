@@ -18,21 +18,25 @@ they disagree, is a removed stage's.
 from __future__ import annotations
 
 import contextlib
-import errno
 import os
 import pathlib
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, final
 
 import lmdb
 
 from pivot import exceptions, expansion, path_policy, read_warnings, registry, types
 from pivot import state_dir as state_dir_mod
-from pivot.storage import artifact_lock, cache, lock, ownership
+from pivot.storage import artifact_lock, cache, lock, ownership, path_forms, workspace
 from pivot.storage import removal as removal_mod
 from pivot.storage import state as state_mod
 
 if TYPE_CHECKING:
+    import threading
     from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+
+    import pygtrie
+
+    from pivot.storage import store as store_mod
 
 
 _logger = read_warnings.holdable_logger(__name__)
@@ -192,6 +196,39 @@ def orphan_outputs(
     return outputs
 
 
+def _output_paths(
+    outputs: Mapping[types.ArtifactIdentity, set[str]], project_root: pathlib.Path
+) -> list[pathlib.Path]:
+    """The workspace path of each recorded path of ``outputs`` (``orphan_outputs``), absolute,
+    sorted."""
+    return sorted(project_root / path for recorded in outputs.values() for path in recorded)
+
+
+def instance_paths(
+    template: registry.MapTemplate,
+    *,
+    project_root: pathlib.Path,
+    default_state_dir: pathlib.Path,
+    cache_dir: pathlib.Path,
+) -> pygtrie.Trie[str]:
+    """Each workspace path an existing instance of ``template`` holds, in both forms
+    (``path_forms.forms_trie``): of each instance the orphan scan finds, keeping none
+    (``orphaned_instances``), the paths of its outputs as its removal takes them, from its lock
+    and its ``nocommit:`` records as the scan read them (``orphan_outputs``, ``_output_paths``).
+    An instance whose records the removal refuses holds none."""
+    info = template["info"]
+    paths = list[str]()
+    for instance, found in _found_instances(
+        {info["name"]: info}, (), default_state_dir=default_state_dir, cache_dir=cache_dir
+    ).items():
+        try:
+            outputs = orphan_outputs(instance, found.lock_data, found.records.values())
+        except exceptions.PivotError:
+            continue
+        paths.extend(str(path) for path in _output_paths(outputs, project_root))
+    return path_forms.forms_trie(paths)
+
+
 class InstanceRecords(NamedTuple):
     """What an instance's lock and `nocommit:` records record (``instance_records``)."""
 
@@ -234,16 +271,33 @@ def _recorded_instances(
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path,
 ) -> dict[str, str]:
+    """Each instance ``_found_instances`` finds, sorted, mapped to its stage."""
+    return {
+        instance: instance.rpartition("@")[0]
+        for instance in _found_instances(
+            stages, excluded, default_state_dir=default_state_dir, cache_dir=cache_dir
+        )
+    }
+
+
+def _found_instances(
+    stages: Mapping[str, registry.RegistryStageInfo],
+    excluded: Collection[str],
+    *,
+    default_state_dir: pathlib.Path,
+    cache_dir: pathlib.Path,
+) -> dict[str, InstanceRecords]:
     """Each ``<stage>@<key>`` of a stage of ``stages``, not in ``excluded``, that keeps a file
     beside a lock (``instance_files``) or has a ``nocommit:`` record (``no_commit_record_dirs``)
-    and is an instance of that stage (``expansion.recorded_instance_of``), sorted, mapped to that
-    stage. A lock or record that cannot be read proves nothing, so its stage's files stay. The
-    removal reads each instance's lock, records and files again under the lock it takes on its
-    outputs (``orphan_removal``), so nothing this scan read is passed to it."""
+    and is an instance of that stage (``expansion.recorded_instance_of``), sorted, with what its
+    lock and records hold as this scan read them. A lock or record that cannot be read proves
+    nothing, so its stage's files stay. The removal reads each instance's lock, records and
+    files again under the lock it takes on its outputs (``orphan_removal``), so nothing this
+    scan read is passed to it."""
     infos = list(stages.values())
     files = instance_files(infos, default_state_dir=default_state_dir)
     record_dirs = no_commit_record_dirs(infos, default_state_dir=default_state_dir)
-    instances = dict[str, str]()
+    instances = dict[str, InstanceRecords]()
     for instance in sorted(set(files).union(record_dirs).difference(excluded)):
         stage = instance.rpartition("@")[0]
         state_dir = registry.get_stage_state_dir(stages[stage], default_state_dir)
@@ -256,7 +310,7 @@ def _recorded_instances(
         except (exceptions.PivotError, state_mod.StateDBError, lmdb.Error, OSError):
             continue
         if found.membership == stage:
-            instances[instance] = stage
+            instances[instance] = found
     return instances
 
 
@@ -290,23 +344,114 @@ def no_longer_mapped(stage: str) -> str:
     return f"an instance of '{stage}', which is no longer mapped"
 
 
-type Hold = Callable[
-    [pathlib.Path, list[artifact_lock.LockRequest]], contextlib.AbstractContextManager[object]
-]
-"""What holds the artifact locks of the requests, in the lock directory, for a removal: the
-run's takes them (``LocalFlockLockService.acquire_many``), a prediction's foresees them
-(``foreseen_hold``)."""
+@final
+class RemovalWrites:
+    """Each write point of a removal of instances no plan holds, one method each, in the one
+    sequence the run's engine and each prediction's walk take (``orphans_to_remove``,
+    ``orphan_removal``): made, as the run makes it, or foreseen (``foreseen`` given), as a
+    prediction checks it.
 
+    A foreseen write makes nothing: it raises the error the write meets as reads tell, so the
+    removal ends where and as the run's ends, with the run's warning. What only the write tells
+    (another writer holding the database past the wait, a full disk or database, a change
+    between the read and the write) is the run's alone. A foreseen lock holds nothing and waits
+    for no other process. Each foreseen write reads the workspace through the walk's view
+    (``view``, ``cache.ForeseenRestores.workspace``), and each entry the foreseen removal of the
+    outputs or of the files deletes before whatever it meets next joins that view as it is
+    deleted (``removed`` too), with each write bit its chmods set, as the run keeps them."""
 
-def foreseen_hold(
-    lock_dir: pathlib.Path, requests: list[artifact_lock.LockRequest]
-) -> contextlib.nullcontext[None]:
-    """A prediction's ``Hold``: the error taking the locks of ``requests`` in ``lock_dir`` meets,
-    as reads tell (``artifact_lock.acquire_problem``), raised; else nothing held."""
-    problem = artifact_lock.acquire_problem(lock_dir, requests)
-    if problem is not None:
-        raise problem
-    return contextlib.nullcontext()
+    def __init__(
+        self,
+        store: store_mod.WorkspaceStore,
+        *,
+        stop: threading.Event | None = None,
+        foreseen: cache.ForeseenRestores | None = None,
+    ) -> None:
+        self._store: store_mod.WorkspaceStore = store
+        self._stop: threading.Event | None = stop
+        self._foreseen: cache.ForeseenRestores | None = foreseen
+        self.removed: list[pathlib.Path] = list[pathlib.Path]()
+        """Foreseen: each entry the removals of outputs and files delete, in the order they
+        delete them."""
+
+    @property
+    def view(self) -> state_dir_mod.View:
+        """How the removal's checks read the workspace: the walk's view, a prediction's, else the
+        disk."""
+        return workspace.DISK if self._foreseen is None else self._foreseen.workspace
+
+    def hold(
+        self, lock_dir: pathlib.Path, requests: list[artifact_lock.LockRequest]
+    ) -> contextlib.AbstractContextManager[object]:
+        """Hold the artifact locks of ``requests`` in ``lock_dir``
+        (``artifact_lock.LocalFlockLockService.acquire_many``; once the run's ``stop`` is set, a
+        wait for them ends with ``exceptions.RunStopped``). Foreseen: the error taking them meets
+        (``artifact_lock.acquire_problem``), raised, and nothing held."""
+        if self._foreseen is None:
+            return artifact_lock.LocalFlockLockService(lock_dir).acquire_many(
+                requests, stop=self._stop
+            )
+        problem = artifact_lock.acquire_problem(lock_dir, requests, self._foreseen.workspace)
+        if problem is not None:
+            raise problem
+        return contextlib.nullcontext()
+
+    def remove_outputs(self, instance: str, removal: OrphanRemoval) -> None:
+        """Remove the outputs of ``instance`` that ``removal`` names, in order
+        (``WorkspaceStore.remove_outputs``, which checks each again just before it removes it).
+        Foreseen: ``WorkspaceStore.remove_outputs_problem``, raised, each entry it deletes before
+        joining the view."""
+        if self._foreseen is None:
+            self._store.remove_outputs(
+                instance, removal.paths, removal.claims, state_dir=removal.state_dir
+            )
+            return
+        first = len(self.removed)
+        try:
+            problem = self._store.remove_outputs_problem(
+                instance,
+                removal.paths,
+                removal.claims,
+                foreseen=self._foreseen,
+                removed=self.removed,
+                state_dir=removal.state_dir,
+            )
+        finally:
+            self._foreseen.workspace.remove(self.removed[first:])
+        if problem is not None:
+            raise problem
+
+    def clear_record(self, instance: str, state_dir: pathlib.Path) -> None:
+        """Clear the ``nocommit:`` record of ``instance`` in the state database of
+        ``state_dir`` (``state.StateDB``). Foreseen: ``state.StateDB.write_problem``, raised."""
+        if self._foreseen is None:
+            with state_mod.StateDB(state_dir) as state_db:
+                state_db.apply_deferred_writes(
+                    instance, types.DeferredWrites(clear_no_commit_record=True)
+                )
+            return
+        problem = state_mod.StateDB.write_problem(state_dir, self._foreseen.workspace)
+        if problem is not None:
+            raise problem
+
+    def remove_files(self, files: list[pathlib.Path]) -> None:
+        """Unlink ``files`` in order, passing over one already gone
+        (``lock.remove_stage_files``). Foreseen: each unlink as reads tell
+        (``removal.plain_unlink_problem``), the first error raised, each file unlinked before it
+        joining the view, so a later read, such as the report of the lock files left, finds it
+        gone as the run leaves it."""
+        if self._foreseen is None:
+            lock.remove_stage_files(files)
+            return
+        view = self._foreseen.workspace
+        for path in files:
+            present = view.lexists(path)
+            problem = removal_mod.plain_unlink_problem(path, view)
+            if problem is not None:
+                raise problem
+            if present:
+                self.removed.append(path)
+                view.remove([path])
 
 
 @contextlib.contextmanager
@@ -316,7 +461,7 @@ def orphans_to_remove(  # noqa: PLR0913 - the template and its plan beside where
     planned: Collection[str],
     current: Callable[[], list[tuple[str, str]]],
     *,
-    hold: Hold,
+    writes: RemovalWrites,
     no_commit: bool,
     project_root: pathlib.Path,
     default_state_dir: pathlib.Path,
@@ -330,14 +475,14 @@ def orphans_to_remove(  # noqa: PLR0913 - the template and its plan beside where
     prediction's walk follow when a template expands; under ``--no-commit`` (``no_commit``),
     which commits no lock, none.
 
-    ``hold`` holds that READ in the producer's state directory, the lock a run writing the
-    directory holds: the run's takes it, kept until the caller's removals end, since another run
-    that wrote the producer since this one read it may have brought a key back; a prediction's
-    foresees it (``foreseen_hold``) and ``current`` reads the producer's lock as its walk decided
-    it. Both are asked only where an instance outside ``planned`` is orphaned. A lock ``hold``
-    cannot take (``OSError``), or a lock or listing ``current`` cannot read, removes nothing,
-    with a warning in the words of a listing that cannot be looked up: this read decides removal
-    alone, after the template expanded. ``exceptions.RunStopped``, which the run's ``hold``
+    ``writes`` holds that READ in the producer's state directory (``RemovalWrites.hold``), the
+    lock a run writing the directory holds: the run's takes it, kept until the caller's removals
+    end, since another run that wrote the producer since this one read it may have brought a key
+    back; a prediction's foresees it and ``current`` reads the producer's lock as its walk
+    decided it. Both are asked only where an instance outside ``planned`` is orphaned. A lock
+    that cannot be taken (``OSError``), or a lock or listing ``current`` cannot read, removes
+    nothing, with a warning in the words of a listing that cannot be looked up: this read decides
+    removal alone, after the template expanded. ``exceptions.RunStopped``, which the run's hold
     raises once the run stops, passes."""
     name = template["info"]["name"]
     if no_commit or not orphaned_instances(
@@ -350,7 +495,7 @@ def orphans_to_remove(  # noqa: PLR0913 - the template and its plan beside where
     with contextlib.ExitStack() as held:
         try:
             held.enter_context(
-                hold(
+                writes.hold(
                     registry.get_stage_state_dir(producer, default_state_dir) / "locks",
                     artifact_lock.expand_lock_requests({"source": output}, [], project_root),
                 )
@@ -414,60 +559,9 @@ class OrphanRemoval(NamedTuple):
     """Each state directory whose ``nocommit:`` record of it goes."""
     files: list[pathlib.Path]
     """Its locks, listings and restart proofs, every lock last (``instance_files``)."""
-
-
-def records_and_files_problem(
-    removal: OrphanRemoval, made_writable: Collection[pathlib.Path]
-) -> state_mod.StateDBError | OSError | None:
-    """The error the run's removal of ``removal`` meets once its outputs are gone, as reads tell,
-    or None, in the run's order: the clear of the ``nocommit:`` record in each of
-    ``removal.record_dirs`` (``_record_clear_problem``), then the unlink of each of
-    ``removal.files`` (``lock.remove_stage_files``, ``_unlink_problem``). ``made_writable`` holds
-    each directory a chmod of the run made writable before (``cache.ForeseenRestores.writable``).
-    What only the attempt tells (another writer holding the database past the wait, a full
-    database) is the run's alone."""
-    for state_dir in removal.record_dirs:
-        problem = _record_clear_problem(state_dir)
-        if problem is not None:
-            return problem
-    for path in removal.files:
-        problem = _unlink_problem(path, made_writable)
-        if problem is not None:
-            return problem
-    return None
-
-
-def _record_clear_problem(state_dir: pathlib.Path) -> state_mod.StateDBError | OSError | None:
-    """The error the clear of a ``nocommit:`` record in the state database of ``state_dir``,
-    where the record was read, meets, as reads tell, or None: the open to write
-    (``state.StateDB``), which refuses a database whose data file this user cannot write, as
-    its environment then opened read-only; then the write transaction's open of the database's
-    write lock file to read and append, made where none is (``artifact_lock.open_problem``)."""
-    lmdb_path = (state_dir / "state.lmdb").resolve()
-    if not state_dir_mod.effective_access(lmdb_path / "data.mdb", os.W_OK):
-        return state_mod.StateDBError(f"State database {lmdb_path} cannot be written by this user")
-    return artifact_lock.open_problem(lmdb_path / "pivot-write.lock")
-
-
-def _unlink_problem(path: pathlib.Path, made_writable: Collection[pathlib.Path]) -> OSError | None:
-    """The error the unlink of the entry at ``path`` meets, with no chmod, as reads tell, in the
-    kernel's order, or None: a filesystem mounted read-only (``EROFS``), also where nothing is
-    there; nothing there, which ``lock.remove_stage_files`` passes over; a directory holding it
-    that this user cannot write in and search (``EACCES``, ``removal.writable``); in a sticky
-    directory, an entry this user may not remove (``removal.swap_problem``); a directory there
-    (``EISDIR``)."""
-    if state_dir_mod.entry_on_read_only(path):
-        return state_dir_mod.os_error(errno.EROFS, path)
-    if not os.path.lexists(path):
-        return None
-    if not removal_mod.writable(path.parent, made_writable):
-        return state_dir_mod.os_error(errno.EACCES, path)
-    problem = removal_mod.swap_problem(path)
-    if problem is not None:
-        return problem
-    if removal_mod.is_real_dir(path):
-        return state_dir_mod.os_error(errno.EISDIR, path)
-    return None
+    state_dir: pathlib.Path
+    """Its stage's state directory, which holds its lock, the artifact locks of its outputs and
+    each output's restore lock."""
 
 
 def orphan_removal(  # noqa: PLR0913 - the instance beside the run's locks and writes
@@ -475,25 +569,24 @@ def orphan_removal(  # noqa: PLR0913 - the instance beside the run's locks and w
     instance: str,
     why: str,
     *,
-    hold: Hold,
-    apply: Callable[[OrphanRemoval], None],
+    writes: RemovalWrites,
     project_root: pathlib.Path,
     cache_dir: pathlib.Path,
     default_state_dir: pathlib.Path,
     published: cache.Published,
 ) -> OrphanRemoval | None:
     """What the removal of ``instance``, an instance of ``info``'s stage that no plan holds,
-    deletes, handed to ``apply``: the run's writes, or a prediction's foresight of them, which
-    writes nothing and raises the first problem those writes meet
-    (``status._Walk._foresee_removal``). One whose key left the plan of a mapped stage (``info``
-    the template's, ``why`` ``KEY_LEFT_THE_PLAN``), or one a stage that is no longer mapped
-    keeps from when it was (``no_longer_mapped``). The one decision the run's engine and each
-    prediction's walk take for each such instance.
+    deletes, deleted through ``writes`` (``_delete``): the run's writes, or a prediction's
+    foresight of them, which writes nothing and raises the first problem those writes meet. One
+    whose key left the plan of a mapped stage (``info`` the template's, ``why``
+    ``KEY_LEFT_THE_PLAN``), or one a stage that is no longer mapped keeps from when it was
+    (``no_longer_mapped``). The one decision and the one sequence of writes the run's engine and
+    each prediction's walk take for each such instance.
 
-    It holds WRITE on the instance's outputs (``hold``), the lock a run writing them holds, so a
-    run of an older plan still writing the instance finishes first and the outputs it wrote go
-    too. Under that lock it reads the lock and the records of every state directory again, and
-    keeps the instance when they no longer name ``info``'s stage
+    It holds WRITE on the instance's outputs (``RemovalWrites.hold``), the lock a run writing
+    them holds, so a run of an older plan still writing the instance finishes first and the
+    outputs it wrote go too. Under that lock it reads the lock and the records of every state
+    directory again, and keeps the instance when they no longer name ``info``'s stage
     (``expansion.recorded_instance_of``): a ``--no-commit`` run of a variant of the same name,
     between the scan and the lock, makes these files that variant's. It lists the instance's
     files under the lock too, so a lock or listing written since the scan goes with them. Its
@@ -501,9 +594,9 @@ def orphan_removal(  # noqa: PLR0913 - the instance beside the run's locks and w
     (``orphan_outputs``). An output holding a user's file (``ownership.refuse_output_replacements``,
     each output's own ``*.pvt`` files being members of its claims, every ``*.pvt`` read as
     ``published`` leaves the cache), a legacy record with no paths, a lock or record that cannot
-    be read, a lock ``hold`` cannot take or an error of ``apply`` keeps the instance, with a
-    warning: None. ``exceptions.RunStopped``, which ``hold`` raises once the run stops, passes,
-    and the instance stays."""
+    be read, a lock that cannot be taken or a write that fails keeps the instance, with a
+    warning: None. ``exceptions.RunStopped``, which the run's hold raises once the run stops,
+    passes, and the instance stays."""
     of = info["name"]
     state_dir = registry.get_stage_state_dir(info, default_state_dir)
     stage_lock = lock.StageLock(instance, lock.get_stages_dir(state_dir))
@@ -516,7 +609,7 @@ def orphan_removal(  # noqa: PLR0913 - the instance beside the run's locks and w
             )
             for identity in orphan_outputs(instance, before.lock_data, before.records.values())
         ]
-        with hold(state_dir / "locks", requests):
+        with writes.hold(state_dir / "locks", requests):
             found = instance_records(stage_lock, record_dirs, cache_dir=cache_dir)
             if found.membership != of:
                 _logger.info(
@@ -531,15 +624,27 @@ def orphan_removal(  # noqa: PLR0913 - the instance beside the run's locks and w
                 stage_lock,
                 found,
                 files=instance_files([info], default_state_dir=default_state_dir).get(instance, []),
+                state_dir=state_dir,
                 project_root=project_root,
                 cache_dir=cache_dir,
                 published=published,
+                view=writes.view,
             )
-            apply(removal)
+            _delete(instance, removal, writes)
             return removal
     except (exceptions.PivotError, state_mod.StateDBError, OSError) as exc:
         _logger.warning("Cannot remove '%s', %s: %s", instance, why, exc)
     return None
+
+
+def _delete(instance: str, removal: OrphanRemoval, writes: RemovalWrites) -> None:
+    """Delete what ``removal`` of ``instance`` names, through ``writes``: its outputs, then every
+    ``nocommit:`` record, then its listings, restart proof and lock, the lock last, so a removal
+    cut short leaves what names the instance to the next run. The cache keeps every object."""
+    writes.remove_outputs(instance, removal)
+    for state_dir in removal.record_dirs:
+        writes.clear_record(instance, state_dir)
+    writes.remove_files(removal.files)
 
 
 def _removal_of(  # noqa: PLR0913 - what the instance records beside where its files are
@@ -548,12 +653,16 @@ def _removal_of(  # noqa: PLR0913 - what the instance records beside where its f
     found: InstanceRecords,
     *,
     files: list[pathlib.Path],
+    state_dir: pathlib.Path,
     project_root: pathlib.Path,
     cache_dir: pathlib.Path,
     published: cache.Published,
+    view: state_dir_mod.View,
 ) -> OrphanRemoval:
-    """What removing ``instance``, whose lock is ``stage_lock``, deletes by what it records
-    (``found``), its ``files`` beside its lock among it.
+    """What removing ``instance``, whose lock is ``stage_lock`` and whose stage keeps its state in
+    ``state_dir``, deletes by what it records (``found``), its ``files`` beside its lock among it,
+    its outputs' check reading the workspace through ``view`` (the walk's, as the run's writes
+    before the removal leave it; the disk for the run).
 
     Raises:
         ValidationError: A record with no paths, or one no output of it can have
@@ -562,7 +671,7 @@ def _removal_of(  # noqa: PLR0913 - what the instance records beside where its f
     """
     lock_data, records = found.lock_data, found.records
     outputs = orphan_outputs(instance, lock_data, records.values())
-    paths = sorted(project_root / path for recorded in outputs.values() for path in recorded)
+    paths = _output_paths(outputs, project_root)
     committed_paths = dict[types.ArtifactIdentity, pathlib.Path]()
     locked = dict[pathlib.Path, types.HashInfo]()
     if lock_data is not None and "output_paths" in lock_data:
@@ -592,8 +701,9 @@ def _removal_of(  # noqa: PLR0913 - what the instance records beside where its f
         [ownership.stage_output(ownership.normalized(path), instance) for path in paths],
         lambda path: ownership.stage_members(path, claims),
         published=published,
+        view=view,
     )
-    return OrphanRemoval(paths, claims, list(records), files)
+    return OrphanRemoval(paths, claims, list(records), files, state_dir)
 
 
 def orphan_reason(pipeline: registry.PipelineLike, stage: str) -> str:

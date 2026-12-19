@@ -19,7 +19,7 @@ import lmdb
 
 from pivot import exceptions, run_history
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, mounts
+from pivot.storage import artifact_lock, cache, mounts
 from pivot.types import FileHashEntry
 
 logger = logging.getLogger(__name__)
@@ -74,6 +74,20 @@ _MAX_KEY_SIZE = 511
 
 def _db_full_message(path: pathlib.Path) -> str:
     return f"State cache is full ({_MAP_SIZE // (1024**3)}GB limit). Delete {path}/ to reset."
+
+
+# The file a write transaction holds its flock on, beside the database's own files
+_WRITE_LOCK = "pivot-write.lock"
+
+
+def _lmdb_path(state_dir: pathlib.Path) -> pathlib.Path:
+    """The database directory of the state directory ``state_dir``, resolved."""
+    return (state_dir / "state.lmdb").resolve()
+
+
+def _cannot_write(lmdb_path: pathlib.Path) -> StateDBError:
+    """``StateDB``'s refusal to write a database whose environment opened read-only."""
+    return StateDBError(f"State database {lmdb_path} cannot be written by this user")
 
 
 # How long a best-effort write-back waits for another process's write lock: a fraction of a
@@ -559,22 +573,37 @@ class StateDB:
         write_timeout: float = 30.0,
     ) -> None:
         state_dir_mod.make_state_dir(state_dir)
-        lmdb_path = (state_dir / "state.lmdb").resolve()
+        lmdb_path = _lmdb_path(state_dir)
 
         with _fork_gate.transaction():
             self._shared = _acquire_shared_env(lmdb_path)
             env = self._shared["env"]
             if not readonly and env is not None and env.flags()["readonly"]:
                 _release_shared_env(lmdb_path, self._shared)
-                raise StateDBError(f"State database {lmdb_path} cannot be written by this user")
+                raise _cannot_write(lmdb_path)
         self._lmdb_path = lmdb_path
         self._owner_pid = os.getpid()
         self._closed = False
         self._readonly = readonly
         self._write_timeout = write_timeout
-        self._write_lock_path = lmdb_path / "pivot-write.lock"
+        self._write_lock_path = lmdb_path / _WRITE_LOCK
         self._identity_devices = dict[int, bool]()
         self._known = dict[str, FileHashEntry]()
+
+    @staticmethod
+    def write_problem(
+        state_dir: pathlib.Path, view: state_dir_mod.View
+    ) -> StateDBError | OSError | None:
+        """The error a write to the database of ``state_dir``, which holds one, meets before it
+        writes, as reads through ``view`` tell, or None: the open to write, which refuses a
+        database whose data file this user cannot write, as its environment then opens
+        read-only; then the write transaction's open of its write lock file to read and append,
+        made where none is (``artifact_lock.open_problem``). What only the attempt tells (another
+        writer holding the database past the wait, a full database) is the write's alone."""
+        lmdb_path = _lmdb_path(state_dir)
+        if not view.access(lmdb_path / "data.mdb", os.W_OK):
+            return _cannot_write(lmdb_path)
+        return artifact_lock.open_problem(lmdb_path / _WRITE_LOCK, view)
 
     @property
     def _env(self) -> lmdb.Environment:
