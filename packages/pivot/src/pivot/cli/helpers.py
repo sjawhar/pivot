@@ -400,14 +400,11 @@ def run_removed_instances(
     it alone and still removes the orphans. ``pivot status`` asks only this, so it promises
     exactly the removals the run makes, and it names each stage's outcome whatever the run
     refuses."""
-    from pivot import compose
     from pivot import status as status_mod
     from pivot.storage import workspace
     from pivot.types import OnError
 
     pipeline = get_pipeline()
-    if not isinstance(pipeline, compose.Pipeline):
-        return {}, workspace.DISK
     named = (
         None
         if targets is None

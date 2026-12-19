@@ -1,0 +1,247 @@
+"""Each command that predicts the run, beside the run, where the state database cannot take the
+writes the run makes: its filesystem refuses ``flock()``, which every write takes first
+(``state.write_lock_refusal``), or an instance's output lies on the way to the project's other
+state database, whose record the instance's removal clears there (``ownership._metadata_controls``).
+"""
+
+from __future__ import annotations
+
+import errno
+import fcntl
+import functools
+import json
+import os
+from typing import TYPE_CHECKING
+
+import pytest
+
+from pivot import cli
+from tests import conftest, helpers
+from tests.cli import map_removal_project
+from tests.cli import test_skip_decision_agreement as agreement
+
+if TYPE_CHECKING:
+    import pathlib
+    from collections.abc import Callable
+
+    import click.testing
+
+_CHAIN = """\
+from __future__ import annotations
+
+from pivot.compose import Pipeline, stage
+
+
+@stage
+def first(text: str) -> str:
+    return text.upper()
+
+
+@stage
+def second(text: str) -> str:
+    return text + "!"
+
+
+with Pipeline("test") as pipeline:
+    second(first(pipeline.input("input.txt")))
+"""
+
+_STAGES = ("test/first", "test/second")
+
+# Each command that takes the run's refusals at its start: the runs, their predictions and commit
+_REFUSING: dict[str, tuple[str, ...]] = {
+    "repro": ("repro", "--json"),
+    "run": ("run", *_STAGES, "--json"),
+    "leave_out_run": ("repro", "--all", "--keep-going", "--json"),
+    "explain": ("repro", "--explain"),
+    "dry_run": ("repro", "--dry-run", "--json"),
+    "dry_run_text": ("repro", "--dry-run"),
+    "leave_out": ("repro", "--all", "--keep-going", "--dry-run", "--json"),
+    "run_dry_run": ("run", *_STAGES, "--dry-run", "--json"),
+    "run_explain": ("run", *_STAGES, "--explain"),
+    "commit": ("commit",),
+}
+
+# The commands that serve a database the run refuses to write, as a read-only replica's reader
+_SERVING: dict[str, tuple[str, ...]] = {
+    "status": ("status",),
+    "status_explain": ("status", "--explain"),
+    "verify": ("verify",),
+}
+
+
+def _helper_refusing_in(
+    directory: pathlib.Path, real: Callable[[int, int], None], fd: int, operation: int
+) -> None:
+    """``fcntl.flock`` where only the filesystem of ``directory`` refuses it (ENOSYS, as Lustre
+    mounted without `flock`): a lock on a file ``directory`` holds is refused, any other taken."""
+    held = os.fstat(fd)
+    if held.st_dev == os.stat(directory).st_dev and held.st_ino in {
+        entry.inode() for entry in os.scandir(directory)
+    }:
+        raise OSError(errno.ENOSYS, os.strerror(errno.ENOSYS))
+    real(fd, operation)
+
+
+def _helper_errors(result: click.testing.Result) -> list[str]:
+    return [line for line in result.stderr.splitlines() if line.startswith("Error: ")]
+
+
+def _helper_started(result: click.testing.Result) -> list[str]:
+    """Each stage a streamed run started."""
+    return [
+        line
+        for line in result.stdout.splitlines()
+        if line.startswith("{") and '"type": "stage_start"' in line
+    ]
+
+
+def _helper_lock_files(root: pathlib.Path) -> dict[str, bytes]:
+    stages = root / ".pivot" / "stages"
+    return {str(path.relative_to(stages)): path.read_bytes() for path in stages.rglob("*.lock")}
+
+
+def test_the_run_and_each_plan_prediction_refuse_where_the_state_database_refuses_flock(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The state database's filesystem alone refuses ``flock()``, which each write to the
+    database takes first, and test/first's input changed. The run refuses at its start, before
+    any stage, in one line naming the database's write lock; each command that predicts the run
+    or runs it (its dry runs and ``--explain``), and commit, which records no stage, refuse with
+    that line. The commands that serve (`pivot status`, its `--explain`, `pivot verify`) refuse
+    nothing, and `pivot status --json` and `stage_decisions` name each stage's outcome alike, as
+    for a database this user cannot write."""
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "data" / "raw").mkdir(parents=True)
+        (root / "data" / "raw" / "input.txt").write_text("one\n")
+        (root / "pipeline.py").write_text(_CHAIN)
+        seeded = runner.invoke(cli.cli, ["repro"])
+        assert seeded.exit_code == 0, seeded.output
+        (root / "data" / "raw" / "input.txt").write_text("two\n")
+        locks = _helper_lock_files(root)
+        database = (root / ".pivot" / "state.lmdb").resolve()
+        monkeypatch.setattr(
+            fcntl, "flock", functools.partial(_helper_refusing_in, database, fcntl.flock)
+        )
+
+        refused = {
+            surface: runner.invoke(cli.cli, list(args)) for surface, args in _REFUSING.items()
+        }
+        served = {surface: runner.invoke(cli.cli, list(args)) for surface, args in _SERVING.items()}
+        status = runner.invoke(cli.cli, ["status", "--json"])
+        decided = {row["stage"]: row["outcome"] for row in agreement._api_rows(root)}
+        after = _helper_lock_files(root)
+
+    error = f"Error: {os.strerror(errno.ENOSYS)}: {database / 'pivot-write.lock'}"
+    assert {
+        surface: (result.exit_code, _helper_errors(result), _helper_started(result))
+        for surface, result in refused.items()
+    } == dict.fromkeys(_REFUSING, (1, [error], list[str]())), {
+        surface: result.output for surface, result in refused.items()
+    }
+    assert {surface: error in _helper_errors(result) for surface, result in served.items()} == (
+        dict.fromkeys(_SERVING, False)
+    ), {surface: result.output for surface, result in served.items()}
+    assert (status.exit_code, _helper_errors(status)) == (0, []), status.output
+    shown = {row["name"]: row["outcome"] for row in json.loads(status.stdout)["stages"]}
+    assert decided["test/first"] == "run", decided
+    assert shown == decided, (shown, decided)
+    assert after == locks, "a command recorded a stage the run refuses"
+
+
+def _helper_removal_warnings(stderr: str) -> list[str]:
+    """Each warning of a removal that keeps its instance, as ``stderr`` gives it: the line that
+    names the instance, with each line after it that goes on with it (an indented line, and the
+    remedy of a refusal of a control path)."""
+    warnings = list[str]()
+    for line in stderr.splitlines():
+        if line.startswith("Cannot remove "):
+            warnings.append(line)
+        elif warnings and (line.startswith("  ") or line.startswith("Choose a data path")):
+            warnings[-1] += "\n" + line
+    return warnings
+
+
+def _helper_database_inside(root: pathlib.Path, output: pathlib.Path) -> tuple[str, pathlib.Path]:
+    """`.pivot/state.lmdb` becomes a link to its database moved into the output directory: the
+    output holds where the control path resolves. The refusal's line, and where the output's
+    files are."""
+    database = root / ".pivot" / "state.lmdb"
+    database.rename(output / "db")
+    database.symlink_to(output / "db")
+    return "'data/p/pack@b' overlaps control path 'data/p/pack@b/db'", output
+
+
+def _helper_database_through_link(
+    root: pathlib.Path, output: pathlib.Path
+) -> tuple[str, pathlib.Path]:
+    """The output directory moves to `realt/` behind the link `data/p/pack@b -> ../../realt`, the
+    database to `realt/state.lmdb`, and `.pivot/state.lmdb` becomes a link through the output's
+    link to it: the output is a link on the control path's way. The refusal's line, and where the
+    output's files are."""
+    real = root / "realt"
+    output.rename(real)
+    output.symlink_to("../../realt")
+    database = root / ".pivot" / "state.lmdb"
+    database.rename(real / "state.lmdb")
+    database.symlink_to("../data/p/pack@b/state.lmdb")
+    return "'data/p/pack@b' overlaps the way to control path '.pivot/state.lmdb'", real
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        pytest.param(_helper_database_inside, id="database-inside-the-output"),
+        pytest.param(_helper_database_through_link, id="database-through-the-outputs-link"),
+    ],
+)
+def test_an_orphan_output_on_the_way_to_the_other_state_database_is_kept_by_each_command(
+    tmp_path: pathlib.Path,
+    form: Callable[[pathlib.Path, pathlib.Path], tuple[str, pathlib.Path]],
+) -> None:
+    """A `--no-commit` run over keys a and b left its records in `.pivot`'s database; then
+    `core.state_dir` named `.state`, so `.pivot` is the project's other state directory, and a
+    run of p/plan alone over key a, which expands nothing, made p/plan current without b. Then
+    `.pivot/state.lmdb` resolves through p/pack@b's output (``form``). The run's removal of
+    p/pack@b would delete that output, and with it the way to the database where it clears
+    p/pack@b's record next. That output lies on the way to a control path of the other state
+    directory: the run refuses to remove it, keeping p/pack@b, its output and the database, with
+    one warning, and `pivot status --json` and `pivot repro --dry-run --json` give that warning
+    alike and remove the same instances."""
+    root, home = map_removal_project.project(tmp_path, no_commit=True, plan={"a": 1, "b": 2})
+    (root / ".pivot" / "config.yaml").write_text("core:\n  state_dir: .state\n")
+    map_removal_project.write_plan(root, {"a": 1})
+    _ = map_removal_project.ok(helpers.run_pivot(root, home, "repro", "p/plan"))
+    output = root / "data" / "p" / "pack@b"
+    refused, files_at = form(root, output)
+    before = map_removal_project.files_under(files_at)
+    kept = {name: before[name] for name in ("cut.yaml", "doubled.yaml")}
+    database = (root / ".pivot" / "state.lmdb").resolve()
+
+    status = helpers.run_pivot(root, home, "status", "--json")
+    dry_run = helpers.run_pivot(root, home, "repro", "--dry-run", "--json")
+    ran = helpers.run_pivot(root, home, "repro", "--json")
+
+    shown = {
+        surface: (proc.returncode, _helper_removal_warnings(proc.stderr))
+        for surface, proc in (("status", status), ("dry_run", dry_run), ("run", ran))
+    }
+    warning = (
+        "Cannot remove 'p/pack@b', whose key left the plan: Refusing to restore Git or Pivot "
+        + f"control paths, even with --force:\n  - {refused}\n"
+        + "Choose a data path outside metadata; correct its .pvt sidecar or stage output "
+        + "declaration."
+    )
+    assert shown == dict.fromkeys(("status", "dry_run", "run"), (0, [warning])), {
+        surface: proc.stdout + proc.stderr
+        for surface, proc in (("status", status), ("dry_run", dry_run), ("run", ran))
+    }
+    assert json.loads(dry_run.stdout)["would_remove"] == {
+        "p/cut@b": "its key left the listing of 'p/plan'"
+    }, dry_run.stdout
+    files = map_removal_project.files_under(files_at)
+    assert {name: files.get(name) for name in kept} == kept, sorted(files)
+    assert ((root / ".pivot" / "state.lmdb").resolve(), (database / "data.mdb").is_file()) == (
+        database,
+        True,
+    )

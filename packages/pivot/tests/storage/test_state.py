@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import contextlib
+import errno
+import fcntl
+import functools
 import json
 import logging
 import multiprocessing
@@ -776,6 +779,46 @@ def test_a_write_open_and_its_prediction_refuse_a_database_with_one_error(
     expected = message.format(lmdb=lmdb_path)
     assert (type(predicted), str(predicted)) == (refusal, expected)
     assert str(opened.value) == expected
+
+
+def _helper_refusing_flock(number: int, _fd: int, _operation: int) -> None:
+    """``fcntl.flock`` on a filesystem that refuses it with ``number`` (ENOSYS: Lustre without
+    `flock`; ENOLCK: NFS with no lock manager), for the run's write lock and the probe alike."""
+    raise OSError(number, os.strerror(number))
+
+
+@pytest.mark.parametrize(
+    "number",
+    [
+        pytest.param(errno.ENOLCK, id="ENOLCK"),
+        pytest.param(errno.ENOSYS, id="ENOSYS"),
+        pytest.param(errno.EOPNOTSUPP, id="EOPNOTSUPP"),
+    ],
+)
+def test_a_write_and_its_prediction_meet_one_refusal_of_flock(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, number: int
+) -> None:
+    """The database's filesystem refuses ``flock()`` with ``number``: the run's write, which
+    takes the write lock first (``StateDB._write_transaction``), fails with that refusal, and a
+    prediction's check of that write (``StateDB.write_problem``) reads the same refusal through
+    the shared probe and gives the same error."""
+    with state.StateDB(tmp_path):
+        pass
+    monkeypatch.setattr(fcntl, "flock", functools.partial(_helper_refusing_flock, number))
+
+    predicted = state.StateDB.write_problem(tmp_path, workspace.DISK)
+    with state.StateDB(tmp_path) as state_db, pytest.raises(OSError) as raised:
+        state_db.apply_deferred_writes("p/s@a", DeferredWrites(clear_no_commit_record=True))
+
+    refusal = ("OSError", number, f"[Errno {number}] {os.strerror(number)}")
+    assert [_helper_said(predicted), _helper_said(raised.value)] == [refusal] * 2
+
+
+def _helper_said(error: Exception | None) -> tuple[str, int | None, str] | None:
+    """What ``error`` says: its class, its error number and its text; None for none."""
+    if error is None:
+        return None
+    return type(error).__name__, error.errno if isinstance(error, OSError) else None, str(error)
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root writes a file whatever its mode")

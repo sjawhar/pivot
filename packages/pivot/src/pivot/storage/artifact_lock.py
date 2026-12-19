@@ -162,10 +162,18 @@ def flock_refused(path: pathlib.Path) -> OSError | None:
                 fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
             except OSError:
                 return None
+    error = try_flock(fd, fcntl.LOCK_SH)
+    return error if error is not None and error.errno in NO_FLOCK_ERRNO else None
+
+
+def try_flock(fd: int, operation: int) -> OSError | None:
+    """The error ``fd``'s flock ``operation`` (``fcntl.LOCK_SH`` or ``fcntl.LOCK_EX``) meets,
+    tried without waiting, else None; a lock it takes is let go at once, and ``fd`` is closed
+    either way."""
     try:
-        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.flock(fd, operation | fcntl.LOCK_NB)
     except OSError as error:
-        return error if error.errno in NO_FLOCK_ERRNO else None
+        return error
     else:
         # A process forked meanwhile shares the descriptor, which a close alone leaves locked
         fcntl.flock(fd, fcntl.LOCK_UN)
@@ -210,7 +218,7 @@ def open_problem(path: pathlib.Path, view: state_dir_mod.View) -> OSError | None
         return state_dir_mod.os_error(errno.ENXIO, path)
     if stat.S_ISREG(mode):
         try:
-            read_only = state_dir_mod.on_read_only(path)
+            read_only = state_dir_mod.on_read_only(view, path)
         except OSError:
             # A filesystem that gives no statfs: no read tells a read-only mount there
             read_only = False

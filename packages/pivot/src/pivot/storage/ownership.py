@@ -601,7 +601,7 @@ def _is_member(  # noqa: PLR0913 - the sidecar beside where its content is read
     return data is None or _current_hash(located, published, view) in members[pvt_path]
 
 
-def _read_sidecar(
+def read_sidecar(
     path: pathlib.Path, published: cache.Published, view: state_dir_mod.View
 ) -> track.PvtData | None:
     """The ``.pvt`` at ``path`` as the run reads it once its downloads and its writes before the
@@ -630,7 +630,7 @@ def _find_sidecars(  # noqa: PLR0913 - the walk's bounds beside what it reads
 ) -> None:
     """Add to ``found`` each sidecar that claims ``output_path`` or a directory above it, up to
     the project root ``root``, read as the run's downloads leave it (``published``,
-    ``_read_sidecar``) and through ``view``; a tracked path's own restore looks at none.
+    ``read_sidecar``) and through ``view``; a tracked path's own restore looks at none.
     ``checked`` holds the paths already looked at."""
     root_prefix = os.path.join(root, "")
     # Normalized absolute strings: is_relative_to is a prefix test, parent is dirname
@@ -642,7 +642,7 @@ def _find_sidecars(  # noqa: PLR0913 - the walk's bounds beside what it reads
             current_path = pathlib.Path(current)
             pvt_path = track.get_pvt_path(current_path)
             if pvt_path.is_file() or pvt_path.is_symlink():
-                data = _read_sidecar(pvt_path, published, view)
+                data = read_sidecar(pvt_path, published, view)
                 if data is None or pvt_path.parent / data["path"] == current_path:
                     found[pvt_path] = SidecarOverlap(
                         tracked_path=None if data is None else current_path,
@@ -662,7 +662,7 @@ def _find_in_tree(  # noqa: PLR0913 - the walk's place beside what it reads
     moved_to: pathlib.Path | None = None,
 ) -> None:
     """Add to ``found`` each ``*.pvt`` under ``output_path`` that is not one of its members, read
-    as the run's downloads leave it (``published``, ``_read_sidecar``, ``_is_member``), and each
+    as the run's downloads leave it (``published``, ``read_sidecar``, ``_is_member``), and each
     directory there Pivot cannot read, each read through ``view``: a prediction's leaves out,
     unread, each entry the run's writes before it remove (``View.skipped``), and takes a link
     whose resolution meets one (``View.removed``), which ``os.walk`` lists as a directory, for
@@ -697,7 +697,7 @@ def _find_in_tree(  # noqa: PLR0913 - the walk's place beside what it reads
                 continue
             located = pathlib.Path(dirpath) / name
             pvt_path = located if moved_to is None else output_path / located.relative_to(moved_to)
-            data = _read_sidecar(located, published, view)
+            data = read_sidecar(located, published, view)
             if members is None:
                 members = members_of(output_path) if members_of is not None else {}
             if _is_member(pvt_path, data, members, located, published, view):
@@ -891,8 +891,8 @@ def _restore_members(
             )
         case ReplacementKind.TRACKED:
             # A tracked path's own content: what the restore writes and what its sidecar lists now
-            current = track.read_pvt_file(track.get_pvt_path(output_path))
             published = target["published"]
+            current = read_sidecar(track.get_pvt_path(output_path), published, target["view"])
             return _hash_members(
                 output_path,
                 (
@@ -986,7 +986,9 @@ def _metadata_controls(
     it. Replacing such an entry, or a directory holding it, cuts the control path off as
     replacing the control path does: a symlink on the way, or a directory the walk leaves again
     by ``..``. The refusal keeps every write of the run from removing one of them, so the disk
-    shows them as the run and every prediction alike find them.
+    shows them as the run and every prediction alike find them. The state directory's control
+    paths are those of each readable state directory (``state_dir.readable_state_dirs``): a
+    removal reads and clears ``nocommit:`` records in the other one's database too.
 
     The physical root and layout are cache-key inputs: repointing a root or linked object store
     must not reuse the controls resolved through its previous binding.
@@ -997,7 +999,11 @@ def _metadata_controls(
             *(base / ".git" for base in {root, physical_root}),
             *(base / ".pivot" for base in {root, physical_root} if marker_is_state),
             *config_io.control_paths(root),
-            *state_dir_mod.control_paths(state_root),
+            *(
+                control
+                for state_dir in state_dir_mod.readable_state_dirs(state_root)
+                for control in state_dir_mod.control_paths(state_dir)
+            ),
             lock.get_stages_dir(state_root),
             *naming.control_paths(cache_root, layout),
         }

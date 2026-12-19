@@ -8,16 +8,19 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
+import pytest
 import yaml
 
-from pivot import types
+from pivot import cli, types
 from pivot.storage import cache, listing
-from tests import helpers
+from tests import conftest, helpers
 from tests.cli import test_skip_decision_agreement as agreement
 from tests.storage import test_cache_tree_links as tree_links
 
 if TYPE_CHECKING:
     import pathlib
+
+    import click.testing
 
 # p/pack is mapped over the files of p/plan's directory output
 _PIPELINE = """\
@@ -142,3 +145,115 @@ def test_each_prediction_finds_an_older_locks_inline_listing_without_storing_it(
         "p/pack@b": "skip",
     }
     assert listing_object.read_bytes() == listed, "the run stored the inline listing"
+
+
+# p/mirror copies p/plan's directory output into its own, and p/pack is mapped over p/mirror's:
+# the two directories list the same files, so one listing records both
+_MIRRORED_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, loaders, stage
+
+
+@stage
+def plan(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
+
+
+@stage
+def mirror(
+    files: dict[str, dict[str, int]],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return dict(files)
+
+
+@stage
+def pack(entry: dict[str, int]) -> str:
+    return str(entry["value"] * 2)
+
+
+with Pipeline("p") as pipeline:
+    pack(pipeline.map(mirror(plan(pipeline.input("plan.yaml", t=dict[str, int])))))
+"""
+
+
+@pytest.fixture
+def bucket(moto_services: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> helpers.S3Bucket:
+    """A fresh bucket on the in-process moto server, as the remote ``s3://<bucket>/cache``."""
+    return helpers.reached_s3_bucket(moto_services["s3"], monkeypatch)
+
+
+def _helper_cli(
+    runner: click.testing.CliRunner, listing_object: pathlib.Path, *argv: str
+) -> click.testing.Result:
+    """`pivot <argv>` in this process, in the project of the working directory, with the cache
+    lacking ``listing_object``, as a fresh clone lacks it."""
+    listing_object.unlink(missing_ok=True)
+    return runner.invoke(cli.cli, list(argv))
+
+
+def _helper_restored(result: click.testing.Result, output: pathlib.Path) -> tuple[int, bytes]:
+    """The exit code of ``result``, a command that restores ``output``, and the bytes it left
+    there (empty where it left none)."""
+    return result.exit_code, output.read_bytes() if output.is_file() else b""
+
+
+def test_each_command_that_expands_finds_the_listing_two_older_locks_hold(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, bucket: helpers.S3Bucket
+) -> None:
+    """p/plan's and p/mirror's locks are an older pivot's, each listing its directory inline, and
+    both directories list the same files, so they record one listing L; no listing file stands
+    beside them, the cache lacks L, and the remote holds nothing. The run reads p/plan's lock
+    first, storing L in the cache, and p/mirror's finds it there: p/pack expands over a and b.
+    `pivot list`, `pivot dag`, `pivot checkout` and `pivot pull p/pack` each walk the two locks in
+    that order, keeping L where each lock read stores it, also p/mirror's, whose walk's model of
+    the cache already held L, and expand p/pack as the run does: the list and the graph name its
+    two instances, and the checkout and the pull restore p/pack@a's output, which was gone."""
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "pipeline.py").write_text(_MIRRORED_PIPELINE)
+        (root / "data" / "raw").mkdir(parents=True)
+        (root / "data" / "raw" / "plan.yaml").write_text("a: 1\nb: 2\n")
+        (root / ".pivot" / "config.yaml").write_text(
+            yaml.safe_dump({"remotes": {"origin": bucket.remote.url}})
+        )
+        assert runner.invoke(cli.cli, ["repro"]).exit_code == 0
+        stages_dir = root / ".pivot" / "stages"
+        (listed,) = {
+            _helper_as_an_older_pivot_wrote_it(
+                stages_dir / f"{stage}.lock",
+                listing.output_listing_path(stages_dir, types.ArtifactIdentity(stage, None)),
+            )
+            for stage in ("p/plan", "p/mirror")
+        }
+        listing_object = cache.get_cache_path(
+            root / ".pivot" / "cache" / "files", listing.digest(listed)
+        )
+        packed = root / "data" / "p" / "pack@a.txt"
+        packed_bytes = packed.read_bytes()
+
+        templates = json.loads(_helper_cli(runner, listing_object, "list", "--json").stdout)[
+            "templates"
+        ]
+        graph = _helper_cli(runner, listing_object, "dag", "--stages").stdout
+        packed.unlink()
+        checked_out = _helper_restored(_helper_cli(runner, listing_object, "checkout"), packed)
+        packed.unlink(missing_ok=True)
+        pulled = _helper_restored(_helper_cli(runner, listing_object, "pull", "p/pack"), packed)
+        ran = _helper_cli(runner, listing_object, "repro", "--jsonl")
+        ran_graph = runner.invoke(cli.cli, ["dag", "--stages"]).stdout
+
+    instances = sorted(name for name in helpers.completed_stages(ran.stdout) if "@" in name)
+    assert instances == ["p/pack@a", "p/pack@b"], ran.output
+    assert {
+        "list": {template["name"]: template["instances"] for template in templates},
+        "dag": graph,
+        "checkout": checked_out,
+        "pull": pulled,
+    } == {
+        "list": {"p/pack": instances},
+        "dag": ran_graph,
+        "checkout": (0, packed_bytes),
+        "pull": (0, packed_bytes),
+    }

@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 
     from pivot import parameters
     from pivot import state_dir as state_dir_mod
-    from pivot.storage import ownership, track, workspace
+    from pivot.storage import ownership, track
     from pivot.storage import store as store_mod
 
 
@@ -37,7 +37,8 @@ class StageCode(NamedTuple):
     decision compares, and what the worker that runs it is sent."""
 
     manifest: dict[str, str]
-    """``ensure_fingerprint``'s, as ``worker.WorkerStageInfo.fingerprint`` sends it."""
+    """``ensure_fingerprint``'s, each ``@no_fingerprint`` code file's entry as the view reads it
+    (``registry.stage_code_files``), as ``worker.WorkerStageInfo.fingerprint`` sends it."""
     effective: dict[str, str]
     """``manifest`` with the marks of the user modules it uses that changed after pivot loaded
     them or whose source pivot cannot read (``source_marked_fingerprint``)."""
@@ -67,26 +68,24 @@ def stage_code(
     ``pivot commit`` take a stage's code from. What the fingerprint sets in ``info`` beside the
     manifest (``unsafe_fingerprint``, ``read_submodules``) is read at once, so the worker gets
     what this fingerprint set, whatever a later one sets there. The source check finds the
-    stage's module through ``view`` (``source_marked_fingerprint``).
+    stage's module through ``view`` (``source_marked_fingerprint``), and a ``@no_fingerprint``
+    stage's code files are read through ``view`` as its fingerprint reads them
+    (``registry.stage_code_files``), whenever that fingerprint was computed: one the run's
+    earlier writes remove fails the stage as its fingerprint fails once the file is gone, and one
+    they lead to another file gives the entry a fingerprint computed then gives.
 
     Raises:
-        PivotError: The stage's definition cannot be fingerprinted.
+        PivotError: The stage's definition cannot be fingerprinted, on the disk or through
+            ``view``.
     """
-    manifest = pipeline.ensure_fingerprint(info["name"])
+    cached = pipeline.ensure_fingerprint(info["name"])
     unsafe = info["unsafe_fingerprint"]
     submodules = info["read_submodules"] if "read_submodules" in info else ()
+    code_files = registry.stage_code_files(info, project_root, view, cached)
+    manifest = code_files.manifest
+    declared = tuple(str(code_file.spelled.absolute()) for code_file in code_files.files)
     token, sources = loaded_source.stage_records(
         manifest, info["source_evidence"].records if "source_evidence" in info else None
-    )
-    declared = (
-        tuple(
-            str(code_file.spelled.absolute())
-            for code_file in registry.code_files(
-                info["func"], info["code_deps"], project_root, info["name"]
-            )
-        )
-        if info["no_fingerprint"]
-        else ()
     )
     effective = source_marked_fingerprint(
         manifest,
@@ -296,7 +295,7 @@ def try_skip_via_run_cache(  # noqa: PLR0913 - the row's restore beside how far 
     restore: bool = True,
     published: cache.Published,
     foreseen: cache.ForeseenRestores | None = None,
-    view: state_dir_mod.View,
+    view: state_dir_mod.View | None = None,
     stop: threading.Event | None = None,
 ) -> RunCacheSkipResult | None:
     """Restore all cached outputs from the run-cache row ``entry``: the local one
@@ -308,9 +307,10 @@ def try_skip_via_run_cache(  # noqa: PLR0913 - the row's restore beside how far 
     before it restores (``cache.Published``; the run's is empty): the read objects' check and the
     restore read the cache as they leave it (``reads.unavailable``,
     ``stage_files.restore_outputs_to_hashes``). The outputs' check reads the workspace through
-    ``view``: a prediction's, as the run's writes before the stage leave it (with ``foreseen``,
-    its ``workspace``); the disk (``workspace.DISK``) for the run. Once ``stop`` is set, a wait
-    for an output's restore lock ends with ``exceptions.RunStopped``.
+    ``foreseen``'s ``workspace``, where given, else through ``view``: a prediction's decision's,
+    as the run's writes before the stage leave it; the disk (``workspace.DISK``) for the run.
+    Once ``stop`` is set, a wait for an output's restore lock ends with
+    ``exceptions.RunStopped``.
 
     No lock records the entry's outputs until one is written (never, under ``--no-commit``), so
     each restore records the ``*.pvt`` members it writes as the stage's (``claims``) first. An
@@ -884,15 +884,15 @@ class Step:
         self.decision = decision
 
     def read_lock(
-        self, view: state_dir_mod.View, foresee: lock.ForeseenStores | None
+        self, foresee: lock.ForeseenStores | None
     ) -> tuple[lock.StageLock, LockData | None]:
-        """The stage's lock and what it records, read through ``view``, None for a stage that
-        has not run; a lock an older pivot wrote stores its inline listings in the cache, or,
-        with ``foresee``, a prediction's, writes nothing and keeps them in the walk's model of it
-        (``lock.StageLock.read``)."""
+        """The stage's lock and what it records, None for a stage that has not run, read through
+        the disk, or with ``foresee``, a prediction's, through its view (``lock.view_of``); a lock
+        an older pivot wrote stores its inline listings in the cache, or, with ``foresee``, writes
+        nothing and keeps them in the walk's model of it (``lock.StageLock.read``)."""
         stage_lock = lock.StageLock(self.name, lock.get_stages_dir(self.state_dir))
         return stage_lock, stage_lock.read(
-            cache_dir=self.store.cache_dir, view=view, foresee=foresee
+            cache_dir=self.store.cache_dir, view=lock.view_of(foresee), foresee=foresee
         )
 
     def decide(  # noqa: PLR0913 - the observer's sources beside the decision's own inputs
@@ -907,30 +907,28 @@ class Step:
         unreadable_listings: Mapping[ArtifactIdentity, str] | None = None,
         tracked: TrackedFiles = UNTRACKED,
         remote: RemoteRead | None = None,
-        view: state_dir_mod.View,
         published: cache.Published,
-        foresee: workspace.Foreseen | None,
+        foresee: lock.ForeseenStores | None,
     ) -> Decided:
         """Open the stage's state database (``open_db``, after the settle's artifact locks, as the
         settle opens it once it holds them), read the stage's lock (``read_lock``), observe the
         workspace through that database, tracked files as ``tracked`` counts them and the cache
         as ``published`` says the run's downloads leave it (the run's is empty), the workspace
-        through ``view`` (a prediction's, as the run's writes before the stage leave it; the
-        disk for the run), and decide the stage on them (``skip.decide``), dependencies taking
-        ``known``'s hashes before the disk's. ``foresee`` is a prediction's view, the one it reads
-        through: its read of a lock an older pivot wrote keeps the listings that lock holds inline
-        in ``published``, writing nothing (``lock.ForeseenStores``); None for the run and
-        ``pivot commit``, whose read stores them in the cache. A stage that waits on producers
-        decides with no lock where its lock cannot be read: a run reads that lock when it settles
-        the stage, once those producers are current; ``recovering`` names those of them that come
-        up to date without running (``skip.decide``). The step keeps None as its decision first
-        and the decision once it returns."""
+        through ``foresee``'s view (a prediction's, as the run's writes before the stage leave
+        it; the disk for the run, ``lock.view_of``), and decide the stage on them
+        (``skip.decide``), dependencies taking ``known``'s hashes before the disk's. ``foresee``
+        is a prediction's stores, whose model of the cache is ``published``: its read of a lock an
+        older pivot wrote keeps the listings that lock holds inline there, writing nothing
+        (``lock.ForeseenStores``); None for the run and ``pivot commit``, whose read stores them
+        in the cache. A stage that waits on producers decides with no lock where its lock cannot
+        be read: a run reads that lock when it settles the stage, once those producers are
+        current; ``recovering`` names those of them that come up to date without running
+        (``skip.decide``). The step keeps None as its decision first and the decision once it
+        returns."""
         self.tell(None)
         state_db = open_db()
         try:
-            stage_lock, lock_data = self.read_lock(
-                view, None if foresee is None else lock.ForeseenStores(published, foresee)
-            )
+            stage_lock, lock_data = self.read_lock(foresee)
         except Exception:  # noqa: BLE001 - any error reading the lock, which the run meets later
             if not waits_on:
                 raise
@@ -951,7 +949,7 @@ class Step:
             file_hash_entries=entries,
             unreadable_listings=unreadable_listings,
             restored=tracked.restored,
-            view=view,
+            view=lock.view_of(foresee),
             remote=remote,
             hashed_dirs=hashed_dirs,
             published=published,

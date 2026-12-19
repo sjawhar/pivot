@@ -658,6 +658,7 @@ The coordinator sends original absolute declared spellings as transient `WorkerS
 | Comment/whitespace change in source file       | ✅        | Not separately tested — file hash changes on any content change                 |
 | Helper function in different file              | ❌        | Not detected unless listed in `code_deps`                                       |
 | Missing `code_deps` file raises error          | ✅        | `test_no_fingerprint.py::test_no_fingerprint_missing_code_deps_file`            |
+| `code_deps` file the run's start removes (inside an old instance's output), a `..` after a link it removes included | ✅ (every prediction and a watch session's run fail it as a one-shot run does; a file a module load recorded is not read) | `tests/cli/test_code_file_predictions.py` |
 | Mixed pipeline (AST + no_fingerprint)          | ✅        | `test_no_fingerprint.py::test_no_fingerprint_mixed_pipeline`                    |
 | Skip on unchanged (second run)                 | ✅        | `test_no_fingerprint.py::test_no_fingerprint_stage_skips_when_unchanged`        |
 | A default added to the stage or to a helper it calls, also as a `__defaults__` or `__kwdefaults__` subclass whose methods run code, while a retained pipeline holds the stage's memo | 🚫 (memo kept, equal to an uncached file-hash fingerprint: the stage reads no default and the memo check runs no code of one) | `test_registry_default_values.py::test_file_hash_stage_keeps_its_memo_and_reads_no_defaults` |

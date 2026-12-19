@@ -10,48 +10,32 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, final
 
-from pivot import config, display, exceptions, project, registry, skip, types
-from pivot.storage import cache, lock
+from pivot import config, display, exceptions, project, registry, skip, state_dir, types
+from pivot.storage import lock
 from pivot.storage import store as store_mod
 
 if TYPE_CHECKING:
     import pathlib
     from collections.abc import Sequence
 
-    from pivot import state_dir
     from pivot.registry import RegistryStageInfo
     from pivot.types import LockData
-
-
-def _exists(view: state_dir.View, path: pathlib.Path) -> bool:
-    """``pathlib.Path.exists`` of ``path`` read through ``view``: False where its ``stat``
-    meets no file (``cache.NO_FILE_ERRNO``) or the path cannot be encoded, and any other error
-    raised, as that method gives them."""
-    try:
-        view.stat(path)
-    except OSError as error:
-        if error.errno not in cache.NO_FILE_ERRNO:
-            raise
-        return False
-    except ValueError:
-        return False
-    return True
 
 
 def check_uncached_incremental_outputs(
     execution_order: list[str],
     all_stages: dict[str, RegistryStageInfo],
-    view: state_dir.View,
     foresee: lock.ForeseenStores | None,
 ) -> list[tuple[str, str]]:
-    """Check for incremental artifacts that exist, as ``view`` reads the workspace, without a
-    recorded cache hash in their stage's lock, read through ``view`` too, with ``foresee``
-    (``lock.StageLock.read``). A stage whose lock raises ``OSError`` is left out
+    """Check for incremental artifacts that exist, as ``foresee``'s view reads the workspace
+    (``lock.view_of``), without a recorded cache hash in their stage's lock, read with
+    ``foresee`` (``lock.StageLock.read``). A stage whose lock raises ``OSError`` is left out
     (``incremental_refusal``)."""
     uncached = list[tuple[str, str]]()
     default_state_dir = config.locate_state_dir()
     workspace = store_mod.WorkspaceStore(project.get_project_root(), "", {})
     cache_dir = config.locate_cache_dir() / "files"
+    view: state_dir.View = lock.view_of(foresee)
 
     for stage_name in execution_order:
         stage_info = all_stages[stage_name]
@@ -70,7 +54,7 @@ def check_uncached_incremental_outputs(
 
         for out in incremental:
             out_path = workspace.resolve_display_path(out)
-            if _exists(view, out_path) and out.identity not in output_hashes:
+            if state_dir.exists(view, out_path) and out.identity not in output_hashes:
                 uncached.append((stage_name, str(out_path)))
 
     return uncached
@@ -96,18 +80,18 @@ def check_restarted_incremental_outputs(
     all_stages: dict[str, RegistryStageInfo],
     *,
     force: bool,
-    view: state_dir.View,
     foresee: lock.ForeseenStores | None,
 ) -> list[str]:
     """Why each stage in ``execution_order`` is refused by the rule ``skip.decide`` gives
     ``cannot_run`` by (``skip.restart_refusal``): unless ``force``, a stage whose current lock an
     older pivot rewrote over this pivot's, with this pivot's restart proofs still beside it, the
-    lock and the proofs read through ``view``, the lock with ``foresee``
-    (``lock.StageLock.read``). A stage whose lock raises ``OSError`` is left out
+    lock read with ``foresee`` (``lock.StageLock.read``) and the proofs read, as the lock is,
+    through its view (``lock.view_of``). A stage whose lock raises ``OSError`` is left out
     (``incremental_refusal``)."""
     refused = list[str]()
     default_state_dir = config.locate_state_dir()
     cache_dir = config.locate_cache_dir() / "files"
+    view: state_dir.View = lock.view_of(foresee)
     for stage_name in execution_order:
         stage_info = all_stages[stage_name]
         if not lock.keeps_incremental_output(stage_info["outs"]):
@@ -139,7 +123,6 @@ def incremental_refusal(
     *,
     allow_uncached_incremental: bool,
     force: bool,
-    view: state_dir.View,
     foresee: lock.ForeseenStores | None,
 ) -> exceptions.PivotError | None:
     """Why a run must not start ``stage_order``, or None: an incremental output on disk that
@@ -147,17 +130,18 @@ def incremental_refusal(
     or an incremental stage whose lock an older pivot rewrote over this pivot's, as that pivot may
     have restarted the output from empty (unless ``force``, which accepts its lock on purpose).
     A run checks its stages before it starts and each mapped stage's instances before it adds
-    them; each prediction of the run checks the same. ``view`` reads the workspace: the disk at
-    the run's start, and, at an expansion, as the run's removals so far leave it
-    (``expansion.plan_instances``). A lock an older pivot wrote stores the listings it holds
-    inline in the cache as it is read; a prediction's read (``foresee``) writes nothing and keeps
-    them in its model of the cache (``lock.StageLock.read``).
+    them; each prediction of the run checks the same. The workspace is read through
+    ``foresee``'s view (``lock.view_of``): the disk, for the run (None); before any write, at a
+    prediction's start (``lock.ForeseenStores.apart``); and, at an expansion, as the run's
+    removals so far leave it (``expansion.plan_instances``). A lock an older pivot wrote stores
+    the listings it holds inline in the cache as it is read; a prediction's read (``foresee``)
+    writes nothing and keeps them in its model of the cache (``lock.StageLock.read``).
 
     A stage whose lock raises ``OSError`` gives neither refusal: its own decision reads that lock
     and gives it ``cannot_run``, so the run fails it alone, runs nothing of it (its incremental
     output stays), and goes on with every other stage, as for any lock it cannot read."""
     if not allow_uncached_incremental:
-        uncached = check_uncached_incremental_outputs(stage_order, stages, view, foresee)
+        uncached = check_uncached_incremental_outputs(stage_order, stages, foresee)
         if uncached:
             files_list = display.join("\n", [f"  - {stage}: {path}" for stage, path in uncached])
             return exceptions.UncachedIncrementalOutputError(
@@ -171,7 +155,7 @@ def incremental_refusal(
                 )
             )
     restarted = check_restarted_incremental_outputs(
-        stage_order, stages, force=force, view=view, foresee=foresee
+        stage_order, stages, force=force, foresee=foresee
     )
     if restarted:
         return exceptions.RestartedIncrementalOutputError(

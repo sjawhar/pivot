@@ -245,7 +245,7 @@ def restore_outputs_to_hashes(
     recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
     published: cache.Published,
     foreseen: cache.ForeseenRestores | None = None,
-    view: state_dir_mod.View,
+    view: state_dir_mod.View | None = None,
     stop: threading.Event | None = None,
 ) -> bool: ...
 
@@ -267,7 +267,7 @@ def restore_outputs_to_hashes(
     recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
     published: cache.Published,
     foreseen: cache.ForeseenRestores | None = None,
-    view: state_dir_mod.View,
+    view: state_dir_mod.View | None = None,
     stop: threading.Event | None = None,
 ) -> OutputRestoreResult: ...
 
@@ -288,7 +288,7 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
     recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
     published: cache.Published,
     foreseen: cache.ForeseenRestores | None = None,
-    view: state_dir_mod.View,
+    view: state_dir_mod.View | None = None,
     stop: threading.Event | None = None,
 ) -> bool | OutputRestoreResult:
     """Verify outputs match their recorded records and restore cacheable mismatches. A single
@@ -312,11 +312,12 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
     each output it would restore meets before it writes, as reads tell
     (``store.WorkspaceStore.restore_problem``), and stops where the restore stops, at the first
     output it cannot get or that holds empty directories its listing does not record: a
-    prediction of the restore ends as it ends. A prediction's ``view`` reads the workspace as the
-    run's writes before the stage leave it, with ``foreseen`` its ``workspace`` (the run's is the
-    disk, ``workspace.DISK``): the check hashes an output as they leave it (``_checked_hash``),
-    the listing committed beside ``listing_lock`` is read through it (``_ListingOnce``), and the
-    restore's checks read through it.
+    prediction of the restore ends as it ends. The workspace is read through ``foreseen``'s
+    ``workspace`` where it is given, else through ``view``, which only a caller with no
+    ``foreseen`` passes: a prediction's decision's, as the run's writes before the stage leave it,
+    or the disk (``workspace.DISK``), the run's. The check hashes an output as they leave it
+    (``_checked_hash``), the listing committed beside ``listing_lock`` is read through it
+    (``_ListingOnce``), and the restore's checks read through it.
     ``published`` is what the run's downloads put into the cache before it reads
     (``cache.Published``; the run's is empty): the check hashes an output as they leave it, with
     the listing it compares with read first for the size of an object a link names, asks the
@@ -326,6 +327,9 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
     ``exceptions.RunStopped``. A listing that cannot be restored from is named once while the
     file the read took first is unchanged on disk (``_ListingOnce``).
     """
+    if foreseen is not None:
+        view = foreseen.workspace
+    assert view is not None, "a check that foresees no restore is given the view it reads through"
     unavailable = list[types.ArtifactRef]()
     empty_dirs_unrecorded = list[types.ArtifactRef]()
     to_restore = list[types.ArtifactRef]()

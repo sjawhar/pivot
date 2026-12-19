@@ -203,7 +203,9 @@ shares the cache is in its register. A pivot older than this release that re-use
 output during a collection can have that output removed (the grace still protects what it
 newly publishes). Where the filesystem refuses `flock` (NFS mounted `nolock`, some Lustre and
 network filesystems), `pivot gc` refuses to collect at all; collect such a cache with every
-pivot process stopped, or move it to a filesystem with working locks. `pivot gc` cannot detect
+pivot process stopped, or move it to a filesystem with working locks. Where the state
+directory's filesystem refuses it, `pivot repro`, `pivot run` and `pivot commit` refuse at
+their start, since every write to the state database takes a `flock`. `pivot gc` cannot detect
 a mount that keeps locks local to each host (NFS `local_lock`), and must not be run across
 hosts on one.
 
@@ -552,6 +554,9 @@ case of either class is in that class:
      prediction's reads of that remote, as the run reads no row after its own
      such failure; any other failure, such as a digest that does not match, is
      that object's alone, and the remote stays readable.
+   - Under gVisor, `access(2)` refuses a write on a read-only mount for a FIFO or
+     a device too, while its open succeeds, as it does on Linux; so a prediction
+     there refuses a lock the run opens.
 
 A command-line usage error is outside this rule. A process whose real and
 effective user or group differ is not: every access read Pivot makes uses the

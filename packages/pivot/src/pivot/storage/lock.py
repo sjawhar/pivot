@@ -18,6 +18,7 @@ For runtime mutual exclusion during concurrent execution, see
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import dataclasses
 import errno
 import logging
@@ -1325,16 +1326,47 @@ class ForeseenStores(NamedTuple):
     run's finds the stored object."""
     view: workspace.Foreseen
     """The walk's view, through which the store's staging is read, and which each entry its sweep
-    removes and each write bit it sets join (``cache.staging_problem``), as the run keeps them."""
+    removes and each write bit it sets join (``cache.staging_problem``), as the run keeps them;
+    every read given these stores reads the workspace through it too (``view_of``)."""
 
     @classmethod
     def apart(cls, cache_dir: pathlib.Path | None) -> ForeseenStores:
         """For a prediction's read of locks outside its walk (the start's checks and orphan
         scans, ``pivot status``'s report of orphans): a model of the cache at ``cache_dir`` and a
-        view of its own, as before the run writes anything. The walk reads each such lock again
-        before any read of those listings it foresees (``decision_inputs.Step.read_lock``,
-        ``orphans.orphan_removal``), and keeps them in its own model."""
+        view of its own, as before the run writes anything, which those reads read the workspace
+        through. The walk reads each such lock again before any read of those listings it
+        foresees (``decision_inputs.Step.read_lock``, ``orphans.orphan_removal``), and keeps them
+        in its own model."""
         return cls(cache.Published(cache_dir), workspace.Foreseen.empty())
+
+
+def view_of(foresee: ForeseenStores | None) -> state_dir_mod.View:
+    """How a read given ``foresee`` reads the workspace: through its view
+    (``ForeseenStores.view``), a prediction's; through the disk where it is None, the run's."""
+    return workspace.DISK if foresee is None else foresee.view
+
+
+# The listings each foreseen store records for the stage whose settle reads the lock, by
+# directory hash; None outside such a settle. A context, not a ``ForeseenStores`` field: the
+# stage's own lock read takes the stores of its walk, where no stage's record is known
+# (``executor.settle.StepWrites.lock_stores``).
+_stores_recorded = contextvars.ContextVar[dict[str, listing.DirListing] | None](
+    "lock_stores_recorded", default=None
+)
+
+
+@contextlib.contextmanager
+def recording_stores(into: dict[str, listing.DirListing]) -> Iterator[None]:
+    """Also record in ``into``, inside the block, each listing a prediction's read of a lock an
+    older pivot wrote stores in its walk's model of the cache (``_foresee_store``), by directory
+    hash, whether or not the model held it already: the cache holds it once the run's read of
+    that lock ran either way, where a later reader of the lock's listings finds it
+    (``status.expand_current``)."""
+    token = _stores_recorded.set(into)
+    try:
+        yield
+    finally:
+        _stores_recorded.reset(token)
 
 
 def _foresee_store(
@@ -1348,15 +1380,19 @@ def _foresee_store(
     leaves, as reads tell, writing nothing: its checks of the objects the cache already holds
     there (``listing.held_object``), which raise what they raise, and where the configured cache
     lacks those bytes, the staging of the object (``cache.staging_problem``), whose error is
-    raised, and the published object, which joins ``foresee.published``. What only the write
-    tells (a full disk, an I/O error, an object another process publishes meanwhile) is the
-    run's alone."""
+    raised, and the published object, which joins ``foresee.published`` and, inside
+    ``recording_stores``, its record. What only the write tells (a full disk, an I/O error, an
+    object another process publishes meanwhile) is the run's alone."""
     if listing.held_object(cache_dir, directory_hash, data):
         return
     problem = cache.staging_problem(cache.get_cache_path(cache_dir, directory_hash), foresee.view)
     if problem is not None:
         raise problem
-    foresee.published.add_row((), {directory_hash: members})
+    stored = {directory_hash: members}
+    foresee.published.add_row((), stored)
+    recorded = _stores_recorded.get()
+    if recorded is not None:
+        recorded.update(stored)
 
 
 class StageLock:
@@ -1562,7 +1598,7 @@ class StageLock:
         so ``write`` checks this first, reading the disk (``workspace.DISK``), and a prediction
         of the write, which writes nothing, ends with the same error, reading the workspace as
         the run's writes before it leave it."""
-        if state_dir_mod.entry_on_read_only(self.path):
+        if state_dir_mod.entry_on_read_only(view, self.path):
             return state_dir_mod.os_error(errno.EROFS, self.path)
         directory = self.path.parent
         problem = state_dir_mod.made_dirs_problem(directory, view)
@@ -1860,23 +1896,14 @@ def may_hold_restart_proofs(lock_data: LockData | None, outs: Iterable[ArtifactR
     return lock_data is not None and "older_format" in lock_data and keeps_incremental_output(outs)
 
 
-def _is_file(view: state_dir_mod.View, path: pathlib.Path) -> bool:
-    """``Path.is_file`` of ``path`` read through ``view``: a regular file, or a symlink that
-    resolves to one, where nothing the run's writes before the read remove is on the way."""
-    try:
-        return stat.S_ISREG(view.stat(path).st_mode)
-    except (OSError, ValueError):
-        return False
-
-
 def _listed_file(view: state_dir_mod.View, entry: os.DirEntry[str]) -> bool:
-    """``_is_file`` of ``entry``, an entry of a directory listing (``os.scandir``): its type
-    comes from the listing, so only a symlink costs a ``stat``. An entry whose type cannot be
-    read is none."""
+    """``state_dir.is_file`` of ``entry``, an entry of a directory listing (``os.scandir``): its
+    type comes from the listing, so only a symlink costs a ``stat``. An entry whose type cannot
+    be read is none."""
     path = pathlib.Path(entry.path)
     try:
         if entry.is_symlink():
-            return _is_file(view, path)
+            return state_dir_mod.is_file(view, path)
         return entry.is_file(follow_symlinks=False) and not view.removed(path)
     except OSError:
         return False
@@ -1905,7 +1932,7 @@ def restart_proofs(
         return []
     candidates = [stage_lock.restart_proof_path]
     candidates.extend(stage_lock.output_listing_path(ref.identity) for ref in refs)
-    return [path for path in candidates if _is_file(view, path)]
+    return [path for path in candidates if state_dir_mod.is_file(view, path)]
 
 
 def restarted_reason(stage_lock: StageLock, proofs: list[pathlib.Path]) -> str:
@@ -2206,14 +2233,14 @@ def find_orphaned_locks(
 
     for proof_file in stages_dir.rglob(f"*{_RESTART_PROOF_SUFFIX}"):
         rel = str(proof_file.relative_to(stages_dir))
-        if rel[: -len(_RESTART_PROOF_SUFFIX)] not in registered_stages and _is_file(
+        if rel[: -len(_RESTART_PROOF_SUFFIX)] not in registered_stages and state_dir_mod.is_file(
             view, proof_file
         ):
             orphaned.append(rel)
 
     known = set(registered_listings)
     for listing_file in stages_dir.rglob(f"*{listing.SUFFIX}"):
-        if listing_file not in known and _is_file(view, listing_file):
+        if listing_file not in known and state_dir_mod.is_file(view, listing_file):
             orphaned.append(str(listing_file.relative_to(stages_dir)))
 
     orphaned.sort()

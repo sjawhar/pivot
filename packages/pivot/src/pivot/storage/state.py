@@ -614,17 +614,24 @@ class StateDB:
         state_dir: pathlib.Path, view: state_dir_mod.View
     ) -> StateDBError | OSError | None:
         """The error a write to the database of ``state_dir``, which holds one, meets before it
-        writes, as reads through ``view`` tell, or None: the open to write, refused as the run's
-        open refuses it (``_write_refusal``: LMDB's lock file this user cannot write, or a data
-        file it cannot write); then the write transaction's open of its write lock file to read
-        and append, made where none is (``artifact_lock.open_problem``). What only the attempt
-        tells (another writer holding the database past the wait, a full database) is the
-        write's alone."""
-        lmdb_path = _lmdb_path(state_dir)
+        writes, as reads through ``view`` tell, or None. The database is where ``state.lmdb``
+        resolves through ``view`` (``View.resolve``), as the run's open resolves it once the
+        run's writes before it ran: the open to write, refused as the run's open refuses it
+        (``_write_refusal``: LMDB's lock file this user cannot write, or a data file it cannot
+        write); then the write transaction's open of its write lock file to read and append,
+        made where none is (``artifact_lock.open_problem``), and its ``flock()``, where that
+        file's filesystem refuses it (``artifact_lock.flock_refused``, the refusal the run's
+        ``flock()`` raises). What only the attempt tells (another writer holding the database
+        past the wait, a full database) is the write's alone."""
+        lmdb_path = view.resolve(state_dir / "state.lmdb")
         refusal = _write_refusal(lmdb_path, view)
         if refusal is not None:
             return refusal
-        return artifact_lock.open_problem(lmdb_path / _WRITE_LOCK, view)
+        write_lock = lmdb_path / _WRITE_LOCK
+        problem = artifact_lock.open_problem(write_lock, view)
+        if problem is not None:
+            return problem
+        return artifact_lock.flock_refused(view.resolve(write_lock))
 
     @property
     def _env(self) -> lmdb.Environment:
@@ -1568,19 +1575,37 @@ def open_readonly(
         yield state_db
 
 
+def write_lock_refusal(state_dir: pathlib.Path) -> OSError | None:
+    """The refusal of ``flock()`` that the write lock of the state database in ``state_dir``
+    meets where that file's filesystem refuses it, as the shared probe reads it
+    (``artifact_lock.flock_refused``: the lock file, else a file of the nearest directory above
+    it that stands, the database's own where it is made), named by the lock file; else None.
+    Every write to the database takes that lock first (``StateDB._write_transaction``), so where
+    it is refused, no write there can be made."""
+    write_lock = _lmdb_path(state_dir) / _WRITE_LOCK
+    refused = artifact_lock.flock_refused(write_lock)
+    if refused is None:
+        return None
+    return OSError(refused.errno, refused.strerror, os.fspath(write_lock))
+
+
 def open_state_database(state_dir: pathlib.Path, *, writes: bool) -> None:
     """The start's open of the state database in ``state_dir``, which the start's state-directory
     check found there or able to be made (``state_dir.start_refusal``): in both modes, the read
     that tells whether this user can write a database that is there
-    (``state_dir.database_write_problem``); with ``writes``, the open to write, which makes the
-    state directory (``state_dir.make_state_dir``) and the database where there are none. Any
+    (``state_dir.database_write_problem``), then whether its filesystem refuses the ``flock()``
+    every write takes (``write_lock_refusal``); with ``writes``, the open to write, which makes
+    the state directory (``state_dir.make_state_dir``) and the database where there are none. Any
     other failure of the open is the run's alone.
 
     Raises:
         PermissionError: This user cannot write the database that is there.
+        OSError: The database's filesystem refuses ``flock()`` (``artifact_lock.NO_FLOCK_ERRNO``).
     """
     if (problem := state_dir_mod.database_write_problem(state_dir)) is not None:
         raise problem
+    if (refused := write_lock_refusal(state_dir)) is not None:
+        raise refused
     if writes:
         StateDB(state_dir).close()
         return

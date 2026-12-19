@@ -47,6 +47,7 @@ from tests.remote import test_s3_remote
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Mapping
+    from unittest import mock
 
     import click.testing
     import networkx as nx
@@ -2577,6 +2578,141 @@ def test_a_listed_object_whose_head_fails_leaves_the_rows_other_downloads_forese
     _helper_assert_every_agrees(predicted, ran)
 
 
+# p/x writes two files, one and two; p/y writes the bytes of p/x's two. Neither reads the other's
+# output, and p/x comes first in the order
+_SHARED_SECOND_PIPELINE = """\
+from typing import TypedDict
+
+from pivot import Pipeline, stage
+
+
+class Pair(TypedDict):
+    one: str
+    two: str
+
+
+@stage
+def x(text: str) -> Pair:
+    return {"one": text + "one\\n", "two": text + "two\\n"}
+
+
+@stage
+def y(text: str) -> str:
+    return text + "two\\n"
+
+
+with Pipeline("p") as pipeline:
+    text = pipeline.input("in.txt", t=str)
+    x(text)
+    y(text)
+"""
+# p/x writes a directory of 60 files, enough that a check of its objects lists the remote
+# (``batch.BULK_EXISTS_LIST_THRESHOLD``); p/y writes two files, one the bytes of p/x's f07.txt.
+# Neither reads the other's output, and p/x comes first in the order
+_LISTED_BESIDE_HEADED_PIPELINE = """\
+from typing import Annotated, TypedDict
+
+from pivot import Pipeline, directory, stage
+
+
+class Pair(TypedDict):
+    one: str
+    two: str
+
+
+@stage
+def x(text: str) -> Annotated[dict[str, str], directory]:
+    return {f"f{index:02d}.txt": f"{text.strip()} {index}\\n" for index in range(60)}
+
+
+@stage
+def y(text: str) -> Pair:
+    return {"one": f"{text.strip()} 7\\n", "two": f"{text.strip()} y\\n"}
+
+
+with Pipeline("p") as pipeline:
+    text = pipeline.input("in.txt", t=str)
+    x(text)
+    y(text)
+"""
+
+
+def _helper_refuse_x_one(root: pathlib.Path) -> tuple[str, list[str]]:
+    """Refuse the object of p/x's file one, and lose none."""
+    return _helper_outputs(root, "p/x")["one"][0], []
+
+
+def _helper_refuse_y_one_lose_x_f03(root: pathlib.Path) -> tuple[str, list[str]]:
+    """Refuse the object of p/y's file one (p/x's f07.txt), and lose p/x's f03.txt's."""
+    lost = cache.hash_file(root / "data" / "p" / "x" / "f03.txt", None)[0]
+    return _helper_outputs(root, "p/y")["one"][0], [lost]
+
+
+@pytest.mark.parametrize(
+    ("pipeline", "arrange", "outcomes"),
+    [
+        pytest.param(
+            _SHARED_SECOND_PIPELINE,
+            _helper_refuse_x_one,
+            {"p/x": "run", "p/y": "run_cache"},
+            id="a-failed-check-names-another-rows-object",
+        ),
+        pytest.param(
+            _LISTED_BESIDE_HEADED_PIPELINE,
+            _helper_refuse_y_one_lose_x_f03,
+            {"p/x": "run", "p/y": "run"},
+            id="a-listing-answered-another-rows-object",
+        ),
+    ],
+)
+def test_each_rows_check_is_answered_as_the_run_asks_it(  # noqa: PLR0913 - the fixtures beside the case
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    bucket: helpers.S3Bucket,
+    mocker: MockerFixture,
+    pipeline: str,
+    arrange: Callable[[pathlib.Path], tuple[str, list[str]]],
+    outcomes: dict[str, str],
+) -> None:
+    """p/x and p/y pushed their rows; this clone has neither lock, output, object nor local row,
+    and the remote refuses a HEAD and a GET of one object A (403). The run, with two workers,
+    checks each row's objects by its own request, as the size of that request picks its
+    strategy: a HEAD each below ``batch.BULK_EXISTS_LIST_THRESHOLD``, a listing from there up.
+    Either p/x's row names A beside B and p/y's names B alone: p/x's check HEADs A and fails
+    whole, so p/x runs, and p/y's HEADs B alone, so p/y restores from its row. Or p/x's row names
+    60 objects, A among them, and the remote lost another of them: p/x's check lists the remote,
+    finds A and misses the lost one, so p/x runs; p/y's row names A and another object, so its
+    check HEADs A and fails, and p/y runs. Every prediction asks each row's check as the run does,
+    taking no answer another request gave, and agrees."""
+    url = bucket.remote.url
+    with _clone(runner, tmp_path, url, pipeline) as root:
+        _helper_config(root, url, core={"max_workers": 2})
+        _invoke(runner, "repro", "--push")
+        refused, lost = arrange(root)
+        for content_hash in lost:
+            bucket.client.delete_object(
+                Bucket=bucket.name, Key=keys.hash_to_key(shared._PREFIX, content_hash)
+            )
+        for stage in outcomes:
+            shared._stage_lock_path(root, stage).unlink()
+        shutil.rmtree(root / "data" / "p")
+        shutil.rmtree(root / ".pivot" / "cache" / "files")
+        shutil.rmtree(root / ".pivot" / "state.lmdb")
+        real = vars(aiobotocore_client.AioBaseClient)["_make_api_call"]
+        mocker.patch.object(
+            aiobotocore_client.AioBaseClient,
+            "_make_api_call",
+            autospec=True,
+            side_effect=functools.partial(
+                _helper_refuse_reads_of, real, keys.hash_to_key(shared._PREFIX, refused)
+            ),
+        )
+        predicted, ran = _helper_every_outcome(runner, root)
+
+    assert {stage: outcome for stage, (outcome, _) in ran.items()} == outcomes
+    _helper_assert_every_agrees(predicted, ran)
+
+
 def _helper_object_keys(root: pathlib.Path, stage: str) -> frozenset[str]:
     """The bucket key of the object of each file ``stage``'s outputs hold in the workspace, a
     directory's listing object left out."""
@@ -3741,11 +3877,15 @@ def _helper_readable(held: bool, hashes: list[str], concurrency: int) -> dict[st
 
 
 def _helper_one_read(
-    remote_reads: status.RemoteReads, cache_dir: pathlib.Path, held: list[str]
+    remote_reads: status.RemoteReads,
+    cache_dir: pathlib.Path,
+    held: list[str],
+    view: workspace.Foreseen,
 ) -> tuple[str, list[str]]:
     """What a walk whose model of the cache at ``cache_dir`` holds ``held`` finds reading p/one's
-    row through ``remote_reads`` (``status._WalkRows``, foreseeing the run's downloads): ``hit``
-    or the miss's kind, and each object the run's read of the row downloads."""
+    row through ``remote_reads`` (``status._WalkRows``, foreseeing the run's downloads through
+    ``view``, its view of the workspace): ``hit`` or the miss's kind, and each object the run's
+    read of the row downloads."""
     published = cache.Published(cache_dir)
     published.add_row(held, {})
     rows = status._WalkRows(
@@ -3755,11 +3895,23 @@ def _helper_one_read(
         listings={},
         effects={},
         published=published,
-        foresee=workspace.Foreseen.empty(),
+        foresee=view,
     )
     found, landed = rows.row(_helper_one_stage(), _ONE_KEY)
     assert found is not None
     return ("hit" if isinstance(found, run_cache.RowHit) else found.kind), landed
+
+
+def _helper_one_remote(mocker: MockerFixture, remote_holds: bool) -> mock.Mock:
+    """The remote of p/one's row, which holds the object it names where ``remote_holds``, opened
+    by every read of the command (``protocol.open_remote``)."""
+    remote = mocker.Mock(spec=storage.S3Remote)
+    remote.get_run_cache_body = mocker.AsyncMock(return_value=_ONE_ROW)
+    remote.bulk_readable = mocker.AsyncMock(
+        side_effect=functools.partial(_helper_readable, remote_holds)
+    )
+    mocker.patch("pivot.remote.protocol.open_remote", return_value=remote)
+    return remote
 
 
 @pytest.mark.parametrize(
@@ -3795,21 +3947,126 @@ def test_each_walk_checks_a_row_against_its_own_model_through_the_commands_answe
     the O the other's held foresees O's download, and one whose model holds an O the remote lacks
     finds the row a hit where the other found O missing. The remote is asked for the row once
     and about O once."""
-    remote = mocker.Mock(spec=storage.S3Remote)
-    remote.get_run_cache_body = mocker.AsyncMock(return_value=_ONE_ROW)
-    remote.bulk_readable = mocker.AsyncMock(
-        side_effect=functools.partial(_helper_readable, remote_holds)
-    )
-    mocker.patch("pivot.remote.protocol.open_remote", return_value=remote)
+    remote = _helper_one_remote(mocker, remote_holds)
     remote_reads = status.RemoteReads.of(run_cache.RemoteRef("origin", "s3://bucket/cache"), 1)
     cache_dir = tmp_path / "files"
     cache_dir.mkdir()
 
-    found = [_helper_one_read(remote_reads, cache_dir, held) for held in (first_held, second_held)]
+    found = [
+        _helper_one_read(remote_reads, cache_dir, held, workspace.Foreseen.empty())
+        for held in (first_held, second_held)
+    ]
 
     assert found == expected
     remote.get_run_cache_body.assert_awaited_once()
     remote.bulk_readable.assert_awaited_once()
+
+
+def _helper_bit_set(prefix_dir: pathlib.Path) -> workspace.Foreseen:
+    """The view of a walk whose run's chmod set the write bit of ``prefix_dir`` before."""
+    return workspace.Foreseen.with_bits([prefix_dir])
+
+
+def _helper_no_bit(prefix_dir: pathlib.Path) -> workspace.Foreseen:
+    """The view of a walk whose run's writes set no write bit."""
+    del prefix_dir
+    return workspace.Foreseen.empty()
+
+
+_STAGED_HIT = ("hit", [_ONE_OBJECT])
+_STAGED_MISS = ("error", list[str]())
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes into any directory")
+@pytest.mark.parametrize(
+    ("views", "expected"),
+    [
+        pytest.param(
+            (_helper_bit_set, _helper_no_bit), [_STAGED_HIT, _STAGED_MISS], id="bit-then-none"
+        ),
+        pytest.param(
+            (_helper_no_bit, _helper_bit_set), [_STAGED_MISS, _STAGED_HIT], id="none-then-bit"
+        ),
+    ],
+)
+def test_each_walk_stages_a_rows_download_through_its_own_view(
+    mocker: MockerFixture,
+    tmp_path: pathlib.Path,
+    views: tuple[Callable[[pathlib.Path], workspace.Foreseen], ...],
+    expected: list[tuple[str, list[str]]],
+) -> None:
+    """Two walks of one command read p/one's row, which names one object O the remote holds,
+    through one record of the remote's answers (``status.RemoteReads``), each lacking O in its
+    model of the cache. O's prefix directory in the cache is read-only, and a chmod of one walk's
+    run set its write bit (its view holds that bit): that walk's read stages O's download there
+    and finds the row a hit; the other's staging meets EACCES, as its run's download does, so the
+    row misses (``error``). Each stages through its own view, whatever the other found; the
+    remote is asked for the row once and about O once."""
+    remote = _helper_one_remote(mocker, remote_holds=True)
+    remote_reads = status.RemoteReads.of(run_cache.RemoteRef("origin", "s3://bucket/cache"), 1)
+    cache_dir = tmp_path / "files"
+    prefix_dir = cache.get_cache_path(cache_dir, _ONE_OBJECT).parent
+    prefix_dir.mkdir(parents=True)
+    prefix_dir.chmod(0o555)
+
+    found = [_helper_one_read(remote_reads, cache_dir, [], view(prefix_dir)) for view in views]
+
+    assert found == expected
+    remote.get_run_cache_body.assert_awaited_once()
+    remote.bulk_readable.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("first_held", "second_held", "expected", "named"),
+    [
+        pytest.param(
+            list[str](),
+            [_ONE_OBJECT],
+            [("object_missing", list[str]()), ("hit", list[str]())],
+            1,
+            id="the-first-walk-misses",
+        ),
+        pytest.param(
+            [_ONE_OBJECT],
+            list[str](),
+            [("hit", list[str]()), ("object_missing", list[str]())],
+            0,
+            id="a-later-walk-misses",
+        ),
+    ],
+)
+def test_a_row_miss_is_named_by_the_first_walk_that_reads_the_row(  # noqa: PLR0913 - the fixtures beside the case
+    mocker: MockerFixture,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: pathlib.Path,
+    first_held: list[str],
+    second_held: list[str],
+    expected: list[tuple[str, list[str]]],
+    named: int,
+) -> None:
+    """Two walks of one command read p/one's row, which names one object O the remote lacks,
+    through one record of the remote's answers (``status.RemoteReads``), each with its own model
+    of the cache. The miss is named, and kept for a command that holds back a later walk's
+    warnings (``RemoteReads.failures``), where the first walk meets it, as the run that walk
+    predicts names it; where only the later walk meets it, through a model that lacks the O the
+    first walk's held, no walk names it, since that run found the row a hit."""
+    _helper_one_remote(mocker, remote_holds=False)
+    url = "s3://bucket/cache"
+    remote_reads = status.RemoteReads.of(run_cache.RemoteRef("origin", url), 1)
+    cache_dir = tmp_path / "files"
+    cache_dir.mkdir()
+
+    found = [
+        _helper_one_read(remote_reads, cache_dir, held, workspace.Foreseen.empty())
+        for held in (first_held, second_held)
+    ]
+
+    line = _miss_line(
+        url, "p/one", _ONE_KEY, f"the remote lacks the object {_ONE_OBJECT} that the row names"
+    )
+    assert found == expected
+    assert remote_reads.failures == []
+    assert [record.getMessage() for record in caplog.records] == [line] * named
 
 
 def _helper_orphaned_cut(runner: click.testing.CliRunner, root: pathlib.Path) -> None:
@@ -3910,12 +4167,13 @@ with Pipeline("p") as pipeline:
 
 
 @pytest.mark.parametrize(
-    ("pipeline", "targets", "answers", "orphaned"),
+    ("pipeline", "targets", "answers", "named", "orphaned"),
     [
         pytest.param(
             _TREE_BESIDE_PIPELINE,
             (),
             {"p/shout": (_helper_refused(),)},
+            ["p/shout"],
             ["p/cut@c"],
             id="both-walks",
         ),
@@ -3923,6 +4181,7 @@ with Pipeline("p") as pipeline:
             _TREE_BESIDE_TWO_PIPELINE,
             (),
             {"p/shout": (_helper_refused(),), "p/whisper": (_helper_refused(),)},
+            ["p/shout", "p/whisper"],
             ["p/cut@c"],
             id="two-rows",
         ),
@@ -3930,6 +4189,7 @@ with Pipeline("p") as pipeline:
             _TREE_BESIDE_TWO_PIPELINE,
             ("p/shout",),
             {"p/shout": (_helper_refused(),), "p/whisper": (_helper_refused(),)},
+            ["p/shout"],
             [],
             id="only-the-report-walk",
         ),
@@ -3943,6 +4203,7 @@ def test_status_names_a_row_miss_of_its_orphan_reports_walk_once(  # noqa: PLR09
     pipeline: str,
     targets: tuple[str, ...],
     answers: dict[str, tuple[bytes | None | exceptions.RemoteError, ...]],
+    named: list[str],
     orphaned: list[str],
 ) -> None:
     """p/cut@c is orphaned, and each stage of ``answers`` never ran (``_helper_orphaned_cut``).
@@ -3950,10 +4211,11 @@ def test_status_names_a_row_miss_of_its_orphan_reports_walk_once(  # noqa: PLR09
     for its orphan and lock-file reports, then the run's plan whose removals the orphan report
     names: the later walks hold back their warnings and take the earlier walks' reads of the
     remote (``status.RemoteReads``). The remote refuses each row read, and the command reads
-    each row once, whichever walks reach it. Each refusal is named once: one the command's walk
-    meets by that walk, each of two rows' its own line, and one only a later walk meets, p/whisper
-    outside the target's closure, once that walk ends (``cli.status._warnings_held_back``). The
-    orphan report names p/cut@c where the run of ``targets`` removes it."""
+    each row once, whichever walks reach it. The command names each refusal the run of
+    ``targets`` names, once: the refusal of each row the command's walk reads, and none of
+    p/whisper's, outside the target's closure, which only a later walk reads and that run never
+    reads (``cli.status._warnings_held_back``). The orphan report names p/cut@c where the run of
+    ``targets`` removes it."""
     url = "s3://row-bucket/cache"
     for name, value in {"AWS_ENDPOINT_URL": restores._REFUSED, **restores._AWS_KEYS}.items():
         monkeypatch.setenv(name, value)
@@ -3972,8 +4234,8 @@ def test_status_names_a_row_miss_of_its_orphan_reports_walk_once(  # noqa: PLR09
     assert sorted(read) == sorted(stage for stage, answer in answers.items() for _ in answer)
     run_keys = {call.args[1]: call.args[2] for call in body.call_args_list}
     detail = run_cache.request_miss(_helper_refused()).detail
-    named = sorted(_miss_line(url, stage, run_keys[stage], detail) for stage in answers)
-    assert sorted(_miss_lines(result.stderr)) == named, result.stderr
+    lines = sorted(_miss_line(url, stage, run_keys[stage], detail) for stage in named)
+    assert sorted(_miss_lines(result.stderr)) == lines, result.stderr
     rows = json.loads(result.stdout)["stages"]
     assert [row["name"] for row in rows if row["status"] == "orphaned"] == orphaned, rows
 

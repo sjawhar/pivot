@@ -449,19 +449,13 @@ def _links_to_object(link: pathlib.Path, cache_path: pathlib.Path, cache_root: C
     return link.resolve() == cache_path.resolve()
 
 
-# What ``Path.is_symlink()`` and ``Path.is_file()`` read as "no such file" on Python 3.13
-# (pathlib's ``_IGNORED_ERRNOS``), and readlink's answer for a path that is not a symlink. Any
-# other error (EACCES, EIO, ESTALE) leaves a link unclassified, a readlink error after a good
-# lstat included (non-strict realpath would hide that one): the checks below raise
-# ``UnreadableLinkError`` rather than call the link a user symlink and record a partial hash.
-# It is not an OSError, so a caller that reads an OSError as "missing" or "changed" (an output
-# check that would restore over the link) does not catch it. They test errno themselves, not
-# through pathlib: from Python 3.14 ``Path.is_file()`` is ``os.path.isfile``, which hides every
-# error: https://github.com/python/cpython/blob/v3.14.0/Lib/pathlib/__init__.py#L690-L696
-# Outside this module, ``track._followed_mode`` alone reads them, as "nothing stands at a tracked
-# path" (``track.present_kind``, ``track.occupant``).
-NO_FILE_ERRNO = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP})
-_NOT_A_LINK_ERRNO = NO_FILE_ERRNO | {errno.EINVAL}
+# What the link checks below read as "no such file" (``state_dir.NO_FILE_ERRNO``), and readlink's
+# answer for a path that is not a symlink. Any other error (EACCES, EIO, ESTALE) leaves a link
+# unclassified, a readlink error after a good lstat included (non-strict realpath would hide that
+# one): the checks raise ``UnreadableLinkError`` rather than call the link a user symlink and
+# record a partial hash. It is not an OSError, so a caller that reads an OSError as "missing" or
+# "changed" (an output check that would restore over the link) does not catch it.
+_NOT_A_LINK_ERRNO = state_dir_mod.NO_FILE_ERRNO | {errno.EINVAL}
 
 
 def _symlink_cache_key(
@@ -504,7 +498,8 @@ def _cache_object_key(
     it ends at a file named like a hash. A file-by-file symlink checkout restores each directory
     member as a link to its object. ``cache_root`` is None for no cache. The link is read through
     ``view``: one whose resolution meets an entry the run's earlier writes remove dangles. An
-    error that leaves the link unclassified raises ``UnreadableLinkError`` (``NO_FILE_ERRNO``).
+    error that leaves the link unclassified raises ``UnreadableLinkError``
+    (``state_dir.NO_FILE_ERRNO``).
     """
     if cache_root is None:
         return None
@@ -514,7 +509,7 @@ def _cache_object_key(
     try:
         is_file = stat.S_ISREG(view.stat(pathlib.Path(path)).st_mode)
     except OSError as e:
-        if e.errno not in NO_FILE_ERRNO:
+        if e.errno not in state_dir_mod.NO_FILE_ERRNO:
             raise exceptions.UnreadableLinkError(os.fspath(path), e.strerror or str(e)) from e
         return None
     return key if is_file else None
@@ -562,7 +557,7 @@ def walk_artifact_members(
     is left out, as the run leaves it out once they ran. The walk never follows a symlink, so
     every regular file it collects lies inside the directory. An error that leaves an entry
     unclassified propagates, since a partial hash would be wrong; for a symlink it is
-    ``UnreadableLinkError`` (EIO, EACCES; see ``NO_FILE_ERRNO``).
+    ``UnreadableLinkError`` (EIO, EACCES; see ``state_dir.NO_FILE_ERRNO``).
 
     Args:
         directory: Directory to scan
@@ -1449,16 +1444,7 @@ def _sweep_lock_free(lock_path: pathlib.Path) -> bool:
         fd = os.open(lock_path, os.O_RDWR | os.O_NONBLOCK)
     except PermissionError:
         fd = os.open(lock_path, os.O_RDONLY | os.O_NONBLOCK)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        return False
-    else:
-        # A process forked meanwhile shares the descriptor, which a close alone leaves locked
-        fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
-    return True
+    return artifact_lock.try_flock(fd, fcntl.LOCK_EX) is None
 
 
 @contextlib.contextmanager
@@ -1594,7 +1580,7 @@ def _cache_lock_found(
         raise state_dir_mod.os_error(errno.EISDIR, lock_path)
     if stat.S_ISSOCK(found.st_mode):
         raise state_dir_mod.os_error(errno.ENXIO, lock_path)
-    if stat.S_ISREG(found.st_mode) and state_dir_mod.on_read_only(lock_path):
+    if stat.S_ISREG(found.st_mode) and state_dir_mod.on_read_only(view, lock_path):
         raise state_dir_mod.os_error(errno.EROFS, lock_path)
     if not view.access(lock_path, os.R_OK):
         raise state_dir_mod.os_error(errno.EACCES, lock_path)
@@ -3315,7 +3301,7 @@ def _write_problem(
     directory = path.parent
     if not state_dir_mod.is_dir(view, directory):
         return None
-    if state_dir_mod.entry_on_read_only(path):
+    if state_dir_mod.entry_on_read_only(view, path):
         return state_dir_mod.os_error(errno.EROFS, path)
     if view.writable(directory) or (
         replaces and view.lexists(path) and removal.chmod_makes_writable(directory, view)

@@ -11,7 +11,7 @@ import networkx as nx
 from pivot import project
 from pivot import types as pivot_types
 from pivot.engine.types import NodeType
-from pivot.storage import path_forms
+from pivot.storage import path_forms, workspace
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping
@@ -450,13 +450,13 @@ def _tracked_file_errors(
     each one that lies inside either form (``path_forms.held``)."""
     from pivot import exceptions
 
-    missing = path_forms.forms_trie(missing_tracked)
+    missing = path_forms.forms_trie(workspace.DISK, missing_tracked)
     # The stage and missing tracked file of each error kept
     reported = set[tuple[str, str]]()
     kept = list[exceptions.DependencyNotFoundError]()
     for error in errors:
         if error.input_path is not None:
-            input_forms = path_forms.forms(project.normalize_path(error.input_path))
+            input_forms = path_forms.forms(workspace.DISK, project.normalize_path(error.input_path))
             tracked = path_forms.enclosing(missing, *input_forms)
             if tracked is not None:
                 if (error.stage, tracked) in reported:
@@ -471,7 +471,7 @@ def _tracked_file_errors(
         input_path = store.checkout(dep)
         path = project.normalize_path(input_path)
         if path not in found_by_path:
-            forms = path_forms.forms(path)
+            forms = path_forms.forms(workspace.DISK, path)
             found_by_path[path] = (
                 path_forms.enclosing(missing, *forms),
                 path_forms.held(missing, *forms),
@@ -516,12 +516,12 @@ def read_tracked_files(
     form, as ``_tracked_file_errors`` counts it (a directory dependency that holds the file names
     the file itself). A run given target stages stops on these alone
     (``Engine._orchestrate_execution``)."""
-    missing = path_forms.forms_trie(missing_tracked)
+    missing = path_forms.forms_trie(workspace.DISK, missing_tracked)
     read = set[str]()
     for error in errors:
         if error.input_path is None:
             continue
-        forms = path_forms.forms(project.normalize_path(error.input_path))
+        forms = path_forms.forms(workspace.DISK, project.normalize_path(error.input_path))
         if (tracked := path_forms.enclosing(missing, *forms)) is not None:
             read.add(tracked)
     return sorted(read)
@@ -545,8 +545,8 @@ def _restore_creates(
     def creates(path: pathlib.Path) -> bool:
         nonlocal roots
         if roots is None:
-            roots = path_forms.forms_trie(restored)
-        for form in path_forms.forms(project.normalize_path(path)):
+            roots = path_forms.forms_trie(workspace.DISK, restored)
+        for form in path_forms.forms(workspace.DISK, project.normalize_path(path)):
             parts = form.parts
             # A restored path, or a directory holding one
             if parts in roots or roots.has_subtrie(parts):

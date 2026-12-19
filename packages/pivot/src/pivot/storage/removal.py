@@ -176,7 +176,7 @@ def clear_problem(
     goes."""
     if not view.lexists(path):
         return None
-    removal = _Removal(state_dir_mod.entry_on_read_only(path), view, removed)
+    removal = _Removal(state_dir_mod.entry_on_read_only(view, path), view, removed)
     if is_real_dir(path):
         return _rmtree_problem(path, removal)
     return _unlink_problem(path, removal)
@@ -188,7 +188,7 @@ def rename_problem(path: pathlib.Path, view: workspace.Foreseen) -> OSError | No
     the checks of the unlink's (``_unlink_problem``), since both write the directory holding the
     entry, with each chmod they foresee kept in ``view``. What a rename alone meets (a mount
     point, a filesystem that cannot rename the entry) is the run's alone."""
-    return _unlink_problem(path, _Removal(state_dir_mod.entry_on_read_only(path), view, None))
+    return _unlink_problem(path, _Removal(state_dir_mod.entry_on_read_only(view, path), view, None))
 
 
 def plain_unlink_problem(path: pathlib.Path, view: workspace.Foreseen) -> OSError | None:
@@ -196,7 +196,7 @@ def plain_unlink_problem(path: pathlib.Path, view: workspace.Foreseen) -> OSErro
     (``lock.remove_stage_files``), as reads through ``view`` tell, or None: the kernel's
     (``_removal_errno``), a filesystem mounted read-only refusing also where nothing is there;
     nothing there, which that removal passes over; a directory there (``EISDIR``)."""
-    read_only = state_dir_mod.entry_on_read_only(path)
+    read_only = state_dir_mod.entry_on_read_only(view, path)
     if not read_only and not view.lexists(path):
         return None
     number = _removal_errno(os.fspath(path), _Removal(read_only, view, None))

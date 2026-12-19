@@ -2106,6 +2106,21 @@ class _RerunCase(NamedTuple):
                 _RERUN_PIPELINE,
                 ("made.txt",),
                 (),
+                ["p/make", "p/use"],
+                (),
+                True,
+                OnError.KEEP_GOING,
+                ["p/make"],
+                [],
+                [["p/make"]],
+            ),
+            id="leave-out-a-target-reruns-the-others",
+        ),
+        pytest.param(
+            _RerunCase(
+                _RERUN_PIPELINE,
+                ("made.txt",),
+                (),
                 ["p/use"],
                 (),
                 True,
@@ -2124,9 +2139,10 @@ async def test_a_reload_reruns_the_stages_rerun_stages_names_and_explain_predict
     """A reload of a watch session reruns the stages ``Engine.rerun_stages`` names: every stage,
     or a targeted session's targets with the stages a named pipeline.py holds after the edit,
     none where no target is left, and, across every pipeline with keep-going, the stages no
-    missing input breaks, a tracked file's included, or every stage where it breaks each one.
-    The RPC `explain` predicts the run of those stages, as the reload's request names them,
-    outside leave-out mode, as the rerun runs them (``Engine.predicted_run``)."""
+    missing input breaks, a tracked file's included, a targeted session's targets among them,
+    or every stage where it breaks each one. The RPC `explain` predicts the run of those stages,
+    as the reload's request names them, outside leave-out mode, as the rerun runs them
+    (``Engine.run_prediction``)."""
     monkeypatch.chdir(tmp_path)
     pipeline_file = tmp_path / "pipeline.py"
     pipeline_file.write_text(_RERUN_PIPELINE)
@@ -2153,12 +2169,12 @@ async def test_a_reload_reruns_the_stages_rerun_stages_names_and_explain_predict
         pipeline_file.write_text(case.edited)
         started = await engine._reload_and_rerun()
         rerun = engine.rerun_stages()
-        predicted = engine.predicted_run()
+        predicted = engine.run_prediction().predicted()
 
     assert rerun.stages == case.stages
     assert [line.partition(": ")[0] for line in rerun.gone] == case.gone, rerun.gone
     assert (started, reran) == (bool(case.stages), case.reran)
-    assert (predicted.targets, predicted.request["stages"], predicted.leave_out) == (
+    assert (predicted.targets, predicted.request["stages"], predicted.options.leave_out) == (
         case.stages,
         case.stages,
         False,

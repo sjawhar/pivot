@@ -367,18 +367,16 @@ def status(  # noqa: PLR0913 - one value per option
         # reads of the command's remote: no row, size or byte that walk read is read again, nor
         # any of a remote it found unreachable. It warns about nothing (``_warnings_held_back``):
         # the targets' walk named each warning of the stages shown once, and a stage outside the
-        # targets is not shown. A remote read it meets first can still fail, and that remote is
-        # named once. It walks a copy of the pipeline (``compose.Pipeline.expansion_copy``): its
+        # targets is not shown. A size or byte read it meets first can still fail, and that
+        # remote is named once; a row it reads first names nothing, as the run of the targets
+        # never reads it. It walks a copy of the pipeline (``PipelineLike.expansion_copy``): its
         # plan resets the expansions, and it registers only the instances it expands, which can
         # leave out one the targets' walk expanded and the rows of the targets name.
-        from pivot import compose
-
         expanded = pipeline
         reported = expansion_result
         reads = walked.remote_reads
         if resolved is not None:
-            if isinstance(pipeline, compose.Pipeline):
-                expanded = pipeline.expansion_copy()
+            expanded = pipeline.expansion_copy()
             with _warnings_held_back(reads):
                 _, everything = status_mod.walk_decisions(
                     expanded,

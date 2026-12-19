@@ -559,6 +559,36 @@ def test_a_lookup_the_disk_stops_before_a_removed_entry_meets_the_disks_error(
     assert after.value.errno == refused
 
 
+@pytest.mark.parametrize(
+    ("stop", "mode", "refused"),
+    [
+        pytest.param("kept.txt", 0o755, errno.ENOTDIR, id="a-file-on-the-way"),
+        pytest.param("loop1", 0o755, errno.ELOOP, id="a-loop-on-the-way"),
+        pytest.param("dir", 0o600, errno.EACCES, marks=_SKIP_AS_ROOT, id="unsearchable"),
+    ],
+)
+def test_an_entry_past_a_stop_of_its_directorys_lookup_meets_the_disks_error(
+    tmp_path: pathlib.Path, stop: str, mode: int, refused: int
+) -> None:
+    """root/``stop``/../tree names root/tree past an entry the kernel's lookup of its directory
+    stops at: a file or a loop with ``..`` after it, or root/dir, which this user cannot search,
+    before ``..``. The run removes root/tree. The view's ``lstat`` of the entry stops where the
+    kernel's does, and gives the disk's error there, not the removed tree's absence, as the disk
+    answers after the removal."""
+    _helper_lay_out(tmp_path, [])
+    (tmp_path / "dir").chmod(mode)
+    entry = tmp_path / stop / ".." / "tree"
+    view = _foreseen(tmp_path / "tree")
+
+    with pytest.raises(OSError) as foreseen:
+        view.lstat(entry)
+    removal.clear_path(tmp_path / "tree")
+    with pytest.raises(OSError) as after:
+        os.lstat(entry)
+
+    assert (foreseen.value.errno, after.value.errno) == (refused, refused)
+
+
 # =============================================================================
 # A directory's hash through ``skipped``
 # =============================================================================
@@ -787,3 +817,22 @@ def test_nested_recordings_of_equal_effects_each_keep_their_own(tmp_path: pathli
     view.remove([tmp_path / "third"])
 
     assert (outer.removed, inner.removed) == ({first, second}, {first})
+
+
+def test_a_removal_in_a_trial_joins_the_recordings_of_the_view_it_was_made_from(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A trial of a view records a removal in that view too, and in the recording open there
+    when it removes, as the run keeps the removal whatever the write meets after; a write bit
+    the trial sets joins neither, until the view adds the trial's bits."""
+    view = workspace.Foreseen.empty()
+    stage = workspace.Effects.none()
+    gone = tmp_path / "gone"
+
+    with view.recording(stage):
+        trial = view.trial()
+        trial.remove([gone])
+        trial.add_bits([tmp_path])
+
+    assert (stage.removed, stage.writable) == ({gone}, set())
+    assert (view.removed(gone), view.bits()) == (True, frozenset())

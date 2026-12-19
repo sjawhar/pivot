@@ -134,18 +134,15 @@ class _RunState(Enum):
 
 
 class PredictedRun(NamedTuple):
-    """The run the RPC ``explain`` predicts (``Engine.predicted_run``, ``RunPrediction``)."""
+    """The run the RPC ``explain`` predicts (``RunPrediction.predicted``)."""
 
     targets: list[str] | None
     """The stages it takes, resolved: None for every stage, none where a reload left a targeted
     session with no target."""
     request: RunRequested
     """Its run options."""
-    leave_out: bool
-    """It is in leave-out mode, as the run's start decides it (``engine.graph.is_leave_out_mode``):
-    a one-shot run across every pipeline that keeps going, which leaves out each stage a missing
-    input breaks; a session's rerun never is, its stages chosen before it runs
-    (``Engine.rerun_stages``)."""
+    options: start_mod.PredictedRunOptions
+    """``RunPrediction.options``."""
 
 
 class RerunStages(NamedTuple):
@@ -216,8 +213,11 @@ class RunPrediction(NamedTuple):
     request: RunRequested
     """Its run options: a one-shot engine's request, or the session's, whose stages ``rerun``
     names."""
-    leave_out: bool
-    """``PredictedRun.leave_out``."""
+    options: start_mod.PredictedRunOptions
+    """What a decision plan predicts the run with: ``request``'s options; leave-out mode where
+    the run's start is in it (``engine.graph.is_leave_out_mode``: a one-shot run across every
+    pipeline that keeps going, never a session's rerun, whose stages are chosen before it runs,
+    ``Engine.rerun_stages``); and ``watching`` for each run of an engine with a file watcher."""
     rerun: _RerunScope | None
     """What names a session rerun's stages (``_RerunScope.stages``); None for a one-shot
     engine's run, which ``request`` names."""
@@ -226,11 +226,11 @@ class RunPrediction(NamedTuple):
         """The run: a one-shot engine's, as its request took it, else the session's rerun of
         the stages ``rerun`` names now, as its request names them."""
         if self.rerun is None:
-            return PredictedRun(self.request["stages"] or None, self.request, self.leave_out)
+            return PredictedRun(self.request["stages"] or None, self.request, self.options)
         stages = self.rerun.stages().stages
         request = self.request.copy()
         request["stages"] = stages
-        return PredictedRun(stages, request, self.leave_out)
+        return PredictedRun(stages, request, self.options)
 
 
 class _PendingStage(NamedTuple):
@@ -747,7 +747,7 @@ def _remove_orphans(
                 view=workspace.DISK,
             ),
             writes=writes,
-            no_commit=map_run.no_commit,
+            removes=not map_run.no_commit,
             project_root=map_run.project_root,
             default_state_dir=default_state_dir,
             cache_dir=files_dir,
@@ -2164,29 +2164,33 @@ class Engine:
         command's targets and options), in leave-out mode where that run's start is
         (``engine.graph.is_leave_out_mode``); else, and before such an engine takes its run, the
         session's rerun of the stages a reload reruns (``_rerun_scope``), with the session's run
-        options and error mode. It reads the state the event loop writes, so it runs there;
-        ``RunPrediction.predicted`` names the rerun's stages from the disk, off the loop."""
+        options and error mode. Either is a watch or serve session's run where this engine
+        watches the filesystem, as each run it starts then is (``PredictedRunOptions.watching``).
+        It reads the state the event loop writes, so it runs there; ``RunPrediction.predicted``
+        names the rerun's stages from the disk, off the loop."""
+        watching = self._watches_filesystem()
         latest = self._latest_request
         if self._exit_on_completion and latest is not None:
+            request = latest
             on_error = latest["on_error"]
             assert on_error is not None, "_handle_waiting_request gives each request a mode"
-            return RunPrediction(
-                latest,
-                engine_graph.is_leave_out_mode(
-                    all_pipelines=self._all_pipelines,
-                    on_error=on_error,
-                    watching=self._watches_filesystem(),
-                ),
-                None,
+            leave_out = engine_graph.is_leave_out_mode(
+                all_pipelines=self._all_pipelines, on_error=on_error, watching=watching
             )
-        request = self.session_request(None, force=False, reason="explain")
-        request["on_error"] = self._session_on_error
-        return RunPrediction(request, False, self._rerun_scope())
-
-    def predicted_run(self) -> PredictedRun:
-        """The run the RPC ``explain`` predicts, named whole (``run_prediction``,
-        ``RunPrediction.predicted``)."""
-        return self.run_prediction().predicted()
+            rerun = None
+        else:
+            request = self.session_request(None, force=False, reason="explain")
+            request["on_error"] = self._session_on_error
+            leave_out = False
+            rerun = self._rerun_scope()
+        options = start_mod.PredictedRunOptions(
+            no_commit=request["no_commit"],
+            leave_out=leave_out,
+            checkout_missing=request["checkout_missing"],
+            allow_uncached_incremental=request["allow_uncached_incremental"],
+            watching=watching,
+        )
+        return RunPrediction(request, options, rerun)
 
     def _current_targets(self, names: list[str]) -> list[str]:
         """The names of ``names`` the loaded pipeline still holds, in their order.
@@ -3476,7 +3480,6 @@ class Engine:
                     read,
                     keys_by_source=map_run.keys,
                     checks=map_run.checks,
-                    view=workspace.DISK,
                     foresee=None,
                 )
             )

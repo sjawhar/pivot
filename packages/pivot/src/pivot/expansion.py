@@ -107,7 +107,8 @@ class InstanceChecks(NamedTuple):
     each prediction of the run takes the same from the same start. A decision plan
     (``engine.start.decision_plan``), which takes none of the start's own refusals, takes them
     too, from the options of the run it predicts: a template they refuse is a step of that
-    template, which the run fails alone, going on with the others."""
+    template, which the run fails alone, going on with the others. The walk of ``pivot commit``
+    takes them without the checks of the instances' outputs (``checks_outputs``)."""
 
     wanted: dict[str, dict[str, set[str]]]
     """The keys each template expands when the run's targets name instances, each with the
@@ -119,6 +120,11 @@ class InstanceChecks(NamedTuple):
     stage reads them; none in any other run, which stops on a missing tracked file."""
     allow_uncached_incremental: bool
     force: bool
+    checks_outputs: bool = True
+    """Whether an instance's output over a missing tracked file, and its incremental output, fail
+    the template, as in every run; off in the walk of ``pivot commit``, which runs no stage, so
+    it deletes no output and records each one on disk
+    (``engine.start.PredictedRunOptions.committing``)."""
 
 
 class Reached(NamedTuple):
@@ -138,7 +144,6 @@ def plan_reached(
     *,
     keys_by_source: dict[types.ArtifactIdentity, list[tuple[str, str]]],
     checks: InstanceChecks,
-    view: state_dir.View,
     foresee: lock.ForeseenStores | None,
 ) -> Reached:
     """The step that expands ``template`` once its producer is current, which the run's engine
@@ -146,9 +151,10 @@ def plan_reached(
     producer's current lock (the one the run just wrote or matched, or the one the walk decided)
     and its listing, or from the workspace under ``--no-commit``, once for a source
     (``keys_by_source``), then the instances ``plan_instances`` plans over ``checks``, reading
-    the workspace through ``view`` and their locks with ``foresee``. A read that raises
-    ``OSError`` or a ``PivotError`` fails the template with its reason (``lookup_refusal_reason``,
-    ``refusal_reason``). The instances are added next (``add_instances``)."""
+    their locks with ``foresee`` and the workspace through its view (``lock.view_of``). A read
+    that raises ``OSError`` or a ``PivotError`` fails the template with its reason
+    (``lookup_refusal_reason``, ``refusal_reason``). The instances are added next
+    (``add_instances``)."""
     source = template["source"]
     keys = keys_by_source.get(source)
     if keys is None:
@@ -164,9 +170,7 @@ def plan_reached(
     unknown = sorted(
         {target for key, targets in wanted.items() if key not in present for target in targets}
     )
-    return Reached(
-        plan_instances(template, keys, checks, view=view, foresee=foresee), keys, unknown
-    )
+    return Reached(plan_instances(template, keys, checks, foresee=foresee), keys, unknown)
 
 
 def add_instances(
@@ -263,7 +267,6 @@ def plan_instances(
     keys: list[tuple[str, str]],
     checks: InstanceChecks,
     *,
-    view: state_dir.View,
     foresee: lock.ForeseenStores | None,
 ) -> list[tuple[str, str]] | str:
     """The (key, file key) of each instance a run adds for ``template``, of the (key, file key)
@@ -279,14 +282,15 @@ def plan_instances(
     output is, lies inside or contains a missing tracked file, whose sidecar its write would
     delete (``ownership.tracked_output_refusal``), and when an incremental output on disk is not
     in the cache or was restarted by an older pivot (``incremental_checks.incremental_refusal``),
-    each given by ``refusal_reason``. Both read the workspace through ``view``: the disk, for the
-    run (``storage.workspace.DISK``), or the walk's view, for a prediction, where each entry the
-    run removes first is absent, as the run finds it when it expands the template; each
-    instance's lock is read with ``foresee``, a prediction's keeping an older pivot's inline
-    listings in the walk's model of the cache, writing nothing (``lock.StageLock.read``). An
-    instance whose lock raises ``OSError`` fails none of them: the run adds it, and its own
-    decision gives it ``cannot_run``. Adding the instances can still fail, on a name or an output
-    path another stage holds (``registry.StageRegistry.expand``).
+    each given by ``refusal_reason``, unless ``checks.checks_outputs`` is off (the walk of
+    ``pivot commit``). Both read the workspace through ``foresee``'s view (``lock.view_of``): the
+    disk, for the run (None), or the walk's view, for a prediction, where each entry the run
+    removes first is absent, as the run finds it when it expands the template; each instance's
+    lock is read with ``foresee``, a prediction's keeping an older pivot's inline listings in the
+    walk's model of the cache, writing nothing (``lock.StageLock.read``). An instance whose lock
+    raises ``OSError`` fails none of them: the run adds it, and its own decision gives it
+    ``cannot_run``. Adding the instances can still fail, on a name or an output path another
+    stage holds (``registry.StageRegistry.expand``).
     """
     name = template["info"]["name"]
     if name in checks.wanted:
@@ -303,6 +307,8 @@ def plan_instances(
         }
     except registry.InstanceParametersTooDeepError as error:
         return refusal_reason(template["source"], error)
+    if not checks.checks_outputs:
+        return keys
     refusal: exceptions.PivotError | None
     try:
         refusal = (
@@ -310,7 +316,7 @@ def plan_instances(
                 checks.missing_tracked,
                 ownership.stage_output_paths(project_root, planned),
                 project_root,
-                view=view,
+                view=lock.view_of(foresee),
             )
             if checks.missing_tracked.paths
             else None
@@ -321,7 +327,6 @@ def plan_instances(
                 planned,
                 allow_uncached_incremental=checks.allow_uncached_incremental,
                 force=checks.force,
-                view=view,
                 foresee=foresee,
             )
     except exceptions.PivotError as error:

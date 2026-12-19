@@ -182,7 +182,15 @@ class WalkResult(NamedTuple):
     """The walk's model of the cache as the run's downloads and reads of locks leave it
     (``settle.Foresight.published``), each listing a lock an older pivot wrote holds inline
     among it (``lock.ForeseenStores``): with ``workspace``, how a command's own reads of locks
-    after its walk write nothing in the cache and find those listings (``pivot verify``)."""
+    after its walk write nothing in the cache and find those listings (``lock_stores``)."""
+
+    def lock_stores(self) -> lock.ForeseenStores:
+        """How a command's own reads of locks after the walk (``pivot verify``'s) keep the
+        listings a lock an older pivot wrote holds inline, which the run's reads store in the
+        cache: in the walk's model of the cache (``published``), writing nothing, the store's
+        staging and every such read reading the workspace through the walk's view as the run's
+        writes leave it once the walk ends (``workspace``)."""
+        return lock.ForeseenStores(self.published, self.workspace)
 
     def current(self, explanation: StageExplanation) -> bool:
         """Whether the run takes the stage ``explanation`` explains, as this walk decided it, as
@@ -300,24 +308,23 @@ class TemplateDecision(NamedTuple):
 
 
 def template_decision(result: expansion.Expansion, template: str) -> TemplateDecision:
-    """The one outcome of mapped stage ``template``, which ``result`` leaves unexpanded:
-    ``cannot_run``, with the refusal as its reason, for one ``result`` refuses, which a run
-    fails; else ``waits``, on the stages ``result`` names (``expansion.Expansion``'s
-    ``waits_on``), with what it waits for. It has no run key."""
-    why = _template_reason(result, template)
-    if template in result["refused"]:
-        return TemplateDecision("cannot_run", why, [])
-    return TemplateDecision("waits", why, result["waits_on"][template])
+    """The one outcome of mapped stage ``template``, which ``result`` leaves unexpanded
+    (``_template_outcome``), waiting on the stages ``result`` names (``expansion.Expansion``'s
+    ``waits_on``) where it waits, on none where the run fails it. It has no run key."""
+    outcome, why = _template_outcome(result, template)
+    return TemplateDecision(
+        outcome, why, result["waits_on"][template] if outcome == "waits" else []
+    )
 
 
-def _template_reason(result: expansion.Expansion, template: str) -> str:
-    """The reason of mapped stage ``template``, which ``result`` leaves unexpanded: the refusal
-    itself, as the run fails it, for one ``result`` refuses; else what it waits for, after the
-    not-expanded prefix."""
+def _template_outcome(result: expansion.Expansion, template: str) -> tuple[DecisionOutcome, str]:
+    """The outcome and reason of mapped stage ``template``, which ``result`` leaves unexpanded:
+    ``cannot_run``, with the refusal itself as its reason, for one ``result`` refuses, which a
+    run fails; else ``waits``, with what it waits for after the not-expanded prefix."""
     why = result["not_expanded"][template]
     if template in result["refused"]:
-        return why
-    return display.compose("{prefix}: {why}", prefix=NOT_EXPANDED_REASON_PREFIX, why=why)
+        return "cannot_run", why
+    return "waits", display.compose("{prefix}: {why}", prefix=NOT_EXPANDED_REASON_PREFIX, why=why)
 
 
 def _row_listings(
@@ -403,28 +410,37 @@ def _apply(foresight: settle.Foresight, effects: StageEffects) -> None:
 
 
 class RowAnswers:
-    """The remote's answer to each question the row reads of one command ask it
-    (``protocol.RowSource``), for the walks that read their rows through it (``_WalkRows``): the
-    remote is asked each question once, and each walk checks each row it reads against its own
-    model of the cache and view of the workspace (``run_cache.lookup_row``), so what a row finds
-    and what the run's read of it downloads are that walk's own. A question an earlier read asked
-    is answered as the remote answered it then, a failed request by raising that request's error
-    again, also where a later request asks about that object beside others; any other goes to the
-    remote ``opened`` opens, the one remote it answers for. An answer to whether a download can
-    read an object (``bulk_readable``) also answers whether the remote holds it."""
+    """The remote's answer to each request the row reads of one command send it
+    (``protocol.RowSource``), for the walks that read their rows through it (``_WalkRows``): each
+    walk checks each row it reads against its own model of the cache and view of the workspace
+    (``run_cache.lookup_row``), so what a row finds and what the run's read of it downloads are
+    that walk's own, and the remote is asked each request once. A request an earlier read sent is
+    answered as the remote answered it then, a failed one by raising its error again: a row read
+    by its stage and run key; a check of which objects the remote holds, or which a download can
+    read, by that question and the request's sorted hashes, since the remote answers a check
+    whole (one failed HEAD fails it) and by a strategy its size picks (a HEAD each below
+    ``batch.BULK_EXISTS_LIST_THRESHOLD``, a listing from there up); a listing read by each
+    listing, whose bytes or failed result its own read gave, and a read that failed before any
+    listing came by the request's sorted hashes. Each listing's bytes are kept for the whole
+    command, with no bound on their size. Any other request goes to the remote ``opened`` opens,
+    the one remote it answers for, until a read of the command finds that remote unreachable
+    (``unreachable``): from then on a check or listing read no earlier read sent raises
+    ``RemoteUnreachableError`` and sends nothing, as the run sends that remote nothing more."""
 
-    def __init__(self, opened: Callable[[], protocol.RemoteStorage]) -> None:
+    def __init__(
+        self, opened: Callable[[], protocol.RemoteStorage], unreachable: threading.Event
+    ) -> None:
         self._opened: Callable[[], protocol.RemoteStorage] = opened
+        self._unreachable: threading.Event = unreachable
         # Each row's bytes, None for no row, or the error its read raised, by stage and run key
         self._rows: dict[tuple[str, str], bytes | None | exceptions.RemoteError] = {}
-        # Each object's answer to whether the remote holds it, and to whether a download can read
-        # it, or the error of the request that asked
-        self._holds: dict[str, batch.Held | exceptions.RemoteError] = {}
-        self._readable: dict[str, batch.Held | exceptions.RemoteError] = {}
-        # Each listing's bytes or its read's failed result, and, for one whose request failed
-        # before any read, that request's error
+        # Each check's answer, or the error it raised, by question and the request's sorted hashes
+        self._holds: dict[tuple[str, ...], dict[str, bool] | exceptions.RemoteError] = {}
+        self._readable: dict[tuple[str, ...], dict[str, batch.Held] | exceptions.RemoteError] = {}
+        # Each listing's bytes or its read's failed result, and the error of each request that
+        # failed before any listing came, by the request's sorted hashes
         self._listings: dict[str, bytes | TransferResult] = {}
-        self._unread: dict[str, exceptions.RemoteError] = {}
+        self._unread: dict[tuple[str, ...], exceptions.RemoteError] = {}
 
     def asked_row(self, stage_name: str, run_key: str) -> bool:
         """Whether a read asked the remote for the row of ``stage_name`` at ``run_key``."""
@@ -445,22 +461,19 @@ class RowAnswers:
     async def bulk_exists(
         self, hashes: list[str], concurrency: int = batch.DEFAULT_CONCURRENCY
     ) -> dict[str, bool]:
-        found = await self._answers(
-            hashes,
-            self._held_answer,
+        return await self._checked(
             self._holds,
-            lambda asked: self._opened().bulk_exists(asked, concurrency=concurrency),
+            hashes,
+            lambda: self._opened().bulk_exists(hashes, concurrency=concurrency),
         )
-        return {content_hash: answer is not False for content_hash, answer in found.items()}
 
     async def bulk_readable(
         self, hashes: list[str], concurrency: int = batch.DEFAULT_CONCURRENCY
     ) -> dict[str, batch.Held]:
-        return await self._answers(
-            hashes,
-            self._readable.get,
+        return await self._checked(
             self._readable,
-            lambda asked: self._opened().bulk_readable(asked, concurrency=concurrency),
+            hashes,
+            lambda: self._opened().bulk_readable(hashes, concurrency=concurrency),
         )
 
     async def read_batch[T](
@@ -468,25 +481,20 @@ class RowAnswers:
     ) -> tuple[list[TransferResult], dict[str, T]]:
         """Each listing of ``readings`` read as the remote gave it to the first read that asked:
         its bytes, given to its reading whole, or its read's failed result."""
-        failed = next(
-            (
-                self._unread[content_hash]
-                for content_hash in readings
-                if content_hash in self._unread
-            ),
-            None,
-        )
+        request = tuple(sorted(readings))
+        failed = self._unread.get(request)
         if failed is not None:
             raise failed
         asked = [content_hash for content_hash in readings if content_hash not in self._listings]
         if asked:
+            self._refuse_unreachable()
             try:
                 done, read = await self._opened().read_batch(
                     {content_hash: keys.BytesReading() for content_hash in asked},
                     concurrency=concurrency,
                 )
             except exceptions.RemoteError as error:
-                self._unread.update(dict.fromkeys(asked, error))
+                self._unread[request] = error
                 raise
             by_hash = {result["hash"]: result for result in done}
             for content_hash in asked:
@@ -506,45 +514,32 @@ class RowAnswers:
                 results.append(answer)
         return results, given
 
-    def _held_answer(self, content_hash: str) -> batch.Held | exceptions.RemoteError | None:
-        """The answer to whether the remote holds the object ``content_hash``: its own, else the
-        answer to whether a download can read it; None for neither."""
-        if content_hash in self._holds:
-            return self._holds[content_hash]
-        readable = self._readable.get(content_hash)
-        if readable is None or isinstance(readable, exceptions.RemoteError):
-            return None
-        return readable is not False
-
-    @staticmethod
-    async def _answers(
+    async def _checked[A](
+        self,
+        answers: dict[tuple[str, ...], A | exceptions.RemoteError],
         hashes: list[str],
-        known: Callable[[str], batch.Held | exceptions.RemoteError | None],
-        kept: dict[str, batch.Held | exceptions.RemoteError],
-        ask: Callable[[list[str]], Awaitable[Mapping[str, batch.Held]]],
-    ) -> dict[str, batch.Held]:
-        """One question's answer for each of ``hashes``: ``known``'s, an earlier request's, for
-        each it answers, and ``ask``'s, the remote's, for the others, kept in ``kept``. A failed
-        request's error is raised, an earlier one's before the remote is asked anything."""
-        answers = {content_hash: known(content_hash) for content_hash in hashes}
-        asked = [content_hash for content_hash, answer in answers.items() if answer is None]
-        failed = any(isinstance(answer, exceptions.RemoteError) for answer in answers.values())
-        if asked and not failed:
+        ask: Callable[[], Awaitable[A]],
+    ) -> A:
+        """The answer to the check of ``hashes``: the one ``answers`` keeps for the same request,
+        else the remote's (``ask``), kept there; a failed request's error is raised."""
+        request = tuple(sorted(hashes))
+        if request not in answers:
+            self._refuse_unreachable()
             try:
-                found = await ask(asked)
+                answers[request] = await ask()
             except exceptions.RemoteError as error:
-                kept.update(dict.fromkeys(asked, error))
-                raise
-            for content_hash in asked:
-                # An object the answer leaves out counts as absent (``batch.unavailable``)
-                answers[content_hash] = kept[content_hash] = found.get(content_hash, False)
-        given = dict[str, batch.Held]()
-        for content_hash, answer in answers.items():
-            if isinstance(answer, exceptions.RemoteError):
-                raise answer
-            if answer is not None:
-                given[content_hash] = answer
-        return given
+                answers[request] = error
+        answer = answers[request]
+        if isinstance(answer, exceptions.RemoteError):
+            raise answer
+        return answer
+
+    def _refuse_unreachable(self) -> None:
+        """Raise, sending nothing, once a read of the command found the remote unreachable."""
+        if self._unreachable.is_set():
+            raise exceptions.RemoteUnreachableError(
+                "a read of this command found the remote unreachable; nothing more is sent to it"
+            )
 
 
 class RemoteReads(NamedTuple):
@@ -561,23 +556,26 @@ class RemoteReads(NamedTuple):
     unreachable: threading.Event
     """Set once a row read found the remote unreachable, as the run's row read finds it, or a
     size or byte read, reads only a prediction makes, found it so (``_read_failed``): no row a
-    read of the command did not ask for, and no size or bytes, are read after that."""
+    read of the command did not ask for, no size or bytes, and no check or listing read no read
+    sent (``RowAnswers``) are read after that."""
     sizes: dict[str, int | None]
     """Each object the size read asked for, with its size, None for one the remote lacks or a
     read that failed."""
     failures: list[str]
-    """The warning of each size, byte or row read that failed, once given: a later walk whose
-    warnings the command holds back leaves the command to give it (``cli.status``)."""
+    """The warning of each size or byte read that failed, once given: a later walk whose
+    warnings the command holds back leaves the command to give it (``cli.status``). A row miss
+    is not among them: a walk whose warnings are held back names none (``_WalkRows``)."""
     contents: dict[str, bytes | None]
     """Each object the byte read asked for, with its bytes, None for a read that failed."""
     answers: RowAnswers
-    """The remote's answer to each question a row read asked it (``_WalkRows``)."""
+    """The remote's answer to each request a row read sent it (``_WalkRows``)."""
 
     @classmethod
     def of(cls, remote: run_cache.RemoteRef, jobs: int) -> RemoteReads:
         """The reads of ``remote``, ``jobs`` requests at once, before any read."""
         opened = functools.cache(functools.partial(protocol.open_remote, remote.url))
-        return cls(remote, opened, jobs, threading.Event(), {}, [], {}, RowAnswers(opened))
+        unreachable = threading.Event()
+        return cls(remote, opened, jobs, unreachable, {}, [], {}, RowAnswers(opened, unreachable))
 
 
 def _read_failed(
@@ -674,10 +672,10 @@ def _object_bytes(remote_reads: RemoteReads, key: str) -> bytes | None:
 
 
 def give_held_back_failures(remote_reads: RemoteReads | None, given: int) -> None:
-    """Give each failed size, byte or row read of ``remote_reads`` after the first ``given``,
-    which the command gave already, each warning once: a walk whose warnings the command held
-    back met them, and the remote is named once whatever walk met its failure, as is a failure
-    two reads met alike, such as one error that ended two size batches."""
+    """Give each failed size or byte read of ``remote_reads`` after the first ``given``, which
+    the command gave already, each warning once: a walk whose warnings the command held back met
+    them, and the remote is named once whatever walk met its failure, as is a failure two reads
+    met alike, such as one error that ended two size batches."""
     if remote_reads is None:
         return
     named = set(remote_reads.failures[:given])
@@ -689,22 +687,27 @@ def give_held_back_failures(remote_reads: RemoteReads | None, given: int) -> Non
 
 class _WalkRows(settle.RowReads):
     """A walk's reads of its stages' rows on its remote (``run_cache.lookup_row``), which download
-    nothing into the cache, name a miss other than no row as they find it, keeping its warning in
-    the command's record of failed reads (``RemoteReads.failures``), and give the stage's
-    result no miss line. Each read checks the row against this walk's own model of the cache
-    (``published``) and view of the workspace (``foresee``), taking the remote's answers from the
-    command's record of them (``RemoteReads.answers``), so the command asks the remote each
-    question once; a miss a read of the command named already is named no more. The walk reads
-    no row after the first of its reads that finds the remote unreachable, as the run reads none
-    after one, and none no read of the command asked for once any read found the remote
-    unreachable. The walk's one writer of its model of the cache: each row it reads puts there
-    what the run's read of that row downloads into the cache, a miss's too, and the remote index
+    nothing into the cache and give the stage's result no miss line. Each read checks the row
+    against this walk's own model of the cache (``published``) and view of the workspace
+    (``foresee``), taking the remote's answers from the command's record of them
+    (``RemoteReads.answers``), so the command sends the remote each request once. A miss other
+    than no row is named by the first walk of the command that reads that row, where its
+    warnings are given, as the run that walk predicts names it: a walk whose warnings the command
+    holds back (``cli.status``) predicts no run the command shows, and a later walk reads the row
+    through its own model and names nothing of it, whatever it finds. The walk reads no row after
+    the first of its reads that finds the remote unreachable, as the run reads none after one,
+    and none no read of the command asked for once any read found the remote unreachable. Of the
+    walk's model of the cache it writes what its rows bring: each row it reads puts there what
+    the run's read of that row downloads into the cache, a miss's too, and the remote index
     entries a restore from a row records once the stage's step succeeds (``applied``), as the
-    run's coordinator applies them; each stage's are kept in its ``StageEffects`` for a later walk
-    of the command. With ``foresee``, a prediction of the run (``walk_plan``), each read foresees
-    the downloads the run's read makes into the cache, and names the miss a download there meets
-    as the run names it; the stage-only walk (``walk_run_cache``) does not: a pull fetches the
-    rows it finds, and its own download names a failure."""
+    run's coordinator applies them;
+    each stage's are kept in its ``StageEffects`` for a later walk of the command. The model's
+    other writers are the walk's reads of locks an older pivot wrote, which store the listings
+    such a lock holds inline (``lock.ForeseenStores``), and a later walk's application of a kept
+    stage's effects (``_apply``). With ``foresee``, a prediction of the run (``walk_plan``), each
+    read foresees the downloads the run's read makes into the cache, and names the miss a
+    download there meets as the run names it; the stage-only walk (``walk_run_cache``) does not:
+    a pull fetches the rows it finds, and its own download names a failure."""
 
     def __init__(  # noqa: PLR0913 - the command's reads and the cache beside what the walk keeps
         self,
@@ -748,12 +751,13 @@ class _WalkRows(settle.RowReads):
         """The row of ``stage`` at ``run_key`` as the run's read of it finds it at this point of
         this walk's run, checked against this walk's model of the cache and view of the workspace
         (``run_cache.lookup_row``), and each object that read downloads into the cache, which the
-        model takes. A miss other than no row is named unless a read of the command named it
-        already; one that finds the remote unreachable ends every read of a row the command did
+        model takes. A miss other than no row is named where no read of the command asked for the
+        row before; one that finds the remote unreachable ends every read of a row the command did
         not ask for."""
         listings = dict[str, listing.DirListing]()
         landed = list[str]()
         answers = self._reads.answers
+        first = not answers.asked_row(stage.name, run_key)
         # A caller of ``stage_decisions`` can hold a running event loop on this thread
         found = reads.run_async(
             lambda: run_cache.lookup_row(
@@ -770,9 +774,8 @@ class _WalkRows(settle.RowReads):
             )
         )
         if isinstance(found, run_cache.RowMiss) and found.kind != "no_row":
-            failure = run_cache.describe_miss(stage.name, self._remote, run_key, found)
-            if failure not in self._reads.failures:
-                self._reads.failures.append(failure)
+            if first:
+                failure = run_cache.describe_miss(stage.name, self._remote, run_key, found)
                 logger.warning("%s", failure)
             if found.kind == "unreachable":
                 self._reads.unreachable.set()
@@ -1034,7 +1037,6 @@ class _Walk:
                     project_root=self.project_root,
                     default_state_dir=self.default_state_dir,
                     cache_dir=files_dir,
-                    view=self.foresight.workspace,
                     foresee=self._lock_stores,
                 )
             return
@@ -1044,7 +1046,6 @@ class _Walk:
             functools.partial(self._source_keys, source, lock_data),
             keys_by_source=self.keys_by_source,
             checks=self.checks,
-            view=self.foresight.workspace,
             foresee=self._lock_stores,
         )
         self.result.unknown.extend(reached.unknown)
@@ -1171,7 +1172,7 @@ class _Walk:
             planned,
             current,
             writes=orphans_mod.RemovalWrites(self.store, foreseen=self.foresight.restores),
-            no_commit=not self.removes,
+            removes=self.removes,
             project_root=self.project_root,
             default_state_dir=self.default_state_dir,
             cache_dir=files_dir,
@@ -1239,25 +1240,21 @@ class _Walk:
     def _lock_stores(self) -> lock.ForeseenStores:
         """How the walk's reads of locks keep the listings a lock an older pivot wrote holds
         inline, which the run's reads store in the cache: in the walk's model of the cache,
-        writing nothing, the store's staging read through the walk's view."""
+        writing nothing, the store's staging and every such read reading the workspace through
+        the walk's view."""
         return lock.ForeseenStores(self.foresight.published, self.foresight.workspace)
 
     @contextlib.contextmanager
     def _stores_of(self, stage_name: str) -> Iterator[None]:
-        """Record in the effects of ``stage_name`` (``StageEffects.listings``) each listing the
-        block puts into the walk's model of the cache that it did not hold, whatever the block
-        raises: what the stage's step stores there, its lock read's foreseen stores among it
-        (``lock.ForeseenStores``), for a later walk that keeps the stage's decision."""
-        published = self.foresight.published
-        held = set(published.listings)
+        """Record in the effects of ``stage_name`` (``StageEffects.listings``) each listing its
+        step's lock reads store in the walk's model of the cache (``lock.recording_stores``),
+        whether or not the model held it, whatever the block raises: for a later walk that keeps
+        the stage's decision, and for a reader of the stage's listings (``expand_current``)."""
+        stored = dict[str, listing.DirListing]()
         try:
-            yield
+            with lock.recording_stores(stored):
+                yield
         finally:
-            stored = {
-                directory_hash: members
-                for directory_hash, members in published.listings.items()
-                if directory_hash not in held
-            }
             if stored:
                 _effects_of(self.result.effects, stage_name).listings.update(stored)
 
@@ -1333,21 +1330,22 @@ class _Walk:
             unreadable_listings=opened.unreadable,
             tracked=self.tracked,
             remote=None if self.rows is None else self.rows.row,
-            view=self.foresight.workspace,
             published=self.foresight.published,
-            foresee=self.foresight.workspace,
+            foresee=self._lock_stores,
         )
         self._record(step.name, decided.decision, decided)
         return decided.decision.explanation
 
     def _waiting_over(self, info: RegistryStageInfo) -> list[str]:
         """Each mapped stage of ``waiting`` whose existing instances hold a path stage ``info``
-        reads: one of them is, lies inside or holds a dependency, by its path or its resolved path
-        (``path_forms.overlapping``)."""
+        reads: one of them is, lies inside or holds a dependency, by its path or its resolution
+        through the walk's view (``path_forms.overlapping``), as the instances' paths are held."""
         if not any(self.waiting.values()):
             return []
         read = [
-            path_forms.forms(project.normalize_path(self.store.checkout(ref)))
+            path_forms.forms(
+                self.foresight.workspace, project.normalize_path(self.store.checkout(ref))
+            )
             for ref in info["deps"].values()
         ]
         return [
@@ -1541,7 +1539,7 @@ def _walk(  # noqa: PLR0913 - the walk's inputs beside the run's options
                 allow_missing=allow_missing,
                 files=tracked_files,
                 trie=None if tracked_files is None else _tracked_trie(tracked_files),
-                restored=None if restoring is None else explain.RestoredTracked.of(restoring),
+                restored=None if restoring is None else explain.RestoredTracked.of(restoring, view),
             ),
             rows=None
             if remote is None or remote_reads is None or store.cache_dir is None
@@ -1979,12 +1977,14 @@ def walk_decisions(  # noqa: PLR0913 - the targets beside the plan's and the wal
     commands do; ``remote_reads`` and ``shown`` are ``walk_plan``'s. ``fingerprinting``, where
     given, is held around the fingerprints alone (``engine.Engine.fingerprinting``). ``options``
     are those of the run the RPC ``explain`` predicts (a one-shot run's alone, for leave-out mode
-    and the restore), and ``pivot commit``'s, which removes nothing: the plan commits nothing, is
-    in leave-out mode, foresees, without a write, the ``--checkout-missing`` restore of the
-    missing tracked files, keeps an uncached incremental output, or removes no instance, where
-    they say so; without ``refuses_unknown``, an instance target whose key no file of its mapped
-    stage's source has raises nothing: the walk fails that mapped stage with the run's reason
-    (``expansion.plan_instances``), as the run of those targets fails it.
+    and the restore; a session's, which is never a run given targets), and ``pivot commit``'s,
+    which removes nothing and runs no stage: the plan commits nothing, is in leave-out mode or a
+    watch or serve session's run, foresees, without a write, the ``--checkout-missing`` restore
+    of the missing tracked files, keeps an uncached incremental output, removes no instance, or
+    checks no instance's outputs, where they say so; without ``refuses_unknown``, an instance
+    target whose key no file of its mapped stage's source has raises nothing: the walk fails that
+    mapped stage with the run's reason (``expansion.plan_instances``), as the run of those targets
+    fails it.
 
     Raises:
         StageNotFoundError: With ``refuses_unknown``, naming each target as given, an instance
@@ -2118,22 +2118,22 @@ def not_expanded_status(
     result: expansion.Expansion, templates: Iterable[str] | None = None
 ) -> list[PipelineStatusInfo]:
     """A ``NOT_EXPANDED`` row for each template ``result`` left unexpanded, of ``templates``
-    (None: every one), in the order ``result`` holds them, with the outcome and reason
-    ``template_decision`` gives it, ``cannot_run`` with the refusal for one ``result`` refuses,
-    else ``waits``, read without ``waits_on``, which ``expansion.expand_current`` names none of,
-    and no run key."""
+    (None: every one), in the order ``result`` holds them, with its outcome and reason
+    (``_template_outcome``), read without ``waits_on``, which ``expansion.expand_current`` names
+    none of, and no run key."""
     wanted = None if templates is None else set(templates)
     rows = list[PipelineStatusInfo]()
     for name in result["not_expanded"]:
         if wanted is not None and name not in wanted:
             continue
+        outcome, why = _template_outcome(result, name)
         rows.append(
             PipelineStatusInfo(
                 name=name,
                 status=PipelineStatus.NOT_EXPANDED,
-                reason=_template_reason(result, name),
+                reason=why,
                 upstream_stale=[],
-                outcome="cannot_run" if name in result["refused"] else "waits",
+                outcome=outcome,
                 run_key=None,
             )
         )
@@ -2151,8 +2151,8 @@ def orphaned_instances(
     (``orphans.old_instances``). The run removes those its removal does not refuse, which a walk
     names (``removed_instances``). A mapped stage not expanded has none, since no plan is known
     for it. The mapped stages' first, in the order the pipeline holds them, each one's sorted,
-    then the stages', sorted. ``pivot status`` reports them: each lock is read writing nothing
-    (``lock.ForeseenStores.apart``)."""
+    then the stages', sorted. ``pivot status`` reports them: each lock is read writing nothing,
+    through a view and model of the cache of their own (``lock.ForeseenStores.apart``)."""
     default_state_dir = config.locate_state_dir()
     cache_dir = config.locate_cache_dir() / "files"
     foresee = lock.ForeseenStores.apart(cache_dir)
@@ -2167,7 +2167,6 @@ def orphaned_instances(
                 result["listed"][name],
                 default_state_dir=default_state_dir,
                 cache_dir=cache_dir,
-                view=workspace_mod.DISK,
                 foresee=foresee,
             )
         )
@@ -2181,7 +2180,6 @@ def orphaned_instances(
             {*pipeline.list_stages(), *templates},
             default_state_dir=default_state_dir,
             cache_dir=cache_dir,
-            view=workspace_mod.DISK,
             foresee=foresee,
         )
     )

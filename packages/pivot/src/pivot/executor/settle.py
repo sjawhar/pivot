@@ -11,7 +11,7 @@ from pivot import decision_inputs, exceptions, reads, run_history, skip, stage_i
 from pivot import state_dir as state_dir_mod
 from pivot.executor import worker
 from pivot.remote import protocol, run_cache
-from pivot.storage import artifact_lock, cache, listing, naming, ownership, stage_files, state
+from pivot.storage import artifact_lock, cache, listing, lock, naming, ownership, stage_files, state
 from pivot.storage import store as store_mod
 from pivot.storage import workspace as workspace_mod
 from pivot.types import (
@@ -30,7 +30,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Collection
 
     from pivot import explain
-    from pivot.storage import lock
 
 _logger = logging.getLogger(__name__)
 
@@ -250,9 +249,10 @@ class Foresight(NamedTuple):
     removals do stays for the rest of the run."""
 
     published: cache.Published
-    """What the run's downloads put into the cache before each read the walk foresees: the
-    remote rows the walk read, from the stage that read each on (``status._WalkRows``, its one
-    writer)."""
+    """What the run's downloads and reads of locks put into the cache before each read the walk
+    foresees: the remote rows the walk read and the listings each lock an older pivot wrote
+    holds inline, from the stage that read each on (``status._WalkRows``,
+    ``lock.ForeseenStores``; ``cache.Published`` names every writer)."""
     restores: cache.ForeseenRestores
     """What the walk's foreseen restores leave for its later ones (``cache.restore_problem``)."""
 
@@ -333,6 +333,15 @@ class StepWrites:
         run may have made writable), else the disk."""
         return workspace_mod.DISK if self.restores is None else self.restores.workspace
 
+    def lock_stores(self) -> lock.ForeseenStores | None:
+        """How the step's reads of its lock keep the listings a lock an older pivot wrote holds
+        inline (``lock.StageLock.read``): the run's and ``pivot commit``'s store them in the cache
+        and read the disk (None); a prediction's keep them in ``published``, the walk's model of
+        the cache, writing nothing, and read through ``view``, as its foreseen restores do."""
+        if self.restores is None:
+            return None
+        return lock.ForeseenStores(self.published, self.restores.workspace)
+
     def make_state_dir(self, state_dir: pathlib.Path) -> None:
         """Make the stage's state directory, where its lock and records go
         (``state_dir.make_state_dir``; foreseen: ``state_dir.make_problem``, through ``view``)."""
@@ -412,7 +421,6 @@ class StepWrites:
                 claims=claims,
                 published=self.published,
                 foreseen=self.restores,
-                view=self.restores.workspace,
             )
         run = self.run
         return stage_files.restore_outputs_to_hashes(
@@ -482,7 +490,6 @@ class StepWrites:
             restore=False,
             published=self.published,
             foreseen=self.restores,
-            view=self.restores.workspace,
         )
 
     def write_lock(  # noqa: PLR0913 - the row's restore beside the lock it writes
@@ -862,8 +869,9 @@ class _Settle:
         ``open_db`` opens, dependencies taking its producers' hashes (``open_step``), then the
         disk's through the file-hash cache; with ``read_remote``, a key with no local row reads
         the remote's row. Every read of the cache reads it as the run's downloads leave it
-        (``StepWrites.published``), and its dependencies and outputs through the step's view of the
-        workspace (``StepWrites.view``)."""
+        (``StepWrites.published``), and its lock, dependencies and outputs read the workspace
+        through the step's view of it, as the step's lock reads take it
+        (``StepWrites.lock_stores``)."""
         assert self.opened is not None, "the settle opens its step first"
         remote = self.rows.row if read_remote and self.rows is not None else None
         self.decided = self.step.decide(
@@ -873,9 +881,8 @@ class _Settle:
             unreadable_listings=self.opened.unreadable,
             tracked=self.tracked,
             remote=remote,
-            view=self.writes.view,
             published=self.writes.published,
-            foresee=None if self.writes.restores is None else self.writes.restores.workspace,
+            foresee=self.writes.lock_stores(),
         )
         return self.decided
 

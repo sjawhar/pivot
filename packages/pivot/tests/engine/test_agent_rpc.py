@@ -26,7 +26,7 @@ from pivot import api, cli, compose, config, discovery, exceptions, executor, lo
 from pivot.cli import _run_common
 from pivot.compose import Pipeline
 from pivot.engine import graph as engine_graph
-from pivot.engine import rpc_wire, sinks, sources, stage_queries
+from pivot.engine import rpc_wire, sinks, sources, stage_queries, start
 from pivot.engine.agent_rpc import (
     AgentRpcHandler,
     AgentRpcSource,
@@ -39,6 +39,7 @@ from pivot.engine.agent_rpc import (
 from pivot.engine.engine import Engine, PredictedRun, RunPrediction
 from pivot.engine.types import EventSource, InputEvent, RunRequested, StageCompleted, StageStarted
 from pivot.executor import commit
+from pivot.executor import core as executor_core
 from pivot.remote import keys, run_cache
 from pivot.storage import cache, lock, state, track
 from pivot.types import (
@@ -939,7 +940,7 @@ def _helper_mapped_handler(pipeline: Pipeline, *, failed: str | None = None) -> 
                 run_id=None,
                 reply=None,
             ),
-            False,
+            start.PredictedRunOptions(),
             None,
         )
     )
@@ -1739,6 +1740,110 @@ def test_explain_after_a_one_shot_run_that_fails_a_mapped_stage_over_a_missing_t
     _helper_failed_as_run(explanation, event)
 
 
+# The longest a watch session of these tests runs before it answers or ends, in seconds
+_SESSION_TIMEOUT = 60
+
+
+def _helper_discovered(root: Path) -> PipelineLike:
+    """The pipeline the project at ``root`` defines, loaded afresh."""
+    pipeline = discovery.discover_pipeline(project_root=root)
+    assert pipeline is not None, "the project defines a pipeline"
+    return pipeline
+
+
+def _helper_session_explanations(pipeline: PipelineLike, stages: list[str]) -> list[QueryResult]:
+    """The RPC `explain` of each of ``stages`` in a watch or serve session over ``pipeline``, an
+    engine with a file watcher, once its startup snapshot is taken: its watcher watches no path
+    and nothing asks it to run, so it starts no run."""
+
+    async def _explain() -> list[QueryResult]:
+        answers = list[QueryResult]()
+        async with Engine(pipeline=pipeline) as eng:
+            eng.add_source(sources.FilesystemSource(watch_paths=[]))
+            handler = AgentRpcHandler(engine=eng)
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
+                with anyio.fail_after(_SESSION_TIMEOUT):
+                    for name in stages:
+                        answers.append(await handler.handle_query("explain", {"stage": name}))
+                tg.cancel_scope.cancel()
+        return answers
+
+    return anyio.run(_explain)
+
+
+def _helper_session_start_refusal(pipeline: PipelineLike) -> BaseException:
+    """The `TrackedFileMissingError` a watch or serve session over ``pipeline`` ends with at its
+    startup run, a run of every stage with the session's run options, as `pivot repro --watch`
+    starts one."""
+
+    async def _run() -> BaseException:
+        async with Engine(pipeline=pipeline) as eng:
+            eng.add_source(sources.FilesystemSource(watch_paths=[]))
+            eng.add_source(
+                sources.OneShotSource.from_request(
+                    eng.session_request(None, force=False, reason="watch:initial")
+                )
+            )
+            with pytest.RaisesGroup(
+                exceptions.TrackedFileMissingError, allow_unwrapped=True, flatten_subgroups=True
+            ) as raised:
+                with anyio.fail_after(_SESSION_TIMEOUT):
+                    await eng.run(exit_on_completion=False)
+            return raised.value
+
+    (refusal,) = _helper_leaves(anyio.run(_run))
+    return refusal
+
+
+def test_explain_in_a_watch_session_takes_no_refusal_of_a_missing_tracked_file_from_its_start(
+    runner: click.testing.CliRunner, tmp_path: Path, mocker: MockerFixture
+) -> None:
+    """A watch or serve session, as `pivot repro --watch --serve` serves the RPC, over
+    `_MAPPED_PLAIN_PIPELINE` with `p/plan` committed and `data/p/cut@a.txt`, the output of
+    `p/cut@a`, tracked and missing. The session's run is never a run given targets, whatever it
+    targets: its start refuses before any stage with `TrackedFileMissingError`, naming the file
+    and no stage output it overlaps, so no expansion of `p/cut` fails over it. `explain` takes
+    no refusal of that start, as `pivot status` takes none, and explains the stages the
+    session's rerun takes: `p/cut` by the instances it expands into, each as `stage_decisions`
+    of every stage decides it, not as an expansion over a missing tracked file, which only a run
+    given targets fails. It runs no tracked-file pass, which only that start runs."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        incremental_cases._committed_plan(runner, root, incremental_cases._MAPPED_PLAIN_PIPELINE)
+        missing = root / "data" / "p" / "cut@a.txt"
+        helpers.track_without_data(missing)
+        decided = _helper_decisions(root, _helper_discovered(root), None)
+        passes = mocker.spy(executor_core, "verify_tracked_files")
+        template, first, second = _helper_session_explanations(
+            _helper_discovered(root), ["p/cut", "p/cut@a", "p/cut@b"]
+        )
+        explained_passes = passes.call_count
+        refusal = _helper_session_start_refusal(_helper_discovered(root))
+
+    assert str(refusal) == str(exceptions.TrackedFileMissingError([str(missing)])), refusal
+    assert {name: row[0] for name, row in decided.items()} == {
+        "p/plan": "skip",
+        "p/cut@a": "run",
+        "p/cut@b": "run",
+    }, decided
+    summary = cast("StageExplanation", template)
+    assert (
+        summary["stage_name"],
+        summary["will_run"],
+        summary["reason"],
+        "outcome" in summary,
+    ) == (
+        "p/cut",
+        True,
+        f"Expanded into 2 stages; would run: p/cut@a ({decided['p/cut@a'][1]}), "
+        + f"p/cut@b ({decided['p/cut@b'][1]})",
+        False,
+    ), template
+    _decided_as(first, decided["p/cut@a"])
+    _decided_as(second, decided["p/cut@b"])
+    assert explained_passes == 0, passes.call_args_list
+
+
 def _helper_without_lock(root: Path) -> None:
     """Remove `p/cut@a`'s lock and restart proof where they stand, so its incremental output
     on disk is one no lock records, as before a run made them."""
@@ -1919,7 +2024,7 @@ def test_a_run_prediction_names_the_rerun_of_the_engine_state_it_was_read_from(
         ) as eng:
             prediction = eng.run_prediction()
             eng.set_on_error(OnError.FAIL)
-            return prediction.predicted(), eng.predicted_run()
+            return prediction.predicted(), eng.run_prediction().predicted()
 
     read, now = anyio.run(_predicted)
 

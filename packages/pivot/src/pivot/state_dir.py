@@ -567,7 +567,9 @@ def effective_access(path: str | os.PathLike[str], mode: int) -> bool:
     later). Without it, glibc answers from the file's owner, group and mode bits alone, with no
     access control list, capability other than root's, or read-only mount, only for a
     secure-exec process (a setuid or setgid program); any other process gets the plain
-    ``faccessat`` call, which reads the real ids (glibc ``sysdeps/unix/sysv/linux/faccessat.c``)."""
+    ``faccessat`` call, which reads the real ids (glibc ``sysdeps/unix/sysv/linux/faccessat.c``).
+    Under gVisor, ``access(2)`` refuses a write on a read-only mount for a FIFO or a device too,
+    which Linux and the open allow, so a check there can refuse a lock the run opens."""
     return os.access(path, mode, effective_ids=_EFFECTIVE_IDS)
 
 
@@ -644,9 +646,8 @@ def nearest_entry_problem(path: pathlib.Path) -> tuple[pathlib.Path, str] | None
     the first new entry, is made, with what keeps it from taking one: it "must be a directory",
     or it "is not a writable, searchable directory" (this process cannot create entries in it
     and search it, ``W_OK | X_OK``). None when it is such a directory, or when nothing on the
-    way exists. A state directory is checked here (``state_dir_target_problem``), and the dry
-    run predicts here whether a restore of a missing tracked path can write it
-    (``executor.tracked_restore.check_tracked``); the restore itself learns by trying."""
+    way exists. A state directory is checked here (``state_dir_target_problem``), and so is the
+    state database a run makes where there is none (``database_creation_problem``)."""
     for candidate in (path, *path.parents):
         if not os.path.lexists(candidate):
             continue
@@ -1086,12 +1087,16 @@ def make_state_dir(state_dir: pathlib.Path) -> pathlib.Path:
     return state_dir
 
 
-def on_read_only(path: pathlib.Path) -> bool:
+def on_read_only(view: View, path: pathlib.Path) -> bool:
     """Whether ``path``, or the nearest directory above it that exists, where a write would
-    make it, lies on a filesystem mounted read-only here (``os.statvfs``'s ``ST_RDONLY``).
-    Raises the ``OSError`` of ``statvfs`` but "no such file"."""
+    make it, lies on a filesystem mounted read-only here (``os.statvfs``'s ``ST_RDONLY``), as
+    reads through ``view`` tell: a path whose resolution meets an entry the run's earlier writes
+    remove (``View.removed``) exists no more, so the walk goes on above it, as it does above a
+    dangling one. Raises the ``OSError`` of ``statvfs`` but "no such file"."""
     while True:
         try:
+            if view.removed(path):
+                raise os_error(errno.ENOENT, path)
             return bool(os.statvfs(path).f_flag & os.ST_RDONLY)
         except FileNotFoundError:
             if path.parent == path:
@@ -1099,12 +1104,27 @@ def on_read_only(path: pathlib.Path) -> bool:
             path = path.parent
 
 
-def entry_on_read_only(path: pathlib.Path) -> bool:
+def entry_on_read_only(view: View, path: pathlib.Path) -> bool:
     """Whether a write that replaces or removes the entry at ``path`` (an unlink, a rename onto
-    it, a new entry beside it) lands on a filesystem mounted read-only here: for a symlink, the
-    directory that holds the link, never the link's target, since such a write changes the
-    directory alone; for any other entry, ``on_read_only``'s answer."""
-    return on_read_only(path.parent if path.is_symlink() else path)
+    it, a new entry beside it) lands on a filesystem mounted read-only here, as reads through
+    ``view`` tell: for a symlink, the directory that holds the link, never the link's target,
+    since such a write changes the directory alone; for any other entry, ``on_read_only``'s
+    answer."""
+    return on_read_only(view, path.parent if is_symlink(view, path) else path)
+
+
+def is_symlink(view: View, path: pathlib.Path) -> bool:
+    """``Path.is_symlink`` of ``path`` read through ``view``: False where its ``lstat`` meets no
+    file (``NO_FILE_ERRNO``), an entry the run's earlier writes remove included, or the path
+    cannot be encoded, and any other error raised, as that method gives them."""
+    try:
+        return stat.S_ISLNK(view.lstat(path).st_mode)
+    except OSError as error:
+        if error.errno not in NO_FILE_ERRNO:
+            raise
+        return False
+    except ValueError:
+        return False
 
 
 def creation_errno(directory: pathlib.Path, view: View) -> int | None:
@@ -1113,7 +1133,7 @@ def creation_errno(directory: pathlib.Path, view: View) -> int | None:
     a nearest existing entry at or above it that is not a directory this user can write in and
     search (``EACCES``, ``View.writable``), the run's earlier writes counting where ``view`` is a
     prediction's: an entry they remove is not there, and a write bit they set counts."""
-    if on_read_only(directory):
+    if on_read_only(view, directory):
         return errno.EROFS
     for candidate in (directory, *directory.parents):
         if not view.lexists(candidate):
@@ -1130,6 +1150,37 @@ def is_dir(view: View, path: pathlib.Path) -> bool:
         return stat.S_ISDIR(view.stat(path).st_mode)
     except (OSError, ValueError):
         return False
+
+
+# What ``Path.is_file()`` and ``Path.exists()`` read as "no such file" on Python 3.13 (pathlib's
+# ``_IGNORED_ERRNOS``). The checks test errno themselves, not through pathlib: from Python 3.14
+# ``Path.is_file()`` is ``os.path.isfile``, which hides every error:
+# https://github.com/python/cpython/blob/v3.14.0/Lib/pathlib/__init__.py#L690-L696
+NO_FILE_ERRNO = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP})
+
+
+def is_file(view: View, path: pathlib.Path) -> bool:
+    """``Path.is_file`` of ``path`` read through ``view``: a regular file, or a symlink that
+    resolves to one, where nothing the run's writes before the read remove is on the way."""
+    try:
+        return stat.S_ISREG(view.stat(path).st_mode)
+    except (OSError, ValueError):
+        return False
+
+
+def exists(view: View, path: pathlib.Path) -> bool:
+    """``pathlib.Path.exists`` of ``path`` read through ``view``: False where its ``stat``
+    meets no file (``NO_FILE_ERRNO``) or the path cannot be encoded, and any other error raised,
+    as that method gives them."""
+    try:
+        view.stat(path)
+    except OSError as error:
+        if error.errno not in NO_FILE_ERRNO:
+            raise
+        return False
+    except ValueError:
+        return False
+    return True
 
 
 def make_problem(state_dir: pathlib.Path, view: View) -> OSError | None:

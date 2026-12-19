@@ -558,7 +558,6 @@ def _helper_expand(
         functools.partial(engine_mod._read_map_keys, source, map_run, decided),
         keys_by_source=map_run.keys,
         checks=map_run.checks,
-        view=workspace_mod.DISK,
         foresee=None,
     )
     added = expansion.add_instances(pipeline, name, reached.planned)

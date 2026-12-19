@@ -9,7 +9,8 @@ pivot's restart proofs beside it, unless ``--force``. ``skip.decide`` gives the 
 leave-out dry run) refuses exactly when its run does, with the same words, and shows each mapped
 stage the run fails when it expands, for any refusal, with the run's reason; so do ``pivot
 status`` and ``stage_decisions``, which take no refusal of the run's start but each of a mapped
-stage's expansion.
+stage's expansion. ``pivot commit``, which runs no stage, takes none of the expansion's checks of
+an instance's outputs.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ import yaml
 
 from conftest import isolated_pivot_dir
 from pivot import api, cli, discovery, exceptions, incremental_checks
+from pivot.executor import core as executor_core
 from pivot.storage import lock, workspace
 from tests import helpers
 from tests.cli import keep_going_agreement
@@ -35,6 +37,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     import click.testing
+    import pytest_mock
 
 _PIPELINE = """\
 from typing import Annotated
@@ -153,7 +156,6 @@ def _refusals(root: pathlib.Path, *, force: bool) -> tuple[dict[str, str], dict[
             stages,
             allow_uncached_incremental=True,
             force=force,
-            view=workspace.DISK,
             foresee=None,
         )
     refused = dict[str, str]()
@@ -241,18 +243,21 @@ def _ran(
     return proc
 
 
-def _decided(root: pathlib.Path, home: pathlib.Path, stage: str) -> dict[str, Any]:
+def _decided(
+    root: pathlib.Path, home: pathlib.Path, stage: str
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """`stage`'s row of `api.stage_decisions`, made from the project root as each command is,
-    whose outcome `pivot status --json` names too."""
+    whose outcome `pivot status --json` names too, and each row of `pivot status --json`, by
+    stage."""
     status = helpers.run_pivot(root, home, "status", "--json")
     helpers.ok(status)
-    shown = {row["name"]: row.get("outcome") for row in json.loads(status.stdout)["stages"]}
+    shown = {row["name"]: row for row in json.loads(status.stdout)["stages"]}
     with contextlib.chdir(root), api.project_scope(root):
         pipeline = discovery.discover_pipeline(project_root=root)
         assert pipeline is not None
         decided = {row["stage"]: row for row in api.stage_decisions(pipeline)}
-    assert shown[stage] == decided[stage]["outcome"], (shown, decided)
-    return dict(decided[stage])
+    assert shown[stage].get("outcome") == decided[stage]["outcome"], (shown, decided)
+    return dict(decided[stage]), shown
 
 
 def _listed(proc: subprocess.CompletedProcess[str]) -> list[str]:
@@ -298,7 +303,7 @@ def test_each_prediction_refuses_before_any_stage_exactly_when_its_run_does(
     }
     runs = {"repro": ("repro", "--json"), "run": ("run", "p/grow", "--json")}
 
-    decided = _decided(root, home, "p/grow")
+    decided, _ = _decided(root, home, "p/grow")
     refused = {name: helpers.run_pivot(root, home, *args) for name, args in predictions.items()}
     refused |= {
         name: _ran(root, home, tmp_path / f"refused-{index}", *args)
@@ -348,7 +353,7 @@ def test_each_prediction_shows_a_mapped_stage_refused_exactly_when_its_run_refus
     _guarded(root, "p/cut@a", guard)
     flag = _FLAGS[guard]
 
-    decided = _decided(root, home, "p/cut")
+    decided, shown = _decided(root, home, "p/cut")
     refused = {
         name: helpers.run_pivot(root, home, *args) for name, args in _REPRO_PREDICTIONS.items()
     }
@@ -369,6 +374,15 @@ def test_each_prediction_shows_a_mapped_stage_refused_exactly_when_its_run_refus
         None,
         [],
     ), decided
+    assert [name for name in shown if name.startswith("p/cut@")] == [], shown
+    assert shown["p/cut"] == {
+        "name": "p/cut",
+        "status": "not_expanded",
+        "reason": reason,
+        "upstream_stale": [],
+        "outcome": "cannot_run",
+        "run_key": None,
+    }, shown
     assert [stage for stage in _started(ran) if stage.startswith("p/cut")] == []
     for name, proc in refused.items():
         output = proc.stdout + proc.stderr
@@ -521,7 +535,7 @@ def test_each_prediction_shows_a_mapped_stage_the_run_fails_for_any_refusal(
     predicted = {
         name: helpers.run_pivot(root, home, *args) for name, args in _REPRO_PREDICTIONS.items()
     }
-    decided = _decided(root, home, "p/cut")
+    decided, _ = _decided(root, home, "p/cut")
     ran = _ran(root, home, tmp_path / "run", "repro", "--json")
 
     assert ran.returncode == 1, ran.stdout + ran.stderr
@@ -606,6 +620,126 @@ def test_status_and_stage_decisions_fail_a_mapped_stage_over_a_missing_tracked_f
         "cannot_run",
         reason,
     ), rows
+
+
+@pytest.mark.parametrize(
+    ("code", "target", "passes"),
+    [
+        pytest.param(_PIPELINE, "p/copy", 0, id="no-mapped-stage"),
+        pytest.param(_MAPPED_PLAIN_PIPELINE, "p/cut", 1, id="mapped-stage"),
+    ],
+)
+def test_a_targeted_decision_makes_the_tracked_files_pass_only_for_a_mapped_stage(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    mocker: pytest_mock.MockerFixture,
+    code: str,
+    target: str,
+    passes: int,
+) -> None:
+    """A tracked file is missing. `stage_decisions` of `target` predicts a run given a target,
+    which keeps going with a missing tracked file: it makes the pass that finds the missing
+    tracked files (`executor.core.verify_tracked_files`) only where the pipeline has a mapped
+    stage, whose expansion fails on an instance output over one. With none, the pass would hash
+    every tracked file of the project and change no decision."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "pipeline.py").write_text(code)
+        (root / "data" / "raw").mkdir(parents=True)
+        (root / "data" / "raw" / "in.txt").write_text("a")
+        helpers.track_without_data(root / "data" / "raw" / "extra.txt")
+        pipeline = discovery.discover_pipeline(project_root=root)
+        assert pipeline is not None, "the project defines a pipeline"
+        spied = mocker.spy(executor_core, "verify_tracked_files")
+
+        api.stage_decisions(pipeline, [target])
+
+    assert spied.call_count == passes
+
+
+def _outcomes(root: pathlib.Path) -> dict[str, str]:
+    """The outcome `api.stage_decisions` gives each stage of the project at `root`."""
+    pipeline = discovery.discover_pipeline(project_root=root)
+    assert pipeline is not None, "the project defines a pipeline"
+    return {row["stage"]: row["outcome"] for row in api.stage_decisions(pipeline)}
+
+
+def test_commit_records_the_instances_a_no_commit_run_wrote_whatever_their_outputs_hold(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """`pivot repro --no-commit` runs `p/plan` and both instances of `p/cut`, whose incremental
+    outputs no lock records, which fails `p/cut` when a run without
+    `--allow-uncached-incremental` expands it. `pivot commit`, which runs no stage and so
+    deletes no output, takes none of the run's checks of an instance's outputs: it commits
+    `p/plan`, then both instances, exits 0, and each stage then skips."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "pipeline.py").write_text(_MAPPED_PIPELINE)
+        pending = runner.invoke(cli.cli, ["repro", "--no-commit"])
+        assert pending.exit_code == 0, pending.output
+
+        committed = runner.invoke(cli.cli, ["commit"])
+        outcomes = _outcomes(root)
+
+    assert (committed.exit_code, committed.stdout) == (
+        0,
+        "Committed 3 stage(s):\n  p/plan\n  p/cut@a\n  p/cut@b\n",
+    ), committed.output
+    assert outcomes == {"p/plan": "skip", "p/cut@a": "skip", "p/cut@b": "skip"}, outcomes
+
+
+def test_named_commit_of_an_instance_an_older_pivot_restarted_commits_it(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """`_MAPPED_PIPELINE` ran, then an older pivot rewrote `p/cut@a`'s lock with this pivot's
+    restart proof beside it, which fails `p/cut` when a run without `--force` expands it, as
+    `stage_decisions` shows. `pivot commit p/cut@a` names the instance, so it records the output
+    on disk as a named commit of a plain stage does: it commits `p/cut@a` alone, exits 0, and
+    writes a lock of this pivot's, so `p/cut` expands again and each instance skips."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "pipeline.py").write_text(_MAPPED_PIPELINE)
+        ran = runner.invoke(cli.cli, ["repro"])
+        assert ran.exit_code == 0, ran.output
+        _guarded(root, "p/cut@a", "restart-proof")
+        before = _outcomes(root)
+
+        committed = runner.invoke(cli.cli, ["commit", "p/cut@a"])
+        written = lock.StageLock("p/cut@a", root / ".pivot" / "stages").read(
+            view=workspace.DISK, foresee=None
+        )
+        after = _outcomes(root)
+
+    assert before == {"p/plan": "skip", "p/cut": "cannot_run"}, before
+    assert (committed.exit_code, committed.stdout) == (0, "Committed 1 stage(s):\n  p/cut@a\n"), (
+        committed.output
+    )
+    assert written is not None, "the commit wrote p/cut@a's lock"
+    assert "older_format" not in written, written
+    assert after == {"p/plan": "skip", "p/cut@a": "skip", "p/cut@b": "skip"}, after
+
+
+def test_named_commit_of_a_mapped_stage_commits_each_instance_over_no_missing_tracked_file(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """`p/plan` is committed, `data/p/cut@b.txt` is on disk, and `data/p/cut@a.txt`, the
+    output of `p/cut@a`, is a tracked file that is missing, which fails `p/cut` when a run given
+    a target expands it, as its instance would write over it. `pivot commit p/cut` runs no stage,
+    so it writes over no tracked file: it expands `p/cut`, commits `p/cut@b`, fails `p/cut@a`,
+    whose output is missing, exits 1, and leaves the `.pvt` as it was."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        _committed_plan(runner, root, _MAPPED_PLAIN_PIPELINE)
+        pvt = helpers.track_without_data(root / "data" / "p" / "cut@a.txt")
+        tracked = pvt.read_bytes()
+        (root / "data" / "p" / "cut@b.txt").write_text("b")
+
+        committed = runner.invoke(cli.cli, ["commit", "p/cut"])
+        locks = sorted(path.name for path in (root / ".pivot" / "stages" / "p").glob("cut@*"))
+        kept = pvt.read_bytes()
+
+    assert (committed.exit_code, committed.stdout) == (
+        1,
+        "Committed 1 stage(s):\n  p/cut@b\nFailed 1 stage(s):\n  p/cut@a\n",
+    ), committed.output
+    assert locks == ["cut@b.lock"], locks
+    assert kept == tracked
 
 
 _MAPPED_TREES = """\

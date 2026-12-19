@@ -32,7 +32,6 @@ import anyio.to_thread
 from pivot import exceptions
 from pivot import registry as registry_mod
 from pivot.engine import graph as engine_graph
-from pivot.engine import start as start_mod
 from pivot.types import StageExplanation
 
 if TYPE_CHECKING:
@@ -40,6 +39,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Collection
 
     from pivot.engine.engine import Engine, RunPrediction
+    from pivot.engine.start import PredictedRunOptions
     from pivot.registry import PipelineLike, RegistryStageInfo
     from pivot.remote.run_cache import RemoteRef
     from pivot.status import WalkResult
@@ -87,23 +87,15 @@ async def explain(engine: Engine, pipeline: PipelineLike, stage: str) -> StageEx
 
     Raises:
         ValueError: ``stage`` names no stage, template or instance; an instance whose key the
-            expansion finds no file for, of a mapped stage that run does not fail; params.yaml
-            cannot be loaded; or a pipeline that is no ``compose.Pipeline`` cannot copy its
-            registry to decide a pipeline with templates.
+            expansion finds no file for, of a mapped stage that run does not fail; or params.yaml
+            cannot be loaded.
     """
-    from pivot import compose
-
     templates = pipeline.list_templates()
     template = stage if stage in templates else registry_mod.template_of(stage, templates)
     if template is None and stage not in pipeline.list_stages():
         raise ValueError(f"Unknown stage: {stage}")
-    if not isinstance(pipeline, compose.Pipeline) and templates:
-        raise ValueError(
-            f"Explaining '{stage}' decides on a copy of the pipeline, which a "
-            + f"{type(pipeline).__name__} cannot make"
-        )
     async with engine.reading_registry():
-        copy = pipeline.expansion_copy() if isinstance(pipeline, compose.Pipeline) else pipeline
+        copy = pipeline.expansion_copy()
         return await anyio.to_thread.run_sync(
             functools.partial(
                 _decided_explanation,
@@ -132,19 +124,21 @@ def _decided_explanation(
     ``--checkout-missing``, whose restore the walk foresees without a write, its
     ``--allow-uncached-incremental``, which each mapped stage's expansion reads
     (``expansion.plan_instances``), a run of named stages only (``pivot run``'s, which hashes a
-    dependency outside its targets from the workspace's bytes), and a one-shot run's leave-out
+    dependency outside its targets from the workspace's bytes), a one-shot run's leave-out
     mode, where it leaves out the stages a missing input, a missing tracked file included,
     breaks, since a stage that run settles before ``stage`` can change what ``stage`` reads (a
-    directory its restore makes writable, an instance an expansion removes). The options the
-    run's start reads only to refuse (its resources and workers) go unread, as ``pivot status``
-    leaves them, and so does the cache the request names (``RunRequested.cache_dir``): the walk
-    reads the cache the project's configuration locates. An instance target whose key its mapped
-    stage's source no longer holds fails that mapped stage with the run's reason, as the run
-    fails it (``expansion.plan_instances``), and the walk explains the mapped stage and each
-    instance of it so. A stage outside that run, an instance it does not add among them, is
-    explained by the walk of its own run with the same options, out of leave-out mode, which
-    refuses an instance whose key no file has as ``pivot status`` does; so is every stage where
-    that run takes none (a session whose targets a reload removed).
+    directory its restore makes writable, an instance an expansion removes), and a watch or
+    serve session's run, which is never a run given targets (``PredictedRunOptions.watching``).
+    The options the run's start reads only to refuse (its resources and workers) go unread, as
+    ``pivot status`` leaves them, and so does the cache the request names
+    (``RunRequested.cache_dir``): the walk reads the cache the project's configuration locates.
+    An instance target whose key its mapped stage's source no longer holds fails that mapped
+    stage with the run's reason, as the run fails it (``expansion.plan_instances``), and the
+    walk explains the mapped stage and each instance of it so. A stage outside that run, an
+    instance it does not add among them, is explained by the walk of its own run with the same
+    options, out of leave-out mode, which refuses an instance whose key no file has as ``pivot
+    status`` does; so is every stage where that run takes none (a session whose targets a reload
+    removed).
 
     The session's walk gives the warnings logged while it decides ``stage`` and the stages and
     mapped stages its own run takes (``_in_closure``), which a query of ``stage`` gave before
@@ -165,11 +159,6 @@ def _decided_explanation(
     request = predicted.request
     remote = request["remote_run_cache"]
     templates = pipeline.list_templates()
-    options = start_mod.PredictedRunOptions(
-        no_commit=request["no_commit"],
-        checkout_missing=request["checkout_missing"],
-        allow_uncached_incremental=request["allow_uncached_incremental"],
-    )
     run = functools.partial(
         _walked,
         pipeline,
@@ -184,12 +173,12 @@ def _decided_explanation(
             if predicted.targets == []
             else run(
                 predicted.targets,
-                options._replace(leave_out=predicted.leave_out, refuses_unknown=False),
+                predicted.options._replace(refuses_unknown=False),
                 shown=functools.partial(_in_closure, _closure(pipeline, stage), stage, templates),
             )
         )
         if walked is None or not _decides(walked, stage, template):
-            walked = run([stage], options)
+            walked = run([stage], predicted.options._replace(leave_out=False))
     except exceptions.StageNotFoundError as unknown:
         raise ValueError(unknown.format_user_message()) from None
     if template is not None and template not in walked.mapped["expanded"]:
@@ -213,7 +202,7 @@ def _decided_explanation(
 def _walked(  # noqa: PLR0913 - the run's targets beside the walk's options
     pipeline: PipelineLike,
     targets: list[str] | None,
-    options: start_mod.PredictedRunOptions,
+    options: PredictedRunOptions,
     *,
     remote: RemoteRef | None,
     fingerprinting: threading.Lock,

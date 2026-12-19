@@ -104,7 +104,7 @@ class Foreseen:
     of the directory the chmod reached (``keep_write_bit``). With nothing recorded, each read is
     ``DISK``'s, and resolves no path that ``DISK``'s does not."""
 
-    __slots__ = ("_at", "_bits", "_entries", "_recording")
+    __slots__ = ("_at", "_bits", "_entries", "_recording", "_removals")
 
     def __init__(
         self,
@@ -122,6 +122,9 @@ class Foreseen:
         symlink below the directory, lists it at."""
         self._bits: set[pathlib.Path] = bits
         self._recording: list[Effects] = list[Effects]()
+        self._removals: tuple[list[Effects], ...] = (self._recording,)
+        """The recordings each removal joins: this view's, then those of each view it is a trial
+        of (``trial``), read live, since it records its removals in theirs."""
 
     @classmethod
     def empty(cls) -> Foreseen:
@@ -140,8 +143,11 @@ class Foreseen:
     def trial(self) -> Foreseen:
         """A view over the same removals whose write bits a foreseen write may add to without
         adding them here: for a write whose bits the run keeps only where it meets nothing
-        (``add_bits`` of its ``bits`` then)."""
-        return Foreseen(self._at, self._entries, set(self._bits))
+        (``add_bits`` of its ``bits`` then). Each removal it records is this view's too, and
+        joins this view's recordings, as the run keeps it whatever the write meets after."""
+        view = Foreseen(self._at, self._entries, set(self._bits))
+        view._removals = (view._recording, *self._removals)
+        return view
 
     def bits(self) -> frozenset[pathlib.Path]:
         """Each directory whose owner write bit the record holds set."""
@@ -166,12 +172,16 @@ class Foreseen:
     def remove(self, removed: Iterable[pathlib.Path]) -> None:
         """Record that the run deletes each absolute path of ``removed``."""
         for path in removed:
-            entry = path_forms.resolved(path.parent) / path.name
+            # The disk's resolution, not this view's: a removal the run makes found its entry
+            # standing, so none removed before it lies on the way and both agree, and the disk's
+            # keeps a set of removals (``apply``) recorded alike in whatever order it comes
+            entry = DISK.resolve(path.parent) / path.name
             self._at[path.parts] = path
             self._at[entry.parts] = path
             self._entries[entry.parts] = path
-            for effects in self._recording:
-                effects.removed.add(path)
+            for recording in self._removals:
+                for effects in recording:
+                    effects.removed.add(path)
 
     def apply(self, effects: Effects) -> None:
         """Record ``effects``, a stage's, as the run has them from that stage on."""
@@ -193,15 +203,22 @@ class Foreseen:
             del self._recording[index]
 
     def deletes_entry(self, path: pathlib.Path) -> bool:
-        """Whether the record removes the entry at ``path``: it is, or lies inside, a removed path,
-        by its path or where its entry stands, or the kernel's resolution of its directory meets a
-        removed entry (``_reaches_removed``), a link on the way included, which the disk's own
-        resolution of that directory still passes. The entry, not what a symlink there names, as
-        ``lstat`` reads it."""
-        return bool(self._entries) and (
-            path_forms.enclosing(self._at, path, path_forms.resolved(path.parent) / path.name)
-            is not None
-            or self._reaches_removed(path.parent)
+        """Whether the record removes the entry at ``path``: it is, or lies inside, a removed path
+        by its path; or the kernel's resolution of its directory (``_resolution``) meets a removed
+        entry, a link on the way included, which the disk's own resolution of that directory still
+        passes; or that resolution ends with nothing stopping it and the entry where it leads is,
+        or lies inside, a removed path. The entry, not what a symlink there names, as ``lstat``
+        reads it. Where the disk stops that resolution first (a missing component, a file or a
+        loop on the way, a directory this user cannot search before ``..``), the disk's own read
+        answers."""
+        if not self._entries:
+            return False
+        if path_forms.enclosing(self._at, path) is not None:
+            return True
+        directory = _resolution(path.parent, self._entries, whole=False)
+        return directory.removed or (
+            directory.reached
+            and path_forms.enclosing(self._at, directory.path / path.name) is not None
         )
 
     def removed(self, path: pathlib.Path) -> bool:
@@ -229,7 +246,7 @@ class Foreseen:
     def skipped(self, directory: pathlib.Path) -> Callable[[str, bool], bool] | None:
         if not self._entries:
             return None
-        root = path_forms.resolved(directory).parts
+        root = self.resolve(directory).parts
         if not self._entries.has_subtrie(root):
             return None
         gone = frozenset("/".join(parts[len(root) :]) for parts in self._entries.keys(prefix=root))
@@ -286,10 +303,14 @@ class _Resolution(NamedTuple):
     """What resolving a path meets (``_resolution``)."""
 
     path: pathlib.Path
-    """The path ``os.path.realpath`` gives (``View.resolve``)."""
+    """The path ``os.path.realpath`` gives (``View.resolve``), where the walk goes on to the end:
+    with ``whole``, or where nothing stops the kernel's lookup (``reached``)."""
     removed: bool
     """Whether a removed entry stops the kernel's lookup of the path (``os.stat``) before
     anything on the disk does."""
+    reached: bool
+    """Whether the kernel's lookup of the path reaches its end, nothing stopping it, so it
+    resolves to ``path``."""
     made: OSError | None
     """The error an open that makes the path's entry meets on its way there
     (``View.resolve_problem``)."""
@@ -415,4 +436,4 @@ def _resolution(
             parts += len(body)
             names += len(body) - body.count("")
     problem = None if made is None else state_dir_mod.os_error(made, path)
-    return _Resolution(current, removed, problem)
+    return _Resolution(current, removed, looked is None, problem)

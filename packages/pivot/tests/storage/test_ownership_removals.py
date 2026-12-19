@@ -7,7 +7,8 @@ import pytest
 
 from pivot import exceptions
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, ownership, workspace
+from pivot.storage import cache, listing, ownership, workspace
+from pivot.types import DirHash, is_dir_hash
 
 if TYPE_CHECKING:
     import pathlib
@@ -221,6 +222,110 @@ def test_a_missing_tracked_path_through_a_removed_link_overlaps_no_output(
 
     assert isinstance(before, exceptions.TrackedFileMissingError)
     assert (foreseen, ran) == (None, None)
+
+
+# The refusal of the restore of tracked directory data/T, whose meta.pvt is no member of it
+_TRACKED_REFUSED = (
+    "Refusing to restore a path over other user-owned files beneath it:\n"
+    + "  - sidecar 'data/T/meta.pvt', which this version of Pivot cannot read, is inside "
+    + "restored path 'data/T'\n"
+    + "Move each tracked path and its sidecar out of the restored path, then rerun."
+)
+
+
+def _helper_sidecar_through_a_removed_link(root: pathlib.Path, text: str) -> pathlib.Path:
+    """data/T@x, an old instance's output the run removes, is a symlink to keep, which holds the
+    ``.pvt`` ``text`` that data/T.pvt reaches through it."""
+    (root / "keep").mkdir()
+    (root / "keep" / "T.pvt").write_text(text)
+    link = root / "data" / "T@x"
+    link.symlink_to("../keep", target_is_directory=True)
+    return link
+
+
+def _helper_sidecar_in_a_removed_directory(root: pathlib.Path, text: str) -> pathlib.Path:
+    """data/T@x, an old instance's output the run removes, is a directory holding the ``.pvt``
+    ``text`` that data/T.pvt, a link that stands, names."""
+    instance = root / "data" / "T@x"
+    instance.mkdir()
+    (instance / "T.pvt").write_text(text)
+    return instance
+
+
+def _helper_saved(root: pathlib.Path, name: str, files: dict[str, str]) -> DirHash:
+    """The record of a directory holding ``files``, saved in the cache under ``root``."""
+    source = root / name
+    source.mkdir()
+    for relpath, text in files.items():
+        (source / relpath).write_text(text)
+    record = cache.save_to_cache(
+        source, root / ".pivot" / "cache" / "files", checkout_mode=cache.CheckoutMode.COPY
+    )
+    assert is_dir_hash(record)
+    return record
+
+
+def _helper_tracked_restore_check(
+    root: pathlib.Path, restored: DirHash, view: state_dir_mod.View
+) -> exceptions.OutputOwnershipError | None:
+    """The check the restore of tracked directory data/T to ``restored`` makes before it writes
+    anything (``ownership.forced_restore_refusal``), reading the workspace through ``view``."""
+    cache_dir = root / ".pivot" / "cache" / "files"
+    return ownership.forced_restore_refusal(
+        root,
+        [
+            ownership.ForcedRestore(
+                replacement=ownership.tracked_restore(root / "data" / "T"),
+                restored=restored,
+                restored_members=listing.read(None, restored, cache_dir, view=workspace.DISK),
+                claims=None,
+                published=cache.Published(cache_dir),
+                view=view,
+            )
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "sidecar",
+    [
+        pytest.param(_helper_sidecar_through_a_removed_link, id="through-a-removed-link"),
+        pytest.param(_helper_sidecar_in_a_removed_directory, id="in-a-removed-directory"),
+    ],
+)
+@pytest.mark.usefixtures("set_project_root")
+def test_a_tracked_restore_reads_its_sidecar_as_the_removals_before_it_leave_it(
+    tmp_path: pathlib.Path, sidecar: Callable[[pathlib.Path, str], pathlib.Path]
+) -> None:
+    """The restore of tracked directory data/T writes a content whose listing holds no
+    ``*.pvt``. Its sidecar data/T.pvt names the content data/T holds now, whose listing holds
+    meta.pvt, so that file is data/T's own. The sidecar is a symlink whose resolution goes
+    through data/T@x, which the run removes before the restore (``sidecar``). Once the removal
+    ran, the sidecar dangles, meta.pvt is a user's file and the restore refuses: through a view
+    that records the removal, the check a prediction makes refuses alike, in the run's words,
+    where a check of the disk before the removal passes."""
+    restored = _helper_saved(tmp_path, "restored", {"a.csv": "a\n"})
+    current = _helper_saved(tmp_path, "current", {"meta.pvt": "value: 1\n"})
+    output = tmp_path / "data" / "T"
+    output.mkdir(parents=True)
+    (output / "meta.pvt").write_text("value: 1\n")
+    gone = sidecar(
+        tmp_path,
+        f"path: T\nhash: {current['hash']}\nsize: {current['size']}\n"
+        + f"nfiles: {current['nfiles']}\n",
+    )
+    (tmp_path / "data" / "T.pvt").symlink_to("T@x/T.pvt")
+    view = workspace.Foreseen.empty()
+    view.remove([gone])
+
+    before = _helper_tracked_restore_check(tmp_path, restored, workspace.DISK)
+    foreseen = _helper_tracked_restore_check(tmp_path, restored, view)
+    # Moved out of every path the check reads, as the removal deletes it
+    gone.rename(tmp_path / "removed")
+    ran = _helper_tracked_restore_check(tmp_path, restored, workspace.DISK)
+
+    assert before is None, before
+    assert [str(foreseen), str(ran)] == [_TRACKED_REFUSED, _TRACKED_REFUSED]
 
 
 # The refusal of a replacement of data/T@x, which the state directory's resolution walks through

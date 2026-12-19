@@ -509,7 +509,6 @@ _STORAGE_LAYOUT_CASES: tuple[LayoutCase, ...] = (
         "incremental_checks.incremental_refusal",
         "import pivot\nfrom typing import Annotated, TypedDict\n"
         + "from pivot import incremental_checks\nfrom pivot.storage import store\n"
-        + "from pivot.storage import workspace as workspace_mod\n"
         + "Outputs = TypedDict('Outputs', {field: Annotated[str, pivot.incremental]})\n"
         + "@pivot.stage\n"
         + "def grow() -> Outputs:\n    return {}\n"
@@ -518,7 +517,7 @@ _STORAGE_LAYOUT_CASES: tuple[LayoutCase, ...] = (
         + "workspace = store.WorkspaceStore(pathlib.Path.cwd(), 'p', {})\n"
         + "output = workspace.resolve_display_path(info['outs'][0])\n"
         + "output.parent.mkdir(parents=True, exist_ok=True)\noutput.write_text('keep')\n",
-        "incremental_checks.incremental_refusal(['p/grow'], {'p/grow': info}, allow_uncached_incremental=False, force=False, view=workspace_mod.DISK, foresee=None).args[0]",
+        "incremental_checks.incremental_refusal(['p/grow'], {'p/grow': info}, allow_uncached_incremental=False, force=False, foresee=None).args[0]",
         "The following incremental output files exist but are not in cache:\n"
         + "  - p/grow: {{ROOT}}/data/p/grow/{field}.txt\n\n"
         + "Running the pipeline will DELETE these files and they cannot be restored.\n"

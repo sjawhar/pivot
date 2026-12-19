@@ -445,8 +445,11 @@ class S3Remote:
     async def _objects(
         self, s3: S3Client, key_prefix: str, error: str
     ) -> AsyncGenerator[ObjectTypeDef]:
-        """Every object under ``key_prefix`` as S3's listing describes it; a failure raises
-        ``S3 <error>: <cause>``."""
+        """Every object under ``key_prefix`` as S3's listing describes it; a page request that
+        ends in botocore's ``ConnectionError`` after ``remote.retries`` retries raises
+        ``RemoteUnreachableError``, as a HEAD's does (``_head``), so a caller that asks S3 no more
+        after one such failure stops whichever strategy asked; missing or rejected credentials
+        raise the credentials message, and every other failure ``S3 <error>: <cause>``."""
         from botocore import exceptions as botocore_exc
 
         try:
@@ -460,10 +463,13 @@ class S3Remote:
             raise exceptions.RemoteConnectionError(f"S3 {error}: {e}") from e
         except botocore_exc.NoCredentialsError as e:
             raise exceptions.RemoteConnectionError(_AUTH_ERROR_MESSAGE) from e
+        except botocore_exc.ConnectionError as e:
+            raise exceptions.RemoteUnreachableError(f"Cannot reach S3: {e}") from e
+        except botocore_exc.BotoCoreError as e:
+            raise exceptions.RemoteConnectionError(f"S3 {error}: {e}") from e
 
     async def _list_names(self, s3: S3Client, key_prefix: str, error: str) -> AsyncGenerator[str]:
-        """Every key under ``key_prefix`` (``_objects``); a failure raises
-        ``S3 <error>: <cause>``."""
+        """Every key under ``key_prefix`` (``_objects``, failing as it fails)."""
         objects = self._objects(s3, key_prefix, error)
         async with contextlib.aclosing(objects):
             async for obj in objects:

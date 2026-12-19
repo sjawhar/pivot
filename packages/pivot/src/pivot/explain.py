@@ -336,17 +336,20 @@ class RestoredTracked(NamedTuple):
     in its place on disk, which a restore outside leave-out mode replaces."""
 
     @classmethod
-    def of(cls, restorable: tracked_restore.RestorableTracked) -> RestoredTracked:
+    def of(
+        cls, restorable: tracked_restore.RestorableTracked, view: state_dir_mod.View
+    ) -> RestoredTracked:
         """The paths of ``restorable``, of which the restore links those of its ``linked`` as
-        the cache's whole tree."""
+        the cache's whole tree, each resolved through ``view``, the workspace as the restores
+        leave it."""
         return cls(
             restorable.files,
             path_forms.parts_trie(
-                (path_forms.resolved(pathlib.Path(path).parent) / pathlib.Path(path).name, path)
+                (view.resolve(pathlib.Path(path).parent) / pathlib.Path(path).name, path)
                 for path in restorable.files
                 if path not in restorable.linked
             ),
-            path_forms.forms_trie(restorable.files),
+            path_forms.forms_trie(view, restorable.files),
         )
 
 
@@ -362,12 +365,14 @@ def _restored_members(
     members: listing.DirListing,
     restored: RestoredTracked,
     published: cache.Published,
+    view: state_dir_mod.View,
 ) -> listing.DirListing | None:
     """The listing of directory dependency ``ref``, which lists ``members``, once the restore
-    writes each path of ``restored`` that the directory holds: a file at its ``.pvt``'s hash,
-    size and executable bit, a directory with its listing's files and empty directories
-    (``track.tracked_members`` with ``published``). None for a directory that holds none."""
-    root = path_forms.resolved(store.checkout(ref)).parts
+    writes each path of ``restored`` that the directory holds, the directory resolved through
+    ``view``: a file at its ``.pvt``'s hash, size and executable bit, a directory with its
+    listing's files and empty directories (``track.tracked_members`` with ``published``). None
+    for a directory that holds none."""
+    root = view.resolve(store.checkout(ref)).parts
     if not restored.written.has_subtrie(root):
         return None
     files = list(members["files"])
@@ -457,7 +462,9 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
     (``View.removed``), and a directory is hashed leaving out, unread, each entry they remove
     there (``View.skipped``, ``stage_files.hash_dependencies``); the restore's paths, which the
     run's start restores before those removals, join a directory's listing, less each the
-    removals delete.
+    removals delete. A dependency's resolved form, by which it is or lies inside a restored or
+    tracked path, is its resolution through ``view`` (``path_forms.forms``), so a symlink those
+    writes remove leads it nowhere.
     ``file_hash_entries``, when given, receives the file-hash entry of every file read, and
     ``hashed_dirs`` each directory hashed from the disk, by hash, with its listing. The disk is
     hashed as the run's downloads leave it (``published``; the run's is empty,
@@ -470,7 +477,7 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
             name
             for name, ref in pending_deps.items()
             if path_forms.enclosing(
-                restored.at, *path_forms.forms(project.normalize_path(store.checkout(ref)))
+                restored.at, *path_forms.forms(view, project.normalize_path(store.checkout(ref)))
             )
             is not None
         }
@@ -512,7 +519,7 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
             if on_disk is None or not types.is_dir_hash(on_disk):
                 continue
             members = rewritten[on_disk["hash"]]["listing"]
-            after = _restored_members(ref, store, members, restored, published)
+            after = _restored_members(ref, store, members, restored, published, view)
             skipped = None if after is None else view.skipped(store.checkout(ref))
             if after is not None and skipped is not None:
                 after = cache.filter_listing(after, skipped)["listing"]
@@ -528,11 +535,11 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
             ref = next(ref for ref in deps.values() if types.identity_key(ref.identity) == dep_key)
             tracked_hash = None
             if tracked_files is not None and tracked_trie is not None:
-                # By its path, else through the symlinks on it (``storage.path_forms``), as the
-                # dependency check counts the restored path present
-                # (``engine.graph.get_runnable_stages``' ``restored_tracked``)
+                # By its path, else through the symlinks on it as ``view`` resolves them
+                # (``storage.path_forms``), as the dependency check counts the restored path
+                # present (``engine.graph.get_runnable_stages``' ``restored_tracked``)
                 dep_path = project.normalize_path(store.checkout(ref))
-                for form in path_forms.forms(dep_path):
+                for form in path_forms.forms(view, dep_path):
                     tracked_hash = find_tracked_hash(
                         form, tracked_files, tracked_trie, store.cache_dir, published=published
                     )

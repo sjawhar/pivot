@@ -85,7 +85,9 @@ def commit_command(ctx: click.Context, stages: tuple[str, ...]) -> None:
             # The producers are committed now: expand as a run would, through the walk of the
             # plan that refuses nothing, then commit the instances (every stale one, or those
             # the targets name). Commit removes no instance, so the walk removes none either,
-            # or it would decide a producer on a file still on disk as one already gone
+            # or it would decide a producer on a file still on disk as one already gone; and it
+            # runs no stage, so it deletes no output: an incremental output or one over a
+            # missing tracked file, which the run's expansion refuses to delete, is committed
             _, walked = status.walk_decisions(
                 pipeline,
                 mapped,
@@ -93,7 +95,7 @@ def commit_command(ctx: click.Context, stages: tuple[str, ...]) -> None:
                 None,
                 single_stage=False,
                 force=False,
-                options=start.PredictedRunOptions(removes=False),
+                options=start.PredictedRunOptions(removes=False, committing=True),
             )
             result = walked.mapped
             instances = (

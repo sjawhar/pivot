@@ -1158,6 +1158,110 @@ async def test_a_listed_heads_read_timeout_is_that_objects_alone(mocker: MockerF
     assert {h: held[h] for h in hashes[1:]} == dict.fromkeys(hashes[1:], True)
 
 
+class _FailingListing:
+    """S3's listing (``list_objects_v2``'s pages) whose page request raises ``error``."""
+
+    def __init__(self, error: Exception) -> None:
+        self._error: Exception = error
+
+    def __aiter__(self) -> _FailingListing:
+        return self
+
+    async def __anext__(self) -> dict[str, object]:
+        raise self._error
+
+
+async def _helper_list_hashes(remote: remote_mod.S3Remote, hashes: list[str]) -> object:
+    """Every cache hash ``remote`` lists (``list_hashes``), whatever ``hashes`` holds."""
+    del hashes
+    return await remote.list_hashes()
+
+
+def _helper_remote_listing_failing(
+    mocker: MockerFixture, error: Exception
+) -> tuple[remote_mod.S3Remote, Any]:
+    """An S3 remote whose every listing request raises ``error``, and its client."""
+    r = remote_mod.S3Remote("s3://bucket/prefix")
+    client = mocker.AsyncMock()
+    paginator = mocker.MagicMock()
+    paginator.paginate = mocker.MagicMock(return_value=_FailingListing(error))
+    client.get_paginator = mocker.Mock(return_value=paginator)
+    _helper_patch_s3_client(mocker, r, client)
+    return r, client
+
+
+@pytest.mark.parametrize(
+    ("ask", "message"),
+    [
+        pytest.param(
+            _helper_bulk_exists,
+            "S3 bulk_exists LIST failed: Cannot reach S3: {cause}",
+            id="bulk-exists-by-listing",
+        ),
+        pytest.param(
+            _helper_bulk_readable,
+            "S3 bulk_exists LIST failed: Cannot reach S3: {cause}",
+            id="bulk-readable-by-listing",
+        ),
+        pytest.param(_helper_list_hashes, "Cannot reach S3: {cause}", id="list-hashes"),
+    ],
+)
+async def test_a_listing_that_cannot_connect_is_unreachable(
+    mocker: MockerFixture,
+    ask: Callable[[remote_mod.S3Remote, list[str]], Awaitable[object]],
+    message: str,
+) -> None:
+    """A listing that cannot connect to S3 raises RemoteUnreachableError, as a HEAD that cannot
+    does: ``bulk_exists``' and ``bulk_readable``'s, which list a batch of
+    ``BULK_EXISTS_LIST_THRESHOLD`` objects where they HEAD each of a smaller one, and
+    ``list_hashes``'. So the run and every prediction take the remote as unreachable whichever
+    strategy asked, and no HEAD follows."""
+    error = botocore_exc.EndpointConnectionError(endpoint_url="http://127.0.0.1:9/b/files")
+    r, client = _helper_remote_listing_failing(mocker, error)
+
+    with pytest.raises(exceptions.RemoteUnreachableError) as raised:
+        await ask(r, [f"a{i:015x}" for i in range(batch.BULK_EXISTS_LIST_THRESHOLD)])
+
+    assert str(raised.value) == message.format(cause=error)
+    assert client.head_object.await_args_list == []
+
+
+@pytest.mark.parametrize(
+    ("ask", "message"),
+    [
+        pytest.param(
+            _helper_bulk_exists,
+            "S3 bulk_exists LIST failed: S3 LIST error: {cause}",
+            id="bulk-exists-by-listing",
+        ),
+        pytest.param(
+            _helper_bulk_readable,
+            "S3 bulk_exists LIST failed: S3 LIST error: {cause}",
+            id="bulk-readable-by-listing",
+        ),
+        pytest.param(_helper_list_hashes, "S3 error: {cause}", id="list-hashes"),
+    ],
+)
+async def test_a_listings_read_timeout_is_that_requests_error(
+    mocker: MockerFixture,
+    ask: Callable[[remote_mod.S3Remote, list[str]], Awaitable[object]],
+    message: str,
+) -> None:
+    """S3 times out reading a listing's answer, a botocore failure that is no failure to
+    connect: the listing raises that request's error, worded as a HEAD's, and the remote is not
+    taken as unreachable."""
+    error = botocore_exc.ReadTimeoutError(endpoint_url="http://127.0.0.1:9/b/files")
+    r, _ = _helper_remote_listing_failing(mocker, error)
+
+    with pytest.raises(exceptions.RemoteConnectionError) as raised:
+        await ask(r, [f"a{i:015x}" for i in range(batch.BULK_EXISTS_LIST_THRESHOLD)])
+
+    assert (type(raised.value), str(raised.value)) == (
+        exceptions.RemoteConnectionError,
+        message.format(cause=error),
+    )
+
+
 async def _helper_head_refusing(refused: str, **request: str) -> dict[str, int]:
     """S3's answer to a HEAD (``head_object``) of a twelve-byte object: a refusal (403) for the
     key ``refused``."""

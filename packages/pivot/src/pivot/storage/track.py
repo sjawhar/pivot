@@ -24,6 +24,7 @@ from typing import (
 import yaml
 
 from pivot import config, exceptions, gc_guard, project, read_warnings, types
+from pivot import state_dir as state_dir_mod
 from pivot.storage import cache, listing, mounts, regular_file, workspace
 
 logger = logging.getLogger(__name__)
@@ -408,12 +409,13 @@ def data_path_for(path: pathlib.Path) -> pathlib.Path | None:
 def _followed_mode(path: pathlib.Path) -> int | None:
     """The mode of what stands at ``path``, symlinks followed, from one ``stat``, which never
     opens the path, so a FIFO never holds it up. None where nothing does: a ``stat`` error that
-    ``Path.is_file()`` reads as "no such file" on Python 3.13 (``cache.NO_FILE_ERRNO``: nothing,
-    or a dangling or looping symlink). Any other error is raised, as that method raises it."""
+    ``Path.is_file()`` reads as "no such file" on Python 3.13 (``state_dir.NO_FILE_ERRNO``:
+    nothing, or a dangling or looping symlink). Any other error is raised, as that method raises
+    it."""
     try:
         return os.stat(path).st_mode
     except OSError as e:
-        if e.errno not in cache.NO_FILE_ERRNO:
+        if e.errno not in state_dir_mod.NO_FILE_ERRNO:
             raise
         return None
 

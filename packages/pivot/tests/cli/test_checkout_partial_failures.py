@@ -328,7 +328,7 @@ def _helper_reader_baseline(
                 discovered
                 + f"Pipeline Status\n  {len(skipped)} stages: {len(skipped)} cached, 0 stale\n"
                 + "  1 mapped stage not yet expanded\n\n"
-                + f"  \u2026 {'p/cut':<20} Not yet expanded: {reason}\n\n"
+                + f"  \u2026 {'p/cut':<20} {reason}\n\n"
                 + "Tracked Files\n  No tracked files\n"
             )
         return 0, (

@@ -283,13 +283,12 @@ def foresee_restore(  # noqa: PLR0913 - the path's record beside where and how i
     (``ownership.refuse_swap``); and with only the objects the cache holds now. Then, for a
     directory, the read of the whole tree the restore links as it is (``_linked_tree``). The call
     is foreseen on a trial of ``foreseen.workspace`` (``workspace.Foreseen.trial``), whose bits
-    join ``foreseen.workspace`` only
-    where the restore meets nothing: the run's plan (``check_tracked``) and `pivot checkout`'s
-    expansion (``cli.helpers.restorable_tracked_files``) each give the restores they start after
-    it the bits of the ones that come back. Each entry the call deletes joins
-    ``foreseen.workspace`` whatever it meets after, as the run keeps that removal. A present file
-    that already is the checkout of a mode the restore tries is left as it is, setting no bit
-    (``cache.restore_problem``)."""
+    join ``foreseen.workspace`` only where the restore meets nothing: the run's plan
+    (``check_tracked``) and `pivot checkout`'s expansion (``cli.helpers.restorable_tracked_files``)
+    each give the restores they start after it the bits of the ones that come back. Each entry the
+    call deletes joins ``foreseen.workspace`` and its recordings through the trial, whatever it
+    meets after, as the run keeps that removal. A present file that already is the checkout of a
+    mode the restore tries is left as it is, setting no bit (``cache.restore_problem``)."""
     trial = foreseen._replace(workspace=foreseen.workspace.trial())
     target = ownership.ForcedRestore(
         replacement=ownership.tracked_restore(path),
@@ -300,26 +299,22 @@ def foresee_restore(  # noqa: PLR0913 - the path's record beside where and how i
     )
     if members is not None:
         target["restored_members"] = members
-    effects = workspace.Effects.none()
     try:
-        with trial.workspace.recording(effects):
-            problem = cache.restore_problem(
-                path,
-                record,
-                cache_dir,
-                trial,
-                members=members,
-                checkout_modes=checkout_modes,
-                before_swap=functools.partial(ownership.refuse_swap, project_root, target),
-                held_only=True,
-            )
+        problem = cache.restore_problem(
+            path,
+            record,
+            cache_dir,
+            trial,
+            members=members,
+            checkout_modes=checkout_modes,
+            before_swap=functools.partial(ownership.refuse_swap, project_root, target),
+            held_only=True,
+        )
         if problem is not None:
             return Foresight(problem, linked=False)
         tree = _linked_tree(_Source(record, members), cache_dir, checkout_modes, trial)
     except OSError as error:
         return Foresight(error, linked=False)
-    finally:
-        foreseen.workspace.remove(effects.removed)
     foreseen.workspace.add_bits(trial.workspace.bits())
     return Foresight(None, linked=tree is not None)
 

@@ -1528,12 +1528,14 @@ def _helper_decided(root: Path, state_dir: Path, view: state_dir_mod.View) -> tu
         unsafe_fingerprint=False,
         instance_of=None,
     )
+    published = cache.Published(state_dir / "cache" / "files")
     decided = step.decide(
         stage,
         lambda: None,
-        view=view,
-        published=cache.Published(state_dir / "cache" / "files"),
-        foresee=view if isinstance(view, workspace.Foreseen) else None,
+        published=published,
+        foresee=lock.ForeseenStores(published, view)
+        if isinstance(view, workspace.Foreseen)
+        else None,
     )
     return decided.decision.outcome, decided.decision.reason, decided.stage_lock.read_path
 

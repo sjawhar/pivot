@@ -177,7 +177,7 @@ def _to_remove(
         planned,
         functools.partial(_producer_keys, root, pipeline),
         writes=_foreseen(root, pipeline) if writes is None else writes,
-        no_commit=no_commit,
+        removes=not no_commit,
         project_root=root,
         default_state_dir=state_dir,
         cache_dir=state_dir / "cache" / "files",
@@ -745,7 +745,6 @@ def test_a_waiting_instance_holds_the_paths_its_removal_takes(
             project_root=root,
             default_state_dir=state_dir,
             cache_dir=state_dir / "cache" / "files",
-            view=workspace.DISK,
             foresee=None,
         )
 

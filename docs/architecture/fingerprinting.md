@@ -888,7 +888,11 @@ the block with `inspect.getblock`, updating `linecache` pins only as a derived c
 after publication; `fingerprint._source_digest` returns the recorded digest; and a
 `@no_fingerprint` stage hashes each declared code file by its record's digest, or takes the
 native unreadable-source path under the one-run rule above. A file no module was recorded from (a
-`code_deps` entry that is not a module) is read from disk, as before.
+`code_deps` entry that is not a module) is read from disk, as before. Each settle, and each
+prediction's walk, checks such a file again once it has the stage's fingerprint, the walk
+through its view of the run's earlier writes (`registry.stage_code_files`): a cached
+fingerprint read the disk before the run's start removed the file, and the stage then fails as
+a fingerprint computed at its turn fails.
 The lines are split as `linecache` splits a file (`tokenize.open`, universal newlines, a final
 newline added), so an unedited project keeps its recorded fingerprints.
 A worker imports by name each module discovery did not register by value, with the `sys.path`

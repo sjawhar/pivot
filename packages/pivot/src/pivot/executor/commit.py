@@ -642,7 +642,6 @@ def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
             stage,
             functools.partial(open_db, step.state_dir),
             known={types.identity_from_key(key): info for key, info in dep_hashes.items()},
-            view=workspace.DISK,
             published=published,
             foresee=None,
         )
@@ -658,7 +657,7 @@ def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
         if decision.outcome in ("skip", "restore") and not records_a_run:
             return None
     else:
-        stage_lock, previous_lock = step.read_lock(workspace.DISK, None)
+        stage_lock, previous_lock = step.read_lock(None)
     if missing:
         return skip.missing_deps_reason(missing)
     if unreadable:

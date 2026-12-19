@@ -29,7 +29,6 @@ from pivot import (
 )
 from pivot.storage import lock as lock_mod
 from pivot.storage import ownership, store
-from pivot.storage import workspace as workspace_mod
 from tests import deep_input_support, helpers
 from tests import recursion_gc_support as recursion_support
 
@@ -387,7 +386,6 @@ def test_mapped_stage_deep_params_refuses_expansion_by_name(
             template,
             [("a", "a.txt"), ("b", "b.txt")],
             checks,
-            view=workspace_mod.DISK,
             foresee=None,
         )
         assert planned == expected
@@ -505,9 +503,7 @@ def test_mapped_stage_keeps_named_parameter_copy_errors(
             force=False,
         )
         with pytest.raises(error_type, match="^parameter copy refused$"):
-            expansion.plan_instances(
-                loaded.get_template("p/cut"), _PAIRS, checks, view=workspace_mod.DISK, foresee=None
-            )
+            expansion.plan_instances(loaded.get_template("p/cut"), _PAIRS, checks, foresee=None)
 
         result = runner.invoke(cli.cli, ["--quiet", "list", "--json"])
         assert result.exit_code == 0, result.output

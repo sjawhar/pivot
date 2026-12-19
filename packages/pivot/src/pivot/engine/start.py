@@ -22,7 +22,7 @@ from pivot import (
 from pivot import state_dir as state_dir_mod
 from pivot.engine import graph as engine_graph
 from pivot.executor import core as executor_core
-from pivot.storage import lock, member_skip, naming, ownership, track, workspace
+from pivot.storage import lock, member_skip, naming, ownership, track
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import OnError
@@ -173,7 +173,9 @@ def plan(  # noqa: PLR0913 - the run's options
     3. The mapped targets: an instance target stands for its template, which adds that instance
        alone (``expansion.mapped_targets``). Then the state database, which the run's settles
        read and its results write (``state.open_state_database``): in both modes, a database
-       there that this user cannot write refuses (a watch or serve session waits for an edit);
+       there that this user cannot write, or whose filesystem refuses the ``flock()`` every
+       write takes (``state.write_lock_refusal``), refuses (a watch or serve session waits for
+       an edit);
        with ``writes``, the open, which makes the state directory and the database, and a cache
        in the project that has no ignore file is named (``config.get_cache_dir``); without, the
        same open read-only.
@@ -239,11 +241,13 @@ def plan(  # noqa: PLR0913 - the run's options
         cpu_capacity=cpu_capacity,
         writes=writes,
         watching=watching,
+        session_run=watching,
         awaiting_inputs=awaiting_inputs,
         on_inputs_met=on_inputs_met,
         allow_missing=allow_missing,
         no_commit=no_commit,
         removes=not no_commit,
+        checks_outputs=True,
         warn=warn,
         fingerprinting=fingerprinting,
     )
@@ -254,8 +258,9 @@ def plan(  # noqa: PLR0913 - the run's options
 class PredictedRunOptions(NamedTuple):
     """The options of the run a decision plan and its walk predict beside its targets, ``--force``
     and a run of named stages alone (``decision_plan``, ``status.walk_decisions``): ``pivot
-    status`` takes none of them (``STATUS_OPTIONS``), and the RPC ``explain`` takes each from the
-    run it predicts (``engine.stage_queries``)."""
+    status`` takes none of them (``STATUS_OPTIONS``), the RPC ``explain`` takes each from the
+    run it predicts (``engine.stage_queries``), and ``pivot commit`` its own (``removes``,
+    ``committing``)."""
 
     no_commit: bool = False
     """The run commits nothing (``--no-commit``)."""
@@ -276,6 +281,15 @@ class PredictedRunOptions(NamedTuple):
     removes: bool = True
     """The run removes the instances no plan holds (``Start.removes``); ``pivot commit``, whose
     walk expands as a run would but which removes nothing, decides without."""
+    watching: bool = False
+    """The run is a watch or serve session's, which is never a run given targets, whatever it
+    targets (``_Planning.scoped``): its start stops on any missing tracked file, so a mapped
+    stage's expansion finds none missing. The plan takes none of the session's own steps
+    (``plan``'s ``watching``)."""
+    committing: bool = False
+    """The walk of ``pivot commit``, which runs no stage, so a mapped stage's expansion makes
+    none of the run's checks of its instances' outputs (``expansion.InstanceChecks``'
+    ``checks_outputs``): commit records the outputs on disk."""
 
 
 STATUS_OPTIONS = PredictedRunOptions()
@@ -291,31 +305,33 @@ def decision_plan(
     allow_missing: bool = False,
     options: PredictedRunOptions = STATUS_OPTIONS,
 ) -> Start:
-    """The plan ``pivot status``, ``pivot.api.stage_decisions``, the RPC ``explain`` and
-    ``pivot verify`` decide with: the steps of ``plan`` (``STEPS``) with their refusals off
-    (``_Planning.refuses``), with the ``options`` of the run it predicts: ``--no-commit``,
-    ``--checkout-missing``, ``--allow-uncached-incremental`` and leave-out mode, each where they
-    say so. Of those steps it takes the state-directory check (step 1); the mapped targets (step
-    3, ``expansion.mapped_targets``); under ``allow_missing``, every ``.pvt``'s data (step 4,
-    ``Start.tracked``); else, where the run keeps going with a missing tracked file (in leave-out
-    mode, and in a run given targets) or restores them (``--checkout-missing``), the pass that
-    finds the missing tracked files and plans their restore, as the run's does, keeping going
-    with every missing file (step 4); the graph of the stages and templates (step 4); in leave-out
-    mode, the stages and targets the run leaves out for a missing input (step 6); the execution
-    order (step 8, which raises ``StageNotFoundError`` for a target the graph lacks), going on
-    where it is empty; and ``params.yaml`` (step 11). Where the state-directory check refuses, or
-    that pass does, the run refuses before any stage: the plan keeps that refusal
-    (``Start.refusal``), which the walk gives every stage of the order, and reads no
-    ``params.yaml``, nor, after the state-directory check's, any ``.pvt``. A template takes the
-    checks the run's expansion makes of its instances (``Start.checks``), each a step of that
-    template, not of the start: it adds the instances the targets name and fails on a key no file
-    has, on an instance output over a tracked file that pass finds missing, and on an instance's
-    incremental output the cache does not hold or an older pivot restarted, as the run fails it.
-    No plain stage's incremental output and no resource is checked, nothing is written, and
-    nothing is warned about but a tracked path the restore cannot bring back, as the restore
-    warns. It gets the instances its stages keep from when they were mapped, as ``plan`` does,
-    which the run removes before any stage, none under ``--no-commit``, without
-    ``options.removes``, or where it keeps a refusal."""
+    """The plan ``pivot status``, ``pivot.api.stage_decisions``, the RPC ``explain``, ``pivot
+    verify`` and the walk of ``pivot commit`` decide with: the steps of ``plan`` (``STEPS``) with
+    their refusals off (``_Planning.refuses``), with the ``options`` of the run it predicts:
+    ``--no-commit``, ``--checkout-missing``, ``--allow-uncached-incremental``, leave-out mode and
+    a watch or serve session's run, each where they say so. Of those steps it takes the
+    state-directory check (step 1); the mapped targets (step 3, ``expansion.mapped_targets``);
+    under ``allow_missing``, every ``.pvt``'s data (step 4, ``Start.tracked``); else, where the
+    run restores the missing tracked files (``--checkout-missing``) or keeps going with one, in
+    leave-out mode, and in a run given targets where a mapped stage's expansion checks its
+    instances' outputs against them, the pass that finds the missing tracked files and plans
+    their restore, as the run's does, keeping going with every missing file (step 4); the graph
+    of the stages and templates (step 4); in leave-out mode, the stages and targets the run
+    leaves out for a missing input (step 6); the execution order (step 8, which raises
+    ``StageNotFoundError`` for a target the graph lacks), going on where it is empty; and
+    ``params.yaml`` (step 11). Where the state-directory check refuses, or that pass does, the
+    run refuses before any stage: the plan keeps that refusal (``Start.refusal``), which the walk
+    gives every stage of the order, and reads no ``params.yaml``, nor, after the state-directory
+    check's, any ``.pvt``. A template takes the checks the run's expansion makes of its instances
+    (``Start.checks``), each a step of that template, not of the start: it adds the instances
+    the targets name and fails on a key no file has, on an instance output over a tracked file
+    that pass finds missing, and on an instance's incremental output the cache does not hold or
+    an older pivot restarted, as the run fails it; the walk of ``pivot commit``
+    (``options.committing``) makes only the first two. No plain stage's incremental output and no
+    resource is checked, nothing is written, and nothing is warned about but a tracked path the
+    restore cannot bring back, as the restore warns. It gets the instances its stages keep from
+    when they were mapped, as ``plan`` does, which the run removes before any stage, none under
+    ``--no-commit``, without ``options.removes``, or where it keeps a refusal."""
     planning = _Planning(
         pipeline=pipeline,
         stages=stages,
@@ -333,11 +349,13 @@ def decision_plan(
         cpu_capacity=1,
         writes=False,
         watching=False,
+        session_run=options.watching,
         awaiting_inputs=False,
         on_inputs_met=None,
         allow_missing=allow_missing,
         no_commit=options.no_commit,
         removes=options.removes and not options.no_commit,
+        checks_outputs=not options.committing,
         warn=False,
     )
     _take_steps(planning)
@@ -358,8 +376,7 @@ def _with_old_instances(planning: _Planning) -> Start:
             {*planning.pipeline.list_stages(), *planning.templates},
             default_state_dir=state_dir,
             cache_dir=cache / "files",
-            view=workspace.DISK,
-            foresee=None if planning.writes else lock.ForeseenStores.apart(cache / "files"),
+            foresee=planning.foreseen(),
         )
     )
 
@@ -393,6 +410,11 @@ class _Planning:
     cpu_capacity: int
     writes: bool
     watching: bool
+    """``plan``'s: a watch or serve session's run, which takes step 0 and answers its refusals
+    with ``StartInvalid``. Off in every decision plan."""
+    session_run: bool
+    """The run is a watch or serve session's (``plan``'s ``watching``,
+    ``PredictedRunOptions.watching``), so never ``scoped``."""
     awaiting_inputs: bool
     on_inputs_met: Callable[[], None] | None
     allow_missing: bool
@@ -400,6 +422,9 @@ class _Planning:
     removes: bool
     """``Start.removes``: not under ``no_commit``, nor in a decision plan without
     ``PredictedRunOptions.removes``."""
+    checks_outputs: bool
+    """``expansion.InstanceChecks.checks_outputs``: off in the walk of ``pivot commit`` alone
+    (``PredictedRunOptions.committing``)."""
     warn: bool
     fingerprinting: threading.Lock | None = None
     """Held around each stage's fingerprint in step 0, where given (``Engine.fingerprinting``)."""
@@ -409,7 +434,8 @@ class _Planning:
     wanted: dict[str, dict[str, set[str]]] = dataclasses.field(init=False)
     leave_out: bool = dataclasses.field(init=False)
     scoped: bool = dataclasses.field(init=False)
-    """A run given targets, outside leave-out mode and a watch session."""
+    """A run given targets, outside leave-out mode and a watch or serve session
+    (``session_run``)."""
     outputs: dict[pathlib.Path, str] | None = dataclasses.field(init=False, default=None)
     found: executor_core.MissingTrackedFiles = dataclasses.field(init=False)
     tracked: dict[str, track.PvtData] | None = dataclasses.field(init=False, default=None)
@@ -450,6 +476,15 @@ class _Planning:
             self.cache_dir = config.locate_cache_dir()
         return self.state_dir, self.cache_dir
 
+    def foreseen(self) -> lock.ForeseenStores | None:
+        """What a prediction's reads of locks outside its walk keep in place of the stores the
+        run's reads make in the cache (``lock.ForeseenStores.apart``), of the start's own cache
+        (``located``), so the run and each prediction read the same cache; None in the run."""
+        if self.writes:
+            return None
+        _, cache_dir = self.located()
+        return lock.ForeseenStores.apart(cache_dir / "files")
+
     def tracked_links_refused(self) -> dict[str, str]:
         """The caches whose links the tracked files' restore refuses this process: it registers
         in and links from the configured cache, so the start's own (``links_refused``) where the
@@ -489,6 +524,7 @@ class _Planning:
                 missing_tracked=self.found.missing,
                 allow_uncached_incremental=self.allow_uncached_incremental,
                 force=self.force,
+                checks_outputs=self.checks_outputs,
             ),
             old_instances={},
             no_commit=self.no_commit,
@@ -566,13 +602,17 @@ def _mapped_targets(planning: _Planning) -> None:
         on_error=planning.on_error,
         watching=planning.watching,
     )
-    planning.scoped = bool(planning.stages) and not planning.leave_out and not planning.watching
+    planning.scoped = bool(planning.stages) and not planning.leave_out and not planning.session_run
     if not planning.refuses:
         return
     if planning.tolerate_missing:
         planning.outputs = ownership.stage_output_paths(planning.project_root, planning.all_stages)
     state_dir, _ = planning.located()
-    problem = state_dir_mod.database_write_problem(state_dir) if planning.watching else None
+    problem = (
+        (state_dir_mod.database_write_problem(state_dir) or state_mod.write_lock_refusal(state_dir))
+        if planning.watching
+        else None
+    )
     if problem is not None:
         raise StartInvalid(exceptions.describe_error(problem)) from problem
     state_mod.open_state_database(state_dir, writes=planning.writes)
@@ -582,9 +622,10 @@ def _mapped_targets(planning: _Planning) -> None:
 
 def _tracked_files(planning: _Planning) -> None:
     """Step 4 of ``plan``; without refusals, ``allow_missing``'s read of every ``.pvt``, else,
-    where the run keeps going with a missing tracked file (``_Planning.tolerate_missing``) or
-    with ``checkout_missing``, the pass alone, keeping going with every missing file and keeping
-    the refusal of its restore (``_Planning.refusal``); then the graph."""
+    with ``checkout_missing``, in leave-out mode, and in a run given targets
+    (``_Planning.scoped``) where a mapped stage's expansion checks its instances' outputs
+    (``_Planning.checks_outputs``), the pass alone, keeping going with every missing file and
+    keeping the refusal of its restore (``_Planning.refusal``); then the graph."""
     project_root = planning.project_root
     refuses = planning.refuses
     planning.found = executor_core.MissingTrackedFiles(
@@ -592,13 +633,15 @@ def _tracked_files(planning: _Planning) -> None:
         restorable={},
         restored={},
     )
-    # Without refusals only step 6 in leave-out mode, a mapped stage's expansion where the run
-    # keeps going with a missing file (``expansion.InstanceChecks.missing_tracked``) and the walk
-    # of the restore read what the pass finds, so no other plan pays for its hashing
-    reads = planning.allow_missing or planning.tolerate_missing or planning.checkout_missing
+    # Without refusals only the walk of the restore, step 6 in leave-out mode and a mapped
+    # stage's expansion where the run keeps going with a missing file
+    # (``expansion.InstanceChecks.missing_tracked``) read what the pass finds, so no other plan
+    # pays for its hashing
+    expands = planning.scoped and bool(planning.templates) and planning.checks_outputs
+    reads = planning.allow_missing or planning.checkout_missing or planning.leave_out or expands
     if refuses or (reads and planning.refusal is None):
         state_dir, cache_dir = planning.located()
-        foresee = None if planning.writes else lock.ForeseenStores.apart(cache_dir / "files")
+        foresee = planning.foreseen()
         if planning.allow_missing:
             skip = member_skip.own_member_skip(
                 project_root, planning.all_stages, state_dir, cache_dir / "files", foresee=foresee
@@ -660,7 +703,7 @@ def _saved_input_warnings(planning: _Planning) -> None:
         planning.store,
         state_dir,
         cache_dir / "files",
-        None if planning.writes else lock.ForeseenStores.apart(cache_dir / "files"),
+        planning.foreseen(),
     ):
         _logger.warning(warning)
 
@@ -778,16 +821,13 @@ def _incremental_outputs(planning: _Planning) -> None:
     """Step 9 of ``plan``; without refusals, nothing."""
     if not planning.refuses:
         return
-    # The disk itself in every plan: the run checks before it removes any old instance
+    # As before any write in every plan: the run checks before it removes any old instance
     refusal = incremental_checks.incremental_refusal(
         planning.stage_order,
         planning.all_stages,
         allow_uncached_incremental=planning.allow_uncached_incremental,
         force=planning.force,
-        view=workspace.DISK,
-        foresee=None
-        if planning.writes
-        else lock.ForeseenStores.apart(config.locate_cache_dir() / "files"),
+        foresee=planning.foreseen(),
     )
     if refusal is not None:
         raise refusal

@@ -135,7 +135,6 @@ def orphaned_instances(
     *,
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path,
-    view: state_dir_mod.View,
     foresee: lock.ForeseenStores | None,
 ) -> dict[str, str]:
     """The instances of ``template`` not in ``keep``, the instances its producer's listing
@@ -150,7 +149,6 @@ def orphaned_instances(
         keep,
         default_state_dir=default_state_dir,
         cache_dir=cache_dir,
-        view=view,
         foresee=foresee,
     )
 
@@ -230,15 +228,14 @@ def instance_paths(
     project_root: pathlib.Path,
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path,
-    view: state_dir_mod.View,
     foresee: lock.ForeseenStores | None,
 ) -> pygtrie.Trie[str]:
-    """Each workspace path an existing instance of ``template`` holds, in both forms
-    (``path_forms.forms_trie``): of each instance the orphan scan finds, keeping none
-    (``orphaned_instances``), the paths of its outputs as its removal takes them, from its lock
-    and its ``nocommit:`` records as the scan read them (``orphan_outputs``, ``_output_paths``),
-    each lock read with ``foresee`` (``instance_records``). An instance whose records the removal
-    refuses holds none."""
+    """Each workspace path an existing instance of ``template`` holds, in both forms through
+    ``foresee``'s view (``lock.view_of``, ``path_forms.forms_trie``): of each instance the orphan
+    scan finds, keeping none (``orphaned_instances``), the paths of its outputs as its removal
+    takes them, from its lock and its ``nocommit:`` records as the scan read them
+    (``orphan_outputs``, ``_output_paths``), each lock read with ``foresee``
+    (``instance_records``). An instance whose records the removal refuses holds none."""
     info = template["info"]
     paths = list[str]()
     for instance, found in _found_instances(
@@ -246,7 +243,6 @@ def instance_paths(
         (),
         default_state_dir=default_state_dir,
         cache_dir=cache_dir,
-        view=view,
         foresee=foresee,
     ).items():
         try:
@@ -254,7 +250,8 @@ def instance_paths(
         except exceptions.PivotError:
             continue
         paths.extend(str(path) for path in _output_paths(outputs, project_root))
-    return path_forms.forms_trie(paths)
+    view: state_dir_mod.View = lock.view_of(foresee)
+    return path_forms.forms_trie(view, paths)
 
 
 class InstanceRecords(NamedTuple):
@@ -279,20 +276,19 @@ def instance_records(
     record_dirs: Iterable[pathlib.Path],
     *,
     cache_dir: pathlib.Path,
-    view: state_dir_mod.View,
     foresee: lock.ForeseenStores | None,
 ) -> InstanceRecords:
-    """The lock of an instance, ``stage_lock``, read through ``view`` with ``foresee`` (a
-    prediction's: a lock an older pivot wrote keeps its inline listings in the walk's model of the
-    cache, writing nothing; None stores them, ``lock.StageLock.read``), and its `nocommit:` record
-    in each of ``record_dirs`` that holds one, by state directory: what ``orphan_outputs`` reads
-    its outputs' paths from, and what ``expansion.recorded_instance_of`` decides its membership
-    from."""
+    """The lock of an instance, ``stage_lock``, read with ``foresee`` (a prediction's, through
+    its view: a lock an older pivot wrote keeps its inline listings in the walk's model of the
+    cache, writing nothing; None reads the disk and stores them, ``lock.StageLock.read``), and
+    its `nocommit:` record in each of ``record_dirs`` that holds one, by state directory: what
+    ``orphan_outputs`` reads its outputs' paths from, and what ``expansion.recorded_instance_of``
+    decides its membership from."""
     lock_data = stage_lock.read(
         cache_dir=cache_dir,
         warn_old_format=False,
         warn_newer_format=False,
-        view=view,
+        view=lock.view_of(foresee),
         foresee=foresee,
     )
     records = dict[pathlib.Path, types.NoCommitRecord]()
@@ -311,7 +307,6 @@ def _recorded_instances(
     *,
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path,
-    view: state_dir_mod.View,
     foresee: lock.ForeseenStores | None,
 ) -> dict[str, str]:
     """Each instance ``_found_instances`` finds, sorted, mapped to its stage."""
@@ -322,7 +317,6 @@ def _recorded_instances(
             excluded,
             default_state_dir=default_state_dir,
             cache_dir=cache_dir,
-            view=view,
             foresee=foresee,
         )
     }
@@ -334,18 +328,18 @@ def _found_instances(
     *,
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path,
-    view: state_dir_mod.View,
     foresee: lock.ForeseenStores | None,
 ) -> dict[str, InstanceRecords]:
     """Each ``<stage>@<key>`` of a stage of ``stages``, not in ``excluded``, that keeps a file
-    beside a lock (``instance_files``) or has a ``nocommit:`` record (``no_commit_record_dirs``)
-    and is an instance of that stage (``expansion.recorded_instance_of``), sorted, with what its
-    lock, read with ``foresee`` (``instance_records``), and records hold as this scan read them.
-    A lock or record that cannot be read proves nothing, so its stage's files stay. The removal
-    reads each instance's lock, records and files again under the lock it takes on its outputs
-    (``orphan_removal``), so nothing this scan read is passed to it."""
+    beside a lock (``instance_files``, through ``foresee``'s view, ``lock.view_of``) or has a
+    ``nocommit:`` record (``no_commit_record_dirs``) and is an instance of that stage
+    (``expansion.recorded_instance_of``), sorted, with what its lock, read with ``foresee``
+    (``instance_records``), and records hold as this scan read them. A lock or record that
+    cannot be read proves nothing, so its stage's files stay. The removal reads each instance's
+    lock, records and files again under the lock it takes on its outputs (``orphan_removal``),
+    so nothing this scan read is passed to it."""
     infos = list(stages.values())
-    files = instance_files(infos, default_state_dir=default_state_dir, view=view)
+    files = instance_files(infos, default_state_dir=default_state_dir, view=lock.view_of(foresee))
     record_dirs = no_commit_record_dirs(infos, default_state_dir=default_state_dir)
     instances = dict[str, InstanceRecords]()
     for instance in sorted(set(files).union(record_dirs).difference(excluded)):
@@ -356,7 +350,6 @@ def _found_instances(
                 lock.StageLock(instance, lock.get_stages_dir(state_dir)),
                 record_dirs.get(instance, []),
                 cache_dir=cache_dir,
-                view=view,
                 foresee=foresee,
             )
         except (exceptions.PivotError, state_mod.StateDBError, lmdb.Error, OSError):
@@ -372,7 +365,6 @@ def old_instances(
     *,
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path,
-    view: state_dir_mod.View,
     foresee: lock.ForeseenStores | None,
 ) -> dict[str, str]:
     """Each instance that a stage of ``stages``, none of them mapped, keeps from when it was,
@@ -388,7 +380,6 @@ def old_instances(
         registered,
         default_state_dir=default_state_dir,
         cache_dir=cache_dir,
-        view=view,
         foresee=foresee,
     )
 
@@ -438,9 +429,9 @@ class RemovalWrites:
 
     def lock_stores(self, published: cache.Published) -> lock.ForeseenStores | None:
         """How the removal's lock reads keep the listings a lock an older pivot wrote holds
-        inline (``lock.StageLock.read``): the run's store them in the cache (None); a
-        prediction's keep them in ``published``, the walk's model of the cache, writing nothing,
-        the store's staging read through the walk's view."""
+        inline (``lock.StageLock.read``): the run's store them in the cache and read the disk
+        (None); a prediction's keep them in ``published``, the walk's model of the cache, writing
+        nothing, the store's staging and the read itself reading through the walk's view."""
         if self._foreseen is None:
             return None
         return lock.ForeseenStores(published, self._foreseen.workspace)
@@ -521,7 +512,7 @@ def orphans_to_remove(  # noqa: PLR0913 - the template and its plan beside where
     current: Callable[[], list[tuple[str, str]]],
     *,
     writes: RemovalWrites,
-    no_commit: bool,
+    removes: bool,
     project_root: pathlib.Path,
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path,
@@ -532,8 +523,8 @@ def orphans_to_remove(  # noqa: PLR0913 - the template and its plan beside where
     (``orphaned_instances``) whose key is neither among ``planned``, the instances of the keys of
     the listing it expanded from, nor in its producer's listing as ``current`` reads it then.
     Each goes, or stays, by ``orphan_removal``. The one rule the run's engine and each
-    prediction's walk follow when a template expands; under ``--no-commit`` (``no_commit``),
-    which commits no lock, none.
+    prediction's walk follow when a template expands; where the run removes nothing (``removes``
+    False: ``--no-commit``, which commits no lock), none.
 
     ``writes`` holds that READ in the producer's state directory (``RemovalWrites.hold``), the
     lock a run writing the directory holds: the run's takes it, kept until the caller's removals
@@ -547,12 +538,11 @@ def orphans_to_remove(  # noqa: PLR0913 - the template and its plan beside where
     one (``RemovalWrites.lock_stores``), a prediction's keeping an older pivot's inline listings
     in ``published``, the walk's model of the cache."""
     name = template["info"]["name"]
-    if no_commit or not orphaned_instances(
+    if not removes or not orphaned_instances(
         template,
         planned,
         default_state_dir=default_state_dir,
         cache_dir=cache_dir,
-        view=writes.view,
         foresee=writes.lock_stores(published),
     ):
         yield []
@@ -581,7 +571,6 @@ def orphans_to_remove(  # noqa: PLR0913 - the template and its plan beside where
                     {*planned, *expansion.listed_instances(name, keys)},
                     default_state_dir=default_state_dir,
                     cache_dir=cache_dir,
-                    view=writes.view,
                     foresee=writes.lock_stores(published),
                 )
             )
@@ -676,7 +665,6 @@ def orphan_removal(  # noqa: PLR0913 - the instance beside the run's locks and w
             stage_lock,
             record_dirs,
             cache_dir=cache_dir,
-            view=writes.view,
             foresee=writes.lock_stores(published),
         )
         requests = [
@@ -690,7 +678,6 @@ def orphan_removal(  # noqa: PLR0913 - the instance beside the run's locks and w
                 stage_lock,
                 record_dirs,
                 cache_dir=cache_dir,
-                view=writes.view,
                 foresee=writes.lock_stores(published),
             )
             if found.membership != of:
