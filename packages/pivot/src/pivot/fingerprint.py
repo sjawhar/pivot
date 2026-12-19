@@ -781,6 +781,10 @@ class _AbsenceKind(enum.Enum):
     LITERAL = "literal"  # a default equal to the literal its `def` writes, carried by the absence
     HANDLES = "handles"  # a default of artifact handles, whose paths the registry records
     LOGGER = "logger"  # a `logging.Logger`, of which no state is read
+    CODE = "code"  # a user function or class, recorded under its own code key
+    MODULE = "module"  # a module, imported by name or recorded by the attributes read on it
+    EXTERNAL = "external"  # a library function or class, recorded under `ext:` by its name
+    PARTIAL = "partial"  # a `functools.partial`, recorded under `partial:` by its arguments
 
 
 @dataclasses.dataclass(frozen=True, slots=True, eq=False)
@@ -3339,7 +3343,7 @@ def _expand_function(func: Callable[..., Any]) -> None:
                     _admit(form, binding, _bound_opaque_message(binding))
                 else:
                     _process_captured_value(
-                        "__wrapped__", binding, wrapped, func, stage_name, chain=None
+                        "__wrapped__", binding, wrapped, func, stage_name, chain=None, default=True
                     )
         try:
             tree = _source_tree(func)
@@ -3549,7 +3553,13 @@ def _process_dataclass_defaults(cls: type) -> None:
                 _admit(form, binding_ref, message)
             elif field.default_factory is not dataclasses.MISSING:
                 _process_captured_value(
-                    binding_ref, binding_ref, field.default_factory, cls, stage_name, chain=None
+                    binding_ref,
+                    binding_ref,
+                    field.default_factory,
+                    cls,
+                    stage_name,
+                    chain=None,
+                    default=True,
                 )
 
 
@@ -5406,6 +5416,7 @@ def _process_captured_value(
     *,
     chain: str | None,
     parameter: str | None = None,
+    default: bool = False,
 ) -> None:
     """Fingerprint one value `func` reads by a name, or refuse it as a non-scalar capture: the
     module-level rule (a global, a cell, a default, a module or class attribute, a class member).
@@ -5416,10 +5427,16 @@ def _process_captured_value(
     followed from it. None means the value is not reached by a name, and its attributes are not
     followed.
     `parameter` names the parameter when the value is a default argument.
+    A value that records no entry under the binding's own key (a function, a class, a module, a
+    library callable, a partial, a logger) records an absence there instead, so that `_project`
+    compares it with what another object holds: under `default:` for a default argument, or where
+    `default` says the producer writes the binding's other values there, else under `const:`.
     """
     entries = _entries()
+    prefix = "default" if default or parameter is not None else "const"
     match _value_kind(value):
         case _ValueKind.PARTIAL:
+            _write_absence(f"{prefix}:{binding_ref}", _Absence(_AbsenceKind.PARTIAL))
             _process_partial_dependency(binding_ref, value)
         case _ValueKind.USER:
             if type(value) is types.MethodType:
@@ -5434,9 +5451,11 @@ def _process_captured_value(
                         chain=None,
                     )
             _add_callable(value, binding_ref)
+            _write_absence(f"{prefix}:{binding_ref}", _Absence(_AbsenceKind.CODE))
             if isinstance(value, type) and chain is not None:
                 _process_class_reads(chain, value, func, stage_name)
         case _ValueKind.MODULE:
+            _write_absence(f"{prefix}:{binding_ref}", _Absence(_AbsenceKind.MODULE))
             if not is_user_code(value):
                 # Its code is library code, not hashed; a worker imports it by name.
                 _mark_by_name(value.__name__, entries)
@@ -5456,11 +5475,11 @@ def _process_captured_value(
             # A library function or class is named by where it is defined; its code is not
             # hashed, but rebinding the name to another one must change the manifest.
             _write_value(f"ext:{binding_ref}", _library_name(value))
+            _write_absence(f"{prefix}:{binding_ref}", _Absence(_AbsenceKind.EXTERNAL))
             module_name = getattr(value, "__module__", None)
             accepted = module_name if isinstance(module_name, str) else None
             _mark_by_name(_library_callable_module(value, accepted), entries)
         case _ValueKind.LOGGER:
-            prefix = "const" if parameter is None else "default"
             _write_absence(f"{prefix}:{binding_ref}", _Absence(_AbsenceKind.LOGGER))
         case _ValueKind.HOOKED:
             _record_refusal(_hooked_class_message(value), downgradable=True)

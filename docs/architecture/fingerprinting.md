@@ -1454,18 +1454,22 @@ object that holds the value (the node's object, or the class or the module whose
 function reads, `_value_holder`; a bound method's writes are its function's), the key its producer
 built the entry from (that class's or module's, the module's for a function's globals,
 `_globals_module`, else the node's), the walk path of the write, and the text written. An item an
-object holds but writes no entry for goes through
-`_write_absence` as an `_Absence`: a default equal to the literal its `def` writes, which carries
-that literal; a default of artifact handles, whose paths the registry records; and a
-`logging.Logger`. Objects meet under one key in two places: inside one node, where a key comes from
-the caller's binding (`const:`, `ext:`, `partial:`) and a function reads one attribute of two
-classes or two modules, and at the join, where `_project` unions the nodes it reaches. `_project`
-gathers the observations of every reached node by key and compares those of distinct objects
-(`_same_observation`): written texts by equality, absences by kind, and the literals of two literal
-absences as `equals_literal` compares them, so `{1, 9}` equals `{9, 1}` and `(1,)` differs from
-`(True,)`. A written value never equals an absence. The walk reaches only the final definition of an
-`@overload` function, so its stubs never meet it. The check reads only what the walk records and
-traverses no value.
+object holds but writes no entry for goes through `_write_absence` as an `_Absence`: a default
+equal to the literal its `def` writes, which carries that literal; a default of artifact handles,
+whose paths the registry records; a `logging.Logger`; a user function or class, which its own
+code key records; a module, which a worker imports by name or whose read attributes the walk
+records; and a library callable or a `functools.partial`, which `ext:` or `partial:` entries
+record. Each is written under the binding's own key, `default:` where its producer writes the
+binding's values there (a default argument, a dataclass field's default factory, a wrapper's
+`__wrapped__`), else `const:`, so it meets what another object holds there. Objects meet under one
+key in two places: inside one node, where a key comes from the caller's binding (`const:`,
+`ext:`, `partial:`) and a function reads one attribute of two classes or two modules, and at the
+join, where `_project` unions the nodes it reaches. `_project` gathers the observations of every
+reached node by key and compares those of distinct objects (`_same_observation`): written texts by
+equality, absences by kind, and the literals of two literal absences as `equals_literal` compares
+them, so `{1, 9}` equals `{9, 1}` and `(1,)` differs from `(True,)`. A written value never equals
+an absence. The walk reaches only the final definition of an `@overload` function, so its stubs
+never meet it. The check reads only what the walk records and traverses no value.
 
 A difference is a downgradable refusal (`_shared_key_message`), reported with the stage's other
 refusals. It is built only from what the join recorded (`_Held`). It names the key the writes were

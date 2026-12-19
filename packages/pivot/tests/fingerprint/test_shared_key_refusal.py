@@ -876,6 +876,146 @@ _REFUSED = {
         + "    result()\n",
         _DEFAULT_X,
     ),
+    "a-function-default-beside-a-scalar-default": (
+        _helper_source(
+            _BOTH,
+            """
+            def _double(v):
+                return v * 2
+
+            def _helper(x=_double):
+                return x(3)
+
+            _FIRST = _helper
+
+            def _helper(x=1):
+                return x
+            """,
+        ),
+        _DEFAULT_X,
+    ),
+    "a-module-default-beside-a-scalar-default": (
+        _helper_source(
+            _BOTH,
+            """
+            import math
+
+            def _helper(x=math):
+                return x.floor(1.5)
+
+            _FIRST = _helper
+
+            def _helper(x=1):
+                return x
+            """,
+        ),
+        _DEFAULT_X,
+    ),
+    "a-function-class-attribute-beside-a-scalar-class-attribute": (
+        _helper_source(
+            'str(_FIRST.OP(3)) + ":" + str(Cfg.OP)',
+            """
+            def _double(v):
+                return v * 2
+
+            class Cfg:
+                OP = _double
+
+            _FIRST = Cfg
+
+            class Cfg:
+                OP = 1
+            """,
+        ),
+        "const:pipeline.Cfg.OP",
+    ),
+    "a-function-default-beside-a-library-function-default": (
+        _helper_source(
+            _BOTH,
+            """
+            import math
+
+            def _double(v):
+                return v * 2
+
+            def _helper(x=_double):
+                return x(3)
+
+            _FIRST = _helper
+
+            def _helper(x=math.floor):
+                return x(1.5)
+            """,
+        ),
+        _DEFAULT_X,
+    ),
+    "a-partial-default-beside-a-scalar-default": (
+        _helper_source(
+            _BOTH,
+            """
+            import functools
+
+            def _add(a, b):
+                return a + b
+
+            def _helper(x=functools.partial(_add, 1)):
+                return x(2)
+
+            _FIRST = _helper
+
+            def _helper(x=1):
+                return x
+            """,
+        ),
+        _DEFAULT_X,
+    ),
+    "a-dataclass-factory-beside-a-dataclass-default": (
+        _helper_source(
+            'str(_FIRST().items) + ":" + str(Cfg().items)',
+            """
+            import dataclasses
+
+            @dataclasses.dataclass
+            class Cfg:
+                items: tuple = ()
+
+            _FIRST = Cfg
+
+            @dataclasses.dataclass
+            class Cfg:
+                items: list = dataclasses.field(default_factory=list)
+            """,
+        ),
+        "default:pipeline.Cfg.items",
+    ),
+    "a-wrapped-instance-beside-a-wrapped-function": (
+        _helper_source(
+            'str(_FIRST().run(1)) + ":" + str(Cfg().run(1))',
+            """
+            class Op:
+                def __call__(self, v):
+                    return v * 2
+
+            def _double(v):
+                return v * 2
+
+            class Cfg:
+                def run(self, v):
+                    return v
+
+                run.__wrapped__ = Op()
+
+            _FIRST = Cfg
+
+            class Cfg:
+                def run(self, v):
+                    return v + 1
+
+                run.__wrapped__ = _double
+            """,
+        ),
+        "default:pipeline.Cfg.run.<wrapper>.__wrapped__",
+    ),
 }
 
 
@@ -1067,6 +1207,81 @@ _ACCEPTED: dict[str, tuple[str, dict[str, str]]] = {
         + "    @stage\n    def result() -> str:\n"
         + '        return str(_FIRST is not None) + ":" + str(_helper is not None)\n\n'
         + "    result()\n",
+        {},
+    ),
+    "two-function-defaults": (
+        _helper_source(
+            _BOTH,
+            """
+            def _double(v):
+                return v * 2
+
+            def _triple(v):
+                return v * 3
+
+            def _helper(x=_double):
+                return x(3)
+
+            _FIRST = _helper
+
+            def _helper(x=_triple):
+                return x(3)
+            """,
+        ),
+        {},
+    ),
+    "two-module-defaults": (
+        _helper_source(
+            _BOTH,
+            """
+            import math
+
+            def _helper(x=math):
+                return x.floor(1.5)
+
+            _FIRST = _helper
+
+            def _helper(x=math):
+                return x.ceil(1.5)
+            """,
+        ),
+        {},
+    ),
+    "two-library-function-defaults": (
+        _helper_source(
+            _BOTH,
+            """
+            import math
+
+            def _helper(x=math.floor):
+                return x(1.5)
+
+            _FIRST = _helper
+
+            def _helper(x=math.floor):
+                return x(2.5)
+            """,
+        ),
+        {"ext:pipeline._helper.x": "math.floor"},
+    ),
+    "two-partial-defaults": (
+        _helper_source(
+            _BOTH,
+            """
+            import functools
+
+            def _add(a, b):
+                return a + b
+
+            def _helper(x=functools.partial(_add, 1)):
+                return x(2)
+
+            _FIRST = _helper
+
+            def _helper(x=functools.partial(_add, 1)):
+                return x(3)
+            """,
+        ),
         {},
     ),
 }
@@ -2086,10 +2301,9 @@ _TABLE_CASES = {
             Y = _make(functools.partial(math.floor))
             """,
         ),
-        ("class:pipeline._make.<locals>.C", "func:pipeline._make.<locals>.C.OP"),
-        ("pipeline.py:9", "pipeline.py:15"),
-        "They belong to 2 objects under the key 'class:pipeline._make.<locals>.C', which all "
-        + "claim one definition, pipeline.py:15.",
+        ("class:pipeline._make.<locals>.C",),
+        ("pipeline.py:15", "pipeline.py:15", "pipeline.py:15", "pipeline.py:9"),
+        "The 2 objects claim one definition, pipeline.py:15.",
         _OWN_DEFINITION,
     ),
     "a-class-defined-twice-under-keys-of-different-names": _Case(
@@ -2116,8 +2330,8 @@ _TABLE_CASES = {
                 OP = functools.partial(math.floor)
             """,
         ),
-        ("class:pipeline.Config", "func:pipeline.Config.OP"),
-        ("pipeline.py:9", "pipeline.py:19"),
+        ("class:pipeline.Config",),
+        ("pipeline.py:14", "pipeline.py:19", "pipeline.py:19", "pipeline.py:9"),
         "They belong to 2 objects under the key 'class:pipeline.Config', defined at "
         + "pipeline.py:14, pipeline.py:19.",
         _RENAME,
@@ -2179,8 +2393,8 @@ _TABLE_CASES = {
             _FIRST, _SECOND = f()
             """,
         ),
-        ("class:pipeline.f.<locals>.Inner", "func:pipeline.f.<locals>.Inner.OP"),
-        ("pipeline.py:9", "pipeline.py:25"),
+        ("class:pipeline.f.<locals>.Inner",),
+        ("pipeline.py:20", "pipeline.py:25", "pipeline.py:25", "pipeline.py:9"),
         "They belong to 2 objects under the key 'class:pipeline.f.<locals>.Inner', defined at "
         + "pipeline.py:20, pipeline.py:25.",
         _RENAME,
@@ -2249,8 +2463,8 @@ _TABLE_CASES = {
             _SECOND = Config.Inner
             """,
         ),
-        ("class:pipeline.Config.Inner", "func:pipeline.Config.Inner.OP"),
-        ("pipeline.py:9", "pipeline.py:27"),
+        ("class:pipeline.Config.Inner",),
+        ("pipeline.py:22", "pipeline.py:27", "pipeline.py:27", "pipeline.py:9"),
         "They belong to 2 objects under the key 'class:pipeline.Config.Inner', defined at "
         + "pipeline.py:22, pipeline.py:27.",
         _RENAME,
@@ -2287,8 +2501,8 @@ _TABLE_CASES = {
             _V3 = A
             """,
         ),
-        ("class:pipeline.A", "class:pipeline.A.B", "func:pipeline.A.B"),
-        ("pipeline.py:9", "pipeline.py:14", "pipeline.py:20"),
+        ("class:pipeline.A",),
+        ("pipeline.py:14", "pipeline.py:14", "pipeline.py:20", "pipeline.py:25", "pipeline.py:9"),
         "They belong to 2 objects under the key 'class:pipeline.A', defined at pipeline.py:14, "
         + "pipeline.py:25.",
         _RENAME,
@@ -3207,6 +3421,56 @@ _TABLE_CASES = {
         None,
         _RENAME,
     ),
+    "a-function-default-beside-a-scalar-default": _refused_case(
+        "a-function-default-beside-a-scalar-default",
+        ("func:pipeline._helper",),
+        ("pipeline.py:6", "pipeline.py:11"),
+        None,
+        _RENAME,
+    ),
+    "a-module-default-beside-a-scalar-default": _refused_case(
+        "a-module-default-beside-a-scalar-default",
+        ("func:pipeline._helper",),
+        ("pipeline.py:5", "pipeline.py:10"),
+        None,
+        _RENAME,
+    ),
+    "a-function-class-attribute-beside-a-scalar-class-attribute": _refused_case(
+        "a-function-class-attribute-beside-a-scalar-class-attribute",
+        ("class:pipeline.Cfg",),
+        ("pipeline.py:6", "pipeline.py:11"),
+        None,
+        _RENAME,
+    ),
+    "a-function-default-beside-a-library-function-default": _refused_case(
+        "a-function-default-beside-a-library-function-default",
+        ("func:pipeline._helper",),
+        ("pipeline.py:8", "pipeline.py:13"),
+        None,
+        _RENAME,
+    ),
+    "a-partial-default-beside-a-scalar-default": _refused_case(
+        "a-partial-default-beside-a-scalar-default",
+        ("func:pipeline._helper",),
+        ("pipeline.py:8", "pipeline.py:13"),
+        None,
+        _RENAME,
+    ),
+    "a-dataclass-factory-beside-a-dataclass-default": _refused_case(
+        "a-dataclass-factory-beside-a-dataclass-default",
+        ("class:pipeline.Cfg",),
+        ("pipeline.py:5", "pipeline.py:11"),
+        None,
+        _RENAME,
+    ),
+    "a-wrapped-instance-beside-a-wrapped-function": _refused_case(
+        "a-wrapped-instance-beside-a-wrapped-function",
+        ("func:pipeline.Cfg.run.<wrapper>",),
+        ("pipeline.py:11", "pipeline.py:19"),
+        "They belong to 2 objects under the key 'class:pipeline.Cfg', defined at pipeline.py:10, "
+        + "pipeline.py:18.",
+        _RENAME,
+    ),
 }
 
 
@@ -3985,6 +4249,52 @@ _FIXED = {
                 'def _helper2(x=logging.getLogger("probe.a")):',
             ),
             ("str(_helper())", "str(_helper2())"),
+        ),
+    ),
+    "a-function-default-beside-a-scalar-default": _Fixed(
+        _RENAME,
+        (("def _helper(x=1):", "def _helper2(x=1):"), ("str(_helper())", "str(_helper2())")),
+        ("default:pipeline._helper2.x",),
+    ),
+    "a-module-default-beside-a-scalar-default": _Fixed(
+        _RENAME,
+        (("def _helper(x=1):", "def _helper2(x=1):"), ("str(_helper())", "str(_helper2())")),
+        ("default:pipeline._helper2.x",),
+    ),
+    "a-function-class-attribute-beside-a-scalar-class-attribute": _Fixed(
+        _RENAME,
+        (("class Cfg:\n    OP = 1", "class Cfg2:\n    OP = 1"), ("str(Cfg.OP)", "str(Cfg2.OP)")),
+        ("const:pipeline.Cfg2.OP",),
+    ),
+    "a-function-default-beside-a-library-function-default": _Fixed(
+        _RENAME,
+        (
+            ("def _helper(x=math.floor):", "def _helper2(x=math.floor):"),
+            ("str(_helper())", "str(_helper2())"),
+        ),
+        ("ext:pipeline._helper2.x",),
+    ),
+    "a-partial-default-beside-a-scalar-default": _Fixed(
+        _RENAME,
+        (("def _helper(x=1):", "def _helper2(x=1):"), ("str(_helper())", "str(_helper2())")),
+        ("default:pipeline._helper2.x",),
+    ),
+    "a-dataclass-factory-beside-a-dataclass-default": _Fixed(
+        _RENAME,
+        (
+            ("class Cfg:\n    items: list", "class Cfg2:\n    items: list"),
+            ("str(Cfg().items)", "str(Cfg2().items)"),
+        ),
+        ("default:pipeline.Cfg.items", "ext:pipeline.Cfg2.items"),
+    ),
+    "a-wrapped-instance-beside-a-wrapped-function": _Fixed(
+        _RENAME,
+        (
+            (
+                "class Cfg:\n    def run(self, v):\n        return v + 1",
+                "class Cfg2:\n    def run(self, v):\n        return v + 1",
+            ),
+            ("str(Cfg().run(1))", "str(Cfg2().run(1))"),
         ),
     ),
     "row10-factory-class-methods-reached-in-another-order": _Fixed(
