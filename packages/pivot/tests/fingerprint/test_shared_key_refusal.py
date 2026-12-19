@@ -3022,9 +3022,9 @@ _TABLE_CASES = {
         None,
         _STAGE_PARAMS_ONLY,
     ),
-    "a-wrapper-without-wraps-reached-through-a-method-and-a-global-method-first": _Case(
+    "a-wrapper-without-wraps-reached-through-a-global-and-as-a-bound-method": _Case(
         _helper_source(
-            'str(M()) + ":" + str(_FIRST(0)) + ":" + str(c(0))',
+            'str(c(0)) + ":" + str(_FIRST(0)) + ":" + str(M())',
             """
             import types
 
@@ -3047,27 +3047,37 @@ _TABLE_CASES = {
         None,
         _RENAME,
     ),
-    "a-wrapper-without-wraps-reached-through-a-method-and-a-global-global-first": _Case(
+    "a-logger-default-beside-a-scalar-default": _Case(
         _helper_source(
-            'str(c(0)) + ":" + str(_FIRST(0)) + ":" + str(M())',
+            _BOTH,
             """
-            import types
+            import logging
 
-            def deco(f):
-                def wrapper(self, x=3):
-                    return f(self) + x
+            def _helper(x=logging.getLogger("probe.a")):
+                return 1
 
-                return wrapper
+            _FIRST = _helper
 
-            def c(self, x=1):
+            def _helper(x=3):
                 return x
-
-            _FIRST = c
-            c = deco(c)
-            M = types.MethodType(c, 0)
             """,
         ),
-        ("func:pipeline.c",),
+        ("func:pipeline._helper",),
+        ("pipeline.py:5", "pipeline.py:10"),
+        None,
+        _RENAME,
+    ),
+    "a-pipeline-input-default-beside-a-scalar-default": _Case(
+        "from pivot import Pipeline, stage\n\n"
+        + 'with Pipeline("probe") as pipeline:\n'
+        + '    RAW = pipeline.input("t.csv")\n\n'
+        + "    def _helper(x=RAW):\n        return 1\n\n"
+        + "    _FIRST = _helper\n\n"
+        + "    def _helper(x=3):\n        return x\n\n"
+        + "    @stage\n    def result() -> str:\n"
+        + '        return str(_FIRST is not None) + ":" + str(_helper())\n\n'
+        + "    result()\n",
+        ("func:pipeline._helper",),
         ("pipeline.py:6", "pipeline.py:11"),
         None,
         _RENAME,
@@ -3801,7 +3811,7 @@ _FIXED = {
         _into_stage_params("G()", "second", 1),
         ("default:pipeline._helper.cache_parameters",),
     ),
-    "a-wrapper-without-wraps-reached-through-a-method-and-a-global-method-first": _Fixed(
+    "a-wrapper-without-wraps-reached-through-a-global-and-as-a-bound-method": _Fixed(
         _RENAME,
         (
             ("c = deco(c)", "c2 = deco(c)"),
@@ -3810,14 +3820,15 @@ _FIXED = {
         ),
         ("default:pipeline.c.x", "default:pipeline.c2.x"),
     ),
-    "a-wrapper-without-wraps-reached-through-a-method-and-a-global-global-first": _Fixed(
+    "a-logger-default-beside-a-scalar-default": _Fixed(
         _RENAME,
-        (
-            ("c = deco(c)", "c2 = deco(c)"),
-            ("M = types.MethodType(c, 0)", "M = types.MethodType(c2, 0)"),
-            ("str(c(0))", "str(c2(0))"),
-        ),
-        ("default:pipeline.c.x", "default:pipeline.c2.x"),
+        (("def _helper(x=3):", "def _helper2(x=3):"), ("str(_helper())", "str(_helper2())")),
+        ("default:pipeline._helper2.x",),
+    ),
+    "a-pipeline-input-default-beside-a-scalar-default": _Fixed(
+        _RENAME,
+        (("def _helper(x=3):", "def _helper2(x=3):"), ("str(_helper())", "str(_helper2())")),
+        ("default:pipeline._helper2.x",),
     ),
     "row10-factory-class-methods-reached-in-another-order": _Fixed(
         _OWN_DEFINITION,
