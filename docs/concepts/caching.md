@@ -482,12 +482,19 @@ stage's state directory, a backup a killed removal left, the write bit it sets o
 a directory it must write in (which a later restore there then finds), and,
 where deleting a directory fails partway, the entries deleted before the
 failure, the rest going back; then the clear of the instance's `nocommit:`
-records and the unlink of its listings and lock, where a write that fails keeps
-the instance, with the outputs deleted before it gone. A removal deletes an
-instance's output paths in sorted order, in the run and in every prediction. A mapped stage that waits
-names no removal and no orphaned lock file, as it names no instance; a later
-stage that reads a path an existing instance of it holds, by that instance's
-lock, `waits` on that mapped stage.
+records and the unlink of its listings and lock, each reading the write bits
+the run's chmods set before it, where a write that fails keeps the instance,
+with the outputs deleted before it gone. A removal deletes an instance's output
+paths in sorted order, in the run and in every prediction. A mapped stage that
+waits names no removal and no orphaned lock file, as it names no instance; a
+later stage that reads a path an existing instance of it holds, by that
+instance's lock, `waits` on that mapped stage where the run can still expand it.
+The run cannot expand a mapped stage that reads the output of a stage that is
+`cannot_run` or whose step fails, directly or through stages that wait: its
+producer, a mapped stage it is mapped over, or the producer of an input its
+instances share. The run blocks such a mapped stage, and every prediction shows
+it `waits`, expands and removes nothing for it, and adds it to no later stage's
+`waits_on`.
 
 Two classes of outcome are outside that rule, and a difference in a stage's run
 key, or in what a prediction says the run removes or leaves, that follows from a
@@ -557,7 +564,7 @@ fails; its prediction refuses with the errors the session shows.
 | `run_cache` | A local or requested remote run-cache row can restore the stage without executing it. |
 | `run` | Execute the stage function. |
 | `cannot_run` | Invalid params, missing or unreadable inputs, an output link the check cannot read, or a refusal prevent execution. |
-| `waits` | A prediction needs direct input producers to finish, or a mapped stage that waits to expand, whose existing instances hold a path the stage reads, before it can decide the stage's inputs. |
+| `waits` | A prediction needs direct input producers to finish, or a mapped stage that waits to expand and that the run can still expand, whose existing instances hold a path the stage reads, before it can decide the stage's inputs. |
 
 Each decision carries a `reason`, a `run_key` and `waits_on`. The run key is
 64 hex characters when the inputs are known, otherwise null: invalid params,
@@ -567,7 +574,11 @@ whose outcome is `run`, `cannot_run` or `waits`, and one whose step fails after
 its decision returned, whatever its outcome. In one case it names a stage that
 is no direct producer: a stage that reads a path an existing instance of a
 waiting mapped stage holds, by that instance's lock, `waits` on that mapped
-stage, whose expansion may remove the path. It is empty for other outcomes.
+stage, whose expansion may remove the path, where the run can still expand it.
+A mapped stage that waits names the producer of each input it declares that is
+not current, in the order it declares them: a mapped stage it is mapped over
+that is not expanded, its producer, or the producer of an input its instances
+share. Its reason names each. It is empty for other outcomes.
 
 A step that fails after its decision returned (a restore that cannot read the
 cache object of the locked version, an output path on a read-only mount) keeps

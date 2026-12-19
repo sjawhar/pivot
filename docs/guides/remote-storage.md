@@ -447,6 +447,15 @@ object (`aws s3api restore-object`), or delete it and push it again. Glacier Ins
 objects, Intelligent-Tiering objects in its other tiers, and Cloud Storage objects in every
 storage class, serve reads at once.
 
+To read those, a prediction asks S3 about each object a row names, other than a listing, that the
+local cache lacks. Below 50 such objects it sends one HEAD each, as `pivot repro`'s check of the
+row does. From 50 up, both list each two-character key prefix once instead, and a prediction
+also sends one HEAD for each object it asks about whose listed storage class is GLACIER,
+DEEP_ARCHIVE or INTELLIGENT_TIERING, since a listing names the class but not the archive tier or
+restore state. So in a bucket that keeps its objects in Intelligent-Tiering, each prediction of
+such a row sends one HEAD per object it asks about beside the listings, where `pivot repro`
+sends none. Cloud Storage needs no such request.
+
 To clear a broken row:
 
 - A row this Pivot cannot read, or one that names other outputs than the stage declares (see
