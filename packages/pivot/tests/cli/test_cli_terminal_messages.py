@@ -712,7 +712,7 @@ def test_terminal_command_message_layout(
             + "paths = [pathlib.Path(field).absolute(), pathlib.Path('other').absolute()]\n"
             + "for path in paths:\n    path.write_bytes(b'changed')\n"
             + "files = {str(path): _checkout_restore.Expected(types.FileHash(hash='0123456789abcdef', isexec=False)) for path in paths}\n"
-            + "targets = _checkout_restore._restore_targets(files, {}, {}, _checkout_restore.CheckoutBehavior.ERROR)\n"
+            + "targets = _checkout_restore._restore_targets(files, {}, {}, _checkout_restore.CheckoutBehavior.ERROR, cache_dir=pathlib.Path('.pivot/cache/files'))\n"
             + "async def restored():\n"
             + "    return await _checkout_restore._checkout_files_async(files, pathlib.Path('.pivot/cache/files'), [cache.CheckoutMode.COPY], _checkout_restore.CheckoutBehavior.ERROR, targets=targets)\n"
             + "outcomes = asyncio.run(restored())\n"

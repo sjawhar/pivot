@@ -98,10 +98,16 @@ def _tree(root: pathlib.Path) -> list[str]:
     return sorted(path.relative_to(root).as_posix() for path in root.rglob("*"))
 
 
-def _own_restore(path: pathlib.Path, output_hash: FileHash) -> ownership.ForcedRestore:
-    """What a tracked path's restore to its own place replaces (``restore._restore_targets``)."""
+def _own_restore(
+    path: pathlib.Path, output_hash: FileHash, objects: pathlib.Path
+) -> ownership.ForcedRestore:
+    """What a tracked path's restore to its own place replaces (``restore._restore_targets``),
+    reading the cache at ``objects`` (the object root) as it stands."""
     return ownership.ForcedRestore(
-        replacement=ownership.tracked_restore(path), restored=output_hash, claims=None
+        replacement=ownership.tracked_restore(path),
+        restored=output_hash,
+        claims=None,
+        published=cache.Published(objects),
     )
 
 
@@ -150,7 +156,7 @@ def _hold_checkout_restore(
             [cache.CheckoutMode.COPY],
             _checkout_restore.CheckoutBehavior.FORCE,
             state_dir,
-            target=_own_restore(path, output_hash),
+            target=_own_restore(path, output_hash, cache_dir),
         )
         result_queue.put(("checkout", outcome.result))
     finally:
@@ -174,7 +180,7 @@ def _get_while_checkout_restores(
         cache_dir=cache_dir,
         checkout_modes=[cache.CheckoutMode.COPY],
         force=True,
-        target=_own_restore(path, output_hash),
+        target=_own_restore(path, output_hash, cache_dir / "files"),
         remote_factory=_helper_unused_remote,
     )
     result_queue.put(("get", result["status"]))
@@ -1306,7 +1312,7 @@ def test_restore_file_force_keeps_existing_output_until_cache_swap(
         cache_dir=cache_dir,
         checkout_modes=[cache.CheckoutMode.COPY],
         force=True,
-        target=_own_restore(target, FileHash(hash=file_hash, isexec=False)),
+        target=_own_restore(target, FileHash(hash=file_hash, isexec=False), cache_dir / "files"),
         remote_factory=_helper_unused_remote,
     )
 
@@ -1633,6 +1639,7 @@ def test_restore_file_records_pvt_members_before_writing_them(
             cache_dir=None,
             published=cache.Published(None),
         ),
+        published=cache.Published(cache_dir / "files"),
     )
 
     result = restore.restore_file(
@@ -1698,7 +1705,10 @@ def test_swap_refusal_judges_the_moved_entry_and_names_files_under_the_target(
         published=cache.Published(files),
     )
     target = ownership.ForcedRestore(
-        replacement=ownership.stage_output(output, "b/tree"), restored=locked, claims=lambda: claims
+        replacement=ownership.stage_output(output, "b/tree"),
+        restored=locked,
+        claims=lambda: claims,
+        published=cache.Published(files),
     )
     assert ownership.forced_restore_refusal(tmp_path, [target]) is None
     moved = output.parent / f"{cache._BACKUP_TEMP_PREFIX}test"
@@ -1749,7 +1759,7 @@ def test_restore_file_labels_a_retried_cache_restore_from_cache(
         cache_dir=cache_dir,
         checkout_modes=[cache.CheckoutMode.HARDLINK],
         force=False,
-        target=_own_restore(target, FileHash(hash=file_hash, isexec=False)),
+        target=_own_restore(target, FileHash(hash=file_hash, isexec=False), cache_dir / "files"),
         remote_factory=_helper_unused_remote,
     )
 

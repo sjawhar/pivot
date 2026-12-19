@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import os
 import pathlib
@@ -22,6 +23,7 @@ from pivot.storage import cache
 
 if TYPE_CHECKING:
     import types
+    from collections.abc import Awaitable, Callable
 
     from pytest_mock import MockerFixture
 
@@ -542,6 +544,25 @@ async def test_bulk_exists_empty(gcs_remote: gcs.GCSRemote) -> None:
     assert await gcs_remote.bulk_exists([]) == {}
 
 
+async def test_bulk_readable_says_each_object_the_bucket_holds_is_readable(
+    gcs_remote: gcs.GCSRemote, gcs_client: gcloud_storage.Storage
+) -> None:
+    """Cloud Storage serves a download of an object in every storage class, so bulk_readable
+    says each object the bucket holds is readable and each it lacks is absent, by metadata below
+    the threshold and by listing from it up."""
+    few = ["a1b2c3d4e5f6789a", "b2c3d4e5f6789ab1"]
+    many = [f"a{i:015x}" for i in range(60)]
+    held = {few[0], *many[::2]}
+    for cache_hash in held:
+        await _put(gcs_client, gcs_remote, cache_hash, b"content")
+
+    by_metadata = await gcs_remote.bulk_readable(few)
+    by_listing = await gcs_remote.bulk_readable(many)
+
+    assert by_metadata == {few[0]: True, few[1]: False}
+    assert by_listing == {h: h in held for h in many}
+
+
 # -----------------------------------------------------------------------------
 # upload_file
 # -----------------------------------------------------------------------------
@@ -1028,6 +1049,47 @@ async def test_object_sizes_names_each_size_and_none_for_an_object_the_bucket_la
     assert await gcs_remote.object_sizes([present, missing]) == {present: 12, missing: None}
 
 
+async def _helper_metadata_refusing(
+    refused: str,
+    real: Callable[..., Awaitable[object]],
+    client: gcloud_storage.Storage,
+    bucket: str,
+    object_name: str,
+    **request: object,
+) -> object:
+    """Cloud Storage's metadata of ``object_name``, as ``real`` (gcloud-aio's
+    ``download_metadata``) reads it, and a refusal (403) for the object ``refused``."""
+    if object_name == refused:
+        raise _response_error(403, "u@x.dev does not have storage.objects.get access")
+    return await real(client, bucket, object_name, **request)
+
+
+async def test_object_sizes_gives_a_refused_objects_own_error_beside_the_others_size(
+    gcs_remote: gcs.GCSRemote, gcs_client: gcloud_storage.Storage, mocker: MockerFixture
+) -> None:
+    """Cloud Storage refuses one object's metadata request (403) and answers the other's in the
+    same batch: object_sizes gives the answered object its size, and the refused one its own
+    error, a refusal that names it."""
+    refused, answered = "0123456789abcdef", _helper_hash(b"twelve bytes")
+    await _put(gcs_client, gcs_remote, answered, b"twelve bytes")
+    refused_key = keys.hash_to_key(gcs_remote.prefix, refused)
+    mocker.patch.object(
+        gcloud_storage.Storage,
+        "download_metadata",
+        autospec=True,
+        side_effect=functools.partial(
+            _helper_metadata_refusing, refused_key, gcloud_storage.Storage.download_metadata
+        ),
+    )
+
+    sizes = await gcs_remote.object_sizes([refused, answered], concurrency=1)
+
+    error = sizes[refused]
+    assert sizes[answered] == 12, sizes
+    assert isinstance(error, exceptions.RemoteAccessDeniedError), sizes
+    assert refused_key in str(error), error
+
+
 async def _helper_put_encoded(
     client: gcloud_storage.Storage, remote: gcs.GCSRemote, body: bytes
 ) -> str:
@@ -1060,8 +1122,8 @@ async def test_object_sizes_counts_the_decoded_download_of_an_object_stored_enco
 async def test_object_sizes_of_an_object_stored_encoded_fails_as_its_read_fails(
     gcs_remote: gcs.GCSRemote, gcs_client: gcloud_storage.Storage, mocker: MockerFixture
 ) -> None:
-    """The read that sizes an object stored encoded fails the size read as a failed metadata
-    request does: here a 403, named with Google's message."""
+    """The read that sizes an object stored encoded fails as a failed metadata request does: the
+    object's answer is its error, here a 403, named with Google's message."""
     encoded = await _helper_put_encoded(gcs_client, gcs_remote, b"a listing line\n" * 64)
     mocker.patch.object(
         gcloud_storage.Storage,
@@ -1071,8 +1133,11 @@ async def test_object_sizes_of_an_object_stored_encoded_fails_as_its_read_fails(
         ),
     )
 
-    with pytest.raises(exceptions.RemoteConnectionError, match="storage.objects.get"):
-        await gcs_remote.object_sizes([encoded])
+    sizes = await gcs_remote.object_sizes([encoded])
+
+    error = sizes[encoded]
+    assert isinstance(error, exceptions.RemoteConnectionError), sizes
+    assert "storage.objects.get" in str(error), error
 
 
 def test_the_counting_reading_counts_each_attempts_bytes_and_holds_none() -> None:

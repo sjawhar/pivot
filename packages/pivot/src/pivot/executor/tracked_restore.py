@@ -19,10 +19,9 @@ import functools
 import itertools
 import logging
 import pathlib
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from pivot import config, exceptions, types
-from pivot import state_dir as state_dir_mod
 from pivot.storage import cache, ownership, track
 
 if TYPE_CHECKING:
@@ -63,6 +62,22 @@ class Check(NamedTuple):
     """With ``Outcome.RESTORED``, whether the restore links the cache's whole tree of the
     directory as it is (``cache.linked_tree``): the path becomes a symlink to that tree, which
     the hash of a directory holding the path leaves out (``cache.walk_artifact_members``)."""
+
+
+class RestorableTracked(NamedTuple):
+    """The missing tracked paths a restore brings back before any stage reads them, as a
+    prediction's expansion and walk count them: the run's plan
+    (``executor.core.MissingTrackedFiles.restorable_tracked``) or an untargeted checkout's
+    (``cli.helpers.restorable_tracked_files``)."""
+
+    files: dict[str, track.PvtData]
+    """Each such path, with its ``.pvt`` data."""
+    linked: frozenset[str]
+    """Each directory of ``files`` that the restore links as the cache's whole tree, a symlink
+    to that tree (``Foresight.linked``)."""
+    writable: frozenset[pathlib.Path]
+    """Each directory whose owner write bit the restores of ``files`` set
+    (``cache.ForeseenRestores.writable``): the stages' restores after them start from them."""
 
 
 class _Source(NamedTuple):
@@ -148,6 +163,7 @@ def restore_tracked(
         replacement=ownership.tracked_restore(path),
         restored=source.hash,
         claims=None,
+        published=cache.Published(cache_dir),
     )
     if source.members is not None:
         target["restored_members"] = source.members
@@ -193,18 +209,14 @@ def check_tracked(
     replace may stand at the path (``_occupied``, the read the restore makes first); the
     restore's own source (``_source``) must be found (an unavailable listing fails, a missing one
     is absent). Then it foresees ``cache.restore_from_cache`` itself, which ``restore_tracked``
-    calls with no check of its own first, in that call's order (``cache.restore_problem``, with
-    the caller's ``foreseen``: the caches whose links the run's registration refuses, the
-    restore's lock in its state directory, and the directories the run's restores before this
-    one make writable; and with the swap check of ``project_root`` that each backup a killed
-    restore left meets): an object the call finds missing where it returns False leaves the path
-    absent; an ``OSError`` fails the restore (``_failed``); and a refusal (a ``CacheError``: a link
-    into a cache whose links the run's registration refuses, with no COPY among
+    calls with no check of its own first (``foresee_restore``, with the caller's ``foreseen``,
+    whose ``writable`` this path's chmods join only where it comes back, since the run attempts
+    no other path): an object the call finds missing where it returns False leaves the path
+    absent; an ``OSError`` fails the restore (``_failed``); and a refusal (a ``CacheError``: a
+    link into a cache whose links the run's registration refuses, with no COPY among
     ``checkout_modes``, or a link to an object whose owner execute bit is not the one its record
-    holds) is raised, as the restore raises it. The call is foreseen on a copy of
-    ``foreseen.writable``, which this path's chmods join only where it comes back
-    (``Outcome.RESTORED``): the run attempts no other path. ``Check.linked`` says whether the
-    restore links the cache's whole tree of a directory as it is (``_linked_tree``).
+    holds) is raised, as the restore raises it. ``Check.linked`` says whether the restore links
+    the cache's whole tree of a directory as it is.
 
     Raises:
         CacheError: The refusal the restore raises (``cache.restore_problem``).
@@ -215,37 +227,86 @@ def check_tracked(
     source = _source(path, track_data, cache_dir, tolerate_missing=tolerate_failed)
     if isinstance(source, Outcome):
         return Check(source, set())
-    target = ownership.ForcedRestore(
-        replacement=ownership.tracked_restore(path), restored=source.hash, claims=None
+    foresight = foresee_restore(
+        path,
+        source.hash,
+        source.members,
+        cache_dir,
+        checkout_modes,
+        foreseen=foreseen,
+        project_root=project_root,
     )
-    if source.members is not None:
-        target["restored_members"] = source.members
-    trial = foreseen._replace(writable=set(foreseen.writable))
-    try:
-        problem = cache.restore_problem(
-            path,
-            source.hash,
-            cache_dir,
-            trial,
-            members=source.members,
-            checkout_modes=checkout_modes,
-            before_swap=functools.partial(ownership.refuse_swap, project_root, target),
-            held_only=True,
-        )
-    except OSError as e:
-        return _failed(path, e, tolerate_failed=tolerate_failed)
+    problem = foresight.problem
     if problem is False:
         return Check(Outcome.ABSENT, set())
     if isinstance(problem, exceptions.CacheError):
         raise problem
     if problem is not None:
         return _failed(path, problem, tolerate_failed=tolerate_failed)
+    return Check(Outcome.RESTORED, _created_inside(source.members), linked=foresight.linked)
+
+
+class Foresight(NamedTuple):
+    """What the restore of a missing tracked path meets, from reads alone (``foresee_restore``)."""
+
+    problem: OSError | exceptions.CacheError | Literal[False] | None
+    """The error ``cache.restore_from_cache`` raises, a read's ``OSError`` included; False
+    where it returns False (an object the cache lacks); None where it brings the path back."""
+    linked: bool
+    """With no problem, whether the restore links the cache's whole tree of a directory as it
+    is, making the path a symlink to that tree (``cache.linked_tree``)."""
+
+
+def foresee_restore(  # noqa: PLR0913 - the path's record beside where and how it is restored
+    path: pathlib.Path,
+    record: types.HashInfo,
+    members: listing.DirListing | None,
+    cache_dir: pathlib.Path,
+    checkout_modes: list[cache.CheckoutMode],
+    *,
+    foreseen: cache.ForeseenRestores,
+    project_root: pathlib.Path,
+) -> Foresight:
+    """What ``cache.restore_from_cache`` of missing tracked path ``path`` (``record``, a
+    directory listed as ``members``) from the cache object root ``cache_dir`` with
+    ``checkout_modes`` meets, as ``restore_tracked`` and `pivot checkout` call it, from reads
+    alone, in that call's order (``cache.restore_problem``): with ``foreseen``, the caches whose
+    links the run's registration refuses, the restore's lock in its state directory and the
+    directories the restores started before this one make writable; with the swap check of
+    ``project_root`` that each backup a killed restore left meets (``ownership.refuse_swap``);
+    and with only the objects the cache holds now. Then, for a directory, the read of the whole
+    tree the restore links as it is (``_linked_tree``). The call is foreseen on a copy of
+    ``foreseen.writable``, whose bits join ``foreseen.writable`` only where the restore meets
+    nothing: the run's plan (``check_tracked``) and `pivot checkout`'s expansion
+    (``cli.helpers.restorable_tracked_files``) each give the restores they start after it the
+    bits of the ones that come back."""
+    target = ownership.ForcedRestore(
+        replacement=ownership.tracked_restore(path),
+        restored=record,
+        claims=None,
+        published=cache.Published(cache_dir),
+    )
+    if members is not None:
+        target["restored_members"] = members
+    trial = foreseen._replace(writable=set(foreseen.writable))
     try:
-        tree = _linked_tree(source, cache_dir, checkout_modes, foreseen.refused)
+        problem = cache.restore_problem(
+            path,
+            record,
+            cache_dir,
+            trial,
+            members=members,
+            checkout_modes=checkout_modes,
+            before_swap=functools.partial(ownership.refuse_swap, project_root, target),
+            held_only=True,
+        )
+        if problem is not None:
+            return Foresight(problem, linked=False)
+        tree = _linked_tree(_Source(record, members), cache_dir, checkout_modes, foreseen.refused)
     except OSError as error:
-        return _failed(path, error, tolerate_failed=tolerate_failed)
+        return Foresight(error, linked=False)
     foreseen.writable.update(trial.writable)
-    return Check(Outcome.RESTORED, _created_inside(source.members), linked=tree is not None)
+    return Foresight(None, linked=tree is not None)
 
 
 def _linked_tree(
@@ -267,34 +328,6 @@ def _linked_tree(
         checkout_modes,
         stat_files=True,
         refused=links_refused,
-    )
-
-
-def links_tree(
-    path: pathlib.Path,
-    record: types.DirHash,
-    members: listing.DirListing,
-    cache_root: pathlib.Path,
-    checkout_modes: list[cache.CheckoutMode],
-    *,
-    links_refused: Mapping[str, str],
-) -> bool:
-    """Whether a restore of missing tracked directory ``path`` (``record``, listed as
-    ``members``) from the cache ``cache_root`` with ``checkout_modes`` links the cache's whole
-    tree of it as it is, making the path a symlink to that tree, as ``check_tracked`` finds it
-    for a directory it brings back (``Check.linked``): for a caller that decides by its own rule
-    which paths it restores (``cli.helpers.restorable_tracked_files``). With ``links_refused``
-    (``naming.register_refuses_links``) it reads each tree as ``check_tracked`` does: a tree in
-    such a cache is copied file by file with COPY among the modes, and its link refused with
-    none. Raises the ``OSError`` of the tree's lookup, as the restore meets it."""
-    tree = _linked_tree(
-        _Source(record, members), cache_root / "files", checkout_modes, links_refused
-    )
-    # A refused link, or a link into a directory the restore cannot write in, links no tree
-    return (
-        tree is not None
-        and cache.link_refusal(tree, path, links_refused) is None
-        and state_dir_mod.nearest_entry_problem(path.parent) is None
     )
 
 

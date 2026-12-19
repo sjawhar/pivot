@@ -11,7 +11,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Mapping, Sequence
     from pathlib import Path
 
-    from pivot.remote import keys
+    from pivot import exceptions
+    from pivot.remote import batch, keys
     from pivot.types import TransferResult
 
 
@@ -25,7 +26,22 @@ class RemoteStorage(Protocol):
 
     async def exists(self, cache_hash: str) -> bool: ...
 
-    async def bulk_exists(self, hashes: list[str], concurrency: int = ...) -> dict[str, bool]: ...
+    async def bulk_exists(self, hashes: list[str], concurrency: int = ...) -> dict[str, bool]:
+        """Whether the remote holds each cache object of ``hashes``, ``concurrency`` requests at
+        once: one it holds counts whether or not a download can read it now, so a push sends it
+        no more. A failed request raises ``RemoteError``."""
+        ...
+
+    async def bulk_readable(
+        self, hashes: list[str], concurrency: int = ...
+    ) -> dict[str, batch.Held]:
+        """``bulk_exists``'s check, failing as it fails, where each answer also says whether a
+        download can read the object now: True for one the remote holds and serves, False for one
+        it lacks, and ``batch.Unreadable``, with why, for one it holds and serves no download of
+        now. On S3 that is an object archived in GLACIER or DEEP_ARCHIVE with no completed restore,
+        which costs one HEAD more where a large batch is listed; every other S3 object, and every
+        Cloud Storage object in any storage class, is readable from ``bulk_exists``'s requests."""
+        ...
 
     def iter_hashes(self) -> AsyncIterator[str]: ...
 
@@ -67,11 +83,13 @@ class RemoteStorage(Protocol):
 
     async def object_sizes(
         self, hashes: list[str], concurrency: int = ...
-    ) -> dict[str, int | None]:
+    ) -> dict[str, int | exceptions.RemoteError | None]:
         """The size in bytes a download of each cache object of ``hashes`` gives, None for one
-        the remote lacks, ``concurrency`` requests at once, holding no object's bytes. A failed
-        request raises ``RemoteError`` (``RemoteUnreachableError`` where no connection to the
-        remote could be made)."""
+        the remote lacks, or the ``RemoteError`` of its own request (``RemoteUnreachableError``
+        where no connection to the remote could be made), ``concurrency`` requests at once,
+        holding no object's bytes. Each object's answer is its own: one that fails leaves the
+        others' sizes. A failure met before any object is asked (no client can be opened)
+        raises its ``RemoteError``."""
         ...
 
     async def put_run_cache_entry(self, stage_name: str, run_key: str, body: bytes) -> bool:

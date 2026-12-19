@@ -4,6 +4,7 @@ import errno
 import functools
 import logging
 import os
+import stat
 from typing import TYPE_CHECKING
 
 import pytest
@@ -53,7 +54,10 @@ def _helper_cleanup_case(
     else:
         orphan = path.parent / f".pivot_backup_{token}.old"
     target = ownership.ForcedRestore(
-        replacement=ownership.stage_output(path, "stage/out"), restored=record, claims=None
+        replacement=ownership.stage_output(path, "stage/out"),
+        restored=record,
+        claims=None,
+        published=cache.Published(cache_dir),
     )
     if members is not None:
         target["restored_members"] = members
@@ -593,3 +597,59 @@ def test_restore_foresees_a_sticky_refusal_of_a_directory_another_user_left(
     assert met is True
     assert not orphan.exists()
     assert (path / "cached.txt").read_text() == "cached bytes"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root removes a directory whatever its modes")
+@pytest.mark.usefixtures("set_project_root")
+def test_restore_foresees_no_chmod_of_a_symlinked_directory_the_removal_never_makes(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The output's directory, data, is a symlink to a directory this user owns at mode 0o555,
+    and a killed directory restore left its staging directory there, holding one file. The
+    removal's handler (``removal._make_writable_and_retry``) decides its chmod of the directory
+    holding that staging directory on ``os.lstat``, so it never chmods data, a symlink: the
+    staging directory's rmdir fails (EACCES), the restore fails there, and the directory stays
+    0o555. The prediction reads the handler's own ``os.lstat``: it foresees the same error and
+    no write bit."""
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "cached.txt").write_text("cached bytes")
+    cache_dir = tmp_path / "cache" / "files"
+    record = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
+    assert is_dir_hash(record)
+    members = listing.read(None, record, cache_dir)
+    real = tmp_path / "real"
+    real.mkdir()
+    data = tmp_path / "data"
+    data.symlink_to(real)
+    path = data / "out"
+    orphan = data / f".pivot_restore_{cache._restore_target_token(path)}.d1"
+    orphan.mkdir()
+    (orphan / "left.txt").write_text("left")
+    state_dir = tmp_path / ".pivot"
+    foreseen = cache.ForeseenRestores({}, set(), state_dir)
+    modes = [cache.CheckoutMode.COPY]
+
+    real.chmod(0o555)
+    try:
+        problem = cache.restore_problem(
+            path, record, cache_dir, foreseen, members=members, checkout_modes=modes
+        )
+        met = _helper_ran(
+            functools.partial(
+                cache.restore_from_cache,
+                path,
+                record,
+                cache_dir,
+                checkout_modes=modes,
+                state_dir=state_dir,
+                members=members,
+            )
+        )
+        mode = stat.S_IMODE(real.stat().st_mode)
+    finally:
+        real.chmod(0o755)
+
+    assert _helper_said(problem) == met == ("PermissionError", errno.EACCES, str(orphan))
+    assert foreseen.writable == set()
+    assert mode == 0o555

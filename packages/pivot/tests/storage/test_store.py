@@ -981,7 +981,10 @@ def test_preflighted_stage_swap_reuses_metadata_but_rechecks_user_files(
     output = tmp_path / "out"
     output.mkdir()
     target = ownership.ForcedRestore(
-        replacement=ownership.stage_output(output, "p/out"), restored=None, claims=None
+        replacement=ownership.stage_output(output, "p/out"),
+        restored=None,
+        claims=None,
+        published=cache.Published(tmp_path / ".pivot" / "cache" / "files"),
     )
     assert ownership.forced_restore_refusal(tmp_path, [target]) is None
     if user_file_lands:
@@ -1166,6 +1169,72 @@ def test_a_stage_directory_restore_writes_where_its_stale_temporaries_removal_ma
     assert restored is True
     assert not stale.exists()
     assert (tmp_path / store.relative_output_path(ref) / "a.txt").read_text() == "a"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes in any directory")
+def test_a_directory_restore_whose_tree_lookup_fails_leaves_no_write_bit_for_a_later_restore(
+    tmp_path: pathlib.Path,
+) -> None:
+    """As above, but the cache's whole-tree lookup of the directory fails (its prefix directory
+    this user cannot search), which the restore meets before it removes the stale temporary: the
+    directory keeps its mode, so a later restore of another stage's file output there cannot write
+    in it. A prediction of both restores, sharing one ``foreseen``, fails each as the run does: the
+    stale removal's chmod its checks before the call read is recorded only where the call makes
+    it (``cache.restore_problem``'s ``stale_writable``)."""
+    cache_dir = tmp_path / "cache" / "files"
+    modes = [config.CheckoutMode.SYMLINK, config.CheckoutMode.COPY]
+    workspace_store = store.WorkspaceStore(
+        tmp_path, "pipe", {}, cache_dir=cache_dir, checkout_modes=modes
+    )
+    directory_ref = _helper_ref("stage", None, types.ArtifactTag.DIRECTORY, loaders.PathOnly())
+    file_ref = _helper_ref("other", None, types.ArtifactTag.DATA, loaders.Text())
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "a.txt").write_text("a")
+    directory_hash = cache.save_to_cache(source, cache_dir, checkout_modes=modes)
+    (tmp_path / "other.txt").write_text("other")
+    file_hash = cache.save_to_cache(tmp_path / "other.txt", cache_dir, checkout_modes=modes)
+    prefix = cache.tree_path(cache_dir, directory_hash["hash"]).parent
+    assert prefix.is_dir(), "the symlink checkout published the tree"
+    data = tmp_path / "data"
+    data.mkdir()
+    stale = data / ".pivot_restore_stale"
+    stale.mkdir()
+    old = time.time() - 2 * 3600
+    os.utime(stale, (old, old))
+    state_dir = tmp_path / ".pivot"
+    published = cache.Published(workspace_store.cache_dir)
+    foreseen = cache.ForeseenRestores({}, set(), state_dir)
+    restores = [(directory_ref, directory_hash), (file_ref, file_hash)]
+    predicted = list[pytest.ExceptionInfo[OSError]]()
+    met = list[pytest.ExceptionInfo[OSError]]()
+
+    data.chmod(0o555)
+    prefix.chmod(0)
+    try:
+        for ref, output_hash in restores:
+            with pytest.raises(OSError) as error:
+                workspace_store.restore_problem(
+                    ref, output_hash, foreseen=foreseen, published=published
+                )
+            predicted.append(error)
+        for ref, output_hash in restores:
+            with pytest.raises(OSError) as error:
+                workspace_store.restore_from_cache(
+                    ref, output_hash, state_dir=state_dir, published=published
+                )
+            met.append(error)
+        mode = stat.S_IMODE(data.stat().st_mode)
+    finally:
+        prefix.chmod(0o755)
+        data.chmod(0o755)
+
+    assert mode == 0o555
+    assert [(type(error.value), str(error.value)) for error in predicted] == [
+        (type(error.value), str(error.value)) for error in met
+    ]
+    assert pathlib.Path(str(met[0].value.filename)).is_relative_to(prefix)
+    assert met[1].value.filename == str(data)
 
 
 def test_metadata_controls_use_the_layout_captured_for_the_cache_key(

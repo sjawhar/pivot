@@ -30,7 +30,7 @@ from typing import (
 import anyio
 import click
 
-from pivot import config, discovery, display, exceptions, expansion, hooks
+from pivot import config, discovery, display, exceptions, hooks, orphans
 from pivot.cli import _own_emit
 from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
@@ -673,7 +673,7 @@ def output_prediction(explained: Explained, *, explain: bool, as_json: bool, qui
     instance the run would remove. Else the dry run (``output_dry_run``), its JSON document under
     ``as_json``, else its text, which ``quiet`` silences: each stage with what the run would do,
     each row with its kind's words (``status_cli.DRY_RUN_SHOWN``), and each orphaned instance the
-    run would remove, with why (``expansion.orphan_reason``); nothing is removed.
+    run would remove, with why (``orphans.orphan_reason``); nothing is removed.
 
     Raises:
         TargetsLeftOutError: In leave-out mode, after the output, naming each target the run
@@ -698,7 +698,7 @@ def output_prediction(explained: Explained, *, explain: bool, as_json: bool, qui
         )
     elif not quiet or as_json:
         removals = {
-            instance: expansion.orphan_reason(pipeline, stage)
+            instance: orphans.orphan_reason(pipeline, stage)
             for instance, stage in explained.orphans.items()
         }
         output_dry_run(explained.explanations, explained.rows, removals, as_json=as_json)

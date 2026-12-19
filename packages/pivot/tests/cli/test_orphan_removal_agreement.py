@@ -17,8 +17,9 @@ _KEEP_GOING = ("--keep-going",)
 
 # p/cut and p/pack are mapped over p/plan's files: p/cut writes a plot, under plots/p, where no
 # other stage writes, and p/pack a directory. p/look, mapped over the same files, is added to
-# the pipeline once they ran (``_dropped``), reading a path beside its key's file: it expands
-# after them, so its instances settle after their removals.
+# the pipeline once they ran (``_dropped``), reading a path beside its key's file, after them or
+# before them: either way the run expands every mapped stage, its removal included, before any
+# instance settles.
 _MAPPED = """\
 import pathlib
 from typing import Annotated
@@ -58,6 +59,8 @@ with Pipeline("p") as pipeline:
     pack(pipeline.map(planned))
 """
 
+_CUT = "    cut(pipeline.map(planned))\n"
+
 _LOOKS = ("p/look@a", "p/look@b")
 
 
@@ -67,43 +70,56 @@ def _write_plan(root: pathlib.Path, entries: dict[str, int]) -> None:
     raw.write_text(yaml.safe_dump(entries))
 
 
-def _dropped(tmp_path: pathlib.Path, reader: str) -> pathlib.Path:
+def _dropped(tmp_path: pathlib.Path, reader: str, *, first: bool = False) -> pathlib.Path:
     """``_MAPPED`` run over keys a, b and x, then key x dropped by a run of p/plan alone, which
     expands nothing, so p/cut@x and p/pack@x keep their outputs; then p/look added, reading
-    ``reader`` beside its key's file. The next run expands p/cut and p/pack over a and b, removes
-    p/cut@x and p/pack@x, then expands p/look."""
+    ``reader`` beside its key's file, registered after p/cut and p/pack, or before them where
+    ``first``. The next run expands p/cut and p/pack over a and b, removing p/cut@x and p/pack@x,
+    and p/look, in their registered order, then settles their instances."""
     root, _ = helpers.git_project(tmp_path)
     (root / "pipeline.py").write_text(_MAPPED)
     _write_plan(root, {"a": 1, "b": 2, "x": 3})
     agreement._seed(root)
     _write_plan(root, {"a": 1, "b": 2})
     agreement._seed(root, "p/plan")
-    (root / "pipeline.py").write_text(_MAPPED + f"    look(pipeline.map(planned), {reader})\n")
+    look = f"    look(pipeline.map(planned), {reader})\n"
+    (root / "pipeline.py").write_text(
+        _MAPPED.replace(_CUT, look + _CUT) if first else _MAPPED + look
+    )
     return root
 
 
 @pytest.mark.parametrize(
-    ("reader", "outcome"),
+    ("reader", "first", "outcome"),
     [
         pytest.param(
             'pipeline.input("charts", path="plots/p", t=pathlib.Path)',
+            False,
             "run",
             id="a-directory-holding-the-orphans-output",
         ),
         pytest.param(
             'pipeline.input("gone", path="plots/p/cut@x.yaml", t=pathlib.Path)',
+            False,
             "cannot_run",
             id="the-orphans-output",
+        ),
+        pytest.param(
+            'pipeline.input("gone", path="plots/p/cut@x.yaml", t=pathlib.Path)',
+            True,
+            "cannot_run",
+            id="the-orphans-output-read-by-a-stage-the-run-expands-first",
         ),
     ],
 )
 def test_a_stage_after_an_expansion_reads_the_workspace_its_removal_left(
-    tmp_path: pathlib.Path, reader: str, outcome: str
+    tmp_path: pathlib.Path, reader: str, first: bool, outcome: str
 ) -> None:
-    """The run removes p/cut@x's plot when it expands p/cut, before p/look's instances settle:
-    each of them hashes plots/p without that file, or finds the file it reads missing. Every
-    prediction decides them so, with the run's outcome, run key and stages waited on."""
-    root = _dropped(tmp_path, reader)
+    """The run removes p/cut@x's plot when it expands p/cut, before p/look's instances settle,
+    also where p/look is registered first and expands first: each of them hashes plots/p
+    without that file, or finds the file it reads missing. Every prediction decides them so,
+    with the run's outcome, run key and stages waited on."""
+    root = _dropped(tmp_path, reader, first=first)
 
     predicted = agreement._prediction(root, extra=_KEEP_GOING)
     ran = agreement._run(root, extra=_KEEP_GOING)

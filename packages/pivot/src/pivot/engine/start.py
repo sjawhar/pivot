@@ -13,6 +13,7 @@ from pivot import (
     expansion,
     fingerprint,
     incremental_checks,
+    orphans,
     parameters,
     project,
     registry,
@@ -78,7 +79,7 @@ class Start(NamedTuple):
     """What the run checks each template's instances against when it expands it."""
     old_instances: dict[str, str]
     """Each instance a stage of ``stage_order`` keeps from when it was mapped, with that stage
-    (``expansion.old_instances``): the run removes each before any stage, and ``pivot run
+    (``orphans.old_instances``): the run removes each before any stage, and ``pivot run
     --dry-run`` names each; none where the run commits nothing, nor where the plan refuses
     (``refusal``)."""
     no_commit: bool
@@ -250,22 +251,28 @@ def decision_plan(
     single_stage: bool,
     force: bool,
     allow_missing: bool = False,
+    no_commit: bool = False,
+    leave_out: bool = False,
 ) -> Start:
     """The plan ``pivot status``, ``pivot.api.stage_decisions``, the RPC ``explain`` and
     ``pivot verify`` decide with: the steps of ``plan`` (``STEPS``) with their refusals off
-    (``_Planning.refuses``), as for a run with neither ``--checkout-missing`` nor
-    ``--no-commit``. Of those steps it takes the state-directory check (step 1); the mapped
+    (``_Planning.refuses``), as for a run without ``--checkout-missing``, with ``--no-commit``
+    where ``no_commit`` says so, and in leave-out mode (``engine.graph.is_leave_out_mode``)
+    where ``leave_out`` says so, as a run across every pipeline that keeps going does (the RPC
+    ``explain`` passes the options of the run it predicts). Of those steps it takes the
+    state-directory check (step 1); the mapped
     targets (step 3, ``expansion.mapped_targets``); under ``allow_missing``, every ``.pvt``'s
-    data (step 4, ``Start.tracked``); the graph of the stages and templates (step 4); the
+    data (step 4, ``Start.tracked``); the graph of the stages and templates (step 4); in
+    leave-out mode, the stages and targets the run leaves out for a missing input (step 6); the
     execution order (step 8, which raises ``StageNotFoundError`` for a target the graph lacks),
     going on where it is empty; and ``params.yaml`` (step 11). Where the state-directory check
     refuses, it keeps that refusal (``Start.refusal``), which the walk gives every stage of the
     order, and reads no ``.pvt`` or ``params.yaml``. A template adds the instances the targets
     name and fails on a key no file has, and refuses nothing else
-    (``expansion.InstanceChecks.refuses``). No tracked file, missing input, incremental output
-    or resource is checked, and nothing is written or warned about. It gets the instances its
+    (``expansion.InstanceChecks.refuses``). No tracked file, incremental output or resource is
+    checked, and nothing is written or warned about. It gets the instances its
     stages keep from when they were mapped, as ``plan`` does, which the run removes before any
-    stage."""
+    stage, none under ``no_commit``."""
     planning = _Planning(
         pipeline=pipeline,
         stages=stages,
@@ -275,8 +282,8 @@ def decision_plan(
         refuses=False,
         single_stage=single_stage,
         force=force,
-        on_error=OnError.FAIL,
-        all_pipelines=False,
+        on_error=OnError.KEEP_GOING if leave_out else OnError.FAIL,
+        all_pipelines=leave_out,
         allow_uncached_incremental=True,
         checkout_missing=False,
         resource_capacity={},
@@ -286,7 +293,7 @@ def decision_plan(
         awaiting_inputs=False,
         on_inputs_met=None,
         allow_missing=allow_missing,
-        no_commit=False,
+        no_commit=no_commit,
         warn=False,
     )
     _take_steps(planning)
@@ -302,7 +309,7 @@ def _with_old_instances(planning: _Planning) -> Start:
         return started
     state_dir, cache = planning.located()
     return started._replace(
-        old_instances=expansion.old_instances(
+        old_instances=orphans.old_instances(
             {name: planning.all_stages[name] for name in planning.stage_order},
             {*planning.pipeline.list_stages(), *planning.templates},
             default_state_dir=state_dir,
@@ -582,9 +589,23 @@ def _saved_input_warnings(planning: _Planning) -> None:
 
 
 def _missing_inputs(planning: _Planning) -> None:
-    """Step 6 of ``plan``; without refusals, every stage and template stays."""
+    """Step 6 of ``plan``; without refusals, every stage and template stays, but in leave-out
+    mode, where the stages and targets the run leaves out for a missing input leave the plan
+    too, with no warning."""
     planning.runnable = planning.graph_stages
     if not planning.refuses:
+        if planning.leave_out:
+            runnable, dep_errors, planning.left_out, _ = engine_graph.get_runnable_stages(
+                planning.graph_stages,
+                planning.store,
+                all_pipelines=planning.all_pipelines,
+                on_error=planning.on_error,
+                missing_tracked=planning.found.missing.paths,
+                restored_tracked=planning.found.restored,
+            )
+            if runnable is not None:
+                planning.runnable = runnable
+                _keep_targets(planning, runnable, dep_errors)
         return
     found = planning.found
     runnable: dict[str, RegistryStageInfo] | None = planning.graph_stages
@@ -636,6 +657,17 @@ def _missing_inputs(planning: _Planning) -> None:
         if not planning.stages:
             planning.ended = True
             return
+    _keep_targets(planning, runnable, dep_errors)
+
+
+def _keep_targets(
+    planning: _Planning,
+    runnable: dict[str, RegistryStageInfo],
+    dep_errors: list[exceptions.DependencyNotFoundError],
+) -> None:
+    """The end of step 6 over the ``runnable`` stages the run keeps: in leave-out mode, the
+    targets it keeps (``expansion.keep_targets``), the start ending where it keeps none; and,
+    where a missing input left a stage out (``dep_errors``), the graph of those it keeps."""
     if planning.leave_out and planning.targets:
         # A target left out for a missing input, its stage's or one upstream of it, is no
         # unknown stage: the run runs the other targets, and the command then fails naming it

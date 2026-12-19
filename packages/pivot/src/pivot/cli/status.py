@@ -18,7 +18,6 @@ from pivot import (
     gc_guard,
     project,
     read_warnings,
-    registry,
     types,
 )
 from pivot import status as status_mod
@@ -354,23 +353,16 @@ def status(  # noqa: PLR0913 - one value per option
         not_expanded = status_mod.not_expanded_status(pipeline, expansion_result)
         unexpanded_rows = explain_rows(expansion_result, pipeline)
         # An instance no plan holds that a run of the same targets removes, by that run's own
-        # plan and its walk, which decides each removal as the run does, and none where that run
-        # refuses before any stage (``cli_helpers.run_removed_instances``, asked only where an
-        # orphan is there to decide on). The lock-file report counts every other old instance,
-        # one whose removal the run refuses included, so neither report hides one.
-        templates = pipeline.list_templates()
-        orphans = status_mod.orphaned_instances(
-            pipeline,
-            reported,
-            [
-                *templates,
-                *(name for name in all_stages if registry.template_of(name, templates) is None),
-            ],
-        )
+        # plan and its walk, which decides each removal as the run does, reading the command's
+        # remote as the run reads it, and none where that run refuses before any stage
+        # (``cli_helpers.run_removed_instances``, asked only where an orphan is there to decide
+        # on). The lock-file report counts every other old instance, one whose removal the run
+        # refuses included, so neither report hides one.
+        orphans = status_mod.orphaned_instances(pipeline, reported)
         if orphans:
             # A run's plan and walk, for its promise alone: it warns about nothing either
             with _warnings_held_back():
-                orphans = cli_helpers.run_removed_instances(given_targets)
+                orphans = cli_helpers.run_removed_instances(given_targets, run_cache_remote)
         orphaned = status_mod.orphaned_status(pipeline, orphans)
         orphaned_locks = status_mod.find_orphaned_lock_files(
             all_stages, pipeline, orphans, reported

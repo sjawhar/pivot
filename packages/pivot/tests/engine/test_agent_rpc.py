@@ -33,7 +33,7 @@ from pivot.engine.agent_rpc import (
     QueryStageInfoResult,
     QueryStatusResult,
 )
-from pivot.engine.engine import Engine
+from pivot.engine.engine import Engine, PredictedRun
 from pivot.engine.types import EventSource, InputEvent, RunRequested, StageCompleted, StageStarted
 from pivot.executor import commit
 from pivot.remote import keys, run_cache
@@ -79,6 +79,26 @@ def _helper_cut(entry: dict[str, int]) -> dict[str, int]:
 @compose.stage
 def _helper_build(cut: dict[str, int]) -> dict[str, int]:
     return cut
+
+
+@compose.stage
+def _helper_look(entry: dict[str, int], seen: Path) -> dict[str, int]:
+    return {"value": entry["value"], "seen": int(seen.exists())}
+
+
+@compose.stage
+def _helper_mark(entry: dict[str, int], extra: Path) -> dict[str, int]:
+    return {"value": entry["value"], "extra": len(extra.read_text())}
+
+
+@compose.stage
+def _helper_first(raw: dict[str, int]) -> dict[str, int]:
+    return raw
+
+
+@compose.stage
+def _helper_second(first: dict[str, int]) -> dict[str, int]:
+    return first
 
 
 _diff_expected: DataDiffResult | None = None
@@ -883,8 +903,33 @@ def _helper_mapped_handler(pipeline: Pipeline, *, failed: str | None = None) -> 
     engine = MagicMock()
     engine._pipeline = pipeline
     engine.wait_for_fingerprints = AsyncMock()
-    # The session's runs read no remote run-cache row (`Engine.session_request`)
-    engine.session_request = MagicMock(return_value={"remote_run_cache": None})
+    # The session's rerun of every stage, which reads no remote run-cache row and commits
+    # (`Engine.predicted_run`)
+    engine.predicted_run = MagicMock(
+        return_value=PredictedRun(
+            None,
+            RunRequested(
+                type="run_requested",
+                stages=None,
+                force=False,
+                reason="explain",
+                single_stage=False,
+                parallel=True,
+                max_workers=None,
+                resource_capacity={},
+                no_commit=False,
+                on_error=None,
+                cache_dir=None,
+                allow_uncached_incremental=False,
+                checkout_missing=False,
+                remote_run_cache=None,
+                push=None,
+                run_id=None,
+                reply=None,
+            ),
+            False,
+        )
+    )
     engine.expansion_keys = MagicMock(return_value=None)
     engine.expansion_failure = MagicMock(side_effect={failed: "cannot expand over the files"}.get)
     return AgentRpcHandler(engine=engine)
@@ -1139,6 +1184,271 @@ def test_explain_of_a_mapped_stage_over_one_that_waits_waits_on_it(
         assert explanation["will_run"] is True, explanation
 
 
+def _helper_dropped_key(root: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The mapped pipeline at ``root`` run over the files a, b and x, then `p/_helper_plan` run
+    alone over a and b, which expands nothing: `p/_helper_cut@x` keeps its lock and output, and
+    its key left the producer's listing. The output of `p/_helper_cut@x`."""
+    monkeypatch.chdir(root)
+    (root / ".git").mkdir(exist_ok=True)
+    raw = root / "data" / "raw"
+    raw.mkdir(parents=True)
+    (raw / "plan.yaml").write_text("a: 1\nb: 2\nx: 3\n")
+    executor.run(pipeline=_helper_mapped_pipeline(root))
+    (orphan,) = root.glob("data/p/_helper_cut@x.*")
+    (raw / "plan.yaml").write_text("a: 1\nb: 2\n")
+    executor.run(stages=["p/_helper_plan"], pipeline=_helper_mapped_pipeline(root))
+    return orphan
+
+
+def _helper_looking_pipeline(root: Path, seen: str) -> Pipeline:
+    """``_helper_mapped_pipeline`` with `p/_helper_look`, mapped over the same files, each
+    instance reading the path ``seen`` beside its key's file."""
+    with Pipeline("p", root=root) as pipeline:
+        plan = _helper_plan(pipeline.input("plan.yaml", t=dict[str, int]))
+        _helper_cut(pipeline.map(plan))
+        _helper_look(pipeline.map(plan), pipeline.input("seen", path=seen, t=Path))
+    return pipeline
+
+
+def _helper_session_answers(make: Callable[[], Engine], stages: list[str]) -> list[object]:
+    """The RPC `explain` of each of ``stages`` by the engine ``make`` makes, a session that has
+    run nothing: each answer, or the ValueError it raised."""
+
+    async def _explain() -> list[object]:
+        async with make() as eng:
+            handler = AgentRpcHandler(engine=eng)
+            answers = list[object]()
+            for stage in stages:
+                try:
+                    answers.append(await handler.handle_query("explain", {"stage": stage}))
+                except ValueError as exc:
+                    answers.append(exc)
+            return answers
+
+    return anyio.run(_explain)
+
+
+def test_explain_in_a_session_whose_instance_target_lost_its_key_answers_its_other_stages(
+    set_project_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A session targets `p/_helper_cut@x`, whose key left `p/_helper_plan`'s listing. The
+    session's run skips `p/_helper_plan` and fails `p/_helper_cut` alone, on the key no file
+    has: `explain` of `p/_helper_plan` decides it as that run does, as `stage_decisions` decides
+    it, and `explain` of `p/_helper_cut@x` refuses the name as `pivot status` refuses it."""
+    _helper_dropped_key(set_project_root, monkeypatch)
+
+    plan, vanished = _helper_session_answers(
+        functools.partial(
+            Engine,
+            pipeline=_helper_mapped_pipeline(set_project_root),
+            targets=["p/_helper_cut@x"],
+        ),
+        ["p/_helper_plan", "p/_helper_cut@x"],
+    )
+    decided = _decisions(set_project_root, chain=False)
+
+    assert decided["p/_helper_plan"][0] == "skip", decided
+    _decided_as(plan, decided["p/_helper_plan"])
+    assert isinstance(vanished, ValueError), vanished
+    assert str(vanished).startswith("Unknown stage(s): p/_helper_cut@x"), vanished
+
+
+def test_explain_in_a_session_that_commits_nothing_removes_no_orphan_a_later_stage_reads(
+    set_project_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Key x left `p/_helper_plan`'s listing, and each instance of `p/_helper_look` reads
+    `p/_helper_cut@x`'s output. A `--no-commit` session's run removes no instance, so the
+    instance reads that file: `explain` of `p/_helper_look@a` gives the outcome that run gives
+    it, and the run leaves the file."""
+    orphan = _helper_dropped_key(set_project_root, monkeypatch)
+    seen = orphan.relative_to(set_project_root).as_posix()
+
+    (explanation,) = _helper_session_answers(
+        functools.partial(
+            Engine, pipeline=_helper_looking_pipeline(set_project_root, seen), no_commit=True
+        ),
+        ["p/_helper_look@a"],
+    )
+    ran = executor.run(pipeline=_helper_looking_pipeline(set_project_root, seen), no_commit=True)
+
+    assert isinstance(explanation, dict), explanation
+    assert "outcome" in ran["p/_helper_look@a"], ran
+    assert explanation.get("outcome") == ran["p/_helper_look@a"]["outcome"] == "run", (
+        explanation,
+        ran,
+    )
+    assert orphan.is_file()
+
+
+def test_explain_after_a_one_shot_run_predicts_that_runs_own_targets(
+    set_project_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A one-shot run of `p/_helper_look@a`, as `pivot repro p/_helper_look@a --tui` serves the
+    RPC, where the instance reads `p/_helper_cut@x`'s output and key x left
+    `p/_helper_plan`'s listing: that run never expands `p/_helper_cut`, so it removes no
+    instance and skips `p/_helper_look@a`. `explain` of it gives that run's outcome and run
+    key, not those of a run of every stage, which removes the file first."""
+    orphan = _helper_dropped_key(set_project_root, monkeypatch)
+    seen = orphan.relative_to(set_project_root).as_posix()
+    executor.run(
+        stages=["p/_helper_look"], pipeline=_helper_looking_pipeline(set_project_root, seen)
+    )
+    records = list[dict[str, object]]()
+
+    async def _run() -> object:
+        async with Engine(pipeline=_helper_looking_pipeline(set_project_root, seen)) as eng:
+            eng.add_sink(_run_common.JsonlSink(callback=records.append))
+            eng.add_source(
+                sources.OneShotSource(stages=["p/_helper_look@a"], force=False, reason="test")
+            )
+            await eng.run(exit_on_completion=True)
+            handler = AgentRpcHandler(engine=eng)
+            return await handler.handle_query("explain", {"stage": "p/_helper_look@a"})
+
+    explanation = anyio.run(_run)
+    ran = {str(record["stage"]): record for record in records if record["type"] == "stage_complete"}
+
+    assert isinstance(explanation, dict), explanation
+    event = ran["p/_helper_look@a"]
+    assert event["outcome"] == "skip", ran
+    assert (explanation.get("outcome"), explanation.get("run_key")) == (
+        event["outcome"],
+        event["run_key"],
+    ), (explanation, event)
+    assert orphan.is_file()
+
+
+def _helper_marking_pipeline(root: Path, seen: str | None = None) -> Pipeline:
+    """`p/_helper_plan` and `p/_helper_mark`, mapped over its files, each instance reading the
+    file `extra.txt`; where ``seen`` is given, `p/_helper_look` after them, mapped over the same
+    files, each instance reading the path ``seen``."""
+    with Pipeline("p", root=root) as pipeline:
+        plan = _helper_plan(pipeline.input("plan.yaml", t=dict[str, int]))
+        _helper_mark(pipeline.map(plan), pipeline.input("extra", path="extra.txt", t=Path))
+        if seen is not None:
+            _helper_look(pipeline.map(plan), pipeline.input("seen", path=seen, t=Path))
+    return pipeline
+
+
+def _helper_one_shot(
+    make: Callable[[], Engine], source: Callable[[], sources.OneShotSource], stage: str
+) -> tuple[object, dict[str, object]]:
+    """The RPC `explain` of ``stage`` by the engine ``make`` makes once it ran the one-shot run
+    ``source`` makes, as a `--tui` command serves the RPC, and that run's `stage_complete`
+    record of ``stage``."""
+    records = list[dict[str, object]]()
+
+    async def _run() -> object:
+        async with make() as eng:
+            eng.add_sink(_run_common.JsonlSink(callback=records.append))
+            eng.add_source(source())
+            await eng.run(exit_on_completion=True)
+            return await AgentRpcHandler(engine=eng).handle_query("explain", {"stage": stage})
+
+    explanation = anyio.run(_run)
+    (event,) = [
+        record
+        for record in records
+        if record["type"] == "stage_complete" and record["stage"] == stage
+    ]
+    return explanation, event
+
+
+def test_explain_after_a_one_shot_run_that_leaves_out_a_mapped_stage_keeps_its_orphan(
+    set_project_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A one-shot run across every pipeline that keeps going, as `pivot repro --all --keep-going
+    --tui` serves the RPC. `p/_helper_mark` reads `extra.txt`, which is missing, so the run
+    leaves it out and never expands it: `p/_helper_mark@x`, whose key left `p/_helper_plan`'s
+    listing, keeps its output, which `p/_helper_look@a` reads, and the run skips that instance.
+    `explain` of it gives that run's outcome and run key, not those of a run that expands
+    `p/_helper_mark` and removes the file first."""
+    root = set_project_root
+    monkeypatch.chdir(root)
+    (root / ".git").mkdir(exist_ok=True)
+    raw = root / "data" / "raw"
+    raw.mkdir(parents=True)
+    (raw / "plan.yaml").write_text("a: 1\nb: 2\nx: 3\n")
+    extra = root / "extra.txt"
+    extra.write_text("extra\n")
+    executor.run(pipeline=_helper_marking_pipeline(root))
+    (orphan,) = root.glob("data/p/_helper_mark@x.*")
+    seen = orphan.relative_to(root).as_posix()
+    (raw / "plan.yaml").write_text("a: 1\nb: 2\n")
+    executor.run(stages=["p/_helper_plan"], pipeline=_helper_marking_pipeline(root))
+    executor.run(stages=["p/_helper_look"], pipeline=_helper_marking_pipeline(root, seen))
+    extra.unlink()
+
+    explanation, event = _helper_one_shot(
+        functools.partial(
+            Engine,
+            pipeline=_helper_marking_pipeline(root, seen),
+            all_pipelines=True,
+            on_error=OnError.KEEP_GOING,
+        ),
+        functools.partial(
+            sources.OneShotSource,
+            stages=None,
+            force=False,
+            reason="test",
+            on_error=OnError.KEEP_GOING,
+        ),
+        "p/_helper_look@a",
+    )
+
+    assert event["outcome"] == "skip", event
+    assert isinstance(explanation, dict), explanation
+    assert (explanation.get("outcome"), explanation.get("run_key")) == (
+        event["outcome"],
+        event["run_key"],
+    ), (explanation, event)
+    assert orphan.is_file()
+
+
+def _helper_chain_pipeline(root: Path) -> Pipeline:
+    """`p/_helper_first`, reading `first.yaml`, and `p/_helper_second`, reading its output."""
+    with Pipeline("p", root=root) as pipeline:
+        _helper_second(_helper_first(pipeline.input("first.yaml", t=dict[str, int])))
+    return pipeline
+
+
+def test_explain_after_a_one_shot_run_of_named_stages_decides_on_the_workspace(
+    set_project_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A one-shot run of `p/_helper_second` alone, as `pivot run p/_helper_second --tui` serves
+    the RPC, after `p/_helper_first`'s input changed: that run reads `p/_helper_first`'s output
+    as the workspace holds it, unchanged, and skips `p/_helper_second`. `explain` of it gives
+    that run's outcome and run key, not the `waits` of a run that takes `p/_helper_first`
+    first."""
+    root = set_project_root
+    monkeypatch.chdir(root)
+    (root / ".git").mkdir(exist_ok=True)
+    first = root / "data" / "raw" / "first.yaml"
+    first.parent.mkdir(parents=True)
+    first.write_text("a: 1\n")
+    executor.run(pipeline=_helper_chain_pipeline(root))
+    first.write_text("a: 2\n")
+
+    explanation, event = _helper_one_shot(
+        functools.partial(Engine, pipeline=_helper_chain_pipeline(root)),
+        functools.partial(
+            sources.OneShotSource,
+            stages=["p/_helper_second"],
+            force=False,
+            reason="test",
+            single_stage=True,
+        ),
+        "p/_helper_second",
+    )
+
+    assert event["outcome"] == "skip", event
+    assert isinstance(explanation, dict), explanation
+    assert (explanation.get("outcome"), explanation.get("run_key")) == (
+        event["outcome"],
+        event["run_key"],
+    ), (explanation, event)
+
+
 def test_the_engine_keeps_the_keys_its_run_read_for_each_template(
     set_project_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1345,13 +1655,12 @@ def test_a_run_waits_for_an_rpc_explain_reading_the_stages(
         walking: PipelineLike,
         stage: str,
         template: str | None,
-        remote: run_cache.RemoteRef | None,
-        targets: list[str] | None,
+        predicted: PredictedRun,
     ) -> StageExplanation:
         reading.set()
         release.wait(timeout=30)
         walked.append(walking.list_stages())
-        explanation = walk(fingerprinting, walking, stage, template, remote, targets)
+        explanation = walk(fingerprinting, walking, stage, template, predicted)
         read.set()
         return explanation
 

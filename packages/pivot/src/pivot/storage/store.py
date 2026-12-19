@@ -181,9 +181,15 @@ class WorkspaceStore:
         returned: ownership.StageMembers | None,
     ) -> ownership.ForcedRestore:
         """The forced-restore target for a stage write of ``ref``: its own ``*.pvt`` files are
-        ``ownership.stage_members`` of ``claims`` and of what this run writes (``returned``)."""
+        ``ownership.stage_members`` of ``claims`` and of what this run writes (``returned``),
+        read in the cache as it stands: only a run or a commit writes an output, and the cache
+        holds what it downloaded."""
         return self._output_target(
-            self._resolve_output_path(ref), ref.identity.producer, claims, returned
+            self._resolve_output_path(ref),
+            ref.identity.producer,
+            claims,
+            returned,
+            cache.Published(self._cache_dir),
         )
 
     def _output_target(
@@ -192,12 +198,15 @@ class WorkspaceStore:
         stage: str,
         claims: ownership.StageClaims | None,
         returned: ownership.StageMembers | None,
+        published: cache.Published,
     ) -> ownership.ForcedRestore:
-        """The forced-restore target for replacing ``stage``'s output at ``path``."""
+        """The forced-restore target for replacing ``stage``'s output at ``path``, whose ``.pvt``
+        files are read in the cache as ``published`` leaves it (``ForcedRestore.published``)."""
         target = ownership.ForcedRestore(
             replacement=ownership.stage_output(ownership.normalized(path), stage),
             restored=None,
             claims=None if claims is None else lambda: claims,
+            published=published,
             written={} if returned is None else returned,
         )
         refusal = ownership.control_path_refusal(self._project_root, [target["replacement"]])
@@ -253,34 +262,37 @@ class WorkspaceStore:
         self,
         stage: str,
         paths: list[pathlib.Path],
-        claims: ownership.StageClaims | None,
+        claims: ownership.StageClaims,
         *,
         state_dir: pathlib.Path,
     ) -> None:
         """Remove the outputs at ``paths`` of ``stage``, a stage that no longer exists (an
         instance no plan holds), from the workspace, in order, each checked just before it is
         removed as ``prepare_output`` checks it (each path's own ``*.pvt`` files being
-        ``ownership.stage_members`` of ``claims``), under the path's restore lock in
-        ``state_dir``. Its caller refuses first, before any removal, where one would remove a
-        user's file (``expansion.orphan_removal``). The cache keeps every object."""
+        ``ownership.stage_members`` of ``claims``, read in the cache as ``claims`` reads it),
+        under the path's restore lock in ``state_dir``. Its caller refuses first, before any
+        removal, where one would remove a user's file (``orphans.orphan_removal``). The cache
+        keeps every object."""
         for path in paths:
-            self._remove_checked(self._output_target(path, stage, claims, None), path, state_dir)
+            target = self._output_target(path, stage, claims, None, claims["published"])
+            self._remove_checked(target, path, state_dir)
 
     def remove_outputs_problem(
         self,
         stage: str,
         paths: list[pathlib.Path],
-        claims: ownership.StageClaims | None,
+        claims: ownership.StageClaims,
         *,
         foreseen: cache.ForeseenRestores,
         removed: list[pathlib.Path],
     ) -> OSError | None:
         """The error ``remove_outputs`` of ``paths`` raises, as reads tell, or None: each path's
-        removal in order, with its check (``cache.remove_output_problem``), each chmod it makes
-        kept in ``foreseen.writable`` and each entry it deletes before it fails in ``removed``.
-        A check's refusal is raised, as ``remove_outputs`` raises it."""
+        removal in order, with its check (``cache.remove_output_problem``, in the cache as
+        ``claims`` reads it), each chmod it makes kept in ``foreseen.writable`` and each entry it
+        deletes before it fails in ``removed``. A check's refusal is raised, as ``remove_outputs``
+        raises it."""
         for path in paths:
-            target = self._output_target(path, stage, claims, None)
+            target = self._output_target(path, stage, claims, None, claims["published"])
             problem = cache.remove_output_problem(
                 path,
                 functools.partial(ownership.refuse_swap, self._project_root, target),
@@ -483,7 +495,7 @@ class WorkspaceStore:
             if members is None:
                 return None
         output_path = self._resolve_output_path(ref)
-        target = self._output_target(output_path, ref.identity.producer, claims, None)
+        target = self._output_target(output_path, ref.identity.producer, claims, None, published)
         target["restored"] = output_hash
         replacement = target["replacement"]
         if members is not None:
@@ -497,8 +509,14 @@ class WorkspaceStore:
             published=published,
         )
 
+        stale_writable = set[pathlib.Path]()
         problem = cache.restore_preflight_problem(
-            output_path, output_hash, self._cache_dir, foreseen, checkout_modes=self._checkout_modes
+            output_path,
+            output_hash,
+            self._cache_dir,
+            foreseen,
+            checkout_modes=self._checkout_modes,
+            stale_writable=stale_writable,
         )
         if problem is None and foreseen is not None:
             problem = cache.restore_problem(
@@ -509,6 +527,7 @@ class WorkspaceStore:
                 members=members,
                 checkout_modes=self._checkout_modes,
                 before_swap=functools.partial(ownership.refuse_swap, self._project_root, target),
+                stale_writable=stale_writable,
             )
         if problem is not None:
             raise problem

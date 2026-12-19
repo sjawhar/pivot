@@ -786,8 +786,10 @@ def _restore_targets(
     A tracked or git file restored to its own path is its own restore: it may replace its own
     content, never another tracked file, import or sidecar beneath it. A stage output restored to
     its own path is that stage's output, checked with the stage's claims and the revision's hash.
-    An ``--output`` path is a destination the user named.
+    An ``--output`` path is a destination the user named. Each reads its ``.pvt`` files in the
+    cache at ``files_dir`` as it stands: no download precedes the restore's checks.
     """
+    published = cache.Published(files_dir)
     restores = dict[tuple[int, str], ownership.ForcedRestore]()
     for index, target_info in enumerate(target_infos):
         if "error" in target_info:
@@ -808,17 +810,24 @@ def _restore_targets(
             restored = target_info["hashes"].get(rel_path)
             if dest_path != own_path:
                 restore = ownership.ForcedRestore(
-                    replacement=ownership.destination(dest_path), restored=restored, claims=None
+                    replacement=ownership.destination(dest_path),
+                    restored=restored,
+                    claims=None,
+                    published=published,
                 )
             elif stage_target is not None:
                 restore = ownership.ForcedRestore(
                     replacement=ownership.stage_output(dest_path, stage_target["stage_name"]),
                     restored=restored,
                     claims=claims,
+                    published=published,
                 )
             else:
                 restore = ownership.ForcedRestore(
-                    replacement=ownership.tracked_restore(dest_path), restored=restored, claims=None
+                    replacement=ownership.tracked_restore(dest_path),
+                    restored=restored,
+                    claims=None,
+                    published=published,
                 )
             # The listing at the revision names a restored directory's files
             members = target_info["members"].get(rel_path)

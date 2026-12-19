@@ -408,6 +408,7 @@ def test_a_stage_still_cannot_replace_actual_project_control_paths(
             replacement=ownership.stage_output(root / control, "demo/unsafe"),
             restored=None,
             claims=None,
+            published=cache.Published(root / ".pivot" / "cache" / "files"),
         )
 
         refusal = ownership.swap_refusal(root, target, root / control)
@@ -485,6 +486,7 @@ def test_metadata_preflight_does_not_apply_after_its_target_path_changes(
             replacement=ownership.stage_output(root / "ordinary", "p/out"),
             restored=None,
             claims=None,
+            published=cache.Published(root / ".pivot" / "cache" / "files"),
         )
         assert ownership.forced_restore_refusal(root, [target]) is None
         target["replacement"] = ownership.stage_output(root / ".git", "p/out")

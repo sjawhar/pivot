@@ -1112,7 +1112,10 @@ def test_a_siblings_sweep_never_removes_a_backup_under_its_check(
     for name in ("one", "two"):
         os.utime(data / name, (two_hours_ago, two_hours_ago))
     target = ownership.ForcedRestore(
-        replacement=ownership.stage_output(one, "b/one"), restored=hashes["one"], claims=None
+        replacement=ownership.stage_output(one, "b/one"),
+        restored=hashes["one"],
+        claims=None,
+        published=cache.Published(cache_dir),
     )
 
     def sibling_sweeps_then_check(entry: pathlib.Path) -> None:
@@ -1863,6 +1866,7 @@ def test_directory_restore_keeps_a_fresh_backup_that_gained_a_tracked_file(
         replacement=ownership.stage_output(target, "stage/out"),
         restored=output_hash,
         claims=None,
+        published=cache.Published(cache_dir),
     )
 
     def check(entry: pathlib.Path) -> None:
@@ -5029,6 +5033,7 @@ def test_only_missing_refuses_a_tracked_member_that_lands_after_its_scan(
         replacement=ownership.stage_output(output, "p/out"),
         restored=output_hash,
         claims=None,
+        published=cache.Published(cache_dir),
         restored_members=members,
     )
     landed = False

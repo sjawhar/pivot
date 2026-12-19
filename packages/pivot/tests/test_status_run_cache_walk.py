@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import os
 import pathlib
@@ -28,6 +29,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import xxhash
 import yaml
+from botocore import exceptions as botocore_exc
 
 from pivot import api, cli, discovery, exceptions, skip, status, types
 from pivot.engine import graph as engine_graph
@@ -39,6 +41,7 @@ from tests.cli import test_remote_run_cache_options as options
 from tests.cli import test_shared_run_cache as shared
 from tests.remote import test_remote_run_cache as restores
 from tests.remote import test_run_cache_rows as rows
+from tests.remote import test_s3_remote
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
@@ -2825,6 +2828,59 @@ def test_a_later_walk_publishes_a_kept_stages_downloads_where_it_reaches_that_st
     assert lock_reports == [[], [map_removal_project.removed_stage_report(1)]], lock_reports
 
 
+def _helper_drop_local_rows(root: pathlib.Path) -> None:
+    """Drop the clone's local run-cache rows (its state database), so only the remote has them."""
+    shutil.rmtree(root / ".pivot" / "state.lmdb")
+
+
+def _helper_keep_local_rows(_root: pathlib.Path) -> None:
+    """Keep the clone's local run-cache rows."""
+
+
+@pytest.mark.parametrize(
+    "rows_at",
+    [
+        pytest.param(_helper_drop_local_rows, id="remote-row"),
+        pytest.param(_helper_keep_local_rows, id="local-row"),
+    ],
+)
+def test_status_names_the_orphan_a_run_removes_after_restoring_the_producer_from_a_row(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    bucket: helpers.S3Bucket,
+    rows_at: Callable[[pathlib.Path], None],
+) -> None:
+    """p/cut is mapped over p/plan's directory. A run over a and b pushed its rows; a run over a,
+    b and c made p/cut@c; p/plan's input is back to a and b, so its lock no longer matches and
+    its row (a remote one where the local rows are gone) restores it. The run restores p/plan
+    from that row, expands p/cut over a and b and removes p/cut@c. `pivot status` names p/cut@c
+    orphaned and reports no lock file of it: the run's plan whose removals it reports reads the
+    command's remote and keeps what the command's walk settled (``cli_helpers.run_removed_instances``)."""
+    url = bucket.remote.url
+    plan = pathlib.Path("data/raw/plan.yaml")
+    with _clone(runner, tmp_path, url, _TREE_PIPELINE, _TREE_FILES) as root:
+        _helper_config(root, url)
+        _invoke(runner, "repro", "--push")
+        plan.write_text(shared._THREE_MAPPED_FILES["data/raw/plan.yaml"])
+        _invoke(runner, "repro")
+        old = root / "data" / "p" / "cut@c.yaml"
+        assert old.exists(), "the run over a, b and c made p/cut@c"
+        plan.write_text(_TREE_FILES["data/raw/plan.yaml"])
+        rows_at(root)
+        shown = _invoke(runner, "status", "--remote-run-cache", "--json")
+        ran = runner.invoke(cli.cli, ["repro", "--remote-run-cache", "--jsonl", "--keep-going"])
+        completed = helpers.completed_stages(ran.stdout)
+        kept = old.exists()
+
+    assert ran.exit_code == 0, ran.output
+    assert completed["p/plan"]["outcome"] == "run_cache"
+    assert not kept, "the run removes p/cut@c"
+    document = json.loads(shown.stdout)
+    orphaned = [row["name"] for row in document["stages"] if row["status"] == "orphaned"]
+    assert orphaned == ["p/cut@c"]
+    assert [line for line in document.get("suggestions", []) if "lock" in line] == []
+
+
 # p/early reads in.txt alone and never ran; p/use reads p/first's output and the directory tree;
 # p/also reads them too and never ran; p/zlater reads in.txt alone, last in the order
 _LINKED_INPUT_BESIDE_PIPELINE = """\
@@ -2911,10 +2967,11 @@ def test_a_size_batch_failure_does_not_blame_the_first_object(
     batches: list[list[str]],
     unreachable: bool,
 ) -> None:
-    """A failed size batch names the backend's failure once, never the first object it asked
-    for. A batch that finds the remote unreachable stops every later read of that remote, a size
-    read of another object included; a refusal is that batch's alone, so a later size read of
-    another object asks the remote again, and is named again."""
+    """A size batch that fails before it asks for any object (its client cannot start, say)
+    names the backend's failure once, never the first object it asked for. One that finds the
+    remote unreachable stops every later read of that remote, a size read of another object
+    included; a refusal is that batch's alone, so a later size read of another object asks the
+    remote again, and is named again."""
     first, failed, later = "1" * 16, "2" * 16, "3" * 16
     remote = mocker.Mock(spec=storage.S3Remote)
     remote.object_sizes = mocker.AsyncMock(
@@ -2936,6 +2993,78 @@ def test_a_size_batch_failure_does_not_blame_the_first_object(
     assert [("reads no more run-cache rows" in warning) for warning in warnings] == [
         unreachable
     ] * len(batches), warnings
+
+
+def test_one_objects_failed_size_read_leaves_the_others_sized_and_the_remote_readable(
+    mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+) -> None:
+    """One size batch asks S3 for objects X and Y; S3 refuses X's HEAD (403) and answers Y's. Y
+    keeps its size, X is left unsized, and one failure names X alone: a refusal is that object's
+    own, so the remote stays readable. A second read of both asks the remote nothing."""
+    refused, answered = "1" * 16, "2" * 16
+    remote = storage.S3Remote("s3://bucket/cache")
+    client = mocker.AsyncMock()
+    client.head_object = mocker.AsyncMock(
+        side_effect=functools.partial(
+            test_s3_remote._helper_head_refusing, keys.hash_to_key(remote.prefix, refused)
+        )
+    )
+    test_s3_remote._helper_patch_s3_client(mocker, remote, client)
+    mocker.patch("pivot.remote.protocol.open_remote", return_value=remote)
+    remote_reads = status.RemoteReads.of(run_cache.RemoteRef("origin", "s3://bucket/cache"), 1)
+
+    sized = status._object_sizes(remote_reads, [refused, answered])
+    again = status._object_sizes(remote_reads, [refused, answered])
+
+    assert sized == again == {refused: None, answered: 12}
+    assert client.head_object.await_count == 2, "each object is asked once"
+    assert not remote_reads.unreachable.is_set()
+    warnings = [record.getMessage() for record in caplog.records]
+    assert len(warnings) == 1, warnings
+    assert refused in warnings[0], warnings
+    assert answered not in warnings[0], warnings
+    assert "reads no more run-cache rows" not in warnings[0], warnings
+    assert remote_reads.failures == warnings
+
+
+def test_a_size_batch_that_finds_the_remote_unreachable_names_it_once(
+    mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+) -> None:
+    """One size batch asks S3 for objects X and Y, and no connection to S3 can be made for
+    either: both are left unsized, and the remote is named once, as unreachable, from X's
+    failure, as the run reads no row of it after its first such failure. A later size read of
+    another object asks the remote nothing."""
+    first, second, later = "1" * 16, "2" * 16, "3" * 16
+    remote = storage.S3Remote("s3://bucket/cache")
+    client = mocker.AsyncMock()
+    client.head_object = mocker.AsyncMock(
+        side_effect=botocore_exc.EndpointConnectionError(endpoint_url="http://127.0.0.1:9/b/files")
+    )
+    test_s3_remote._helper_patch_s3_client(mocker, remote, client)
+    mocker.patch("pivot.remote.protocol.open_remote", return_value=remote)
+    remote_reads = status.RemoteReads.of(run_cache.RemoteRef("origin", "s3://bucket/cache"), 1)
+
+    sized = status._object_sizes(remote_reads, [first, second])
+    later_sized = status._object_sizes(remote_reads, [later])
+
+    assert (sized, later_sized) == ({first: None, second: None}, {later: None})
+    assert client.head_object.await_count == 2, "the later read asks nothing"
+    assert remote_reads.unreachable.is_set()
+    warnings = [record.getMessage() for record in caplog.records]
+    assert len(warnings) == 1, warnings
+    assert first in warnings[0], warnings
+    assert second not in warnings[0], warnings
+    assert "reads no more run-cache rows" in warnings[0], warnings
+    assert remote_reads.failures == warnings
+
+
+def _helper_sizes_failing(
+    error: exceptions.RemoteError, hashes: list[str], concurrency: int
+) -> dict[str, int | exceptions.RemoteError | None]:
+    """A backend's size read (``RemoteStorage.object_sizes``) whose request for each object of
+    ``hashes`` fails with ``error``, each object's answer its own."""
+    del concurrency
+    return dict[str, int | exceptions.RemoteError | None].fromkeys(hashes, error)
 
 
 # The object the walk's byte read asks for, its bytes, and another object a size read asks for
@@ -3053,6 +3182,31 @@ def test_the_walks_byte_read_reads_an_object_once_and_names_a_failure_once(
     assert remote_reads.failures == warnings
 
 
+def test_a_byte_read_that_brings_no_bytes_is_that_objects_failure_alone(
+    mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The batch reports no failure and brings no bytes for the object: the walk gives none,
+    reads it once and names that read's failure once, and the remote stays readable, so the size
+    read of another object is still made and answered."""
+    remote = mocker.Mock(spec=storage.S3Remote)
+    remote.read_batch = mocker.AsyncMock(return_value=([], dict[str, bytes]()))
+    remote.object_sizes = mocker.AsyncMock(return_value={_SIZED_KEY: 3})
+    mocker.patch("pivot.remote.protocol.open_remote", return_value=remote)
+    remote_reads = status.RemoteReads.of(run_cache.RemoteRef("origin", "s3://bucket/cache"), 1)
+
+    first = status._object_bytes(remote_reads, _READ_KEY)
+    again = status._object_bytes(remote_reads, _READ_KEY)
+    sized = status._object_sizes(remote_reads, [_SIZED_KEY])
+
+    assert (first, again, sized) == (None, None, {_SIZED_KEY: 3})
+    remote.read_batch.assert_awaited_once()
+    assert not remote_reads.unreachable.is_set()
+    warnings = [record.getMessage() for record in caplog.records]
+    assert len(warnings) == 1, warnings
+    assert _READ_KEY in warnings[0], warnings
+    assert remote_reads.failures == warnings
+
+
 @pytest.mark.parametrize(
     ("error_type", "detail", "ends_reads"),
     [
@@ -3086,7 +3240,7 @@ def test_a_failed_size_read_keeps_earlier_hits_and_ends_the_remote_reads_only_wh
         mocker.patch.object(
             storage.S3Remote,
             "object_sizes",
-            side_effect=error_type(detail),
+            side_effect=functools.partial(_helper_sizes_failing, error_type(detail)),
         )
         looked_up = mocker.spy(run_cache, "lookup_row")
         shown = _invoke(runner, "status", "--remote-run-cache", "--json")
@@ -3123,7 +3277,10 @@ def test_a_size_failure_is_named_once_whichever_walk_of_status_meets_it(
         sized = mocker.patch.object(
             storage.S3Remote,
             "object_sizes",
-            side_effect=exceptions.RemoteConnectionError("cannot read object metadata"),
+            side_effect=functools.partial(
+                _helper_sizes_failing,
+                exceptions.RemoteConnectionError("cannot read object metadata"),
+            ),
         )
         shown = _invoke(runner, "status", target, "--remote-run-cache")
 
@@ -3237,7 +3394,9 @@ def test_a_later_walk_takes_on_the_earlier_walks_size_read_and_its_unreachable_f
         mocker.patch.object(
             storage.S3Remote,
             "object_sizes",
-            side_effect=exceptions.RemoteUnreachableError("cannot reach the remote"),
+            side_effect=functools.partial(
+                _helper_sizes_failing, exceptions.RemoteUnreachableError("cannot reach the remote")
+            ),
         )
         _, unreached = status.walk_decisions(
             pipeline, ["p/also"], resolved, _ref(url), single_stage=False, force=False

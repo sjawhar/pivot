@@ -179,15 +179,26 @@ def _named_objects(
     return named, listings
 
 
+def unreachable(failure: exceptions.RemoteError | types.TransferResult) -> bool:
+    """Whether ``failure``, a request that raised or one transfer's result, found the remote
+    unreachable: no connection to it could be made (``RemoteUnreachableError``, a transfer's
+    ``connection_failed``), so every later request to it fails the same way. The one rule of an
+    ``unreachable`` miss (``request_miss``, ``transfer_miss``)."""
+    if isinstance(failure, exceptions.RemoteError):
+        return isinstance(failure, exceptions.RemoteUnreachableError)
+    return "connection_failed" in failure
+
+
 def request_miss(error: exceptions.RemoteError) -> RowMiss:
     """The miss a failed request to the remote is: ``unreadable`` for a row over the size a row
-    may hold (``keys.MAX_ROW_BYTES``), ``unreachable`` for ``RemoteUnreachableError`` (no
-    connection, a row read timeout, or an OS error that broke its connection before the answer
-    began), ``refused`` when the remote refused it (403), ``error`` otherwise."""
+    may hold (``keys.MAX_ROW_BYTES``), ``unreachable`` where it found the remote so
+    (``unreachable``: a ``RemoteUnreachableError``, from no connection, a row read timeout, or
+    an OS error that broke its connection before the answer began), ``refused`` when the remote
+    refused it (403), ``error`` otherwise."""
     if isinstance(error, exceptions.RemoteRowTooLargeError):
         return _unreadable(exceptions.describe_error(error))
     detail = safe_detail(exceptions.describe_error(error))
-    if isinstance(error, exceptions.RemoteUnreachableError):
+    if unreachable(error):
         return RowMiss("unreachable", detail)
     if isinstance(error, exceptions.RemoteAccessDeniedError):
         return RowMiss("refused", detail)
@@ -206,22 +217,32 @@ def uncached(cache_dir: pathlib.Path, hashes: Iterable[str]) -> list[str]:
 
 
 async def _held(
-    remote: protocol.RemoteStorage, hashes: list[str], published: cache.Published, jobs: int
-) -> list[str] | RowMiss:
+    remote: protocol.RemoteStorage,
+    hashes: list[str],
+    published: cache.Published,
+    jobs: int,
+    *,
+    readable: bool = False,
+) -> tuple[list[str], dict[str, str]] | RowMiss:
     """Each of ``hashes`` the cache lacks once the run's downloads before this read ran
     (``published``, ``cache.Published.holds``; the run's own is empty, and gives the cache's own
-    answer), once the remote itself says it holds every one (``batch.absent``, ``jobs`` requests
-    at once); else the miss."""
+    answer), once the remote itself says it holds every one (``batch.unavailable``, ``jobs``
+    requests at once); and of those, by hash, each whose bytes a download cannot read now, with
+    why, which only ``readable`` asks the remote for (``bulk_readable``), none otherwise. Else
+    the miss: the request's, or ``object_missing`` for the objects the remote lacks, which comes
+    before any download's, as the run's read confirms a batch's objects before it downloads
+    one."""
     lacking = [content_hash for content_hash in hashes if not published.holds(content_hash)]
-    absent = await batch.absent(remote, lacking, jobs)
-    if isinstance(absent, exceptions.RemoteError):
-        return request_miss(absent)
-    if absent:
-        noun = "object" if len(absent) == 1 else "objects"
+    found = await batch.unavailable(remote, lacking, jobs, readable=readable)
+    if isinstance(found, exceptions.RemoteError):
+        return request_miss(found)
+    if found.absent:
+        noun = "object" if len(found.absent) == 1 else "objects"
         return RowMiss(
-            "object_missing", f"the remote lacks the {noun} {_named(absent)} that the row names"
+            "object_missing",
+            f"the remote lacks the {noun} {_named(found.absent)} that the row names",
         )
-    return lacking
+    return lacking, found.unreadable
 
 
 async def _download(
@@ -233,7 +254,7 @@ async def _download(
 ) -> RowMiss | None:
     """Download a row's objects into the object root ``files_dir`` in a verified batch, ``jobs``
     at once, recording each one that came in ``downloaded``; report a connection failure before
-    other transfer failures (``_transfer_miss``)."""
+    other transfer failures (``transfer_miss``)."""
     if not hashes:
         return None
     items = [
@@ -244,17 +265,18 @@ async def _download(
     except exceptions.RemoteError as e:
         return request_miss(e)
     downloaded.extend(result["hash"] for result in results if result["success"])
-    return _transfer_miss(results)
+    return transfer_miss(results)
 
 
-def _transfer_miss(results: list[types.TransferResult]) -> RowMiss | None:
+def transfer_miss(results: list[types.TransferResult]) -> RowMiss | None:
     """The miss of a batch whose transfers gave ``results``: the first connection failure, else
-    the first failure, in their order (``unreachable`` or ``error``); None when none failed."""
+    the first failure, in their order (``unreachable`` or ``error``, by ``unreachable``); None
+    when none failed."""
     first = None
     for result in results:
         if result["success"]:
             continue
-        if "connection_failed" in result:
+        if unreachable(result):
             first = result
             break
         if first is None:
@@ -262,9 +284,7 @@ def _transfer_miss(results: list[types.TransferResult]) -> RowMiss | None:
     if first is None:
         return None
     error = first["error"] if "error" in first else "the download failed"
-    return not_downloaded(
-        "unreachable" if "connection_failed" in first else "error", first["hash"], error
-    )
+    return not_downloaded("unreachable" if unreachable(first) else "error", first["hash"], error)
 
 
 def not_downloaded(kind: MissKind, content_hash: str, error: str) -> RowMiss:
@@ -272,19 +292,27 @@ def not_downloaded(kind: MissKind, content_hash: str, error: str) -> RowMiss:
     return RowMiss(kind, safe_detail(f"object {content_hash} could not be downloaded: {error}"))
 
 
-def _staged(hashes: list[str], files_dir: pathlib.Path) -> tuple[list[str], RowMiss | None]:
-    """Each of ``hashes`` that ``_download`` into the object root ``files_dir`` stages there, and
-    the miss it meets staging the others before their bytes arrive, as reads tell
-    (``cache.staging_problem``), or None: the first such object's, in their order, as
-    ``_download`` names the first that failed."""
+def _staged(
+    hashes: list[str], files_dir: pathlib.Path, unreadable: Mapping[str, str]
+) -> tuple[list[str], RowMiss | None]:
+    """Each of ``hashes`` that ``_download`` into the object root ``files_dir`` lands there, and
+    the miss it meets on the others, or None: the first such object's, in their order, as
+    ``_download`` names the first that failed. An object meets what staging it there meets
+    before its bytes arrive, as reads tell (``cache.staging_problem``); else, for one of
+    ``unreadable`` (by hash, why the remote serves no download of it now), the refusal of its
+    download, the ``error`` miss the run's refused download gives, its reason in place of the
+    download's error."""
     staged = list[str]()
     miss = None
     for content_hash in hashes:
         problem = cache.staging_problem(cache.get_cache_path(files_dir, content_hash))
-        if problem is None:
+        if problem is None and content_hash not in unreadable:
             staged.append(content_hash)
         elif miss is None:
-            miss = not_downloaded("error", content_hash, exceptions.describe_error(problem))
+            why = (
+                unreadable[content_hash] if problem is None else exceptions.describe_error(problem)
+            )
+            miss = not_downloaded("error", content_hash, why)
     return staged, miss
 
 
@@ -491,9 +519,10 @@ async def _listed_row(
     if isinstance(read, RowMiss):
         return read
     entry, named, records = read
-    lacking = await _held(remote, sorted({record["hash"] for record in records}), published, jobs)
-    if isinstance(lacking, RowMiss):
-        return lacking
+    held = await _held(remote, sorted({record["hash"] for record in records}), published, jobs)
+    if isinstance(held, RowMiss):
+        return held
+    lacking, _ = held
     return _Listed(entry, named, records, lacking)
 
 
@@ -506,7 +535,8 @@ async def _checked_files(  # noqa: PLR0913 - the row so far, the stores, and its
     *,
     held: Mapping[str, ListingRead],
     listings: dict[str, listing.DirListing] | None,
-) -> tuple[RowHit, list[str]] | RowMiss:
+    readable: bool = False,
+) -> tuple[RowHit, list[str], dict[str, str]] | RowMiss:
     """``listed``, the row at ``run_key`` (its 64-hex run key) read up to its listings, checked
     for a restore into the cache with every object it names, the cache as the run's downloads
     before this read leave it (``published``).
@@ -515,9 +545,10 @@ async def _checked_files(  # noqa: PLR0913 - the row so far, the stores, and its
     known only from it: as ``held`` (listings read into memory, by hash) gives it where it holds
     it, each one put in ``listings`` by its hash when that is given; else from that cache
     (``_members``). Then the remote must hold every other object the row names that the cache
-    lacks (``_held``, ``jobs`` requests at once). Returns the hit and the non-listing objects the
-    cache lacked that the remote confirmed, or the miss that names why the row restores
-    nothing."""
+    lacks (``_held``, ``jobs`` requests at once; with ``readable``, it also says which of them a
+    download cannot read now). Returns the hit, the non-listing objects the cache lacked that the
+    remote confirmed, and of those, by hash, each a download cannot read now, with why; or the
+    miss that names why the row restores nothing."""
     named = listed.named
     for record in listed.records:
         read = held.get(record["hash"])
@@ -532,10 +563,13 @@ async def _checked_files(  # noqa: PLR0913 - the row so far, the stores, and its
             listings[record["hash"]] = members
         named.update(member["hash"] for member in members["files"])
     listing_hashes = {record["hash"] for record in listed.records}
-    lacking = await _held(remote, sorted(named.difference(listing_hashes)), published, jobs)
-    if isinstance(lacking, RowMiss):
-        return lacking
-    return RowHit(run_key, listed.entry, sorted(named)), lacking
+    confirmed = await _held(
+        remote, sorted(named.difference(listing_hashes)), published, jobs, readable=readable
+    )
+    if isinstance(confirmed, RowMiss):
+        return confirmed
+    lacking, unreadable = confirmed
+    return RowHit(run_key, listed.entry, sorted(named)), lacking, unreadable
 
 
 def _by_hash(
@@ -560,7 +594,7 @@ async def _read_row_listings(
     """Read into memory (``read_listings``) each listing of ``listed`` that the run's read
     downloads into the cache at ``cache_dir`` (the object root, ``_download``): each one read
     that such a download leaves in the cache, by hash; each one such a download lands, in its
-    order; and the miss that download meets (``_transfer_miss``, ``request_miss``), or None.
+    order; and the miss that download meets (``transfer_miss``, ``request_miss``), or None.
 
     With ``foresee``, a prediction of that download, a listing whose staging in the cache meets a
     problem (``cache.staging_problem``) is not read, and fails as the download of it fails; and
@@ -583,7 +617,7 @@ async def _read_row_listings(
     except exceptions.RemoteError as e:
         return {}, [], request_miss(e)
     by_hash = {result["hash"]: result for result in results}
-    miss = _transfer_miss(
+    miss = transfer_miss(
         [
             types.TransferResult(
                 hash=content_hash,
@@ -682,7 +716,7 @@ async def _fetch_row(
     )
     if isinstance(checked, RowMiss):
         return checked, downloaded
-    hit, to_download = checked
+    hit, to_download, _ = checked
     miss = await _download(remote, to_download, cache_dir, downloaded, jobs)
     return (hit if miss is None else miss), downloaded
 
@@ -714,11 +748,16 @@ async def lookup_row(
     fetched. ``listings`` gets, by hash, each listing so read that the run's read leaves in the
     cache and whose bytes decode, also where the row misses after they came. With ``foresee``, a
     prediction of the run's read, each download that read makes into the cache is foreseen, the
-    listings' and then the other objects', and what staging an object there meets is the miss,
-    as ``fetch_row`` names it (``_staged``). ``downloaded`` gets each object the run's read
+    listings' and then the other objects', and the miss is what staging an object there meets,
+    or the refusal of the download of an object the remote serves no download of now, as
+    ``fetch_row`` names it (``_staged``): the confirm of the other objects asks the remote which
+    of them a download cannot read (``batch.bulk_readable``; on S3, an object archived in GLACIER
+    or DEEP_ARCHIVE with no completed restore). A listing needs no such question: its bytes are
+    read, so its download's refusal is the run's. ``downloaded`` gets each object the run's read
     downloads into the cache, in ``fetch_row``'s order, a miss's too: each listing read, then,
     where the row is a hit, each other object it lacks, with ``foresee`` each one whose staging
-    meets no problem. Returns the hit, or the miss, as ``fetch_row`` does."""
+    meets no problem and whose download the remote serves. Returns the hit, or the miss, as
+    ``fetch_row`` does."""
     listed = await _listed_row(remote, stage_name, run_key, stage_outs, published, jobs)
     if isinstance(listed, RowMiss):
         return listed
@@ -729,15 +768,15 @@ async def lookup_row(
         miss
         if miss is not None
         else await _checked_files(
-            remote, run_key, listed, published, jobs, held=held, listings=listings
+            remote, run_key, listed, published, jobs, held=held, listings=listings, readable=foresee
         )
     )
     if listings is not None:
         _decoded_rest(held, listings)
     if isinstance(checked, RowMiss):
         return checked
-    hit, to_download = checked
-    staged, miss = _staged(to_download, cache_dir) if foresee else (to_download, None)
+    hit, to_download, unreadable = checked
+    staged, miss = _staged(to_download, cache_dir, unreadable) if foresee else (to_download, None)
     if downloaded is not None:
         downloaded.extend(staged)
     return hit if miss is None else miss

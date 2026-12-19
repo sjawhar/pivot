@@ -277,7 +277,10 @@ def test_a_downloaded_object_does_not_supply_a_missing_no_commit_claim(
     claims = ownership.stage_claims(tmp_path, {}, record, cache_dir=objects, published=published)
 
     target = ownership.ForcedRestore(
-        replacement=ownership.stage_output(output, "p/b"), restored=None, claims=lambda: claims
+        replacement=ownership.stage_output(output, "p/b"),
+        restored=None,
+        claims=lambda: claims,
+        published=published,
     )
     assert claims["no_commit"] == {}
     refusal = ownership.forced_restore_refusal(tmp_path, [target])
@@ -479,20 +482,24 @@ def test_a_linked_pvt_member_of_an_output_is_the_stages_as_the_run_reads_it(
 def _helper_swap_target(
     root: pathlib.Path, objects: pathlib.Path, output: pathlib.Path, view: cache.Published
 ) -> ownership.ForcedRestore:
-    """The restore of p/b's ``output`` whose stage's claims, which record nothing, read the cache
-    at ``objects`` in ``view``."""
+    """The restore of p/b's ``output``, which reads its ``.pvt`` files in ``view``, with stage
+    claims that record nothing in the cache at ``objects``."""
     claims = ownership.stage_claims(root, {}, None, cache_dir=objects, published=view)
     return ownership.ForcedRestore(
-        replacement=ownership.stage_output(output, "p/b"), restored=None, claims=lambda: claims
+        replacement=ownership.stage_output(output, "p/b"),
+        restored=None,
+        claims=lambda: claims,
+        published=view,
     )
 
 
 @pytest.mark.usefixtures("set_project_root")
-def test_a_swap_reads_a_linked_sidecar_in_its_stages_view(tmp_path: pathlib.Path) -> None:
+def test_a_swap_reads_a_linked_sidecar_in_its_targets_view(tmp_path: pathlib.Path) -> None:
     """The check a restore's swap makes (``ownership.swap_refusal``) reads an output's sidecar
-    that is a symlink to an object only an earlier row's read downloads in the view its stage's
-    claims give: a prediction's claims read the object's bytes from the remote, and a .pvt naming
-    another path blocks nothing, as in the run once the download put the object in the cache."""
+    that is a symlink to an object only an earlier row's read downloads in the view its target
+    gives (``ForcedRestore.published``): a prediction's reads the object's bytes from the remote,
+    and a .pvt naming another path blocks nothing, as in the run once the download put the object
+    in the cache."""
     objects = tmp_path / ".pivot" / "cache" / "files"
     output = tmp_path / "b"
     output.mkdir()
@@ -535,6 +542,44 @@ def _helper_swap_check(
     return ownership.swap_refusal(root, target, entry)
 
 
+def _helper_unreadable_claims(root: pathlib.Path) -> Callable[[], ownership.StageClaims]:
+    """Stage p/s's claims reader as `pivot checkout` and a revision restore give it
+    (``ownership.read_stage_claims``), whose ``nocommit:`` record lists a ``.pvt`` under its
+    output data/other that this user cannot read, so reading the claims raises."""
+    state_dir = root / ".pivot"
+    state_dir.mkdir(exist_ok=True)
+    member = root / "data" / "other" / "x.pvt"
+    member.parent.mkdir(parents=True)
+    member.write_text("path: x\n")
+    with state.StateDB(state_dir) as state_db:
+        state_db.add_no_commit_pvt_members("p/s", {"data/other/x.pvt": "0123456789abcdef"})
+    member.chmod(0)
+    return functools.cache(
+        functools.partial(
+            ownership.read_stage_claims,
+            root,
+            "p/s",
+            state_dir,
+            {},
+            cache_dir=state_dir / "cache" / "files",
+        )
+    )
+
+
+def _helper_run_side_target(root: pathlib.Path, output: pathlib.Path) -> ownership.ForcedRestore:
+    """The restore of p/s's ``output`` as `pivot checkout` and a revision restore build it: the
+    stage's claims reader (``_helper_unreadable_claims``), and the cache as it stands."""
+    claims = _helper_unreadable_claims(root)
+    with pytest.raises(PermissionError):
+        claims()
+    return ownership.ForcedRestore(
+        replacement=ownership.stage_output(output, "p/s"),
+        restored=None,
+        claims=claims,
+        published=cache.Published(root / ".pivot" / "cache" / "files"),
+    )
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file whatever its mode")
 @pytest.mark.parametrize(
     "check",
@@ -547,35 +592,40 @@ def _helper_swap_check(
 def test_a_restore_where_no_pvt_stands_reads_no_claims(
     tmp_path: pathlib.Path, check: _Check
 ) -> None:
-    """Stage p/s's ``nocommit:`` record lists a ``.pvt`` under its output b that this user cannot
-    read, so reading p/s's claims raises (``ownership.read_stage_claims``, the reader `pivot
-    checkout` and a revision restore give). A restore of its output a, where no ``*.pvt`` stands,
-    never reads those claims (``ForcedRestore.claims``), so its checks pass, as on main."""
-    state_dir = tmp_path / ".pivot"
-    state_dir.mkdir(exist_ok=True)
-    member = tmp_path / "b" / "x.pvt"
-    member.parent.mkdir()
-    member.write_text("path: x\n")
-    with state.StateDB(state_dir) as state_db:
-        state_db.add_no_commit_pvt_members("p/s", {"b/x.pvt": "0123456789abcdef"})
-    member.chmod(0)
-    output = tmp_path / "a"
-    output.mkdir()
+    """Reading stage p/s's claims raises (``_helper_unreadable_claims``). A restore of its output
+    data/out, where no ``*.pvt`` stands, never reads those claims (``ForcedRestore.claims``), so
+    its checks pass, as on main."""
+    output = tmp_path / "data" / "out"
+    output.mkdir(parents=True)
     (output / "value.txt").write_text("v\n")
-    claims = functools.cache(
-        functools.partial(
-            ownership.read_stage_claims,
-            tmp_path,
-            "p/s",
-            state_dir,
-            {},
-            cache_dir=state_dir / "cache" / "files",
-        )
-    )
-    target = ownership.ForcedRestore(
-        replacement=ownership.stage_output(output, "p/s"), restored=None, claims=claims
-    )
-    with pytest.raises(PermissionError):
-        claims()
+    target = _helper_run_side_target(tmp_path, output)
 
     assert check(tmp_path, target, output) is None
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file whatever its mode")
+@pytest.mark.parametrize(
+    "check",
+    [
+        pytest.param(_helper_initial_check, id="initial"),
+        pytest.param(_helper_swap_check, id="swap"),
+    ],
+)
+@pytest.mark.usefixtures("set_project_root")
+def test_a_dangling_sidecar_beside_a_restored_output_is_refused_without_reading_claims(
+    tmp_path: pathlib.Path, check: _Check
+) -> None:
+    """Reading stage p/s's claims raises (``_helper_unreadable_claims``), and data/out.pvt beside
+    its output data/out is a user's symlink whose target is gone. A restore of data/out reads
+    that sidecar in its target's view of the cache (``ForcedRestore.published``), never through
+    the claims, so each check refuses the restore naming data/out.pvt, as on main."""
+    output = tmp_path / "data" / "out"
+    output.mkdir(parents=True)
+    (output / "value.txt").write_text("v\n")
+    output.with_name("out.pvt").symlink_to(tmp_path / "data" / "gone.csv")
+    target = _helper_run_side_target(tmp_path, output)
+
+    refusal = check(tmp_path, target, output)
+
+    assert refusal is not None
+    assert "'data/out.pvt'" in str(refusal), refusal

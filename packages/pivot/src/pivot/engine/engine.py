@@ -31,6 +31,7 @@ from pivot import (
     expansion,
     fingerprint,
     ignore,
+    orphans,
     parameters,
     project,
     registry,
@@ -130,6 +131,19 @@ class _RunState(Enum):
     IDLE = "idle"
     RUNNING = "running"
     CANCELLING = "cancelling"
+
+
+class PredictedRun(NamedTuple):
+    """The run the RPC ``explain`` predicts (``Engine.predicted_run``)."""
+
+    targets: list[str] | None
+    """The stages it takes, resolved: None for every stage, none where a reload left a targeted
+    session with no target."""
+    request: RunRequested
+    """Its run options."""
+    leave_out: bool
+    """It leaves out each stage a missing input breaks, across every pipeline that keeps going
+    (``engine.graph.skips_missing_dependencies``)."""
 
 
 class _PendingStage(NamedTuple):
@@ -586,7 +600,7 @@ def _hold_locks(
     stop: threading.Event | None,
 ) -> artifact_lock.LockHandle:
     """The artifact locks of ``requests`` in ``lock_dir``, taken for a removal of instances no
-    plan holds (``expansion.Hold``); once ``stop``, the run's, is set, the wait for them ends
+    plan holds (``orphans.Hold``); once ``stop``, the run's, is set, the wait for them ends
     with ``exceptions.RunStopped``."""
     return artifact_lock.LocalFlockLockService(lock_dir).acquire_many(requests, stop=stop)
 
@@ -595,7 +609,7 @@ def _apply_removal(
     store: store_mod.WorkspaceStore,
     instance: str,
     state_dir: pathlib.Path,
-    removal: expansion.OrphanRemoval,
+    removal: orphans.OrphanRemoval,
 ) -> None:
     """Delete what ``removal`` of ``instance``, whose stage keeps its state in ``state_dir``,
     names: its outputs (``WorkspaceStore.remove_outputs``, which checks each again just before
@@ -623,12 +637,12 @@ def _remove_orphan(
     stop: threading.Event | None = None,
 ) -> bool:
     """Remove ``instance``, an instance of ``info``'s stage that no plan holds, by the decision
-    each prediction takes too (``expansion.orphan_removal``: ``why`` says which kind, for the
+    each prediction takes too (``orphans.orphan_removal``: ``why`` says which kind, for the
     warning), holding WRITE on its outputs (``_hold_locks``) while it decides and deletes
     (``_apply_removal``); return whether it went. Once ``stop``, the run's, is set, the wait for
     WRITE ends with ``exceptions.RunStopped``, which passes, and the instance stays."""
     state_dir = registry.get_stage_state_dir(info, default_state_dir)
-    removal = expansion.orphan_removal(
+    removal = orphans.orphan_removal(
         info,
         instance,
         why,
@@ -650,10 +664,10 @@ def _remove_orphans(
     stop: threading.Event | None = None,
 ) -> list[str]:
     """Remove each instance of ``template`` the expansion over ``keys``, the listing this run
-    expanded it from, removes (``expansion.orphans_to_remove``, ``_remove_orphan``), holding READ
-    on its producer's directory from the read of the producer's listing as it stands now
-    (``expansion.current_keys``) until every removal ends; return those removed, sorted. Once
-    ``stop``, the run's, is set, a wait for that lock or for one removal's ends the removals
+    expanded it from, removes (``orphans.orphans_to_remove``, ``_remove_orphan``), holding READ
+    on its producer's directory (``_hold_locks``) from the read of the producer's listing as it
+    stands now (``orphans.current_keys``) until every removal ends; return those removed, sorted.
+    Once ``stop``, the run's, is set, a wait for that lock or for one removal's ends the removals
     (``exceptions.RunStopped``): those made before it are returned, and the rest stay for a later
     run.
     """
@@ -662,35 +676,31 @@ def _remove_orphans(
     files_dir = map_run.cache_dir / "files"
     source = template["source"]
     producer = map_run.all_stages[source.producer]
-    output = next(out for out in producer["outs"] if out.identity == source)
     removed = list[str]()
     try:
-        with expansion.orphans_to_remove(
+        with orphans.orphans_to_remove(
             template,
+            producer,
             expansion.listed_instances(name, keys),
             functools.partial(
-                expansion.current_keys,
+                orphans.current_keys,
                 source,
                 producer,
                 default_state_dir=default_state_dir,
                 cache_dir=files_dir,
             ),
+            hold=functools.partial(_hold_locks, stop=stop),
             no_commit=map_run.no_commit,
+            project_root=map_run.project_root,
             default_state_dir=default_state_dir,
             cache_dir=files_dir,
-            hold=functools.partial(
-                _hold_locks,
-                registry.get_stage_state_dir(producer, default_state_dir) / "locks",
-                artifact_lock.expand_lock_requests({"source": output}, [], map_run.project_root),
-                stop=stop,
-            ),
-        ) as orphans:
-            for instance in orphans:
+        ) as orphaned:
+            for instance in orphaned:
                 try:
                     gone = _remove_orphan(
                         template["info"],
                         instance,
-                        expansion.KEY_LEFT_THE_PLAN,
+                        orphans.KEY_LEFT_THE_PLAN,
                         store=map_run.store,
                         project_root=map_run.project_root,
                         files_dir=files_dir,
@@ -728,7 +738,7 @@ def _remove_old_instances(
             gone = _remove_orphan(
                 stages[stage],
                 instance,
-                expansion.no_longer_mapped(stage),
+                orphans.no_longer_mapped(stage),
                 store=store,
                 project_root=project_root,
                 files_dir=files_dir,
@@ -874,6 +884,9 @@ class Engine:
     # The request of the run in progress, with no id and no reply stream: a restart that cancels
     # the run replays its stages too, and a missing input holds it back
     _running_request: RunRequested | None
+    # The request of the running or latest run, which the RPC ``explain`` of a one-shot engine
+    # predicts (``predicted_run``)
+    _latest_request: RunRequested | None
     # The request of a run a restart cancelled, merged into the restart only when it replays;
     # an explicit cancel clears it, so that run's own stages stay cancelled
     _cancelled_request: _WaitingRequest | None
@@ -1028,6 +1041,7 @@ class Engine:
         self._run_task_group = None
         self._restart_pending = list[_WaitingRequest]()
         self._running_request = None
+        self._latest_request = None
         self._cancelled_request = None
         self._runs_held = False
         self._reload_pending = None
@@ -1826,6 +1840,7 @@ class Engine:
         running["run_id"] = None
         self._run_state = _RunState.RUNNING
         self._running_request = running
+        self._latest_request = running
 
         # Clear cancel event before starting new execution
         self._cancel_event = anyio.Event()  # Reset by creating new event
@@ -2050,10 +2065,40 @@ class Engine:
 
     def session_targets(self) -> list[str] | None:
         """The stages the session's runs take, None for every stage: a targeted session's
-        targets the loaded pipeline still holds (``_current_targets``)."""
+        targets and the stages of each ``pipeline.py`` it names, as its reload's rerun takes
+        them, that the loaded pipeline still holds (``_current_targets``)."""
         if self._session_targets is None:
             return None
-        return self._current_targets(self._session_targets)
+        return self._current_targets(
+            list(dict.fromkeys([*self._session_targets, *sorted(self._pipeline_file_stages)]))
+        )
+
+    def predicted_run(self) -> PredictedRun:
+        """The run the RPC ``explain`` predicts (``engine.stage_queries``): in a one-shot engine
+        (``run(exit_on_completion=True)``, as ``pivot repro --tui`` runs one), the run it runs or
+        ran, as it took it (``_latest_request``: that command's targets and options); else, and
+        before such an engine takes its run, the session's rerun of its targets
+        (``session_targets``, as a reload starts it) with the session's run options and error
+        mode. A run across every pipeline that keeps going leaves out each stage a missing input
+        breaks, as the one-shot run does (``engine.graph.is_leave_out_mode``) and a reload's
+        rerun does before it plans."""
+        latest = self._latest_request
+        if self._exit_on_completion and latest is not None:
+            targets = latest["stages"] or None
+            request = latest
+        else:
+            targets = self.session_targets()
+            request = self.session_request(targets, force=False, reason="explain")
+            request["on_error"] = self._session_on_error
+        on_error = request["on_error"]
+        assert on_error is not None, "_handle_waiting_request gives each request a mode"
+        return PredictedRun(
+            targets,
+            request,
+            engine_graph.skips_missing_dependencies(
+                all_pipelines=self._all_pipelines, on_error=on_error
+            ),
+        )
 
     def _current_targets(self, names: list[str]) -> list[str]:
         """The names of ``names`` the loaded pipeline still holds, in their order.

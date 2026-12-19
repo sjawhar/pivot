@@ -1647,6 +1647,70 @@ def test_a_foreseen_lookup_ends_as_the_fetch_under_each_cache_fault(
     ), fetched
 
 
+async def _helper_archive(remote: storage.S3Remote, content_hash: str) -> None:
+    """Store the cache object ``content_hash`` on ``remote`` again in GLACIER, its bytes kept, as
+    an S3 lifecycle rule archives an object; no restore of it is asked for."""
+    key = keys.hash_to_key(remote.prefix, content_hash)
+    async with aioboto3.Session().client("s3", region_name="us-east-1") as client:
+        response = await client.get_object(Bucket=remote.bucket, Key=key)
+        body = await response["Body"].read()
+        await client.put_object(Bucket=remote.bucket, Key=key, Body=body, StorageClass="GLACIER")
+
+
+def test_a_row_whose_object_is_archived_misses_alike_in_a_prediction_and_the_run(
+    request: pytest.FixtureRequest,
+    clone_a: _Clone,
+    clone_b: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+) -> None:
+    """The row's one object is archived in GLACIER with no restore: S3 (moto) answers its HEAD
+    and refuses its GET (403 ``InvalidObjectState``). The run's read (``fetch_row``) confirms it
+    by HEAD, and its download is refused: an ``error`` miss naming the object, nothing
+    downloaded. A prediction's read (``lookup_row`` with ``foresee``), which downloads nothing,
+    meets the same kind of miss for the same object, from the storage class the HEAD reports,
+    and names no download. A read that does not foresee the downloads finds a hit, as a pull's
+    own download then meets the refusal."""
+    remote = open_test_remote(request, "s3")
+    assert isinstance(remote, storage.S3Remote)
+    ran = _ran(clone_a, output_queue)
+    assert _push_row(remote, clone_a, ran).outcome == "created"
+    (archived,) = ran.objects
+    asyncio.run(_helper_archive(remote, archived))
+    outs = _info(clone_b)["outs"]
+    foreseen_downloads = list[str]()
+
+    looked_up = asyncio.run(
+        run_cache.lookup_row(
+            remote, _STAGE, ran.key, outs, clone_b.files, published=cache.Published(clone_b.files)
+        )
+    )
+    foreseen = asyncio.run(
+        run_cache.lookup_row(
+            remote,
+            _STAGE,
+            ran.key,
+            outs,
+            clone_b.files,
+            published=cache.Published(clone_b.files),
+            foresee=True,
+            downloaded=foreseen_downloads,
+        )
+    )
+    fetched, downloaded = asyncio.run(
+        run_cache.fetch_row(remote, _STAGE, ran.key, outs, clone_b.files)
+    )
+
+    assert isinstance(looked_up, run_cache.RowHit), looked_up
+    assert isinstance(foreseen, run_cache.RowMiss), foreseen
+    assert isinstance(fetched, run_cache.RowMiss), fetched
+    named = f"object {archived} could not be downloaded: "
+    assert [(miss.kind, miss.detail.startswith(named)) for miss in (foreseen, fetched)] == [
+        ("error", True),
+        ("error", True),
+    ], (foreseen, fetched)
+    assert foreseen_downloads == downloaded == []
+
+
 def test_a_remote_row_brings_the_objects_its_run_read(
     remote: _Remote,
     clone_a: _Clone,
@@ -4545,11 +4609,11 @@ def _helper_one_file_more(row: dict[str, Any]) -> bytes:
 
 
 def _helper_objects_asked(calls: list[_Call]) -> set[str]:
-    """Each object whose existence (``bulk_exists``, ``exists``) or bytes (``_downloaded``) a
-    call asked the remote for."""
+    """Each object whose existence (``bulk_exists``, ``bulk_readable``, ``exists``) or bytes
+    (``_downloaded``) a call asked the remote for."""
     asked = set(_downloaded(calls))
     for call in calls:
-        if call.method == "bulk_exists":
+        if call.method in ("bulk_exists", "bulk_readable"):
             asked.update(call.arguments["hashes"])
         elif call.method == "exists":
             asked.add(call.arguments["cache_hash"])

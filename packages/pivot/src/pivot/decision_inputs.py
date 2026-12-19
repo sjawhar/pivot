@@ -407,7 +407,7 @@ class Observer:
         file_hash_entries: list[FileHashEntry] | None = None,
         unreadable_listings: Mapping[ArtifactIdentity, str] | None = None,
         restored: explain.RestoredTracked | None = None,
-        removed: Collection[pathlib.Path] = (),
+        removed: explain.RemovedPaths | None = None,
         remote: RemoteRead | None = None,
         claims: ownership.StageClaims | None = None,
         hashed_dirs: dict[str, listing.HashedDirectory] | None = None,
@@ -428,8 +428,8 @@ class Observer:
         self.unreadable_listings: Mapping[ArtifactIdentity, str] | None = unreadable_listings
         self.restored: explain.RestoredTracked | None = restored
         # The paths the run's removals of instances no plan holds delete before the stage
-        # settles, which a prediction reads its dependencies through; the run's is empty
-        self.removed: Collection[pathlib.Path] = removed
+        # settles, which a prediction reads its dependencies through; the run's is None
+        self.removed: explain.RemovedPaths | None = removed
         self.remote: RemoteRead | None = remote
         self.claims: ownership.StageClaims | None = claims
         # Receives each directory dependency hashed from the disk, by hash, with its listing
@@ -865,7 +865,7 @@ class Step:
         unreadable_listings: Mapping[ArtifactIdentity, str] | None = None,
         tracked: TrackedFiles = UNTRACKED,
         remote: RemoteRead | None = None,
-        removed: Collection[pathlib.Path] = (),
+        removed: explain.RemovedPaths | None = None,
         published: cache.Published,
     ) -> Decided:
         """Open the stage's state database (``open_db``, after the settle's artifact locks, as the
@@ -873,7 +873,7 @@ class Step:
         workspace through that database, tracked files as ``tracked`` counts them and the cache
         as ``published`` says the run's downloads leave it (the run's is empty), the paths of
         ``removed`` as the run's removals of instances no plan holds leave them (a prediction's;
-        the run's is empty), and decide the stage on them (``skip.decide``), dependencies taking
+        the run's is None), and decide the stage on them (``skip.decide``), dependencies taking
         ``known``'s hashes before the disk's. A stage that waits on producers decides with no
         lock where its lock cannot be read: a run reads that lock when it settles the stage, once
         those producers are current; ``recovering`` names those of them that come up to date

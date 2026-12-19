@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     import click.testing
     from pytest_mock import MockerFixture
 
+    from pivot.executor.tracked_restore import RestorableTracked
     from pivot.registry import PipelineLike as Pipeline
     from pivot.types import PipelineStatusInfo, StageExplanation
 
@@ -875,7 +876,7 @@ def _helper_entries(root: pathlib.Path) -> dict[str, str]:
 
 
 def _helper_decisions(
-    pipeline: Pipeline, restorable: dict[str, track.PvtData] | None = None
+    pipeline: Pipeline, restorable: RestorableTracked | None = None
 ) -> dict[str, tuple[str | None, str | None]]:
     """Each stage's outcome and run key, explained with the missing tracked files of
     ``restorable`` counted as restored (``status.walk_run_cache``)."""
@@ -984,7 +985,7 @@ def test_dry_run_keep_going_explains_each_read_of_a_restorable_path_as_after_the
     on_disk = _helper_decisions(mock_discovery)
     before = _helper_entries(mock_discovery.root)
 
-    predicted = _helper_decisions(mock_discovery, found.restorable)
+    predicted = _helper_decisions(mock_discovery, found.restorable_tracked)
 
     assert _helper_entries(mock_discovery.root) == before
     assert [path for path in found.restorable if os.path.lexists(path)] == []

@@ -15,9 +15,10 @@ import pytest
 import yaml
 
 from conftest import isolated_pivot_dir
-from pivot import cli, discovery, types
+from pivot import cli, config, discovery, types
 from pivot.cli import _checkout_restore
 from pivot.cli import checkout as checkout_mod
+from pivot.cli import helpers as cli_helpers
 from pivot.storage import cache, lock, store, track
 from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support
 
@@ -599,6 +600,103 @@ def test_checkout_expands_a_mapped_stage_over_a_directory_a_tracked_restore_lets
     assert shown.exit_code == 0, shown.output
     shown_outcomes = {row["name"]: row["outcome"] for row in json.loads(shown.stdout)["stages"]}
     assert {stage: shown_outcomes.get(stage) for stage in ran_outcomes} == ran_outcomes
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes into any directory")
+def test_forced_checkout_expands_over_a_directory_a_tracked_replacement_makes_writable(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """data/p is this user's, with its owner write bit clear. The tracked data/p/raw.csv is
+    present with other bytes than its record's; p/plan's directory output data/p/plan is gone,
+    its lock matching, and so are the outputs of p/cut's instances. `pivot checkout --force`
+    replaces raw.csv before any stage output: a file restore that replaces an entry, so it makes
+    data/p writable, and p/plan's restore can then make its directory there. Its expansion
+    foresees that replacement too (``cli_helpers.restorable_tracked_files``' ``force``), takes
+    its bit, finds p/plan current, expands p/cut and restores each instance's output, as the run
+    after it would: that run then has nothing to do, and `pivot status --json` gives each stage
+    the run's outcome."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "pipeline.py").write_text(_MAPPED_PLAN_PIPELINE)
+        folder = root / "data" / "p"
+        folder.mkdir(parents=True)
+        tracked = folder / "raw.csv"
+        tracked.write_text("x,y\n1,2\n")
+        result = runner.invoke(cli.cli, ["track", "data/p/raw.csv"])
+        assert result.exit_code == 0, result.output
+        result = runner.invoke(cli.cli, ["repro"])
+        assert result.exit_code == 0, result.output
+        instances = [folder / f"cut@{key}.txt" for key in ("a", "b")]
+        assert [instance.read_text() for instance in instances] == ["a!", "b!"]
+        # A new file: the tracked one may be a hard link to its read-only cache object
+        tracked.unlink()
+        tracked.write_text("x,y\n3,4\n")
+        shutil.rmtree(folder / "plan")
+        for instance in instances:
+            instance.unlink()
+        folder.chmod(0o555)
+
+        checked_out = runner.invoke(cli.cli, ["checkout", "--force"])
+        restored = [tracked.read_text(), *(instance.is_file() for instance in instances)]
+        shown = runner.invoke(cli.cli, ["status", "--json"])
+        ran = runner.invoke(cli.cli, ["repro", "--jsonl"])
+
+    assert checked_out.exit_code == 0, checked_out.output
+    assert restored == ["x,y\n1,2\n", True, True], checked_out.output
+    assert ran.exit_code == 0, ran.output
+    ran_outcomes = {
+        stage: event["outcome"] for stage, event in helpers.completed_stages(ran.stdout).items()
+    }
+    assert ran_outcomes == dict.fromkeys(("p/plan", "p/cut@a", "p/cut@b"), "skip"), ran.stdout
+    assert shown.exit_code == 0, shown.output
+    shown_outcomes = {row["name"]: row["outcome"] for row in json.loads(shown.stdout)["stages"]}
+    assert {stage: shown_outcomes.get(stage) for stage in ran_outcomes} == ran_outcomes
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes into any directory")
+def test_checkout_foresees_a_tracked_restore_through_the_bit_one_started_before_it_sets(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """data/p is this user's, with its owner write bit clear. Two tracked paths are missing
+    there, in the order an untargeted checkout starts their restores: data/p/raw.csv, a dangling
+    symlink in its place, whose restore replaces that entry and so makes data/p writable; then
+    the directory data/p/images, whose whole tree the cache holds, which a SYMLINK-first restore
+    links as it is by a symlink it makes in data/p, a write only that bit allows. The checkout's
+    foresight (``cli_helpers.restorable_tracked_files``) foresees the second restore after the
+    first, through one ``cache.ForeseenRestores``: images is linked as the cache's tree, as the
+    checkout's expansion then counts it, and data/p is the directory the restores make
+    writable."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        folder = root / "data" / "p"
+        images = folder / "images"
+        images.mkdir(parents=True)
+        (images / "a.png").write_bytes(b"png bytes")
+        raw = folder / "raw.csv"
+        raw.write_text("x,y\n1,2\n")
+        for name in ("data/p/raw.csv", "data/p/images"):
+            result = runner.invoke(cli.cli, ["track", name])
+            assert result.exit_code == 0, result.output
+        helpers.cache_whole_tree(root, images)
+        tracked = dict[str, track.PvtData]()
+        for path in (raw, images):
+            record = track.read_pvt_file(track.get_pvt_path(path))
+            assert record is not None
+            tracked[str(path)] = record
+        raw.unlink()
+        raw.symlink_to("gone.csv")
+        shutil.rmtree(images)
+        folder.chmod(0o555)
+        try:
+            restorable = cli_helpers.restorable_tracked_files(
+                config.get_cache_dir() / "files",
+                tracked,
+                checkout_modes=[cache.CheckoutMode.SYMLINK, cache.CheckoutMode.COPY],
+            )
+        finally:
+            folder.chmod(0o755)
+
+    assert list(restorable.files) == [str(raw), str(images)]
+    assert restorable.linked == frozenset({str(images)})
+    assert restorable.writable == frozenset({folder})
 
 
 # =============================================================================

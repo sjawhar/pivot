@@ -4,8 +4,8 @@ A removal never chmods a file: it may be a hard link to a read-only cache object
 its mode. It sets a directory's owner write bit where that is what refuses it. Its model
 (``clear_problem``) reads each permission as the restore's own checks read it: whether this user
 can write in and search a directory (``writable``), whether a chmod gives it the write bit
-(``chmod_makes_writable``), and whether a sticky directory lets it remove an entry
-(``swap_problem``).
+(``_chmod_sets_bit``, on the stat the chmod's maker reads), and whether a sticky directory lets it
+remove an entry (``swap_problem``).
 """
 
 from __future__ import annotations
@@ -46,13 +46,20 @@ def _write_bit_set(
     return bool(found.st_mode & stat.S_IWUSR) or directory in made_writable
 
 
-def chmod_makes_writable(directory: pathlib.Path, made_writable: Collection[pathlib.Path]) -> bool:
-    """Whether a chmod that sets the owner write bit of ``directory`` where that bit is clear
-    (``make_parent_writable``, ``_make_writable_and_retry``, a file checkout's) gives the bit:
-    it is clear, after the run's chmods (``made_writable``), and this user owns the directory, as
-    only the owner may set it."""
-    found = os.stat(directory)
+def _chmod_sets_bit(
+    directory: pathlib.Path, found: os.stat_result, made_writable: Collection[pathlib.Path]
+) -> bool:
+    """Whether a chmod that sets the owner write bit of ``directory``, whose stat is ``found``,
+    where that bit is clear gives the bit: it is clear, after the run's chmods
+    (``made_writable``), and this user owns the directory, as only the owner may set it."""
     return not _write_bit_set(directory, found, made_writable) and found.st_uid == os.geteuid()
+
+
+def chmod_makes_writable(directory: pathlib.Path, made_writable: Collection[pathlib.Path]) -> bool:
+    """Whether a chmod that follows a symlink at ``directory`` and sets its owner write bit where
+    that bit is clear (``make_parent_writable``, a file checkout's) gives the bit
+    (``_chmod_sets_bit``, with ``os.stat``)."""
+    return _chmod_sets_bit(directory, os.stat(directory), made_writable)
 
 
 def swap_problem(path: pathlib.Path) -> OSError | None:
@@ -165,11 +172,12 @@ def clear_problem(
     A filesystem mounted read-only refuses first, where the removal writes: for a symlink, the
     directory holding it (``state_dir.entry_on_read_only``). Each permission is read as the
     restore's own checks read it: the write and search of a directory with ``writable``, its read
-    and search with ``os.access``, a chmod with ``chmod_makes_writable`` and a sticky directory
-    with ``swap_problem``. What those cannot tell (a security module or a file attribute that
-    refuses the removal itself, a mount point below ``path``) is the run's alone. ``removed``, where
-    given, receives each entry the removal deletes before it fails, in the order it deletes them:
-    each file at its unlink, each directory at its rmdir, ``path`` last where it all goes."""
+    and search with ``os.access``, a chmod with ``_chmod_sets_bit`` on the stat its maker reads
+    (``os.lstat`` for the rmtree handler, ``os.stat`` for ``make_parent_writable``) and a sticky
+    directory with ``swap_problem``. What those cannot tell (a security module or a file attribute
+    that refuses the removal itself, a mount point below ``path``) is the run's alone. ``removed``,
+    where given, receives each entry the removal deletes before it fails, in the order it deletes
+    them: each file at its unlink, each directory at its rmdir, ``path`` last where it all goes."""
     if not os.path.lexists(path):
         return None
     removal = _Removal(state_dir_mod.entry_on_read_only(path), made_writable, removed)
@@ -205,10 +213,11 @@ class _Removal:
 
     def make_writable(self, path: str) -> None:
         """Set the owner write bit of the directory ``path`` where ``_make_writable_and_retry``
-        sets it (``chmod_makes_writable``); its chmod that fails, of another user's directory, it
-        passes over."""
+        sets it (``_chmod_sets_bit``): the handler reads ``os.lstat``, so it never chmods a
+        symlink, whose mode holds every bit, and its chmod that fails, of another user's
+        directory, it passes over."""
         directory = pathlib.Path(path)
-        if chmod_makes_writable(directory, self.writable):
+        if _chmod_sets_bit(directory, os.lstat(directory), self.writable):
             self.writable.add(directory)
 
     def gone(self, path: str | pathlib.Path) -> None:

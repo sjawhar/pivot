@@ -275,7 +275,10 @@ def _helper_restore_only_missing(root: pathlib.Path, v2_hash: types.DirHash) -> 
         _checkout_restore.CheckoutBehavior.SKIP_EXISTING,
         root / ".pivot",
         target=ownership.ForcedRestore(
-            replacement=ownership.tracked_restore(ext), restored=v2_hash, claims=None
+            replacement=ownership.tracked_restore(ext),
+            restored=v2_hash,
+            claims=None,
+            published=cache.Published(cache_dir),
         ),
     )
     return outcome.result

@@ -254,10 +254,10 @@ class Foresight(NamedTuple):
     remote rows the walk read, from the stage that read each on (``status._Downloads``)."""
     restores: cache.ForeseenRestores
     """What the walk's foreseen restores leave for its later ones (``cache.restore_problem``)."""
-    removed: set[pathlib.Path]
+    removed: explain.RemovedPaths
     """Each workspace path the run's removals of instances no plan holds have deleted before the
     stage the walk reaches: those its start makes, then those of each mapped stage it expanded
-    (``expansion.orphan_removal``), which a decision reads its dependencies through
+    (``orphans.orphan_removal``), which a decision reads its dependencies through
     (``explain.dependency_hashes``)."""
 
 
@@ -727,7 +727,7 @@ class _Settle:
     tracked: decision_inputs.TrackedFiles = decision_inputs.UNTRACKED
     # The paths the run's removals so far deleted, which a prediction's decisions read their
     # dependencies through (``Foresight.removed``); the run's settle reads the disk they left
-    removed: Collection[pathlib.Path] = ()
+    removed: explain.RemovedPaths | None = None
     rows: RowReads | None = None  # where the decision under WRITE reads the remote's rows
     opened: Opened | None = None
     decided: decision_inputs.Decided | None = None

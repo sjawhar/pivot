@@ -24,6 +24,7 @@ def test_both_backends_satisfy_protocol() -> None:
             for m in (
                 "exists",
                 "bulk_exists",
+                "bulk_readable",
                 "iter_hashes",
                 "list_hashes",
                 "upload_file",

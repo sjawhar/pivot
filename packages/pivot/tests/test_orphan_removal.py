@@ -11,8 +11,8 @@ from typing import TYPE_CHECKING
 import pytest
 
 from conftest import isolated_pivot_dir
-from pivot import cli, discovery, expansion, status
-from pivot.storage import cache, lock
+from pivot import cli, discovery, orphans, status, types
+from pivot.storage import artifact_lock, cache, lock
 from tests.cli import map_removal_project
 
 if TYPE_CHECKING:
@@ -65,6 +65,11 @@ with Pipeline("p") as pipeline:
     look(pipeline.map(planned), pipeline.input("seen", path="SEEN", t=pathlib.Path))
 """
 
+_LOOK = '    look(pipeline.map(planned), pipeline.input("seen", path="SEEN", t=pathlib.Path))\n'
+_CUT = "    cut(pipeline.map(planned))\n"
+# ``_PIPELINE`` with p/look registered before p/cut and p/pack, so the run expands it first
+_LOOK_FIRST = _PIPELINE.replace(_LOOK, "").replace(_CUT, _LOOK + _CUT)
+
 _ORPHANS_FILE = "data/p/pack@x/entry.yaml"
 _ORPHANS_DIRECTORY = "plots/p"
 
@@ -93,13 +98,17 @@ def _plan_files(root: pathlib.Path, keys: Collection[str]) -> None:
 
 
 def _committed(
-    runner: click.testing.CliRunner, root: pathlib.Path, seen: str = _ORPHANS_FILE
+    runner: click.testing.CliRunner,
+    root: pathlib.Path,
+    seen: str = _ORPHANS_FILE,
+    text: str = _PIPELINE,
 ) -> registry.PipelineLike:
-    """``_PIPELINE``, p/look reading ``seen``, with p/plan, p/cut and p/pack committed over keys
-    a, b and x (`pivot commit`, which runs nothing), then p/plan committed again over keys a and
-    b alone, which expands nothing: p/cut@x and p/pack@x keep their locks and outputs, and their
-    key left p/plan's listing. No p/look instance is committed. The pipeline as loaded."""
-    (root / "pipeline.py").write_text(_PIPELINE.replace("SEEN", seen))
+    """``text``, ``_PIPELINE`` by default, p/look reading ``seen``, with p/plan, p/cut and p/pack
+    committed over keys a, b and x (`pivot commit`, which runs nothing), then p/plan committed
+    again over keys a and b alone, which expands nothing: p/cut@x and p/pack@x keep their locks
+    and outputs, and their key left p/plan's listing. No p/look instance is committed. The
+    pipeline as loaded."""
+    (root / "pipeline.py").write_text(text.replace("SEEN", seen))
     _plan_files(root, ("a", "b", "x"))
     plots = root / "plots" / "p"
     plots.mkdir(parents=True)
@@ -126,7 +135,7 @@ def _committed(
 def _producer_keys(root: pathlib.Path, pipeline: registry.PipelineLike) -> list[tuple[str, str]]:
     """The keys of p/plan's directory by the lock it has now, as the run reads them again."""
     state_dir = root / ".pivot"
-    return expansion.current_keys(
+    return orphans.current_keys(
         pipeline.get_template("p/pack")["source"],
         pipeline.get_stage("p/plan"),
         default_state_dir=state_dir,
@@ -140,34 +149,46 @@ def _to_remove(
     planned: Collection[str],
     *,
     no_commit: bool = False,
+    hold: orphans.Hold = orphans.foreseen_hold,
 ) -> list[str]:
-    """The instances of p/pack an expansion over ``planned`` removes (``orphans_to_remove``)."""
+    """The instances of p/pack an expansion over ``planned`` removes (``orphans_to_remove``),
+    p/plan's READ held by ``hold``, a prediction's by default."""
     state_dir = root / ".pivot"
-    with expansion.orphans_to_remove(
+    with orphans.orphans_to_remove(
         pipeline.get_template("p/pack"),
+        pipeline.get_stage("p/plan"),
         planned,
         functools.partial(_producer_keys, root, pipeline),
+        hold=hold,
         no_commit=no_commit,
+        project_root=root,
         default_state_dir=state_dir,
         cache_dir=state_dir / "cache" / "files",
-    ) as orphans:
-        return orphans
+    ) as orphaned:
+        return orphaned
+
+
+def _taken(
+    lock_dir: pathlib.Path, requests: list[artifact_lock.LockRequest]
+) -> artifact_lock.LockHandle:
+    """The run's hold: the artifact locks of ``requests`` in ``lock_dir``, taken."""
+    return artifact_lock.LocalFlockLockService(lock_dir).acquire_many(requests)
 
 
 def _removal(
     root: pathlib.Path,
     pipeline: registry.PipelineLike,
-    applied: list[expansion.OrphanRemoval],
-) -> expansion.OrphanRemoval | None:
+    applied: list[orphans.OrphanRemoval],
+) -> orphans.OrphanRemoval | None:
     """The removal of p/pack@x as the shared decision gives it, its locks foreseen, and each
     removal it decides handed to ``applied``."""
     state_dir = root / ".pivot"
     files = state_dir / "cache" / "files"
-    return expansion.orphan_removal(
+    return orphans.orphan_removal(
         pipeline.get_template("p/pack")["info"],
         "p/pack@x",
-        expansion.KEY_LEFT_THE_PLAN,
-        hold=expansion.foreseen_hold,
+        orphans.KEY_LEFT_THE_PLAN,
+        hold=orphans.foreseen_hold,
         apply=applied.append,
         project_root=root,
         cache_dir=files,
@@ -181,7 +202,7 @@ def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [
         record.getMessage()
         for record in caplog.records
-        if record.name == "pivot.expansion" and record.levelno >= logging.WARNING
+        if record.name == "pivot.orphans" and record.levelno >= logging.WARNING
     ]
 
 
@@ -192,13 +213,13 @@ def test_an_orphan_goes_with_its_outputs_and_files(
     the lock and listing beside it, and the decision itself writes nothing."""
     with isolated_pivot_dir(runner, tmp_path) as root:
         pipeline = _committed(runner, root)
-        applied = list[expansion.OrphanRemoval]()
+        applied = list[orphans.OrphanRemoval]()
 
-        with caplog.at_level(logging.WARNING, logger="pivot.expansion"):
-            orphans = _to_remove(root, pipeline, _KEPT)
+        with caplog.at_level(logging.WARNING, logger="pivot.orphans"):
+            orphaned = _to_remove(root, pipeline, _KEPT)
             removal = _removal(root, pipeline, applied)
 
-        assert orphans == ["p/pack@x"]
+        assert orphaned == ["p/pack@x"]
         assert removal is not None, _warnings(caplog)
         assert applied == [removal]
         assert removal.paths == [root / "data" / "p" / "pack@x"]
@@ -237,13 +258,13 @@ def test_an_output_holding_a_users_file_keeps_the_orphan_whole(
         (root / "data" / "p" / "pack@x" / "notes.txt").write_text("mine\n")
         tracked = runner.invoke(cli.cli, ["track", "data/p/pack@x/notes.txt"])
         assert tracked.exit_code == 0, tracked.output
-        applied = list[expansion.OrphanRemoval]()
+        applied = list[orphans.OrphanRemoval]()
 
-        with caplog.at_level(logging.WARNING, logger="pivot.expansion"):
-            orphans = _to_remove(root, pipeline, _KEPT)
+        with caplog.at_level(logging.WARNING, logger="pivot.orphans"):
+            orphaned = _to_remove(root, pipeline, _KEPT)
             removal = _removal(root, pipeline, applied)
 
-        assert orphans == ["p/pack@x"]
+        assert orphaned == ["p/pack@x"]
         assert removal is None
         assert applied == []
         (warning,) = _warnings(caplog)
@@ -281,10 +302,10 @@ def test_an_unreadable_producer_lock_removes_nothing(
         pipeline = _committed(runner, root)
         _replaced_by_a_directory(root)
 
-        with caplog.at_level(logging.WARNING, logger="pivot.expansion"):
-            orphans = _to_remove(root, pipeline, planned, no_commit=no_commit)
+        with caplog.at_level(logging.WARNING, logger="pivot.orphans"):
+            orphaned = _to_remove(root, pipeline, planned, no_commit=no_commit)
 
-        assert orphans == []
+        assert orphaned == []
         warnings = _warnings(caplog)
         assert len(warnings) == int(warned), warnings
         assert all("p/plan" in warning for warning in warnings), warnings
@@ -304,12 +325,39 @@ def test_an_unreadable_producer_listing_removes_nothing(
         for committed in (root / ".pivot" / "stages" / "p").glob("plan=*.listing"):
             committed.write_text("not a listing\n")
 
-        with caplog.at_level(logging.WARNING, logger="pivot.expansion"):
-            orphans = _to_remove(root, pipeline, _KEPT)
+        with caplog.at_level(logging.WARNING, logger="pivot.orphans"):
+            orphaned = _to_remove(root, pipeline, _KEPT)
 
-        assert orphans == []
+        assert orphaned == []
         (warning,) = _warnings(caplog)
         assert "p/plan" in warning, warning
+
+
+def test_a_producer_lock_the_removal_cannot_take_removes_nothing_in_the_run_or_a_prediction(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A directory stands where the artifact lock of p/plan's directory belongs, so READ on it
+    cannot be taken. The run's hold, which takes it, and a prediction's, which foresees it, each
+    remove no orphan and give back control, with one warning each, the same, naming p/plan."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        pipeline = _committed(runner, root)
+        source = pipeline.get_template("p/pack")["source"]
+        blocked = artifact_lock.lock_path(root / ".pivot" / "locks", types.identity_key(source))
+        blocked.unlink(missing_ok=True)
+        blocked.mkdir(parents=True)
+        removed = dict[str, list[str]]()
+        warned = dict[str, list[str]]()
+
+        for name, hold in (("run", _taken), ("prediction", orphans.foreseen_hold)):
+            caplog.clear()
+            with caplog.at_level(logging.WARNING, logger="pivot.orphans"):
+                removed[name] = _to_remove(root, pipeline, _KEPT, hold=hold)
+            warned[name] = _warnings(caplog)
+
+    assert removed == {"run": [], "prediction": []}
+    assert len(warned["run"]) == 1, warned
+    assert warned["prediction"] == warned["run"], warned
+    assert "p/plan" in warned["run"][0], warned
 
 
 def _outcome(walked: status.WalkResult, stage: str) -> str:
@@ -361,20 +409,25 @@ def _decided(
 
 
 @pytest.mark.parametrize(
-    ("seen", "outcome"),
+    ("text", "seen", "outcome"),
     [
-        pytest.param(_ORPHANS_FILE, "cannot_run", id="the-orphans-file"),
-        pytest.param(_ORPHANS_DIRECTORY, "run", id="a-directory-holding-the-orphans-output"),
+        pytest.param(_PIPELINE, _ORPHANS_FILE, "cannot_run", id="the-orphans-file"),
+        pytest.param(
+            _PIPELINE, _ORPHANS_DIRECTORY, "run", id="a-directory-holding-the-orphans-output"
+        ),
+        pytest.param(_LOOK_FIRST, _ORPHANS_FILE, "cannot_run", id="a-reader-the-run-expands-first"),
     ],
 )
 def test_a_stage_after_an_expansion_is_decided_on_the_workspace_its_removal_leaves(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path, seen: str, outcome: str
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, text: str, seen: str, outcome: str
 ) -> None:
-    """p/look's instances, decided after p/cut and p/pack expand, read ``seen``, which those
-    expansions' removals of p/cut@x and p/pack@x change: the walk decides them, with the outputs
-    still on disk, as it decides them once those outputs are gone."""
+    """p/look's instances read ``seen``, which the removals of p/cut@x and p/pack@x change. The
+    run expands every mapped stage it reaches, p/cut's and p/pack's removals included, before
+    any of their instances settles, so p/look's instances read the workspace those removals
+    leave, whether p/look is registered after p/cut and p/pack or before them: the walk decides
+    them, with the outputs still on disk, as it decides them once those outputs are gone."""
     with isolated_pivot_dir(runner, tmp_path) as root:
-        pipeline = _committed(runner, root, seen)
+        pipeline = _committed(runner, root, seen, text)
 
         predicted = _decided(pipeline, _LOOKS)
         _gone(root / "data" / "p" / "pack@x")

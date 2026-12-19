@@ -11,10 +11,12 @@ from pivot.storage import store as store_mod
 from pivot.types import ArtifactIdentity, FileHashEntry, HashInfo, LockData, identity_from_key
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
     from pathlib import Path
 
     import pygtrie
+
+    from pivot.executor import tracked_restore
 
 OUTPUTS_MISSING_REASON = "Outputs missing from cache"
 """Reason for a stage whose lock is current but whose cacheable outputs are absent locally.
@@ -305,13 +307,14 @@ class RestoredTracked(NamedTuple):
     prediction that restores nothing hashes a directory holding one (``dependency_hashes``)."""
 
     files: Mapping[str, track.PvtData]
-    """Each such path, with its ``.pvt`` data (``executor.core.MissingTrackedFiles.restorable``)."""
+    """Each such path, with its ``.pvt`` data
+    (``executor.tracked_restore.RestorableTracked.files``)."""
     written: pygtrie.Trie[str]
     """Each such path that a directory holding it lists once it is restored, keyed by the parts
     of where the restore writes it, its directory resolved, then its name: the hash of a
     directory follows no symlink below it (``cache.walk_artifact_members``), so it lists a
     restored path whose real location lies inside its own. A path the restore makes a symlink
-    to the cache's whole tree (``MissingTrackedFiles.linked``) is not here: that hash leaves a
+    to the cache's whole tree (``RestorableTracked.linked``) is not here: that hash leaves a
     symlinked directory out."""
     at: pygtrie.Trie[str]
     """Each such path, keyed by the parts of both its forms (``path_forms.forms_trie``): a
@@ -319,26 +322,25 @@ class RestoredTracked(NamedTuple):
     in its place on disk, which a restore outside leave-out mode replaces."""
 
     @classmethod
-    def of(
-        cls, restorable: Mapping[str, track.PvtData], linked: Collection[str]
-    ) -> RestoredTracked:
-        """The paths of ``restorable`` (``MissingTrackedFiles.restorable``), of which the restore
-        links those of ``linked`` as the cache's whole tree (``MissingTrackedFiles.linked``)."""
+    def of(cls, restorable: tracked_restore.RestorableTracked) -> RestoredTracked:
+        """The paths of ``restorable``, of which the restore links those of its ``linked`` as
+        the cache's whole tree."""
         return cls(
-            restorable,
+            restorable.files,
             path_forms.parts_trie(
                 (path_forms.resolved(pathlib.Path(path).parent) / pathlib.Path(path).name, path)
-                for path in restorable
-                if path not in linked
+                for path in restorable.files
+                if path not in restorable.linked
             ),
-            path_forms.forms_trie(restorable),
+            path_forms.forms_trie(restorable.files),
         )
 
 
 class RemovedPaths(NamedTuple):
     """The workspace paths the run's removals of instances no plan holds delete before a stage
     reads its dependencies, as a prediction, which removes nothing, reads its dependencies
-    through them (``dependency_hashes``)."""
+    through them (``dependency_hashes``). One for each walk (``settle.Foresight.removed``),
+    which records each removal's paths as the walk foresees it (``add``)."""
 
     at: pygtrie.Trie[pathlib.Path]
     """Each such path, keyed by the parts of both its forms: as given, and where its entry stands,
@@ -350,15 +352,22 @@ class RemovedPaths(NamedTuple):
     whose real location lies inside its own."""
 
     @classmethod
-    def of(cls, removed: Iterable[pathlib.Path]) -> RemovedPaths:
-        """The absolute paths ``removed``."""
-        located = [(path, path_forms.resolved(path.parent) / path.name) for path in removed]
-        return cls(
-            path_forms.parts_trie(
-                (form, path) for path, entry in located for form in (path, entry)
-            ),
-            path_forms.parts_trie((entry, path) for path, entry in located),
-        )
+    def empty(cls) -> RemovedPaths:
+        """The paths of no removal."""
+        none = list[tuple[pathlib.Path, pathlib.Path]]()
+        return cls(path_forms.parts_trie(none), path_forms.parts_trie(none))
+
+    def add(self, removed: Iterable[pathlib.Path]) -> None:
+        """Record the absolute paths ``removed`` too."""
+        for path in removed:
+            entry = path_forms.resolved(path.parent) / path.name
+            self.at[path.parts] = path
+            self.at[entry.parts] = path
+            self.entries[entry.parts] = path
+
+    def __bool__(self) -> bool:
+        """Whether any path is recorded."""
+        return bool(self.entries)
 
     def deletes(self, dependency: pathlib.Path) -> bool:
         """Whether the removals delete ``dependency`` (absolute normalized): it is or lies inside
@@ -479,7 +488,7 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
     tracked_files: dict[str, track.PvtData] | None,
     tracked_trie: pygtrie.Trie[str] | None,
     restored: RestoredTracked | None,
-    removed: Collection[pathlib.Path],
+    removed: RemovedPaths | None,
     file_hash_entries: list[FileHashEntry] | None,
     hashed_dirs: dict[str, listing.HashedDirectory] | None,
     published: cache.Published,
@@ -495,7 +504,7 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
     ``tracked_files`` then holds them too, so a dependency that is one of them or lies inside one
     takes its ``.pvt``'s hash, whatever stands in its place on disk (``RestoredTracked.at``).
     ``removed`` holds the paths the run's removals of instances no plan holds delete before the
-    stage settles (a prediction's; the run's is empty, as it reads the disk they left): a
+    stage settles (a prediction's; the run's is None, as it reads the disk they left): a
     dependency that is one of them, or lies inside one, is missing (``RemovedPaths.deletes``),
     and a directory on disk that holds one takes the hash it has once they are gone
     (``_removed_members``), after the restore's paths, which the run's start restores first.
@@ -516,7 +525,7 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
             is not None
         }
     )
-    removals = RemovedPaths.of(removed) if removed else None
+    removals = removed if removed else None
     deleted = (
         []
         if removals is None
@@ -527,8 +536,14 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
             and removals.deletes(project.normalize_path(store.checkout(ref)))
         ]
     )
-    if hashed_dirs is None and (restored is not None or removals is not None):
-        hashed_dirs = dict[str, listing.HashedDirectory]()
+    # Each directory hashed from the disk whose listing the restore or the removals change
+    rewritten = (
+        None
+        if restored is None and removals is None
+        else dict[str, listing.HashedDirectory]()
+        if hashed_dirs is None
+        else hashed_dirs
+    )
     str_hashes, missing_deps, unreadable_deps, dep_entries = stage_files.hash_dependencies(
         {
             name: ref
@@ -537,7 +552,7 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
         },
         store,
         state_db,
-        hashed_dirs=hashed_dirs,
+        hashed_dirs=hashed_dirs if rewritten is None else rewritten,
         published=published,
     )
     missing_deps += [
@@ -546,12 +561,12 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
     if file_hash_entries is not None:
         file_hash_entries.extend(dep_entries)
     dep_hashes = _to_identity_keyed(str_hashes)
-    if hashed_dirs is not None and (restored is not None or removals is not None):
+    if rewritten is not None:
         for ref in pending_deps.values():
             on_disk = dep_hashes.get(ref.identity)
             if on_disk is None or not types.is_dir_hash(on_disk):
                 continue
-            members = hashed_dirs[on_disk["hash"]]["listing"]
+            members = rewritten[on_disk["hash"]]["listing"]
             after = (
                 None
                 if restored is None

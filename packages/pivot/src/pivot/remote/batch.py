@@ -4,8 +4,10 @@ A backend supplies its client context and its per-object operations; these funct
 rules that must not differ between backends: which existence strategy a batch uses, which keys
 are cache objects, and that a failed transfer is a ``TransferResult`` rather than an exception.
 
-It also holds the one question every push asks of a remote, which of a set of objects it lacks
-(``absent``), for the plain object transfer and for a run-cache row push alike.
+It also holds the question every push and every row read asks of a remote, which of a set of
+objects it lacks (``unavailable``, and ``absent`` for a push: the plain object transfer and a
+run-cache row push alike), and the one a prediction's row read adds: which of the others a
+download cannot read now.
 """
 
 from __future__ import annotations
@@ -13,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections import defaultdict
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from pivot import exceptions, metrics
 from pivot.remote import keys
@@ -42,6 +44,28 @@ DEFAULT_CONCURRENCY = 20
 BULK_EXISTS_LIST_THRESHOLD = 50
 
 
+class Unreadable(NamedTuple):
+    """A cache object the remote holds whose bytes a download cannot read now, and why: S3 serves
+    no GET of an object archived in GLACIER or DEEP_ARCHIVE until a restore of it completes."""
+
+    why: str
+
+
+type Held = bool | Unreadable
+"""What the remote says of one cache object asked whether a download can read it
+(``bulk_readable``): True for one it holds and serves, False for one it lacks, ``Unreadable`` for
+one it holds and serves no download of now."""
+
+
+class Unavailable(NamedTuple):
+    """The objects of a batch a download cannot take from the remote now (``unavailable``): each
+    the remote lacks, and each it holds whose bytes a download cannot read now, with why, both in
+    the batch's order."""
+
+    absent: list[str]
+    unreadable: dict[str, str]
+
+
 async def cache_hashes(names: AsyncGenerator[str], prefix: str) -> AsyncGenerator[str]:
     """The cache hashes among object ``names`` under the remote's ``prefix``; others are skipped."""
     async with contextlib.aclosing(names):
@@ -61,19 +85,42 @@ async def collect_hashes(hashes: AsyncIterator[str], metric: str) -> set[str]:
     return collected
 
 
+async def unavailable(
+    remote: protocol.RemoteStorage, hashes: list[str], jobs: int, *, readable: bool = False
+) -> Unavailable | exceptions.RemoteError:
+    """Which of ``hashes`` the remote itself says it lacks, ``jobs`` requests at once (the
+    ``remote:`` index is never read), or the error of the request. With ``readable`` it is asked
+    whether a download can read each (``bulk_readable``) and also names each it holds that a
+    download cannot read now; without, whether it holds each (``bulk_exists``), and names none."""
+    if not hashes:
+        return Unavailable([], {})
+    try:
+        held: Mapping[str, Held] = (
+            await remote.bulk_readable(hashes, concurrency=jobs)
+            if readable
+            else await remote.bulk_exists(hashes, concurrency=jobs)
+        )
+    except exceptions.RemoteError as e:
+        return e
+    found = Unavailable([], {})
+    for content_hash in hashes:
+        # A hash the answer leaves out counts as absent
+        answer = held.get(content_hash, False)
+        if isinstance(answer, Unreadable):
+            found.unreadable[content_hash] = answer.why
+        elif not answer:
+            found.absent.append(content_hash)
+    return found
+
+
 async def absent(
     remote: protocol.RemoteStorage, hashes: list[str], jobs: int
 ) -> list[str] | exceptions.RemoteError:
-    """Which of ``hashes`` the remote itself says it lacks (``bulk_exists``, ``jobs`` requests
-    at once; the ``remote:`` index is never read), or the error of the request."""
-    if not hashes:
-        return []
-    try:
-        held = await remote.bulk_exists(hashes, concurrency=jobs)
-    except exceptions.RemoteError as e:
-        return e
-    # A hash the answer leaves out counts as absent
-    return [content_hash for content_hash in hashes if not held.get(content_hash, False)]
+    """Which of ``hashes`` the remote itself says it lacks (``unavailable``, ``jobs`` requests at
+    once; the ``remote:`` index is never read), or the error of the request: an object it holds
+    counts whether or not a download can read it now."""
+    found = await unavailable(remote, hashes, jobs)
+    return found if isinstance(found, exceptions.RemoteError) else found.absent
 
 
 async def _batch[C, T](
@@ -122,16 +169,34 @@ async def _each[C, I, T](
     return await asyncio.gather(*[run(item) for item in items])
 
 
-def _answer[T](result: T | Exception, label: str, operation: str, *, as_is: bool) -> T:
-    """``result``, one request's answer to a question about the remote's objects. A request
-    that raised raises ``RemoteConnectionError``, its message starting with ``label`` (the
-    backend's name) and ``operation``; with ``as_is``, one that raised a ``RemoteError`` raises
-    it as it is, since its kind (``RemoteUnreachableError``, ``RemoteAccessDeniedError``) is what
-    a caller acts on."""
-    if as_is and isinstance(result, exceptions.RemoteError):
-        raise result
+def _failed_request(
+    error: Exception, label: str, operation: str
+) -> exceptions.RemoteConnectionError:
+    """The error of one request about the remote's objects that raised ``error``: a
+    ``RemoteConnectionError`` whose message starts with ``label`` (the backend's name) and
+    ``operation``, caused by ``error``."""
+    failed = exceptions.RemoteConnectionError(f"{label} {operation} failed: {error}")
+    failed.__cause__ = error
+    return failed
+
+
+def _answer[T](result: T | Exception, label: str, operation: str) -> T:
+    """``result``, one request's answer to a question about the remote's objects; a request that
+    raised raises ``_failed_request``'s error, whatever it raised."""
     if isinstance(result, Exception):
-        raise exceptions.RemoteConnectionError(f"{label} {operation} failed: {result}") from result
+        raise _failed_request(result, label, operation)
+    return result
+
+
+def _own[T](result: T | Exception, label: str, operation: str) -> T | exceptions.RemoteError:
+    """``result``, one request's answer to a question about one of the remote's objects, kept as
+    that object's own: a request that raised a ``RemoteError`` gives it as it is, since its kind
+    (``RemoteUnreachableError``, ``RemoteAccessDeniedError``) is what a caller acts on; any other
+    exception gives ``_failed_request``'s error."""
+    if isinstance(result, exceptions.RemoteError):
+        return result
+    if isinstance(result, Exception):
+        return _failed_request(result, label, operation)
     return result
 
 
@@ -153,47 +218,126 @@ async def bulk_exists[C](
     threshold up, lists each 2-char key prefix with ``list_names`` instead. A failed request
     raises ``RemoteConnectionError`` naming ``label`` (``_answer``), whatever it raised.
     """
+    return await _bulk(
+        hashes,
+        concurrency,
+        False,
+        open_client=open_client,
+        one=exists_one,
+        listed=lambda client, key_prefix: present(list_names(client, key_prefix)),
+        prefix=prefix,
+        label=label,
+        metric=metric,
+    )
 
-    async def run(client: C) -> dict[str, bool]:
+
+async def bulk_readable[C](
+    hashes: list[str],
+    concurrency: int,
+    *,
+    open_client: Callable[[], AbstractAsyncContextManager[C]],
+    readable_one: Callable[[C, str], Awaitable[Held]],
+    list_readable: Callable[[C, str], AsyncGenerator[tuple[str, Held | None]]],
+    prefix: str,
+    label: str,
+    metric: str,
+) -> dict[str, Held]:
+    """``bulk_exists``'s check, by the same strategy and failing as it fails, where each answer
+    also says whether a download can read the object (``Held``): ``readable_one`` answers for one
+    hash, ``list_readable`` for each key under a key prefix, None for an object only
+    ``readable_one`` can answer for, which is then asked of it."""
+    return await _bulk(
+        hashes,
+        concurrency,
+        False,
+        open_client=open_client,
+        one=readable_one,
+        listed=list_readable,
+        prefix=prefix,
+        label=label,
+        metric=metric,
+    )
+
+
+async def present(names: AsyncGenerator[str]) -> AsyncGenerator[tuple[str, bool]]:
+    """Each of the object ``names`` a listing gives, as one the remote holds and serves
+    (``Held``); closing this closes that listing."""
+    async with contextlib.aclosing(names):
+        async for name in names:
+            yield name, True
+
+
+async def _bulk[C, A](
+    hashes: list[str],
+    concurrency: int,
+    missing: A,
+    *,
+    open_client: Callable[[], AbstractAsyncContextManager[C]],
+    one: Callable[[C, str], Awaitable[A]],
+    listed: Callable[[C, str], AsyncGenerator[tuple[str, A | None]]],
+    prefix: str,
+    label: str,
+    metric: str,
+) -> dict[str, A]:
+    """The answer for each of ``hashes`` on a remote whose cache objects live under ``prefix``,
+    on one client (``_batch``): below BULK_EXISTS_LIST_THRESHOLD hashes, ``one``'s for each,
+    asked in parallel; from the threshold up, ``listed``'s for its key, each 2-char key prefix
+    listed once (``_exists_via_list``), ``missing`` for a key no listing holds, and ``one``'s
+    for a listed key whose listed answer is None."""
+
+    async def run(client: C) -> dict[str, A]:
         if len(hashes) >= BULK_EXISTS_LIST_THRESHOLD:
-            return await _exists_via_list(client, hashes, concurrency, list_names, prefix, label)
-        found = await _each(client, hashes, concurrency, exists_one)
+            return await _exists_via_list(
+                client, hashes, concurrency, listed, one, missing, prefix, label
+            )
+        found = await _each(client, hashes, concurrency, one)
         return {
-            hash_: _answer(result, label, "bulk_exists", as_is=False)
+            hash_: _answer(result, label, "bulk_exists")
             for hash_, result in zip(hashes, found, strict=True)
         }
 
-    return await _batch(hashes, dict[str, bool](), open_client=open_client, run=run, metric=metric)
+    return await _batch(hashes, dict[str, A](), open_client=open_client, run=run, metric=metric)
 
 
-async def _exists_via_list[C](
+async def _exists_via_list[C, A](
     client: C,
     hashes: list[str],
     concurrency: int,
-    list_names: Callable[[C, str], AsyncGenerator[str]],
+    listed: Callable[[C, str], AsyncGenerator[tuple[str, A | None]]],
+    one: Callable[[C, str], Awaitable[A]],
+    missing: A,
     prefix: str,
     label: str,
-) -> dict[str, bool]:
-    """List each 2-char key prefix once: P requests for N hashes spread over P prefixes."""
+) -> dict[str, A]:
+    """List each 2-char key prefix once: P requests for N hashes spread over P prefixes. Each
+    hash gets ``listed``'s answer for its key, ``missing`` where no listing holds the key, and
+    ``one``'s where the listing holds it and answers None, asked once the listings are read, in
+    ``hashes``' order, failing as the requests below the threshold fail."""
     by_prefix = defaultdict[str, set[str]](set)
     for h in hashes:
         by_prefix[h[:2]].add(h)
 
-    async def list_prefix(client: C, item: tuple[str, set[str]]) -> dict[str, bool]:
+    async def list_prefix(client: C, item: tuple[str, set[str]]) -> dict[str, A | None]:
         hash_prefix, wanted = item
-        found = set[str]()
-        names = list_names(client, f"{prefix}files/{hash_prefix}/")
-        async with contextlib.aclosing(cache_hashes(names, prefix)) as listed:
-            async for hash_ in listed:
-                if hash_ in wanted:
-                    found.add(hash_)
-                    if found == wanted:  # Everything wanted is present: stop listing
+        found = dict[str, A | None]()
+        objects = listed(client, f"{prefix}files/{hash_prefix}/")
+        async with contextlib.aclosing(objects):
+            async for name, answer in objects:
+                hash_ = keys.key_to_hash(prefix, name)
+                if hash_ is not None and hash_ in wanted:
+                    found[hash_] = answer
+                    if len(found) == len(wanted):  # Everything wanted is listed: stop listing
                         break
-        return {h: h in found for h in wanted}
+        return {h: found.get(h, missing) for h in wanted}
 
-    output = dict[str, bool]()
+    listed_answers = dict[str, A | None]()
     for result in await _each(client, list(by_prefix.items()), concurrency, list_prefix):
-        output.update(_answer(result, label, "bulk_exists LIST", as_is=False))
+        listed_answers.update(_answer(result, label, "bulk_exists LIST"))
+    output = {h: answer for h, answer in listed_answers.items() if answer is not None}
+    unanswered = [h for h in dict.fromkeys(hashes) if listed_answers[h] is None]
+    asked = await _each(client, unanswered, concurrency, one)
+    for hash_, result in zip(unanswered, asked, strict=True):
+        output[hash_] = _answer(result, label, "bulk_exists")
     return output
 
 
@@ -205,20 +349,25 @@ async def object_sizes[C](
     size_one: Callable[[C, str], Awaitable[int | None]],
     label: str,
     metric: str,
-) -> dict[str, int | None]:
-    """The size in bytes of each object of ``hashes`` on a remote, None for one it lacks: asks
-    ``size_one`` for each in parallel, ``concurrency`` at once, on one client (``_batch``). A
-    failed request raises as ``_answer`` says, a ``RemoteError`` as it is."""
+) -> dict[str, int | exceptions.RemoteError | None]:
+    """The size in bytes of each object of ``hashes`` on a remote, None for one it lacks, or the
+    error its request raised (``_own``): each object's answer is its own, so one that fails
+    leaves the others' sizes. Asks ``size_one`` for each in parallel, ``concurrency`` at once, on
+    one client (``_batch``), which raises a failure met before any request."""
 
-    async def run(client: C) -> dict[str, int | None]:
+    async def run(client: C) -> dict[str, int | exceptions.RemoteError | None]:
         sizes = await _each(client, hashes, concurrency, size_one)
         return {
-            hash_: _answer(result, label, "object_sizes", as_is=True)
+            hash_: _own(result, label, "object_sizes")
             for hash_, result in zip(hashes, sizes, strict=True)
         }
 
     return await _batch(
-        hashes, dict[str, int | None](), open_client=open_client, run=run, metric=metric
+        hashes,
+        dict[str, int | exceptions.RemoteError | None](),
+        open_client=open_client,
+        run=run,
+        metric=metric,
     )
 
 

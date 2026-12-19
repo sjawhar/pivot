@@ -26,7 +26,11 @@ if TYPE_CHECKING:
     from aiobotocore.config import AioConfig
     from botocore.exceptions import BotoCoreError, ClientError
     from types_aiobotocore_s3 import S3Client
-    from types_aiobotocore_s3.type_defs import GetObjectOutputTypeDef, HeadObjectOutputTypeDef
+    from types_aiobotocore_s3.type_defs import (
+        GetObjectOutputTypeDef,
+        HeadObjectOutputTypeDef,
+        ObjectTypeDef,
+    )
 
     from pivot.types import TransferResult
 
@@ -92,6 +96,19 @@ _AUTH_ERROR_MESSAGE = (
 def _is_auth_error(e: ClientError) -> bool:
     """Check if botocore ClientError is an authentication error."""
     return _error_code(e) in _AUTH_ERROR_CODES
+
+
+# The storage classes whose objects S3 serves no GET of until a restore of the object completes;
+# Glacier Instant Retrieval (GLACIER_IR) serves its objects at once, as STANDARD does
+_ARCHIVE_CLASSES = frozenset({"GLACIER", "DEEP_ARCHIVE"})
+
+
+def _served(storage_class: str | None, restored: bool) -> batch.Held:
+    """Whether S3 serves a GET of an object it holds in ``storage_class`` (None: STANDARD, which S3
+    leaves out), ``restored`` where a restore of it completed: True, else why not."""
+    if storage_class in _ARCHIVE_CLASSES and not restored:
+        return batch.Unreadable(f"archived in {storage_class} with no completed restore")
+    return True
 
 
 # The error codes of a conditional row write whose condition failed: a create finds a row there
@@ -380,6 +397,19 @@ class S3Remote:
         """HEAD the cache object ``hash_``; other failures raise ``S3 <error>: <cause>``."""
         return await self._head(s3, hash_, error) is not None
 
+    async def _head_readable(self, s3: S3Client, hash_: str) -> batch.Held:
+        """Whether S3 holds the cache object ``hash_`` and serves a GET of it (``_served``), from
+        one HEAD (``_head``, failing as ``bulk_exists``'s HEAD fails): its ``StorageClass``, and
+        its ``Restore`` header, which says ``ongoing-request="false"`` once a restore completed."""
+        head = await self._head(s3, hash_, f"HEAD error for {hash_}")
+        if head is None:
+            return False
+        # The stubs call both required; S3 leaves out a STANDARD object's class, and the header of
+        # an object no restore was asked for
+        storage_class = cast("str | None", head.get("StorageClass"))
+        restore = cast("str | None", head.get("Restore"))
+        return _served(storage_class, restore is not None and 'ongoing-request="false"' in restore)
+
     async def _head_size(self, s3: S3Client, hash_: str) -> int | None:
         """The size of the cache object ``hash_`` from a HEAD (``_head``), None when S3 has no
         such object; a request that ends in botocore's ``ConnectionError`` after
@@ -392,23 +422,48 @@ class S3Remote:
             raise exceptions.RemoteUnreachableError(f"Cannot reach S3: {exc}") from exc
         return None if head is None else head["ContentLength"]
 
-    async def _list_names(self, s3: S3Client, key_prefix: str, error: str) -> AsyncGenerator[str]:
-        """Every key under ``key_prefix``; a failure raises ``S3 <error>: <cause>``."""
+    async def _objects(
+        self, s3: S3Client, key_prefix: str, error: str
+    ) -> AsyncGenerator[ObjectTypeDef]:
+        """Every object under ``key_prefix`` as S3's listing describes it; a failure raises
+        ``S3 <error>: <cause>``."""
         from botocore import exceptions as botocore_exc
 
         try:
             paginator = s3.get_paginator("list_objects_v2")
             async for page in paginator.paginate(Bucket=self._bucket, Prefix=key_prefix):
                 for obj in page.get("Contents", []):
-                    key = obj.get("Key")
-                    if key is not None:
-                        yield key
+                    yield obj
         except botocore_exc.ClientError as e:
             if _is_auth_error(e):
                 raise exceptions.RemoteConnectionError(_AUTH_ERROR_MESSAGE) from e
             raise exceptions.RemoteConnectionError(f"S3 {error}: {e}") from e
         except botocore_exc.NoCredentialsError as e:
             raise exceptions.RemoteConnectionError(_AUTH_ERROR_MESSAGE) from e
+
+    async def _list_names(self, s3: S3Client, key_prefix: str, error: str) -> AsyncGenerator[str]:
+        """Every key under ``key_prefix`` (``_objects``); a failure raises
+        ``S3 <error>: <cause>``."""
+        objects = self._objects(s3, key_prefix, error)
+        async with contextlib.aclosing(objects):
+            async for obj in objects:
+                key = obj.get("Key")
+                if key is not None:
+                    yield key
+
+    async def _list_readable(
+        self, s3: S3Client, key_prefix: str
+    ) -> AsyncGenerator[tuple[str, batch.Held | None]]:
+        """Every key under ``key_prefix``, from the listing (``_objects``, failing as
+        ``bulk_exists``'s listing fails), with True for an object S3 serves a GET of whatever its
+        restore state, and None for one in an archive class: only its HEAD gives its restore
+        state, so ``batch.bulk_readable`` asks it of ``_head_readable``."""
+        objects = self._objects(s3, key_prefix, "LIST error")
+        async with contextlib.aclosing(objects):
+            async for obj in objects:
+                key = obj.get("Key")
+                if key is not None:
+                    yield key, None if obj.get("StorageClass") in _ARCHIVE_CLASSES else True
 
     async def exists(self, cache_hash: str) -> bool:
         """Check if hash exists on remote via HEAD request."""
@@ -435,11 +490,30 @@ class S3Remote:
             metric="storage.bulk_exists",
         )
 
+    async def bulk_readable(
+        self, hashes: list[str], concurrency: int = batch.DEFAULT_CONCURRENCY
+    ) -> dict[str, batch.Held]:
+        """``bulk_exists``'s check, with each object S3 serves no GET of now named
+        ``batch.Unreadable`` (``_served``): small batches read each HEAD's storage class and
+        restore state (``_head_readable``); large ones list by 2-char prefix as ``bulk_exists``
+        does, and HEAD each object asked for that the listing shows in an archive class
+        (``_list_readable``), so a bucket holding none sends no request more."""
+        return await batch.bulk_readable(
+            hashes,
+            concurrency,
+            open_client=self._client,
+            readable_one=self._head_readable,
+            list_readable=self._list_readable,
+            prefix=self._prefix,
+            label="S3",
+            metric="storage.bulk_readable",
+        )
+
     async def object_sizes(
         self, hashes: list[str], concurrency: int = batch.DEFAULT_CONCURRENCY
-    ) -> dict[str, int | None]:
+    ) -> dict[str, int | exceptions.RemoteError | None]:
         """The size of each cache object of ``hashes``, from one HEAD each, None for one S3
-        lacks (``batch.object_sizes``)."""
+        lacks, or the error of its HEAD, each object's answer its own (``batch.object_sizes``)."""
         return await batch.object_sizes(
             hashes,
             concurrency,

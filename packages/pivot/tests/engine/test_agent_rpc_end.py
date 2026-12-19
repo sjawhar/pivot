@@ -608,8 +608,7 @@ class _HeldMethod:
         _pipeline: object,
         stage: str,
         _template: object,
-        _remote: object,
-        _targets: object,
+        _predicted: object,
     ) -> types.StageExplanation:
         self.hold()
         return types.StageExplanation(

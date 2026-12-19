@@ -4514,6 +4514,12 @@ class MissingTrackedFiles(NamedTuple):
     it for the restores after them: a prediction's foreseen restores start from it. Empty in
     the run's own result."""
 
+    @property
+    def restorable_tracked(self) -> tracked_restore.RestorableTracked:
+        """``restorable``, ``linked`` and ``writable``: the paths the restore brings back, as a
+        prediction's expansion and walk count them."""
+        return tracked_restore.RestorableTracked(self.restorable, self.linked, self.writable)
+
 
 def _planned_restores(
     tracked_files: Mapping[str, track.PvtData],

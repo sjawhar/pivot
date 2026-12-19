@@ -1210,46 +1210,44 @@ class Published:
             )
         )
 
+    def _download_publishes(self, key: str) -> bool:
+        """Whether a download publishes the object ``key`` where the cache lacks it now: a
+        download fetches it (``objects``), neither the configured nor the legacy cache holds it,
+        and nothing stands at its path."""
+        cache_dir = self.cache_dir
+        return (
+            cache_dir is not None
+            and key in self.objects
+            and resolve_cache_object_path(cache_dir, key, notice=False) is None
+            and not os.path.lexists(get_cache_path(cache_dir, key))
+        )
+
     def link_key(self, path: str | os.PathLike[str]) -> str | None:
         """The object the symlink ``path`` names in the configured cache
-        (``_symlink_cache_key``) where a download publishes it there: neither the configured nor
-        the legacy cache holds it, so the run's download fetches it, and nothing stands at its
-        path. The link is then that object's file once the run's downloads ran, as
-        ``_cache_object_key`` finds it; else None, the run's own answer."""
+        (``_symlink_cache_key``) where a download publishes it there
+        (``_download_publishes``). The link is then that object's file once the run's downloads
+        ran, as ``_cache_object_key`` finds it; else None, the run's own answer."""
         cache_dir = self.cache_dir
         if cache_dir is None or not self.objects:
             return None
         if self._root is None:
             self._root = resolve_cache_root(cache_dir)
         key = _symlink_cache_key(path, self._root)
-        if (
-            key is None
-            or key not in self.objects
-            or resolve_cache_object_path(cache_dir, key, notice=False) is not None
-            or os.path.lexists(get_cache_path(cache_dir, key))
-        ):
-            return None
-        return key
+        return key if key is not None and self._download_publishes(key) else None
 
     def linked_bytes(self, path: str | os.PathLike[str]) -> bytes | None:
         """The bytes the run reads through the symlink ``path`` once its downloads ran, where it
-        names an object a download publishes (``link_key``, ``object_bytes``); else None."""
+        names an object a download publishes (``link_key``), read from the remote
+        (``read_object``); else None, as ``object_bytes`` gives."""
         key = self.link_key(path)
-        return None if key is None else self.object_bytes(key)
+        return None if key is None or self.read_object is None else self.read_object(key)
 
     def object_bytes(self, key: str) -> bytes | None:
         """The bytes of the object ``key`` once the run's downloads ran, where a download
-        publishes it and the cache lacks it now: read from the remote (``read_object``); None
-        where no download publishes it, the cache holds it (read it there), the walk reads no
-        remote, or the read fails."""
-        cache_dir = self.cache_dir
-        if (
-            cache_dir is None
-            or self.read_object is None
-            or key not in self.objects
-            or resolve_cache_object_path(cache_dir, key, notice=False) is not None
-            or os.path.lexists(get_cache_path(cache_dir, key))
-        ):
+        publishes it and the cache lacks it now (``_download_publishes``): read from the remote
+        (``read_object``); None where no download publishes it, the cache holds it (read it
+        there), the walk reads no remote, or the read fails."""
+        if self.read_object is None or not self._download_publishes(key):
             return None
         return self.read_object(key)
 
@@ -3016,6 +3014,7 @@ def restore_preflight_problem(
     foreseen: ForeseenRestores | None = None,
     *,
     checkout_modes: list[CheckoutMode] | None = None,
+    stale_writable: set[pathlib.Path] | None = None,
 ) -> OSError | None:
     """The checks a stage's restore makes before it calls ``restore_from_cache``, as reads tell,
     or the error the first one meets: the run makes them itself (``store.WorkspaceStore``'s
@@ -3025,10 +3024,12 @@ def restore_preflight_problem(
     then, for a single file, a cache object this user cannot read, where a checkout mode opens it
     (``_fstat_staged`` opens a link or a symlink, a copy reads it; a link mode whose object's
     owner execute bit is not the one the record holds is skipped unopened, ``_opens_object``),
-    named by the object. A directory's restore first removes the stale restore temporaries beside
-    ``path``, whose chmods the write check reads (``_stale_cleanup_writable``). A prediction gives
-    ``foreseen``, whose ``writable`` directories its earlier restores made writable; the
-    temporaries' chmods are left to ``restore_problem`` to record, at the call's own point."""
+    named by the object. A directory's restore removes the stale restore temporaries beside
+    ``path`` once its whole tree is looked up, and the write check reads their chmods
+    (``_stale_cleanup_writable``). A prediction gives ``foreseen``, whose ``writable``
+    directories its earlier restores made writable, and ``stale_writable``, which gains them with
+    those chmods where every check passes: ``restore_problem`` records it at the point of the
+    call that makes the chmods, so a tree lookup that fails first leaves none."""
     problem = _parent_dirs_problem(path.parent)
     if problem is not None:
         return problem
@@ -3050,6 +3051,8 @@ def restore_preflight_problem(
             )
         ):
             return state_dir_mod.os_error(errno.EACCES, cache_path)
+    if stale_writable is not None:
+        stale_writable.update(made)
     return None
 
 
@@ -3115,6 +3118,7 @@ def restore_problem(
     checkout_modes: list[CheckoutMode] | None = None,
     before_swap: Callable[[pathlib.Path], None] | None = None,
     held_only: Literal[False] = False,
+    stale_writable: Collection[pathlib.Path] | None = None,
 ) -> OSError | exceptions.CacheError | None: ...
 
 
@@ -3129,6 +3133,7 @@ def restore_problem(
     checkout_modes: list[CheckoutMode] | None = None,
     before_swap: Callable[[pathlib.Path], None] | None = None,
     held_only: Literal[True],
+    stale_writable: Collection[pathlib.Path] | None = None,
 ) -> OSError | exceptions.CacheError | Literal[False] | None: ...
 
 
@@ -3142,6 +3147,7 @@ def restore_problem(  # noqa: PLR0913 - the output beside how its restore checks
     checkout_modes: list[CheckoutMode] | None = None,
     before_swap: Callable[[pathlib.Path], None] | None = None,
     held_only: bool = False,
+    stale_writable: Collection[pathlib.Path] | None = None,
 ) -> OSError | exceptions.CacheError | Literal[False] | None:
     """What ``restore_from_cache`` of ``output_hash`` at ``path``, with its lock in
     ``foreseen.state_dir``, meets before it writes, as reads tell, in its order: the error it
@@ -3152,16 +3158,19 @@ def restore_problem(  # noqa: PLR0913 - the output beside how its restore checks
     For a directory, the lookup of the cache's whole tree of it (``restore_tree``, with
     ``foreseen.refused``), an ``OSError`` of which comes first. Then the make of the directory
     ``path`` goes in (``_parent_dirs_problem``); for a directory, the read of that directory for
-    its stale temporaries, and their removal, which refuses nothing; the make of the lock's
-    directory and the open of its lock (``restore_lock``). Then the removal of what a killed
-    restore left (``_cleanup_problem``). Then each link or copy it checks out with
-    ``checkout_modes``, in its order (``_checkouts_problem``), then the rename of the entry at
-    ``path`` aside before the staged entry takes its place (``removal.swap_problem``). An object
-    the cache does not hold yet is foreseen as the run's download publishes it, read-only and not
-    executable. Each directory the call makes writable stays writable for the rest of the run, so
-    ``foreseen.writable`` gains it where the call makes it so, whatever the call meets after: in
-    the stale temporaries' removal (``_stale_cleanup_writable``), in its cleanup
-    (``_cleanup_problem``) and at a file's first staged entry (``_checkout_problem``).
+    its stale temporaries, and their removal, which refuses nothing: ``stale_writable`` gives
+    the directories a stage's checks before the call foresaw writable after it
+    (``restore_preflight_problem``), and without it (a tracked restore, which makes no such
+    checks) the removal is foreseen here; the make of the lock's directory and the open of its
+    lock (``restore_lock``). Then the removal of what a killed restore left (``_cleanup_problem``).
+    Then each link or copy it checks out with ``checkout_modes``, in its order
+    (``_checkouts_problem``), then the rename of the entry at ``path`` aside before the staged
+    entry takes its place (``removal.swap_problem``). An object the cache does not hold yet is
+    foreseen as the run's download publishes it, read-only and not executable. Each directory the
+    call makes writable stays writable for the rest of the run, so ``foreseen.writable`` gains it
+    where the call makes it so, whatever the call meets after: in the stale temporaries' removal
+    (``_stale_cleanup_writable``), in its cleanup (``_cleanup_problem``) and at a file's first
+    staged entry (``_checkout_problem``).
 
     ``held_only`` says that only the objects the cache holds now are available (a tracked
     restore's, which downloads nothing): an object missing where the call looks it up gives
@@ -3174,7 +3183,7 @@ def restore_problem(  # noqa: PLR0913 - the output beside how its restore checks
     try:
         tree = (
             restore_tree(output_hash, cache_dir, modes, foreseen.refused)
-            if is_dir_hash(output_hash)
+            if "nfiles" in output_hash
             else None
         )
         if (
@@ -3188,11 +3197,14 @@ def restore_problem(  # noqa: PLR0913 - the output beside how its restore checks
     problem = _parent_dirs_problem(directory)
     if problem is not None:
         return problem
-    if is_dir_hash(output_hash) and os.path.isdir(directory) and not os.access(directory, os.R_OK):
+    if "nfiles" in output_hash and os.path.isdir(directory) and not os.access(directory, os.R_OK):
         # A directory restore lists the directory for its stale temporaries before it locks
         return state_dir_mod.os_error(errno.EACCES, directory)
-    if is_dir_hash(output_hash):
-        _stale_cleanup_writable(directory, foreseen.writable)
+    if "nfiles" in output_hash:
+        if stale_writable is None:
+            _stale_cleanup_writable(directory, foreseen.writable)
+        else:
+            foreseen.writable.update(stale_writable)
     problem = _restore_lock_problem(path, foreseen.state_dir) or _cleanup_problem(
         path, output_hash, before_swap, foreseen
     )
@@ -3231,7 +3243,7 @@ def _cleanup_problem(
     token = _restore_target_token(path)
     orphans = (
         _fresh_restore_orphans(path, token)
-        if is_dir_hash(output_hash)
+        if "nfiles" in output_hash
         else iter(((restore_staging_path(path, token), False),))
     )
     for orphan, backup in orphans:

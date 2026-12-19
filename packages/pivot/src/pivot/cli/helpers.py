@@ -6,7 +6,7 @@ import functools
 import importlib
 import pathlib
 import sys
-from typing import TYPE_CHECKING, Any, NamedTuple, cast, override
+from typing import TYPE_CHECKING, Any, cast, override
 
 import click
 from tqdm.asyncio import tqdm as async_tqdm
@@ -19,13 +19,14 @@ if TYPE_CHECKING:
     from pivot.cli import CliContext
     from pivot.config import CheckoutMode
     from pivot.engine.start import Start
+    from pivot.executor.tracked_restore import RestorableTracked
     from pivot.expansion import Expansion
     from pivot.registry import PipelineLike, RegistryStageInfo
     from pivot.remote.run_cache import RemoteRef, RowPush
     from pivot.status import WalkResult
     from pivot.storage import listing, track
     from pivot.storage.store import WorkspaceStore
-    from pivot.types import ArtifactIdentity, HashInfo, OnError
+    from pivot.types import ArtifactIdentity, OnError
 
 from pivot import display, exceptions, names, project
 from pivot.cli import decorators as cli_decorators
@@ -95,17 +96,16 @@ def expand_mapped_stages(  # noqa: PLR0913 - status.expand_current's options
     known: WalkResult | None = None,
     jobs: int | None = None,
     pullable: bool = False,
-    restorable: Mapping[str, track.PvtData] | None = None,
-    linked: Collection[str] = (),
-    writable: Collection[pathlib.Path] = (),
+    restorable: RestorableTracked | None = None,
     listing_errors: dict[ArtifactIdentity, OSError] | None = None,
     writes: bool = True,
 ) -> tuple[Expansion, WalkResult]:
     """Expand each mapped stage of the Pipeline in context whose producer is current, for a
     command that lists or moves stages (``status.expand_current``, its options as it takes
     them; ``jobs``, `pivot pull`'s limit on ``remote``'s requests at once, None for the
-    backends' default), so the stages it lists hold the instances. Returns the expansion with the
-    walk, which a command with ``remote`` passes on as ``known`` once settled."""
+    backends' default; ``restorable``, the missing tracked paths a restore brings back first),
+    so the stages it lists hold the instances. Returns the expansion with the walk, which a
+    command with ``remote`` passes on as ``known`` once settled."""
     # The CLI keeps pivot.remote out of import time, so the default is read here
     from pivot import status as status_mod
     from pivot.remote import batch
@@ -119,8 +119,6 @@ def expand_mapped_stages(  # noqa: PLR0913 - status.expand_current's options
         jobs=batch.DEFAULT_CONCURRENCY if jobs is None else jobs,
         pullable=pullable,
         restorable=restorable,
-        linked=linked,
-        writable=writable,
         listing_errors=listing_errors,
         writes=writes,
     )
@@ -380,14 +378,16 @@ def refuse_as_the_pool_start(pipeline: PipelineLike, walked: WalkResult) -> None
     worker_pool.refuse_hidden_dependencies(registry.loader_modules(pipeline))
 
 
-def run_removed_instances(targets: list[str] | None) -> dict[str, str]:
+def run_removed_instances(targets: list[str] | None, remote: RemoteRef | None) -> dict[str, str]:
     """The instances no plan holds that a ``pivot repro`` of ``targets``, names as ``pivot
     status`` takes them, removes (``status.removed_instances``), each with its mapped stage or
     stage, by the plan that run starts with (``predicted_start``) and that plan's walk
     (``status.walk_plan``), both made silently on a copy of the pipeline, so the instances the
-    command's own walk added stay; none where that run refuses before any stage. A file that
-    cannot be read (``OSError``) counts as such a refusal where the start raises it. The walk's
-    expansion of a mapped stage fails that stage with such an error, as the run's does
+    command's own walk added stay; none where that run refuses before any stage. The walk reads
+    the command's run-cache remote ``remote``, as the run reads its rows, so a producer the run
+    restores from a remote row expands its mapped stage here too. A file that cannot be read
+    (``OSError``) counts as such a refusal where the start raises it. The walk's expansion of a
+    mapped stage fails that stage with such an error, as the run's does
     (``expansion.plan_reached``), so the stage loses no orphan. An instance whose lock cannot be
     read raises nothing there: the run adds it, fails it alone and still removes the orphans.
     ``pivot status`` asks only this, so it promises exactly the removals the run makes, and it
@@ -423,7 +423,7 @@ def run_removed_instances(targets: list[str] | None) -> dict[str, str]:
         )
     except (exceptions.PivotError, OSError):
         return {}
-    walked = status_mod.walk_plan(copy, started, None, force=False, writes=False)
+    walked = status_mod.walk_plan(copy, started, remote, force=False, writes=False)
     return status_mod.removed_instances(copy, walked)
 
 
@@ -478,37 +478,28 @@ def own_member_skip(
     )
 
 
-class RestorableTracked(NamedTuple):
-    """The tracked paths an untargeted checkout restores before any stage reads them
-    (``restorable_tracked_files``)."""
-
-    files: dict[str, track.PvtData]
-    """Each such path, with its ``.pvt`` data."""
-    linked: frozenset[str]
-    """Each directory of ``files`` that the restore links as the cache's whole tree, a symlink
-    to that tree (``executor.tracked_restore.links_tree``)."""
-    writable: frozenset[pathlib.Path]
-    """Each directory whose owner write bit the restore of a path of ``files`` sets, as it meets
-    no problem (``cache.ForeseenRestores.writable``): the stages' restores after it start from
-    them."""
-
-
 def restorable_tracked_files(
     cache_dir: pathlib.Path,
     tracked: Mapping[str, track.PvtData],
     *,
     checkout_modes: list[CheckoutMode],
+    force: bool = False,
     listing_errors: dict[pathlib.Path, OSError] | None = None,
 ) -> RestorableTracked:
     """The paths of ``tracked`` (the checkout's discovered ``.pvt`` files) the workspace lacks
     whose objects the cache at ``cache_dir`` (the cache object root) holds: a file's object, or
     a directory's listing and every file object it names; with each directory that the restore
-    with ``checkout_modes`` links as the cache's whole tree, and each directory a restore that
-    meets no problem makes writable. A checkout with no targets restores them before any stage
-    reads them, so its expansion of the mapped stages (``expand_mapped_stages``'s
-    ``restorable``, ``linked`` and ``writable``) counts them as present at their recorded hash,
-    a linked one as the symlink it becomes, and starts from those write bits. Checkout restores
-    these paths at once, in no order, so each one's bits are foreseen from none of the others'.
+    with ``checkout_modes`` links as the cache's whole tree, and each directory the restores make
+    writable. A checkout with no targets restores them before any stage reads them, so its
+    expansion of the mapped stages (``expand_mapped_stages``'s ``restorable``) counts them as
+    present at their recorded hash, a linked one as the symlink it becomes, and starts from those
+    write bits. Checkout starts their restores in the order of ``tracked`` (one task per path,
+    ``_checkout_restore``), so each is foreseen after the ones before it, through one
+    ``cache.ForeseenRestores`` (``executor.tracked_restore.foresee_restore``), as the run's plan
+    foresees its restores in its own order; restores that run at once are foreseen as if each
+    ended before the next began. With ``force`` (`pivot checkout --force`), which replaces each
+    tracked path the workspace holds too, that replacement is foreseen in its turn, with the
+    entry in place, for the bits it sets; such a path is not one of ``files``.
 
     This is not the run's rule (``executor.core.verify_tracked_files``): the run stops
     before any stage when one tracked path cannot be restored, while checkout restores and
@@ -519,7 +510,7 @@ def restorable_tracked_files(
     from pivot import config, types
     from pivot.executor import tracked_restore
     from pivot.storage import cache as cache_mod
-    from pivot.storage import naming, ownership
+    from pivot.storage import naming
     from pivot.storage import track as track_mod
 
     project_root = project.get_project_root()
@@ -531,72 +522,49 @@ def restorable_tracked_files(
     )
     files = dict[str, track_mod.PvtData]()
     linked = set[str]()
-    writable = set[pathlib.Path]()
-
-    def foresee(path: str, record: HashInfo, members: listing.DirListing | None) -> None:
-        """Add to ``writable`` the bits the restore of ``path`` sets, where it meets no
-        problem (``cache.restore_problem``, with the swap check checkout's restore makes)."""
-        target = ownership.ForcedRestore(
-            replacement=ownership.tracked_restore(pathlib.Path(path)),
-            restored=record,
-            claims=None,
-        )
-        if members is not None:
-            target["restored_members"] = members
-        trial = cache_mod.ForeseenRestores(links_refused, set[pathlib.Path](), state_dir())
-        try:
-            problem = cache_mod.restore_problem(
-                pathlib.Path(path),
-                record,
-                cache_dir,
-                trial,
-                members=members,
-                checkout_modes=checkout_modes,
-                before_swap=functools.partial(ownership.refuse_swap, project_root, target),
-                held_only=True,
-            )
-        except OSError:
-            return
-        if problem is None:
-            writable.update(trial.writable)
-
+    foreseen: cache_mod.ForeseenRestores | None = None
     for path, data in tracked.items():
-        if pathlib.Path(path).exists():
+        present = pathlib.Path(path).exists()
+        if present and not force:
             continue
         record = track_mod.pvt_to_hash_info(data)
-        if not types.is_dir_hash(record):
-            if cache_mod.resolve_cache_object_path(cache_dir, record["hash"]) is not None:
-                files[path] = data
-                foresee(path, record, None)
-            continue
-        try:
-            members = track_mod.tracked_members(
-                pathlib.Path(path), data, cache_dir, published=cache_mod.Published(cache_dir)
-            )
-        except (exceptions.ListingMissingError, exceptions.CorruptListingError):
-            continue
-        except OSError as error:
-            if listing_errors is None:
-                raise
-            listing_errors[pathlib.Path(path)] = error
-            continue
+        members: listing.DirListing | None = None
+        if types.is_dir_hash(record):
+            try:
+                members = track_mod.tracked_members(
+                    pathlib.Path(path), data, cache_dir, published=cache_mod.Published(cache_dir)
+                )
+            except (exceptions.ListingMissingError, exceptions.CorruptListingError):
+                continue
+            except OSError as error:
+                if listing_errors is None:
+                    raise
+                listing_errors[pathlib.Path(path)] = error
+                continue
+        hashes = [record["hash"]] if members is None else [e["hash"] for e in members["files"]]
         if not all(
-            cache_mod.resolve_cache_object_path(cache_dir, entry["hash"]) is not None
-            for entry in members["files"]
+            cache_mod.resolve_cache_object_path(cache_dir, content_hash) is not None
+            for content_hash in hashes
         ):
             continue
-        files[path] = data
-        foresee(path, record, members)
-        if tracked_restore.links_tree(
+        if foreseen is None:
+            foreseen = cache_mod.ForeseenRestores(links_refused, set[pathlib.Path](), state_dir())
+        foresight = tracked_restore.foresee_restore(
             pathlib.Path(path),
             record,
             members,
-            cache_dir.parent,
+            cache_dir,
             checkout_modes,
-            links_refused=links_refused,
-        ):
+            foreseen=foreseen,
+            project_root=project_root,
+        )
+        if present:
+            continue
+        files[path] = data
+        if foresight.linked:
             linked.add(path)
-    return RestorableTracked(files, frozenset(linked), frozenset(writable))
+    writable = frozenset[pathlib.Path]() if foreseen is None else frozenset(foreseen.writable)
+    return tracked_restore.RestorableTracked(files, frozenset(linked), writable)
 
 
 def _json_default(obj: Any) -> Any:  # noqa: ANN401 - json.dumps default requires Any
