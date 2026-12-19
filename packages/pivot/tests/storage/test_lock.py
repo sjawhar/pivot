@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import logging
+import os
 import posixpath
 import sys
 import threading
@@ -12,7 +14,7 @@ import yaml
 
 from pivot import exceptions, project, yaml_config
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, listing, lock
+from pivot.storage import cache, listing, lock, workspace
 from pivot.types import (
     ArtifactIdentity,
     DepEntry,
@@ -23,7 +25,7 @@ from pivot.types import (
     OutEntry,
     StorageLockData,
 )
-from tests import deep_input_support, recursion_gc_cases, recursion_gc_support, xxh64_forge
+from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support, xxh64_forge
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -1387,11 +1389,11 @@ def test_entry_hash_info_uses_file_count_to_identify_a_directory(
 def test_find_orphaned_locks_empty_dir(tmp_path: Path) -> None:
     stages_dir = tmp_path / "stages"
     stages_dir.mkdir()
-    assert lock.find_orphaned_locks(stages_dir, {"train", "test"}) == []
+    assert lock.find_orphaned_locks(stages_dir, {"train", "test"}, workspace.DISK) == []
 
 
 def test_find_orphaned_locks_nonexistent_dir(tmp_path: Path) -> None:
-    assert lock.find_orphaned_locks(tmp_path / "nope", {"train"}) == []
+    assert lock.find_orphaned_locks(tmp_path / "nope", {"train"}, workspace.DISK) == []
 
 
 def test_find_orphaned_locks_all_registered(tmp_path: Path) -> None:
@@ -1399,7 +1401,7 @@ def test_find_orphaned_locks_all_registered(tmp_path: Path) -> None:
     stages_dir.mkdir()
     (stages_dir / "train.lock").touch()
     (stages_dir / "test.lock").touch()
-    assert lock.find_orphaned_locks(stages_dir, {"train", "test"}) == []
+    assert lock.find_orphaned_locks(stages_dir, {"train", "test"}, workspace.DISK) == []
 
 
 def test_find_orphaned_locks_detects_orphans(tmp_path: Path) -> None:
@@ -1409,7 +1411,7 @@ def test_find_orphaned_locks_detects_orphans(tmp_path: Path) -> None:
     (stages_dir / "old_stage.lock").touch()
     (stages_dir / "renamed@legacy.lock").touch()
 
-    orphans = lock.find_orphaned_locks(stages_dir, {"train"})
+    orphans = lock.find_orphaned_locks(stages_dir, {"train"}, workspace.DISK)
     assert orphans == ["old_stage", "renamed@legacy"]
 
 
@@ -1420,7 +1422,9 @@ def test_find_orphaned_locks_nested_directories(tmp_path: Path) -> None:
     (stages_dir / "base" / "base_test.lock").touch()
     (stages_dir / "old_root_stage.lock").touch()
 
-    orphans = lock.find_orphaned_locks(stages_dir, {"base/base_train", "base/base_test"})
+    orphans = lock.find_orphaned_locks(
+        stages_dir, {"base/base_train", "base/base_test"}, workspace.DISK
+    )
     assert orphans == ["old_root_stage"]
 
 
@@ -1740,6 +1744,126 @@ def test_stage_lock_load_and_committed_deep_yaml_under_safeloader(
     assert stage_lock.path.read_bytes() == content
 
 
+def _helper_unsafe_lock(output_path: str) -> str:
+    """A current-schema lock whose output path is not project-relative."""
+    return yaml.safe_dump(
+        {
+            "schema_version": lock.SCHEMA_VERSION,
+            "code_manifest": {"self:stage": "h"},
+            "params": {},
+            "deps": [],
+            "outs": [{**_OUT, "path": output_path}],
+        }
+    )
+
+
+def _helper_rewrite(path: Path, text: str) -> None:
+    """Write ``text`` at ``path`` with a modification time a second past the old one, so the
+    file reads as changed whatever the file system's time resolution."""
+    mtime_ns = path.stat().st_mtime_ns + 1_000_000_000
+    path.write_text(text)
+    os.utime(path, ns=(mtime_ns, mtime_ns))
+
+
+# Each warning a lock read gives: the lock as first written, as written again, and what the
+# warning says
+_WARNED_LOCKS = [
+    pytest.param("deps: [unclosed\n", "outs: {unclosed\n", "Failed to parse", id="does-not-parse"),
+    pytest.param(
+        recursion_gc_cases._helper_storage_yaml(550),
+        recursion_gc_cases._helper_storage_yaml(551),
+        "YAML is nested too deep",
+        id="nested-too-deep",
+    ),
+    pytest.param(
+        _helper_unsafe_lock("/tmp/output.txt"),
+        _helper_unsafe_lock("/tmp/other.txt"),
+        "failed validation",
+        id="unsafe-path",
+    ),
+]
+
+
+@pytest.mark.parametrize(("first", "second", "named"), _WARNED_LOCKS)
+def test_a_lock_read_names_each_warning_once_until_the_lock_changes_on_disk(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    first: str,
+    second: str,
+    named: str,
+) -> None:
+    """The run and each prediction read a stage's lock under READ and again under WRITE, and a
+    watch, serve or API process reads it again at each call: a warning names the lock once
+    while the file is unchanged on disk, and once more after it changes."""
+    monkeypatch.setattr(yaml_config, "Loader", yaml.SafeLoader)
+    stage_lock = lock.StageLock("p/stage", tmp_path)
+    stage_lock.path.parent.mkdir(parents=True)
+    stage_lock.path.write_text(first)
+
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.lock"):
+        assert stage_lock.read() is None
+        assert stage_lock.read() is None
+        _helper_rewrite(stage_lock.path, second)
+        assert stage_lock.read() is None
+        assert stage_lock.read() is None
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == 2, messages
+    assert all(str(stage_lock.path) in message and named in message for message in messages)
+
+
+def test_a_lock_that_cannot_be_parsed_again_after_a_clean_read_is_named_again(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A read that parses the lock shows its parse failure gone, so the same broken lock put
+    back at its old modification time (a copy that keeps its times) is named again."""
+    stage_lock = lock.StageLock("p/stage", tmp_path)
+    stage_lock.path.parent.mkdir(parents=True)
+    broken = "deps: [unclosed\n"
+
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.lock"):
+        stage_lock.path.write_text(broken)
+        os.utime(stage_lock.path, ns=(1_000_000_000, 1_000_000_000))
+        assert stage_lock.read() is None
+        stage_lock.write(LockData(code_manifest={}, params={}, dep_hashes={}, output_hashes={}))
+        assert stage_lock.read() is not None
+        stage_lock.path.write_text(broken)
+        os.utime(stage_lock.path, ns=(1_000_000_000, 1_000_000_000))
+        assert stage_lock.read() is None
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == 2, messages
+    assert all("Failed to parse" in message for message in messages), messages
+
+
+@pytest.mark.parametrize(("first", "second", "named"), _WARNED_LOCKS)
+def test_a_lock_read_without_warn_names_nothing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    first: str,
+    second: str,
+    named: str,
+) -> None:
+    """A worker reads its stage's lock after its coordinator's settle named each warning of it:
+    that read names none, and a later read that warns still names the lock."""
+    del second
+    monkeypatch.setattr(yaml_config, "Loader", yaml.SafeLoader)
+    stage_lock = lock.StageLock("p/stage", tmp_path)
+    stage_lock.path.parent.mkdir(parents=True)
+    stage_lock.path.write_text(first)
+
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.lock"):
+        assert stage_lock.read(warn=False) is None
+        silent = list(caplog.records)
+        assert stage_lock.read() is None
+
+    assert silent == [], silent
+    (record,) = caplog.records
+    assert named in record.getMessage()
+
+
 def test_stage_lock_stack_allowed_yaml_reads_nested_params(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1773,3 +1897,51 @@ def test_record_instance_of_stack_allowed_params_records_membership(tmp_path: Pa
     restored = stage_lock.read()
     assert restored is not None and "instance_of" in restored and restored["instance_of"] == "p/s"
     assert restored["params"] == {"x": nested}
+
+
+@pytest.mark.parametrize("dangling", ["stages", "stages/p"], ids=["stages-directory", "own"])
+def test_write_problem_foresees_a_symlink_to_nothing_on_the_way_as_the_write_meets_it(
+    tmp_path: Path, dangling: str
+) -> None:
+    """A symlink to nothing stands at the stages directory, or at the lock's own directory: the
+    lock write's make of that directory fails on it with EEXIST, naming it, and so does the
+    prediction of the write (``write_problem``)."""
+    state_dir = tmp_path / ".pivot"
+    (state_dir / dangling).parent.mkdir(parents=True)
+    (state_dir / dangling).symlink_to(tmp_path / "nowhere")
+    stage_lock = lock.StageLock("p/stage", state_dir / "stages")
+
+    foreseen = stage_lock.write_problem(workspace.DISK)
+    with pytest.raises(OSError) as met:
+        stage_lock.write(LockData(code_manifest={}, params={}, dep_hashes={}, output_hashes={}))
+
+    assert foreseen is not None
+    assert (type(foreseen), foreseen.errno, str(foreseen.filename)) == (
+        type(met.value),
+        met.value.errno,
+        str(met.value.filename),
+    )
+    assert met.value.errno == errno.EEXIST
+
+
+def test_write_problem_checks_a_symlinked_lock_where_its_replace_lands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lock that is a symlink into a filesystem mounted read-only: the write replaces the link
+    in the stages directory, which is writable, and never writes the link's target, so the
+    prediction of the write (``write_problem``) foresees no EROFS either."""
+    mounted = tmp_path / "mounted"
+    mounted.mkdir()
+    target = mounted / "stage.lock"
+    target.write_text("elsewhere\n")
+    stage_lock = lock.StageLock("p/stage", tmp_path / ".pivot" / "stages")
+    stage_lock.path.parent.mkdir(parents=True)
+    stage_lock.path.symlink_to(target)
+    helpers.mount_read_only(monkeypatch, mounted)
+
+    foreseen = stage_lock.write_problem(workspace.DISK)
+    stage_lock.write(LockData(code_manifest={}, params={}, dep_hashes={}, output_hashes={}))
+
+    assert foreseen is None
+    assert not stage_lock.path.is_symlink()
+    assert target.read_text() == "elsewhere\n"

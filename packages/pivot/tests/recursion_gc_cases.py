@@ -1096,7 +1096,9 @@ def _helper_prepare_w28a(path: pathlib.Path) -> _Call:
     stage_lock = lock.StageLock("p/s", stages)
     stage_lock.path.parent.mkdir(parents=True, exist_ok=True)
     stage_lock.path.write_text(_helper_storage_yaml(550))
-    return functools.partial(_helper_with_safeloader, stage_lock._load)
+    return functools.partial(
+        _helper_with_safeloader, functools.partial(stage_lock._load, warn=True)
+    )
 
 
 def _helper_error_w28a(path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
@@ -1105,7 +1107,8 @@ def _helper_error_w28a(path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase
     stage_lock.path.parent.mkdir(parents=True, exist_ok=True)
     stage_lock.path.write_text(": [\n")
     return _helper_error(
-        functools.partial(_helper_with_safeloader, stage_lock._load), (None, None, "")
+        functools.partial(_helper_with_safeloader, functools.partial(stage_lock._load, warn=True)),
+        (None, None, ""),
     )
 
 
@@ -1238,7 +1241,13 @@ def _helper_prepare_w31a(_path: pathlib.Path) -> _Call:
     content = _helper_storage_yaml(550).encode()
     return functools.partial(
         _helper_with_safeloader,
-        functools.partial(restore._parse_lock_data_from_bytes, content),
+        functools.partial(
+            restore._parse_lock_data_from_bytes,
+            content,
+            rel_path=".pivot/stages/p/s.lock",
+            rev="HEAD",
+            commit="c0ffee",
+        ),
     )
 
 
@@ -1246,7 +1255,13 @@ def _helper_error_w31a(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCas
     return _helper_error(
         functools.partial(
             _helper_with_safeloader,
-            functools.partial(restore._parse_lock_data_from_bytes, b": [\n"),
+            functools.partial(
+                restore._parse_lock_data_from_bytes,
+                b": [\n",
+                rel_path=".pivot/stages/p/s.lock",
+                rev="HEAD",
+                commit="c0ffee",
+            ),
         ),
         (None, None, ""),
     )
@@ -1692,6 +1707,7 @@ def _helper_prepare_w12b_parse_lock_contents(_path: pathlib.Path) -> _Call:
             ["p/s"],
             {".pivot/stages/p/s.lock": content},
             ".pivot/stages",
+            "0" * 40,
         ),
     )
 
@@ -1707,6 +1723,7 @@ def _helper_error_w12b_parse_lock_contents(
                 ["p/s"],
                 {".pivot/stages/p/s.lock": b"{"},
                 ".pivot/stages",
+                "0" * 40,
             ),
         ),
         (None, {"p/s": None}, ""),

@@ -94,7 +94,15 @@ import pydantic
 import pytest
 from cloudpickle import cloudpickle as cloudpickle_module
 
-from pivot import compose, exceptions, loaded_source, parameters, project, stage_def
+from pivot import (
+    compose,
+    decision_inputs,
+    exceptions,
+    loaded_source,
+    parameters,
+    project,
+    stage_def,
+)
 from pivot import types as pivot_types
 from pivot.executor import core as executor_core
 from pivot.executor import worker
@@ -10339,9 +10347,10 @@ def _helper_submission_info(
     monkeypatch.setattr(project, "_project_root_cache", tmp_path)
     with compose.Pipeline("transport", root=tmp_path) as pipeline:
         _helper_submission_stage()
+    stage_info = pipeline.get_stage("transport/_helper_submission_stage")
     return executor_core.prepare_worker_info(
-        pipeline.get_stage("transport/_helper_submission_stage"),
-        pipeline,
+        stage_info,
+        decision_inputs.stage_code(pipeline, stage_info, tmp_path),
         parameters.ParamsOverrides(),
         "transport-run",
         True,
@@ -10355,7 +10364,6 @@ def _helper_submission_info(
             input_bindings=pipeline.input_bindings,
             checkout_modes=[],
         ),
-        pickle_trials={},
     )
 
 

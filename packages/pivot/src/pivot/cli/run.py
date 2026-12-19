@@ -318,20 +318,32 @@ def _run_plain_mode(
     return results
 
 
-def _validate_stages_required(stages_list: list[str] | None) -> list[str]:
-    """Validate that at least one stage was provided."""
-    if not stages_list:
+def _usage_errors(
+    *, stages: tuple[str, ...], fail_fast: bool, keep_going: bool, **_options: object
+) -> None:
+    """Raise the usage error of ``pivot run``'s options: no stage, or --fail-fast with
+    --keep-going."""
+    if not stages:
         raise click.UsageError("Missing argument 'STAGES...'.")
-    return stages_list
+    _run_common.resolve_on_error(fail_fast, keep_going)
 
 
-@cli_decorators.pivot_command(allow_all=True, fail_on_partial_discovery=True)
+@cli_decorators.pivot_command(
+    allow_all=True,
+    fail_on_partial_discovery=True,
+    refuse_unusable_state_dir=True,
+    check_usage=_usage_errors,
+)
 @click.argument("stages", nargs=-1, shell_complete=completion.complete_stages)
 @click.option(
     "--force",
     "-f",
     is_flag=True,
     help="Force re-run of stages, ignoring cache",
+)
+@click.option("--dry-run", "-n", is_flag=True, help="Show what would run without executing")
+@click.option(
+    "--explain", "-e", is_flag=True, help="Show detailed breakdown of why stages would run"
 )
 @click.option(
     "--tui",
@@ -389,6 +401,8 @@ def run(
     ctx: click.Context,
     stages: tuple[str, ...],
     force: bool,
+    dry_run: bool,
+    explain: bool,
     tui_flag: bool,
     as_json: bool,
     show_output: bool,
@@ -402,7 +416,8 @@ def run(
 ) -> None:
     """Execute specified pipeline stages directly.
 
-    Runs STAGES in the order specified, without resolving dependencies.
+    Runs STAGES in the order specified, without resolving dependencies; a stage
+    runs after each other named stage whose outputs it reads.
     At least one stage name must be provided.
 
     Use 'pivot repro' to run stages with automatic dependency resolution.
@@ -411,26 +426,64 @@ def run(
     quiet = cli_ctx["quiet"]
     show_human_output = not as_json and not quiet
 
-    # Require at least one stage, then resolve bare names to registered stages. A mapped stage
-    # (Pipeline.map) or one of its instances is refused: it expands only in `pivot repro`.
-    targets = cli_helpers.stages_to_list(stages)
-    if targets:
-        pipeline = cli_helpers.get_pipeline()
-        registered = set(pipeline.list_stages())
-        templates = pipeline.list_templates()
-        for target in targets:
-            template = (
-                None if target in registered else cli_helpers.template_target(target, templates)
-            )
-            if template is not None:
-                raise expansion.single_stage_refusal(target, pipeline.get_template(template))
-    stages_list = _validate_stages_required(cli_helpers.resolve_stage_names(targets))
+    # Each target resolved as every command resolves it; a mapped stage (Pipeline.map) or one of
+    # its instances is refused: it expands only in `pivot repro`.
+    stages_list = expansion.single_stage_targets(cli_helpers.get_pipeline(), list(stages))
 
     # Validate mutual exclusions
     _run_common.validate_display_mode(tui_flag, as_json)
     _run_common.validate_show_output(show_output, tui_flag, as_json, quiet)
-    tui_log = _run_common.validate_tui_log(tui_log, as_json, tui_flag)
+    tui_log = _run_common.validate_tui_log(tui_log, as_json, tui_flag, dry_run=dry_run)
     on_error = _run_common.resolve_on_error(fail_fast, keep_going)
+
+    if explain or dry_run:
+        from pivot import status as status_mod
+        from pivot.cli import status as status_cli
+
+        # The run's start, read-only, after a --tui run's check before it: each refusal before
+        # any stage, as the run gives it, and each tracked file its restore brings back, decided
+        # as present
+        cli_helpers.refuse_as_the_tui_starts(tui=tui_flag)
+        started = cli_helpers.predicted_start(
+            stages_list,
+            single_stage=True,
+            force=force,
+            on_error=on_error,
+            all_pipelines=False,
+            allow_uncached_incremental=allow_uncached_incremental,
+            checkout_missing=checkout_missing,
+            resource_capacity=resource_capacity,
+            watching=False,
+            no_commit=no_commit,
+        )
+        pipeline = cli_helpers.get_pipeline()
+        walked = status_mod.walk_plan(
+            pipeline,
+            started,
+            None,
+            force=force,
+            single_stage=True,
+            targets=started.targets,
+            writes=False,
+        )
+        cli_helpers.refuse_as_the_pool_start(pipeline, walked)
+        _run_common.output_prediction(
+            status_cli.Explained(
+                explanations=status_mod.explanations_shown(
+                    pipeline, walked, started.targets, None, single_stage=True
+                ),
+                rows=[],
+                # The run expands no mapped stage, so it removes no instance whose key left a
+                # listing: only those its stages keep from when they were mapped, as its walk
+                # decides each removal
+                orphans=status_mod.removed_instances(pipeline, walked),
+                left_out_targets=started.left_out_targets,
+            ),
+            explain=explain,
+            as_json=as_json,
+            quiet=quiet,
+        )
+        return
 
     plan = _run_common.planned_run(stages_list, force=force, single_stage=True)
     # A hook's plan for `run` names its targets (`planned_run`); an empty list runs nothing

@@ -1,7 +1,13 @@
 """Type stubs for loky.process_executor internals."""
 
 from collections.abc import Callable
+from concurrent.futures.process import BrokenProcessPool as _BrokenProcessPool
 from typing import Any
+
+class BrokenProcessPool(_BrokenProcessPool): ...
+
+class TerminatedWorkerError(BrokenProcessPool):
+    """A worker process of the executor exited while the executor ran."""
 
 class _CallItem:
     """The feeder's queued call, with the submitted callable itself in ``fn``."""

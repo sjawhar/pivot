@@ -1,9 +1,12 @@
 """Test helpers shared by test modules: pipelines built with the compositional API or written as
 pipeline.py text, tracked files with no data or removed once tracked, a cache's whole-directory
-trees and a cache register on a read-only mount, git projects that the installed `pivot` runs in,
-the output of `pivot repro --jsonl` and its restore warnings, the dry run and the run of `pivot
-repro --all --keep-going`, the CLI's logging set up in this process and put back, sockets, a call
-that must not wait on a FIFO or a lock, an entry of each kind where a path belongs, a cache object
+trees, a directory or a cache register as a read-only mount, a directory another user owns, a
+committed producer and consumer whose producer's restore then fails, the explanations' text, its
+summary, its Status labels' outcomes and `pivot status`'s Pipeline Status section read by field,
+a moto bucket that is a project's remote, git projects that the installed `pivot` runs in, the
+output of `pivot repro --jsonl` and its restore warnings, the dry run and the run of `pivot repro
+--all --keep-going`, the CLI's logging set up in this process and put back, sockets, a call that
+must not wait on a FIFO or a lock, an entry of each kind where a path belongs, a cache object
 swapped once its lookup found it, a path removed before a call reads it, a copy that must not go
 through userspace, hard links to one cache object refused, failed or filled to the filesystem's
 limit, a directory made writable for a block, a tree member or every member of a tree made a
@@ -13,8 +16,8 @@ holds a line feed or whose conversion raises, a YAML alias chain that doubles at
 characters that reorder or break a line, a module imported before Pivot's import recorder is
 installed, venvs that CI-only tests install with uv, a stage's registry entry with one JSON
 dependency, what the coordinator sends a worker to run a stage on raw.txt and that run with its
-deferred writes applied, a stage that ran once for the worker's generation tier, and an edit a
-file watcher sees as one change."""
+deferred writes applied, an edit a file watcher sees as one change, and the cases of a test's
+full grid that ``PIVOT_DIFFERENTIAL_SEEDS`` names."""
 
 # pyright: reportMissingImports=false, reportImplicitRelativeImport=false
 
@@ -35,37 +38,60 @@ import pathlib
 import re
 import shlex
 import shutil
+import signal
 import socket
 import stat
 import subprocess
 import sys
 import textwrap
 import threading
+import time
 import typing
 import uuid
 from typing import TYPE_CHECKING, Any, NoReturn, Self, override
 
 import anyio
+import boto3
 import pytest
 
-from pivot import cli, compose, discovery, exceptions, loaders, project, registry, stage_def, types
+from pivot import (
+    cli,
+    compose,
+    config,
+    decision_inputs,
+    discovery,
+    exceptions,
+    loaders,
+    project,
+    registry,
+    skip,
+    stage_def,
+    types,
+)
 from pivot import names as stage_names
-from pivot.executor import worker
-from pivot.storage import cache, listing, naming, state, store, track
+from pivot.executor import settle, worker
+from pivot.storage import cache, listing, lock, naming, state, store, track
 from pivot.storage import mounts as mounts_module
 from tests import shell_isolation
 
 if TYPE_CHECKING:
     import multiprocessing as mp
     import types as stdlib_types
-    from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+    from collections.abc import (
+        Callable,
+        Generator,
+        Iterable,
+        Iterator,
+        Mapping,
+        Sequence,
+    )
     from multiprocessing.synchronize import Event
 
     import click.testing
 
     from pivot.registry import PipelineLike
+    from pivot.remote import run_cache
     from pivot.storage import ownership
-    from pivot.storage.store import WorkspaceStore
 
 DepValue = compose.ArtifactHandle | str | list[compose.ArtifactHandle]
 
@@ -166,6 +192,17 @@ def track_then_remove(runner: click.testing.CliRunner, root: pathlib.Path, name:
     cache.remove_output(root / name)
 
 
+def links_refused(root: pathlib.Path) -> dict[str, str]:
+    """The caches whose links a run's registration in the project at ``root`` refuses this
+    process, as a start finds them without registering (``naming.register_refuses_links``):
+    what a test that calls ``executor_core.verify_tracked_files`` outside a start passes it."""
+    return naming.register_refuses_links(
+        lambda: (config.locate_state_dir(), config.locate_cache_dir()),
+        root,
+        config.get_checkout_mode_order(),
+    )
+
+
 def cache_whole_tree(root: pathlib.Path, tracked: pathlib.Path) -> listing.DirListing:
     """Put in the cache of the project at ``root`` the whole-directory tree of tracked directory
     ``tracked``, complete and marked, as a SYMLINK commit of a stage output with the same files
@@ -174,7 +211,7 @@ def cache_whole_tree(root: pathlib.Path, tracked: pathlib.Path) -> listing.DirLi
     files = root / ".pivot" / "cache" / "files"
     record = track.read_pvt_file(track.get_pvt_path(tracked))
     assert record is not None
-    members = track.tracked_members(tracked, record, files)
+    members = track.tracked_members(tracked, record, files, published=cache.Published(files))
     twin = root / "twin"
     twin.mkdir()
     for entry in members["files"]:
@@ -201,33 +238,292 @@ def cache_whole_tree_lacking(root: pathlib.Path, tracked: pathlib.Path, relpath:
     return member_hash
 
 
+def _statvfs_read_only(
+    real: Callable[[str | os.PathLike[str]], os.statvfs_result],
+    mount: str,
+    path: str | os.PathLike[str],
+) -> os.statvfs_result:
+    """``real``'s figures for ``path``, with ``ST_RDONLY`` at or below ``mount``."""
+    found = real(path)
+    resolved = os.path.realpath(path)
+    if resolved != mount and not resolved.startswith(mount + os.sep):
+        return found
+    return os.statvfs_result((*found[:8], found.f_flag | os.ST_RDONLY, *found[9:]))
+
+
+def mount_read_only(monkeypatch: pytest.MonkeyPatch, mount: pathlib.Path) -> None:
+    """Make the directory ``mount`` behave, in this process, as a filesystem mounted read-only
+    there, which this user cannot make: ``os.statvfs`` at or below it reports ``ST_RDONLY``
+    beside its real figures."""
+    monkeypatch.setattr(
+        os, "statvfs", functools.partial(_statvfs_read_only, os.statvfs, os.path.realpath(mount))
+    )
+
+
+# The named fields among the first ten of an ``os.stat_result`` (the last three are unnamed)
+_STAT_SEQUENCE_NAMES = frozenset(
+    ("st_mode", "st_ino", "st_dev", "st_nlink", "st_uid", "st_gid", "st_size")
+)
+
+
+def _stat_owned_by_another(
+    real: Callable[..., os.stat_result],
+    directory: str,
+    path: str | os.PathLike[str] | int,
+    *args: Any,
+    **kwargs: Any,
+) -> os.stat_result:
+    """``real``'s ``os.stat`` of ``path``, naming another user as the owner of ``directory``."""
+    found = real(path, *args, **kwargs)
+    if isinstance(path, int) or kwargs.get("dir_fd") is not None:
+        return found
+    if os.path.abspath(path) != directory:
+        return found
+    fields = list(found)
+    fields[stat.ST_UID] = found.st_uid + 1
+    # The fields past the first ten (the float and nanosecond times) are given by name
+    hidden = {
+        name: getattr(found, name)
+        for name in dir(found)
+        if name.startswith("st_") and name not in _STAT_SEQUENCE_NAMES
+    }
+    return os.stat_result(fields, hidden)
+
+
+def _access_owned_by_another(
+    real: Callable[..., bool],
+    directory: str,
+    path: str | os.PathLike[str] | int,
+    mode: int,
+    *args: Any,
+    **kwargs: Any,
+) -> bool:
+    """``real``'s ``os.access``, granting no write of ``directory``."""
+    if isinstance(path, int) or kwargs.get("dir_fd") is not None or not mode & os.W_OK:
+        return real(path, mode, *args, **kwargs)
+    return os.path.abspath(path) != directory and real(path, mode, *args, **kwargs)
+
+
+def owned_by_another_user(
+    monkeypatch: pytest.MonkeyPatch, directory: pathlib.Path, mode: int
+) -> None:
+    """Make ``directory`` behave, in this process, as a directory of mode ``mode`` that another
+    user owns, which this user cannot make: it takes ``mode``, ``os.stat`` of it names another
+    owner, and ``os.access`` of it grants no write, as such a directory grants this user none."""
+    directory.chmod(mode)
+    target = os.path.abspath(directory)
+    monkeypatch.setattr(os, "stat", functools.partial(_stat_owned_by_another, os.stat, target))
+    monkeypatch.setattr(
+        os, "access", functools.partial(_access_owned_by_another, os.access, target)
+    )
+
+
+def stat_names_another_owner(monkeypatch: pytest.MonkeyPatch, *paths: pathlib.Path) -> None:
+    """Make ``os.stat`` and ``os.lstat`` of exactly ``paths``, in this process, name another user
+    as their owner, which this user cannot make; their modes and what ``os.access`` grants stay
+    as they are. A sticky directory refuses to let this user remove or rename an entry that
+    neither it nor the directory's owner owns (``removal.swap_problem`` reads both owners, the
+    entry's through ``os.lstat``), while this user may still write in the directory: a test of
+    that refusal fakes both owners and no write refusal, which ``owned_by_another_user`` would
+    add."""
+    for path in paths:
+        target = os.path.abspath(path)
+        for name in ("stat", "lstat"):
+            monkeypatch.setattr(
+                os, name, functools.partial(_stat_owned_by_another, getattr(os, name), target)
+            )
+
+
 def register_on_a_read_only_mount(
     monkeypatch: pytest.MonkeyPatch, cache_root: pathlib.Path
 ) -> None:
     """Make the register of the cache at ``cache_root`` behave, in this process, as on a
-    filesystem mounted read-only, which this user cannot make: opening a naming lock file there
+    filesystem mounted read-only (``mount_read_only``): opening a naming lock file there also
     fails with EROFS, as it does on such a mount (``naming.naming_unit`` then refuses this
-    process's links into the cache), and ``os.statvfs`` of the register reports ``ST_RDONLY``
-    beside its real figures. The links a registration refuses go to a table of this test's
-    own."""
-    register = os.path.realpath(naming.register_root(cache_root))
+    process's links into the cache). The links a registration refuses go to a table of this
+    test's own."""
+    register = naming.register_root(cache_root)
     real_open_cache_lock = cache.open_cache_lock
-    real_statvfs = os.statvfs
+    resolved = os.path.realpath(register)
 
     def open_cache_lock(path: pathlib.Path, *, dir_fd: int | None = None) -> int:
-        if dir_fd is None and os.path.realpath(path.parent) == register:
+        if dir_fd is None and os.path.realpath(path.parent) == resolved:
             raise OSError(errno.EROFS, os.strerror(errno.EROFS), str(path))
         return real_open_cache_lock(path, dir_fd=dir_fd)
 
-    def statvfs(path: str | os.PathLike[str]) -> os.statvfs_result:
-        found = real_statvfs(path)
-        if os.path.realpath(path) != register:
-            return found
-        return os.statvfs_result((*found[:8], found.f_flag | os.ST_RDONLY, *found[9:]))
-
     monkeypatch.setattr(cache, "_UNREGISTERED_ROOTS", dict[str, str]())
     monkeypatch.setattr(cache, "open_cache_lock", open_cache_lock)
-    monkeypatch.setattr(os, "statvfs", statvfs)
+    mount_read_only(monkeypatch, register)
+
+
+# p/make writes the file p/use reads
+MAKE_USE_PIPELINE = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def make(text: str) -> str:
+    return text.upper()
+
+
+@stage
+def use(made: str) -> str:
+    return made + "!"
+
+
+with Pipeline("p") as pipeline:
+    use(make(pipeline.input("in.txt")))
+"""
+
+
+def edited_producer(runner: click.testing.CliRunner, root: pathlib.Path) -> None:
+    """``MAKE_USE_PIPELINE`` at project root ``root``, both stages committed (`pivot commit`,
+    which runs nothing) over the outputs their run writes, then p/make's output edited by hand:
+    p/make's lock matches, so a run restores that output from the cache, and p/use's lock
+    matches p/make's lock."""
+    (root / "pipeline.py").write_text(MAKE_USE_PIPELINE)
+    for relative, text in (
+        ("data/raw/in.txt", "text"),
+        ("data/p/make.txt", "TEXT"),
+        ("data/p/use.txt", "TEXT!"),
+    ):
+        (root / relative).parent.mkdir(parents=True, exist_ok=True)
+        (root / relative).write_text(text)
+    committed = runner.invoke(cli.cli, ["commit"])
+    assert committed.exit_code == 0, committed.output
+    made = root / "data" / "p" / "make.txt"
+    made.unlink()  # the committed output can be a read-only link of its cache object
+    made.write_text("HAND EDITED")
+
+
+def locked_object(root: pathlib.Path) -> pathlib.Path:
+    """The cache object of p/make's locked output in ``edited_producer``'s project at ``root``."""
+    cache_dir = root / ".pivot" / "cache" / "files"
+    lock_data = lock.StageLock("p/make", lock.get_stages_dir(root / ".pivot")).read(
+        cache_dir=cache_dir
+    )
+    assert lock_data is not None, "p/make is committed"
+    (locked,) = lock_data["output_hashes"].values()
+    return cache.get_cache_path(cache_dir, locked["hash"])
+
+
+def unreadable_object(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Take this user's read of the cache object of p/make's locked output in
+    ``edited_producer``'s project at ``root`` (``locked_object``), which every checkout mode
+    opens to restore it. The path the restore's error names."""
+    del monkeypatch
+    held = locked_object(root)
+    held.chmod(0)
+    return str(held)
+
+
+def read_only_output_directory(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Make p/make's output directory in ``edited_producer``'s project at ``root`` a read-only
+    mount (``mount_read_only``), whose ``ST_RDONLY`` the restore reads before it writes. The
+    path the restore's error names."""
+    mount_read_only(monkeypatch, root / "data" / "p")
+    return str(root / "data" / "p" / "make.txt")
+
+
+# Each way p/make's restore in ``edited_producer``'s project fails after its decision, by
+# project root: the path its error names
+RESTORE_FAULTS = [
+    pytest.param(
+        unreadable_object,
+        id="unreadable-object",
+        marks=pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-0 object"),
+    ),
+    pytest.param(read_only_output_directory, id="read-only-mount"),
+]
+
+
+def explained_stages(stderr: str) -> dict[str, dict[str, str]]:
+    """Each stage's explanation in ``stderr`` (``console.Console.explain_stage``), by stage: the
+    value of each ``  <label>: <value>`` line under its ``Stage: <stage>`` heading, by label."""
+    blocks = dict[str, dict[str, str]]()
+    block = dict[str, str]()
+    for line in stderr.splitlines():
+        if line.startswith("Stage: "):
+            block = blocks.setdefault(line.removeprefix("Stage: "), {})
+        elif line.startswith("  ") and ": " in line:
+            label, _, value = line.strip().partition(": ")
+            block.setdefault(label, value)
+    return blocks
+
+
+def explain_summary(stderr: str) -> dict[str, int]:
+    """The counts of the one summary line of explanations' text in ``stderr``
+    (``console.Console.explain_summary``), by what each counts (``will run``, ``unchanged``)."""
+    (line,) = [line for line in stderr.splitlines() if line.startswith("Summary: ")]
+    counted = (part.split(" ", 1) for part in line.removeprefix("Summary: ").split(", "))
+    return {label: int(number) for number, label in counted}
+
+
+# The outcome of each Status label of an explanation's text (``console.Console.explain_stage``,
+# ``console.Console.explain_row``)
+EXPLAINED_OUTCOMES = {
+    "SKIP": "skip",
+    "RESTORE": "restore",
+    "RESTORE (local run cache)": "run_cache",
+    "RESTORE (remote run cache)": "run_cache",
+    "WILL RUN": "run",
+    "WILL RUN (forced)": "run",
+    "WILL FAIL": "cannot_run",
+    "WAITS": "waits",
+    "NOT YET EXPANDED": "waits",
+}
+
+# The word of each outcome on a stage's line of a dry run's text (``_run_common.output_dry_run``),
+# as its label in an explanation's text follows the outcome too; a mapped stage's row reads by its
+# kind instead (``cli.status.DRY_RUN_SHOWN``)
+DRY_RUN_WORDS = {
+    "skip": "would skip",
+    "restore": "would restore",
+    "run_cache": "would restore",
+    "run": "would run",
+    "cannot_run": "would fail",
+    "waits": "would wait",
+}
+
+
+class StatusLine(typing.NamedTuple):
+    """A stage's line in the Pipeline Status section of `pivot status`'s text."""
+
+    icon: str
+    reason: str
+
+
+_STATUS_LINE = re.compile(r"  (?P<icon>\S) (?P<name>\S+) +(?P<reason>.*)")
+
+
+class PipelineSection(typing.NamedTuple):
+    """The Pipeline Status section of `pivot status`'s text (``pipeline_section``)."""
+
+    counts: dict[str, int]
+    """The counts of its first line, by what each counts (``stages``, ``cached``, ``stale``)."""
+    notes: list[str]
+    """Each line between its first line and its first blank line."""
+    stages: dict[str, StatusLine]
+    """Each stage line below its first blank line, by stage name."""
+
+
+def pipeline_section(stdout: str) -> PipelineSection:
+    """The Pipeline Status section of `pivot status`'s text ``stdout``, read by field."""
+    lines = stdout.splitlines()
+    section = list[str]()
+    for line in lines[lines.index("Pipeline Status") + 1 :]:
+        if line and not line.startswith("  "):
+            break
+        section.append(line)
+    counts = {label: int(number) for number, label in re.findall(r"(\d+) (\w+)", section[0])}
+    blank = section.index("")
+    shown = (_STATUS_LINE.fullmatch(line) for line in section[blank + 1 :])
+    stages = {
+        found["name"]: StatusLine(found["icon"], found["reason"])
+        for found in shown
+        if found is not None
+    }
+    return PipelineSection(counts, section[1:blank], stages)
 
 
 # The line `TrackedFileMissingError` ends with when a file it lists overlaps a stage output
@@ -240,8 +536,105 @@ OVERLAP_STOPS = (
 # `pivot repro --all --keep-going --dry-run --jsonl`: its one JSON document on stdout
 DRY_RUN_KEEP_GOING = ["repro", "--all", "--keep-going", "--dry-run", "--jsonl"]
 
-# A row of a DRY_RUN_KEEP_GOING document: a stage the run would skip as unchanged
-UNCHANGED_ROW = {"would_run": False, "reason": "unchanged"}
+
+def unchanged_row(run_key: str) -> dict[str, object]:
+    """The dry-run row for a stage whose workspace outputs match its lock."""
+    return {
+        "would_run": False,
+        "reason": "unchanged",
+        "outcome": "skip",
+        "run_key": run_key,
+    }
+
+
+def run_row(run_key: str, reason: str = "No previous run") -> dict[str, object]:
+    """The dry-run row of a stage that would run with ``run_key``."""
+    return {
+        "would_run": True,
+        "reason": reason,
+        "outcome": "run",
+        "run_key": run_key,
+    }
+
+
+def refused_row(reason: str) -> dict[str, object]:
+    """The dry-run row of a mapped stage the run fails with ``reason``: ``cannot_run``, as
+    ``stage_decisions`` names it, with no run key."""
+    return {"would_run": True, "reason": reason, "outcome": "cannot_run", "run_key": None}
+
+
+def blocked_row(refused: str, waits_on: list[str]) -> dict[str, object]:
+    """The dry-run row of a mapped stage the run blocks behind ``refused``, a mapped stage it
+    fails: ``waits`` on ``waits_on``, as ``stage_decisions`` names it, with no run key."""
+    return {
+        "would_run": True,
+        "reason": f"upstream '{refused}' would fail",
+        "outcome": "waits",
+        "run_key": None,
+        "waits_on": waits_on,
+    }
+
+
+class Remote(typing.NamedTuple):
+    """A remote as a `pivot` process reaches it."""
+
+    url: str  # as pivot normalizes it (``RemoteStorage.url``)
+    env: dict[str, str]  # the environment that reaches it
+
+
+class S3Client(typing.Protocol):
+    """The boto3 S3 client calls these tests make; boto3 ships no stubs."""
+
+    def create_bucket(self, **kwargs: object) -> object: ...
+
+    def put_object(self, **kwargs: object) -> object: ...
+
+    def get_object(self, **kwargs: object) -> dict[str, Any]: ...
+
+    def delete_object(self, **kwargs: object) -> object: ...
+
+    def list_objects_v2(self, **kwargs: object) -> dict[str, Any]: ...
+
+
+class S3Bucket(typing.NamedTuple):
+    """A moto bucket that is a project's remote, and a client for what it holds."""
+
+    remote: Remote
+    client: S3Client
+    name: str
+
+
+def s3_bucket(endpoint: str) -> S3Bucket:
+    """A fresh bucket on the moto server at ``endpoint``, as the remote ``s3://<bucket>/cache``."""
+    client = typing.cast(
+        "S3Client",
+        boto3.client(
+            "s3",
+            endpoint_url=endpoint,
+            region_name="us-east-1",
+            aws_access_key_id="x",
+            aws_secret_access_key="x",
+        ),
+    )
+    name = f"shared-{uuid.uuid4().hex[:8]}"
+    client.create_bucket(Bucket=name)
+    env = {
+        "AWS_ENDPOINT_URL": endpoint,
+        "AWS_ACCESS_KEY_ID": "x",
+        "AWS_SECRET_ACCESS_KEY": "x",
+        "AWS_DEFAULT_REGION": "us-east-1",
+    }
+    return S3Bucket(Remote(f"s3://{name}/cache", env), client, name)
+
+
+def reached_s3_bucket(endpoint: str, monkeypatch: pytest.MonkeyPatch) -> S3Bucket:
+    """A fresh bucket on the moto server at ``endpoint`` (``s3_bucket``), whose environment this
+    process takes for the test: a backend opened here reaches it, and so does each worker
+    process a run here starts."""
+    made = s3_bucket(endpoint)
+    for name, value in made.remote.env.items():
+        monkeypatch.setenv(name, value)
+    return made
 
 
 def ok(proc: subprocess.CompletedProcess[str]) -> str:
@@ -847,6 +1240,37 @@ def completed_stages(stdout: str) -> dict[str, dict[str, object]]:
     return {event["stage"]: event for event in events if event["type"] == "stage_complete"}
 
 
+def run_keys(stdout: str) -> dict[str, str]:
+    """The run key each stage a `--jsonl` run reports one for (``completed_stages``), by stage."""
+    keys = dict[str, str]()
+    for stage, event in completed_stages(stdout).items():
+        key = event["run_key"] if "run_key" in event else None
+        if isinstance(key, str):
+            keys[stage] = key
+    return keys
+
+
+def decision_of(explanation: types.StageExplanation) -> skip.Decision:
+    """Wrap an explanation for tests that replace the shared decision boundary. It names the
+    decision's ``outcome``, ``run_key`` and ``waits_on``, as the one ``skip.decide`` gives does."""
+    assert "outcome" in explanation, explanation
+    assert "run_key" in explanation, explanation
+    assert "waits_on" in explanation, explanation
+    return skip.Decision(
+        outcome=explanation["outcome"],
+        reason=explanation["reason"],
+        source=explanation["source"] if "source" in explanation else None,
+        run_key=explanation["run_key"],
+        waits_on=explanation["waits_on"],
+        explanation=explanation,
+        params={},
+        dep_hashes={},
+        to_restore=[],
+        row=None,
+        miss=None,
+    )
+
+
 def cli_env(home: pathlib.Path, **extra: str | None) -> dict[str, str]:
     """The environment an installed-CLI test starts a command in.
 
@@ -1197,7 +1621,9 @@ def get_output_path(
         pipeline: Pipeline holding the stage. Defaults to the test pipeline.
     """
     target = pipeline or get_test_pipeline()
-    qualified_name = stage_names.resolve_stage_name(stage_name, dict.fromkeys(target.list_stages()))
+    (qualified_name,) = stage_names.resolve_targets(
+        [stage_name], dict.fromkeys(target.list_stages()), ()
+    )
     outs = target.get_stage(qualified_name)["outs"]
     ref = next((out for out in outs if out.identity.key == key), None)
     if ref is None:
@@ -1439,8 +1865,6 @@ def hold_write_lock(state_dir: str, held: Event, release: Event) -> None:
 WORKER_STAGE = "skip/consume"
 # The code manifest WORKER_STAGE runs with
 WORKER_FINGERPRINT = {"self:consume": "0123456789abcdef"}
-# The output hash the lock of a `GenerationCase` records
-WORKER_OUTPUT_HASH = types.FileHash(hash="feedfacefeedface", isexec=False)
 
 
 def registry_stage_info(func: object) -> registry.RegistryStageInfo:
@@ -1544,7 +1968,6 @@ def worker_stage_info(
         no_fingerprint=False,
         declared_code_files=(),
         loaded_sources_token="",
-        remote_run_cache=None,
     )
 
 
@@ -1558,28 +1981,100 @@ def upper(data: str) -> str:
     return data.upper()
 
 
+def _helper_prepared(info: worker.WorkerStageInfo, stage_name: str) -> decision_inputs.Prepared:
+    """The stage ``info`` sends a worker, as the run's settle builds it from the registry entry
+    (``decision_inputs.prepare``): ``info``'s code, with the marks of modules edited or unreadable
+    since they loaded."""
+    code = decision_inputs.StageCode(
+        manifest=info["fingerprint"],
+        effective=worker.effective_source_fingerprint(info, info["fingerprint"]),
+        sources_token=info["loaded_sources_token"],
+        sources=info["loaded_sources"] if "loaded_sources" in info else None,
+        declared_code_files=info["declared_code_files"],
+        unsafe_fingerprint=info["unsafe_fingerprint"],
+        read_submodules=(),
+    )
+    stage = skip.DecisionStage(
+        name=stage_name,
+        fingerprint=code.effective,
+        params_instance=info["params"],
+        overrides=info["overrides"],
+        deps=info["deps"],
+        outs=info["outs"],
+        incremental=bool(info["incremental_inputs"]),
+        unsafe_fingerprint=info["unsafe_fingerprint"],
+        instance_of=info["instance_of"] if "instance_of" in info else None,
+    )
+    return decision_inputs.Prepared(stage, code)
+
+
+def settle_request(
+    info: worker.WorkerStageInfo, stage_name: str = WORKER_STAGE
+) -> settle.SettleRequest:
+    """The settle request of the stage ``info`` sends a worker, ``stage_name``: what the run's
+    settle takes for it (``settle.settle_stage``)."""
+    return settle.SettleRequest(
+        prepare=functools.partial(_helper_prepared, info, stage_name),
+        run_id=info["run_id"],
+        force=info["force"],
+        no_commit=info["no_commit"],
+        project_root=info["project_root"],
+        state_dir=info["state_dir"],
+        store_spec=info["store_spec"],
+    )
+
+
+def settle_and_execute(
+    stage_name: str,
+    info: worker.WorkerStageInfo,
+    cache_dir: pathlib.Path,
+    output_queue: mp.Queue[types.OutputMessage],
+    *,
+    remote: run_cache.RemoteRef | None = None,
+    between: Callable[[worker.WorkerStageInfo], None] | None = None,
+) -> tuple[types.StageResult, settle.Settled]:
+    """Settle the stage as the coordinator does (``settle.settle_stage``), then, when it must
+    run, run it in the worker under the artifact locks the settle holds for it, with the
+    decision that sent it and the file hashes the settle read, and let the locks go. ``between``
+    changes the workspace or the stage the worker gets after the decision and before the run.
+    The stage's result, the settle's or the worker's, with the settle's file hashes it does not
+    carry ahead of its own, as the coordinator's completion saves them; and the settle."""
+    settled = settle.settle_stage(
+        stage_name,
+        settle_request(info, stage_name),
+        cache_dir,
+        remote=remote,
+        remote_unreachable=threading.Event(),
+    )
+    if settled.result is not None:
+        return settle.with_file_hashes(settled.result, settled.file_hash_entries), settled
+    assert settled.held is not None, "a stage the settle sends to run has its locks held"
+    run_info = info.copy()
+    run_info["artifact_locks_held"] = True
+    run_info["decided"] = worker.DecidedRun(
+        reason=settled.decision.reason, run_key=settled.decision.run_key
+    )
+    run_info["known_file_hashes"] = settled.file_hash_entries
+    with settled.held:
+        if between is not None:
+            between(run_info)
+        result = worker.execute_stage(stage_name, run_info, cache_dir, output_queue)
+    return settle.with_file_hashes(result, settled.file_hash_entries), settled
+
+
 def run_and_apply(
     info: worker.WorkerStageInfo,
     worker_env: pathlib.Path,
     output_queue: mp.Queue[types.OutputMessage],
     stage: str = WORKER_STAGE,
 ) -> types.StageResult:
-    """Run the stage and apply its deferred writes, as the coordinator does."""
-    result = worker.execute_stage(stage, info, worker_env, output_queue)
+    """Settle and run the stage (``settle_and_execute``) and apply its deferred writes, as the
+    coordinator does."""
+    result, _ = settle_and_execute(stage, info, worker_env, output_queue)
     if "deferred_writes" in result:
         with state.StateDB(info["state_dir"]) as db:
-            db.apply_deferred_writes(
-                stage,
-                [types.identity_key(out.identity) for out in info["outs"]],
-                result["deferred_writes"],
-            )
+            db.apply_deferred_writes(stage, result["deferred_writes"])
     return result
-
-
-def record_dep_generation(root: pathlib.Path, stage: str = WORKER_STAGE) -> None:
-    """Record a generation for the dependency, as the coordinator does for a produced artifact."""
-    with state.StateDB(root / ".pivot") as db:
-        db.record_dep_generations(stage, {"raw": db.increment_generation("raw")})
 
 
 def workspace_store(root: pathlib.Path, bindings: dict[str, str]) -> store.WorkspaceStore:
@@ -1593,49 +2088,61 @@ def workspace_store(root: pathlib.Path, bindings: dict[str, str]) -> store.Works
     )
 
 
-class GenerationCase:
-    """A stage that ran once on ``raw.txt``: lock written, generations recorded, stat cached."""
+def wait_for_child(pid: int, timeout: float, hung: str) -> int:
+    """The wait status of the fork child ``pid``, waited for at most ``timeout`` seconds. A child
+    still running then fails the test with ``hung``; on any way out it is killed and reaped, so
+    no child outlives the test."""
+    reaped = False
+    try:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            waited, status = os.waitpid(pid, os.WNOHANG)
+            if waited == pid:
+                reaped = True
+                return status
+            time.sleep(0.01)
+        pytest.fail(hung)
+    finally:
+        if not reaped:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
 
-    # In the class body the name `store` is this attribute, not the module
-    store: WorkspaceStore
-    state_db: state.StateDB
-    raw: pathlib.Path
-    dep: types.ArtifactRef
-    out: types.ArtifactRef
-    lock_data: types.LockData
 
-    def __init__(self, root: pathlib.Path, state_db: state.StateDB) -> None:
-        self.store = workspace_store(root, {"raw": "raw.txt"})
-        self.state_db = state_db
-        self.raw = root / "raw.txt"
-        self.raw.write_text("input-v1")
-        self.dep = artifact_ref("raw", tag=types.ArtifactTag.INPUT)
-        self.out = artifact_ref(WORKER_STAGE)
-        dep_hash = cache.hash_file_record(self.raw, state_db)
-        generation = state_db.increment_generation("raw")
-        state_db.record_dep_generations(WORKER_STAGE, {"raw": generation})
-        self.lock_data = types.LockData(
-            code_manifest=dict(WORKER_FINGERPRINT),
-            params={},
-            dep_hashes={self.dep.identity: dep_hash},
-            output_hashes={self.out.identity: WORKER_OUTPUT_HASH},
-        )
+SEEDS_VARIABLE = "PIVOT_DIFFERENTIAL_SEEDS"
+"""Names a range of each full grid of the agreement and guard tests (``seeded_cases``), which a
+long run takes in place of the fixed cases the normal test job runs."""
 
-    def can_skip(
-        self,
-        *,
-        fingerprint: dict[str, str] = WORKER_FINGERPRINT,
-        params: dict[str, object] | None = None,
-        outs: list[str] | None = None,
-        deps: dict[str, types.ArtifactRef] | None = None,
-    ) -> bool:
-        return worker.can_skip_via_generation(
-            WORKER_STAGE,
-            fingerprint,
-            {"data": self.dep} if deps is None else deps,
-            [WORKER_STAGE] if outs is None else outs,
-            {} if params is None else params,
-            self.lock_data,
-            self.state_db,
-            self.store,
-        )
+
+def seeded_range() -> tuple[int, int] | None:
+    """The range ``PIVOT_DIFFERENTIAL_SEEDS`` names, ``N`` as (0, N) and ``A:B`` as (A, B), or
+    None where it is not set; a value of neither form raises ``ValueError``."""
+    value = os.environ.get(SEEDS_VARIABLE)
+    if value is None:
+        return None
+    first, colon, last = value.partition(":")
+    return (int(first), int(last)) if colon else (0, int(value))
+
+
+def seeded_cases[Case](full: Sequence[Case], fixed: Sequence[Case]) -> list[Case]:
+    """``fixed``, or the cases of ``full`` in the range ``PIVOT_DIFFERENTIAL_SEEDS`` names
+    (``seeded_range``), cut to ``full``. A test module that imports another takes that module's
+    cases too, under a range made for its own grid, so a range past ``full`` is refused by the
+    coverage test of the module being run (``seeded_range_outside``), not here."""
+    named = seeded_range()
+    if named is None:
+        return list(fixed)
+    begin, end = named
+    return list(full[max(begin, 0) : max(end, 0)])
+
+
+def seeded_range_outside(full: Sequence[object]) -> str | None:
+    """Why the range ``PIVOT_DIFFERENTIAL_SEEDS`` names is no range of ``full``: it names no
+    case, or one past ``full``; None where it is one, or the variable is not set."""
+    named = seeded_range()
+    if named is None or 0 <= named[0] < named[1] <= len(full):
+        return None
+    return (
+        f"{SEEDS_VARIABLE}={os.environ[SEEDS_VARIABLE]} names cases outside the full grid, "
+        + f"cases 0 to {len(full) - 1}, or none"
+    )

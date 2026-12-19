@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
 from pivot import (
+    depth_bound,
     display,
     exceptions,
     fingerprint,
@@ -76,7 +77,7 @@ class RegistryStageInfo(TypedDict):
             sends each with the stage, by name where cloudpickle pickles it by reference and as
             the module where it pickles it by value and Pivot's own pickler pickles it alone or
             refuses a value it holds (`executor.core._pickles_alone`), for its worker to bind on
-            the package (`executor.core.prepare_worker_info`). Absent while the fingerprint is
+            the package (`executor.core.add_sent_submodules`). Absent while the fingerprint is
             not computed.
         source_evidence: Source checks and default expectations used before `ensure_fingerprint`
             returns the fingerprint again (`fingerprint.SourceEvidence.reusable`). Identity
@@ -356,7 +357,7 @@ class StageRegistry:
             "source_evidence" in info and not info["source_evidence"].reusable()
         ):
             computed, evidence = fingerprint.until_current(
-                functools.partial(_compute_fingerprint, stage_name, info)
+                functools.partial(compute_fingerprint, stage_name, info)
             )
             info["fingerprint"] = computed.manifest
             info["unsafe_fingerprint"] = computed.unsafe
@@ -649,7 +650,7 @@ def _check_output_path_free(
 
 
 class ComputedFingerprint(NamedTuple):
-    """What `_compute_fingerprint` gives of a stage."""
+    """What `compute_fingerprint` gives of a stage."""
 
     # The fingerprint as a lock records it (`fingerprint.as_locked`).
     manifest: dict[str, str]
@@ -661,13 +662,25 @@ class ComputedFingerprint(NamedTuple):
     read_submodules: tuple[str, ...]
 
 
-def _compute_fingerprint(
+def compute_fingerprint(
     stage_name: str, info: RegistryStageInfo, *, use_manifest_cache: bool = True
 ) -> ComputedFingerprint:
-    """Compute a stage's fingerprint (`ComputedFingerprint`), read from the whole manifest on a
-    manifest-cache hit or miss alike; wrap errors in one that names the stage once, first: a
-    refusal that starts with the stage's name is given without it
-    (`fingerprint.without_stage_prefix`)."""
+    """Compute a stage's fingerprint (`ComputedFingerprint`) at the caller's depth, or again at a
+    fixed depth where the walk reached a recursion bound, so every surface meets each bound at
+    the same place (`depth_bound.first_at_caller_depth`)."""
+    return depth_bound.first_at_caller_depth(
+        functools.partial(
+            _compute_stage_fingerprint, stage_name, info, use_manifest_cache=use_manifest_cache
+        )
+    )
+
+
+def _compute_stage_fingerprint(
+    stage_name: str, info: RegistryStageInfo, *, use_manifest_cache: bool
+) -> ComputedFingerprint:
+    """`compute_fingerprint`, read from the whole manifest on a manifest-cache hit or miss alike;
+    wrap errors in one that names the stage once, first: a refusal that starts with the stage's
+    name is given without it (`fingerprint.without_stage_prefix`)."""
     try:
         with fingerprint.stage_fingerprint_scope(stage_name) as scope:
             no_fp = info["no_fingerprint"]
@@ -704,6 +717,7 @@ def _compute_fingerprint(
             read_submodules=fingerprint.read_submodules(result),
         )
     except Exception as exc:
+        depth_bound.reached_if(exc)
         message = fingerprint.without_stage_prefix(display.text_of(exc), stage_name)
         raise exceptions.PivotError(
             display.compose(

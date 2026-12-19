@@ -13,10 +13,11 @@ import logging
 import os
 import pathlib
 import shlex
+import stat
 import typing
 from collections.abc import Callable, Iterator, Mapping
 
-from pivot import config_files, exceptions, project
+from pivot import config_files, exceptions, project, read_warnings
 
 if typing.TYPE_CHECKING:
     from pivot.storage.lock import DirectoryRecord
@@ -29,10 +30,6 @@ logger = logging.getLogger(__name__)
 class StateDirWarnings(typing.TypedDict):
     """What one invocation has already reported about the state directory."""
 
-    # Global config files whose ignored core.state_dir was reported.
-    ignored_global: set[pathlib.Path]
-    # Project config files whose unusable state directory was reported.
-    unusable: set[pathlib.Path]
     # Configured state directories whose 0.5.2 lock layout was reported.
     legacy: set[pathlib.Path]
     # Effective cache directories reported as overlapping the stage-lock directory.
@@ -48,7 +45,8 @@ class StateDirWarnings(typing.TypedDict):
 # that names a path which cannot become a directory this process writes is kept as
 # ``StateDirTargetError``, with the outcome decided with the value: the stages keep their state
 # in ``.pivot``, and a command that needs the configured directory falls back to ``.pivot`` too
-# or fails on the path (``StateDirTargetError.fallback``).
+# or keeps the path (``StateDirTargetError.fallback``), where a run refuses before any stage
+# when it cannot make its state database there (``start_refusal``).
 type StateDirResolution = pathlib.Path | exceptions.ConfigError | UnicodeDecodeError
 
 
@@ -128,7 +126,7 @@ class StateDirInvocation(typing.TypedDict):
     # None under --quiet and for a worker's stage: these warnings stay silent.
     reported: StateDirWarnings | None
     # A library entry point's record (``entry_invocation``): it reports only a path that cannot
-    # become a directory, once per pipeline load (``report_unusable_path_to_library``).
+    # become a directory, at its pipeline's load (``report_unusable_path_to_library``).
     library: bool
     # What ordering a stage's two locks needs, kept for the whole record
     # (``lock.resolve_stage_lock_path``).
@@ -145,6 +143,9 @@ class StateDirInvocation(typing.TypedDict):
     # cache then costs no second resolution. Forgotten with the resolutions
     # (``clear_state_dir_cache``).
     cache_roots: dict[pathlib.Path, tuple[pathlib.Path | None, bool]]
+    # Per project root, the refusal of a run before any stage on its state directory, or None
+    # (``start_refusal``), decided once per record and forgotten with the resolutions.
+    refusals: dict[pathlib.Path, exceptions.StateDirTargetError | OSError | None]
 
 
 # Set by the CLI callback for one CLI invocation, by a worker for one stage, and by a library
@@ -211,6 +212,9 @@ def on_record_end(hook: Callable[["StateDirInvocation"], None]) -> None:
     _record_end_hooks.append(hook)
 
 
+# Pivot 0.5.2's released ignore file, byte for byte, its comments included: `pivot init --force`
+# warns before it overwrites a file with other bytes, so changing a line here warns every
+# project made since. tests/cli/test_cli_init.py's byte test pins it.
 STATE_GITIGNORE_CONTENT = """\
 # Cache directory (stage outputs, file hashes)
 /cache/
@@ -330,7 +334,34 @@ def _resolve_state_dir(root: pathlib.Path) -> StateDirResolution:
                 _ran_in_052(state_dir),
             )
     warn_if_global_state_dir_ignored(root, shadowed=present)
+    # A usable state directory shows each problem warned about before gone, so it is named
+    # again if it comes back while the files keep their state (a permission put back).
+    read_warnings.forget(logger, config_path)
+    entry = _nearest_existing(state_dir)
+    if entry is not None:
+        read_warnings.forget(logger, entry)
     return state_dir
+
+
+def _nearest_existing(path: pathlib.Path) -> pathlib.Path | None:
+    """The nearest of ``path`` and its parents that exists (``os.path.lexists``), or None."""
+    return next((entry for entry in (path, *path.parents) if os.path.lexists(entry)), None)
+
+
+def _warned_path(
+    root: pathlib.Path, resolution: exceptions.ConfigError | UnicodeDecodeError
+) -> pathlib.Path:
+    """The file a warning that ``root``'s state directory cannot be used is about, which keys it
+    (``read_warnings.warn_once``): for a path that cannot become the state directory, the
+    nearest of it and its parents that exists, which the warning names
+    (``state_dir_target_problem``); for a value, ``.pivot/config.yaml``."""
+    if isinstance(resolution, exceptions.StateDirTargetError) and "\0" not in os.fspath(
+        resolution.path
+    ):
+        entry = _nearest_existing(resolution.path)
+        if entry is not None:
+            return entry
+    return root / ".pivot" / "config.yaml"
 
 
 # What Pivot 0.5.2 opened under the state directory at the start of a state-using command: its
@@ -348,7 +379,7 @@ def _ran_in_052(state_dir: pathlib.Path) -> bool:
     and fails where it opens it.
     """
     return all(
-        os.path.isdir(state_dir / entry) and os.access(state_dir / entry, os.W_OK | os.X_OK)
+        os.path.isdir(state_dir / entry) and effective_access(state_dir / entry, os.W_OK | os.X_OK)
         for entry in _052_STATE_ENTRIES
     )
 
@@ -361,18 +392,6 @@ def resolved_state_dir(root: pathlib.Path, resolution: StateDirResolution) -> pa
     its stages.
     """
     return resolution if isinstance(resolution, pathlib.Path) else root / ".pivot"
-
-
-def kept_by_pipeline(resolution: StateDirResolution) -> StateDirResolution:
-    """The resolution a loaded pipeline keeps for its fingerprints and its runs.
-
-    Its stages record ``.pivot`` for a path that cannot become a directory, so the pipeline keeps
-    that path's fallback outcome: every reader in its fingerprints and runs uses ``.pivot`` too,
-    whether or not the path can be used by then. Any other resolution is kept as it is.
-    """
-    if isinstance(resolution, exceptions.StateDirTargetError) and not resolution.fallback:
-        return exceptions.StateDirTargetError(str(resolution), resolution.path, True)
-    return resolution
 
 
 def state_dir_or_default(root: pathlib.Path, *, warn: bool = True) -> pathlib.Path:
@@ -393,11 +412,11 @@ def _state_dir_or_default(
 ) -> pathlib.Path:
     if isinstance(resolution, pathlib.Path):
         return resolution
-    config_path = root / ".pivot" / "config.yaml"
-    reported = _reported()
-    if warn and reported is not None and config_path not in reported["unusable"]:
-        reported["unusable"].add(config_path)
-        logger.warning(_unusable_message(root, resolution))
+    if warn and _reported() is not None:
+        warned = _warned_path(root, resolution)
+        read_warnings.warn_once(
+            logger, warned, read_warnings.mtime_ns(warned), _unusable_message(root, resolution)
+        )
     return root / ".pivot"
 
 
@@ -416,12 +435,16 @@ def _unusable_message(
 
 
 def report_unusable_path_to_library(root: pathlib.Path, resolution: StateDirResolution) -> None:
-    """Warn a library caller, at each pipeline load, that the configured path cannot be used.
+    """Warn a library caller, at a pipeline load, that the configured path cannot be used: once
+    per process while that path is unchanged on disk (``_warned_path``), so the loads of every
+    pipeline file of one project, and of each pipeline again, give one line.
 
-    The pipeline then keeps ``.pivot`` for its fingerprints (``kept_by_pipeline``), and a run of
+    The pipeline keeps the outcome its load decided: its runs and the commands that decide them
+    fall back to ``.pivot`` or refuse as ``pivot repro`` does (``start_refusal``), and a run of
     it refuses once the path can be used (``discovery.require_current_state_dirs``), so the
-    caller gets the warning a command prints, once per load. Silent under a CLI invocation,
-    which reports it once per command, and in a worker.
+    caller gets the warning a command prints: where the run refuses, the one line it refuses
+    with, as no ``.pivot`` is used. Silent under a CLI invocation, which reports it itself, and
+    in a worker.
     """
     invocation = _invocation.get()
     if (
@@ -429,7 +452,16 @@ def report_unusable_path_to_library(root: pathlib.Path, resolution: StateDirReso
         and invocation["library"]
         and isinstance(resolution, exceptions.StateDirTargetError)
     ):
-        logger.warning(_unusable_message(root, resolution))
+        refusal = start_refusal(root)
+        warned = _warned_path(root, resolution)
+        read_warnings.warn_once(
+            logger,
+            warned,
+            read_warnings.mtime_ns(warned),
+            _unusable_message(root, resolution)
+            if refusal is None
+            else exceptions.describe_error(refusal),
+        )
 
 
 def _unusable_target(
@@ -440,11 +472,75 @@ def _unusable_target(
     The record decided it with the value, and nothing checks the path again. ``.pivot``, where
     the stages keep their state, when the path falls back (it holds a database this process can
     write, so 0.5.2 ran the command); otherwise the path, which ``ensure_state_dir`` leaves
-    uncreated, so the command fails where it opens it, as 0.5.2 did. Either way the command
-    reports the path once, as every command that uses the state directory does.
+    uncreated: a run, and each command that predicts or decides one, refuses on it before any
+    stage where no state database can be made there (``start_refusal``), and any other
+    command fails where it opens it, as 0.5.2 did. Either way the command reports the path
+    once, as every command that uses the state directory does.
     """
     default = _state_dir_or_default(root, resolution, warn=True)
     return default if resolution.fallback else resolution.path
+
+
+def start_refusal(root: pathlib.Path) -> exceptions.ConfigError | OSError | None:
+    """Why a run of ``root``'s pipelines refuses before any stage on its state directory, or
+    None: the one check that the run, each prediction of it, ``pivot status``, ``pivot verify``,
+    ``pivot commit`` and ``stage_decisions`` make first. It writes nothing and opens nothing.
+
+    The run opens its state database to write in the directory the record answers
+    (``locate_state_dir``): the one configured, or ``.pivot`` where the record falls back (an
+    empty value, a path ``StateDirTargetError.fallback`` sends there). Where there is no
+    database there and none can be made, as reads tell (``database_creation_problem``), the run
+    refuses: for a path the record keeps although it cannot be used, with the record's
+    ``StateDirTargetError``, which names ``core.state_dir`` and why; else with that problem.
+    None where a database is there, or can be made, as in a directory that lost its write
+    permission but keeps a database: whether this user can write a database that is there is
+    the start's state-database step's (``storage.state.open_state_database``), which the run and
+    its predictions take and ``pivot status`` and ``stage_decisions`` do not. Where
+    ``.pivot/config.yaml`` cannot be opened or read, the run fails on it before any stage, so
+    this refuses with that error (``exceptions.ConfigReadError``); a config that is read but
+    holds a value that cannot be used gives None, and fails each command where it reads it.
+    Decided once per record.
+    """
+    resolution = resolution_for(root)
+    if isinstance(resolution, exceptions.ConfigReadError):
+        return copy.copy(resolution)
+    if isinstance(resolution, UnicodeDecodeError) or (
+        isinstance(resolution, exceptions.ConfigError)
+        and not isinstance(
+            resolution, exceptions.EmptyStateDirError | exceptions.StateDirTargetError
+        )
+    ):
+        return None
+    invocation = _invocation.get()
+    if invocation is not None and root in invocation["refusals"]:
+        refusal = invocation["refusals"][root]
+    else:
+        kept = (
+            resolution
+            if isinstance(resolution, exceptions.StateDirTargetError) and not resolution.fallback
+            else None
+        )
+        # The directory ``locate_state_dir`` answers, read without its warning: a command that
+        # refuses here says so in one line, before any load warns
+        if isinstance(resolution, pathlib.Path):
+            state_dir = resolution
+        elif kept is not None:
+            state_dir = kept.path
+        else:
+            state_dir = root / ".pivot"
+        problem = database_creation_problem(state_dir)
+        refusal = kept if problem is not None and kept is not None else problem
+        if invocation is not None:
+            invocation["refusals"][root] = refusal
+    # A fresh copy each time, so refusals never share one exception's traceback
+    return None if refusal is None else copy.copy(refusal)
+
+
+def require_usable_state_dir(root: pathlib.Path) -> None:
+    """Raise ``start_refusal``'s refusal: a command that refuses where the run refuses."""
+    refusal = start_refusal(root)
+    if refusal is not None:
+        raise refusal
 
 
 def ensure_state_dir_or_default(root: pathlib.Path) -> pathlib.Path:
@@ -457,6 +553,72 @@ def ensure_state_dir_or_default(root: pathlib.Path) -> pathlib.Path:
     if state_dir != root / ".pivot":
         ensure_state_dir(root)
     return state_dir
+
+
+# Read once, from the real ``os.access``: a stand-in that a test patches in is in no such set
+_EFFECTIVE_IDS = os.access in os.supports_effective_ids
+
+
+def effective_access(path: str | os.PathLike[str], mode: int) -> bool:
+    """``os.access`` of ``path`` for ``mode`` as this process's effective user and groups, the
+    ids its opens and writes use, so the read tells what the open meets also where the real ids
+    differ (a setuid program); with the real ids where the platform offers no ``effective_ids``.
+    On Linux ``effective_ids`` is exact only through ``faccessat2`` (Linux 5.8 and glibc 2.33 or
+    later). Without it, glibc answers from the file's owner, group and mode bits alone, with no
+    access control list, capability other than root's, or read-only mount, only for a
+    secure-exec process (a setuid or setgid program); any other process gets the plain
+    ``faccessat`` call, which reads the real ids (glibc ``sysdeps/unix/sysv/linux/faccessat.c``)."""
+    return os.access(path, mode, effective_ids=_EFFECTIVE_IDS)
+
+
+class View(typing.Protocol):
+    """How a check reads the workspace: the disk itself, for the run (``storage.workspace.DISK``),
+    or the disk as the run's earlier writes leave it, for a prediction, which makes none of them
+    (``storage.workspace.Foreseen``: each entry those writes remove is absent, and each owner
+    write bit their chmods set counts). Every check a prediction shares with the run reads
+    through one."""
+
+    def removed(self, path: pathlib.Path) -> bool:
+        """Whether the run's earlier writes remove what a read through ``path`` reaches: the
+        entry, a directory above it, a link on the way, or the link's target."""
+        ...
+
+    def lexists(self, path: pathlib.Path) -> bool:
+        """Whether an entry stands at ``path`` (``os.path.lexists``)."""
+        ...
+
+    def lstat(self, path: pathlib.Path) -> os.stat_result:
+        """``os.lstat`` of ``path``; ``FileNotFoundError`` for an entry the writes remove."""
+        ...
+
+    def stat(self, path: pathlib.Path) -> os.stat_result:
+        """``os.stat`` of ``path``; ``FileNotFoundError`` where the writes remove what it
+        reaches (``removed``)."""
+        ...
+
+    def access(self, path: pathlib.Path, mode: int) -> bool:
+        """``effective_access`` of ``path``; False where the writes remove what it reaches."""
+        ...
+
+    def writable(self, directory: pathlib.Path) -> bool:
+        """Whether this user can write in and search ``directory`` (``writable``)."""
+        ...
+
+    def skipped(self, directory: pathlib.Path) -> Callable[[str, bool], bool] | None:
+        """The member filter (``ignore.MemberFilter``) naming each entry under ``directory`` the
+        writes remove, by relpath, for a hash or a walk of it to leave out before reading it;
+        None where they remove none there."""
+        ...
+
+
+def writable(directory: pathlib.Path, bit_kept: Callable[[pathlib.Path], bool]) -> bool:
+    """Whether this user can write in and search ``directory``, as ``effective_access`` reads
+    both, or can search it where a chmod of the run set its owner write bit before
+    (``bit_kept``, asked only where the write is refused): the one rule of every foreseen write
+    into a directory (``View.writable``)."""
+    return effective_access(directory, os.W_OK | os.X_OK) or (
+        bit_kept(directory) and effective_access(directory, os.X_OK)
+    )
 
 
 def nearest_entry_problem(path: pathlib.Path) -> tuple[pathlib.Path, str] | None:
@@ -473,7 +635,7 @@ def nearest_entry_problem(path: pathlib.Path) -> tuple[pathlib.Path, str] | None
             continue
         if not os.path.isdir(candidate):
             return candidate, "must be a directory"
-        if not os.access(candidate, os.W_OK | os.X_OK):
+        if not effective_access(candidate, os.W_OK | os.X_OK):
             return candidate, "is not a writable, searchable directory"
         return None
     return None
@@ -703,13 +865,13 @@ def begin_invocation(
     the outcome for a path that cannot be used included, so the worker reads every state file
     where its Pivot process does. A ``core.state_dir`` edited during a ``--watch`` session
     reaches a worker only through the reload the edit starts, whose pipeline resolves it again.
-    With ``report``, each state-directory problem is warned once; without it,
-    none is, except that a ``library`` record reports an unusable path at each pipeline load.
+    With ``report``, each state-directory problem is warned once (one about a file, the config
+    file or the path it names, once per process while that file is unchanged on disk); without
+    it, none is, except that a ``library`` record reports an unusable path at its pipeline's
+    load.
     """
     reported = (
         StateDirWarnings(
-            ignored_global=set[pathlib.Path](),
-            unusable=set[pathlib.Path](),
             legacy=set[pathlib.Path](),
             cache_stage_overlap=set[tuple[pathlib.Path, pathlib.Path]](),
             unignored_caches=set[pathlib.Path](),
@@ -736,6 +898,7 @@ def begin_invocation(
             ](),
             unreachable_caches=set[str](),
             cache_roots=dict[pathlib.Path, tuple[pathlib.Path | None, bool]](),
+            refusals=dict[pathlib.Path, exceptions.StateDirTargetError | OSError | None](),
         )
     )
 
@@ -767,13 +930,14 @@ def entry_invocation(
     ``core.state_dir`` is read and resolved once per call, as the kernel opens it then, the
     check that the path can be a directory included, and an edit of the value during the call
     moves nothing. The record starts with ``state_dirs``; a pipeline passes the resolutions it
-    made when it was loaded, a value it could not use included and a path it could not use as
-    its ``.pivot`` fallback (``kept_by_pipeline``), so its fingerprints and its runs use the
-    directory its stages' locks are in and read no config. A CLI invocation, or an entry point
+    made when it was loaded, a value or a path it could not use included with the outcome the
+    load decided, so its fingerprints and its runs use the directory its stages' locks are in,
+    or refuse as ``pivot repro`` does, and read no config. A CLI invocation, or an entry point
     already in progress, holds the record for the whole call, and this leaves it alone. The
-    record reports one thing: each pipeline loaded under it warns once when the path
-    ``core.state_dir`` names cannot be used (``report_unusable_path_to_library``), as a command
-    would; a library caller's other state-directory warnings stay silent.
+    record reports one thing: a pipeline loaded under it warns when the path ``core.state_dir``
+    names cannot be used (``report_unusable_path_to_library``), as a command would, once per
+    process while that path is unchanged; a library caller's other state-directory warnings
+    stay silent.
 
     Yields the record's resolutions by project root, so the caller can keep them.
     """
@@ -795,6 +959,7 @@ def clear_state_dir_cache() -> None:
         invocation["resolved"].clear()
         invocation["fallback"].clear()
         invocation["cache_roots"].clear()
+        invocation["refusals"].clear()
 
 
 def install_resolution(root: pathlib.Path, resolution: StateDirResolution) -> None:
@@ -820,26 +985,30 @@ def ignored_global_state_dir_message(
 
 
 def warn_if_global_state_dir_ignored(root: pathlib.Path, *, shadowed: bool) -> None:
-    """Log, once per invocation, that the global config's ``core.state_dir`` is ignored.
+    """Log that the global config's ``core.state_dir`` is ignored, once per process while the
+    global config file is unchanged on disk.
 
     Silent outside an invocation that reports (``begin_invocation``). ``shadowed`` says the
     project sets its own value. The global file is read only to decide whether to warn: when it
     cannot be read, this says nothing, and reporting that stays with the normal config load.
     """
-    reported = _reported()
-    if reported is None:
+    if _reported() is None:
         return
     global_path = config_files.get_global_config_path()
-    if global_path in reported["ignored_global"]:
-        return
     try:
         present, _ = config_files.read_config_file_value(global_path, "core.state_dir")
     except (exceptions.ConfigError, UnicodeDecodeError):
         return
     if not present:
+        # A global file that sets no core.state_dir shows the warning given before gone
+        read_warnings.forget(logger, global_path)
         return
-    reported["ignored_global"].add(global_path)
-    logger.warning(ignored_global_state_dir_message(global_path, root, shadowed=shadowed))
+    read_warnings.warn_once(
+        logger,
+        global_path,
+        read_warnings.mtime_ns(global_path),
+        ignored_global_state_dir_message(global_path, root, shadowed=shadowed),
+    )
 
 
 def report_ignored_global_state_dir() -> bool:
@@ -876,22 +1045,154 @@ def create_gitignore_if_absent(path: pathlib.Path, content: str = STATE_GITIGNOR
     return True
 
 
+def nul_problem(state_dir: pathlib.Path) -> OSError | None:
+    """The error every open of ``state_dir`` meets when its path holds a NUL byte, which no path
+    can, or None: an ``OSError``, not the ``ValueError`` the kernel interface raises, so a
+    best-effort writer skips it as it skips every other unusable state directory."""
+    if "\0" in os.fspath(state_dir):
+        return OSError(errno.EINVAL, "core.state_dir holds a NUL byte", os.fspath(state_dir))
+    return None
+
+
 def make_state_dir(state_dir: pathlib.Path) -> pathlib.Path:
     """Create ``state_dir`` and its default ignore file when this call makes the directory.
 
-    A path holding a NUL byte cannot become a directory, so creating it fails with an
-    ``OSError``, as for any path that cannot (``state_dir_target_problem``), not with the
-    ``ValueError`` the kernel interface raises: a best-effort writer then skips it as it skips
-    every other unusable state directory.
+    A path holding a NUL byte fails with ``nul_problem``'s error.
     """
-    if "\0" in os.fspath(state_dir):
-        raise OSError(errno.EINVAL, "core.state_dir holds a NUL byte", os.fspath(state_dir))
+    if (problem := nul_problem(state_dir)) is not None:
+        raise problem
     try:
         state_dir.mkdir(parents=True)
     except FileExistsError:
         return state_dir
     create_gitignore_if_absent(state_dir / ".gitignore")
     return state_dir
+
+
+def on_read_only(path: pathlib.Path) -> bool:
+    """Whether ``path``, or the nearest directory above it that exists, where a write would
+    make it, lies on a filesystem mounted read-only here (``os.statvfs``'s ``ST_RDONLY``).
+    Raises the ``OSError`` of ``statvfs`` but "no such file"."""
+    while True:
+        try:
+            return bool(os.statvfs(path).f_flag & os.ST_RDONLY)
+        except FileNotFoundError:
+            if path.parent == path:
+                raise
+            path = path.parent
+
+
+def entry_on_read_only(path: pathlib.Path) -> bool:
+    """Whether a write that replaces or removes the entry at ``path`` (an unlink, a rename onto
+    it, a new entry beside it) lands on a filesystem mounted read-only here: for a symlink, the
+    directory that holds the link, never the link's target, since such a write changes the
+    directory alone; for any other entry, ``on_read_only``'s answer."""
+    return on_read_only(path.parent if path.is_symlink() else path)
+
+
+def creation_errno(directory: pathlib.Path, view: View) -> int | None:
+    """The error number a new entry in ``directory``, or below it, meets, as reads through
+    ``view`` tell: a filesystem mounted read-only, which the kernel answers first (``EROFS``), or
+    a nearest existing entry at or above it that is not a directory this user can write in and
+    search (``EACCES``, ``View.writable``), the run's earlier writes counting where ``view`` is a
+    prediction's: an entry they remove is not there, and a write bit they set counts."""
+    if on_read_only(directory):
+        return errno.EROFS
+    for candidate in (directory, *directory.parents):
+        if not view.lexists(candidate):
+            continue
+        if is_dir(view, candidate) and view.writable(candidate):
+            return None
+        return errno.EACCES
+    return None
+
+
+def is_dir(view: View, path: pathlib.Path) -> bool:
+    """``os.path.isdir`` of ``path`` read through ``view``."""
+    try:
+        return stat.S_ISDIR(view.stat(path).st_mode)
+    except (OSError, ValueError):
+        return False
+
+
+def make_problem(state_dir: pathlib.Path, view: View) -> OSError | None:
+    """The error ``make_state_dir`` meets making ``state_dir``, as reads through ``view`` tell,
+    or None: the one ``made_dirs_problem`` gives, but an entry standing at ``state_dir`` or at a
+    directory on the way (``EEXIST``), which ``make_state_dir`` passes over as made."""
+    problem = made_dirs_problem(state_dir, view)
+    return None if problem is not None and problem.errno == errno.EEXIST else problem
+
+
+def made_dirs_problem(directory: pathlib.Path, view: View) -> OSError | None:
+    """The error ``directory.mkdir(parents=True, exist_ok=True)`` meets (``config.make_dirs``),
+    as reads through ``view`` tell, or None: a NUL byte in the path (``nul_problem``); else the
+    make of each missing directory from the nearest one that exists, named by the one it fails
+    at. An entry there other than a directory, symlinks followed, is ``EEXIST``; a walk to it that
+    fails (a file or a symlink loop on the way, a directory this user cannot search) fails the
+    make alike; a new directory meets ``creation_errno`` of the directory it goes in."""
+    if (problem := nul_problem(directory)) is not None:
+        return problem
+    return _made_dirs_problem(directory, view)
+
+
+def _made_dirs_problem(directory: pathlib.Path, view: View) -> OSError | None:
+    try:
+        view.lstat(directory)
+    except FileNotFoundError:
+        parent = directory.parent
+        if not is_dir(view, parent):
+            return _made_dirs_problem(parent, view)
+        number = creation_errno(parent, view)
+        return None if number is None else os_error(number, directory)
+    except OSError as error:
+        return OSError(error.errno, error.strerror, os.fspath(directory))
+    return None if is_dir(view, directory) else os_error(errno.EEXIST, directory)
+
+
+def os_error(number: int, path: str | os.PathLike[str]) -> OSError:
+    """The ``OSError`` of error number ``number`` that a call on ``path`` raises, as a foreseen
+    write gives it."""
+    return OSError(number, os.strerror(number), os.fspath(path))
+
+
+def database_creation_problem(state_dir: pathlib.Path) -> OSError | None:
+    """The error a run meets making the state database in ``state_dir`` where there is none, as
+    reads tell, or None: a NUL byte in the path (``nul_problem``); a missing database that cannot
+    be made (``nearest_entry_problem``), a read-only filesystem included, as ``os.access`` reads
+    it. None where a database is there."""
+    if (problem := nul_problem(state_dir)) is not None:
+        return problem
+    data = state_dir / "state.lmdb" / "data.mdb"
+    if os.path.lexists(data):
+        return None
+    if (found := nearest_entry_problem(data)) is not None:
+        entry, why = found
+        return PermissionError(
+            errno.EACCES, f"the state database cannot be made: {entry} {why}", str(data)
+        )
+    return None
+
+
+def database_write_problem(state_dir: pathlib.Path) -> PermissionError | None:
+    """The error the open of the state database in ``state_dir`` to write meets where one is
+    there that this user cannot write, as ``os.access`` reads it (a read-only filesystem
+    included): its data file, then its lock file, or, where the lock file is absent, the
+    database's directory, in which the open makes it. None where there is none, or this user can
+    write each."""
+    lmdb_path = state_dir / "state.lmdb"
+    data = lmdb_path / "data.mdb"
+    if not os.path.lexists(data):
+        return None
+    lock_path = lmdb_path / "lock.mdb"
+    checks = [(data, os.W_OK), (lock_path, os.W_OK)]
+    if not os.path.lexists(lock_path):
+        checks[1] = (lmdb_path, os.W_OK | os.X_OK)
+    for path, needs in checks:
+        if not effective_access(path, needs):
+            return PermissionError(
+                errno.EACCES, "this user cannot open the state database to write", str(path)
+            )
+    return None
 
 
 def locate_state_dir(root: pathlib.Path) -> pathlib.Path:

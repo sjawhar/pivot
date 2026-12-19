@@ -182,7 +182,6 @@ def rewrite_no_commit_record(
         record.update(update)
         state_db.apply_deferred_writes(
             instance,
-            [],
             {"no_commit_record": record},  # pyright: ignore[reportArgumentType] - test fixture
         )
 

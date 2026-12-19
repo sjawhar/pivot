@@ -29,7 +29,7 @@ import click
 
 from pivot import config, display, exceptions, expansion, project, registry
 from pivot import state_dir as state_dir_mod
-from pivot.cli import _run_common, completion, is_standalone_invocation, leave_out_dry_run
+from pivot.cli import _run_common, completion, is_standalone_invocation
 from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
 from pivot.cli import targets as cli_targets
@@ -43,20 +43,16 @@ from pivot.types import (
     OnError,
     RunEventType,
     SchemaVersionEvent,
-    StageExplanation,
     categorize_stage_result,
 )
 
 if TYPE_CHECKING:
     from types import FrameType
 
-    import networkx as nx
-
     from pivot.cli import console as tui_console
     from pivot.cli.status import Explained
     from pivot.executor import ExecutionSummary
     from pivot.remote.run_cache import RemoteRef, RowPush
-    from pivot.status import WalkResult
 
 
 _logger = logging.getLogger(__name__)
@@ -135,245 +131,91 @@ def _get_explanations(  # noqa: PLR0913 - the run's options, each shown as the r
     no_commit: bool = False,
     allow_uncached_incremental: bool = False,
     *,
-    leave_out: bool = False,
+    resource_capacity: Mapping[str, int],
+    on_error: OnError,
+    watching: bool,
+    tui: bool,
     checkout_missing: bool = False,
     remote: RemoteRef | None = None,
 ) -> Explained:
-    """Resolve dependencies, build graph, and return stage explanations, with a row for each
-    mapped stage not yet expanded (``status.not_expanded_status``: the run would expand it
-    once its producer is current; a mapped stage the run refuses to expand, or blocks behind
-    one, is shown so too, as 0.10.4 shows it), and each orphaned instance the run would remove,
-    mapped to its stage or mapped stage (``status.orphaned_instances``): of each stage the run
-    holds and each mapped stage it expands without refusing (``cli_helpers.removing_stages``),
-    unless it commits nothing. The targets resolve as `pivot status` resolves them
-    (``cli_helpers.resolve_mapped_targets``: a mapped stage not expanded stands for its
-    producer), and a missing dependency stops it unless ``allow_missing``. With ``remote``
-    (``--remote-run-cache``), the run-cache walk on it decides each stage, the mapped stages'
-    producers included (``status.walk_run_cache``).
-
-    In leave-out mode (``repro --all --keep-going``, which refuses ``allow_missing``) it shows
-    what that run would do instead, with ``checkout_missing``
-    (``leave_out_dry_run.explanations``).
-
-    Shared by --explain and --dry-run modes.
+    """What the run would do (``status_cli.explained``), shared by --explain and --dry-run: from
+    the run's start, read-only (``cli_helpers.predicted_start``), which raises each refusal of
+    the run before any stage, before anything is read or shown, exactly when and as the run
+    raises it; under ``watching`` (``--watch``), the start of the session's first run. A ``--tui``
+    run's check before its start comes first (``cli_helpers.refuse_as_the_tui_starts``).
+    ``allow_missing``, which only a prediction takes, and never in leave-out mode
+    (``_usage_errors``), skips the start's checks of the tracked files and the missing inputs. In
+    leave-out mode (``repro --all --keep-going`` outside a session) the start leaves out each
+    stage with a missing input and each target whose stage it leaves out, as that run does. With
+    ``remote`` (``--remote-run-cache``), the walk reads its rows too.
     """
-    if leave_out:
-        return leave_out_dry_run.explanations(
-            stages_list,
-            force=force,
-            no_commit=no_commit,
-            allow_uncached_incremental=allow_uncached_incremental,
-            checkout_missing=checkout_missing,
-            remote=remote,
-        )
-    from pivot import status as status_mod
-    from pivot.cli import console as tui_console_mod
     from pivot.cli import status as status_cli
 
-    known: dict[str, StageExplanation] | None = None
-    walked: WalkResult | None = None
-    if remote is None:
-        result, known = cli_helpers.expand_mapped_stages(force=force, allow_missing=allow_missing)
-    else:
-        result, walked = cli_helpers.expand_mapped_stages_walked(
-            remote, force=force, allow_missing=allow_missing
-        )
-    order = cli_helpers.run_order(stages_list)
-    removing = (
-        []
-        if no_commit
-        else cli_helpers.removing_stages(
-            result,
-            order,
-            force=force,
-            allow_uncached_incremental=allow_uncached_incremental,
-        )
-    )
-    pipeline = cli_helpers.get_pipeline()
-    orphans = status_mod.orphaned_instances(pipeline, result, removing)
-    stages_list, shown_templates = cli_helpers.resolve_mapped_targets(stages_list, result)
-    all_stages = cli_helpers.get_all_stages()
-
-    # Build graph with validation when allow_missing is False
-    graph = engine_graph.build_graph(all_stages)
-    if not allow_missing:
-        ws = cli_helpers.get_workspace_store()
-        dep_errors = engine_graph.validate_dependency_sources(all_stages, store=ws)
-        if dep_errors:
-            if len(dep_errors) == 1:
-                raise dep_errors[0]
-            raise exceptions.MultipleDependencyError(dep_errors)
-
-    explanations = status_mod.get_pipeline_explanations(
+    all_pipelines = cli_decorators.get_all_pipelines_from_context()
+    cli_helpers.refuse_as_the_tui_starts(tui=tui)
+    started = cli_helpers.predicted_start(
         stages_list,
         single_stage=False,
-        all_stages=all_stages,
-        pipeline=pipeline,
+        force=force,
+        on_error=on_error,
+        all_pipelines=all_pipelines,
+        allow_uncached_incremental=allow_uncached_incremental,
+        checkout_missing=checkout_missing,
+        resource_capacity=resource_capacity,
+        watching=watching,
+        allow_missing=allow_missing,
+        no_commit=no_commit,
+    )
+    return status_cli.explained(
+        started,
+        stages_list,
         force=force,
         allow_missing=allow_missing,
-        graph=graph,
-        known=known,
+        watching=watching,
         remote=remote,
-        walked=walked,
-    )
-    return status_cli.Explained(
-        explanations=explanations,
-        rows=[
-            tui_console_mod.ExplainRow(status_cli.NOT_EXPANDED_ROW, row["name"], row["reason"])
-            for row in status_mod.not_expanded_status(result, shown_templates)
-        ],
-        orphans=orphans,
-        left_out_targets={},
     )
 
 
-def _output_explain(  # noqa: PLR0913 - the run's options, each shown as the run takes it
-    stages_list: list[str] | None,
-    force: bool = False,
-    allow_missing: bool = False,
-    no_commit: bool = False,
-    allow_uncached_incremental: bool = False,
+def _usage_errors(  # noqa: PLR0913 - the options that make a usage error
     *,
-    leave_out: bool = False,
-    checkout_missing: bool = False,
-    remote: RemoteRef | None = None,
-) -> None:
-    """Output detailed stage explanations using status logic, through the run-cache walk on
-    ``remote`` when given (``_get_explanations``).
-
-    Raises:
-        TargetsLeftOutError: In leave-out mode, after the output, naming each target the run
-            would leave out, as the run does.
-    """
-    from pivot import status as status_mod
-    from pivot.cli import console as tui_console_mod
-    from pivot.cli import status as status_cli
-
-    explained = _get_explanations(
-        stages_list,
-        force,
-        allow_missing,
-        no_commit,
-        allow_uncached_incremental,
-        leave_out=leave_out,
-        checkout_missing=checkout_missing,
-        remote=remote,
-    )
-    pipeline = cli_helpers.get_pipeline()
-    status_cli.output_explain_text(
-        explained.explanations,
-        rows=[
-            *explained.rows,
-            *(
-                tui_console_mod.ExplainRow(status_cli.ORPHANED_ROW, row["name"], row["reason"])
-                for row in status_mod.orphaned_status(pipeline, explained.orphans)
-            ),
-        ],
-    )
-    if explained.left_out_targets:
-        raise exceptions.TargetsLeftOutError(explained.left_out_targets)
-
-
-def _dry_run(  # noqa: PLR0913 - the run's options, each shown as the run takes it
-    stages_list: list[str] | None,
-    force: bool,
-    as_json: bool,
+    all_pipelines: bool,
+    dry_run: bool,
+    explain: bool,
+    watch: bool,
+    serve: bool,
+    tui_flag: bool,
+    fail_fast: bool,
+    keep_going: bool,
     allow_missing: bool,
-    quiet: bool,
-    no_commit: bool,
-    allow_uncached_incremental: bool,
-    *,
-    leave_out: bool = False,
-    checkout_missing: bool = False,
-    remote: RemoteRef | None = None,
+    remote_run_cache: bool | None,
+    push: bool | None,
+    **_options: object,
 ) -> None:
-    """Show what would run without executing. A mapped stage not yet expanded would run: the
-    run expands it once its producer is current, then runs its instances. A mapped stage the run
-    refuses to expand would not run: the run fails it, and blocks each mapped stage behind it
-    (``status_cli.DRY_RUN_SHOWN`` says how each such row is listed). An instance whose key left
-    its producer's listing, or that a stage keeps from when it was mapped, would be removed
-    (``status.orphaned_instances``); nothing is. With ``remote`` (``--remote-run-cache``), the
-    run-cache walk decides each stage, and the JSON of a stage it resolves says where from
-    (``source``).
-
-    Raises:
-        TargetsLeftOutError: In leave-out mode, after the output, naming each target the run
-            would leave out, as the run does; under ``--quiet`` too, which prints nothing.
-    """
-    from pivot.cli import status as status_cli
-
-    # Quiet mode suppresses output (except JSON which is always emitted)
-    if quiet and not as_json:
-        if leave_out:
-            # The run's decisions still fail the command, so the exit code is the run's
-            plan = leave_out_dry_run.plan_run(stages_list, checkout_missing=checkout_missing)
-            if plan.left_out_targets:
-                raise exceptions.TargetsLeftOutError(plan.left_out_targets)
-        return
-
-    explained = _get_explanations(
-        stages_list,
-        force,
-        allow_missing,
-        no_commit,
-        allow_uncached_incremental,
-        leave_out=leave_out,
-        checkout_missing=checkout_missing,
-        remote=remote,
+    """Raise the usage error of ``pivot repro``'s options: --allow-missing outside --dry-run and
+    --explain; a remote option its mode does not take (``cli_helpers.refuse_remote_options``);
+    --fail-fast with --keep-going outside --explain (``_run_common.resolve_on_error``);
+    --allow-missing in leave-out mode, by the rule the start takes the mode by
+    (``engine.graph.is_leave_out_mode``), where a prediction would show a stage the run leaves out
+    as one that runs."""
+    if allow_missing and not dry_run and not explain:
+        raise click.UsageError("--allow-missing can only be used with --dry-run or --explain")
+    cli_helpers.refuse_remote_options(
+        remote_run_cache,
+        push,
+        watch=watch,
+        serve=serve,
+        tui=tui_flag,
+        dry_run=dry_run,
+        explain=explain,
     )
-    pipeline = cli_helpers.get_pipeline()
-    removals = {
-        instance: expansion.orphan_reason(pipeline, stage)
-        for instance, stage in explained.orphans.items()
-    }
-
-    if not (explained.explanations or explained.rows or removals):
-        if as_json:
-            click.echo(display.to_json(_run_common.DryRunJsonOutput(stages={})))
-        else:
-            click.echo("No stages to run")
-    elif as_json:
-        stages = dict[str, _run_common.DryRunJsonStageOutput]()
-        for exp in explained.explanations:
-            stage = _run_common.DryRunJsonStageOutput(
-                would_run=exp["will_run"],
-                reason=display.redact_url_credentials(exp["reason"] or "unchanged"),
-            )
-            if "source" in exp:
-                stage["source"] = exp["source"]
-            stages[exp["stage_name"]] = stage
-        stages.update(
-            (
-                row.name,
-                _run_common.DryRunJsonStageOutput(
-                    would_run=status_cli.DRY_RUN_SHOWN[row.kind].would_run,
-                    reason=display.redact_url_credentials(row.reason),
-                ),
-            )
-            for row in explained.rows
+    on_error = _run_common.resolve_on_error(fail_fast, keep_going, explain=explain)
+    if allow_missing and engine_graph.is_leave_out_mode(
+        all_pipelines=all_pipelines, on_error=on_error, watching=watch
+    ):
+        raise click.UsageError(
+            "--allow-missing cannot be used with --all --keep-going, which leaves out each stage "
+            + "with a missing input"
         )
-        output = _run_common.DryRunJsonOutput(stages=stages)
-        if removals:
-            output["would_remove"] = removals
-        click.echo(display.to_json(output, indent=2))
-    else:
-        click.echo("Would run:")
-        for exp in explained.explanations:
-            status = "would run" if exp["will_run"] else "would skip"
-            reason = display.terminal_message(exp["reason"] or "unchanged")
-            name = display.escape_control(exp["stage_name"])
-            click.echo(f"  {name}: {status} ({reason})")
-        for row in explained.rows:
-            reason = display.terminal_message(row.reason)
-            name = display.escape_control(row.name)
-            click.echo(f"  {name}: {status_cli.DRY_RUN_SHOWN[row.kind].words} ({reason})")
-        if removals:
-            click.echo("Would remove:")
-            for name, reason in removals.items():
-                shown = display.terminal_message(reason)
-                click.echo(f"  {display.escape_control(name)}: {shown}")
-    if explained.left_out_targets:
-        raise exceptions.TargetsLeftOutError(explained.left_out_targets)
 
 
 def _refused_dependencies(targets: list[str], refused: Collection[str]) -> list[str]:
@@ -398,6 +240,26 @@ def _refused_dependencies(targets: list[str], refused: Collection[str]) -> list[
         ):
             names.append(name)
     return sorted(names)
+
+
+def _display_order(stages_list: list[str] | None) -> list[str]:
+    """The stages the TUI lists before the run starts, in its display order. The DAG holds a
+    mapped stage (Pipeline.map), not its instances: an instance is reached through its mapped
+    stage. It is built without the cycle check, which the run's start makes after its earlier
+    checks (``engine.start.plan``)."""
+    import networkx as nx
+
+    bipartite: nx.DiGraph[str] = nx.DiGraph()
+    engine_graph.add_stages(bipartite, cli_helpers.get_graph_stages())
+    graph = engine_graph.get_stage_dag(bipartite)
+    templates = cli_helpers.get_pipeline().list_templates()
+    graph_targets = (
+        None
+        if stages_list is None
+        else list(dict.fromkeys(registry.template_of(s, templates) or s for s in stages_list))
+    )
+    order = engine_graph.get_execution_order(graph, graph_targets, single_stage=False)
+    return _run_common.sort_for_display(order, graph)
 
 
 def _run_pipeline(
@@ -428,7 +290,6 @@ def _run_pipeline(
     Returns execution results for non-watch mode, None for watch mode.
     """
     from pivot.cli import console as tui_console_mod
-    from pivot.engine import graph as engine_graph
 
     # Emit schema version early for JSONL mode (even if no stages to run)
     if as_json:
@@ -439,23 +300,8 @@ def _run_pipeline(
         )
         _run_common.emit_refused(refused)
 
-    # Build DAG and get execution order for TUI display. The DAG holds a mapped stage
-    # (Pipeline.map), not its instances: an instance is reached through its mapped stage.
-    graph = cli_helpers.build_dag()
-    templates = cli_helpers.get_pipeline().list_templates()
-    graph_targets = (
-        None
-        if stages_list is None
-        else list(dict.fromkeys(registry.template_of(s, templates) or s for s in stages_list))
-    )
-    nothing_planned = hook_planned and stages_list == []
-    execution_order = (
-        []
-        if nothing_planned
-        else engine_graph.get_execution_order(graph, graph_targets, single_stage=False)
-    )
-
-    if nothing_planned or (not execution_order and not watch):
+    # The before_run hook planned no target: the engine would read none as every stage
+    if hook_planned and stages_list == []:
         # Emit execution result for JSONL mode
         if as_json:
             cli_helpers.emit_jsonl(
@@ -493,8 +339,6 @@ def _run_pipeline(
     if watch:
         return _run_watch_mode(
             stages_list=stages_list,
-            execution_order=execution_order,
-            graph=graph,
             quiet=quiet,
             tui=tui,
             as_json=as_json,
@@ -514,8 +358,6 @@ def _run_pipeline(
 
     return _run_oneshot_mode(
         stages_list=stages_list,
-        execution_order=execution_order,
-        graph=graph,
         quiet=quiet,
         tui=tui,
         as_json=as_json,
@@ -538,8 +380,6 @@ def _run_pipeline(
 
 def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
     stages_list: list[str] | None,
-    execution_order: list[str],
-    graph: nx.DiGraph[str],
     *,
     quiet: bool,
     tui: bool,
@@ -559,8 +399,6 @@ def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
 ) -> None:
     """Run watch mode with unified event-driven execution."""
 
-    from pivot.engine import graph as engine_graph
-
     # Use async serve mode for headless daemon
     if serve and not tui:
         return _run_serve_mode(
@@ -577,13 +415,8 @@ def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
             resource_capacity=resource_capacity,
         )
 
-    # Build bipartite graph for watch paths: a mapped stage's inputs are watched as a stage's
-    all_stages = cli_helpers.get_graph_stages()
-    engine_graph.build_graph(all_stages)  # Cycle check only (graph result unused)
-    watch_paths = _watch_paths_from_registry(all_stages)
-
-    # Sort for display: group matrix variants together while preserving DAG structure
-    display_order = _run_common.sort_for_display(execution_order, graph) if execution_order else []
+    # A mapped stage's inputs are watched as a stage's
+    watch_paths = _watch_paths_from_registry(cli_helpers.get_graph_stages())
 
     pipeline = cli_decorators.get_pipeline_from_context()
     use_all_pipelines = cli_decorators.get_all_pipelines_from_context()
@@ -607,7 +440,7 @@ def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
         # until its listener closes, also after this block ends while the engine thread serves.
         with agent_rpc.claim_socket(socket_path) as claim:
             app = tui_run.PivotApp(
-                stage_names=display_order,
+                stage_names=_display_order(stages_list),
                 tui_log=tui_log,
                 watch_mode=True,
                 no_commit=no_commit,
@@ -735,7 +568,6 @@ def _run_serve_mode(
     """
     from pivot import project
     from pivot.engine import agent_rpc
-    from pivot.engine import graph as engine_graph
 
     # Get project paths
     state_dir = state_dir_mod.ensure_state_dir(project.get_project_root())
@@ -748,10 +580,8 @@ def _run_serve_mode(
         use_all_pipelines = cli_decorators.get_all_pipelines_from_context()
 
         async def _serve() -> None:
-            # Build watch paths: a mapped stage's inputs are watched as a stage's
-            all_stages = cli_helpers.get_graph_stages()
-            engine_graph.build_graph(all_stages)  # Cycle check only (graph result unused)
-            watch_paths = _watch_paths_from_registry(all_stages)
+            # A mapped stage's inputs are watched as a stage's
+            watch_paths = _watch_paths_from_registry(cli_helpers.get_graph_stages())
 
             async with engine.Engine(
                 pipeline=pipeline,
@@ -881,8 +711,6 @@ def _leave_stop_to_the_loop(_signum: int, _frame: FrameType | None) -> None:
 
 def _run_oneshot_mode(
     stages_list: list[str] | None,
-    execution_order: list[str],
-    graph: nx.DiGraph[str],
     *,
     quiet: bool,
     tui: bool,
@@ -914,9 +742,6 @@ def _run_oneshot_mode(
     """
     from pivot.executor import core as executor_core
 
-    # Sort for display
-    display_order = _run_common.sort_for_display(execution_order, graph) if execution_order else []
-
     pipeline = cli_decorators.get_pipeline_from_context()
     use_all_pipelines = cli_decorators.get_all_pipelines_from_context()
     # The targets the engine left out, copied from it once its run returns
@@ -942,7 +767,7 @@ def _run_oneshot_mode(
         # until its listener closes.
         with agent_rpc.claim_socket(socket_path) as claim:
             app = tui_run.PivotApp(
-                stage_names=display_order,
+                stage_names=_display_order(stages_list),
                 tui_log=tui_log,
                 socket_path=socket_path,
             )
@@ -1118,7 +943,12 @@ def _run_oneshot_mode(
     return results
 
 
-@cli_decorators.pivot_command(allow_all=True, fail_on_partial_discovery=True)
+@cli_decorators.pivot_command(
+    allow_all=True,
+    fail_on_partial_discovery=True,
+    refuse_unusable_state_dir=True,
+    check_usage=_usage_errors,
+)
 @click.argument("stages", nargs=-1, shell_complete=completion.complete_stages)
 @click.option("--dry-run", "-n", is_flag=True, help="Show what would run without executing")
 @click.option(
@@ -1199,13 +1029,13 @@ def _run_oneshot_mode(
 @click.option(
     "--checkout-missing",
     is_flag=True,
-    help="Restore tracked files that don't exist on disk from cache before running. With "
-    + "--all --keep-going, and neither --watch nor --fail-fast, --dry-run and --explain restore "
-    + "nothing and count such a file as present when the cache holds every object its restore "
-    + "needs, unless the restore could not write it or read its cache objects, a socket, a FIFO "
-    + "or a device, or a symlink to one, stands in its place, or it lies in a tracked directory "
-    + "whose committed listing is stale, empty or unreadable with no cached copy; the run warns "
-    + "for each such file and leaves out the stages that read it.",
+    help="Restore tracked files that don't exist on disk from cache before running. --dry-run "
+    + "and --explain restore nothing and decide each stage as if each such file were present "
+    + "when the cache holds every object its restore needs, unless the restore could not write "
+    + "it or read its cache objects, a socket, a FIFO or a device, or a symlink to one, stands "
+    + "in its place, or it lies in a tracked directory whose committed listing is stale, empty "
+    + "or unreadable with no cached copy; with --all --keep-going, and neither --watch nor "
+    + "--fail-fast, the run warns for each such file and leaves out the stages that read it.",
 )
 @click.option(
     "--allow-missing",
@@ -1220,9 +1050,10 @@ def _run_oneshot_mode(
     default=None,
     help="Restore a stage that no lock matches and the local run cache has no row for from the "
     + "default remote's run-cache row, with no run; a row that cannot restore it is named and the "
-    + "stage runs. --dry-run and --explain show a stage such a row would restore as skipped "
-    + "(remote run cache), restoring nothing and putting nothing from the remote into the cache "
-    + "(a directory listing the cache lacks is read from the remote into a temporary directory); "
+    + "stage runs. --dry-run shows a stage such a row would restore as would restore (remote run "
+    + "cache) and --explain as RESTORE (remote run cache), restoring nothing and putting nothing "
+    + "from the remote into the cache "
+    + "(a directory listing the cache lacks is read from the remote into memory); "
     + "refused with --watch, --serve and --tui, with --dry-run or --explain too. Default: the "
     + "remote.run_cache config key.",
 )
@@ -1316,22 +1147,33 @@ def repro(
         resolved = set(mapped)
         unresolved = list[str]()
         not_expanded = list[str]()
+        refused_templates = dict[str, str]()
 
         if not all(s in registered for s in others):
             # A mapped stage's declared output path names no stage: each instance writes its own
             cli_helpers.refuse_template_output_targets(others)
             # Resolve file paths to producer stages through the expansion, as `pivot dag` does:
-            # an instance's output path names the instance, whose chain the run reaches alone
-            result, _ = cli_helpers.expand_mapped_stages()
+            # an instance's output path names the instance, whose chain the run reaches alone.
+            # The run, or its prediction, then decides each stage: this expansion saves nothing.
+            result, _ = cli_helpers.expand_mapped_stages(pullable=True, writes=False)
             graph_stages = cli_helpers.get_graph_stages(result["expanded"])
             bipartite_graph = engine_graph.build_graph(graph_stages)
+            # Every mapped stage stays among the names, so a name that also names an expanded
+            # mapped stage names no stage here either, as ``names.resolve_target`` has it
             found, unresolved = cli_targets.resolve_targets_to_stages(
-                others, bipartite_graph, stages=graph_stages
+                others, bipartite_graph, stages=cli_helpers.get_graph_stages()
             )
             # The run expands its templates afresh
             cli_helpers.get_pipeline().reset_expansions()
             resolved |= found
-            not_expanded = list(result["not_expanded"])
+            not_expanded = [
+                name for name in result["not_expanded"] if name not in result["refused"]
+            ]
+            refused_templates = {
+                name: why
+                for name, why in result["not_expanded"].items()
+                if name in result["refused"]
+            }
         else:
             # All remaining targets are registered stages - no resolution needed
             resolved |= set(others)
@@ -1376,6 +1218,14 @@ def repro(
                     msg=msg,
                     names=", ".join(not_expanded),
                 )
+            for name, why in refused_templates.items():
+                msg = display.compose(
+                    "{msg}\n  Mapped stage '{name}' cannot expand, so no output path names its"
+                    + " instances: {why}",
+                    msg=msg,
+                    name=name,
+                    why=why,
+                )
             msg = display.compose("{msg}\n  Run 'pivot list' to see all stages.", msg=msg)
             raise click.ClickException(msg)
         stages_list = sorted(resolved)
@@ -1390,33 +1240,19 @@ def repro(
         raise click.ClickException("--serve requires --watch mode")
     if debounce_from_cli and not watch:
         raise click.ClickException("--debounce requires --watch mode")
-    # The run's leave-out mode, decided as the engine decides it: the dry run and --explain show
-    # what that run would do. --explain takes --fail-fast with --keep-going, which is not that
-    # mode.
-    leave_out = engine_graph.is_leave_out_mode(
-        all_pipelines=cli_decorators.get_all_pipelines_from_context(),
-        on_error=OnError.KEEP_GOING if keep_going and not fail_fast else OnError.FAIL,
-        watching=watch,
-    )
-    if allow_missing and leave_out:
-        # Leave-out mode leaves out each stage with a missing input; --allow-missing would show
-        # such a stage as one that runs
-        raise click.UsageError(
-            "--allow-missing cannot be used with --all --keep-going, which leaves out each stage "
-            + "with a missing input"
-        )
-    if allow_missing and not dry_run and not explain:
-        raise click.ClickException("--allow-missing can only be used with --dry-run or --explain")
+    on_error = _run_common.resolve_on_error(fail_fast, keep_going, explain=explain)
 
-    # Check that a pipeline was discovered
+    # A pipeline with no stage runs nothing: refused in text mode, while in JSON mode the run and
+    # its dry run each report that empty run
     pipeline = cli_decorators.get_pipeline_from_context()
-    has_stages = pipeline is not None and bool(pipeline.list_stages())
-    if not has_stages and not dry_run and not as_json:
+    if not as_json and (pipeline is None or not pipeline.list_stages()):
         raise click.ClickException("No pipeline found (pipeline.py)")
+    # A missing pipeline is refused before the run and its predictions part, in JSON mode too
+    cli_helpers.get_pipeline()
 
-    # The remotes the run reads rows from and pushes to, resolved once, before any stage: a
-    # one-shot run takes both, --dry-run and --explain the one they walk, and a --watch, --serve
-    # or --tui session neither, with --dry-run or --explain too (`repro_remote_refs`)
+    # The remotes the run reads rows from and pushes to, resolved once, before any stage, as
+    # --dry-run and --explain resolve them too (they walk the first and push to neither); a
+    # --watch, --serve or --tui session takes neither (`repro_remote_refs`)
     run_cache_remote, push_remote = cli_helpers.repro_remote_refs(
         remote_run_cache,
         push,
@@ -1427,35 +1263,24 @@ def repro(
         explain=explain,
     )
 
-    # Handle explain mode
-    if explain:
-        _output_explain(
-            stages_list,
-            force,
-            allow_missing=allow_missing,
-            no_commit=no_commit,
-            allow_uncached_incremental=allow_uncached_incremental,
-            leave_out=leave_out,
-            checkout_missing=checkout_missing,
-            remote=run_cache_remote,
-        )
-        return
-
-    on_error = _run_common.resolve_on_error(fail_fast, keep_going)
-
-    # Handle dry-run mode
-    if dry_run:
-        _dry_run(
-            stages_list,
-            force,
-            as_json,
-            allow_missing,
-            quiet,
-            no_commit,
-            allow_uncached_incremental,
-            leave_out=leave_out,
-            checkout_missing=checkout_missing,
-            remote=run_cache_remote,
+    if explain or dry_run:
+        _run_common.output_prediction(
+            _get_explanations(
+                stages_list,
+                force,
+                allow_missing,
+                no_commit,
+                allow_uncached_incremental,
+                resource_capacity=resource_capacity,
+                on_error=on_error,
+                watching=watch,
+                tui=tui_flag,
+                checkout_missing=checkout_missing,
+                remote=run_cache_remote,
+            ),
+            explain=explain,
+            as_json=as_json,
+            quiet=quiet,
         )
         return
 

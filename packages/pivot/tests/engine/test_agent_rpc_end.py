@@ -579,7 +579,8 @@ class _HeldMethod:
         self.entered.set()
         assert self.release.wait(8), "test did not release the real request's worker thread"
 
-    def commit(self, _pipeline: object) -> tuple[list[str], list[str]]:
+    def commit(self, _pipeline: object, *, fingerprinting: object) -> tuple[list[str], list[str]]:
+        del fingerprinting
         self.hold()
         return [], []
 
@@ -601,10 +602,17 @@ class _HeldMethod:
             summary_only=False,
         )
 
-    def explain(self, name: str, *_args: object, **_kwargs: object) -> types.StageExplanation:
+    def explain(
+        self,
+        _fingerprinting: object,
+        _pipeline: object,
+        stage: str,
+        _template: object,
+        _predicted: object,
+    ) -> types.StageExplanation:
         self.hold()
         return types.StageExplanation(
-            stage_name=name,
+            stage_name=stage,
             will_run=False,
             is_forced=False,
             reason="held",
@@ -651,7 +659,7 @@ async def test_the_end_waits_for_a_worker_thread_then_ends_within_2_s(
     monkeypatch.setattr(commit, "commit_stages", held.commit)
     monkeypatch.setattr(data, "restore_data_from_cache", _helper_restore_none)
     monkeypatch.setattr(data, "diff_data_files", held.diff)
-    monkeypatch.setattr(stage_queries, "_explain_stage", held.explain)
+    monkeypatch.setattr(stage_queries, "_decided_explanation", held.explain)
     pipeline = make_pipeline(set_project_root)
     with socket_waits.record_socket_waits() as waits:
         async with _helper_server(set_project_root, mode=mode, pipeline=pipeline) as server:

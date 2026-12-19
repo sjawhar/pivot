@@ -11,7 +11,17 @@ from typing import TYPE_CHECKING, NotRequired, TypedDict
 import xxhash
 import yaml
 
-from pivot import config, display, exceptions, gc_guard, git, project, types, yaml_config
+from pivot import (
+    config,
+    display,
+    exceptions,
+    gc_guard,
+    git,
+    project,
+    read_warnings,
+    types,
+    yaml_config,
+)
 from pivot import state_dir as state_dir_mod
 from pivot.storage import cache, listing, lock, naming, ownership, state, track
 from pivot.types import HashInfo, is_dir_hash
@@ -73,19 +83,23 @@ class StageTarget(TypedDict):
 
 
 def _parse_lock_data_from_bytes(
-    content: bytes, *, location: str | None = None
+    content: bytes, *, rel_path: str, rev: str, commit: str
 ) -> lock.CommittedLock | None:
-    """Parse committed lock file content from bytes, an older pivot's format included."""
+    """Parse the content of the lock file at ``rel_path`` at git revision ``rev``, which named
+    ``commit``, an older pivot's format included. A lock too deep to parse is warned about once
+    per process for that commit, which never changes (``read_warnings.warn_once_at_commit``)."""
     try:
         with gc_guard.pause_gc():
             data: object = yaml.load(content, Loader=yaml_config.Loader)
     except yaml.YAMLError:
         return None
     except RecursionError:
-        if location is None:
-            logger.warning("Failed to parse lock file: YAML is nested too deep")
-        else:
-            logger.warning("Failed to parse lock file %s: YAML is nested too deep", location)
+        read_warnings.warn_once_at_commit(
+            logger,
+            rel_path,
+            commit,
+            f"Failed to parse lock file {rel_path} at {rev}: YAML is nested too deep",
+        )
         return None
     parsed = lock.parse_committed(data)
     return parsed if isinstance(parsed, lock.CommittedLock) else None
@@ -123,11 +137,13 @@ def get_lock_data_from_revision(
             rel_path = f"{stages_rel}/{stage_name}.lock"
         except ValueError:
             continue
-        content = git.read_file_from_revision(rel_path, rev)
-        if content is not None:
+        content, commit = git.read_file_at_commit(rel_path, rev)
+        if content is not None and commit is not None:
             if candidate != state_dir:
                 state_dir_mod.report_legacy_state_dir(state_dir)
-            committed = _parse_lock_data_from_bytes(content, location=f"{rel_path} at {rev}")
+            committed = _parse_lock_data_from_bytes(
+                content, rel_path=rel_path, rev=rev, commit=commit
+            )
             return None if committed is None else lock.LocatedLock(committed, stages_rel)
     return None
 
@@ -149,9 +165,11 @@ def _listing_from_revision(
 ) -> listing.DirListing | None:
     """A directory's listing by its committed file at a git revision, else the cache's object
     in ``cache_dir`` (``listing.read_found``); None when neither holds it."""
-    content = git.read_file_from_revision(rel_path, rev)
+    content, commit = git.read_file_at_commit(rel_path, rev)
     try:
-        return listing.read_found(content, f"{rel_path} at revision {rev}", record, cache_dir)
+        return listing.read_found(
+            content, f"{rel_path} at revision {rev}", record, cache_dir, commit=commit
+        )
     except exceptions.ListingMissingError:
         return None
 
@@ -331,13 +349,6 @@ def _write_fallback_content(
     )
 
 
-def _refuse_swap(target: ownership.ForcedRestore, entry: pathlib.Path) -> None:
-    """Raise if the entry the swap of ``target`` removes holds a user's file."""
-    refusal = ownership.swap_refusal(project.get_project_root(), target, entry)
-    if refusal is not None:
-        raise refusal
-
-
 def _replace_checked[T](
     dest_path: pathlib.Path,
     target: ownership.ForcedRestore,
@@ -349,7 +360,10 @@ def _replace_checked[T](
         refusal = ownership.forced_restore_refusal(project.get_project_root(), [target])
         if refusal is not None:
             raise refusal
-        return replace(lock_token, functools.partial(_refuse_swap, target))
+        return replace(
+            lock_token,
+            functools.partial(ownership.refuse_swap, project.get_project_root(), target),
+        )
 
 
 def _reason(error: exceptions.PivotError | OSError) -> str:
@@ -493,7 +507,9 @@ def restore_file(
         target = target.copy()
         target["restored_members"] = members
     if target["claims"] is not None and output_hash is not None:
-        ownership.record_restored(target["claims"], dest_path, output_hash, members)
+        ownership.record_restored(
+            target["claims"], dest_path, output_hash, members, cache_dir=cache_dir / "files"
+        )
 
     state_dir = state_dir or config.locate_state_dir()
     try:
@@ -750,7 +766,9 @@ def _read_claims(
             stage_target["state_dir"],
             stage_target["stage_name"],
         ),
-        listing_readers=ownership.lock_listing_readers(stage_lock, lock_data, paths, files_dir),
+        listing_readers=ownership.lock_listing_readers(
+            stage_lock, lock_data, paths, files_dir, published=cache.Published(files_dir)
+        ),
     )
 
 
@@ -768,8 +786,10 @@ def _restore_targets(
     A tracked or git file restored to its own path is its own restore: it may replace its own
     content, never another tracked file, import or sidecar beneath it. A stage output restored to
     its own path is that stage's output, checked with the stage's claims and the revision's hash.
-    An ``--output`` path is a destination the user named.
+    An ``--output`` path is a destination the user named. Each reads its ``.pvt`` files in the
+    cache at ``files_dir`` as it stands: no download precedes the restore's checks.
     """
+    published = cache.Published(files_dir)
     restores = dict[tuple[int, str], ownership.ForcedRestore]()
     for index, target_info in enumerate(target_infos):
         if "error" in target_info:
@@ -790,17 +810,24 @@ def _restore_targets(
             restored = target_info["hashes"].get(rel_path)
             if dest_path != own_path:
                 restore = ownership.ForcedRestore(
-                    replacement=ownership.destination(dest_path), restored=restored, claims=None
+                    replacement=ownership.destination(dest_path),
+                    restored=restored,
+                    claims=None,
+                    published=published,
                 )
             elif stage_target is not None:
                 restore = ownership.ForcedRestore(
                     replacement=ownership.stage_output(dest_path, stage_target["stage_name"]),
                     restored=restored,
                     claims=claims,
+                    published=published,
                 )
             else:
                 restore = ownership.ForcedRestore(
-                    replacement=ownership.tracked_restore(dest_path), restored=restored, claims=None
+                    replacement=ownership.tracked_restore(dest_path),
+                    restored=restored,
+                    claims=None,
+                    published=published,
                 )
             # The listing at the revision names a restored directory's files
             members = target_info["members"].get(rel_path)

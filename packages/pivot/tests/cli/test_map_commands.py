@@ -20,6 +20,7 @@ import pytest
 import xxhash
 import yaml
 
+from pivot.storage import cache
 from pivot.storage import listing as listing_mod
 from tests import helpers
 from tests.cli import map_removal_project
@@ -27,7 +28,7 @@ from tests.cli import map_removal_project
 if TYPE_CHECKING:
     import pathlib
     import subprocess
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
 _PIPELINE = """\
 from typing import Annotated
@@ -210,9 +211,11 @@ def test_commands_show_mapped_stages_not_yet_expanded_before_the_producer_ran(
     assert listed["templates"][0]["source"] == "p/plan", listed
     assert "Mapped stages, not yet expanded (2):" in listed_text, listed_text
     assert "p/cut (not yet expanded)" in dag, dag
-    assert "NOT YET EXPANDED" in explain and "1 will run, 0 unchanged, 2 not yet" in explain, (
-        explain
-    )
+    # Each mapped stage waits on its producer, so both explanations label it by that outcome
+    for shown in (explain, _ok(helpers.run_pivot(root, home, "repro", "--explain"))):
+        assert "Stage: p/cut\n  Status: WAITS" in shown, shown
+        assert "Stage: p/build\n  Status: WAITS" in shown, shown
+    assert "1 will run, 0 unchanged, 2 not yet" in explain, explain
     assert "p/cut: would expand (Not yet expanded: waits for 'p/plan'" in dry_run, dry_run
 
 
@@ -392,6 +395,62 @@ def test_commit_refuses_an_instance_whose_file_changed_since_its_no_commit_run(
     assert _status_rows(root, home)["p/cut@a"] != "cached"
 
 
+def _corrupt_listing(root: pathlib.Path) -> pathlib.Path:
+    """Make `p/plan`'s listing unusable: the cache loses its copy, and the committed file beside
+    the lock holds bytes that are no listing. Returns that file, which a refusal names."""
+    map_removal_project.drop_cached_listing(root)
+    committed = root / ".pivot" / "stages" / "p" / "plan=.listing"
+    committed.write_bytes(b"not a listing\n")
+    return committed
+
+
+def _unsearchable_listing(root: pathlib.Path) -> pathlib.Path:
+    """Make the cache directory that holds `p/plan`'s listing object unsearchable (mode 0o000),
+    so a lookup of that object raises ``OSError``. Returns that directory, inside which the
+    error's path lies."""
+    listing_hash = map_removal_project.recorded_listing(root / ".pivot" / "stages" / "p/plan.lock")
+    held = cache.get_cache_path(root / ".pivot" / "cache" / "files", listing_hash)
+    objects = [entry.name for entry in held.parent.iterdir() if not entry.name.startswith(".")]
+    assert objects == [held.name], "no other object shares the directory of p/plan's listing"
+    held.parent.chmod(0)
+    return held.parent
+
+
+_LISTING_DAMAGE = [
+    pytest.param(_corrupt_listing, id="corrupt"),
+    pytest.param(
+        _unsearchable_listing,
+        id="lookup-raises",
+        marks=pytest.mark.skipif(os.geteuid() == 0, reason="root searches a mode-0 directory"),
+    ),
+]
+"""What leaves `p/cut` refused while `p/plan` is current: a listing that cannot be used, or one
+whose lookup raises ``OSError``. Each returns the path the refusal names."""
+
+
+def _naming_lines(out: str, *words: str) -> list[str]:
+    """Each line of ``out`` that holds every one of ``words``."""
+    return [line for line in out.splitlines() if all(word in line for word in words)]
+
+
+@pytest.mark.parametrize("damage", _LISTING_DAMAGE)
+def test_commit_fails_a_mapped_stage_whose_listing_cannot_be_read(
+    tmp_path: pathlib.Path, damage: Callable[[pathlib.Path], pathlib.Path]
+) -> None:
+    """`p/plan` is current and nothing is stale, but `p/cut` cannot expand: `pivot commit` lists
+    it among the stages it failed, with the reason, which names the listing, and exits 1."""
+    root, home = _project(tmp_path, {"a": 1, "b": 2})
+    _ok(helpers.run_pivot(root, home, "repro"))
+    named = str(damage(root))
+
+    refused = helpers.run_pivot(root, home, "commit")
+
+    out = refused.stdout + refused.stderr
+    assert refused.returncode == 1, out
+    assert "Failed 1 stage(s):\n  p/cut\n" in refused.stdout, out
+    assert len(_naming_lines(out, "Stage 'p/cut': ", named, " — skipping")) == 1, out
+
+
 def test_params_show_takes_a_mapped_stage_once_it_expands(tmp_path: pathlib.Path) -> None:
     root, home = _project(tmp_path, {"a": 1, "b": 2})
 
@@ -528,6 +587,21 @@ def test_verify_fails_a_mapped_stage_not_expanded(tmp_path: pathlib.Path) -> Non
     assert "Not yet expanded: waits for 'p/plan'" in failed.stdout, failed.stdout
 
 
+@pytest.mark.parametrize("damage", _LISTING_DAMAGE)
+def test_verify_fails_a_mapped_stage_whose_listing_cannot_be_read(
+    tmp_path: pathlib.Path, damage: Callable[[pathlib.Path], pathlib.Path]
+) -> None:
+    root, home = _project(tmp_path, {"a": 1})
+    _ok(helpers.run_pivot(root, home, "repro"))
+    named = str(damage(root))
+
+    failed = helpers.run_pivot(root, home, "verify")
+
+    out = failed.stdout + failed.stderr
+    assert failed.returncode == 1, out
+    assert named in out, out
+
+
 def _s3_remote(root: pathlib.Path, home: pathlib.Path, endpoint: str) -> dict[str, str]:
     """Make a moto bucket the project's default remote, and return the env that reaches it."""
     env = {
@@ -550,6 +624,27 @@ def _s3_remote(root: pathlib.Path, home: pathlib.Path, endpoint: str) -> dict[st
     return env
 
 
+@pytest.mark.usefixtures("moto_services")
+@pytest.mark.parametrize("damage", _LISTING_DAMAGE)
+def test_a_row_push_warns_of_a_mapped_stage_whose_listing_cannot_be_read(
+    tmp_path: pathlib.Path,
+    moto_services: dict[str, str],
+    damage: Callable[[pathlib.Path], pathlib.Path],
+) -> None:
+    """`pivot push --remote-run-cache` pushes the row of each stage, an instance's too, once the
+    mapped stages expand. `p/cut` cannot, so the push leaves its instances' rows out, and says so
+    once, naming `p/cut` and the reason, which names the listing."""
+    root, home = _project(tmp_path, {"a": 1, "b": 2})
+    _ok(helpers.run_pivot(root, home, "repro"))
+    env = _s3_remote(root, home, moto_services["s3"])
+    named = str(damage(root))
+
+    pushed = helpers.run_pivot(root, home, "push", "--remote-run-cache", extra_env=env)
+
+    out = pushed.stdout + pushed.stderr
+    assert len(_naming_lines(out, "'p/cut'", "run-cache rows", named)) == 1, out
+
+
 def _clone(root: pathlib.Path, home: pathlib.Path, dest: pathlib.Path) -> pathlib.Path:
     """Commit the project as a user does (locks and listings, not outputs) and clone it."""
     (root / ".gitignore").write_text("/data/p/\n")
@@ -563,19 +658,42 @@ def _clone(root: pathlib.Path, home: pathlib.Path, dest: pathlib.Path) -> pathli
 def test_a_clone_expands_from_the_committed_listing_and_pull_restores_the_instances(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
+    """The clone holds no output and no cache, so the skip decision runs p/plan, though a pull
+    would restore it: `pivot status` names no instance, each mapped stage waiting for p/plan.
+    `pivot list`, `pivot verify --allow-missing` and `pivot pull` count p/plan current, since a
+    pull brings it up to date, and expand from the committed listing: list names each instance,
+    verify passes each one, as the remote holds its outputs, and a pull restores both its
+    outputs and p/plan's."""
     root, home = _project(tmp_path, {"a": 1, "b": 2})
     env = _s3_remote(root, home, moto_services["s3"])
     _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
     _ok(helpers.run_pivot(root, home, "push", extra_env=env))
     clone = _clone(root, home, tmp_path / "clone")
 
-    rows = json.loads(
-        _stdout(helpers.run_pivot(clone, home, "status", "--stages-only", "--json", extra_env=env))
-    )["stages"]
+    rows = {
+        row["name"]: row
+        for row in json.loads(
+            _stdout(
+                helpers.run_pivot(clone, home, "status", "--stages-only", "--json", extra_env=env)
+            )
+        )["stages"]
+    }
+    listed = json.loads(_stdout(helpers.run_pivot(clone, home, "list", "--json", extra_env=env)))
+    allowed = helpers.run_pivot(clone, home, "verify", "--allow-missing", "--json", extra_env=env)
+    verified = json.loads(_stdout(allowed))
     pulled_target = _ok(helpers.run_pivot(clone, home, "pull", "p/build", extra_env=env))
 
-    # The clone holds no output and no cache: the keys come from the committed listing
-    assert {row["name"]: row["reason"] for row in rows}["p/cut@a"] == "Outputs missing from cache"
+    assert rows["p/plan"]["reason"] == "Outputs missing from cache", rows
+    assert rows["p/plan"]["recovery"] == "pull_outputs", rows
+    assert sorted(rows) == ["p/build", "p/cut", "p/plan"], rows
+    assert rows["p/cut"]["status"] == "not_expanded", rows["p/cut"]
+    assert rows["p/cut"]["reason"].startswith("Not yet expanded: waits for 'p/plan'"), rows
+    instances = {"p/cut@a", "p/cut@b", "p/build@a", "p/build@b"}
+    assert instances <= {stage["name"] for stage in listed["stages"]}, listed
+    assert verified["passed"] is True, verified
+    assert instances <= {
+        stage["name"] for stage in verified["stages"] if stage["status"] == "passed"
+    }, verified
     assert _read(clone, "build@a") == {"built": 1002}, pulled_target
     assert _read(clone, "build@b") == {"built": 1004}, pulled_target
     _ok(helpers.run_pivot(clone, home, "pull", extra_env=env))
@@ -587,6 +705,9 @@ def test_a_clone_expands_from_the_committed_listing_and_pull_restores_the_instan
 def test_pull_fetches_a_listing_the_clone_lacks_before_it_expands(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
+    """`pivot status` shows p/cut waiting for p/plan, which the skip decision runs. `pivot
+    list`, which counts p/plan current since a pull brings it up to date, names the listing the
+    clone lacks, and `pivot pull p/cut` fetches it before it expands."""
     root, home = _project(tmp_path, {"a": 1, "b": 2})
     env = _s3_remote(root, home, moto_services["s3"])
     _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
@@ -597,9 +718,11 @@ def test_pull_fetches_a_listing_the_clone_lacks_before_it_expands(
         listing.unlink()  # as if the listing was never committed
 
     status = _ok(helpers.run_pivot(clone, home, "status", "--stages-only", extra_env=env))
+    listed = _ok(helpers.run_pivot(clone, home, "list", extra_env=env))
     pulled = _ok(helpers.run_pivot(clone, home, "pull", "p/cut", extra_env=env))
 
-    assert "the listing of 'p/plan' is missing" in status, status
+    assert "waits for 'p/plan'" in status, status
+    assert "the listing of 'p/plan' is missing" in listed, listed
     assert _read(clone, "cut@a") == {"cut": 2}, pulled
     assert _read(clone, "cut@b") == {"cut": 4}, pulled
 
@@ -731,7 +854,7 @@ def test_pull_dry_run_of_a_mapped_stage_counts_what_the_pull_fetches(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
     """In a clone without the producer's committed listing, `pivot pull --dry-run p/cut` reads
-    that listing from the remote into a temporary directory to expand p/cut, leaves the cache
+    that listing from the remote into memory to expand p/cut, leaves the cache
     as it was, and counts what the pull fetches: the listing and the instances' outputs."""
     root, home = _project(tmp_path, {"a": 1, "b": 2})
     env = _s3_remote(root, home, moto_services["s3"])
@@ -818,7 +941,9 @@ def test_untargeted_fetch_gets_the_instances_when_a_producer_cannot_be_fingerpri
     """In a clone whose producer p/plan now reads a module-level dict, which fingerprinting
     refuses, no mapped stage can be expanded. `pivot fetch` with no targets reads the committed
     locks, not the pipeline, so it still fetches every instance's output, and `pivot status
-    --remote` counts the same files; checkout and a run still report the error."""
+    --remote` counts the same files; checkout and a run still report the error. A checkout that
+    names p/cut, the mapped stage over p/plan, fails it with that error too, and crashes on
+    nothing."""
     root, home = _project(tmp_path, {"a": 1, "b": 2})
     env = _s3_remote(root, home, moto_services["s3"])
     _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
@@ -837,8 +962,15 @@ def test_untargeted_fetch_gets_the_instances_when_a_producer_cannot_be_fingerpri
     fetched = _ok(helpers.run_pivot(clone, home, "fetch", extra_env=env))
     checkout = helpers.run_pivot(clone, home, "checkout", extra_env=env)
     refused = checkout.stdout + checkout.stderr
+    named = helpers.run_pivot(clone, home, "checkout", "p/cut", extra_env=env)
+    named_out = named.stdout + named.stderr
 
     assert checkout.returncode != 0 and "SCALE" in refused, refused
+    assert named.returncode == 1, named_out
+    assert "Stage 'p/cut' not restored: Stage 'p/plan': fingerprinting failed" in named_out, (
+        named_out
+    )
+    assert "SCALE" in named_out and "Traceback" not in named_out, named_out
     # p/plan's two files and p/cut's and p/build's two outputs each; the listing is committed
     assert status["remote"]["pull_count"] == 6, status
     assert "6 transferred, 1 skipped, 0 failed" in fetched, fetched
@@ -1144,15 +1276,16 @@ def test_a_dry_run_reads_a_committed_listing_without_caching_it(
 
 
 @pytest.mark.usefixtures("moto_services")
-def test_a_row_enabled_push_dry_run_counts_a_committed_listing_the_push_would_cache(
+def test_a_row_enabled_push_dry_run_counts_a_committed_listing_the_push_sends_from_memory(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
     """P20g: the mapped project ran and pushed nothing; then its cache lost p/plan's listing,
     whose committed file stays beside the lock, and kept the objects of the directory's files.
-    `pivot push --remote-run-cache --dry-run p/plan` counts that listing as the cache's, as the
-    push that follows stores it there from the committed file before sending it: the dry run
-    would push p/plan's row, exits 0, stores nothing in the cache and writes nothing on the
-    remote; the push then sends the listing and creates the row."""
+    `pivot push --remote-run-cache --dry-run p/plan` counts that listing as one the push sends,
+    as the push that follows sends it from the committed file's bytes, held in memory: the dry
+    run would push p/plan's row, exits 0, stores nothing in the cache and writes nothing on the
+    remote; the push then sends the listing, creates the row and stores nothing in the cache
+    either."""
     root, home = _project(tmp_path, {"a": 1, "b": 2})
     env = _s3_remote(root, home, moto_services["s3"])
     _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
@@ -1165,6 +1298,7 @@ def test_a_row_enabled_push_dry_run_counts_a_committed_listing_the_push_would_ca
     cache_after_dry = _cache_bytes(root)
     remote_after_dry = _remote_keys(root, home, env, "")
     pushed = helpers.run_pivot(root, home, "push", "--remote-run-cache", "p/plan", extra_env=env)
+    cache_after_push = _cache_bytes(root)
 
     _ok(dry)
     assert [line for line in dry.stdout.splitlines() if "run-cache rows" in line] == [
@@ -1175,6 +1309,7 @@ def test_a_row_enabled_push_dry_run_counts_a_committed_listing_the_push_would_ca
     _ok(pushed)
     assert _pushed_rows(pushed, root, home, env) == _Rows(_rows_line(created=1), ["p/plan"])
     assert listing_hash in _remote_objects(root, home, env)
+    assert cache_after_push == before, "the push sends the listing without storing it"
 
 
 @pytest.mark.usefixtures("moto_services")

@@ -3,7 +3,6 @@ from __future__ import annotations
 import errno
 import functools
 import os
-import pathlib
 from typing import TYPE_CHECKING, Annotated, NamedTuple, cast
 
 import pytest
@@ -27,10 +26,12 @@ from pivot.remote import sync
 from pivot.storage import cache, listing, lock
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    import pathlib
+    from collections.abc import Callable, Mapping
 
     from pytest_mock import MockerFixture
 
+    from pivot.remote import keys
     from pivot.remote.protocol import RemoteStorage
 
 # =============================================================================
@@ -111,7 +112,7 @@ def test_a_walked_row_names_the_run_cache_row(
     assert cached is not None
     cached.chmod(0o644)
     cached.write_bytes(_FORGED)
-    outputs = explain.merged_output_hashes([lock_data])
+    outputs = lock_data["output_hashes"]
     stages_dirs = {"p/_stage_plan": explain.stages_dir(producer, default_state_dir)}
     # What ``StageLock.read`` gives for a lock an older pivot wrote: its listing is the cache's
     older = lock_data.copy()
@@ -126,6 +127,7 @@ def test_a_walked_row_names_the_run_cache_row(
         files_dir,
         walked,
         resolved=_helper_walked_from_cache,
+        published=cache.Published(files_dir),
     )
     refusals = expansion.expand_current(
         pipeline,
@@ -138,7 +140,14 @@ def test_a_walked_row_names_the_run_cache_row(
     read: explain.ReadListings = {}
     lock_first = dict[types.ArtifactIdentity, str]()
     explain.listed_file_hashes(
-        outputs, {"p/_stage_plan": older}, deps, stages_dirs, files_dir, lock_first, read=read
+        outputs,
+        {"p/_stage_plan": older},
+        deps,
+        stages_dirs,
+        files_dir,
+        lock_first,
+        read=read,
+        published=cache.Published(files_dir),
     )
     walked_after_lock = dict[types.ArtifactIdentity, str]()
     explain.listed_file_hashes(
@@ -150,6 +159,7 @@ def test_a_walked_row_names_the_run_cache_row(
         walked_after_lock,
         resolved=_helper_walked_from_cache,
         read=read,
+        published=cache.Published(files_dir),
     )
 
     refusal = (
@@ -182,29 +192,20 @@ def test_a_walked_row_names_the_run_cache_row(
 
 
 class _ForgingRemote:
-    """A remote whose every object downloads as ``_FORGED``; keeps the path it wrote each to."""
+    """A remote whose every object reads as ``_FORGED``, its digest unchecked."""
 
     url: str = "s3://forging/cache"
-    written: dict[str, pathlib.Path]
 
-    def __init__(self) -> None:
-        self.written = dict[str, pathlib.Path]()
-
-    async def download_batch(
-        self,
-        items: list[tuple[str, pathlib.Path]],
-        concurrency: int = 1,
-        callback: Callable[[int, int, str], None] | None = None,
-        *,
-        readonly: bool = False,
-    ) -> list[types.TransferResult]:
-        results = list[types.TransferResult]()
-        for cache_hash, local_path in items:
-            local_path.parent.mkdir(parents=True, exist_ok=True)
-            local_path.write_bytes(_FORGED)
-            self.written[cache_hash] = local_path
-            results.append(types.TransferResult(hash=cache_hash, success=True))
-        return results
+    async def read_batch[T](
+        self, readings: Mapping[str, keys.Reading[T]], concurrency: int = 1
+    ) -> tuple[list[types.TransferResult], dict[str, T]]:
+        for reading in readings.values():
+            reading.start()
+            reading.received(_FORGED)
+        return (
+            [types.TransferResult(hash=cache_hash, success=True) for cache_hash in readings],
+            {cache_hash: reading.result() for cache_hash, reading in readings.items()},
+        )
 
 
 _FILE_HASH = xxhash.xxh64(b"hello").hexdigest()
@@ -252,36 +253,30 @@ def test_a_fetched_listing_names_its_record() -> None:
     """A dry run reads a listing it lacks from the remote (``sync.read_remote_listings``). With
     each listing object forged there, the error for a hash the ``recorded_by`` mapping names as a
     run-cache row's names the row; a hash the mapping lacks, and every hash of a call with no
-    mapping, names a lock's or a ``.pvt``'s."""
+    mapping, names a lock's or a ``.pvt``'s. Each names the cache object a pull reads it from."""
     row = _record_of_one_file("row.txt")
     lock = _record_of_one_file("lock.txt")
     records = {row["hash"]: row, lock["hash"]: lock}
-    unmapped = _ForgingRemote()
-    mapped = _ForgingRemote()
+    remote = cast("RemoteStorage", cast("object", _ForgingRemote()))
 
-    unmapped_listings, unmapped_errors = sync.read_remote_listings(
-        cast("RemoteStorage", cast("object", unmapped)), records, 1
-    )
+    unmapped_listings, unmapped_errors = sync.read_remote_listings(remote, records, 1)
 
     assert (unmapped_listings, sorted(unmapped_errors)) == (
         {},
         sorted(
             [
                 _helper_hash_refusal(
-                    unmapped.written[row["hash"]], row["hash"], "its lock or .pvt records"
+                    f"cache object {row['hash']}", row["hash"], "its lock or .pvt records"
                 ),
                 _helper_hash_refusal(
-                    unmapped.written[lock["hash"]], lock["hash"], "its lock or .pvt records"
+                    f"cache object {lock['hash']}", lock["hash"], "its lock or .pvt records"
                 ),
             ]
         ),
     )
 
     mapped_listings, mapped_errors = sync.read_remote_listings(
-        cast("RemoteStorage", cast("object", mapped)),
-        records,
-        1,
-        recorded_by={row["hash"]: listing.RUN_CACHE_ROW_RECORDS},
+        remote, records, 1, recorded_by={row["hash"]: listing.RUN_CACHE_ROW_RECORDS}
     )
 
     assert (mapped_listings, sorted(mapped_errors)) == (
@@ -289,10 +284,10 @@ def test_a_fetched_listing_names_its_record() -> None:
         sorted(
             [
                 _helper_hash_refusal(
-                    mapped.written[row["hash"]], row["hash"], "its run-cache row records"
+                    f"cache object {row['hash']}", row["hash"], "its run-cache row records"
                 ),
                 _helper_hash_refusal(
-                    mapped.written[lock["hash"]], lock["hash"], "its lock or .pvt records"
+                    f"cache object {lock['hash']}", lock["hash"], "its lock or .pvt records"
                 ),
             ]
         ),

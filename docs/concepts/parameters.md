@@ -80,13 +80,27 @@ that sets it under both is refused.
 Keys are checked when overrides load. A key with no pipeline part (`scale:`)
 is refused with the qualified names it could mean, and so is a key for a
 loaded pipeline that names none of its stages (`params/scael:`). Each value
-must map parameter names to values, and each stage's params class must accept
-them as that stage sees them (base key merged under the variant's key): a
-field the class does not have (`factr:`) is refused with the fields it could
-mean, and a value its field rejects (`factor: ten`) is refused naming the field,
-the value and the reason. Every problem is listed in one error, and no stage
-runs. A key for a pipeline that this run does not load (running one pipeline of
-several) is skipped.
+must map parameter names to values. A field the class does not have (`factr:`)
+is refused with the fields it could mean, and so is a field set under both its
+name and its alias. These problems, and a file that does not parse or has the
+wrong shape, stop the command before any stage runs; every problem is listed in
+one error. A key for a pipeline that this run does not load (running one
+pipeline of several) is skipped.
+
+For a stage, a variant, a mapped stage (its base key, which every instance
+reads) or one instance (`<mapped stage>@<key>`), a known field's value that the
+params class rejects (`factor: ten`) gives each stage that reads it
+`cannot_run`, with a null run key and no worker execution. Its reason starts
+`Invalid params.yaml:` and names the field, the value and why. `pivot status`,
+explanations, dry runs, `pivot repro`, `pivot run` (watch mode included) and
+`pivot.api.stage_decisions` report it through the stage's decision rather than
+refusing every stage up front, and `pivot commit` fails that stage alone and
+commits the others. An instance gets that decision once a run adds it: while its
+producer is not current, its mapped stage waits and no instance is shown.
+Normal failure handling still applies to execution, including fail-fast and
+blocked consumers. `pivot params` retains the up-front value check. Values are
+checked as each stage sees them, with the base key merged under its variant's
+or instance's key.
 
 Parameter values in code or in `params.yaml`, the `params.yaml` file itself, and parameter
 annotations that nest too deep for Python's stack or past Pydantic's serialization depth limit

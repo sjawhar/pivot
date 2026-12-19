@@ -446,10 +446,15 @@ _RULED_EXIT_CODES: dict[tuple[str, str], int] = {
     # there keeps 0.5.2's code, `checkout`'s 1 included.
     ("empty", "show"): 0,
     ("unwritable-empty-database", "show"): 0,
-    # Ruling: `status` reads the hash cache read-only and best-effort, so a configured path whose
-    # parent is read-only, or that runs through a regular file, does not fail it; 0.5.2 exits 1.
-    ("regular-file", "status"): 0,
-    ("read-only-parent", "status"): 0,
+    # Ruling: `verify` and `commit` refuse, in the run's one error line, where `repro` refuses
+    # before any stage because the configured path cannot hold its state database (as `status`
+    # does, with 0.5.2's code); 0.5.2 exits 0.
+    ("regular-file", "verify"): 1,
+    ("regular-file", "commit"): 1,
+    ("unwritable-absolute", "verify"): 1,
+    ("unwritable-absolute", "commit"): 1,
+    ("read-only-parent", "verify"): 1,
+    ("read-only-parent", "commit"): 1,
     # Ruling: `remote list` reads the merged configuration, as `config list` and `push` do, so a
     # config file that does not parse, or whose `core.state_dir` is not a string, fails it in one
     # `Error:` line. 0.5.2 read the remotes alone and exited 0.

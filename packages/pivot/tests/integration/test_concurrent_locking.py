@@ -176,11 +176,11 @@ def _record(line):
         log.write(f"{os.getpid()} {line}\\n")
 
 
-def acquire_many(self, requests, on_status=None):
+def acquire_many(self, requests, on_status=None, stop=None):
     written = [r["key"] for r in requests if r["mode"] is artifact_lock.LockMode.WRITE]
     if written:
         _record("write " + ",".join(written))
-    return _acquire_many(self, requests, on_status)
+    return _acquire_many(self, requests, on_status, stop)
 
 
 def restore_from_cache(self, ref, output_hash, **kwargs):

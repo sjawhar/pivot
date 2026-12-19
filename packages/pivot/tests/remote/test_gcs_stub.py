@@ -771,6 +771,27 @@ async def test_upload_whose_stored_object_differs_is_a_failed_transfer(
     assert error == f"Upload to gs://{_BUCKET}/p/files/ab/cdef1234567890 did not complete: {reason}"
 
 
+async def test_a_bytes_upload_whose_stored_md5_differs_is_a_failed_transfer(
+    google: _Google,
+) -> None:
+    """An object uploaded from its bytes held in memory counts only when the stored object has
+    their MD5: a server that reports another fails the upload, naming the bytes sent."""
+
+    async def misreport(request: web.Request) -> web.StreamResponse:
+        return web.json_response(_wrong_md5(request.query["name"], await request.read()))
+
+    google.routes["simple"] = misreport
+
+    results = await gcs.GCSRemote(f"gs://{_BUCKET}/p").upload_batch([(b"x" * 100, _HASH)])
+
+    assert [r["success"] for r in results] == [False]
+    error = results[0]["error"] if "error" in results[0] else ""
+    assert error == (
+        f"Upload to gs://{_BUCKET}/p/files/ab/cdef1234567890 did not complete: "
+        + "the stored object's MD5 does not match the bytes sent"
+    )
+
+
 async def test_upload_retried_after_a_short_object_succeeds_when_the_retry_is_stored(
     google: _Google, tmp_path: pathlib.Path, mocker: MockerFixture
 ) -> None:

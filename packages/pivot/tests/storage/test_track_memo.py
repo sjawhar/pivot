@@ -508,7 +508,7 @@ def test_preflight_with_no_tracked_file_creates_no_state_database(
     _helper_build_untracked_tree(new_project)
     _helper_settle(monkeypatch)
 
-    executor_core.verify_tracked_files(new_project)
+    executor_core.verify_tracked_files(new_project, writes=True, links_refused={})
 
     assert not (config.get_state_dir() / "state.lmdb").exists()
 
@@ -526,7 +526,7 @@ def test_preflight_with_no_tracked_file_and_a_read_only_database_succeeds(
         path.chmod(0o444)
     lmdb_dir.chmod(0o555)
     try:
-        executor_core.verify_tracked_files(memo_project)
+        executor_core.verify_tracked_files(memo_project, writes=True, links_refused={})
     finally:
         lmdb_dir.chmod(0o755)
         for path in files:
@@ -543,9 +543,9 @@ def test_preflight_with_no_tracked_file_records_into_an_existing_database(
     _helper_build_untracked_tree(memo_project)
     _helper_settle(monkeypatch)
 
-    executor_core.verify_tracked_files(memo_project)
+    executor_core.verify_tracked_files(memo_project, writes=True, links_refused={})
     listed = mocker.spy(os, "scandir")
-    executor_core.verify_tracked_files(memo_project)
+    executor_core.verify_tracked_files(memo_project, writes=True, links_refused={})
     listings = listed.call_count
 
     assert listings == 0, "the second pre-flight lists no directory"
@@ -2060,12 +2060,13 @@ def test_memo_vouched_directory_still_skips_a_pvt_whose_path_leaves_the_project(
     outside = tmp_path / "outside"
     outside.mkdir()
     (memo_project / "c" / "link").symlink_to(outside)
-    track.write_pvt_file(
-        memo_project / "c" / "escape.csv.pvt",
-        track.PvtData(path="link/escape.csv", hash="0" * 16, size=1),
-    )
+    escape = memo_project / "c" / "escape.csv.pvt"
+    track.write_pvt_file(escape, track.PvtData(path="link/escape.csv", hash="0" * 16, size=1))
     _helper_settle(monkeypatch)
     _helper_record(memo_project)
+    # The walk that recorded the memo named the .pvt already, and a .pvt is named once while it
+    # is unchanged on disk: with another mtime, only the warm walk's read of it names it now.
+    os.utime(escape, ns=(1_000_000_000, 1_000_000_000))
     caplog.set_level(logging.WARNING, logger=track.logger.name)
     caplog.clear()
 

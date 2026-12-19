@@ -171,9 +171,10 @@ def test_a_current_producer_expands_every_template(
         not_expanded={},
         listings={},
         refused=set[str](),
+        waits_on={},
     )
     assert sorted(pipeline.list_stages()) == sorted(["p/_stage_plan", *_CUTS, *_BUILDS])
-    assert list(known) == ["p/_stage_plan"], "the explanations it read, for the caller to reuse"
+    assert list(known.explanations) == ["p/_stage_plan"], "the walk's decisions, for reuse"
 
 
 def test_a_template_reached_through_another_pipeline_expands_after_the_one_it_is_mapped_over(
@@ -362,9 +363,13 @@ def test_keys_come_from_the_recorded_listing_not_the_workspace(
     assert result["expanded"]["p/_stage_cut"] == _CUTS
 
 
-def test_outputs_missing_from_the_cache_count_as_current_only_with_a_remote(
+def test_outputs_missing_from_the_cache_count_as_current_only_when_pullable_with_a_remote(
     ran: tuple[pathlib.Path, compose.Pipeline], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """p/_stage_plan's outputs left the cache and the workspace, so the skip decision runs it.
+    An expansion that names an outcome leaves p/_stage_cut waiting for it, with a remote too: a
+    run never pulls. ``pullable`` counts it current once a remote, which a pull restores it
+    from, is configured."""
     root, pipeline = ran
     _empty_cache(root)
     plan_dir = root / "data" / "p" / "_stage_plan"
@@ -372,11 +377,17 @@ def test_outputs_missing_from_the_cache_count_as_current_only_with_a_remote(
         os.unlink(plan_dir / name)
 
     without_remote, _ = status.expand_current(pipeline)
+    pullable_without_remote, _ = status.expand_current(pipeline, pullable=True)
     monkeypatch.setattr(remote_config, "list_remotes", lambda: {"origin": "s3://bucket/cache"})
     with_remote, _ = status.expand_current(pipeline)
+    pullable_with_remote, _ = status.expand_current(pipeline, pullable=True)
 
-    assert "Outputs missing from cache" in without_remote["not_expanded"]["p/_stage_cut"]
-    assert with_remote["expanded"]["p/_stage_cut"] == _CUTS, "restorable from the remote"
+    for waiting in (without_remote, pullable_without_remote, with_remote):
+        assert waiting["expanded"] == {}
+        reason = waiting["not_expanded"]["p/_stage_cut"]
+        assert reason.startswith("waits for 'p/_stage_plan': "), reason
+        assert "Outputs missing from cache" in reason, reason
+    assert pullable_with_remote["expanded"]["p/_stage_cut"] == _CUTS, "restorable from the remote"
 
 
 def _remove_plan_listing(root: pathlib.Path) -> None:
@@ -405,28 +416,27 @@ def _keep_plan_listing(_root: pathlib.Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("plan", "change", "refused", "listed"),
+    ("plan", "change", "listed"),
     [
-        pytest.param({"a": 1, "b": 2}, _remove_plan_listing, set[str](), {"p/_stage_cut"}),
-        pytest.param({"a": 1, "b": 2}, _corrupt_plan_listing, set[str](), set[str]()),
-        pytest.param({"a b": 1}, _keep_plan_listing, {"p/_stage_cut"}, set[str]()),
+        pytest.param({"a": 1, "b": 2}, _remove_plan_listing, {"p/_stage_cut"}),
+        pytest.param({"a": 1, "b": 2}, _corrupt_plan_listing, set[str]()),
+        pytest.param({"a b": 1}, _keep_plan_listing, set[str]()),
     ],
     ids=["listing_removed", "listing_corrupt", "key_names_no_stage"],
 )
-def test_a_producer_current_only_through_pull_excuses_only_a_listing_that_cannot_be_read(
+def test_a_producer_only_a_pull_brings_up_to_date_reads_no_listing_unless_pullable(
     set_project_root: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     plan: dict[str, int],
     change: Callable[[pathlib.Path], None],
-    refused: set[str],
     listed: set[str],
 ) -> None:
     """p/_stage_plan ran over ``plan``; then its outputs left the cache and the workspace, and a
-    remote is configured, so it is current only because a pull would bring it up to date
-    (``pulled``). A run never pulls: it runs p/_stage_plan again and expands from the listing
-    that run writes. So a listing ``change`` leaves unreadable, removed (``listings`` names it,
-    for a pull to fetch) or corrupt, leaves p/_stage_cut not expanded and not refused; a
-    readable listing whose key cannot name a stage still refuses it."""
+    remote is configured, so only a pull would bring it up to date. An expansion that names an
+    outcome leaves p/_stage_cut waiting for it whatever its listing holds: it reads no listing
+    and refuses nothing. ``pullable`` expands from that listing, so a listing ``change`` leaves
+    removed (``listings`` names it, for a pull to fetch) or corrupt, or a key that cannot name a
+    stage, refuses p/_stage_cut."""
     root = set_project_root
     monkeypatch.chdir(root)
     _write_plan(root, plan)
@@ -440,12 +450,16 @@ def test_a_producer_current_only_through_pull_excuses_only_a_listing_that_cannot
         os.unlink(plan_dir / name)
     change(root)
 
-    result, _ = status.expand_current(pipeline)
+    waiting, _ = status.expand_current(pipeline)
+    pullable, _ = status.expand_current(pipeline, pullable=True)
 
-    assert result["expanded"] == {}
-    assert list(result["not_expanded"]) == ["p/_stage_cut", "p/_stage_build"]
-    assert result["refused"] == refused
-    assert result["listings"] == dict.fromkeys(
+    for result in (waiting, pullable):
+        assert result["expanded"] == {}
+        assert list(result["not_expanded"]) == ["p/_stage_cut", "p/_stage_build"]
+    assert waiting["not_expanded"]["p/_stage_cut"].startswith("waits for 'p/_stage_plan': ")
+    assert (waiting["refused"], waiting["listings"]) == (set[str](), {})
+    assert pullable["refused"] == {"p/_stage_cut"}
+    assert pullable["listings"] == dict.fromkeys(
         listed, expansion.MissingListing(record, "its lock or .pvt records")
     )
 
@@ -577,24 +591,25 @@ def test_a_pipeline_without_templates_reads_nothing(
     with compose.Pipeline("p", root=root) as pipeline:
         compose.stage(_stage_build)(pipeline.input("cut.yaml", t=dict[str, int]))
 
-    def _no_explanation(*_args: object, **_kwargs: object) -> NoReturn:
-        pytest.fail("no explanation is read")
+    def _no_walk(*_args: object, **_kwargs: object) -> NoReturn:
+        pytest.fail("no stage is walked")
 
-    monkeypatch.setattr(status, "_explanations_for", _no_explanation)
+    monkeypatch.setattr(status, "walk_run_cache", _no_walk)
 
-    assert status.expand_current(pipeline) == (
-        expansion.Expansion(
-            expanded={}, listed={}, not_expanded={}, listings={}, refused=set[str]()
-        ),
-        {},
+    expanded, walked = status.expand_current(pipeline)
+    assert expanded == expansion.Expansion(
+        expanded={}, listed={}, not_expanded={}, listings={}, refused=set[str](), waits_on={}
     )
+    # The view is a live record with no equality of its own: compare everything before it
+    assert walked[:-1] == status.no_walk()[:-1]
+    assert not walked.workspace.removes_any()
 
 
 def test_a_producer_counts_as_current_through_pull_only_by_its_recovery() -> None:
-    """With a remote configured, a producer is current when pull brings it up to date: its
-    explanation carries a recovery, and so does each stale stage above it. A stage whose
-    cacheable output is missing beside an edited metric reads the cache reason but has no
-    recovery, so neither it nor a stage below it counts."""
+    """Under ``pullable``, with a remote configured, a producer is current when pull brings it
+    up to date: its explanation carries a recovery, and so does each stale stage above it. A
+    stage whose cacheable output is missing beside an edited metric reads the cache reason but
+    has no recovery, so neither it nor a stage below it counts."""
     rows = [
         ("p/plan", Recovery.PULL_OUTPUTS, list[str]()),
         ("p/edited", None, list[str]()),

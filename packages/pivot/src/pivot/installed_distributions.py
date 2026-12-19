@@ -91,6 +91,8 @@ from typing import TYPE_CHECKING, NamedTuple, cast
 
 import xxhash
 
+from pivot import depth_bound
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 
@@ -290,6 +292,7 @@ def classify(direct_url: bytes | OSError | None) -> Classification:
     except ValueError as exc:  # also a UnicodeDecodeError
         return _unclassified(f"its direct_url.json is not JSON ({exc})")
     except RecursionError as exc:  # `[[[...`, nested deeper than the parser's recursion limit
+        depth_bound.reached()
         return _unclassified(f"its direct_url.json is nested too deeply to parse ({exc})")
     if not isinstance(data, dict):
         return _unclassified("its direct_url.json is not a JSON object")

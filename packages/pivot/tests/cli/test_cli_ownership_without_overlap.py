@@ -14,7 +14,7 @@ import pytest
 
 from conftest import isolated_pivot_dir
 from pivot import cli, project
-from pivot.engine import engine as engine_mod
+from pivot.executor import settle
 from pivot.storage import state, store
 
 if TYPE_CHECKING:
@@ -557,18 +557,16 @@ def test_coordinator_skip_replaces_a_pvt_member_only_the_record_lists(
     instead of failing the check and handing the stage to a worker (kills mutant N18: the
     coordinator skip ignores the record)."""
     outcomes = list[object]()
-    try_skip = engine_mod.Engine._try_skip_in_coordinator
+    settle_stage = settle.settle_stage
 
-    async def recording_try_skip(
-        self: engine_mod.Engine, stage_name: str, *args: Any, **kwargs: Any
-    ) -> bool:
+    def recording_settle(stage_name: str, *args: Any, **kwargs: Any) -> settle.Settled:
         try:
-            skipped = await try_skip(self, stage_name, *args, **kwargs)
+            settled = settle_stage(stage_name, *args, **kwargs)
         except Exception as exc:
             outcomes.append(type(exc).__name__)
             raise
-        outcomes.append(skipped)
-        return skipped
+        outcomes.append(settled.decision.outcome)
+        return settled
 
     with isolated_pivot_dir(runner, tmp_path) as root:
         (root / "pipeline.py").write_text(_PVT_MEMBER_SOMETIMES_PIPELINE)
@@ -580,12 +578,12 @@ def test_coordinator_skip_replaces_a_pvt_member_only_the_record_lists(
         notes = root / "data" / "b" / "tree" / "notes.pvt"
         assert notes.read_text() == "ordinary stage output"
         params.unlink()
-        monkeypatch.setattr(engine_mod.Engine, "_try_skip_in_coordinator", recording_try_skip)
+        monkeypatch.setattr(settle, "settle_stage", recording_settle)
 
         result = runner.invoke(cli.cli, ["repro"])
 
         assert result.exit_code == 0, result.output
-        assert outcomes == [True]
+        assert outcomes == ["restore"]
         assert not notes.exists()
         assert (root / "data" / "b" / "tree" / "value.txt").read_text() == "1"
 

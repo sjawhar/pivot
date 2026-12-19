@@ -80,6 +80,7 @@ import immutables
 # `fingerprint` imports this module; the cycle resolves through `sys.modules`. A local import
 # would run inside the worker's import hook, which calls `record_modules`, and recurse.
 from pivot import (
+    depth_bound,
     fingerprint,
     gc_guard,
     import_origin,
@@ -996,6 +997,48 @@ def snapshot_files(module_names: Iterable[str]) -> frozenset[tuple[str, str]]:
     )
 
 
+def user_sources() -> dict[str, tuple[str, str]]:
+    """Each recorded user module's filename and digest of the bytes loaded for it."""
+    return {
+        name: (record.filename, record.digest)
+        for name, record in snapshot().by_module.items()
+        if record.digest is not None
+    }
+
+
+def _regular_file_bytes(filename: str) -> bytes:
+    """The bytes of the regular file at ``filename``, opened as ``regular_file.open_regular_file``
+    opens one: never a FIFO, a socket or a device, whose read could wait without end.
+
+    Raises:
+        OSError: The file cannot be opened or read, or it is not a regular file.
+    """
+    # pivot.storage's package imports its cache, lock, state and track modules, and every
+    # process that fingerprints imports this module, so the open's module is imported only where
+    # a check reads a file, as fingerprint imports pivot.storage.state
+    from pivot.storage import regular_file
+
+    with open(
+        filename, "rb", opener=lambda name, _flags: regular_file.open_regular_file(name)
+    ) as source:
+        return source.read()
+
+
+def changed_on_disk(files: Iterable[tuple[str, str]]) -> list[str]:
+    """Compare every retained baseline, reading each distinct source file only once."""
+    observed = dict[str, str | None]()
+    changed = set[str]()
+    for filename, baseline in files:
+        if filename not in observed:
+            try:
+                observed[filename] = source_compilation.digest_of(_regular_file_bytes(filename))
+            except OSError:
+                observed[filename] = None
+        if observed[filename] != baseline:
+            changed.add(filename)
+    return sorted(changed)
+
+
 def changed_files(snapshot: frozenset[tuple[str, str]]) -> list[str]:
     """Find files whose current fingerprint source differs from a loaded pipeline's."""
     changed = set[str]()
@@ -1004,11 +1047,8 @@ def changed_files(snapshot: frozenset[tuple[str, str]]) -> list[str]:
         if current_digest is None:
             current_digest = digest(os.path.realpath(filename))
             if current_digest is None:
-                try:
-                    with open(filename, "rb") as source:
-                        current_digest = source_compilation.digest_of(source.read())
-                except OSError:
-                    pass
+                with contextlib.suppress(OSError):
+                    current_digest = source_compilation.digest_of(_regular_file_bytes(filename))
         if current_digest != original_digest:
             changed.add(filename)
     return sorted(changed)
@@ -1280,7 +1320,7 @@ def check_stage(
             records_stale = True
     if expected is not None:
         known.update(expected)
-    used = _manifest_modules(manifest, outputs, known)
+    used = manifest_modules(manifest, outputs, known)
     used.update(name for name in imported if name in known)
     native = skip.unreadable_source_modules(manifest)
     used.update(native)
@@ -1437,7 +1477,8 @@ def _held_suspects(
             for name in names:
                 if (held := _suspect_origin(name, held_modules, by_value)) is not None:
                     suspects[name] = held
-        except Exception:  # noqa: BLE001 - a module's own attributes can raise; see above
+        except Exception as error:  # noqa: BLE001 - a module's own attributes can raise; see above
+            depth_bound.reached_if(error)
             logger.debug("Cannot predict held module %s", top, exc_info=True)
     return suspects
 
@@ -1480,6 +1521,7 @@ def worker_spec(name: str) -> WorkerSpec:
     try:
         spec = import_origin.find_spec(name, worker_path())
     except Exception as exc:  # noqa: BLE001 - a finder's error leaves the origin unknown
+        depth_bound.reached_if(exc)
         found = WorkerSpec(("unknown", f"{type(exc).__name__}: {exc}"), None)
     else:
         if spec is not None:
@@ -1569,7 +1611,7 @@ def _warn_unreadable(name: str, reason: str | None) -> None:
     )
 
 
-def _manifest_modules(
+def manifest_modules(
     manifest: Mapping[str, str], outputs: Collection[str], known: set[str]
 ) -> set[str]:
     """The names in `known` whose code or values a manifest entry of one of `_CODE_KINDS` hashes.
@@ -1807,7 +1849,10 @@ def _default_matches(value: object, expression: ast.expr) -> bool:
             literal = ast.literal_eval(expression)
     except (ValueError, TypeError, SyntaxError):
         return True
-    except (MemoryError, RecursionError):
+    except MemoryError:
+        return False
+    except RecursionError:
+        depth_bound.reached()
         return False
     with gc_guard.pause_gc():
         return _matches_literal(value, literal)

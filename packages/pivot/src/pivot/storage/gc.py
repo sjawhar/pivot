@@ -903,7 +903,7 @@ def resolve_scopes(
     for path in extra:
         root = path.resolve()
         marker = root / ".pivot"
-        if not (marker.is_dir() and os.access(marker, os.R_OK | os.X_OK)):
+        if not (marker.is_dir() and state_dir_mod.effective_access(marker, os.R_OK | os.X_OK)):
             raise exceptions.CacheCollectionRefusedError(refusal_not_a_project(cache_dir, root))
         # This project's resolver, not `.pivot`, defines the current state directory. It creates
         # nothing, so a missing or unreadable directory refuses rather than looking empty.
@@ -1875,7 +1875,7 @@ def collect_roots(
             # Read only when a directory .pvt's listing is missing: the locks it needs are the
             # ones `member_skip` reads for every other command's discovery.
             stage_member = member_skip.own_member_skip(
-                scope["root"], {}, scope["state_dir"], object_root
+                scope["root"], {}, scope["state_dir"], object_root, refuse_unreadable_lock=True
             )
             for pvt_path in walked.pvt_paths:
                 if track.data_path_for(pvt_path) == pvt_path:

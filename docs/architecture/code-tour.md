@@ -9,7 +9,7 @@ This guide maps Pivot's architectural concepts to actual file paths, helping you
 | `pivot repro` | `packages/pivot/src/pivot/cli/repro.py` → `Engine.run(exit_on_completion=True)` | DAG-aware batch execution |
 | `pivot run` | `packages/pivot/src/pivot/cli/run.py` → `Engine.run(exit_on_completion=True)` | Single-stage execution |
 | `pivot list` | `packages/pivot/src/pivot/cli/list_cmd.py` | Stage listing |
-| `pivot status --explain` | `packages/pivot/src/pivot/cli/status.py` → `status.get_pipeline_explanations()` | Change detection explanation |
+| `pivot status --explain` | `packages/pivot/src/pivot/cli/status.py` → `status.walk_decisions()` | Change detection explanation |
 | `pivot repro --watch` | `packages/pivot/src/pivot/cli/repro.py` → `Engine.run(exit_on_completion=False)` | Watch mode |
 
 ## Core Subsystems
@@ -70,6 +70,7 @@ This guide maps Pivot's architectural concepts to actual file paths, helping you
 **Key files:**
 
 - `packages/pivot/src/pivot/engine/engine.py` - Central coordinator (Engine class)
+- `packages/pivot/src/pivot/engine/start.py` - The checks a run makes before its first stage, which each prediction (dry run, `--explain`) makes read-only
 - `packages/pivot/src/pivot/engine/graph.py` - Bipartite artifact-stage graph
 - `packages/pivot/src/pivot/engine/types.py` - Event types and stage states
 - `packages/pivot/src/pivot/engine/sources.py` - Event sources (FilesystemSource, OneShotSource)

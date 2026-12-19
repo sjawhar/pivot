@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import dataclasses
+import pickle
 import re
 import shlex
 from typing import TYPE_CHECKING
 
 import pytest
 
+from pivot import decision_inputs
 from tests import helpers, installed_dists, shared_namespace, shared_wrappers
 
 if TYPE_CHECKING:
@@ -537,8 +539,9 @@ def test_an_unsendable_value_inside_another_keeps_its_error(
     """A stage that reads, under unsafe fingerprinting, a list global that holds a lock, an object
     without function metadata reached only inside another value: `pivot repro --json` and `pivot
     run -f --json` exit nonzero, the stage fails before its body runs, writing nothing, and its
-    reason is loky's generic `Could not pickle the task to send it to the workers.`, not the error
-    that names a binding and the fix."""
+    reason is the one formatter's (``decision_inputs.failed_reason``) of loky's generic
+    `PicklingError` (`Could not pickle the task to send it to the workers.`), not the error that
+    names a binding and the fix."""
     project = _helper_project(tmp_path, monkeypatch, wlib_venv, code)
     what = shlex.join((*command, "--json"))
 
@@ -546,7 +549,7 @@ def test_an_unsendable_value_inside_another_keeps_its_error(
 
     _helper_assert_never_ran(project, ran, what)
     reason = _helper_reason(ran)
-    assert reason == _GENERIC, (
+    assert reason == decision_inputs.failed_reason(pickle.PicklingError(_GENERIC)), (
         "the reason must be loky's generic error alone, not the error that gives the fix:\n"
         + installed_dists.shown(ran)
     )

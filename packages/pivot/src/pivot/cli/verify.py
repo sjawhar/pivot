@@ -8,13 +8,14 @@ from typing import TYPE_CHECKING, Literal, TypedDict
 import click
 
 from pivot import config, display, exceptions, project, registry, types
+from pivot import skip as skip_mod
 from pivot import status as status_mod
 from pivot.cli import completion
 from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
 from pivot.remote import config as remote_config
 from pivot.remote import sync as transfer
-from pivot.storage import listing, lock, track
+from pivot.storage import cache, listing, lock, track
 from pivot.types import HashInfo, LockData, PipelineStatus, PipelineStatusInfo, is_dir_hash
 
 if TYPE_CHECKING:
@@ -97,7 +98,13 @@ def _check_tracked_listing(
     if pvt_data is None or "nfiles" not in pvt_data:
         return
     try:
-        track.tracked_members(data_path, pvt_data, files_dir, on_stale=listing.OnStale.REFUSE)
+        track.tracked_members(
+            data_path,
+            pvt_data,
+            files_dir,
+            on_stale=listing.OnStale.REFUSE,
+            published=cache.Published(files_dir),
+        )
     except exceptions.ListingMissingError:
         return
 
@@ -156,7 +163,11 @@ def _tracked_input_objects(
             continue
         try:
             members = track.tracked_members(
-                pathlib.Path(data_path), pvt_data, files_dir, on_stale=listing.OnStale.REFUSE
+                pathlib.Path(data_path),
+                pvt_data,
+                files_dir,
+                on_stale=listing.OnStale.REFUSE,
+                published=cache.Published(files_dir),
             )
         except exceptions.ListingMissingError:
             continue
@@ -337,6 +348,15 @@ def _get_stage_missing_hashes(
                 continue
             # File missing from disk and cache - need to check remote
             hash_to_paths.setdefault(hash_val, []).append(path)
+        info = cli_helpers.get_stage(stage_name)
+        stage_dir = registry.get_stage_state_dir(info, config.locate_state_dir())
+        record = lock.StageLock(stage_name, lock.get_stages_dir(stage_dir)).read(
+            cache_dir=config.locate_cache_dir() / "files"
+        )
+        if record is not None and "reads" in record:
+            for content_hash in record["reads"]:
+                if content_hash not in local_hashes:
+                    hash_to_paths.setdefault(content_hash, []).append(content_hash)
 
     return hash_to_paths
 
@@ -363,21 +383,37 @@ def _create_remote_if_needed(allow_missing: bool) -> protocol.RemoteStorage | No
 
 
 def _status_from_explanations(
-    explanations: list[types.StageExplanation],
+    explanations: list[types.StageExplanation], *, allow_missing: bool = False
 ) -> list[PipelineStatusInfo]:
-    """Convert rich explanations to verification status, retaining changed dep identities."""
+    """Convert rich explanations to verification status, retaining changed dep identities. A
+    stage that will run (``will_run``) is stale, one whose step failed with its error, whatever
+    outcome it keeps: the run fails it."""
     statuses = list[PipelineStatusInfo]()
     for explanation in explanations:
+        assert "outcome" in explanation, "verify consumes walked stage decisions"
         reason = explanation["reason"]
+        taken = not explanation["will_run"]
+        resolved_by_row = taken and explanation["outcome"] == "run_cache"
+        current = (taken and explanation["outcome"] in ("skip", "restore")) or (
+            allow_missing
+            and explanation["outcome"] == "run"
+            and "recovery" in explanation
+            and explanation["recovery"] in (types.Recovery.PULL_OUTPUTS, types.Recovery.PULL_READS)
+        )
+        if resolved_by_row:
+            # A row restores the stage and replaces its lock: say what the lock does not match
+            reason = skip_mod.lock_change_reason(explanation) or reason
         if reason == "Input dependencies changed" and explanation["dep_changes"]:
             changed = ", ".join(
                 types.identity_key(change["identity"]) for change in explanation["dep_changes"]
             )
             reason = f"{reason}: {changed}"
+        if resolved_by_row:
+            reason = f"Lock does not match: {reason}"
         statuses.append(
             PipelineStatusInfo(
                 name=explanation["stage_name"],
-                status=(PipelineStatus.STALE if explanation["will_run"] else PipelineStatus.CACHED),
+                status=PipelineStatus.CACHED if current else PipelineStatus.STALE,
                 reason=reason,
                 upstream_stale=explanation["upstream_stale"],
             )
@@ -541,7 +577,7 @@ def _output_json(passed: bool, results: list[StageVerifyInfo]) -> None:
     click.echo(display.to_json(output, indent=2))
 
 
-@cli_decorators.pivot_command(allow_all=True)
+@cli_decorators.pivot_command(allow_all=True, refuse_unusable_state_dir=True)
 @click.argument("stages", nargs=-1, shell_complete=completion.complete_stages)
 @click.option("--allow-missing", is_flag=True, help="Allow missing local files if on remote")
 @click.option("--json", "output_json", is_flag=True, help="Output as JSON")
@@ -571,10 +607,20 @@ def verify(
     quiet = cli_ctx["quiet"]
 
     # Each mapped stage expands into its instances when its producer is current, as a run would
-    # expand it; one that cannot fails verification, since its instances cannot be checked.
-    result, known = cli_helpers.expand_mapped_stages(allow_missing=allow_missing)
-    stages_list, shown_templates = cli_helpers.resolve_mapped_targets(
-        cli_helpers.stages_to_list(stages), result
+    # expand it; one that cannot fails verification, since its instances cannot be checked. With
+    # --allow-missing a stage a pull brings up to date counts as current.
+    pipeline = cli_helpers.get_pipeline()
+    targets = cli_helpers.stages_to_list(stages)
+    resolved = status_mod.decision_targets(pipeline, targets, single_stage=False)
+    _, walked = status_mod.walk_decisions(
+        pipeline,
+        targets,
+        resolved,
+        None,
+        single_stage=False,
+        force=False,
+        allow_missing=allow_missing,
+        pull_current=allow_missing,
     )
 
     # Check if any stages are registered
@@ -584,32 +630,27 @@ def verify(
 
     cache_dir = config.locate_cache_dir()
 
-    # Get rich explanations so lock-only dependency mismatches identify the
-    # producer artifact in verification output.
-    explanations = status_mod.get_pipeline_explanations(
-        stages_list,
-        single_stage=False,
-        all_stages=all_stages,
-        pipeline=cli_helpers.get_pipeline(),
-        allow_missing=allow_missing,
-        known=known,
-    )
-    pipeline_status = _status_from_explanations(explanations)
+    # Rich explanations, so lock-only dependency mismatches identify the producer artifact in
+    # verification output
+    explanations = status_mod.explanations_shown(pipeline, walked, resolved, None)
+    pipeline_status = _status_from_explanations(explanations, allow_missing=allow_missing)
 
     if not pipeline_status:
         raise click.ClickException("No stages to verify.")
 
     # Verify stages; verify's own checks share one scan of the project's .pvt files. A stage's
     # own .pvt member of its output, in any pipeline, is no tracked file or directory.
-    tracked_files = _project_tracked_files(cli_helpers.own_member_skip(cache_dir / "files"))
+    tracked_files = _project_tracked_files(
+        cli_helpers.own_member_skip(cache_dir / "files", refuse_unreadable_lock=True)
+    )
     passed, results = _verify_stages(pipeline_status, cache_dir, allow_missing, tracked_files)
-    not_expanded = status_mod.not_expanded_status(result, shown_templates)
+    not_expanded = status_mod.not_expanded_status(walked.mapped)
     results.extend(
         StageVerifyInfo(name=row["name"], status="failed", reason=row["reason"], missing_files=[])
         for row in not_expanded
     )
     passed = passed and not not_expanded
-    if stages_list is None:
+    if targets is None:
         tracked_failures = _tracked_listing_failures(cache_dir / "files", tracked_files)
         results.extend(tracked_failures)
         passed = passed and not tracked_failures

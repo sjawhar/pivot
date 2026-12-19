@@ -54,6 +54,10 @@ def _github_files(*names: str) -> list[dict[str, str]]:
     return [{"name": name, "type": "file"} for name in names]
 
 
+# The commit an import locked, which each read of the source after resolving its ref is given.
+_LOCKED_COMMIT = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+
 def test_resolve_remote_path_exact_file(mocker: MockerFixture) -> None:
     repo_url = "https://github.com/org/repo"
     remote_url = "s3://bucket/prefix"
@@ -204,7 +208,7 @@ def test_read_remote_config_success(mocker: MockerFixture) -> None:
     read_file.return_value = _config_bytes(remote_url)
 
     remote_url_result, config_data = asyncio.run(
-        import_artifact.read_remote_config(repo_url, "main", None)
+        import_artifact.read_remote_config(repo_url, _LOCKED_COMMIT, None)
     )
 
     assert remote_url_result == remote_url
@@ -244,7 +248,7 @@ def test_read_remote_config_reads_the_source_config_as_yaml_1_2(
 
     with caplog.at_level(logging.WARNING, logger="pivot.import_artifact"):
         url, source_config = asyncio.run(
-            import_artifact.read_remote_config("https://github.com/org/repo", "main", None)
+            import_artifact.read_remote_config("https://github.com/org/repo", _LOCKED_COMMIT, None)
         )
 
     warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
@@ -291,7 +295,9 @@ def test_read_remote_config_refuses_a_source_config_it_cannot_use(
     mocker.patch("pivot.import_artifact.github.read_file", autospec=True, return_value=raw)
 
     with pytest.raises(exceptions.RemoteError, match=message):
-        asyncio.run(import_artifact.read_remote_config("https://github.com/org/repo", "main", None))
+        asyncio.run(
+            import_artifact.read_remote_config("https://github.com/org/repo", _LOCKED_COMMIT, None)
+        )
 
 
 def test_read_remote_config_refuses_a_url_default_remote_as_masked(mocker: MockerFixture) -> None:
@@ -303,7 +309,9 @@ def test_read_remote_config_refuses_a_url_default_remote_as_masked(mocker: Mocke
     mocker.patch("pivot.import_artifact.github.read_file", autospec=True, return_value=raw)
 
     with pytest.raises(exceptions.RemoteError) as exc_info:
-        asyncio.run(import_artifact.read_remote_config("https://github.com/org/repo", "main", None))
+        asyncio.run(
+            import_artifact.read_remote_config("https://github.com/org/repo", _LOCKED_COMMIT, None)
+        )
 
     assert str(exc_info.value) == "Default remote '***' not found in config"
 
@@ -318,7 +326,7 @@ def test_read_remote_config_names_a_default_remote_that_is_not_text_by_its_kind(
 
     with caplog.at_level(logging.WARNING, logger="pivot.import_artifact"):
         url, _ = asyncio.run(
-            import_artifact.read_remote_config("https://github.com/org/repo", "main", None)
+            import_artifact.read_remote_config("https://github.com/org/repo", _LOCKED_COMMIT, None)
         )
 
     warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
@@ -341,7 +349,7 @@ def _helper_read_outcome(mocker: MockerFixture, raw: bytes) -> tuple[str, str]:
     `RemoteError` it raises."""
     mocker.patch("pivot.import_artifact.github.read_file", autospec=True, return_value=raw)
     try:
-        url, _ = asyncio.run(import_artifact.read_remote_config(_REPO, "main", None))
+        url, _ = asyncio.run(import_artifact.read_remote_config(_REPO, _LOCKED_COMMIT, None))
     except exceptions.RemoteError as e:
         return (type(e).__name__, str(e))
     return ("url", url)
@@ -388,7 +396,7 @@ def _helper_trap_key_beside_the_default(calls: list[str]) -> dict[str, object]:
 
 def _helper_read_url() -> str:
     """The URL `read_remote_config` reads from the source config the test double gives."""
-    url, _ = asyncio.run(import_artifact.read_remote_config(_REPO, "main", None))
+    url, _ = asyncio.run(import_artifact.read_remote_config(_REPO, _LOCKED_COMMIT, None))
     return url
 
 
@@ -443,7 +451,7 @@ def test_the_default_remote_read_turns_no_value_into_text(
     }
 
     with pytest.raises(exceptions.InvalidRemoteURLError) as raised:
-        import_artifact._default_remote_url(_REPO, config_data)
+        import_artifact._default_remote_url(_REPO, _LOCKED_COMMIT, config_data)
 
     assert str(raised.value) == f"Invalid remote URL: {kind}. {_FORMAT}"
     assert calls == []
@@ -493,7 +501,7 @@ def test_the_default_remote_read_reads_no_other_remote(
         "default_remote": "origin",
     }
 
-    url = import_artifact._default_remote_url(_REPO, config_data)
+    url = import_artifact._default_remote_url(_REPO, _LOCKED_COMMIT, config_data)
 
     assert url == "s3://good/x"
     assert calls == []
@@ -543,7 +551,7 @@ def test_the_default_remote_read_turns_no_key_into_text(
     default remote is found by the text of `default_remote`."""
     calls = list[str]()
 
-    url = import_artifact._default_remote_url(_REPO, config_data(calls))
+    url = import_artifact._default_remote_url(_REPO, _LOCKED_COMMIT, config_data(calls))
 
     assert url == "s3://good/x"
     assert calls == []
@@ -693,7 +701,7 @@ def test_read_remote_config_passes_on_a_fetch_error(mocker: MockerFixture) -> No
     mocker.patch("pivot.import_artifact.github.read_file", autospec=True, side_effect=error)
 
     with pytest.raises(exceptions.RemoteError) as raised:
-        asyncio.run(import_artifact.read_remote_config(_REPO, "main", None))
+        asyncio.run(import_artifact.read_remote_config(_REPO, _LOCKED_COMMIT, None))
 
     assert raised.value is error
 
@@ -1376,7 +1384,7 @@ async def test_read_remote_lock_file_deep_yaml_warns_naming_file_and_skips(
     mocker.patch("pivot.import_artifact.github.read_file", autospec=True, return_value=raw)
 
     parsed = await import_artifact.read_remote_lock_file(
-        "https://github.com/org/repo", "bad", "main", None, ".pivot/stages"
+        "https://github.com/org/repo", "bad", _LOCKED_COMMIT, None, ".pivot/stages"
     )
 
     assert parsed is None
@@ -1396,7 +1404,7 @@ async def test_read_remote_lock_file_stack_safe_yaml_keeps_lock(
     mocker.patch("pivot.import_artifact.github.read_file", autospec=True, return_value=raw)
 
     parsed = await import_artifact.read_remote_lock_file(
-        "https://github.com/org/repo", "safe", "main", None, ".pivot/stages"
+        "https://github.com/org/repo", "safe", _LOCKED_COMMIT, None, ".pivot/stages"
     )
 
     assert parsed is not None
@@ -1408,3 +1416,90 @@ async def test_read_remote_lock_file_stack_safe_yaml_keeps_lock(
         value = items[0]
     assert value == 1
     assert caplog.messages == []
+
+
+_WARNING_REPO = "https://github.com/org/warned-about"
+# A source config that gives one anchor twice, names its default remote by a number and sets a
+# core.state_dir outside the repository, each read with a warning; and beside two locks an
+# import can use, the first of them with an entry that records no size, one that does not parse
+# and one that holds no lock.
+_WARNING_SOURCE = {
+    ".pivot/config.yaml": (
+        b"remotes:\n  origin: s3://bucket/prefix\ndefault_remote: 5\n"
+        + b"core:\n  state_dir: ../elsewhere\nx: &twice 1\ny: &twice 2\n"
+    ),
+    ".pivot/stages/train.lock": _lock_bytes(
+        outs=[{"key": None, "tag": "data", "hash": "abc1230000000000"}]
+    ),
+    ".pivot/stages/eval.lock": _lock_bytes(
+        outs=[{"key": None, "tag": "data", "hash": "def4560000000000", "size": 4}]
+    ),
+    ".pivot/stages/broken.lock": b"{",
+    ".pivot/stages/odd.lock": b"[]\n",
+}
+# A part of each warning an import of ``train`` from ``_WARNING_SOURCE`` gives.
+_WARNED_ABOUT = (
+    "found duplicate anchor 'twice'",
+    f"default_remote in {_WARNING_REPO} must be a remote name, got an integer",
+    f"Ignoring core.state_dir in .pivot/config.yaml of {_WARNING_REPO}",
+    "Failed to parse lock file for stage 'broken'",
+    "Invalid lock file structure for stage 'odd'",
+    "Lock entry 'train' has no size information",
+)
+
+
+def _helper_serve_warning_source(mocker: MockerFixture, commit: list[str]) -> None:
+    """Serve ``_WARNING_SOURCE``, as the GitHub API does, at the commit ``commit[0]`` names."""
+    locks = [path.rsplit("/", 1)[1] for path in _WARNING_SOURCE if path.endswith(".lock")]
+    mocker.patch(
+        "pivot.import_artifact.github.list_directory",
+        autospec=True,
+        return_value=_github_files(*locks),
+    )
+
+    async def _resolve_ref(*_args: object, **_kwargs: object) -> str:
+        return commit[0]
+
+    mocker.patch(
+        "pivot.import_artifact.github.resolve_ref", autospec=True, side_effect=_resolve_ref
+    )
+
+    async def _read_file(
+        _owner: str, _repo: str, path: str, _ref: str, _token: str | None = None, **_kw: object
+    ) -> bytes:
+        return _WARNING_SOURCE[path]
+
+    mocker.patch("pivot.import_artifact.github.read_file", autospec=True, side_effect=_read_file)
+
+
+def _helper_import(path: str) -> import_artifact.ResolvedImport:
+    return asyncio.run(import_artifact.resolve_remote_path(_WARNING_REPO, path, "main", None))
+
+
+def test_imports_from_one_repository_and_commit_warn_once_about_each_file(
+    mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Imports from one repository at one commit (as `pivot update` makes of its .pvt files,
+    two of them importing ``train``) warn once about each file there that they read past: the
+    anchor its config gives twice, the default remote it names by a number, the core.state_dir
+    outside the repository, the lock that does not parse, the lock that holds no lock and the
+    lock entry that records no size. A file at a commit never changes; an import at another
+    commit reads other files, and warns about them again."""
+    commit = ["deadbeef"]
+    _helper_serve_warning_source(mocker, commit)
+    caplog.set_level(logging.WARNING)
+
+    resolved = [_helper_import(path) for path in ("train", "eval", "train")]
+    once = [record.getMessage() for record in caplog.records]
+    commit[0] = "cafef00d"
+    resolved.append(_helper_import("train"))
+
+    assert [(item["hash"], item["size"], item["rev_lock"]) for item in resolved] == [
+        ("abc1230000000000", 0, "deadbeef"),
+        ("def4560000000000", 4, "deadbeef"),
+        ("abc1230000000000", 0, "deadbeef"),
+        ("abc1230000000000", 0, "cafef00d"),
+    ]
+    assert len(once) == len(_WARNED_ABOUT), once
+    assert [part for part in _WARNED_ABOUT if not any(part in line for line in once)] == []
+    assert [record.getMessage() for record in caplog.records] == once * 2

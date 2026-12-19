@@ -1,36 +1,40 @@
 from __future__ import annotations
 
+import json
+import os
 import shutil
-from typing import TYPE_CHECKING
+import stat
+from typing import TYPE_CHECKING, Any
 
 import lmdb
-import networkx as nx
 import pytest
 
-from pivot import cli, config, exceptions, executor, explain, registry, status
+from pivot import cli, config, discovery, exceptions, executor, registry, status
 from pivot.engine import graph as engine_graph
+from pivot.engine import start
 from pivot.executor import core as executor_core
 from pivot.remote import config as remote_config
 from pivot.remote import sync as transfer
-from pivot.storage import cache, listing, track
+from pivot.storage import cache, listing, lock, track
 from pivot.storage import state as state_mod
 from pivot.types import (
     OnError,
     Recovery,
-    StageExplanation,
     TrackedFileInfo,
     TrackedFileStatus,
 )
-from tests import helpers
+from tests import conftest, helpers
 
 if TYPE_CHECKING:
     import pathlib
+    from collections.abc import Callable
 
     import click.testing
     from pytest_mock import MockerFixture
 
+    from pivot.executor.tracked_restore import RestorableTracked
     from pivot.registry import PipelineLike as Pipeline
-    from pivot.types import ArtifactIdentity
+    from pivot.types import PipelineStatusInfo, StageExplanation
 
 # =============================================================================
 # Note: Tests use set_project_root fixture from conftest.py which patches
@@ -69,6 +73,28 @@ def _helper_write_tracked_directory(project_root: pathlib.Path, name: str) -> No
     )
 
 
+def _helper_explanations(
+    pipeline: Pipeline, targets: list[str] | None = None
+) -> list[StageExplanation]:
+    """Each stage's explanation as ``pivot status --explain`` gives it, for ``targets`` (None for
+    every stage)."""
+    _, walked = status.walk_decisions(
+        pipeline, targets, targets, None, single_stage=False, force=False
+    )
+    return status.explanations_shown(pipeline, walked, targets, None)
+
+
+def _helper_status(
+    pipeline: Pipeline, targets: list[str] | None = None
+) -> list[PipelineStatusInfo]:
+    """Each stage's status row as ``pivot status`` gives it, for ``targets`` (None for every
+    stage)."""
+    _, walked = status.walk_decisions(
+        pipeline, targets, targets, None, single_stage=False, force=False
+    )
+    return status.explanations_to_status(status.explanations_shown(pipeline, walked, targets, None))
+
+
 # =============================================================================
 # Pipeline Status Tests
 # =============================================================================
@@ -87,18 +113,12 @@ def test_pipeline_status_all_cached(
 
     monkeypatch.chdir(set_project_root)
     executor.run(pipeline=test_pipeline)
-    all_stages = test_pipeline.snapshot()
-    results, _ = status.get_pipeline_status(
-        None,
-        single_stage=False,
-        all_stages=all_stages,
-        pipeline=test_pipeline,
-    )
+    results = _helper_status(test_pipeline)
 
     assert len(results) == 1
     assert results[0]["name"] == "test/stage_a"
     assert results[0]["status"] == "cached"
-    assert results[0]["reason"] == ""
+    assert results[0]["reason"] == "unchanged"
 
 
 def test_pipeline_status_some_stale(
@@ -110,13 +130,7 @@ def test_pipeline_status_some_stale(
 
     helpers.register_test_stage(_helper_stage_a, name="stage_a", deps={"input_file": "input.txt"})
 
-    all_stages = test_pipeline.snapshot()
-    results, _ = status.get_pipeline_status(
-        None,
-        single_stage=False,
-        all_stages=all_stages,
-        pipeline=test_pipeline,
-    )
+    results = _helper_status(test_pipeline)
 
     assert len(results) == 1
     assert results[0]["name"] == "test/stage_a"
@@ -133,13 +147,7 @@ def test_pipeline_status_upstream_stale(
 
     _helper_register_two_stages()
 
-    all_stages = test_pipeline.snapshot()
-    results, _ = status.get_pipeline_status(
-        None,
-        single_stage=False,
-        all_stages=all_stages,
-        pipeline=test_pipeline,
-    )
+    results = _helper_status(test_pipeline)
 
     assert len(results) == 2
 
@@ -153,41 +161,28 @@ def test_pipeline_status_upstream_stale(
     assert "test/stage_a" in stage_b["upstream_stale"]
 
 
-def _helper_explanation(
-    name: str, *, will_run: bool, recovery: Recovery | None = None
-) -> StageExplanation:
-    explanation = StageExplanation(
-        stage_name=name,
-        will_run=will_run,
-        is_forced=False,
-        reason=explain.OUTPUTS_MISSING_REASON if will_run else "",
-        code_changes=[],
-        param_changes=[],
-        dep_changes=[],
-        upstream_stale=[],
+def test_status_carries_each_stages_recovery_and_marks_one_stale_only_for_its_upstream(
+    mock_discovery: Pipeline,
+) -> None:
+    """A lost producer output keeps its recovery; its waiting consumer can recover upstream."""
+    root = mock_discovery.root
+    (root / "input.txt").write_text("data")
+    made = helpers.register_test_stage(
+        _helper_stage_a, name="make", deps={"input_file": "input.txt"}
     )
-    if recovery is not None:
-        explanation["recovery"] = recovery
-    return explanation
+    helpers.register_test_stage(_helper_stage_b, name="use", deps={"a_file": made})
+    helpers.register_test_stage(_helper_stage_a, name="alone", deps={"input_file": "input.txt"})
+    executor.run(pipeline=mock_discovery)
+    stage_lock = lock.StageLock("test/make", lock.get_stages_dir(root / ".pivot"))
+    locked = stage_lock.read()
+    assert locked is not None
+    helpers.get_output_path("make").unlink()
+    for record in locked["output_hashes"].values():
+        cache.get_cache_path(config.get_cache_dir() / "files", record["hash"]).unlink()
 
-
-def test_status_carries_each_stages_recovery_and_marks_one_stale_only_for_its_upstream() -> None:
-    """`pivot status` chooses its `pivot pull` suggestion from these fields, never from reasons:
-    a stale stage keeps its own, one current on its own but downstream of a stale stage is
-    `upstream`, and one with nothing stale has none."""
-    graph: nx.DiGraph[str] = nx.DiGraph()
-    graph.add_edge("p/use", "p/make")  # consumer -> producer
-    graph.add_node("p/alone")
-    explanations = [
-        _helper_explanation("p/make", will_run=True, recovery=Recovery.PULL_OUTPUTS),
-        _helper_explanation("p/use", will_run=False),
-        _helper_explanation("p/alone", will_run=False),
-    ]
-
-    enriched = status._compute_explanations_with_upstream(explanations, graph)
-    rows = status._explanations_to_status(enriched)
-
-    expected = {"p/make": Recovery.PULL_OUTPUTS, "p/use": Recovery.UPSTREAM}
+    enriched = _helper_explanations(mock_discovery)
+    rows = _helper_status(mock_discovery)
+    expected = {"test/make": Recovery.PULL_OUTPUTS, "test/use": Recovery.UPSTREAM}
     for entries in (
         {e["stage_name"]: e["recovery"] for e in enriched if "recovery" in e},
         {row["name"]: row["recovery"] for row in rows if "recovery" in row},
@@ -195,24 +190,30 @@ def test_status_carries_each_stages_recovery_and_marks_one_stale_only_for_its_up
         assert entries == expected
 
 
-def test_a_stage_downstream_of_one_that_must_run_has_no_recovery() -> None:
-    """`p/run` must run, so whatever it writes reaches the stages downstream of it: pulling cannot
-    bring them up to date, whatever their own state, so neither has a recovery."""
-    graph: nx.DiGraph[str] = nx.DiGraph()
-    graph.add_edge("p/fetch", "p/run")  # consumer -> producer
-    graph.add_edge("p/below", "p/run")
-    explanations = [
-        _helper_explanation("p/run", will_run=True),
-        _helper_explanation("p/fetch", will_run=True, recovery=Recovery.PULL_READS),
-        _helper_explanation("p/below", will_run=False),
-    ]
+def test_a_stage_downstream_of_one_that_must_run_has_no_recovery(
+    mock_discovery: Pipeline,
+) -> None:
+    """A changed producer makes each direct consumer wait without its own recovery."""
+    root = mock_discovery.root
+    (root / "input.txt").write_text("data")
+    made = helpers.register_test_stage(
+        _helper_stage_a, name="run", deps={"input_file": "input.txt"}
+    )
+    helpers.register_test_stage(_helper_stage_b, name="fetch", deps={"a_file": made})
+    helpers.register_test_stage(_helper_stage_b, name="below", deps={"a_file": made})
+    executor.run(pipeline=mock_discovery)
+    stage_lock = lock.StageLock("test/fetch", lock.get_stages_dir(root / ".pivot"))
+    locked = stage_lock.read()
+    assert locked is not None
+    locked["reads"] = ["0123456789abcdef"]
+    stage_lock.write(locked)
+    (root / "input.txt").write_text("changed")
 
-    enriched = status._compute_explanations_with_upstream(explanations, graph)
-
+    enriched = _helper_explanations(mock_discovery)
     assert {e["stage_name"]: e["upstream_stale"] for e in enriched} == {
-        "p/run": [],
-        "p/fetch": ["p/run"],
-        "p/below": ["p/run"],
+        "test/run": [],
+        "test/fetch": ["test/run"],
+        "test/below": ["test/run"],
     }
     assert [e["stage_name"] for e in enriched if "recovery" in e] == []
 
@@ -226,16 +227,36 @@ def test_pipeline_status_specific_stages(
 
     _helper_register_two_stages()
 
-    all_stages = test_pipeline.snapshot()
-    results, _ = status.get_pipeline_status(
-        ["test/stage_a"],
-        single_stage=False,
-        all_stages=all_stages,
-        pipeline=test_pipeline,
-    )
+    results = _helper_status(test_pipeline, ["test/stage_a"])
 
     assert len(results) == 1
     assert results[0]["name"] == "test/stage_a"
+
+
+def _helper_register_two_readers(project_root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    """Register stage_a, which reads input.txt, and stage_b, which reads other.txt, two files
+    written in ``project_root``; their paths."""
+    input_file, other_file = project_root / "input.txt", project_root / "other.txt"
+    input_file.write_text("data")
+    other_file.write_text("other data")
+    helpers.register_test_stage(_helper_stage_a, name="stage_a", deps={"input_file": "input.txt"})
+    helpers.register_test_stage(_helper_stage_b, name="stage_b", deps={"a_file": "other.txt"})
+    return input_file, other_file
+
+
+def _helper_make_state_dbs(*state_dirs: pathlib.Path) -> None:
+    """Give each of ``state_dirs`` a state database: status saves what its decisions read only
+    into one that exists."""
+    for state_dir in state_dirs:
+        with state_mod.StateDB(state_dir):
+            pass
+
+
+def _helper_saved_hash(state_dir: pathlib.Path, path: pathlib.Path) -> str | None:
+    """The hash ``state_dir``'s state database holds for ``path`` as it is on disk, or None."""
+    with state_mod.open_readonly(state_dir, create=False) as state_db:
+        assert state_db is not None, f"{state_dir} holds no state database"
+        return state_db.get(path, path.stat())
 
 
 def test_pipeline_status_uses_per_stage_state_dir(
@@ -243,69 +264,26 @@ def test_pipeline_status_uses_per_stage_state_dir(
     test_pipeline: Pipeline,
     mocker: MockerFixture,
 ) -> None:
-    """get_pipeline_status passes each stage's state_dir, not the global one."""
+    """A stage's decision reads the file hashes of the stage's own state_dir, not the global
+    one: once a status saved the hash of stage_a's input in stage_a's state_dir, the next status
+    reads the input no more."""
     (set_project_root / ".git").mkdir(exist_ok=True)
-    (set_project_root / "input.txt").write_text("data")
-
+    input_file = set_project_root / "input.txt"
+    input_file.write_text("data")
     helpers.register_test_stage(_helper_stage_a, name="stage_a", deps={"input_file": "input.txt"})
-
     all_stages = test_pipeline.snapshot()
-
-    # Override stage_a's state_dir to a custom path
     custom_state_dir = set_project_root / "custom" / ".pivot"
     all_stages["test/stage_a"]["state_dir"] = custom_state_dir
+    _helper_make_state_dbs(config.get_state_dir(), custom_state_dir)
 
-    # Mock get_stage_explanation and capture calls via autospec (binds positional
-    # args to parameter names, so the assertion doesn't break if the signature
-    # is reordered or extended)
-    mock_explain = mocker.patch.object(
-        explain,
-        "get_stage_explanation",
-        autospec=True,
-        return_value=StageExplanation(
-            stage_name="test/stage_a",
-            will_run=True,
-            is_forced=False,
-            reason="mocked",
-            code_changes=[],
-            param_changes=[],
-            dep_changes=[],
-            upstream_stale=[],
-        ),
-    )
+    _helper_status(test_pipeline)
+    assert _helper_saved_hash(custom_state_dir, input_file) == cache.hash_file(input_file)[0]
+    write_back = mocker.spy(state_mod, "save_file_hashes")
+    _helper_status(test_pipeline)
 
-    status.get_pipeline_status(
-        None,
-        single_stage=False,
-        all_stages=all_stages,
-        pipeline=test_pipeline,
-    )
-
-    mock_explain.assert_called_once()
-    call_kwargs = mock_explain.call_args
-    # With autospec, positional args are bound to parameter names
-    assert call_kwargs.kwargs.get("state_dir") == custom_state_dir or (
-        # Fallback: state_dir passed positionally (7th arg, index 6)
-        len(call_kwargs.args) > 6 and call_kwargs.args[6] == custom_state_dir
-    ), f"state_dir not set to custom path; call_args={call_kwargs}"
-
-
-def _helper_explain_reading_one_file(*args: object, **kwargs: object) -> StageExplanation:
-    """A stand-in explanation that reports one file read, named after the stage."""
-    stage_name = str(args[0])
-    entries = kwargs["file_hash_entries"]
-    assert isinstance(entries, list)
-    entries.append((f"/read-by/{stage_name}", 1, 2, 3, 4, "0" * 16))
-    return StageExplanation(
-        stage_name=stage_name,
-        will_run=False,
-        is_forced=False,
-        reason="",
-        code_changes=[],
-        param_changes=[],
-        dep_changes=[],
-        upstream_stale=[],
-    )
+    assert [(call.args[0], list(call.args[1])) for call in write_back.call_args_list] == [
+        (custom_state_dir, [])
+    ], "the second status read stage_a's input again"
 
 
 def test_pipeline_status_saves_each_stages_reads_in_its_own_state_dir(
@@ -313,31 +291,34 @@ def test_pipeline_status_saves_each_stages_reads_in_its_own_state_dir(
     test_pipeline: Pipeline,
     mocker: MockerFixture,
 ) -> None:
-    """Status saves what each explanation read after all of them finish, in one write per
-    state directory, the directory the stage's explanations read."""
+    """Status saves the hash of each file a stage's decision read in that stage's own state
+    directory, with one write per state directory, which creates no database."""
     (set_project_root / ".git").mkdir(exist_ok=True)
-    (set_project_root / "input.txt").write_text("data")
-    _helper_register_two_stages()
+    input_file, other_file = _helper_register_two_readers(set_project_root)
     all_stages = test_pipeline.snapshot()
     custom_state_dir = set_project_root / "custom" / ".pivot"
     all_stages["test/stage_b"]["state_dir"] = custom_state_dir
-    mocker.patch.object(
-        explain, "get_stage_explanation", side_effect=_helper_explain_reading_one_file
-    )
-    write_back = mocker.patch.object(state_mod, "save_file_hashes")
-
-    status.get_pipeline_status(
-        None, single_stage=False, all_stages=all_stages, pipeline=test_pipeline
-    )
-
     stage_a_dir = registry.get_stage_state_dir(all_stages["test/stage_a"], config.get_state_dir())
     assert stage_a_dir != custom_state_dir
-    assert {call.args[0]: call.args[1] for call in write_back.call_args_list} == {
-        stage_a_dir: [("/read-by/test/stage_a", 1, 2, 3, 4, "0" * 16)],
-        custom_state_dir: [("/read-by/test/stage_b", 1, 2, 3, 4, "0" * 16)],
+    _helper_make_state_dbs(stage_a_dir, custom_state_dir)
+    write_back = mocker.spy(state_mod, "save_file_hashes")
+
+    _helper_status(test_pipeline)
+
+    assert {
+        directory: (
+            _helper_saved_hash(directory, input_file),
+            _helper_saved_hash(directory, other_file),
+        )
+        for directory in (stage_a_dir, custom_state_dir)
+    } == {
+        stage_a_dir: (cache.hash_file(input_file)[0], None),
+        custom_state_dir: (None, cache.hash_file(other_file)[0]),
     }
+    assert sorted(call.args[0] for call in write_back.call_args_list) == sorted(
+        [stage_a_dir, custom_state_dir]
+    )
     assert {call.kwargs["create"] for call in write_back.call_args_list} == {False}
-    assert write_back.call_count == 2
 
 
 def test_pipeline_status_saves_stages_sharing_a_state_dir_in_one_write(
@@ -345,32 +326,33 @@ def test_pipeline_status_saves_stages_sharing_a_state_dir_in_one_write(
     test_pipeline: Pipeline,
     mocker: MockerFixture,
 ) -> None:
-    """Stages whose explanations read one state directory share its write-back: a status
-    takes each directory's write lock once, not once per stage."""
+    """Stages whose decisions read one state directory share its write-back: a status takes
+    each directory's write lock once, not once per stage."""
     (set_project_root / ".git").mkdir(exist_ok=True)
-    (set_project_root / "input.txt").write_text("data")
-    _helper_register_two_stages()
+    input_file, other_file = _helper_register_two_readers(set_project_root)
     all_stages = test_pipeline.snapshot()
-    mocker.patch.object(
-        explain, "get_stage_explanation", side_effect=_helper_explain_reading_one_file
-    )
-    write_back = mocker.patch.object(state_mod, "save_file_hashes")
-
-    status.get_pipeline_status(
-        None, single_stage=False, all_stages=all_stages, pipeline=test_pipeline
-    )
-
     state_dir = registry.get_stage_state_dir(all_stages["test/stage_a"], config.get_state_dir())
     assert registry.get_stage_state_dir(all_stages["test/stage_b"], config.get_state_dir()) == (
         state_dir
     )
+    _helper_make_state_dbs(state_dir)
+    write_back = mocker.spy(state_mod, "save_file_hashes")
+
+    _helper_status(test_pipeline)
+
     write_back.assert_called_once()
     assert write_back.call_args.args[0] == state_dir
     assert write_back.call_args.kwargs["create"] is False
-    assert sorted(write_back.call_args.args[1]) == [
-        ("/read-by/test/stage_a", 1, 2, 3, 4, "0" * 16),
-        ("/read-by/test/stage_b", 1, 2, 3, 4, "0" * 16),
-    ]
+    assert sorted(entry[0] for entry in write_back.call_args.args[1]) == sorted(
+        [str(input_file), str(other_file)]
+    )
+    assert (
+        _helper_saved_hash(state_dir, input_file),
+        _helper_saved_hash(state_dir, other_file),
+    ) == (
+        cache.hash_file(input_file)[0],
+        cache.hash_file(other_file)[0],
+    )
 
 
 # =============================================================================
@@ -525,6 +507,53 @@ def test_tracked_files_missing(set_project_root: pathlib.Path) -> None:
     assert len(results) == 1
     assert results[0]["path"] == "data.txt"
     assert results[0]["status"] == "missing"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file whatever its mode")
+@pytest.mark.parametrize(
+    ("tracked", "unreadable", "other"),
+    [
+        pytest.param("data.txt", "data.txt", "data", id="file"),
+        pytest.param("data", "data/a.txt", "data.txt", id="directory_member"),
+    ],
+)
+def test_tracked_files_status_lists_an_unreadable_path_and_refuses_it_only_when_asked(
+    set_project_root: pathlib.Path,
+    caplog: pytest.LogCaptureFixture,
+    tracked: str,
+    unreadable: str,
+    other: str,
+) -> None:
+    """A tracked path that is present but that this user cannot read, changed since it was
+    tracked so that no saved hash serves it: the tracked section of `pivot status` lists it
+    unreadable and warns naming the path the read failed on, and goes on with the next one;
+    `pivot status --tracked-only` (``refuse_unreadable``) refuses with the read's own error."""
+    (set_project_root / ".git").mkdir(exist_ok=True)
+    (set_project_root / "data").mkdir()
+    (set_project_root / "data" / "a.txt").write_text("a")
+    (set_project_root / "data.txt").write_text("content")
+    _helper_write_tracked_directory(set_project_root, "data")
+    track.write_pvt_file(
+        set_project_root / "data.txt.pvt",
+        track.PvtData(
+            path="data.txt", hash=cache.hash_file(set_project_root / "data.txt")[0], size=7
+        ),
+    )
+    target = set_project_root / unreadable
+    target.write_text("changed")
+    target.chmod(0)
+
+    with caplog.at_level("WARNING"):
+        results = status.get_tracked_files_status(set_project_root)
+    with pytest.raises(PermissionError):
+        status.get_tracked_files_status(set_project_root, refuse_unreadable=True)
+
+    assert {entry["path"]: entry["status"] for entry in results} == {
+        tracked: TrackedFileStatus.UNREADABLE,
+        other: TrackedFileStatus.CLEAN,
+    }
+    warnings = [record.getMessage() for record in caplog.records if record.levelname == "WARNING"]
+    assert [message for message in warnings if str(target) in message] != [], warnings
 
 
 def test_tracked_files_empty(set_project_root: pathlib.Path) -> None:
@@ -827,84 +856,6 @@ def test_suggestions_orphaned_instances_suggest_repro(count: int, expected: str)
     assert suggestions == [expected]
 
 
-# =============================================================================
-# Graph Parameter Tests
-# =============================================================================
-
-
-def _helper_test_stage(input_file: str) -> str:
-    return f"output:{input_file}"
-
-
-def test_get_pipeline_status_uses_provided_graph(
-    set_project_root: pathlib.Path,
-    test_pipeline: Pipeline,
-) -> None:
-    """get_pipeline_status uses provided graph instead of building one."""
-    from pivot.engine import graph as engine_graph
-
-    (set_project_root / ".git").mkdir(exist_ok=True)
-    (set_project_root / "test_input.txt").write_text("data")
-
-    helpers.register_test_stage(
-        _helper_test_stage, name="test_stage", deps={"input_file": "test_input.txt"}
-    )
-
-    # Build graph externally (simulating Engine)
-    all_stages = test_pipeline.snapshot()
-    external_graph = engine_graph.build_graph(all_stages)
-
-    # Call status with provided graph
-    results, returned_graph = status.get_pipeline_status(
-        stages=["test/test_stage"],
-        single_stage=False,
-        all_stages=all_stages,
-        pipeline=test_pipeline,
-        graph=external_graph,
-    )
-
-    # Verify it found the stage
-    assert len(results) == 1
-    assert results[0]["name"] == "test/test_stage"
-
-    # Verify returned graph is a stage-only DAG (not the bipartite graph)
-    assert "test/test_stage" in returned_graph.nodes()
-    # Bipartite graph would have "stage:test/test_stage", not "test/test_stage"
-    assert "stage:test/test_stage" not in returned_graph.nodes()
-
-
-def test_get_pipeline_explanations_uses_provided_graph(
-    set_project_root: pathlib.Path,
-    test_pipeline: Pipeline,
-) -> None:
-    """get_pipeline_explanations uses provided graph instead of building one."""
-    from pivot.engine import graph as engine_graph
-
-    (set_project_root / ".git").mkdir(exist_ok=True)
-    (set_project_root / "test_input.txt").write_text("data")
-
-    helpers.register_test_stage(
-        _helper_test_stage, name="test_stage", deps={"input_file": "test_input.txt"}
-    )
-
-    # Build graph externally (simulating Engine)
-    all_stages = test_pipeline.snapshot()
-    external_graph = engine_graph.build_graph(all_stages)
-
-    # Call explanations with provided graph
-    explanations = status.get_pipeline_explanations(
-        stages=["test/test_stage"],
-        single_stage=False,
-        all_stages=all_stages,
-        pipeline=test_pipeline,
-        graph=external_graph,
-    )
-
-    # Verify it found the stage
-    assert len(explanations) == 1
-    assert explanations[0]["stage_name"] == "test/test_stage"
-
-
 def _helper_read(path: str) -> str:
     return path
 
@@ -913,28 +864,58 @@ def _helper_read_pair(first: str, second: str) -> str:
     return first + second
 
 
-def _helper_restore_read(
-    pipeline: Pipeline, stage: str, dep: str, path: pathlib.Path, tracked: pathlib.Path
-) -> dict[ArtifactIdentity, status.RestoreLimit]:
-    """``status._restore_reads``' entry for dependency ``dep`` of stage test/``stage``."""
-    name = f"test/{stage}"
-    identity = pipeline.get_stage(name)["deps"][dep].identity
-    return {identity: status.RestoreLimit(name, path, str(tracked))}
+def _helper_entries(root: pathlib.Path) -> dict[str, str]:
+    """Each entry of the workspace at project root ``root`` (``.git`` and ``.pivot``, git's and
+    pivot's own state, left out), by its path relative to ``root``, with its type and
+    permissions (``stat.filemode``), symlinks not followed."""
+    return {
+        str(path.relative_to(root)): stat.filemode(path.lstat().st_mode)
+        for path in root.rglob("*")
+        if path.relative_to(root).parts[0] not in (".git", ".pivot")
+    }
 
 
-def test_dry_run_keep_going_restore_reads_name_each_stage_whose_explanation_misses_the_restore(
+def _helper_decisions(
+    pipeline: Pipeline, restorable: RestorableTracked | None = None
+) -> dict[str, tuple[str | None, str | None]]:
+    """Each stage's outcome and run key, explained with the missing tracked files of
+    ``restorable`` counted as restored (``status.walk_run_cache``)."""
+    all_stages = pipeline.snapshot()
+    stage_dag = engine_graph.get_stage_dag(engine_graph.build_graph(all_stages))
+    walked = status.walk_run_cache(
+        engine_graph.get_execution_order(stage_dag, None),
+        all_stages,
+        pipeline,
+        None,
+        stage_dag=stage_dag,
+        force=False,
+        known=None,
+        restorable=restorable,
+    )
+    explanations = list(walked.explanations.values())
+    return {
+        explanation["stage_name"]: (explanation.get("outcome"), explanation.get("run_key"))
+        for explanation in explanations
+    }
+
+
+def test_dry_run_keep_going_explains_each_read_of_a_restorable_path_as_after_the_restore(
     mock_discovery: Pipeline, runner: click.testing.CliRunner
 ) -> None:
-    """A dry run with --checkout-missing takes a dependency's hash from a .pvt only for a
-    restorable path itself and for a file of a restorable directory's listing; it reads any
-    other dependency from the disk. So these stages read a path the restore changes: dir reads
-    an existing directory that holds the restorable file dir/f.txt, link a symlink to that
-    directory, sub a subdirectory of the restorable directory images, alias a path that reaches
-    the restorable file inputs/x.txt through a symlink, and pair both dir and sub, each named.
-    file, images and png read a restorable path or a file of its listing, and input reads the
-    directory input, which holds none: path parts decide, so inputs/x.txt is not inside input,
-    though its path starts with input's. The dependencies are those the dry run's
-    get_runnable_stages finds present."""
+    """A prediction with --checkout-missing restores nothing: it leaves each entry of the
+    workspace as it was, each restorable path still missing, where the run's restore brings
+    each back. It decides each stage as the run decides it after that restore, for each way a
+    stage reads a restorable path: dir reads an existing directory that holds the restorable
+    file dir/f.txt, link a symlink to that directory, outer a directory that holds the
+    restorable directory outer/inner, raw the directory that holds them all (and the symlinks
+    link and alias, which its hash leaves out), and pair dir besides the subdirectory sub of the
+    restorable directory images. file, images, sub and png read a restorable path or a member
+    of its listing, alias reaches the restorable file inputs/x.txt through a symlink, and input
+    reads the directory input, which holds none: path parts decide, so inputs/x.txt is not
+    inside input, though its path starts with input's. The dependency check counts each read
+    present. No stage has run, so each would run, with the run key its dependency hashes give:
+    the key the prediction gives is the key after the restore, and it changes with the restore
+    for each stage but input."""
     raw = mock_discovery.root / "data" / "raw"
     (raw / "dir").mkdir(parents=True)
     (raw / "dir" / "present.txt").write_text("present")
@@ -945,24 +926,38 @@ def test_dry_run_keep_going_restore_reads_name_each_stage_whose_explanation_miss
     (raw / "inputs").mkdir()
     (raw / "inputs" / "x.txt").write_text("x")
     (raw / "input").mkdir()
-    for name in ("dir/f.txt", "images", "inputs/x.txt"):
+    (raw / "outer" / "inner" / "deep").mkdir(parents=True)
+    (raw / "outer" / "present.txt").write_text("present")
+    (raw / "outer" / "inner" / "deep" / "c.txt").write_text("c")
+    for name in ("dir/f.txt", "images", "inputs/x.txt", "outer/inner"):
         tracking = runner.invoke(cli.cli, ["track", f"data/raw/{name}"])
         assert tracking.exit_code == 0, tracking.output
     (raw / "dir" / "f.txt").unlink()
     (raw / "inputs" / "x.txt").unlink()
     shutil.rmtree(raw / "images")
+    shutil.rmtree(raw / "outer" / "inner")
     (raw / "link").symlink_to("dir")
     (raw / "alias").symlink_to("inputs")
-    found = executor_core.find_missing_tracked_files(mock_discovery.root, checkout_missing=True)
+    found = executor_core.verify_tracked_files(
+        mock_discovery.root,
+        writes=False,
+        checkout_missing=True,
+        tolerate_missing=True,
+        outputs={},
+        links_refused=helpers.links_refused(mock_discovery.root),
+    )
     assert found.missing.paths == []
     assert list(found.restorable) == [
         str(raw / "dir" / "f.txt"),
         str(raw / "images"),
         str(raw / "inputs" / "x.txt"),
+        str(raw / "outer" / "inner"),
     ]
     for name, path in {
         "dir": "dir",
         "link": "link",
+        "outer": "outer",
+        "raw": "",
         "sub": "images/sub",
         "alias": "alias/x.txt",
         "file": "dir/f.txt",
@@ -970,7 +965,9 @@ def test_dry_run_keep_going_restore_reads_name_each_stage_whose_explanation_miss
         "png": "images/sub/b.png",
         "input": "input",
     }.items():
-        helpers.register_test_stage(_helper_read, name=name, deps={"path": f"data/raw/{path}"})
+        helpers.register_test_stage(
+            _helper_read, name=name, deps={"path": f"data/raw/{path}".rstrip("/")}
+        )
     helpers.register_test_stage(
         _helper_read_pair,
         name="pair",
@@ -985,34 +982,251 @@ def test_dry_run_keep_going_restore_reads_name_each_stage_whose_explanation_miss
         restored_tracked=found.restored,
     )
     assert runnable.errors == []
+    on_disk = _helper_decisions(mock_discovery)
+    before = _helper_entries(mock_discovery.root)
 
-    reads = status._restore_reads(mock_discovery, runnable.present, found.restorable)
+    predicted = _helper_decisions(mock_discovery, found.restorable_tracked)
 
-    held, images, x = raw / "dir" / "f.txt", raw / "images", raw / "inputs" / "x.txt"
-    assert reads == {
-        "test/dir": _helper_restore_read(mock_discovery, "dir", "path", raw / "dir", held),
-        "test/link": _helper_restore_read(mock_discovery, "link", "path", raw / "link", held),
-        "test/sub": _helper_restore_read(mock_discovery, "sub", "path", images / "sub", images),
-        "test/alias": _helper_restore_read(
-            mock_discovery, "alias", "path", raw / "alias" / "x.txt", x
-        ),
-        "test/pair": {
-            **_helper_restore_read(mock_discovery, "pair", "first", raw / "dir", held),
-            **_helper_restore_read(mock_discovery, "pair", "second", images / "sub", images),
-        },
-    }
-    assert (
-        status.restore_limits(
-            mock_discovery,
-            {"test/dir"},
-            engine_graph.build_graph(mock_discovery.snapshot()),
-            present=runnable.present,
-            restorable={},
-            known={},
-            force=False,
+    assert _helper_entries(mock_discovery.root) == before
+    assert [path for path in found.restorable if os.path.lexists(path)] == []
+    executor_core.verify_tracked_files(
+        mock_discovery.root,
+        writes=True,
+        checkout_missing=True,
+        links_refused=helpers.links_refused(mock_discovery.root),
+    )
+    assert [path for path in found.restorable if not os.path.lexists(path)] == []
+    restored = _helper_decisions(mock_discovery)
+    assert predicted == restored
+    assert {outcome for outcome, _ in restored.values()} == {"run"}
+    assert {name for name, decided in restored.items() if decided != on_disk[name]} == {
+        f"test/{name}"
+        for name in (
+            "dir",
+            "link",
+            "outer",
+            "raw",
+            "sub",
+            "alias",
+            "file",
+            "images",
+            "png",
+            "pair",
         )
-        == {}
-    ), "with no restorable path it reads nothing"
+    }
 
 
-# `what_if_changed` path semantics are owned by Task 3 (Copilot finding 2853197734).
+def test_walk_plan_takes_no_default_for_whether_it_saves_file_hashes(
+    set_project_root: pathlib.Path, test_pipeline: Pipeline
+) -> None:
+    """A walk's caller names whether it saves the file hashes it reads, so no prediction of a
+    run saves them by leaving it out: a call that names neither is refused."""
+    (set_project_root / ".git").mkdir(exist_ok=True)
+    plan = start.decision_plan(test_pipeline, None, single_stage=False, force=False)
+
+    with pytest.raises(TypeError, match="writes"):
+        status.walk_plan(test_pipeline, plan, None, force=False)  # pyright: ignore[reportCallIssue] - the missing keyword is what is refused
+
+
+# =============================================================================
+# A stage whose step fails
+# =============================================================================
+
+
+def _helper_document(runner: click.testing.CliRunner, *argv: str) -> dict[str, Any]:
+    result = runner.invoke(cli.cli, list(argv))
+    assert result.exit_code == 0, result.output
+    return json.loads(result.stdout)
+
+
+# ``helpers.MAKE_USE_PIPELINE`` with p/alone beside it, over an input of its own
+_MAKE_USE_ALONE_PIPELINE = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def make(text: str) -> str:
+    return text.upper()
+
+
+@stage
+def use(made: str) -> str:
+    return made + "!"
+
+
+@stage
+def alone(text: str) -> str:
+    return text
+
+
+with Pipeline("p") as pipeline:
+    use(make(pipeline.input("in.txt")))
+    alone(pipeline.input("alone.txt"))
+"""
+
+
+def _helper_alone_cannot_run(runner: click.testing.CliRunner, root: pathlib.Path) -> None:
+    """Add p/alone to ``helpers.edited_producer``'s project, committed over the output its run
+    writes, then take its input away: it is decided ``cannot_run`` (a missing dependency), and
+    no step of it fails."""
+    (root / "pipeline.py").write_text(_MAKE_USE_ALONE_PIPELINE)
+    for relative in ("data/raw/alone.txt", "data/p/alone.txt"):
+        (root / relative).write_text("alone")
+    committed = runner.invoke(cli.cli, ["commit", "p/alone"])
+    assert committed.exit_code == 0, committed.output
+    (root / "data" / "raw" / "alone.txt").unlink()
+
+
+@pytest.mark.parametrize("fault", helpers.RESTORE_FAULTS)
+def test_every_status_view_counts_a_stage_whose_restore_fails_where_a_cannot_run_stage_counts(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: Callable[[pathlib.Path, pytest.MonkeyPatch], str],
+) -> None:
+    """p/alone is decided ``cannot_run``; p/make is decided ``restore`` and its restore fails, so
+    the run fails it. In each view of `pivot status` (text, JSON, `--explain` text and JSON)
+    p/make takes the status value p/alone takes and lands in p/alone's summary bucket (stale,
+    among those that will run, and in the suggestions' count), while its own line keeps its
+    outcome, run key and the error as its reason. p/use, which waits on p/make, is stale too."""
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        helpers.edited_producer(runner, root)
+        _helper_alone_cannot_run(runner, root)
+        named = fault(root, monkeypatch)
+        shown = _helper_document(runner, "status", "--stages-only", "--json")
+        explained = _helper_document(runner, "status", "--stages-only", "--explain", "--json")
+        text = runner.invoke(cli.cli, ["status", "--stages-only"])
+        explained_text = runner.invoke(cli.cli, ["status", "--stages-only", "--explain"])
+
+    for rows in (shown["stages"], explained["stages"]):
+        by_name = {row["name"]: row for row in rows}
+        assert by_name["p/alone"]["outcome"] == "cannot_run", by_name
+        assert by_name["p/make"]["outcome"] == "restore", by_name
+        assert isinstance(by_name["p/make"]["run_key"], str), by_name
+        assert named in by_name["p/make"]["reason"], by_name
+        assert by_name["p/make"]["status"] == by_name["p/alone"]["status"] == "stale", by_name
+        assert (by_name["p/use"]["status"], by_name["p/use"]["outcome"]) == ("stale", "waits")
+    assert explained["suggestions"] == shown["suggestions"], (explained, shown)
+    assert text.exit_code == 0, text.output
+    section = helpers.pipeline_section(text.stdout)
+    assert section.counts == {"stages": 3, "cached": 0, "stale": 3}, text.stdout
+    assert section.stages["p/make"].icon == section.stages["p/alone"].icon, text.stdout
+    assert named in section.stages["p/make"].reason, text.stdout
+    assert explained_text.exit_code == 0, explained_text.output
+    assert helpers.explain_summary(explained_text.stderr) == {"will run": 3, "unchanged": 0}, (
+        explained_text.stderr
+    )
+    blocks = helpers.explained_stages(explained_text.stderr)
+    assert (blocks["p/make"]["Status"], blocks["p/alone"]["Status"]) == ("RESTORE", "WILL FAIL")
+    assert named in blocks["p/make"]["Reason"], explained_text.stderr
+
+
+def _helper_failed_lock(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Put a directory where p/make's lock is, so its step fails reading it, before its
+    decision. The path that error names."""
+    del monkeypatch
+    lock_path = lock.StageLock("p/make", lock.get_stages_dir(root / ".pivot")).path
+    lock_path.unlink()
+    lock_path.mkdir()
+    return str(lock_path)
+
+
+@pytest.mark.parametrize(
+    "fail",
+    [
+        pytest.param(
+            helpers.unreadable_object,
+            id="after-its-decision",
+            marks=pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-0 object"),
+        ),
+        pytest.param(_helper_failed_lock, id="before-its-decision"),
+    ],
+)
+def test_a_consumer_of_a_failed_producer_names_no_change_of_the_input_it_waits_for(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fail: Callable[[pathlib.Path, pytest.MonkeyPatch], str],
+) -> None:
+    """p/make's step fails, after its decision (its restore) or before it (its lock read), so
+    p/use waits on p/make and takes nothing of p/make's output, which is on disk: that input has
+    no hash until p/make is current, so p/use's explanation names no change of it, where it named
+    it removed, and ``waits_on`` names p/make."""
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        helpers.edited_producer(runner, root)
+        named = fail(root, monkeypatch)
+        explained = _helper_document(runner, "status", "--explain", "--json")["stages"]
+
+    rows = {row["name"]: row for row in explained}
+    assert named in rows["p/make"]["reason"], rows
+    used = rows["p/use"]
+    assert (used["outcome"], used["upstream_stale"]) == ("waits", ["p/make"]), used
+    assert used["dep_changes"] == [], used
+
+
+def test_status_of_a_target_names_a_failed_step_once(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """`pivot status p/use` walks the target's stages, then the whole pipeline for its orphan
+    reports. p/make's lock is a directory, so its step fails, and the warning that names that
+    lock appears once: the second walk warns about nothing."""
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        helpers.edited_producer(runner, root)
+        lock_path = lock.StageLock("p/make", lock.get_stages_dir(root / ".pivot")).path
+        lock_path.unlink()
+        lock_path.mkdir()
+
+        result = runner.invoke(cli.cli, ["status", "--json", "p/use"])
+
+    assert result.exit_code == 0, result.output
+    rows = {row["name"]: row for row in json.loads(result.stdout)["stages"]}
+    assert (rows["p/make"]["outcome"], rows["p/use"]["outcome"]) == ("cannot_run", "waits")
+    assert str(lock_path) in rows["p/make"]["reason"], rows
+    assert len([line for line in result.stderr.splitlines() if str(lock_path) in line]) == 1, (
+        result.stderr
+    )
+
+
+# p/produce, the producer of the mapped stage p/mapped, reads globals(), which its fingerprint
+# refuses
+_BROKEN_PRODUCER_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, stage
+
+
+@stage
+def produce() -> Annotated[dict[str, str], directory]:
+    return {f"part{len(globals())}.txt": "part"}
+
+
+@stage
+def mapped(part: str) -> str:
+    return part.upper()
+
+
+with Pipeline("p") as pipeline:
+    mapped(pipeline.map(produce()))
+"""
+
+
+def test_expand_current_refuses_over_an_unfingerprintable_producer_with_its_steps_error(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, mocker: MockerFixture
+) -> None:
+    """p/produce cannot be fingerprinted, so its step in the walk of the producers fails, and the
+    expansion refuses p/mapped with that step's error, which the walk keeps: p/produce is
+    fingerprinted once, in its step."""
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "pipeline.py").write_text(_BROKEN_PRODUCER_PIPELINE)
+        pipeline = discovery.discover_pipeline(root)
+        assert pipeline is not None, "the project defines a pipeline"
+        fingerprinted = mocker.spy(registry.StageRegistry, "ensure_fingerprint")
+
+        result, walked = status.expand_current(pipeline)
+
+    attempts = [call for call in fingerprinted.call_args_list if call.args[1] == "p/produce"]
+    assert len(attempts) == 1, fingerprinted.call_args_list
+    reason = walked.explanations["p/produce"]["reason"]
+    assert "globals()" in reason, reason
+    assert result["refused"] == {"p/mapped"}
+    assert result["not_expanded"] == {"p/mapped": reason}

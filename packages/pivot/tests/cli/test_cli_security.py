@@ -221,7 +221,9 @@ def test_pvt_listing_large_file_handled(tmp_path: pathlib.Path) -> None:
     result = track.read_pvt_file(pvt_path)
 
     assert result is not None and result == pvt_data
-    restored_members = track.tracked_members(tmp_path / "large", result, None)
+    restored_members = track.tracked_members(
+        tmp_path / "large", result, None, published=cache.Published(None)
+    )
     assert len(restored_members["files"]) == 100
 
 

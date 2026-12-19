@@ -1,0 +1,1206 @@
+"""The start of a run (``engine.start.plan``) with its writes (``writes=True``) and as each
+prediction of the run starts it (``writes=False``), compared fault by fault on one project.
+
+Each mode runs on a copy of its own of the same project, so nothing this process keeps by path
+carries from one mode to the other; the register entries the copy's root keys are named alike in
+both (``_helper_entries``). ``_Recorder`` patches the I/O entry points (``os.open``,
+``open``, ``os.stat``, ``os.lstat``, ``os.access``, ``os.statvfs``, ``os.scandir``,
+``os.listdir``, ``lmdb.open`` and each call that writes) and records each path under the copy
+that either mode touches. On each such path ``_FAULTS`` makes a fault that a read shows, as this
+user can make it on the filesystem itself: a permission error, a directory in place of a file, a
+file in place of a directory, other bytes of the same size, a missing parent below a directory
+that cannot be written, a FIFO, a socket or a symlink to a FIFO in a file's place, a symlink
+loop, a directory whose listing cannot be read. A read-only mount, which this user cannot make,
+is simulated on a directory (a filesystem is mounted at a directory): ``os.statvfs`` of each path
+at or below it reports ``ST_RDONLY``, ``os.access`` for writing refuses, each write there fails
+with ``EROFS`` and each LMDB open with ``lmdb.Error``, as on such a mount. An open that would wait
+on a FIFO with no writer ends the mode (``_Blocked``) instead of holding the test. A process whose
+real and effective ids differ, which this user cannot make either, is simulated on a directory:
+``os.access`` without ``effective_ids`` refuses each path at or below it, while with them it
+answers as the filesystem does, as for real ids that own nothing there and effective ids that
+own it all.
+
+For each fault both modes end alike: the same error class and whole message, the stages it names
+among them, or the same plan (``_Outcome``). The prediction writes nothing, and both read the
+same paths in the same order (``_Recorder.reads``), outside the steps at which the run reads
+only to decide its writes and the prediction reads to check them (``_REGIONS``): the making of
+the state directory and the cache's (``state_dir.ensure_state_dir``, ``config.get_cache_dir``),
+the open of the state database and its check (``state.open_state_database``), the registration
+in the cache and its foresight (``naming.register_use``, ``naming.check_use``,
+``naming.register_refuses_links``),
+the walk memo's root, open and write (``track._memo_root``, ``track._open_memo``,
+``track._write_memo``), the restore of each path the plan brings back
+(``tracked_restore.restore_tracked``), the prediction's check of a dependency against the paths
+that restore creates (``_MADE_REGIONS``) and the save of the hashes read
+(``state.save_file_hashes``). Their faults are compared by outcome.
+
+A fault that only the attempted write tells (``ENOSPC``, ``EIO``, a cache object gone between
+the plan and the restore) is made at the run's write and recorded as the run's own failure; the
+prediction, which makes no write, ends as without it. A fault a read shows, a read-only mount and
+a directory this user cannot write in included, is compared wherever the run meets it.
+
+The full grid (``_FULL``) holds each mode, plain, targeted and leave-out, with each set of flags
+(``_FLAGS``): ``--allow-uncached-incremental`` alone, with each of ``--checkout-missing``,
+``--force`` and a lowered resource, and without it. Each of its cases makes each fault at each
+path. The normal test job runs the fixed cases (``_FIXED``, and ``_WRITE_FIXED`` for the faults
+only the write tells), each mode and each set of flags once, each with a covering set of its
+faults (``_helper_covering``): one at each path, and each fault at least once.
+``PIVOT_DIFFERENTIAL_SEEDS=N`` runs cases 0 to N-1 of the full grid in place of the fixed cases,
+and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1, each making each fault at each path; a range
+that is empty or reaches past the grid fails
+``test_start_writes_fixed_cases_cover_every_path_fault_mode_and_flag``.
+"""
+
+from __future__ import annotations
+
+import builtins
+import collections
+import contextlib
+import dataclasses
+import errno
+import functools
+import io
+import os
+import pathlib
+import shutil
+import stat
+from typing import TYPE_CHECKING, Annotated, Any, NamedTuple
+
+import click.testing
+import lmdb
+import pytest
+
+from pivot import api, cli, compose, config
+from pivot import state_dir as state_dir_mod
+from pivot.engine import graph as engine_graph
+from pivot.engine import start
+from pivot.executor import tracked_restore
+from pivot.storage import cache, naming, track
+from pivot.storage import state as state_mod
+from pivot.storage import store as store_mod
+from pivot.types import OnError
+from tests import conftest, helpers
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Generator, Iterable, Iterator
+
+    from _pytest.mark import ParameterSet
+
+_INPUT = "data/raw/input.txt"
+_IMAGES = "data/raw/images"
+_PLAIN = "data/raw/plain.txt"
+_EXTRA = "data/raw/extra.txt"
+_GONE = "data/raw/gone.txt"
+_READ = "test/_helper_read"
+_CACHE = ".pivot/cache"
+
+
+@compose.stage
+def _helper_first() -> str:
+    return "first"
+
+
+@compose.stage
+def _helper_read(raw: str) -> str:
+    return raw.upper()
+
+
+@compose.stage
+def _helper_tree(images: str) -> str:
+    return images
+
+
+@compose.stage
+def _helper_plain(raw: str) -> str:
+    return raw
+
+
+@compose.stage
+def _helper_grow(raw: str, previous: str) -> Annotated[str, compose.incremental]:
+    return previous + raw
+
+
+@compose.stage(resources={"gpu": 1})
+def _helper_gpu() -> str:
+    return "gpu"
+
+
+def _helper_pipeline(root: pathlib.Path) -> compose.Pipeline:
+    """The project's pipeline: test/_helper_read reads the tracked file ``_INPUT``,
+    test/_helper_tree the tracked directory ``_IMAGES``, test/_helper_plain and
+    test/_helper_grow (incremental) the untracked ``_PLAIN``, test/_helper_gpu asks for one unit
+    of ``gpu``, and test/_helper_first reads nothing. No stage reads ``_EXTRA`` or ``_GONE``."""
+    with compose.Pipeline("test", root=root) as pipeline:
+        plain = pipeline.input(_PLAIN, path=_PLAIN, t=str)
+        _helper_first()
+        _helper_read(pipeline.input(_INPUT, path=_INPUT, t=str))
+        _helper_tree(pipeline.input(_IMAGES, path=_IMAGES, t=str))
+        _helper_plain(plain)
+        _helper_grow(plain, pipeline.previous())
+        _helper_gpu()
+    return pipeline
+
+
+@contextlib.contextmanager
+def _helper_in(root: pathlib.Path) -> Iterator[None]:
+    """Work in the project at ``root``: its root, its configuration and its directory."""
+    with api.project_scope(root), contextlib.chdir(root):
+        yield
+
+
+def _helper_project(root: pathlib.Path) -> pathlib.Path:
+    """The project the faults are made in: ``_INPUT``, ``_IMAGES``, ``_EXTRA`` and ``_GONE``
+    tracked with the real ``pivot track`` (their objects in the project's cache, the project
+    registered there), ``_PLAIN`` untracked, and test/_helper_grow's incremental output on disk
+    with no lock, so the cache does not hold it. Each stage is fingerprinted once here, so both
+    modes, which share this process, start the fingerprint step equally warm, as two processes
+    of the same project start it equally cold: the first walk of a stage's code in a process
+    reads its sources, and caches keyed by the stage functions serve each later walk. Without
+    it the mode that runs first reads more, a difference of this process's caches, not of disk."""
+    root.mkdir()
+    (root / ".pivot").mkdir()
+    (root / ".git").mkdir()
+    (root / _IMAGES / "sub").mkdir(parents=True)
+    (root / _INPUT).write_text("input")
+    (root / _IMAGES / "a.png").write_text("a")
+    (root / _IMAGES / "sub" / "b.png").write_text("b")
+    (root / _PLAIN).write_text("plain")
+    (root / _EXTRA).write_text("extra")
+    (root / _GONE).write_text("gone")
+    root = root.resolve()
+    with _helper_in(root):
+        tracked = click.testing.CliRunner().invoke(
+            cli.cli, ["track", _INPUT, _IMAGES, _EXTRA, _GONE]
+        )
+        assert tracked.exit_code == 0, tracked.output
+        pipeline = _helper_pipeline(root)
+        for name in pipeline.list_stages():
+            pipeline.ensure_fingerprint(name)
+        workspace = store_mod.WorkspaceStore(
+            project_root=root, pipeline_name=pipeline.name, input_bindings=pipeline.input_bindings
+        )
+        output = workspace.resolve_display_path(pipeline.get_stage("test/_helper_grow")["outs"][0])
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text("grown before")
+    return root
+
+
+@pytest.fixture(scope="module")
+def built_store(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[pathlib.Path, list[pathlib.Path]]:
+    """The module's directory for ``built``, and the project made there once made."""
+    return tmp_path_factory.mktemp("built"), list[pathlib.Path]()
+
+
+@pytest.fixture
+def built(built_store: tuple[pathlib.Path, list[pathlib.Path]]) -> pathlib.Path:
+    """``_helper_project``'s project, made once for the module by the first test that asks for
+    it. A test's own fixtures make it, not a module-scoped one: conftest records this module's
+    rewritten source for each test (``_record_assertion_rewritten_test_source``), and before that
+    record pivot cannot read the source of the stages defined here, so ``_helper_project`` would
+    fingerprint them as unreadable and warm nothing for the modes."""
+    root, made = built_store
+    if not made:
+        made.append(_helper_project(root / "project"))
+    return made[0]
+
+
+def _helper_copy(built: pathlib.Path, root: pathlib.Path) -> pathlib.Path:
+    """A copy at ``root`` of the project ``built``, for a test to change."""
+    shutil.copytree(built, root, symlinks=True, copy_function=shutil.copy)
+    return root
+
+
+class _Flags(NamedTuple):
+    checkout_missing: bool = False
+    allow_uncached_incremental: bool = True
+    force: bool = False
+    lowered_resource: bool = False
+
+
+# Each flag on and off: the first allows the uncached incremental output, so a plain run reaches
+# every step; each other turns one flag over
+_FLAGS = {
+    "base": _Flags(),
+    "checkout_missing": _Flags(checkout_missing=True),
+    "uncached_incremental_refused": _Flags(allow_uncached_incremental=False),
+    "force": _Flags(force=True),
+    "lowered_resource": _Flags(lowered_resource=True),
+}
+
+
+class _Mode(NamedTuple):
+    stages: list[str] | None
+    single_stage: bool
+    on_error: OnError
+    all_pipelines: bool
+
+
+_MODES = {
+    "plain": _Mode(None, False, OnError.FAIL, False),
+    "targeted": _Mode([_READ], True, OnError.FAIL, False),
+    "leave_out": _Mode(None, False, OnError.KEEP_GOING, True),
+}
+
+
+class _Blocked(Exception):  # noqa: N818 - a mode's end, not an error it gives
+    """An open that would wait on a FIFO with no writer."""
+
+
+# The steps at which the run reads only to decide its writes, and the prediction reads only to
+# check them, by module and function: their reads are compared by the outcome of each fault
+_REGIONS = (
+    (state_dir_mod, "ensure_state_dir"),
+    (config, "get_cache_dir"),
+    (state_mod, "open_state_database"),
+    (naming, "register_use"),
+    (naming, "check_use"),
+    (naming, "register_refuses_links"),
+    (track, "_memo_root"),
+    (track, "_open_memo"),
+    (track, "_write_memo"),
+    (tracked_restore, "restore_tracked"),
+    (state_mod, "save_file_hashes"),
+)
+# Each function made by one of these is a region too: the check of a missing dependency against
+# the paths the restore creates (``engine.graph._restore_creates``), which stands for the restore
+# where the run has restored them, so the run, finding them on disk, never asks it
+_MADE_REGIONS = ((engine_graph, "_restore_creates"),)
+
+# What an I/O entry point takes as its path: a descriptor names no path
+type _PathArgument = str | bytes | os.PathLike[str] | int | None
+
+# The errors of a write that only the attempt tells
+_WRITE_ONLY = frozenset({errno.ENOSPC, errno.EIO})
+_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+_WRITES = ("mkdir", "unlink", "remove", "rmdir", "chmod", "utime", "truncate", "mkfifo")
+_MOVES = ("rename", "replace")
+_REAL: dict[str, Any] = {
+    name: getattr(os, name)
+    for name in (
+        "open",
+        "stat",
+        "lstat",
+        "access",
+        "statvfs",
+        "scandir",
+        "listdir",
+        "readlink",
+        "link",
+        "symlink",
+        *_WRITES,
+        *_MOVES,
+    )
+}
+_REAL_OPEN = io.open
+_REAL_LMDB_OPEN = lmdb.open
+
+
+@dataclasses.dataclass
+class _Recorder:
+    """What one mode does on its copy at ``root``, each path relative to ``root``: its reads
+    outside ``_REGIONS``, in order (``reads``), every path it reads (``read_paths``), its writes,
+    and every path under ``root`` it touches. ``read_only`` holds the directories mounted
+    read-only (simulated), ``real_ids_refused`` the directories at and below which an access read
+    with the real ids is refused (simulated), and ``write_faults`` the error number a write meets
+    at each path, by absolute path. Its methods stand in for the I/O entry points
+    (``_recording``)."""
+
+    root: str
+    entries: dict[str, str] = dataclasses.field(default_factory=dict[str, str])
+    read_only: tuple[str, ...] = ()
+    real_ids_refused: tuple[str, ...] = ()
+    write_faults: dict[str, int] = dataclasses.field(default_factory=dict[str, int])
+    reads: list[tuple[str, str]] = dataclasses.field(default_factory=list[tuple[str, str]])
+    read_paths: set[str] = dataclasses.field(default_factory=set[str])
+    writes: list[tuple[str, str]] = dataclasses.field(default_factory=list[tuple[str, str]])
+    touched: set[str] = dataclasses.field(default_factory=set[str])
+    faulted: list[tuple[str, str]] = dataclasses.field(default_factory=list[tuple[str, str]])
+    suspended: int = 0
+    write_errors: list[OSError] = dataclasses.field(default_factory=list[OSError])
+    # Set where the error a start raises was caused by one a real write met that only the
+    # attempt tells (``_WRITE_ONLY``: a full disk, an I/O error; a change between the check and
+    # the write is made at the restore, ``test_a_fault_only_the_write_tells_is_the_runs_own``).
+    # Every fault a read shows, a read-only mount and a directory this user cannot write
+    # included, is compared.
+    raised_by_write: bool = False
+
+    def attempt(self, call: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """``call``, a real write, keeping the error it meets: a failure that error causes is
+        one only the write tells (``_helper_start``)."""
+        try:
+            return call(*args, **kwargs)
+        except OSError as error:
+            self.write_errors.append(error)
+            raise
+
+    def where(self, path: _PathArgument, dir_fd: int | None = None) -> str | None:
+        """``path`` as an absolute path, or None for a descriptor or a path outside ``root``."""
+        if path is None or isinstance(path, int):
+            return None
+        text = os.fsdecode(os.fspath(path))
+        if dir_fd is not None and not os.path.isabs(text):
+            text = os.path.join(_REAL["readlink"](f"/proc/self/fd/{dir_fd}"), text)
+        absolute = os.path.normpath(os.path.join(os.getcwd(), text))
+        if absolute != self.root and not absolute.startswith(self.root + os.sep):
+            return None
+        return absolute
+
+    def relative(self, absolute: str) -> str:
+        """``absolute`` relative to ``root``, this copy's register entries named as in every
+        copy (``_helper_entries``)."""
+        return _helper_unkeyed(os.path.relpath(absolute, self.root), self.entries)
+
+    def mounted_read_only(self, absolute: str) -> bool:
+        return _helper_below(absolute, self.read_only)
+
+    def read(self, op: str, path: _PathArgument, dir_fd: int | None = None) -> str | None:
+        absolute = self.where(path, dir_fd)
+        if absolute is None:
+            return None
+        relative = self.relative(absolute)
+        self.touched.add(relative)
+        self.read_paths.add(relative)
+        if not self.suspended:
+            self.reads.append((op, relative))
+        return absolute
+
+    def write(self, op: str, path: _PathArgument, dir_fd: int | None = None) -> str | None:
+        """Raise what a write at ``path`` meets: its ``write_faults`` error, or ``EROFS`` at or
+        below a read-only mount (``EEXIST`` for a directory that is there, which the kernel
+        answers first). Returns its absolute path for ``wrote``."""
+        absolute = self.where(path, dir_fd)
+        if absolute is None:
+            return None
+        relative = self.relative(absolute)
+        self.touched.add(relative)
+        if absolute in self.write_faults:
+            self.faulted.append((op, relative))
+            number = self.write_faults[absolute]
+            raise OSError(number, os.strerror(number), absolute)
+        if self.mounted_read_only(absolute):
+            if op == "mkdir" and os.path.lexists(absolute):
+                raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), absolute)
+            raise OSError(errno.EROFS, os.strerror(errno.EROFS), absolute)
+        return absolute
+
+    def wrote(self, op: str, absolute: str | None) -> None:
+        """Record a write at ``absolute`` once it is done."""
+        if absolute is not None:
+            self.writes.append((op, self.relative(absolute)))
+
+    def blocks(self, absolute: str | None, flags: int) -> None:
+        """Raise ``_Blocked`` where opening ``absolute`` with ``flags`` would wait for a writer:
+        a FIFO, symlinks followed, opened to read without ``O_NONBLOCK``."""
+        if absolute is None or flags & os.O_NONBLOCK:
+            return
+        try:
+            mode = _REAL["stat"](absolute).st_mode
+        except OSError:
+            return
+        if stat.S_ISFIFO(mode):
+            raise _Blocked(absolute)
+
+    def os_open(
+        self, path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        if not flags & _WRITE_FLAGS:
+            self.blocks(self.read("open", path, dir_fd), flags)
+            return _REAL["open"](path, flags, mode, dir_fd=dir_fd)
+        absolute = self.write("open", path, dir_fd)
+        descriptor = self.attempt(_REAL["open"], path, flags, mode, dir_fd=dir_fd)
+        self.wrote("open", absolute)
+        return descriptor
+
+    def file_open(self, file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if not any(letter in mode for letter in "wax+"):
+            self.blocks(self.read("open", file), os.O_RDONLY)
+            return _REAL_OPEN(file, mode, *args, **kwargs)
+        absolute = self.write("open", file)
+        opened = self.attempt(_REAL_OPEN, file, mode, *args, **kwargs)
+        self.wrote("open", absolute)
+        return opened
+
+    def os_stat(self, path: Any, *, dir_fd: int | None = None, follow_symlinks: bool = True) -> Any:
+        self.read("stat" if follow_symlinks else "lstat", path, dir_fd)
+        return _REAL["stat"](path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+    def os_lstat(self, path: Any, *, dir_fd: int | None = None) -> Any:
+        self.read("lstat", path, dir_fd)
+        return _REAL["lstat"](path, dir_fd=dir_fd)
+
+    def os_access(self, path: Any, mode: int, **kwargs: Any) -> bool:
+        absolute = self.read("access", path, kwargs.get("dir_fd"))
+        if absolute is not None:
+            if mode & os.W_OK and self.mounted_read_only(absolute):
+                return False
+            if not kwargs.get("effective_ids", False) and _helper_below(
+                absolute, self.real_ids_refused
+            ):
+                return False
+        return _REAL["access"](path, mode, **kwargs)
+
+    def os_statvfs(self, path: Any) -> os.statvfs_result:
+        absolute = self.read("statvfs", path)
+        found = _REAL["statvfs"](path)
+        if absolute is None or not self.mounted_read_only(absolute):
+            return found
+        return os.statvfs_result((*found[:8], found.f_flag | os.ST_RDONLY, *found[9:]))
+
+    def os_scandir(self, path: Any = ".") -> Any:
+        self.read("scandir", path)
+        return _REAL["scandir"](path)
+
+    def os_listdir(self, path: Any = ".") -> list[Any]:
+        self.read("scandir", path)
+        return _REAL["listdir"](path)
+
+    def os_write(self, name: str, path: Any, *args: Any, **kwargs: Any) -> Any:
+        absolute = self.write(name, path, kwargs.get("dir_fd"))
+        done = self.attempt(_REAL[name], path, *args, **kwargs)
+        self.wrote(name, absolute)
+        return done
+
+    def os_move(self, name: str, source: Any, destination: Any, **kwargs: Any) -> Any:
+        moved = self.write(name, source, kwargs.get("src_dir_fd"))
+        absolute = self.write(name, destination, kwargs.get("dst_dir_fd"))
+        done = self.attempt(_REAL[name], source, destination, **kwargs)
+        self.wrote(name, moved)
+        self.wrote(name, absolute)
+        return done
+
+    def os_link(self, source: Any, destination: Any, **kwargs: Any) -> Any:
+        self.read("lstat", source, kwargs.get("src_dir_fd"))
+        absolute = self.write("link", destination, kwargs.get("dst_dir_fd"))
+        done = self.attempt(_REAL["link"], source, destination, **kwargs)
+        self.wrote("link", absolute)
+        return done
+
+    def os_symlink(self, target: Any, path: Any, *args: Any, **kwargs: Any) -> Any:
+        absolute = self.write("symlink", path, kwargs.get("dir_fd"))
+        done = self.attempt(_REAL["symlink"], target, path, *args, **kwargs)
+        self.wrote("symlink", absolute)
+        return done
+
+    def lmdb_open(self, path: str, *args: Any, **kwargs: Any) -> Any:
+        absolute = self.read("lmdb", path)
+        if absolute is not None and self.mounted_read_only(absolute):
+            raise lmdb.Error(f"{path}: {os.strerror(errno.EROFS)}")
+        for name in ("data.mdb", "lock.mdb"):
+            # LMDB opens its files in C, past ``os.open``, and waits on a FIFO there
+            self.blocks(os.path.join(path, name), os.O_RDONLY)
+        return _REAL_LMDB_OPEN(path, *args, **kwargs)
+
+    def region(self, function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        self.suspended += 1
+        try:
+            return function(*args, **kwargs)
+        finally:
+            self.suspended -= 1
+
+    def made_region(self, factory: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """``factory``'s function, each call of it a ``region``."""
+        return functools.partial(self.region, factory(*args, **kwargs))
+
+
+def _helper_below(absolute: str, directories: tuple[str, ...]) -> bool:
+    """Whether ``absolute`` is one of ``directories`` or lies below one."""
+    return any(
+        absolute == directory or absolute.startswith(directory + os.sep)
+        for directory in directories
+    )
+
+
+@contextlib.contextmanager
+def _recording(recorder: _Recorder) -> Generator[None]:
+    """Patch the I/O entry points and ``_REGIONS`` to report to ``recorder``."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(os, "open", recorder.os_open)
+        patch.setattr(io, "open", recorder.file_open)
+        patch.setattr(builtins, "open", recorder.file_open)
+        patch.setattr(os, "stat", recorder.os_stat)
+        patch.setattr(os, "lstat", recorder.os_lstat)
+        patch.setattr(os, "access", recorder.os_access)
+        patch.setattr(os, "statvfs", recorder.os_statvfs)
+        patch.setattr(os, "scandir", recorder.os_scandir)
+        patch.setattr(os, "listdir", recorder.os_listdir)
+        for name in _WRITES:
+            patch.setattr(os, name, functools.partial(recorder.os_write, name))
+        for name in _MOVES:
+            patch.setattr(os, name, functools.partial(recorder.os_move, name))
+        patch.setattr(os, "link", recorder.os_link)
+        patch.setattr(os, "symlink", recorder.os_symlink)
+        patch.setattr(lmdb, "open", recorder.lmdb_open)
+        for module, name in _REGIONS:
+            patch.setattr(module, name, functools.partial(recorder.region, getattr(module, name)))
+        for module, name in _MADE_REGIONS:
+            made = functools.partial(recorder.made_region, getattr(module, name))
+            patch.setattr(module, name, made)
+        yield
+
+
+class _Outcome(NamedTuple):
+    """How a start ended: ``kind`` "started", "raised" or "blocks"; for "raised", the error's
+    class and whole message; for "started", the plan's execution order, the tracked files it
+    keeps going with as missing, the stages and targets it leaves out, and its targets. Paths
+    are relative to the copy's root."""
+
+    kind: str
+    detail: tuple[object, ...]
+
+
+def _helper_start(
+    root: pathlib.Path, mode: _Mode, flags: _Flags, recorder: _Recorder, *, writes: bool
+) -> _Outcome:
+    """``start.plan`` of the project at ``root`` in ``mode`` with ``flags``, the pipeline loaded
+    in the same project first, as each command loads it. Where an error that a real write met
+    (``_Recorder.attempt``) causes the error it raises, ``recorder.raised_by_write`` is set."""
+    text = str(root)
+    try:
+        with _helper_in(root):
+            started = start.plan(
+                _helper_pipeline(root),
+                mode.stages,
+                single_stage=mode.single_stage,
+                force=flags.force,
+                on_error=mode.on_error,
+                all_pipelines=mode.all_pipelines,
+                allow_uncached_incremental=flags.allow_uncached_incremental,
+                checkout_missing=flags.checkout_missing,
+                resource_capacity={"gpu": 0} if flags.lowered_resource else {},
+                cpu_capacity=2,
+                cache_dir=root / _CACHE,
+                writes=writes,
+            )
+    except _Blocked as blocked:
+        return _Outcome("blocks", (recorder.relative(str(blocked)),))
+    except Exception as error:  # noqa: BLE001 - each mode's error is compared whole
+        cause: BaseException | None = error
+        while cause is not None and not recorder.raised_by_write:
+            recorder.raised_by_write = any(
+                cause is met and met.errno in _WRITE_ONLY for met in recorder.write_errors
+            )
+            cause = cause.__cause__ or cause.__context__
+        message = _helper_unkeyed(str(error).replace(text, "<root>"), recorder.entries)
+        return _Outcome("raised", (type(error).__name__, message))
+    return _Outcome(
+        "started",
+        (
+            started.execution_order,
+            [os.path.relpath(path, text) for path in started.found.missing.paths],
+            sorted(started.left_out),
+            sorted(started.left_out_targets),
+            started.targets,
+        ),
+    )
+
+
+class _Ran(NamedTuple):
+    outcome: _Outcome
+    recorder: _Recorder
+
+
+def _helper_run(  # noqa: PLR0913 - the case: project, copy, mode, flags, writes and faults
+    project: pathlib.Path,
+    where: pathlib.Path,
+    mode: _Mode,
+    flags: _Flags,
+    *,
+    writes: bool,
+    fault: Callable[[pathlib.Path], tuple[str, ...]] | None = None,
+    write_faults: dict[str, int] | None = None,
+    real_ids_refused: tuple[str, ...] = (),
+) -> _Ran:
+    """One mode's start on a fresh copy of ``project`` at ``where``, with ``fault`` made there
+    first (it returns the directories it mounts read-only), ``write_faults`` (by path relative
+    to the root) at its writes, and the access reads with the real ids refused at and below
+    ``real_ids_refused`` (relative to the root). With ``--checkout-missing``, ``_GONE`` is
+    missing, for the restore to bring back."""
+    shutil.copytree(project, where, symlinks=True, copy_function=shutil.copy)
+    entries = _helper_entries(where)
+    if flags.checkout_missing:
+        (where / _GONE).unlink()
+        # A restore's lock is named by a hash of the absolute path it restores, so each copy
+        # names the lock of each tracked path differently
+        for tracked in track.discover_pvt_files(where):
+            relative = os.path.relpath(tracked, where)
+            entries[cache._restore_target_token(pathlib.Path(tracked))] = f"<lock of {relative}>"
+    read_only = fault(where) if fault is not None else ()
+    recorder = _Recorder(
+        str(where),
+        entries,
+        read_only=tuple(str(where / path) for path in read_only),
+        real_ids_refused=tuple(os.path.normpath(where / path) for path in real_ids_refused),
+        write_faults={
+            str(where / _helper_keyed(path, entries)): number
+            for path, number in (write_faults or {}).items()
+        },
+    )
+    with _recording(recorder):
+        outcome = _helper_start(where, mode, flags, recorder, writes=writes)
+    return _Ran(outcome, recorder)
+
+
+def _helper_entries(root: pathlib.Path) -> dict[str, str]:
+    """The names of the copy at ``root``'s register entries, which its root keys, each by the
+    name every copy's entry of its kind is given here: with the project id, and without."""
+    view_key = naming.view_key_of(*naming.this_view())
+    project_id = naming.read_project_id(root / ".pivot")
+    return {
+        naming.register_path(root / _CACHE, root, key, view_key).stem: name
+        for key, name in ((project_id, "<entry>"), ("", "<entry without id>"))
+    }
+
+
+def _helper_unkeyed(text: str, entries: dict[str, str]) -> str:
+    for key, name in entries.items():
+        text = text.replace(key, name)
+    return text
+
+
+def _helper_keyed(relative: str, entries: dict[str, str]) -> str:
+    for key, name in entries.items():
+        relative = relative.replace(name, key)
+    return relative
+
+
+def _helper_discard(*roots: pathlib.Path) -> None:
+    for root in roots:
+        conftest.restore_owner_access(root)
+        shutil.rmtree(root)
+
+
+# =============================================================================
+# The faults a read shows
+# =============================================================================
+
+
+def _helper_gone_below_unwritable(path: pathlib.Path) -> tuple[str, ...]:
+    shutil.rmtree(path)
+    path.parent.chmod(0o555)
+    return ()
+
+
+def _helper_replaced(kind: str, path: pathlib.Path) -> tuple[str, ...]:
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    elif os.path.lexists(path):
+        path.unlink()
+    helpers.occupy(path, kind)
+    return ()
+
+
+def _helper_mode(mode: int, path: pathlib.Path) -> tuple[str, ...]:
+    path.chmod(mode)
+    return ()
+
+
+def _helper_other_bytes(path: pathlib.Path) -> tuple[str, ...]:
+    """Other bytes of the same size at ``path``, its mode kept (a cache object is read-only)."""
+    found = path.stat()
+    path.chmod(found.st_mode | stat.S_IWUSR)
+    path.write_bytes((b"\xa5\x00" * (found.st_size // 2 + 1))[: max(found.st_size, 1)])
+    path.chmod(stat.S_IMODE(found.st_mode))
+    return ()
+
+
+def _helper_file_in_place(path: pathlib.Path) -> tuple[str, ...]:
+    shutil.rmtree(path)
+    path.write_text("a file")
+    return ()
+
+
+def _helper_read_only_mount(path: pathlib.Path) -> tuple[str, ...]:
+    return (str(path),)
+
+
+class _Fault(NamedTuple):
+    """A fault a read shows, made at a path of a kind ``on`` names: "file", "directory", or
+    "nothing" in a directory that is there."""
+
+    on: frozenset[str]
+    make: Callable[[pathlib.Path], tuple[str, ...]]
+
+
+_FILE = frozenset({"file"})
+_DIRECTORY = frozenset({"directory"})
+_NOTHING = frozenset({"nothing"})
+_FAULTS = {
+    "permission": _Fault(_FILE | _DIRECTORY, functools.partial(_helper_mode, 0)),
+    "directory_for_file": _Fault(
+        _FILE | _NOTHING, functools.partial(_helper_replaced, "directory")
+    ),
+    "file_for_directory": _Fault(_DIRECTORY, _helper_file_in_place),
+    "other_bytes": _Fault(_FILE, _helper_other_bytes),
+    # Each path below the directory loses its parent
+    "gone_below_unwritable": _Fault(_DIRECTORY, _helper_gone_below_unwritable),
+    "fifo": _Fault(_FILE | _NOTHING, functools.partial(_helper_replaced, "fifo")),
+    "socket": _Fault(_FILE, functools.partial(_helper_replaced, "socket")),
+    "symlink_to_fifo": _Fault(_FILE, functools.partial(_helper_replaced, "symlink_to_fifo")),
+    "symlink_loop": _Fault(
+        _FILE | _DIRECTORY | _NOTHING, functools.partial(_helper_replaced, "symlink_loop")
+    ),
+    "unreadable_listing": _Fault(_DIRECTORY, functools.partial(_helper_mode, 0o300)),
+    "read_only_mount": _Fault(_DIRECTORY, _helper_read_only_mount),
+}
+
+
+def _helper_kind(path: pathlib.Path) -> str:
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        return "nothing" if path.parent.is_dir() else "unreachable"
+    if stat.S_ISDIR(mode):
+        return "directory"
+    return "file" if stat.S_ISREG(mode) else "other"
+
+
+def _helper_parting(run: list[tuple[str, str]], predicted: list[tuple[str, str]]) -> str:
+    """Where two read orders part, with the reads around it, for a failure message."""
+    index = next(
+        (at for at, pair in enumerate(zip(run, predicted, strict=False)) if pair[0] != pair[1]),
+        min(len(run), len(predicted)),
+    )
+    around = slice(max(index - 3, 0), index + 6)
+    return (
+        f"the reads part at {index} of {len(run)} (run) and {len(predicted)} (prediction): "
+        + f"run {run[around]}, prediction {predicted[around]}"
+    )
+
+
+class _Compared(NamedTuple):
+    """Each way the prediction departs from the run, with both modes' starts."""
+
+    departures: list[str]
+    run: _Ran
+    predicted: _Ran
+
+
+def _helper_compare(  # noqa: PLR0913 - the case: project, copies, mode, flags and its faults
+    project: pathlib.Path,
+    scratch: pathlib.Path,
+    mode: _Mode,
+    flags: _Flags,
+    fault: Callable[[pathlib.Path], tuple[str, ...]] | None = None,
+    *,
+    real_ids_refused: tuple[str, ...] = (),
+) -> _Compared:
+    """The run's start and the prediction's on copies of ``project`` under ``fault`` and
+    ``real_ids_refused`` (``_helper_run``): they must end alike and read alike, and the
+    prediction must write nothing."""
+    run = _helper_run(
+        project,
+        scratch / "run",
+        mode,
+        flags,
+        writes=True,
+        fault=fault,
+        real_ids_refused=real_ids_refused,
+    )
+    predicted = _helper_run(
+        project,
+        scratch / "predicted",
+        mode,
+        flags,
+        writes=False,
+        fault=fault,
+        real_ids_refused=real_ids_refused,
+    )
+    _helper_discard(scratch / "run", scratch / "predicted")
+    departures = list[str]()
+    if predicted.outcome != run.outcome:
+        # A run whose error a real write met that only the attempt tells (a full disk, an I/O
+        # error) fails as only that write tells
+        if not run.recorder.raised_by_write:
+            departures.append(f"run {run.outcome}, prediction {predicted.outcome}")
+    elif predicted.recorder.reads != run.recorder.reads:
+        departures.append(_helper_parting(run.recorder.reads, predicted.recorder.reads))
+    if predicted.recorder.writes:
+        departures.append(f"the prediction wrote {predicted.recorder.writes}")
+    return _Compared(departures, run, predicted)
+
+
+def _helper_cases(
+    project: pathlib.Path, fault_free: _Compared, flags: _Flags
+) -> list[tuple[str, str]]:
+    """Each (fault, path relative to the root) to make, each path judged as the modes start
+    from it: a read-only mount at each directory either mode touches, and each other fault of
+    ``_FAULTS`` at each path the prediction reads or the run reads outside ``_REGIONS``. A path
+    that only the run's writes, and its reads to decide them, touch (a file it stages) meets only
+    what the write tells (``test_a_fault_only_the_write_tells_is_the_runs_own``)."""
+    run, predicted = fault_free.run.recorder, fault_free.predicted.recorder
+    read = predicted.read_paths | {relative for _, relative in run.reads}
+    cases = set[tuple[str, str]]()
+    for relative in (run.touched | predicted.touched) - {"."}:
+        gone = flags.checkout_missing and relative == _GONE
+        kind = "nothing" if gone else _helper_kind(project / relative)
+        cases.update(
+            (name, relative)
+            for name, fault in _FAULTS.items()
+            if kind in fault.on and (relative in read or name == "read_only_mount")
+        )
+    return sorted(cases)
+
+
+def _helper_at(fault: _Fault, relative: str, root: pathlib.Path) -> tuple[str, ...]:
+    return fault.make(root / _helper_keyed(relative, _helper_entries(root)))
+
+
+# =============================================================================
+# The cases
+# =============================================================================
+
+type _Case = tuple[str, str]
+"""A mode of ``_MODES`` and a set of flags of ``_FLAGS``, by name."""
+
+_FULL: list[_Case] = [(mode, flags) for mode in _MODES for flags in _FLAGS]
+
+_FIXED: list[_Case] = [
+    ("plain", "checkout_missing"),
+    ("targeted", "base"),
+    ("leave_out", "uncached_incremental_refused"),
+    ("plain", "force"),
+    ("targeted", "lowered_resource"),
+]
+
+# The sets of flags the faults only the write tells are made with
+_WRITE_FLAG_SETS = ("base", "checkout_missing")
+
+_WRITE_FIXED: list[_Case] = [
+    ("plain", "checkout_missing"),
+    ("targeted", "base"),
+    ("leave_out", "checkout_missing"),
+]
+
+_WRITE_ONLY_BY_NAME = {errno.errorcode[number]: number for number in _WRITE_ONLY}
+
+
+def _helper_covering(
+    cases: Iterable[tuple[str, str]], kept: Iterable[tuple[str, str]] = ()
+) -> list[tuple[str, str]]:
+    """A covering set of ``cases``, each the name of a fault and the path it is made at:
+    ``kept``, then each other path once, with the fault of its cases made least often so far
+    (the first by name on a tie), then each fault none of those make, at its first path."""
+    ordered = sorted(cases)
+    chosen = set(kept)
+    made = collections.Counter(name for name, _ in chosen)
+    faults = collections.defaultdict[str, list[str]](list)
+    for name, relative in ordered:
+        faults[relative].append(name)
+    for relative in sorted(faults.keys() - {relative for _, relative in chosen}):
+        name = min(faults[relative], key=lambda fault: (made[fault], fault))
+        made[name] += 1
+        chosen.add((name, relative))
+    for name, relative in ordered:
+        if not made[name]:
+            made[name] += 1
+            chosen.add((name, relative))
+    return sorted(chosen)
+
+
+def _helper_to_make(
+    cases: Iterable[tuple[str, str]], kept: Iterable[tuple[str, str]] = ()
+) -> list[tuple[str, str]]:
+    """Each of ``cases`` where ``PIVOT_DIFFERENTIAL_SEEDS`` is set, else their covering set
+    with ``kept`` (``_helper_covering``)."""
+    if helpers.seeded_range() is not None:
+        return sorted(cases)
+    return _helper_covering(cases, kept)
+
+
+def _helper_write_cases(written: Iterable[str]) -> list[tuple[str, str]]:
+    """Each fault only the write tells (``_WRITE_ONLY``, by name) at each path of ``written``."""
+    return sorted((name, relative) for relative in set(written) for name in _WRITE_ONLY_BY_NAME)
+
+
+def _helper_params(cases: Iterable[_Case]) -> list[ParameterSet]:
+    """Each case of ``cases`` as the parameters ``mode`` and ``flags``."""
+    return [
+        pytest.param(_MODES[mode], _FLAGS[flags], id=f"{mode}-{flags}") for mode, flags in cases
+    ]
+
+
+_CASES = helpers.seeded_cases(_FULL, _FIXED)
+
+_WRITE_CASES = [
+    case for case in helpers.seeded_cases(_FULL, _WRITE_FIXED) if case[1] in _WRITE_FLAG_SETS
+]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
+@pytest.mark.parametrize(("mode", "flags"), _helper_params(_CASES))
+def test_a_prediction_starts_as_the_run_starts_under_each_read_fault(
+    tmp_path: pathlib.Path, mode: _Mode, flags: _Flags
+) -> None:
+    """Under each fault a read shows, at each path either mode touches (``_helper_to_make``:
+    in a fixed case, a covering set of them), ``start.plan`` with the run's writes and without
+    them ends alike and reads alike, and without them writes nothing (the module docstring)."""
+    # A project of its own, not ``built``: these cases run measurably slower on copies of that one
+    project = _helper_project(tmp_path / "project")
+    fault_free = _helper_compare(project, tmp_path, mode, flags)
+    assert fault_free.departures == []
+    cases = _helper_to_make(_helper_cases(project, fault_free, flags))
+    departures = list[str]()
+    for name, relative in cases:
+        fault = functools.partial(_helper_at, _FAULTS[name], relative)
+        compared = _helper_compare(project, tmp_path, mode, flags, fault)
+        departures.extend(f"{name} at {relative}: {departure}" for departure in compared.departures)
+    assert {name for name, _ in cases} == set(_FAULTS), "each fault was made"
+    assert departures == [], "\n".join(departures)
+
+
+# =============================================================================
+# The faults only the attempted write tells
+# =============================================================================
+
+
+def _helper_object_gone(
+    restore: Callable[..., tracked_restore.Outcome],
+    cache_object: pathlib.Path,
+    *args: Any,
+    **kwargs: Any,
+) -> tracked_restore.Outcome:
+    """``restore`` once ``cache_object`` went, after the plan that found it."""
+    cache_object.unlink(missing_ok=True)
+    return restore(*args, **kwargs)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
+@pytest.mark.parametrize(("mode", "flags"), _helper_params(_WRITE_CASES))
+def test_a_fault_only_the_write_tells_is_the_runs_own(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mode: _Mode, flags: _Flags
+) -> None:
+    """``ENOSPC`` and ``EIO`` at each path the run writes (``_helper_to_make``: in a fixed case,
+    a covering set of them) and, with ``--checkout-missing``, the cache object of ``_GONE`` gone
+    between the plan and the restore: each is the run's own failure, recorded in ``own``, and
+    the prediction, which makes no write, ends as it ends without it. A lock file this user
+    cannot open is read-visible, so ``permission`` in ``_FAULTS`` covers it."""
+    # A project of its own, not ``built``: these cases run measurably slower on copies of that one
+    project = _helper_project(tmp_path / "project")
+    fault_free = _helper_compare(project, tmp_path, mode, flags)
+    assert fault_free.departures == []
+    own = dict[tuple[str, str], _Outcome]()
+    written = (relative for _, relative in fault_free.run.recorder.writes)
+    for name, relative in _helper_to_make(_helper_write_cases(written)):
+        faults = {relative: _WRITE_ONLY_BY_NAME[name]}
+        run = _helper_run(project, tmp_path / "run", mode, flags, writes=True, write_faults=faults)
+        predicted = _helper_run(
+            project, tmp_path / "predicted", mode, flags, writes=False, write_faults=faults
+        )
+        _helper_discard(tmp_path / "run", tmp_path / "predicted")
+        assert predicted.outcome == fault_free.predicted.outcome, (relative, name)
+        assert predicted.recorder.faulted == []
+        if run.recorder.faulted:
+            own[name, relative] = run.outcome
+    if flags.checkout_missing:
+        record = track.read_pvt_file(track.get_pvt_path(project / _GONE))
+        assert record is not None
+        monkeypatch.setattr(
+            tracked_restore,
+            "restore_tracked",
+            functools.partial(
+                _helper_object_gone,
+                tracked_restore.restore_tracked,
+                cache.get_cache_path(tmp_path / "run" / _CACHE / "files", record["hash"]),
+            ),
+        )
+        changed = _helper_compare(project, tmp_path, mode, flags)
+        own["gone after the plan", _GONE] = changed.run.outcome
+        assert changed.predicted.outcome == fault_free.predicted.outcome
+    assert [fault for fault, outcome in own.items() if outcome.kind == "raised"] != [], own
+
+
+# =============================================================================
+# The forms of the testing round, each alone
+# =============================================================================
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
+def test_a_damaged_state_database_stops_both_starts_alike(
+    tmp_path: pathlib.Path, built: pathlib.Path
+) -> None:
+    """The state database's data file holds other bytes of its size, and ``params.yaml`` names a
+    stage that does not exist, a refusal at the last step: the run's start, at its open of the
+    database to write, and the prediction's, at its read of the database for the tracked files,
+    stop with the same error."""
+    project = _helper_copy(built, tmp_path / "project")
+    (project / "params.yaml").write_text("test/nosuchstage:\n  value: 1\n")
+    damaged = functools.partial(_helper_at, _FAULTS["other_bytes"], ".pivot/state.lmdb/data.mdb")
+
+    compared = _helper_compare(project, tmp_path, _MODES["plain"], _FLAGS["base"], damaged)
+
+    assert compared.departures == []
+    assert compared.run.outcome.kind == "raised"
+    assert compared.run.outcome.detail[0] not in ("ParamsError", "PipelineConfigError")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
+@pytest.mark.parametrize(
+    ("fault", "relative"),
+    [
+        pytest.param(
+            _Fault(_FILE, functools.partial(_helper_mode, 0o444)),
+            ".pivot/state.lmdb/data.mdb",
+            id="data-file-not-writable",
+        ),
+        pytest.param(_FAULTS["gone_below_unwritable"], ".pivot/state.lmdb", id="cannot-be-made"),
+    ],
+)
+def test_a_state_database_this_user_cannot_open_to_write_stops_both_starts_alike(
+    tmp_path: pathlib.Path, built: pathlib.Path, fault: _Fault, relative: str
+) -> None:
+    """A state database whose data file is readable and not writable, which a read of the
+    database does not mind, or none in a state directory this user cannot write in: the run's
+    start refuses before it opens the database to write, which would make it, and the
+    prediction's start, which reads the same, refuses with the same error."""
+    compared = _helper_compare(
+        built,
+        tmp_path,
+        _MODES["plain"],
+        _FLAGS["base"],
+        functools.partial(_helper_at, fault, relative),
+    )
+
+    assert compared.departures == []
+    assert compared.run.outcome.kind == "raised", compared.run.outcome
+    assert compared.run.outcome.detail[0] == "PermissionError", compared.run.outcome
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
+def test_a_state_directory_below_an_unwritable_parent_stops_both_starts_alike(
+    tmp_path: pathlib.Path, built: pathlib.Path
+) -> None:
+    """The configured state directory does not exist, below a directory this user cannot write
+    in: the run's start, which would make it, and the prediction's, which reads that it cannot
+    be made, refuse with the same error, the state-directory check's that every surface makes
+    first (``exceptions.StateDirTargetError``), and neither makes anything there."""
+    project = _helper_copy(built, tmp_path / "project")
+    (project / "outer").mkdir()
+    (project / ".pivot" / "config.yaml").write_text("core:\n  state_dir: outer/state\n")
+    locked = functools.partial(
+        _helper_at, _Fault(_DIRECTORY, functools.partial(_helper_mode, 0o555)), "outer"
+    )
+
+    compared = _helper_compare(project, tmp_path, _MODES["plain"], _FLAGS["base"], locked)
+
+    assert compared.departures == []
+    assert compared.run.outcome.kind == "raised", compared.run.outcome
+    assert compared.run.outcome.detail[0] == "StateDirTargetError", compared.run.outcome
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
+def test_a_read_only_register_below_a_writable_cache_root_refuses_links_in_both_starts(
+    tmp_path: pathlib.Path, built: pathlib.Path
+) -> None:
+    """The register (``projects/``) on a read-only mount below a writable cache root, and no
+    COPY among the checkout modes: the run's registration meets ``EROFS`` at the entry's nonce
+    and refuses links, so its ``--checkout-missing`` restore of ``_GONE`` refuses to link; the
+    prediction foresees that write and refuses alike."""
+    project = _helper_copy(built, tmp_path / "project")
+    (project / ".pivot" / "config.yaml").write_text(
+        "cache:\n  checkout_mode: [hardlink, symlink]\n"
+    )
+    mounted = functools.partial(_helper_at, _FAULTS["read_only_mount"], ".pivot/cache/projects")
+
+    compared = _helper_compare(
+        project, tmp_path, _MODES["plain"], _FLAGS["checkout_missing"], mounted
+    )
+
+    assert compared.departures == []
+    assert compared.run.outcome.kind == "raised", compared.run.outcome
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
+def test_a_prediction_makes_no_state_directory(tmp_path: pathlib.Path, built: pathlib.Path) -> None:
+    """A project whose configured state directory does not exist yet: the prediction's start
+    makes nothing, and ends as the run's start, which makes the directory."""
+    project = _helper_copy(built, tmp_path / "project")
+    (project / ".pivot" / "config.yaml").write_text("core:\n  state_dir: elsewhere\n")
+
+    predicted = _helper_run(
+        project, tmp_path / "predicted", _MODES["plain"], _FLAGS["base"], writes=False
+    )
+    run = _helper_run(project, tmp_path / "run", _MODES["plain"], _FLAGS["base"], writes=True)
+
+    assert not (tmp_path / "predicted" / "elsewhere").exists()
+    assert predicted.recorder.writes == []
+    assert (tmp_path / "run" / "elsewhere").is_dir(), "the run makes the state directory"
+    assert predicted.outcome == run.outcome
+
+
+def _helper_restored_before(root: pathlib.Path) -> tuple[str, ...]:
+    """The lock file an earlier restore of ``_GONE`` left in the copy at ``root``
+    (``cache.restore_lock``), which a restore of it opens again."""
+    with cache.restore_lock(root / _GONE, root / ".pivot"):
+        pass
+    return ()
+
+
+@pytest.mark.parametrize(
+    "flags", [_FLAGS["base"], _FLAGS["checkout_missing"]], ids=["base", "checkout_missing"]
+)
+@pytest.mark.parametrize("mode", list(_MODES.values()), ids=list(_MODES))
+def test_both_starts_read_access_as_the_effective_ids_their_opens_use(
+    tmp_path: pathlib.Path, built: pathlib.Path, mode: _Mode, flags: _Flags
+) -> None:
+    """A process whose real ids may open nothing in the project and whose effective ids, which
+    its opens and writes use, hold this user's rights there: ``os.access`` without
+    ``effective_ids`` refuses every path in it. With the lock file an earlier restore of
+    ``_GONE`` left in place, the run's start and the prediction's read alike and end as both end
+    without that refusal, since each access read asks with the effective ids."""
+    fault_free = _helper_compare(built, tmp_path, mode, flags, _helper_restored_before)
+    compared = _helper_compare(
+        built, tmp_path, mode, flags, _helper_restored_before, real_ids_refused=(".",)
+    )
+
+    assert fault_free.departures == []
+    assert compared.departures == []
+    assert (compared.run.outcome, compared.predicted.outcome) == (
+        fault_free.run.outcome,
+        fault_free.predicted.outcome,
+    )
+
+
+# =============================================================================
+# The fixed cases
+# =============================================================================
+
+
+def test_start_writes_fixed_cases_cover_every_path_fault_mode_and_flag(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid. The fixed cases are cases
+    of the full grid. Those of the read faults hold each mode and each set of flags, and their
+    covering sets make each fault of ``_FAULTS``, and one at each path a case of the full grid
+    makes one at. Those of the faults only the write tells hold each mode and each set of
+    ``_WRITE_FLAG_SETS``, and their covering sets make each such fault, and one at each path a
+    case of the full grid with those flags writes."""
+    outside = helpers.seeded_range_outside(_FULL)
+    assert outside is None, outside
+    project = _helper_project(tmp_path / "project")
+    reads = dict[_Case, list[tuple[str, str]]]()
+    writes = dict[_Case, list[tuple[str, str]]]()
+    for mode, flags in _FULL:
+        scratch = tmp_path / f"{mode}-{flags}"
+        scratch.mkdir()
+        fault_free = _helper_compare(project, scratch, _MODES[mode], _FLAGS[flags])
+        reads[mode, flags] = _helper_cases(project, fault_free, _FLAGS[flags])
+        written = (relative for _, relative in fault_free.run.recorder.writes)
+        writes[mode, flags] = _helper_write_cases(written)
+    write_full = [case for case in _FULL if case[1] in _WRITE_FLAG_SETS]
+    made = [pair for case in _FIXED for pair in _helper_covering(reads[case])]
+    made_writes = [pair for case in _WRITE_FIXED for pair in _helper_covering(writes[case])]
+
+    assert sorted(set(_FIXED) - set(_FULL)) == []
+    assert sorted(set(_WRITE_FIXED) - set(write_full)) == []
+    assert {mode for mode, _ in _FIXED} == set(_MODES)
+    assert {flags for _, flags in _FIXED} == set(_FLAGS)
+    assert {mode for mode, _ in _WRITE_FIXED} == set(_MODES)
+    assert {flags for _, flags in _WRITE_FIXED} == set(_WRITE_FLAG_SETS)
+    assert {name for name, _ in made} == set(_FAULTS)
+    read_paths = {relative for case in _FULL for _, relative in reads[case]}
+    assert sorted(read_paths - {relative for _, relative in made}) == []
+    assert {name for name, _ in made_writes} == set(_WRITE_ONLY_BY_NAME)
+    write_paths = {relative for case in write_full for _, relative in writes[case]}
+    assert sorted(write_paths - {relative for _, relative in made_writes}) == []

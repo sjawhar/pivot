@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import concurrent.futures
 import functools
 import multiprocessing
@@ -12,10 +13,13 @@ import pytest
 from pivot import project
 from pivot.cli import _checkout_restore
 from pivot.storage import cache, listing, ownership
-from pivot.types import HashInfo, is_dir_hash
+from pivot.types import FileHash, HashInfo, is_dir_hash
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
     from threading import Barrier
+
+    from pivot.storage import state
 
 _N_FILES = 6
 _N_DIRS = 2
@@ -60,10 +64,16 @@ def _helper_cache_outputs(root: pathlib.Path) -> dict[str, HashInfo]:
     return hashes
 
 
-def _helper_own_restore(path: pathlib.Path, output_hash: HashInfo) -> ownership.ForcedRestore:
-    """What checkout replaces restoring a tracked path to its own place (``_restore_targets``)."""
+def _helper_own_restore(
+    path: pathlib.Path, output_hash: HashInfo, cache_dir: pathlib.Path
+) -> ownership.ForcedRestore:
+    """What checkout replaces restoring a tracked path to its own place (``_restore_targets``),
+    reading the cache at ``cache_dir`` (the object root) as it stands."""
     return ownership.ForcedRestore(
-        replacement=ownership.tracked_restore(path), restored=output_hash, claims=None
+        replacement=ownership.tracked_restore(path),
+        restored=output_hash,
+        claims=None,
+        published=cache.Published(cache_dir),
     )
 
 
@@ -89,7 +99,7 @@ def _helper_checkout_all_at_barrier(
                 checkout_modes,
                 behavior,
                 state_dir,
-                target=_helper_own_restore(pathlib.Path(path), output_hash),
+                target=_helper_own_restore(pathlib.Path(path), output_hash, cache_dir),
             )
             for path, output_hash in hashes.items()
         ]
@@ -156,7 +166,7 @@ def test_checkout_recovers_fresh_crash_orphans_under_outer_lock(tmp_path: pathli
         [cache.CheckoutMode.COPY],
         _checkout_restore.CheckoutBehavior.SKIP_EXISTING,
         state_dir,
-        target=_helper_own_restore(target, output_hash),
+        target=_helper_own_restore(target, output_hash, cache_dir),
     )
     assert (outcome.result, outcome.name) == ("restored", "out")
     assert (target / "result.txt").read_text() == "cached content"
@@ -184,7 +194,7 @@ def _helper_checkout_file_crash_before_replace(
         [cache.CheckoutMode.COPY],
         _checkout_restore.CheckoutBehavior.FORCE,
         state_dir,
-        target=_helper_own_restore(path, output_hash),
+        target=_helper_own_restore(path, output_hash, cache_dir),
     )
 
 
@@ -217,7 +227,7 @@ def test_file_checkout_removes_staging_file_left_by_killed_checkout(
         [cache.CheckoutMode.COPY],
         _checkout_restore.CheckoutBehavior.FORCE,
         state_dir,
-        target=_helper_own_restore(target, output_hash),
+        target=_helper_own_restore(target, output_hash, cache_dir),
     )
     assert (outcome.result, outcome.name) == ("restored", "out.txt")
 
@@ -251,7 +261,7 @@ def test_file_checkout_computes_restore_token_once(
         [cache.CheckoutMode.COPY],
         _checkout_restore.CheckoutBehavior.FORCE,
         state_dir,
-        target=_helper_own_restore(target, output_hash),
+        target=_helper_own_restore(target, output_hash, cache_dir),
     )
     assert (outcome.result, outcome.name) == ("restored", "out.txt")
     assert calls == [target]
@@ -304,3 +314,103 @@ def test_concurrent_checkouts_of_same_outputs(
                 cache.remove_output(pathlib.Path(path))
 
     assert failures == []
+
+
+async def _helper_gated_checkout(
+    log: list[tuple[str, str]],
+    started: Mapping[str, asyncio.Event],
+    gates: Mapping[str, asyncio.Event],
+    files: Mapping[str, _checkout_restore.Expected],
+    cache_dir: pathlib.Path,
+    checkout_modes: list[cache.CheckoutMode],
+    behavior: _checkout_restore.CheckoutBehavior,
+    callback: Callable[[int, int, str], None] | None = None,
+    state_dir: pathlib.Path | None = None,
+    hash_state_dirs: Mapping[str, pathlib.Path] | None = None,
+    *,
+    targets: Mapping[str, ownership.ForcedRestore],
+    batch: state.FileHashBatch | None = None,
+) -> list[_checkout_restore.RestoreOutcome]:
+    """``_checkout_restore._checkout_files_async`` for a group of one target, named by its key:
+    it logs the group's start, sets the target's ``started`` event, waits for its ``gates``
+    event, then logs the group's end."""
+    (name,) = files
+    log.append(("start", name))
+    started[name].set()
+    await gates[name].wait()
+    log.append(("end", name))
+    return [_checkout_restore.RestoreOutcome("restored", name, restored_files=1)]
+
+
+async def _helper_until(
+    event: asyncio.Event, restoring: asyncio.Task[list[_checkout_restore.RestoreOutcome]]
+) -> None:
+    """Wait until ``event`` is set or ``restoring`` has ended, so a restore that raises before a
+    group starts fails the test with its error instead of leaving it waiting."""
+    waiting = asyncio.create_task(event.wait())
+    await asyncio.wait([waiting, restoring], return_when=asyncio.FIRST_COMPLETED)
+    waiting.cancel()
+
+
+@pytest.mark.parametrize(
+    ("in_order", "expected"),
+    [
+        pytest.param(
+            True,
+            [("start", "tracked"), ("end", "tracked"), ("start", "outputs"), ("end", "outputs")],
+            id="in-order",
+        ),
+        pytest.param(
+            False,
+            [("start", "tracked"), ("start", "outputs"), ("end", "tracked"), ("end", "outputs")],
+            id="at-once",
+        ),
+    ],
+)
+async def test_restore_groups_runs_the_groups_in_turn_only_when_asked(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    in_order: bool,
+    expected: list[tuple[str, str]],
+) -> None:
+    """With ``in_order`` the second group's checkout starts only after the first group's ends;
+    without it both start before either ends. Each group's checkout waits on a gate the test
+    opens once that group has started, the first group's first, so neither order can leave the
+    test waiting. Either way the outcomes come back in group order."""
+    log = list[tuple[str, str]]()
+    names = ["tracked", "outputs"]
+    started = {name: asyncio.Event() for name in names}
+    gates = {name: asyncio.Event() for name in names}
+    monkeypatch.setattr(
+        _checkout_restore,
+        "_checkout_files_async",
+        functools.partial(_helper_gated_checkout, log, started, gates),
+    )
+    groups = [
+        _checkout_restore.RestoreGroup(
+            {name: _checkout_restore.Expected(FileHash(hash="0" * 16, isexec=False))}, {}, None
+        )
+        for name in names
+    ]
+    restoring = asyncio.create_task(
+        _checkout_restore.restore_groups(
+            groups,
+            {},
+            tmp_path / "cache",
+            [cache.CheckoutMode.COPY],
+            _checkout_restore.CheckoutBehavior.ERROR,
+            callback=None,
+            state_dir=None,
+            batch=None,
+            in_order=in_order,
+        )
+    )
+
+    await _helper_until(started["tracked"], restoring)
+    gates["tracked"].set()
+    await _helper_until(started["outputs"], restoring)
+    gates["outputs"].set()
+    outcomes = await restoring
+
+    assert log == expected
+    assert [outcome.name for outcome in outcomes] == names, "outcomes come back in group order"

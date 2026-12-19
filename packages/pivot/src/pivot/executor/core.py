@@ -39,6 +39,7 @@ from typing import (
     Final,
     Literal,
     NamedTuple,
+    NotRequired,
     TypedDict,
     cast,
     final,
@@ -72,7 +73,7 @@ from pivot import (
 )
 from pivot import state_dir as state_dir_mod
 from pivot.executor import admission, tracked_restore, worker
-from pivot.storage import naming, ownership, track
+from pivot.storage import cache, naming, ownership, track, workspace
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import OnError, OutputMessage, StageResult, StageStatus
@@ -84,9 +85,9 @@ if TYPE_CHECKING:
 
     from _typeshed import SupportsWrite
 
+    from pivot import decision_inputs
     from pivot.engine import types as engine_types
     from pivot.registry import RegistryStageInfo
-    from pivot.remote import run_cache
 
 logger = logging.getLogger(__name__)
 
@@ -3800,6 +3801,24 @@ class ExecutionSummary(TypedDict):
     ]
     reason: str
     input_hash: str | None
+    # The decision of a stage the run decided (``skip.decide``): its outcome and run key
+    outcome: NotRequired[types.DecisionOutcome]
+    run_key: NotRequired[str | None]
+
+
+def completion_summary(completed: engine_types.StageCompleted) -> ExecutionSummary:
+    """A stage's summary from its ``stage_completed`` event, with the outcome and run key of the
+    stage's decision when the event carries them."""
+    summary = ExecutionSummary(
+        status=completed["status"],
+        reason=completed["reason"],
+        input_hash=completed["input_hash"],
+    )
+    if "outcome" in completed:
+        summary["outcome"] = completed["outcome"]
+    if "run_key" in completed:
+        summary["run_key"] = completed["run_key"]
+    return summary
 
 
 def count_results(results: dict[str, ExecutionSummary]) -> tuple[int, int, int, int, int]:
@@ -3974,14 +3993,7 @@ def _run_inner(
 
             # Convert results from StageCompleted to ExecutionSummary
             raw_results = await result_sink.get_results()
-            return {
-                name: ExecutionSummary(
-                    status=event["status"],
-                    reason=event["reason"],
-                    input_hash=event["input_hash"],
-                )
-                for name, event in raw_results.items()
-            }
+            return {name: completion_summary(event) for name, event in raw_results.items()}
 
     try:
         return anyio.run(execute)
@@ -4069,7 +4081,7 @@ type PickleTrials = dict[_stdlib_types.ModuleType, bool]
 
 def prepare_worker_info(
     stage_info: RegistryStageInfo,
-    pipeline: registry.PipelineLike,
+    code: decision_inputs.StageCode,
     overrides: parameters.ParamsOverrides,
     run_id: str,
     force: bool,
@@ -4077,28 +4089,21 @@ def prepare_worker_info(
     project_root: pathlib.Path,
     default_state_dir: pathlib.Path,
     store_spec: store_mod.StoreSpec,
-    pickle_trials: PickleTrials,
-    remote_run_cache: run_cache.RemoteRef | None = None,
 ) -> worker.WorkerStageInfo:
-    """Prepare stage info for pickling to worker process.
+    """Prepare stage info for pickling to worker process, from the stage's registry entry and the
+    code its decision compared (``decision_inputs.stage_code``), so the worker runs the stage the
+    coordinator decided: what its fingerprint set, ``unsafe_fingerprint`` included, comes from
+    that code, never from the registry entry, which a later fingerprint can rewrite.
 
     Uses stage's state_dir if set, otherwise falls back to default_state_dir. The worker receives
     this process's state resolution, so it reads every state file where the coordinator does.
-    `pickle_trials` is the engine run's record of the modules it tried to pickle (`PickleTrials`).
-    `remote_run_cache` is the remote whose run-cache rows the run reads (None: it reads none).
+    The submodules sent with the stage are added only when it goes to a worker
+    (`add_sent_submodules`).
     """
     state_dir = registry.get_stage_state_dir(stage_info, default_state_dir)
-    state_dir_mod.make_state_dir(state_dir)
-
-    # The fingerprint is computed first: it sets `unsafe_fingerprint` and `read_submodules`.
-    stage_fingerprint = pipeline.ensure_fingerprint(stage_info["name"])
-    sources_token, sources = loaded_source.stage_records(
-        stage_fingerprint,
-        stage_info["source_evidence"].records if "source_evidence" in stage_info else None,
-    )
     info = worker.WorkerStageInfo(
         func=stage_info["func"],
-        fingerprint=stage_fingerprint,
+        fingerprint=code.manifest,
         deps=stage_info["deps"],
         outs=stage_info["outs"],
         store_spec=store_spec,
@@ -4115,38 +4120,33 @@ def prepare_worker_info(
         state_dir=state_dir,
         state_dir_resolution=state_dir_mod.resolution_for(project_root),
         collection_params=stage_info["collection_params"],
-        unsafe_fingerprint=stage_info["unsafe_fingerprint"],
+        unsafe_fingerprint=code.unsafe_fingerprint,
         no_fingerprint=stage_info["no_fingerprint"],
-        declared_code_files=(
-            tuple(
-                str(code_file.spelled.absolute())
-                for code_file in registry.code_files(
-                    stage_info["func"],
-                    stage_info["code_deps"],
-                    project_root,
-                    stage_info["name"],
-                )
-            )
-            if stage_info["no_fingerprint"]
-            else ()
-        ),
-        loaded_sources_token=sources_token,
-        remote_run_cache=remote_run_cache,
+        declared_code_files=code.declared_code_files,
+        loaded_sources_token=code.sources_token,
     )
     # Carry the stage's projected records when their token differs from the initializer's token
     # (`loaded_source.stage_records`).
-    if sources is not None:
-        info["loaded_sources"] = sources
+    if code.sources is not None:
+        info["loaded_sources"] = code.sources
     if "instance_of" in stage_info:
         info["instance_of"] = stage_info["instance_of"]
-    # The submodules the stage reads through their packages (`read_submodules`), sent with the
-    # stage as `_sent_submodules` decides, for the worker to bind on its package before anything
-    # of the stage runs.
-    if (names := stage_info.get("read_submodules")) and (
-        sent := _sent_submodules(names, pickle_trials)
-    ):
-        info["sent_submodules"] = sent
     return info
+
+
+def add_sent_submodules(
+    info: worker.WorkerStageInfo,
+    code: decision_inputs.StageCode,
+    pickle_trials: PickleTrials,
+) -> None:
+    """Set `info["sent_submodules"]`, when there are any: the submodules the stage reads through
+    their packages (`code.read_submodules`, which its fingerprint set), sent with the stage as
+    `_sent_submodules` decides, for the worker to bind on its package before anything of the
+    stage runs. Called only for a stage about to go to a worker, so a stage its settle caches
+    pays no trial pickle. `pickle_trials` is the engine run's record of the modules it tried to
+    pickle (`PickleTrials`)."""
+    if code.read_submodules and (sent := _sent_submodules(code.read_submodules, pickle_trials)):
+        info["sent_submodules"] = sent
 
 
 class _Discarded:
@@ -4169,8 +4169,8 @@ class _ModuleTrialPickler(Pickler):
 def _sent_submodules(
     names: Sequence[str], pickle_trials: PickleTrials
 ) -> tuple[_stdlib_types.ModuleType | str, ...]:
-    """The submodules of `names` (`RegistryStageInfo.read_submodules`, a package before its
-    submodules) that the coordinator sends with the stage (`worker.WorkerStageInfo.
+    """The submodules of `names` (`decision_inputs.StageCode.read_submodules`, a package before
+    its submodules) that the coordinator sends with the stage (`worker.WorkerStageInfo.
     sent_submodules`), in that order, each a module its package in this process holds bound
     (`fingerprint.bound_submodule`): `sys.modules` holds it under its name, so cloudpickle never
     pickles it as a module no process could import, and it is not one an import session took out of
@@ -4247,42 +4247,66 @@ def _refuse_control_restores(
         raise refusal
 
 
-def verify_tracked_files(
+def verify_tracked_files(  # noqa: PLR0913 - the run's options for its pre-flight
     project_root: pathlib.Path,
-    checkout_missing: bool = False,
     *,
+    writes: bool,
+    checkout_missing: bool = False,
     skip: track.PvtSkip | None = None,
     tolerate_missing: bool = False,
     outputs: Mapping[pathlib.Path, str] | None = None,
     tolerate_failed_restore: bool | None = None,
-) -> ownership.MissingTracked:
-    """Verify all .pvt tracked files exist and warn on a mismatch of hash or executable bit. A
-    tracked path is missing unless it holds a regular file or a directory, symlinks followed
-    (``track.present_kind``).
+    warn: bool = True,
+    links_refused: Mapping[str, str],
+) -> MissingTrackedFiles:
+    """The pre-flight of the tracked files, which a run (``writes``) and each prediction of it
+    make as one pass (``engine.start``, step 4): only its writes depend on ``writes``.
+
+    Shared: it finds the tracked files (``track.discover_pvt_files``), refuses with
+    ``checkout_missing`` a restore over a control path, opens the state database to read, and
+    hashes each present tracked path as `pivot status` does (``track.hash_tracked``). A path
+    is missing unless a regular file or a directory stands there, symlinks followed
+    (``track.present_kind``). With ``warn``, it warns where a present path's content or
+    executable bit changed since it was tracked, and where it, or a member of it, cannot be
+    read (``track.unreadable_tracked``); neither stops it: a stage that reads an unreadable
+    path is ``cannot_run``. With ``checkout_missing`` it plans the restore of the missing ones,
+    reading only (``_planned_restores``). Only with ``writes``: the discovery records its walk
+    (``track.discover_pvt_files_and_update_memo``), and after the plan the project registers in
+    the cache (``naming.register_use``), each path the plan brings back is restored
+    (``tracked_restore.restore_tracked``) and the hashes read are saved
+    (``state.save_file_hashes``). So a prediction fails where the run fails before its first
+    write; a failure only a write meets is the run's alone.
 
     Args:
         project_root: Project root directory.
-        checkout_missing: If True, restore missing tracked files from cache before validating.
-            Only restores files that don't exist - never overwrites existing files.
+        writes: The run's pass, which writes; else a prediction's, which writes nothing.
+        checkout_missing: Restore (``writes``) or plan the restore of the missing tracked files
+            from the cache. Only a missing path is restored, never one that exists.
         skip: Leaves a .pvt out of the tracked files (``track.discover_pvt_files``): a stage's
             own member of its output (``member_skip.own_member_skip``).
-        tolerate_missing: If True, return the tracked files that are still missing after the
-            restore, unless one of them overlaps a path of ``outputs``.
+        tolerate_missing: Keep going with the tracked files still missing after the restore,
+            unless one of them overlaps a path of ``outputs``.
         outputs: The ``ownership.normalized`` path of each output of the loaded stages, with
             the stage that writes it (``ownership.stage_output_paths``); an empty mapping for
             none. Read only with ``tolerate_missing``, which requires it.
         tolerate_failed_restore: Whether a restore that fails leaves its path missing, with a
-            warning (``tracked_restore.restore_tracked``), instead of stopping: a directory
-            whose listing is unavailable (``exceptions.ListingUnavailableError``), an entry the
-            restore does not replace in its place (a socket, a FIFO or a device, or a symlink
-            to one), or a read or write that fails with ``OSError``. None: as
-            ``tolerate_missing``. Leave-out mode tolerates both; a run given target stages
-            tolerates a missing file and keeps the stopping restore (``Engine``).
+            warning, instead of stopping: a directory whose listing is unavailable
+            (``exceptions.ListingUnavailableError``), an entry the restore does not replace in
+            its place (a socket, a FIFO or a device, or a symlink to one), a path it cannot
+            write as a read tells (the plan's, ``tracked_restore.check_tracked``), or a read or
+            write that fails with ``OSError``. None: as ``tolerate_missing``. Leave-out mode
+            tolerates both; a run given target stages tolerates a missing file and keeps the
+            stopping restore (``Engine``).
+        warn: Whether to warn; `pivot status`, which asks only whether the run starts, does not.
+        links_refused: The caches whose links the run's registration refuses this process, as
+            the start kept them (``engine.start.Start.links_refused``).
 
     Returns:
-        With ``tolerate_missing``, the tracked files still missing (the absolute normalized
-        paths discovery gives), sorted, with those whose restore failed, for the run's later
-        checks of a mapped stage's instances (``expansion.InstanceChecks``) to name. Else none.
+        The tracked files still missing (the absolute normalized paths discovery gives),
+        sorted, with those whose restore failed, for the run's later checks of a mapped stage's
+        instances (``expansion.InstanceChecks``) to name; none without ``tolerate_missing``.
+        Also each path the restore brings back (``restorable``): the plan's, without
+        ``writes``; with it, each one the restore did bring back.
 
     Raises:
         ValueError: ``tolerate_missing`` without ``outputs`` (a caller's error), before
@@ -4294,7 +4318,10 @@ def verify_tracked_files(
         CorruptListingError: A missing directory's listing is corrupt; with
             ``tolerate_failed_restore``, only when it is not unavailable
             (``ListingUnavailableError``).
-        OSError: Without ``tolerate_failed_restore``, a restore that fails.
+        CacheError: Without ``tolerate_failed_restore``, a path its restore cannot write, as a
+            read tells (``tracked_restore.check_tracked``); and what ``_planned_restores``
+            raises.
+        OSError: Without ``tolerate_failed_restore``, a read or write of a restore that fails.
     """
     from pivot import metrics
 
@@ -4304,96 +4331,158 @@ def verify_tracked_files(
             + "stages (an empty mapping for none)"
         )
 
-    tracked_files = track.discover_pvt_files_and_update_memo(project_root, skip=skip)
-    none_missing = ownership.MissingTracked(paths=[], checkout_attempted=checkout_missing)
+    tracked_files = (
+        track.discover_pvt_files_and_update_memo(project_root, skip=skip)
+        if writes
+        else track.discover_pvt_files(project_root, skip=skip)
+    )
     if not tracked_files:
-        return none_missing
+        return MissingTrackedFiles(
+            missing=ownership.MissingTracked(paths=[], checkout_attempted=checkout_missing),
+            restorable={},
+            restored={},
+        )
     if checkout_missing:
         _refuse_control_restores(project_root, tracked_files)
 
     _t = metrics.start()
     missing = list[str]()
-    failed = set[str]()
     cache_root = config.locate_cache_dir()
     cache_dir = cache_root / "files"
     state_dir = config.locate_state_dir()
 
     pending = list[tuple[pathlib.Path, os.stat_result, str]]()
-    # A restore links an object of the configured cache into the workspace, so the project
-    # registers in that cache first, once, before the first restore. The engine registered in
-    # its own `cache_dir`, which a library caller can point at another cache.
-    registered = False
     with state_mod.open_readonly(state_dir, create=False) as state_db:
         for data_path, track_data in tracked_files.items():
-            path = pathlib.Path(data_path)
-
-            # Try to hash the file - handles race conditions where file disappears. A path is
-            # missing unless a regular file or a directory stands there (``track.present_kind``);
-            # a present one is hashed as `pivot status` hashes it (``worker.hash_output``).
             try:
-                if track.present_kind(path) is None:
-                    raise FileNotFoundError(data_path)
-                current = types.hash_and_bit(
-                    worker.hash_output(path, state_db, cache_dir=cache_dir, pending=pending)[0]
+                current = track.hash_tracked(
+                    pathlib.Path(data_path), state_db, cache_dir=cache_dir, pending=pending
                 )
             except FileNotFoundError:
-                if checkout_missing:
-                    if not registered:
-                        naming.register_use(cache_root, project_root, state_dir)
-                        registered = True
-                    outcome = tracked_restore.restore_tracked(
-                        path,
-                        track_data,
-                        cache_dir,
-                        project_root,
-                        state_dir,
-                        pending,
-                        tolerate_missing=(
-                            tolerate_missing
-                            if tolerate_failed_restore is None
-                            else tolerate_failed_restore
-                        ),
-                    )
-                    if outcome is tracked_restore.Outcome.RESTORED:
-                        logger.info(f"Restored tracked file: {data_path}")
-                    else:
-                        logger.debug(f"Failed to restore tracked file from cache: {data_path}")
-                        missing.append(data_path)
-                        if outcome is tracked_restore.Outcome.FAILED:
-                            failed.add(data_path)
-                else:
-                    missing.append(data_path)
+                missing.append(data_path)
                 continue
-
-            # Check for a change (file exists but its content or executable bit changed; a .pvt
-            # without the bit reads as not executable, ``track.pvt_to_hash_info``)
-            if current != types.hash_and_bit(track.pvt_to_hash_info(track_data)):
+            except track.UNREADABLE_ERRORS as error:
+                if warn:
+                    logger.warning(track.unreadable_tracked(data_path, error))
+                continue
+            # A .pvt without the bit reads as not executable (``track.pvt_to_hash_info``)
+            if warn and current != types.hash_and_bit(track.pvt_to_hash_info(track_data)):
                 logger.warning(
                     f"Tracked file '{data_path}' has changed since tracking. "
                     + f"Run 'pivot track --force {track_data['path']}' to update."
                 )
 
-    state_mod.save_file_hashes(state_dir, pending, create=True)
+    found = MissingTrackedFiles(
+        missing=ownership.MissingTracked(
+            paths=sorted(missing), checkout_attempted=checkout_missing
+        ),
+        restorable={},
+        restored={},
+    )
+    if checkout_missing and missing:
+        tolerate = tolerate_missing if tolerate_failed_restore is None else tolerate_failed_restore
+        found = _planned_restores(
+            tracked_files,
+            missing,
+            project_root=project_root,
+            state_dir=state_dir,
+            tolerate_failed_restore=tolerate,
+            links_refused=links_refused,
+        )
+        if writes:
+            found = _restored(found, project_root, cache_root, state_dir, pending, tolerate)
+    if writes:
+        state_mod.save_file_hashes(state_dir, pending, create=True)
 
     metrics.end("core.verify_tracked_files", _t)
-    if not missing:
-        return none_missing
-    if not tolerate_missing:
-        raise exceptions.TrackedFileMissingError(missing, checkout_attempted=checkout_missing)
-    # Given with tolerate_missing, which the start refuses without it
-    assert outputs is not None
-    still_missing = ownership.MissingTracked(
-        paths=sorted(missing), failed=frozenset(failed), checkout_attempted=checkout_missing
+    return found._replace(
+        missing=_tolerated_missing(
+            found.missing, project_root, tolerate_missing=tolerate_missing, outputs=outputs
+        )
     )
-    refusal = ownership.tracked_output_refusal(still_missing, outputs, project_root)
+
+
+def _restored(  # noqa: PLR0913 - the restore's plan and where it writes
+    plan: MissingTrackedFiles,
+    project_root: pathlib.Path,
+    cache_root: pathlib.Path,
+    state_dir: pathlib.Path,
+    pending: list[tuple[pathlib.Path, os.stat_result, str]],
+    tolerate: bool,
+) -> MissingTrackedFiles:
+    """The run's restore of each path ``plan`` brings back (``tracked_restore.restore_tracked``),
+    in its order: the tracked files still missing after it, with those whose restore failed,
+    and the plan's entries of each path it brought back, which the run's check of the missing
+    inputs then reads as the predictions read the plan (``engine.graph.get_runnable_stages``'
+    ``restored_tracked``)."""
+    missing = list(plan.missing.paths)
+    failed = set(plan.missing.failed)
+    back = set[str]()
+    if plan.restorable:
+        # A restore links an object of the configured cache into the workspace, so the
+        # project registers in that cache first, once, before the first restore. The engine
+        # registered in its own `cache_dir`, which a library caller can point at another.
+        naming.register_use(cache_root, project_root, state_dir)
+    for data_path, track_data in plan.restorable.items():
+        outcome = tracked_restore.restore_tracked(
+            pathlib.Path(data_path),
+            track_data,
+            cache_root / "files",
+            project_root,
+            state_dir,
+            pending,
+            tolerate_missing=tolerate,
+        )
+        if outcome is tracked_restore.Outcome.RESTORED:
+            logger.info(f"Restored tracked file: {data_path}")
+            back.add(data_path)
+            continue
+        logger.debug(f"Failed to restore tracked file from cache: {data_path}")
+        missing.append(data_path)
+        if outcome is tracked_restore.Outcome.FAILED:
+            failed.add(data_path)
+    return MissingTrackedFiles(
+        missing=ownership.MissingTracked(
+            paths=sorted(missing), failed=frozenset(failed), checkout_attempted=True
+        ),
+        restorable={path: data for path, data in plan.restorable.items() if path in back},
+        restored={path: created for path, created in plan.restored.items() if path in back},
+        linked=plan.linked & back,
+    )
+
+
+def _tolerated_missing(
+    missing: ownership.MissingTracked,
+    project_root: pathlib.Path,
+    *,
+    tolerate_missing: bool,
+    outputs: Mapping[pathlib.Path, str] | None,
+) -> ownership.MissingTracked:
+    """The tracked files ``missing`` that a run start keeps going with after its restore, or
+    its refusal of them: the end of the pre-flight (``verify_tracked_files``). Without
+    ``tolerate_missing`` every missing file stops the run; with it, one that is, lies inside or
+    contains a path of ``outputs`` (``ownership.tracked_output_refusal``), whose write would
+    delete its sidecar.
+
+    Raises:
+        TrackedFileMissingError: As ``verify_tracked_files`` says.
+    """
+    if not missing.paths:
+        return ownership.MissingTracked(paths=[], checkout_attempted=missing.checkout_attempted)
+    if not tolerate_missing:
+        raise exceptions.TrackedFileMissingError(
+            missing.paths, checkout_attempted=missing.checkout_attempted
+        )
+    assert outputs is not None, "a start that tolerates a missing file passes the outputs"
+    refusal = ownership.tracked_output_refusal(missing, outputs, project_root)
     if refusal is not None:
         raise refusal
-    return still_missing
+    return missing
 
 
 class MissingTrackedFiles(NamedTuple):
     """The tracked files the pre-flight finds missing, split by whether its ``--checkout-missing``
-    restore brings them back (``find_missing_tracked_files``)."""
+    restore brings them back (``verify_tracked_files``)."""
 
     missing: ownership.MissingTracked
     """Each missing tracked path the restore does not bring back, with those whose restore
@@ -4404,72 +4493,84 @@ class MissingTrackedFiles(NamedTuple):
     order (``tracked_restore.check_tracked``): no entry the restore does not replace stands at
     the path (a socket, a FIFO or a device, or a symlink to one), the local cache holds every
     object its restore links and this user can read each one as the restore reads it, the
-    restore can write the path (the nearest existing directory above it is one this user can
-    write in and search), a tracked directory's listing is available (neither a committed
-    listing that is stale, empty or unreadable with no cached copy, nor a cached copy this user
-    cannot read), and, with no COPY among the checkout modes, the restore links no file to a
-    cache object whose owner execute bit is not the one its record holds (where it would,
-    ``find_missing_tracked_files`` raises ``CacheModeCollisionError``). Empty without
-    ``checkout_missing``."""
+    restore can write the path and its lock (the nearest existing directory above each is one
+    this user can write in and search), a tracked directory's listing is available (neither a
+    committed listing that is stale, empty or unreadable with no cached copy, nor a cached copy
+    this user cannot read), and, with no COPY among the checkout modes, the restore links no
+    file to a cache object whose owner execute bit is not the one its record holds (where it
+    would, ``verify_tracked_files`` raises ``CacheModeCollisionError``). Empty without
+    ``checkout_missing``; in the run's own result, each one its restore brought back."""
     restored: dict[str, set[tuple[str, ...]]]
     """Each path of ``restorable``, with every path its restore creates inside it, as the parts
     of that path relative to it (``tracked_restore.Check.created``): for a directory, each file
     and empty directory its listing holds and each directory on the way to them; for a file,
     none."""
+    linked: frozenset[str] = frozenset()
+    """Each path of ``restorable`` whose restore links the cache's whole tree of the directory
+    as it is, a symlink to that tree (``tracked_restore.Check.linked``)."""
+    writable: frozenset[pathlib.Path] = frozenset()
+    """Each directory the plan's restores make writable (``cache.ForeseenRestores.writable``,
+    shared by every ``tracked_restore.check_tracked`` of the plan), as the run's restores leave
+    it for the restores after them: a prediction's foreseen restores start from it. Empty in
+    the run's own result."""
+
+    @property
+    def restorable_tracked(self) -> tracked_restore.RestorableTracked:
+        """``restorable``, ``linked`` and ``writable``: the paths the restore brings back, as a
+        prediction's expansion and walk count them."""
+        return tracked_restore.RestorableTracked(self.restorable, self.linked, self.writable)
 
 
-def find_missing_tracked_files(
-    project_root: pathlib.Path,
+def _planned_restores(
+    tracked_files: Mapping[str, track.PvtData],
+    found: list[str],
     *,
-    skip: track.PvtSkip | None = None,
-    checkout_missing: bool = False,
+    project_root: pathlib.Path,
+    state_dir: pathlib.Path,
+    tolerate_failed_restore: bool,
+    links_refused: Mapping[str, str],
 ) -> MissingTrackedFiles:
-    """The dry run's view of the pre-flight in leave-out mode (``verify_tracked_files`` with
-    ``tolerate_missing``), reading only.
+    """The plan of the ``--checkout-missing`` restore of each missing tracked path of ``found``,
+    in sorted order, the order in which the run restores those it brings back (``_restored``),
+    read from the configured cache (``tracked_restore.check_tracked``), with the caches whose
+    links the run's registration refuses (``links_refused``): the paths it brings back, and those
+    it does not, with those whose restore fails, and the directories the restores make writable,
+    which each later one of them starts from (one ``cache.ForeseenRestores``, which only a path
+    that comes back adds to). It warns as the restore does for each path whose restore fails.
 
-    Finds the tracked files the pre-flight finds missing, by the one rule for whether a tracked
-    path is present (``track.present_kind``), and with ``checkout_missing`` splits off those its
-    restore brings back, and those whose restore fails, as ``tracked_restore.check_tracked``
-    predicts, warning as the restore would for each that fails. It discovers with
-    ``track.discover_pvt_files``, which never writes the memo. It restores nothing, registers in
-    no cache and writes no state database or workspace file; it predicts whether the run's
-    registration refuses links into the cache (``naming.register_refuses_links``). With
-    ``checkout_missing`` it raises where the pre-flight raises: the refusal of a control path;
-    ``CorruptListingError`` for a missing directory whose listing is corrupt but not
-    unavailable; and, with no COPY among the checkout modes, the refusal to link where the
-    restore reaches a link from a cache that refuses links, and ``CacheModeCollisionError``
-    where it would link a file to a cache object whose owner execute bit is not the one its
-    record holds (``tracked_restore.check_tracked``).
-    ``skip`` is as for ``verify_tracked_files``.
+    Raises:
+        CorruptListingError: A missing directory's listing is corrupt; with
+            ``tolerate_failed_restore``, only when it is not unavailable.
+        CacheError: Where the restore reaches a link from a cache that refuses links, with no
+            COPY among the checkout modes; without ``tolerate_failed_restore``, a path the
+            restore cannot write.
+        CacheModeCollisionError: Where the restore would link a file to a cache object whose
+            owner execute bit is not the one its record holds, with no COPY among the modes.
+        OSError: Without ``tolerate_failed_restore``, a read of the restore that fails.
     """
-    tracked_files = track.discover_pvt_files(project_root, skip=skip)
-    if checkout_missing and tracked_files:
-        _refuse_control_restores(project_root, tracked_files)
-    found = sorted(path for path in tracked_files if track.present_kind(pathlib.Path(path)) is None)
-    if not checkout_missing or not found:
-        return MissingTrackedFiles(
-            missing=ownership.MissingTracked(paths=found, checkout_attempted=checkout_missing),
-            restorable={},
-            restored={},
-        )
     cache_root = config.locate_cache_dir()
     checkout_modes = config.get_checkout_mode_order()
-    links_refused = naming.register_refuses_links(cache_root)
     missing = list[str]()
     failed = set[str]()
     restorable = dict[str, track.PvtData]()
     restored = dict[str, set[tuple[str, ...]]]()
-    for path in found:
+    linked = set[str]()
+    foreseen = cache.ForeseenRestores(links_refused, workspace.Foreseen.empty(), state_dir)
+    for path in sorted(found):
         check = tracked_restore.check_tracked(
             pathlib.Path(path),
             tracked_files[path],
             cache_root,
             checkout_modes,
-            links_refused=links_refused,
+            foreseen=foreseen,
+            project_root=project_root,
+            tolerate_failed=tolerate_failed_restore,
         )
         if check.outcome is tracked_restore.Outcome.RESTORED:
             restorable[path] = tracked_files[path]
             restored[path] = check.created
+            if check.linked:
+                linked.add(path)
             continue
         missing.append(path)
         if check.outcome is tracked_restore.Outcome.FAILED:
@@ -4480,4 +4581,6 @@ def find_missing_tracked_files(
         ),
         restorable=restorable,
         restored=restored,
+        linked=frozenset(linked),
+        writable=foreseen.workspace.bits(),
     )

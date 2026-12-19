@@ -285,14 +285,12 @@ def test_import_refuses_a_source_config_with_a_duplicate_key(
         ),
         pytest.param(
             "a: &s3://u:wJalr/K7MDENG@bucket/x 1\nb: &s3://u:wJalr/K7MDENG@bucket/x 2\n",
-            # Python's framing newlines stay real. The warning payload's newlines are escaped.
-            r"\S+: ReusedAnchorWarning: "
-            + re.escape(
+            # The warning's line feed stays real; the newlines of its payload are escaped.
+            re.escape(
                 "\\x0afound duplicate anchor 's3://***'\\x0a"
                 + 'first occurrence   in "<file>", line 1, column 4\\x0a'
                 + 'second occurrence   in "<file>", line 2, column 4\n'
             )
-            + r"  \S.*\n"
             + re.escape("Error: Remote config has no remotes\n"),
             id="anchor-given-twice-named-by-the-key-rule",
         ),

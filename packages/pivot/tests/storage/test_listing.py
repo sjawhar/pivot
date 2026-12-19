@@ -217,14 +217,16 @@ def test_a_listing_that_does_not_match_its_record_falls_back_to_the_cache_object
     tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A shared input listing a later run moved on, or a lock reverted without its listing,
-    reads the immutable cache object at the record's hash, warning once; `pivot verify` reads
-    strictly, since a fresh clone has no cache to fall back on."""
+    reads the immutable cache object at the record's hash, warning once while the listing file is
+    unchanged on disk and again once it changes; `pivot verify` reads strictly, since a fresh
+    clone has no cache to fall back on."""
     old_data = f"{_A} 1 - a.txt\n".encode()
     record = _helper_record(old_data, size=1, nfiles=1)
     cache_dir = tmp_path / "files"
     committed = tmp_path / "=inputs" / "data.listing"
     committed.parent.mkdir()
     committed.write_bytes(f"{_A} 1 - b.txt\n".encode())
+    os.utime(committed, ns=(1_000_000_000, 1_000_000_000))
 
     with pytest.raises(exceptions.CorruptListingError, match=r"data\.listing"):
         listing.read(committed, record, cache_dir)
@@ -233,12 +235,46 @@ def test_a_listing_that_does_not_match_its_record_falls_back_to_the_cache_object
     with caplog.at_level(logging.WARNING):
         first = listing.read(committed, record, cache_dir)
         second = listing.read(committed, record, cache_dir)
+        once = [r.getMessage() for r in caplog.records if "data.listing" in r.getMessage()]
+        os.utime(committed, ns=(2_000_000_000, 2_000_000_000))
+        listing.read(committed, record, cache_dir)
     with pytest.raises(exceptions.CorruptListingError, match=r"data\.listing"):
         listing.read(committed, record, cache_dir, on_stale=listing.OnStale.REFUSE)
 
     assert first == second == listing.decode(old_data)
+    assert len(once) == 1, once
     warnings = [r.getMessage() for r in caplog.records if "data.listing" in r.getMessage()]
-    assert len(warnings) == 1, warnings
+    assert len(warnings) == 2, warnings
+
+
+def test_a_committed_listing_that_cannot_be_read_again_after_a_clean_read_is_named_again(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A committed listing that cannot be read (a symbolic link to itself, whose state reads as
+    the same each time) is passed over for the cache's copy with a warning; a read that finds
+    the file readable shows that problem gone, so the loop put back is named again."""
+    data = f"{_A} 1 - a.txt\n".encode()
+    record = _helper_record(data, size=1, nfiles=1)
+    cache_dir = tmp_path / "files"
+    listing.store_object(cache_dir, record["hash"], data)
+    committed = tmp_path / "=inputs" / "data.listing"
+    committed.parent.mkdir()
+
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.listing"):
+        read = list[listing.DirListing]()
+        for looped in (True, True, False, True):
+            committed.unlink(missing_ok=True)
+            if looped:
+                committed.symlink_to(committed.name)
+            else:
+                committed.write_bytes(data)
+            read.append(listing.read(committed, record, cache_dir))
+
+    assert read == [listing.decode(data)] * 4
+    warnings = [r.getMessage() for r in caplog.records if "data.listing" in r.getMessage()]
+    assert len(warnings) == 2, warnings
+    assert len(set(warnings)) == 1, warnings
+    assert "cannot be read" in warnings[0]
 
 
 def test_store_object_refuses_bytes_that_do_not_hash_to_the_directory_hash(
@@ -309,13 +345,37 @@ def test_a_listing_read_with_no_cache_refuses_bytes_that_do_not_hash_as_they_are
     stale = data.replace(b" 1 - ", b" 2 - ")
 
     with pytest.raises(exceptions.CorruptListingError) as without_cache:
-        listing.read_found(stale, "some.listing", record, None)
+        listing.read_found(stale, "some.listing", record, None, commit="c0ffee")
     with pytest.raises(exceptions.ListingUnavailableError) as with_cache:
-        listing.read_found(stale, "some.listing", record, tmp_path / "files")
+        listing.read_found(stale, "some.listing", record, tmp_path / "files", commit="c0ffee")
 
     assert type(without_cache.value) is exceptions.CorruptListingError
     assert str(without_cache.value) == str(with_cache.value)
     assert str(without_cache.value).startswith("some.listing: its bytes hash to ")
+
+
+def test_a_stale_listing_read_at_a_revision_is_named_once_per_commit(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A listing read at a git revision that does not hash to its record, passed over for the
+    cache's copy, is named once for each commit it was read at: the revision as given
+    (``HEAD``) names the file, and the commit keys it, since a symbolic revision moves."""
+    data = f"{_A} 1 - a.txt\n".encode()
+    record = _helper_record(data, size=1, nfiles=1)
+    cache_dir = tmp_path / "files"
+    listing.store_object(cache_dir, record["hash"], data)
+    stale = data.replace(b" 1 - ", b" 2 - ")
+
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.listing"):
+        read = [
+            listing.read_found(stale, "data.listing at HEAD", record, cache_dir, commit=commit)
+            for commit in ("c0ffee", "c0ffee", "decade", "c0ffee")
+        ]
+    warnings = [r.getMessage() for r in caplog.records if "data.listing at HEAD" in r.getMessage()]
+
+    assert read == [listing.decode(data)] * 4
+    assert len(warnings) == 2, warnings
+    assert len(set(warnings)) == 1, warnings
 
 
 def test_write_replaces_a_listing_atomically_and_leaves_identical_bytes_alone(

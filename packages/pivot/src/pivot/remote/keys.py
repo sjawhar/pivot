@@ -11,10 +11,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import os
 import re
 import tempfile
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 import xxhash
 
@@ -22,7 +23,7 @@ from pivot import config, exceptions
 from pivot.storage import cache, lock
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Iterator
     from pathlib import Path
 
 _HEX_PATTERN = re.compile(r"[a-f0-9]{16}")
@@ -33,6 +34,32 @@ _RUN_KEY_PATTERN = re.compile(r"[a-f0-9]{64}")
 # and otherwise as soon as one byte past it has come (``read_row_body``). A row names a stage's
 # outputs and reads, so a larger object at a row's key is no row this pivot wrote.
 MAX_ROW_BYTES = 16 * 1024 * 1024
+
+
+class UploadSource(NamedTuple):
+    """An upload's source open for reading from its start (``open_upload``)."""
+
+    body: io.BufferedIOBase
+    size: int
+    described: str
+    """How an error names what was sent: the local file, or the bytes sent from memory."""
+
+
+@contextlib.contextmanager
+def open_upload(source: Path | bytes) -> Iterator[UploadSource]:
+    """``source``, a local file or bytes held in memory, open for reading from its start through
+    one interface, so every backend sends both the same way."""
+    if isinstance(source, bytes):
+        yield UploadSource(io.BytesIO(source), len(source), "the bytes sent")
+        return
+    with source.open("rb") as body:
+        yield UploadSource(body, os.fstat(body.fileno()).st_size, "the local file")
+
+
+def transfer_name(hash_: str, local: Path | bytes) -> str:
+    """A transfer's name in its progress: its local file's name, or ``hash_`` for bytes sent from
+    memory."""
+    return hash_ if isinstance(local, bytes) else local.name
 
 
 def validate_hash(cache_hash: str) -> None:
@@ -68,7 +95,7 @@ def key_to_hash(prefix: str, key: str) -> str | None:
 
 def validate_run_key(run_key: str) -> None:
     """Refuse ``run_key`` with ValueError unless it is 64 lowercase hex characters, the whole
-    SHA-256 a run key is (``run_history.compute_run_key``)."""
+    SHA-256 a run key is (``run_history.stage_run_key``)."""
     if not _RUN_KEY_PATTERN.fullmatch(run_key):
         raise ValueError(f"Invalid run key {run_key!r}: expected 64 lowercase hex characters")
 
@@ -127,6 +154,56 @@ async def stream_to_fd(read_chunk: Callable[[], Awaitable[bytes]], fd: int) -> s
     while chunk := await read_chunk():
         hasher.update(chunk)
         await _write_all_async(fd, chunk)
+    return hasher.hexdigest()
+
+
+class Reading[T](Protocol):
+    """What a read into memory (``RemoteStorage.read_batch``) makes of one object's bytes, given
+    to it chunk by chunk as they come: it holds what it needs of them, and no more."""
+
+    def start(self) -> None:
+        """A read of the object starts, or starts again from its first byte: forget every chunk
+        given before."""
+        ...
+
+    def received(self, chunk: bytes) -> None:
+        """The object's next chunk; raise to end the read as the object's failure."""
+        ...
+
+    def result(self) -> T:
+        """What the object's bytes give, once all of them came and they hash to its key."""
+        ...
+
+
+class BytesReading:
+    """The read into memory (``Reading``) of one object's whole bytes, as the run's download of
+    it keeps them; ``result`` hands them over and holds them no more."""
+
+    def __init__(self) -> None:
+        self._data: bytearray = bytearray()
+
+    def start(self) -> None:
+        self._data = bytearray()
+
+    def received(self, chunk: bytes) -> None:
+        self._data += chunk
+
+    def result(self) -> bytes:
+        data = bytes(self._data)
+        self._data = bytearray()
+        return data
+
+
+async def stream_to_reading[T](
+    read_chunk: Callable[[], Awaitable[bytes]], reading: Reading[T]
+) -> str:
+    """Give ``reading`` every chunk ``read_chunk`` returns until it returns b"", from its start
+    (``Reading.start``); return the xxh64 integrity digest of them."""
+    hasher = xxhash.xxh64()
+    reading.start()
+    while chunk := await read_chunk():
+        hasher.update(chunk)
+        reading.received(chunk)
     return hasher.hexdigest()
 
 

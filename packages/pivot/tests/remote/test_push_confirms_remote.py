@@ -914,7 +914,14 @@ def test_the_plain_push_and_the_row_push_ask_one_absent_function(
         by_push = [call.args[1] for call in absent.call_args_list]
         row = asyncio.run(
             run_cache.push_row(
-                remote, root / ".pivot" / "cache" / "files", "s", "0" * 64, None, [hash_], jobs=4
+                remote,
+                root / ".pivot" / "cache" / "files",
+                "s",
+                "0" * 64,
+                None,
+                [hash_],
+                jobs=4,
+                unstored=dict[str, bytes](),
             )
         )
 

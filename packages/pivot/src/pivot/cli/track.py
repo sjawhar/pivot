@@ -311,7 +311,9 @@ def track(ctx: click.Context, paths: tuple[str, ...], force: bool) -> None:
     # Discover existing .pvt files: a stage's own .pvt member of its output tracks nothing
     existing_tracked = track_mod.discover_pvt_files(
         project_root,
-        skip=member_skip.own_member_skip(project_root, declared.stages, state_dir, cache_dir),
+        skip=member_skip.own_member_skip(
+            project_root, declared.stages, state_dir, cache_dir, refuse_unreadable_lock=True
+        ),
     )
 
     read = list[tuple[pathlib.Path, os.stat_result, str]]()

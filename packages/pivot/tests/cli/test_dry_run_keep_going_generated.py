@@ -19,6 +19,7 @@ instead, and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` seeds A to B-1, for a long run.
 
 from __future__ import annotations
 
+import functools
 import os
 import pathlib
 import shutil
@@ -38,8 +39,6 @@ if TYPE_CHECKING:
 
     from tests.cli.keep_going_cases import Case, Change, ChangeKind, Input, Project
 
-
-_SEEDS_VARIABLE = "PIVOT_DIFFERENTIAL_SEEDS"
 
 # Chosen so that, between them, they generate every kind of change, both run options, every
 # kind of target and each way the restore of a deleted tracked path that --checkout-missing
@@ -75,6 +74,9 @@ _FIXED_SEEDS = (
     # an instance of the stage mapped over it: every mode hashed the producer's inputs to expand
     # the mapped stage, and the hash opened the FIFO and waited on it for ever
     559,
+    # A blocked row: a mapped stage that waits, whose outcome and waits_on are compared with
+    # what the run did
+    291,
 )
 
 _REMOTE = "s3://bucket/differential"
@@ -82,11 +84,8 @@ _REMOTE = "s3://bucket/differential"
 
 def _seeds() -> list[int]:
     """The fixed seeds, or the seeds ``PIVOT_DIFFERENTIAL_SEEDS`` names (``N`` or ``A:B``)."""
-    value = os.environ.get(_SEEDS_VARIABLE)
-    if value is None:
-        return list(_FIXED_SEEDS)
-    start, colon, stop = value.partition(":")
-    return list(range(int(start), int(stop))) if colon else list(range(int(value)))
+    named = helpers.seeded_range()
+    return list(_FIXED_SEEDS) if named is None else list(range(*named))
 
 
 # =============================================================================
@@ -465,33 +464,6 @@ def _prepare(case: Case, base: pathlib.Path, root: pathlib.Path) -> None:
         path.chmod(mode)
 
 
-def _limited(case: Case) -> set[str]:
-    """The stages whose explanation the dry run takes from the files on disk where the run's
-    restore changes them (spec R5's limit, written in docs/cli/index.md): with
-    --checkout-missing, each stage that reads a directory holding a deleted tracked file, and
-    every stage downstream of one. The dry run lists them, as the run does, but its ``would_run``
-    and reason for them need not be the run's."""
-    if "--checkout-missing" not in case.options:
-        return set[str]()
-    deleted = {change.subject for change in case.changes if change.kind == "delete_tracked"}
-    holding = {
-        item.path
-        for item in case.project.inputs
-        if item.tracked == "member" and keep_going_cases.tracked_path(item) in deleted
-    }
-    limited = {item.name for item in case.project.stages if holding.intersection(item.reads)}
-    grew = True
-    while grew:
-        grew = False
-        for item in case.project.stages:
-            if item.name not in limited and (
-                limited.intersection(item.reads) or item.over in limited
-            ):
-                limited.add(item.name)
-                grew = True
-    return limited
-
-
 # =============================================================================
 # The tests
 # =============================================================================
@@ -527,12 +499,20 @@ def _report(
     user = "root" if uid == 0 else "a user who is not root"
     return (
         f"seed {case.seed}: {len(found)} disagreements; run it again with "
-        + f"{_SEEDS_VARIABLE}={case.seed}:{case.seed + 1} as {user} (this run's uid is {uid}): "
+        + f"{helpers.SEEDS_VARIABLE}={case.seed}:{case.seed + 1} as {user} (this run's uid is "
+        + f"{uid}): "
         + "for root a seed draws the same case but locks no path, so the case printed below, "
         + "its details, holds for this kind of user alone\n"
         + "".join(f"  - {problem}\n" for problem in found)
         + f"{case}\n{pipelines}{outputs}"
     )
+
+
+def _producers(project: Project) -> dict[str, frozenset[str]]:
+    """Each stage and mapped stage of ``project``, by name, with the stages and mapped stages
+    whose outputs it reads: the stages among its reads, and the one it is mapped over."""
+    names = frozenset(item.name for item in project.stages)
+    return {item.name: frozenset({*item.reads, item.over}) & names for item in project.stages}
 
 
 @pytest.mark.parametrize("seed", _seeds())
@@ -541,9 +521,11 @@ def test_dry_run_keep_going_agrees_with_the_run_on_generated_projects(
     tmp_path: pathlib.Path,
     initialized_project: tuple[pathlib.Path, pathlib.Path],
 ) -> None:
-    """R5 on a generated project: the leave-out dry run of a changed tree lists the stages the
-    run on a copy of the same tree runs, skips, fails or blocks, as
-    ``keep_going_agreement.disagreements`` reads them."""
+    """R5 on a generated project: the leave-out dry run of a changed tree gives each stage the
+    outcome and run key the run on a copy of the same tree gives it, and lists the stages that
+    run runs, skips, fails or blocks, as ``keep_going_agreement.disagreements`` reads them; and
+    each stage whose row waits after stages upstream gets from the run what its replay from the
+    same tree gives it (``keep_going_agreement.replay_disagreements``)."""
     case = keep_going_cases.generate(seed, locked_out=os.geteuid() != 0)
     initialized, home = initialized_project
     base = tmp_path / "base"
@@ -558,7 +540,20 @@ def test_dry_run_keep_going_agrees_with_the_run_on_generated_projects(
     )
     ran, _ = helpers.run_keep_going(roots[1], home, *case.options, *case.targets)
 
-    found = keep_going_agreement.disagreements(dry, ran, roots=roots, limited=_limited(case))
+    mapped = {item.name for item in case.project.stages if item.kind in ("mapped", "chained")}
+    found = [
+        *keep_going_agreement.disagreements(
+            dry, ran, roots=roots, mapped=mapped, producers=_producers(case.project)
+        ),
+        *keep_going_agreement.replay_disagreements(
+            dry,
+            ran,
+            prepare=functools.partial(_prepare, case, base),
+            home=home,
+            options=case.options,
+            scratch=tmp_path,
+        ),
+    ]
     assert not found, _report(case, roots[0], found, dry, ran)
 
 

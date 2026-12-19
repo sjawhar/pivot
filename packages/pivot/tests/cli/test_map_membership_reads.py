@@ -1,6 +1,6 @@
 """What a committed skip pays to keep a stage's membership (`instance_of`) current.
 
-As a committed run skips a stage, `worker.record_membership` writes the membership the pipeline
+As a committed run skips a stage, `settle.record_membership` writes the membership the pipeline
 gives the stage into its lock and its `nocommit:` records. A stage whose name holds no `@` is no
 instance of a mapped stage and no stage of an instance's name, so neither its lock nor any
 record of it can hold the field: nothing is read for it. A stage whose name holds one reads its
@@ -23,7 +23,7 @@ import yaml
 
 from conftest import isolated_pivot_dir
 from pivot import cli
-from pivot.executor import worker
+from pivot.executor import settle
 from pivot.storage import state
 
 if TYPE_CHECKING:
@@ -191,7 +191,7 @@ def _skipped_run_hops(
     runner: click.testing.CliRunner, monkeypatch: pytest.MonkeyPatch, stages: int
 ) -> tuple[int, int]:
     """The thread hops a warm `pivot repro` makes (`anyio.to_thread.run_sync`), and how many of
-    them carry `worker.record_membership` alone."""
+    them carry `settle.record_membership` alone."""
     calls = list[object]()
     real = anyio.to_thread.run_sync
 
@@ -204,7 +204,7 @@ def _skipped_run_hops(
     monkeypatch.undo()
     assert warm.exit_code == 0, warm.output
     assert f"0 ran, {stages} cached" in warm.output, warm.output
-    return len(calls), sum(1 for func in calls if func is worker.record_membership)
+    return len(calls), sum(1 for func in calls if func is settle.record_membership)
 
 
 def _plain(count: int) -> str:
@@ -229,7 +229,7 @@ def test_a_skip_takes_no_thread_hop_for_membership(
     thread hops the skips themselves need (`anyio.to_thread.run_sync` calls, counted whatever
     they carry): the membership write runs inside the thread call that decided the skip, so it
     adds no hop to any skipped stage, directly or through a wrapper. None of the hops carries
-    `worker.record_membership`."""
+    `settle.record_membership`."""
     hops = dict[str, tuple[int, int]]()
     for name, source, raw, stages in (
         ("plain-2", _plain(2), {"seed.txt": "seed"}, 2),
@@ -248,6 +248,8 @@ def test_a_skip_takes_no_thread_hop_for_membership(
     assert {name: membership for name, (_, membership) in hops.items()} == dict.fromkeys(hops, 0)
 
 
-_WARM_RUN_HOPS = {"plain-2": 17, "plain-8": 65, "mapped-2": 24, "mapped-8": 60}
-"""Thread hops of these warm runs: one more per skipped stage is what a membership write handed
-to a thread of its own costs (19, 73, 27 and 69)."""
+_WARM_RUN_HOPS = {"plain-2": 4, "plain-8": 16, "mapped-2": 8, "mapped-8": 20}
+"""Thread hops of these warm runs, where the coordinator settles each stage in one thread call
+(``executor.settle``) and expands a mapped stage in one (``expansion.plan_reached``), and the run
+removes old instances in one only where its plan holds any: one more per skipped stage is what a
+membership write handed to a thread of its own costs (6, 24, 11 and 29)."""

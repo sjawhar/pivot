@@ -132,16 +132,13 @@ probe()
 
 
 @pytest.fixture
-def bucket(moto_services: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> shared._Bucket:
-    """A fresh bucket on the in-process moto server, as the remote ``s3://<bucket>/cache``; this
-    process's environment reaches it, as a backend opened here (``_push_the_chain``) needs."""
-    made = shared._s3_bucket(moto_services["s3"])
-    for name, value in made.remote.env.items():
-        monkeypatch.setenv(name, value)
-    return made
+def bucket(moto_services: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> helpers.S3Bucket:
+    """A fresh bucket on the in-process moto server (``helpers.reached_s3_bucket``), as the
+    remote ``s3://<bucket>/cache``, which a backend opened here (``_push_the_chain``) needs."""
+    return helpers.reached_s3_bucket(moto_services["s3"], monkeypatch)
 
 
-def _env(tmp_path: pathlib.Path, bucket: shared._Bucket) -> dict[str, str]:
+def _env(tmp_path: pathlib.Path, bucket: helpers.S3Bucket) -> dict[str, str]:
     """The environment a command here runs in: ``bucket``'s, and a home of its own, so no global
     config applies."""
     home = tmp_path / "home"
@@ -169,7 +166,7 @@ def _chain_project(
     runner: click.testing.CliRunner,
     root: pathlib.Path,
     log: pathlib.Path,
-    bucket: shared._Bucket,
+    bucket: helpers.S3Bucket,
     settings: Sequence[tuple[str, str]],
 ) -> None:
     """Make ``root`` the chain project whose one remote is ``bucket``
@@ -184,22 +181,23 @@ _SETUP_RUN = ("repro", "--no-remote-run-cache", "--no-push")
 
 
 def _push_the_chain(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path, bucket: shared._Bucket
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, bucket: helpers.S3Bucket
 ) -> None:
     """Another clone of the chain project runs it (``_SETUP_RUN``), and the remote is given what a
     push of that run sends, through the backend (``restores._push_chain_stage``): each stage's
-    objects, then its row. Every clone here logs to one stage log, so each clone's pipeline, and
-    each stage's run key, is the same."""
+    objects, then its row at the run key the run reported for it. Every clone here logs to one
+    stage log, so each clone's pipeline, and each stage's run key, is the same."""
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
         _chain_project(runner, root, tmp_path / "stage-runs.log", bucket, ())
-        _ok(runner.invoke(cli.cli, list(_SETUP_RUN), env=_env(tmp_path, bucket)))
+        ran = _ok(runner.invoke(cli.cli, [*_SETUP_RUN, "--jsonl"], env=_env(tmp_path, bucket)))
+    run_keys = helpers.run_keys(ran.stdout)
     remote = storage.S3Remote(bucket.remote.url)
     clone = restores._Clone(root, root / ".pivot" / "cache")
     for stage in shared._CHAIN:
-        restores._push_chain_stage(remote, clone, stage)
+        restores._push_chain_stage(remote, clone, stage, run_keys[stage])
 
 
-def _rows_on_remote(bucket: shared._Bucket) -> list[str]:
+def _rows_on_remote(bucket: helpers.S3Bucket) -> list[str]:
     """The stage of each run-cache row the remote holds (under ``<prefix>ac/``), sorted."""
     head = f"{shared._PREFIX}ac/"
     return sorted(
@@ -213,7 +211,7 @@ type _RowsUsed = Callable[
     [
         click.testing.CliRunner,
         pathlib.Path,
-        shared._Bucket,
+        helpers.S3Bucket,
         Sequence[str],
         Sequence[tuple[str, str]],
     ],
@@ -224,7 +222,7 @@ type _RowsUsed = Callable[
 def _restored_by_repro(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
-    bucket: shared._Bucket,
+    bucket: helpers.S3Bucket,
     options: Sequence[str],
     settings: Sequence[tuple[str, str]],
 ) -> list[str]:
@@ -247,7 +245,7 @@ def _restored_by_repro(
 def _sourced_by_status(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
-    bucket: shared._Bucket,
+    bucket: helpers.S3Bucket,
     options: Sequence[str],
     settings: Sequence[tuple[str, str]],
 ) -> list[str]:
@@ -268,7 +266,7 @@ def _sourced_by_status(
 def _sent_by_push(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
-    bucket: shared._Bucket,
+    bucket: helpers.S3Bucket,
     options: Sequence[str],
     settings: Sequence[tuple[str, str]],
 ) -> list[str]:
@@ -286,7 +284,7 @@ def _sent_by_push(
 def _filed_by_pull(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
-    bucket: shared._Bucket,
+    bucket: helpers.S3Bucket,
     options: Sequence[str],
     settings: Sequence[tuple[str, str]],
 ) -> list[str]:
@@ -304,7 +302,7 @@ def _filed_by_pull(
 def _sent_by_repro(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
-    bucket: shared._Bucket,
+    bucket: helpers.S3Bucket,
     options: Sequence[str],
     settings: Sequence[tuple[str, str]],
 ) -> list[str]:
@@ -351,7 +349,7 @@ def _search_path(tmp_path: pathlib.Path, shadowed: tuple[str, ...]) -> str:
 def test_options_off_by_default(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
-    bucket: shared._Bucket,
+    bucket: helpers.S3Bucket,
     rows_used: _RowsUsed,
 ) -> None:
     """F1: `pivot <command>` given neither --remote-run-cache nor --no-remote-run-cache, with no
@@ -365,7 +363,7 @@ def test_options_off_by_default(
 def test_config_key_turns_the_option_on(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
-    bucket: shared._Bucket,
+    bucket: helpers.S3Bucket,
     rows_used: _RowsUsed,
 ) -> None:
     """F2: `pivot <command>` with no flag and `remote.run_cache: true` reads or sends each
@@ -381,7 +379,7 @@ def test_config_key_turns_the_option_on(
 def test_no_flag_wins_over_the_key(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
-    bucket: shared._Bucket,
+    bucket: helpers.S3Bucket,
     rows_used: _RowsUsed,
 ) -> None:
     """F3: `pivot <command> --no-remote-run-cache` with `remote.run_cache: true` reads no row
@@ -397,7 +395,7 @@ def test_no_flag_wins_over_the_key(
 def test_flag_wins_over_the_key(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
-    bucket: shared._Bucket,
+    bucket: helpers.S3Bucket,
     rows_used: _RowsUsed,
 ) -> None:
     """F4: `pivot <command> --remote-run-cache` with `remote.run_cache: false` reads or sends
@@ -428,7 +426,7 @@ def test_flag_wins_over_the_key(
 def test_push_on_repro_key(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
-    bucket: shared._Bucket,
+    bucket: helpers.S3Bucket,
     options: tuple[str, ...],
     settings: tuple[tuple[str, str], ...],
     pushed: list[str],
@@ -447,7 +445,7 @@ def test_push_on_repro_key(
 def test_status_remote_counts_and_remote_run_cache_combine(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
-    bucket: shared._Bucket,
+    bucket: helpers.S3Bucket,
 ) -> None:
     """F7: after a run of the chain, `pivot status -r --json` gives the remote's sync counts (its
     three outputs to push, nothing to pull) and no ``source``; with --remote-run-cache as well
@@ -710,7 +708,7 @@ def test_repro_refuses_remote_options_in_watch_serve_and_tui(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
     mocker: MockerFixture,
-    bucket: shared._Bucket,
+    bucket: helpers.S3Bucket,
     mode: tuple[str, ...],
     shown: tuple[str, ...],
     options: tuple[str, ...],

@@ -149,7 +149,6 @@ def write_run_cache_row(
     with state.StateDB(space["state_dir"]) as db:
         db.apply_deferred_writes(
             STAGE,
-            [],
             types.DeferredWrites(
                 run_cache_input_hash="0123456789abcdef",
                 run_cache_entry=run_history.RunCacheEntry(

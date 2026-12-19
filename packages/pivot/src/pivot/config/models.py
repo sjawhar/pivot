@@ -6,7 +6,7 @@ from typing import Annotated, Any, Self, cast
 import pydantic
 import pydantic_core
 
-from pivot import config_files, display, exceptions, gc_guard, installed_distributions
+from pivot import config_files, depth_bound, display, exceptions, gc_guard, installed_distributions
 
 _REMOTES_PREFIX = "remotes."
 
@@ -60,6 +60,7 @@ def _checkout_mode_item(
         with gc_guard.pause_gc():
             return cast("CheckoutMode", handler(value))
     except RecursionError:
+        depth_bound.reached()
         raise ValueError("checkout mode value is too deeply nested") from None
 
 

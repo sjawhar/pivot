@@ -38,11 +38,10 @@ def test_overlapping_both_forms_at_once_and_form_by_form_name_different_stored_p
 ) -> None:
     """With ``link`` linking to ``target/sub``, ``link`` holds ``link/a`` by its normalized form
     and lies inside ``target`` by its resolved form, whose resolved form also holds ``link/a``'s
-    resolved form. Asked of both forms at once (a trie keyed by both forms, as
-    ``engine.graph.tracked_overlap`` asks), "is or lies inside" comes first and names
-    ``target``; asked form by form, each against the stored paths' same form (as
-    ``ownership.tracked_output_refusal`` asks), the normalized form comes first and names
-    ``link/a``."""
+    resolved form. Asked of both forms at once (a trie keyed by both forms), "is or lies inside"
+    comes first and names ``target``; asked form by form, each against the stored paths' same
+    form (as ``ownership.tracked_output_refusal`` asks), the normalized form comes first and
+    names ``link/a``."""
     root = _helper_root(tmp_path)
     (root / "target" / "sub").mkdir(parents=True)
     (root / "link").symlink_to("target/sub")

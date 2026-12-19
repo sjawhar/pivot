@@ -362,14 +362,14 @@ def _helper_index(root: pathlib.Path, url: str, content_hash: str) -> None:
 def test_objects_in_the_cache_are_available(files_dir: pathlib.Path) -> None:
     content_hash = _helper_put(files_dir, b"one\n")
 
-    assert reads.unavailable([content_hash], files_dir) is None
+    assert reads.unavailable([content_hash], cache.Published(files_dir)) is None
 
 
 def test_objects_missing_with_no_remote_are_unavailable(files_dir: pathlib.Path) -> None:
     present = _helper_put(files_dir, b"one\n")
     first, second = sorted([_helper_hash(b"absent 1\n"), _helper_hash(b"absent 2\n")])
 
-    unavailable = reads.unavailable([second, present, first], files_dir)
+    unavailable = reads.unavailable([second, present, first], cache.Published(files_dir))
 
     assert unavailable == UnavailableReads(
         reason=f"Read objects missing from the cache: {first}, {second} (no remote is configured)",
@@ -386,7 +386,7 @@ def test_objects_the_remote_index_records_are_available_without_asking_the_remot
     content_hash = _helper_hash(b"snapshot\n")
     _helper_index(set_project_root, url, content_hash)
 
-    assert reads.unavailable([content_hash], files_dir) is None
+    assert reads.unavailable([content_hash], cache.Published(files_dir)) is None
 
 
 def test_objects_the_remote_index_does_not_record_are_unavailable_unasked(
@@ -401,7 +401,7 @@ def test_objects_the_remote_index_does_not_record_are_unavailable_unasked(
     content_hash = _helper_hash(b"snapshot\n")
     s3.put_object(Bucket=bucket, Key=keys.hash_to_key("cache/", content_hash), Body=b"snapshot\n")
 
-    unavailable = reads.unavailable([content_hash], files_dir)
+    unavailable = reads.unavailable([content_hash], cache.Published(files_dir))
 
     assert unavailable == UnavailableReads(
         reason=f"Read objects missing from the cache: {content_hash} (pivot has not seen them on "
@@ -417,7 +417,40 @@ def test_an_index_entry_for_another_url_of_the_remote_does_not_count(
     content_hash = _helper_hash(b"snapshot\n")
     _helper_index(set_project_root, "s3://elsewhere/cache/", content_hash)
 
-    assert reads.unavailable([content_hash], files_dir) is not None
+    assert reads.unavailable([content_hash], cache.Published(files_dir)) is not None
+
+
+def test_a_prediction_counts_what_the_runs_downloads_publish_and_record(
+    files_dir: pathlib.Path, set_project_root: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A prediction checks the objects a lock records its run read against the cache as the
+    run's downloads leave it (``cache.Published``). An object a remote row it read names, where
+    nothing stands at its path, is in the cache by then; one where an entry stands is not (the
+    download keeps the entry), and counts as on the default remote only where a restore from a
+    row of that remote recorded it in the index, as the run records it, while the index keeps no
+    other URL for that remote."""
+    url = _helper_unreachable_remote(set_project_root, monkeypatch)
+    published_object = _helper_hash(b"published\n")
+    blocked = _helper_hash(b"blocked\n")
+    cache.get_cache_path(files_dir, blocked).mkdir(parents=True)
+    published = cache.Published(files_dir)
+    published.add_row([published_object, blocked], {})
+
+    unpublished = reads.unavailable([published_object], cache.Published(files_dir))
+    unrecorded = reads.unavailable([published_object, blocked], published)
+    published.add_index(RemoteHashes(name="origin", url=url, hashes=[blocked]))
+    recorded = reads.unavailable([published_object, blocked], published)
+    _helper_index(set_project_root, "s3://elsewhere/cache/", _helper_hash(b"other\n"))
+    elsewhere = reads.unavailable([blocked], published)
+
+    assert unpublished is not None
+    assert unrecorded == UnavailableReads(
+        reason=f"Read objects missing from the cache: {blocked} (pivot has not seen them on "
+        + "remote 'origin'; `pivot pull` fetches them)",
+        pullable=True,
+    )
+    assert recorded is None
+    assert elsewhere is not None
 
 
 def _plan_pinned(pin: str) -> dict[str, list[str]]:

@@ -21,7 +21,7 @@ import subprocess
 import sys
 import time
 from typing import TYPE_CHECKING, Annotated, NamedTuple, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import anyio
 import hypothesis
@@ -37,12 +37,12 @@ from pivot import (
     config,
     display,
     exceptions,
-    explain,
     hooks,
     import_artifact,
     loaders,
     project,
     run_history,
+    skip,
 )
 from pivot import status as status_mod
 from pivot.cli import _run_common, console
@@ -837,11 +837,7 @@ def _one_line(text: str) -> str:
 
 def _explanation_error(message: str) -> str:
     """The reason status gives a stage whose explanation raised ``RuntimeError(message)``."""
-    return (
-        f"Error: Unexpected RuntimeError: {message}"
-        if message
-        else "Error: Unexpected RuntimeError"
-    )
+    return f"Unexpected RuntimeError: {message}" if message else "Unexpected RuntimeError"
 
 
 def _traceback_tail(message: str) -> str:
@@ -1091,6 +1087,9 @@ def _helper_explanation(stage: str, reason: str) -> StageExplanation:
         param_changes=[],
         dep_changes=[],
         upstream_stale=[],
+        outcome="run",
+        run_key=None,
+        waits_on=[],
     )
 
 
@@ -1334,22 +1333,27 @@ def _want_rpc_unknown_stage(shown: str, text: str) -> _Wanted:
 
 
 def _drive_rpc_explain(text: str, env: _Env) -> _Shown:
-    """An ``explain`` request for the mapped stage, which the latest run failed with ``text``."""
-    engine = _helper_rpc_engine(env.tmp_path)
-    engine.expansion_failure = MagicMock(return_value=text)
+    """An ``explain`` request for p/_helper_plan, whose explanation's reason, as the RPC's walk
+    decides it (``status.walk_decisions``), is ``text``."""
     request: dict[str, object] = {
         "jsonrpc": "2.0",
         "method": "explain",
-        "params": {"stage": "p/_helper_cut"},
+        "params": {"stage": "p/_helper_plan"},
         "id": 1,
     }
-    return _drive_rpc(agent_rpc.AgentRpcHandler(engine=engine), request, env)
+    walked = status_mod.no_walk()._replace(
+        explanations={"p/_helper_plan": _helper_explanation("p/_helper_plan", text)}
+    )
+    with patch.object(
+        status_mod, "walk_decisions", autospec=True, return_value=(MagicMock(), walked)
+    ):
+        return _drive_rpc(
+            agent_rpc.AgentRpcHandler(engine=_helper_rpc_engine(env.tmp_path)), request, env
+        )
 
 
 def _want_rpc_explain(shown: str, text: str) -> _Wanted:
-    reason = f"Not yet expanded: 'p/_helper_cut' failed in the latest run: {shown}"
-    explanation = dict(_helper_explanation("p/_helper_cut", reason))
-    reply = {"jsonrpc": "2.0", "result": explanation, "id": 1}
+    reply = {"jsonrpc": "2.0", "result": _helper_explanation("p/_helper_plan", shown), "id": 1}
     return _Wanted(printed=[reply], inputs=[], lines=[])
 
 
@@ -1416,9 +1420,7 @@ def _want_show_text(shown: str, text: str) -> _Wanted:
 
 def _fail_explanations(mocker: MockerFixture, text: str) -> None:
     """Make explaining any stage raise ``RuntimeError(text)``."""
-    mocker.patch.object(
-        explain, "get_stage_explanation", autospec=True, side_effect=RuntimeError(text)
-    )
+    mocker.patch.object(skip, "decide", autospec=True, side_effect=RuntimeError(text))
 
 
 def _drive_explained(argv: list[str], exit_code: int, text: str, env: _Env) -> click.testing.Result:
@@ -1478,7 +1480,7 @@ def _want_explain_text(shown: str, text: str) -> _Wanted:
 
 
 def _want_dry_run_text(shown: str, text: str) -> _Wanted:
-    line = f"  demo/leak: would run ({_one_line(_explanation_error(shown))})\n"
+    line = f"  demo/leak: would fail ({_one_line(_explanation_error(shown))})\n"
     return _Wanted(printed=[], inputs=[], lines=[line])
 
 
@@ -1779,8 +1781,7 @@ def test_rpc_error_reply_hides_url_credentials(
 def test_rpc_explain_reason_hides_url_credentials(
     request: pytest.FixtureRequest, row: _Row, writer: _Writer[str]
 ) -> None:
-    """An RPC explanation of a mapped stage the latest run failed reads with each URL user-info
-    in the failure hidden."""
+    """An RPC explanation reads with each URL user-info in its reason hidden."""
     shown = writer.drive(row.text, _Env(request))
 
     _assert_hidden(shown, writer.wanted(row.expected, row.text), row.secrets)

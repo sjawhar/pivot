@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import collections.abc  # noqa: TC003 - pydantic resolves the field annotations at runtime
+import functools
 import hashlib
 import hmac
 import json
@@ -20,16 +21,20 @@ from tests import deep_input_support, helpers
 from tests import recursion_gc_support as recursion_support
 
 from pivot import (
+    decision_inputs,
     exceptions,
-    explain,
     fingerprint,
     parameters,
     project,
+    skip,
     stage_def,
     types,
     yaml_config,
 )
 from pivot.compose import Pipeline, stage
+from pivot.executor import settle
+from pivot.storage import cache, lock
+from pivot.storage import store as store_mod
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -601,6 +606,221 @@ def test_load_params_yaml_accepts_an_aliased_field_by_either_name(tmp_path: Path
     assert parameters.get_effective_params(
         pipeline.get_stage("a/_aliased_stage")["params"], "a/_aliased_stage", overrides
     ) == {"learning_rate": 0.2, "epochs": 3, "optimizer": {"momentum": 0.1}}
+
+
+# -----------------------------------------------------------------------------
+# load_params_yaml(validate_values=False): only a stage's rejected values are left to it
+# -----------------------------------------------------------------------------
+
+
+def _aliased_pipeline(tmp_path: Path) -> Pipeline:
+    with Pipeline("a", root=tmp_path) as pipeline:
+        _aliased_stage(params=_AliasedParams(lr=0.5))
+    return pipeline
+
+
+def test_load_params_yaml_can_leave_a_rejected_value_to_the_stage_that_reads_it(
+    tmp_path: Path,
+) -> None:
+    """With ``validate_values=False`` a value a stage's params class rejects is returned as
+    written, for that stage's decision to refuse: validating the stage's merged values still
+    fails there, on that value. Each stage is checked as it reads its keys, so the variant whose
+    own key replaces the bad base value stays valid. The default load refuses the same file."""
+    params_file = tmp_path / "params.yaml"
+    params_file.write_text("p/_load_stage:\n  lr: fast\np/_load_stage@v:\n  lr: 0.25\n")
+    pipeline = _pipeline(tmp_path)
+
+    overrides = parameters.load_params_yaml(pipeline, params_file, validate_values=False)
+
+    assert overrides == {"p/_load_stage": {"lr": "fast"}, "p/_load_stage@v": {"lr": 0.25}}
+    with pytest.raises(ValidationError) as rejected:
+        parameters.get_effective_params(
+            pipeline.get_stage("p/_load_stage")["params"], "p/_load_stage", overrides
+        )
+    assert [(error["loc"], error["input"]) for error in rejected.value.errors()] == [
+        (("lr",), "fast")
+    ]
+    assert parameters.get_effective_params(
+        pipeline.get_stage("p/_load_stage@v")["params"], "p/_load_stage@v", overrides
+    ) == {"lr": 0.25}
+    with pytest.raises(exceptions.PipelineConfigError) as refused:
+        parameters.load_params_yaml(pipeline, params_file)
+    assert str(refused.value) == (
+        "params.yaml key 'p/_load_stage': field 'lr' value 'fast' is invalid for _LoadParams: "
+        + "Input should be a valid number, unable to parse string as a number"
+    )
+
+
+@pytest.mark.parametrize("force", [False, True], ids=["unforced", "forced"])
+def test_load_params_yaml_leaves_a_variants_rejected_value_to_its_decision(
+    tmp_path: Path, force: bool
+) -> None:
+    """An ordinary variant is one of the pipeline's own stages: with ``validate_values=False``
+    the value its params class rejects reaches its decision, which names it cannot_run with no
+    run key, forced or not. The stage it is a variant of, which the variant's key does not
+    reach, keeps its own values."""
+    params_file = tmp_path / "params.yaml"
+    params_file.write_text("p/_load_stage@v:\n  lr: fast\n")
+    pipeline = _pipeline(tmp_path)
+    with pytest.raises(ValidationError) as invalid:
+        _LoadParams.model_validate({"lr": "fast"})
+
+    overrides = parameters.load_params_yaml(pipeline, params_file, validate_values=False)
+    decision = skip.decide(
+        skip.DecisionStage.of(
+            pipeline.get_stage("p/_load_stage@v"), fingerprint={}, overrides=overrides
+        ),
+        None,
+        decision_inputs.Observer(
+            helpers.workspace_store(tmp_path, {}),
+            None,
+            state_dir=tmp_path / ".pivot",
+            project_root=tmp_path,
+            published=cache.Published(tmp_path / ".pivot" / "cache" / "files"),
+        ),
+        force=force,
+    )
+
+    assert overrides == {"p/_load_stage@v": {"lr": "fast"}}
+    assert (decision.outcome, decision.reason, decision.run_key) == (
+        "cannot_run",
+        "Invalid params.yaml:\n" + parameters.describe_validation_error(_LoadParams, invalid.value),
+        None,
+    )
+    assert parameters.get_effective_params(
+        pipeline.get_stage("p/_load_stage")["params"], "p/_load_stage", overrides
+    ) == {"lr": 0.01}
+
+
+@pytest.mark.parametrize(
+    ("make_pipeline", "text", "lines"),
+    [
+        pytest.param(
+            _pipeline,
+            "p/_load_stgae:\n  lr: 2\np/_load_stage:\n  lr: fast\n",
+            [
+                "params.yaml key 'p/_load_stgae' names no stage in pipeline 'p'; "
+                + "did you mean 'p/_load_stage' or 'p/_load_stage@v'?"
+            ],
+            id="stage-name",
+        ),
+        pytest.param(
+            _pipeline,
+            "p/_load_stage: 3\np/_load_stage@v:\n  lr: fast\n",
+            ["params.yaml key 'p/_load_stage' must map parameter names to values, got int"],
+            id="stage-value-not-a-mapping",
+        ),
+        pytest.param(
+            _pipeline,
+            "p/_load_stage:\n  lrr: 0.5\np/_load_stage@v:\n  zzz: 1\n  lr: x\n",
+            [
+                "params.yaml key 'p/_load_stage': field 'lrr' is not a field of _LoadParams; "
+                + "did you mean 'lr'?",
+                "params.yaml key 'p/_load_stage@v': field 'zzz' is not a field of _LoadParams; "
+                + "its fields are 'lr'",
+            ],
+            id="field-name",
+        ),
+        pytest.param(
+            _plain_nested_pipeline,
+            "n/_plain_nested_stage:\n  layers:\n  - momentm: 0.5\n  optimizer:\n    momentum: x\n",
+            [
+                "params.yaml key 'n/_plain_nested_stage': field 'layers.0.momentm' is not a "
+                + "field of _PlainOptimizer; did you mean 'momentum'?"
+            ],
+            id="nested-field-name",
+        ),
+        pytest.param(
+            _aliased_pipeline,
+            "a/_aliased_stage:\n  lrr: 0.2\n  epochs: many\n",
+            [
+                "params.yaml key 'a/_aliased_stage': field 'lrr' is not a field of "
+                + "_AliasedParams; did you mean 'lr'?"
+            ],
+            id="alias-typo",
+        ),
+        pytest.param(
+            _aliased_pipeline,
+            "a/_aliased_stage:\n  lr: 0.2\n  learning_rate: 0.3\n  epochs: many\n",
+            [
+                "params.yaml key 'a/_aliased_stage': field 'learning_rate' is set twice, "
+                + "as 'lr' and as 'learning_rate'"
+            ],
+            id="set-twice",
+        ),
+    ],
+)
+def test_load_params_yaml_without_value_validation_still_refuses_names_and_shapes(
+    tmp_path: Path,
+    make_pipeline: collections.abc.Callable[[Path], Pipeline],
+    text: str,
+    lines: list[str],
+) -> None:
+    """``validate_values=False`` leaves only rejected values to the stages that read them. A key
+    that names no stage or maps to no values, and a field name, nested field name or alias that
+    names no field or sets one twice, is still refused at load, beside a rejected value it no
+    longer reports."""
+    params_file = tmp_path / "params.yaml"
+    params_file.write_text(text)
+
+    with pytest.raises(exceptions.PipelineConfigError) as refused:
+        parameters.load_params_yaml(make_pipeline(tmp_path), params_file, validate_values=False)
+
+    assert str(refused.value).splitlines() == lines
+
+
+def _write_malformed_yaml(path: Path) -> None:
+    path.write_text("invalid: yaml: content: ::::")
+
+
+def _write_list_root(path: Path) -> None:
+    path.write_text("- item1\n- item2\n")
+
+
+def _make_directory(path: Path) -> None:
+    path.mkdir()
+
+
+@pytest.mark.parametrize(
+    ("write", "prefix"),
+    [
+        pytest.param(_write_malformed_yaml, "Failed to parse {path}: ", id="malformed"),
+        pytest.param(_make_directory, "Failed to read {path}: ", id="unreadable"),
+        pytest.param(
+            _write_list_root, "params.yaml root must be a dict, got list", id="root-not-a-mapping"
+        ),
+    ],
+)
+def test_load_params_yaml_without_value_validation_still_refuses_a_file_it_cannot_use(
+    tmp_path: Path, write: collections.abc.Callable[[Path], None], prefix: str
+) -> None:
+    params_file = tmp_path / "params.yaml"
+    write(params_file)
+
+    with pytest.raises(exceptions.ParamsError) as refused:
+        parameters.load_params_yaml(_pipeline(tmp_path), params_file, validate_values=False)
+
+    assert str(refused.value).startswith(prefix.format(path=params_file)), refused.value
+
+
+def test_load_params_yaml_without_value_validation_keeps_an_allowed_extra_field(
+    tmp_path: Path,
+) -> None:
+    """A params class that allows extra fields takes one with ``validate_values=False`` too; only
+    the value its class rejects is left to the stage."""
+    with Pipeline("loose", root=tmp_path) as pipeline:
+        _loose_stage(params=_LooseParams())
+    params_file = tmp_path / "params.yaml"
+    params_file.write_text("loose/_loose_stage:\n  extra: 1\n  lr: fast\n")
+
+    overrides = parameters.load_params_yaml(pipeline, params_file, validate_values=False)
+
+    assert overrides == {"loose/_loose_stage": {"extra": 1, "lr": "fast"}}
+    with pytest.raises(ValidationError) as rejected:
+        parameters.get_effective_params(
+            pipeline.get_stage("loose/_loose_stage")["params"], "loose/_loose_stage", overrides
+        )
+    assert [error["loc"] for error in rejected.value.errors()] == [("lr",)]
 
 
 class _Head(BaseModel):
@@ -1372,33 +1592,72 @@ def test_holds_secret_preserves_cyclic_aliases_and_models() -> None:
     assert parameters._holds_secret(_HelperCyclicPlainModel, set()) is False
 
 
-def test_explain_deep_param_annotation_refuses_naming_stage_and_parameter(
+def test_settle_of_a_deep_param_annotation_fails_naming_stage_and_parameter(
     tmp_path: Path,
 ) -> None:
+    """The run's settle fails the stage cannot_run, with no run key, for a param annotation
+    nested too deep: the error names the stage and the parameter, and echoes no value."""
     params_cls = _helper_alias_params(1100)
     state_dir = tmp_path / ".pivot"
-    (state_dir / "stages" / "p").mkdir(parents=True)
-    lock_data = types.LockData(
-        code_manifest={"self:s": "abc"},
-        params={"data": 1},
-        dep_hashes={},
-        output_hashes={},
-    )
-    with pytest.raises(exceptions.PipelineConfigError) as caught:
-        explain.get_stage_explanation(
-            stage_name="p/s",
-            fingerprint={"self:s": "abc"},
-            deps={},
-            outs=[],
-            params_instance=params_cls(),
-            overrides={"p/s": {"data": "never-echo-this-secret"}},
-            state_dir=state_dir,
-            store=helpers.workspace_store(tmp_path, {}),
-            lock_data=lock_data,
+    lock.StageLock("p/s", lock.get_stages_dir(state_dir)).write(
+        types.LockData(
+            code_manifest={"self:s": "abc"},
+            params={"data": 1},
+            dep_hashes={},
+            output_hashes={},
         )
-    assert str(caught.value) == "Stage 'p/s': parameter 'data' has an annotation nested too deep"
-    deep_input_support.assert_no_generic_report(str(caught.value))
-    assert "never-echo-this-secret" not in str(caught.value)
+    )
+    params_stage = skip.DecisionStage(
+        name="p/s",
+        fingerprint={"self:s": "abc"},
+        params_instance=params_cls(),
+        overrides={"p/s": {"data": "never-echo-this-secret"}},
+        deps={},
+        outs=[],
+        incremental=False,
+        unsafe_fingerprint=False,
+        instance_of=None,
+    )
+    code = decision_inputs.StageCode(
+        manifest=params_stage.fingerprint,
+        effective=params_stage.fingerprint,
+        sources_token="",
+        sources=None,
+        declared_code_files=(),
+        unsafe_fingerprint=False,
+        read_submodules=(),
+    )
+    request = settle.SettleRequest(
+        prepare=functools.partial(decision_inputs.Prepared, params_stage, code),
+        run_id="test_run",
+        force=False,
+        no_commit=True,
+        project_root=tmp_path,
+        state_dir=state_dir,
+        store_spec=store_mod.StoreSpec(
+            cache_dir=str(state_dir / "cache" / "files"),
+            project_root=str(tmp_path),
+            pipeline_name="skip",
+            input_bindings={},
+            checkout_modes=cache.DEFAULT_CHECKOUT_MODE_ORDER.copy(),
+        ),
+    )
+
+    settled = settle.settle_stage(
+        "p/s", request, state_dir / "cache", remote=None, remote_unreachable=threading.Event()
+    )
+
+    assert settled.result is not None, settled
+    assert (settled.result["status"], settled.decision.outcome, settled.decision.run_key) == (
+        types.StageStatus.FAILED,
+        "cannot_run",
+        None,
+    )
+    assert settled.decision.reason == (
+        "Stage 'p/s': parameter 'data' has an annotation nested too deep"
+    )
+    deep_input_support.assert_no_generic_report(settled.decision.reason)
+    assert "never-echo-this-secret" not in settled.decision.reason
 
 
 def test_load_params_yaml_deep_file_under_safeloader_refuses_by_name(

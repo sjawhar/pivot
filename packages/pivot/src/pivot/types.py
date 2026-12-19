@@ -228,13 +228,11 @@ class DeferredWrites(TypedDict, total=False):
     Stage name and output paths are passed separately by coordinator.
     """
 
-    dep_generations: dict[str, int]  # {dep_path: generation}
     run_cache_input_hash: str
     run_cache_entry: RunCacheEntry
     # A run the stage-import check flagged: delete any run-cache entry at these input hashes (its
     # key, the run_history.local_run_cache_key of its run key).
     run_cache_delete_input_hashes: list[str]
-    increment_outputs: bool  # True → increment output generations; False/absent → skip
     file_hash_entries: list[FileHashEntry]
     no_commit_record: NoCommitRun  # a --no-commit run's keys of its `nocommit:` record
     clear_no_commit_record: bool  # a lock was written: drop the stage's --no-commit record
@@ -252,12 +250,9 @@ class StageResult(TypedDict):
     # names the failure. Absent otherwise: the console prints `reason`, traceback included.
     display_reason: NotRequired[str]
     reason: str
+    outcome: NotRequired[DecisionOutcome]
+    run_key: NotRequired[str | None]
     input_hash: str | None  # None only for early failures before dep hashing
-    # The line naming why the stage's remote run-cache row restored nothing
-    # (`remote.run_cache.describe_miss`); absent when no row was read or the remote holds none
-    remote_miss: NotRequired[str]
-    # The read of the stage's remote run-cache row found the remote unreachable
-    remote_unreachable: NotRequired[bool]
     output_lines: list[tuple[str, bool]]
     metrics: NotRequired[list[tuple[str, float]]]  # (name, duration_ms) for cross-process
     deferred_writes: NotRequired[DeferredWrites]
@@ -267,6 +262,9 @@ class StageResult(TypedDict):
     # has a restore's reason, so neither the status nor the reason tells it.
     lock_written: NotRequired[bool]
     user_code_files: NotRequired[list[str]]  # Absolute source paths workers imported
+    # A `ran` result's hash of each output the worker wrote, by key, committed or not: the
+    # dependency hashes the run's consumers of the stage decide on
+    output_hashes: NotRequired[dict[str, HashInfo]]
 
 
 # =============================================================================
@@ -563,7 +561,6 @@ class OutputMessageKind(enum.StrEnum):
 
     LOG = "log"
     STATE = "state"
-    REMOTE_UNREACHABLE = "remote_unreachable"
 
 
 class LogMessage(TypedDict):
@@ -583,18 +580,7 @@ class StateChange(TypedDict):
     state: Literal["waiting_on_lock", "running"]
 
 
-class RemoteUnreachable(TypedDict):
-    """A worker's row read found the remote unreachable. Before it sends this message, the
-    worker sets the run's shared flag so no stage starts another row read. Reads already in
-    flight still wait out their retries. The stage's result reports the finding again
-    (``StageResult.remote_unreachable``).
-    """
-
-    kind: Literal[OutputMessageKind.REMOTE_UNREACHABLE]
-    line: str  # the miss's line (``run_cache.describe_miss``), which names the remote
-
-
-OutputMessage = LogMessage | StateChange | RemoteUnreachable | None
+OutputMessage = LogMessage | StateChange | None
 
 
 # =============================================================================
@@ -674,9 +660,9 @@ class UnavailableReads(TypedDict):
 class ChangeDecision(TypedDict, total=False):
     """Result of skip detection check_stage().
 
-    In fast mode (explain=False), detail fields are omitted (not present).
-    In explain mode (explain=True), they contain the full diff information.
-    `recovery` is present when the stage is changed only for a reason `pivot pull` repairs.
+    The detail fields hold the changes found against the stage's lock: ``check_stage`` gives all
+    three where there is a lock and none where there is not. `recovery` is present when the stage
+    is changed only for a reason `pivot pull` repairs.
     """
 
     changed: Required[bool]
@@ -690,6 +676,26 @@ class ChangeDecision(TypedDict, total=False):
 # Where `status.walk_run_cache` resolved a stage that will not run from: its lock or a local
 # run-cache row ("local"), or the remote's run-cache row ("remote")
 type RunCacheSource = Literal["local", "remote"]
+
+type DecisionOutcome = Literal["skip", "restore", "run_cache", "run", "cannot_run", "waits"]
+
+
+class StageDecision(TypedDict):
+    """A stage's reuse decision, in execution order. ``waits_on`` names its direct producers that
+    are not current: those whose outcome is run, waits or cannot_run, and those whose step failed
+    after their decision returned, whatever that decision's outcome. In one case it names a stage
+    that is no direct producer: a stage that reads a path an existing instance of a waiting mapped
+    stage holds, by that instance's lock, waits on that mapped stage, where the run can still
+    expand it. A mapped stage that waits names the producer of each input it declares that is not
+    current, in the order it declares them: a mapped stage it is mapped over that is not
+    expanded, its producer, or the producer of an input its instances share."""
+
+    stage: str
+    outcome: DecisionOutcome
+    source: RunCacheSource | None
+    reason: str
+    run_key: str | None
+    waits_on: list[str]
 
 
 class StageExplanation(TypedDict, total=False):
@@ -705,6 +711,9 @@ class StageExplanation(TypedDict, total=False):
     upstream_stale: Required[list[str]]
     recovery: Recovery  # what brings it up to date without running it, when something does
     source: RunCacheSource  # set under `--remote-run-cache` alone, for a stage that will not run
+    outcome: DecisionOutcome
+    run_key: str | None
+    waits_on: list[str]
 
 
 def is_remote_hit(info: StageExplanation | PipelineStatusInfo) -> bool:
@@ -770,6 +779,9 @@ class TrackedFileStatus(enum.StrEnum):
     CLEAN = "clean"
     MODIFIED = "modified"
     MISSING = "missing"
+    # Present, but this user cannot read it or a member of it; a stage that reads it is
+    # ``cannot_run``
+    UNREADABLE = "unreadable"
 
 
 class ImportCheckStatus(enum.StrEnum):
@@ -787,6 +799,8 @@ class PipelineStatusInfo(TypedDict):
     status: PipelineStatus
     reason: str
     upstream_stale: list[str]
+    outcome: NotRequired[DecisionOutcome]
+    run_key: NotRequired[str | None]
     recovery: NotRequired[Recovery]  # what brings it up to date without running it, if anything
     source: NotRequired[RunCacheSource]  # as `StageExplanation.source`; last, under the option
 
@@ -863,6 +877,8 @@ class ExplainStageJson(TypedDict):
     param_changes: list[ParamChange]
     dep_changes: list[DepChangeJson]
     upstream_stale: list[str]
+    outcome: NotRequired[DecisionOutcome]
+    run_key: NotRequired[str | None]
     recovery: NotRequired[Recovery]  # what brings it up to date without running it, if anything
     source: NotRequired[RunCacheSource]  # as `StageExplanation.source`; last, under the option
 
@@ -1131,6 +1147,8 @@ class StageCompleteEvent(TypedDict):
         StageStatus.FAILED,
     ]
     reason: str
+    outcome: NotRequired[DecisionOutcome]
+    run_key: NotRequired[str | None]
     duration_ms: float
     timestamp: str  # ISO 8601 UTC
 

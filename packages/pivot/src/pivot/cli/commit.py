@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 import click
 
 from pivot import exceptions, names
@@ -7,10 +9,12 @@ from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
 from pivot.executor import commit
 
+logger = logging.getLogger(__name__)
+
 
 def _split_targets(stages: tuple[str, ...]) -> tuple[list[str] | None, list[str] | None]:
     """The stages to commit first, then the mapped stages (``Pipeline.map``) and instances to
-    commit once their producers are committed (``cli_helpers.mapped_name``); None for every one
+    commit once their producers are committed (``names.resolve_target``); None for every one
     of each when no target is given.
 
     Raises:
@@ -25,11 +29,11 @@ def _split_targets(stages: tuple[str, ...]) -> tuple[list[str] | None, list[str]
     mapped = list[str]()
     unknown = list[str]()
     for target in stages:
-        name = names.resolve_stage_name(target, registered)
+        name = names.resolve_target(target, registered, templates)
         if name in registered:
             first.append(name)
-        elif (mapped_name := cli_helpers.mapped_name(target, templates)) is not None:
-            mapped.append(mapped_name)
+        elif name is not None:
+            mapped.append(name)
         else:
             unknown.append(target)
     if unknown:
@@ -50,7 +54,7 @@ def _report(committed: list[str], failed: list[str]) -> None:
         click.echo("Nothing to commit")
 
 
-@cli_decorators.pivot_command("commit", allow_all=True)
+@cli_decorators.pivot_command("commit", allow_all=True, refuse_unusable_state_dir=True)
 @click.argument("stages", nargs=-1)
 @click.pass_context
 def commit_command(ctx: click.Context, stages: tuple[str, ...]) -> None:
@@ -60,6 +64,8 @@ def commit_command(ctx: click.Context, stages: tuple[str, ...]) -> None:
     Without arguments, commits all stale stages. A stage mapped over a directory output
     (`pipeline.map`) is committed as its instances once its producer is current, so its
     producer is committed first; a target may name the mapped stage or one of its instances.
+    Without arguments, a mapped stage whose producer is current but which cannot expand (its
+    listing cannot be read or looked up, or another refusal) fails, with the reason.
     """
     cli_ctx = cli_helpers.get_cli_context(ctx)
     quiet = cli_ctx["quiet"]
@@ -73,9 +79,15 @@ def commit_command(ctx: click.Context, stages: tuple[str, ...]) -> None:
     )
     try:
         if (mapped is None or mapped) and pipeline.list_templates():
-            # The producers are committed now: expand as a run would, then commit the instances
-            # (every stale one, or those the targets name)
-            result, _ = cli_helpers.expand_mapped_stages()
+            from pivot import status
+
+            # The producers are committed now: expand as a run would, through the walk of the
+            # plan that refuses nothing, then commit the instances (every stale one, or those
+            # the targets name)
+            _, walked = status.walk_decisions(
+                pipeline, mapped, mapped, None, single_stage=False, force=False
+            )
+            result = walked.mapped
             instances = (
                 [name for added in result["expanded"].values() for name in added]
                 if mapped is None
@@ -90,6 +102,13 @@ def commit_command(ctx: click.Context, stages: tuple[str, ...]) -> None:
                 )
                 committed.extend(more_committed)
                 failed.extend(more_failed)
+            if mapped is None:
+                for name in pipeline.list_templates():
+                    if name in result["refused"]:
+                        logger.error(
+                            "Stage '%s': %s — skipping", name, result["not_expanded"][name]
+                        )
+                        failed.append(name)
     except (exceptions.PivotError, click.ClickException):
         # What was committed before the refusal stays committed: say so before the error
         if not quiet and (committed or failed):

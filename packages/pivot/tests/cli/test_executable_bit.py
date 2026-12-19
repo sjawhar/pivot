@@ -196,7 +196,7 @@ def _local_project(
     return root, home, log
 
 
-def _made(tmp_path: pathlib.Path, on: shared._Remote) -> shared._Clones:
+def _made(tmp_path: pathlib.Path, on: helpers.Remote) -> shared._Clones:
     """The project of ``_PIPELINE``, committed with the remote ``on`` and cloned twice
     (``shared._clones``)."""
     return shared._clones(
@@ -331,7 +331,7 @@ def _refusals(output: str, relpath: pathlib.Path, needs: bool) -> list[str]:
 # =============================================================================
 
 
-def _s3_rows(bucket: shared._Bucket) -> dict[str, bytes]:
+def _s3_rows(bucket: helpers.S3Bucket) -> dict[str, bytes]:
     """Every run-cache row of the moto bucket ``bucket``, by object name."""
     prefix = f"{shared._PREFIX}ac/"
     return {key: shared._bucket_read(bucket, key) for key in shared._bucket_keys(bucket, prefix)}
@@ -339,15 +339,15 @@ def _s3_rows(bucket: shared._Bucket) -> dict[str, bytes]:
 
 def _s3_remote(
     request: pytest.FixtureRequest,
-) -> tuple[shared._Remote, Callable[[], dict[str, bytes]]]:
+) -> tuple[helpers.Remote, Callable[[], dict[str, bytes]]]:
     """A moto bucket as the remote, and what reads its run-cache rows."""
-    bucket = shared._s3_bucket(request.getfixturevalue("moto_services")["s3"])
+    bucket = helpers.s3_bucket(request.getfixturevalue("moto_services")["s3"])
     return bucket.remote, functools.partial(_s3_rows, bucket)
 
 
 def _gcs_remote(
     request: pytest.FixtureRequest,
-) -> tuple[shared._Remote, Callable[[], dict[str, bytes]]]:
+) -> tuple[helpers.Remote, Callable[[], dict[str, bytes]]]:
     """A fake-gcs-server bucket as the remote (skipped without Docker), and what reads its
     run-cache rows."""
     on = shared._remote_for(request, "gcs")
@@ -361,7 +361,7 @@ def test_every_record_of_a_single_file_holds_its_bit(
     tmp_path: pathlib.Path,
     request: pytest.FixtureRequest,
     opened: Callable[
-        [pytest.FixtureRequest], tuple[shared._Remote, Callable[[], dict[str, bytes]]]
+        [pytest.FixtureRequest], tuple[helpers.Remote, Callable[[], dict[str, bytes]]]
     ],
 ) -> None:
     """A project whose input tool.sh is executable, whose p/make writes an executable output,
@@ -375,15 +375,17 @@ def test_every_record_of_a_single_file_holds_its_bit(
     root = made.a
     (root / _TOOL).chmod(0o755)
     notes = _write_notes(root, 0o755)
-    helpers.ok(helpers.run_pivot(root, made.home, "repro", "p/size", extra_env=on.env))
+    first = helpers.run_pivot(root, made.home, "repro", "--jsonl", "p/size", extra_env=on.env)
+    helpers.ok(first)
+    run_keys = helpers.run_keys(first.stdout)
     helpers.ok(
         helpers.run_pivot(root, made.home, "repro", "--no-commit", "p/read", extra_env=on.env)
     )
     helpers.ok(helpers.run_pivot(root, made.home, "track", str(_NOTES)))
     shared._push(root, made, on.env, "--remote-run-cache")
-    local_keys = {stage: shared._local_run_key(root, stage) for stage in ("p/make", "p/size")}
+    local_keys = {stage: run_keys[stage][:16] for stage in ("p/make", "p/size")}
     remote_keys = {
-        stage: keys.run_cache_key(shared._PREFIX, stage, shared._run_key(root, stage))
+        stage: keys.run_cache_key(shared._PREFIX, stage, run_keys[stage])
         for stage in ("p/make", "p/size")
     }
 
@@ -413,10 +415,12 @@ def test_every_record_of_a_single_file_holds_its_bit(
     }
 
     (root / _TOOL).chmod(0o644)
-    helpers.ok(helpers.run_pivot(root, made.home, "repro", "p/make", extra_env=on.env))
+    flipped = helpers.run_pivot(root, made.home, "repro", "--jsonl", "p/make", extra_env=on.env)
+    helpers.ok(flipped)
+    flipped_key = helpers.run_keys(flipped.stdout)["p/make"]
     shared._push(root, made, on.env, "--remote-run-cache", "p/make")
-    flipped_local = shared._local_run_key(root, "p/make")
-    flipped_remote = keys.run_cache_key(shared._PREFIX, "p/make", shared._run_key(root, "p/make"))
+    flipped_local = flipped_key[:16]
+    flipped_remote = keys.run_cache_key(shared._PREFIX, "p/make", flipped_key)
 
     assert flipped_local != local_keys["p/make"], "the local key does not hold the input's bit"
     assert flipped_remote != remote_keys["p/make"], "the remote key does not hold the input's bit"
@@ -471,7 +475,7 @@ def test_an_input_mode_change_reruns_its_stage(
     [pytest.param(0o644, 0o755, id="0644-to-0755"), pytest.param(0o755, 0o644, id="0755-to-0644")],
 )
 def test_a_shared_row_of_another_input_mode_is_not_restored(
-    tmp_path: pathlib.Path, remote: shared._Remote, a_mode: int, b_mode: int
+    tmp_path: pathlib.Path, remote: helpers.Remote, a_mode: int, b_mode: int
 ) -> None:
     """Clone A runs the project with tool.sh of one owner execute bit and pushes its rows; clone
     B's tool.sh has the same bytes and the other bit. `pivot status --remote-run-cache --json` in
@@ -492,7 +496,7 @@ def test_a_shared_row_of_another_input_mode_is_not_restored(
 
 
 def test_an_unchanged_owner_bit_keeps_the_stage_cached_and_restores_the_row(
-    tmp_path: pathlib.Path, remote: shared._Remote
+    tmp_path: pathlib.Path, remote: helpers.Remote
 ) -> None:
     """Clone A runs under umask 0002 with tool.sh 0674, clone B under umask 0022 with tool.sh
     0641: the same bytes and owner bits, other group and other bits. Each stage has the same
@@ -501,7 +505,7 @@ def test_an_unchanged_owner_bit_keeps_the_stage_cached_and_restores_the_row(
     made = _made(tmp_path, remote)
     with helpers.umask(0o002):
         (made.a / _TOOL).chmod(0o674)
-        shared._run_and_push(made, remote)
+        a_keys = shared._run_and_push(made, remote)
         again = shared._repro(made.a, made, remote)
     with helpers.umask(0o022):
         (made.b / _TOOL).chmod(0o641)
@@ -515,13 +519,7 @@ def test_an_unchanged_owner_bit_keeps_the_stage_cached_and_restores_the_row(
         restored.stdout
     )
     assert collections.Counter(shared._ran(made.log)) == collections.Counter(_STAGES)
-    assert {
-        stage: (shared._local_run_key(made.b, stage), shared._run_key(made.b, stage))
-        for stage in _STAGES
-    } == {
-        stage: (shared._local_run_key(made.a, stage), shared._run_key(made.a, stage))
-        for stage in _STAGES
-    }
+    assert helpers.run_keys(restored.stdout) == a_keys, restored.stdout
 
 
 def test_a_symlinked_input_takes_its_targets_bit(tmp_path: pathlib.Path) -> None:
@@ -554,15 +552,16 @@ def test_group_or_other_execute_bits_change_nothing(tmp_path: pathlib.Path) -> N
     root, home, log = _local_project(tmp_path)
     notes = _write_notes(root, 0o644)
     helpers.ok(helpers.run_pivot(root, home, "track", str(_NOTES)))
-    helpers.ok(helpers.run_pivot(root, home, "repro"))
-    run_keys = {stage: shared._run_key(root, stage) for stage in _STAGES}
+    first = helpers.run_pivot(root, home, "repro", "--jsonl")
+    helpers.ok(first)
     for path in (root / _TOOL, root / _SCRIPT, notes):
         path.chmod(stat.S_IMODE(path.stat().st_mode) ^ _GROUP_AND_OTHER_EXECUTE)
 
     status = _status(root, home)
     ran = helpers.run_pivot(root, home, "repro", "--jsonl")
     helpers.ok(ran)
-    helpers.ok(helpers.run_pivot(root, home, "repro", "--force"))
+    forced = helpers.run_pivot(root, home, "repro", "--force", "--jsonl")
+    helpers.ok(forced)
 
     assert {stage: row[0] for stage, row in _stage_rows(status).items()} == dict.fromkeys(
         _STAGES, "cached"
@@ -572,7 +571,7 @@ def test_group_or_other_execute_bits_change_nothing(tmp_path: pathlib.Path) -> N
     ]
     assert helpers.stage_statuses(ran.stdout) == dict.fromkeys(_STAGES, "cached"), ran.stdout
     assert collections.Counter(shared._ran(log)) == collections.Counter(dict.fromkeys(_STAGES, 2))
-    assert {stage: shared._run_key(root, stage) for stage in _STAGES} == run_keys
+    assert helpers.run_keys(forced.stdout) == helpers.run_keys(first.stdout), forced.stdout
 
 
 # =============================================================================
@@ -581,7 +580,7 @@ def test_group_or_other_execute_bits_change_nothing(tmp_path: pathlib.Path) -> N
 
 
 def _repro_after_removal(
-    made: shared._Clones, on: shared._Remote
+    made: shared._Clones, on: helpers.Remote
 ) -> tuple[pathlib.Path, subprocess.CompletedProcess[str]]:
     """Clone A loses p/make's output; `pivot repro --jsonl` restores it."""
     path = made.a / _SCRIPT
@@ -590,7 +589,7 @@ def _repro_after_removal(
 
 
 def _checkout_force(
-    made: shared._Clones, on: shared._Remote
+    made: shared._Clones, on: helpers.Remote
 ) -> tuple[pathlib.Path, subprocess.CompletedProcess[str]]:
     """Clone A's output of p/make is replaced with other bytes; `pivot checkout --force` of its
     path restores it."""
@@ -603,7 +602,7 @@ def _checkout_force(
 
 
 def _cold_pull(
-    made: shared._Clones, on: shared._Remote
+    made: shared._Clones, on: helpers.Remote
 ) -> tuple[pathlib.Path, subprocess.CompletedProcess[str]]:
     """Clone A commits its locks and config; `pivot pull` in a fresh clone of that commit, whose
     cache is empty and which has no output, restores the output from its downloaded object."""
@@ -613,7 +612,7 @@ def _cold_pull(
 
 
 def _shared_row(
-    made: shared._Clones, on: shared._Remote
+    made: shared._Clones, on: helpers.Remote
 ) -> tuple[pathlib.Path, subprocess.CompletedProcess[str]]:
     """Clone B, with no lock, cache or output, restores p/make from clone A's row."""
     return made.b / _SCRIPT, helpers.run_pivot(
@@ -657,10 +656,10 @@ _REFUSED = (1, None, True)
 )
 def test_an_executable_output_keeps_its_bit(
     tmp_path: pathlib.Path,
-    remote: shared._Remote,
+    remote: helpers.Remote,
     order: str,
     restore: Callable[
-        [shared._Clones, shared._Remote], tuple[pathlib.Path, subprocess.CompletedProcess[str]]
+        [shared._Clones, helpers.Remote], tuple[pathlib.Path, subprocess.CompletedProcess[str]]
     ],
     mask: int,
     expected: tuple[int, int | None, bool],
@@ -828,7 +827,7 @@ def test_a_tracked_file_mode_change_reads_modified_until_tracked_again(
 
 
 def _checkout_removed(
-    made: shared._Clones, on: shared._Remote
+    made: shared._Clones, on: helpers.Remote
 ) -> tuple[pathlib.Path, subprocess.CompletedProcess[str]]:
     """Clone A loses the tracked file; `pivot checkout` of it restores it from the local cache."""
     (made.a / _NOTES).unlink()
@@ -838,7 +837,7 @@ def _checkout_removed(
 
 
 def _pull_into_a_fresh_clone(
-    made: shared._Clones, on: shared._Remote
+    made: shared._Clones, on: helpers.Remote
 ) -> tuple[pathlib.Path, subprocess.CompletedProcess[str]]:
     """Clone B, whose cache is empty, gets clone A's ``.pvt`` alone; `pivot pull` of the tracked
     file downloads its object and restores it."""
@@ -861,9 +860,9 @@ def _pull_into_a_fresh_clone(
 )
 def test_a_tracked_file_comes_back_with_the_bit_its_pvt_records(
     tmp_path: pathlib.Path,
-    remote: shared._Remote,
+    remote: helpers.Remote,
     restore: Callable[
-        [shared._Clones, shared._Remote], tuple[pathlib.Path, subprocess.CompletedProcess[str]]
+        [shared._Clones, helpers.Remote], tuple[pathlib.Path, subprocess.CompletedProcess[str]]
     ],
     mode: int,
     isexec: bool,
@@ -940,7 +939,7 @@ _OLDER = _Before(_older_bytes, ("--force",))
 
 
 def _output_from_a_shared_row(
-    made: shared._Clones, on: shared._Remote, before: _Before
+    made: shared._Clones, on: helpers.Remote, before: _Before
 ) -> tuple[pathlib.Path, tuple[int, int, bytes] | None, subprocess.CompletedProcess[str]]:
     """Clone A runs the project (p/make's output executable) and pushes its rows; clone B, with
     no lock or cache, restores p/make from its row (`pivot repro --remote-run-cache`). Returns
@@ -959,7 +958,7 @@ def _output_from_a_shared_row(
 
 
 def _tracked_file_by_a_cold_pull(
-    made: shared._Clones, on: shared._Remote, before: _Before
+    made: shared._Clones, on: helpers.Remote, before: _Before
 ) -> tuple[pathlib.Path, tuple[int, int, bytes] | None, subprocess.CompletedProcess[str]]:
     """Clone A tracks an executable file and pushes it; clone B, whose cache is empty, gets the
     ``.pvt`` and pulls the file. Returns its path in clone B, what stood there before, and the
@@ -993,10 +992,10 @@ def _tracked_file_by_a_cold_pull(
 @pytest.mark.parametrize("order", ["hardlink", "symlink"])
 def test_a_link_only_restore_of_an_executable_file_refuses_and_keeps_the_path(
     tmp_path: pathlib.Path,
-    remote: shared._Remote,
+    remote: helpers.Remote,
     order: str,
     source: Callable[
-        [shared._Clones, shared._Remote, _Before],
+        [shared._Clones, helpers.Remote, _Before],
         tuple[pathlib.Path, tuple[int, int, bytes] | None, subprocess.CompletedProcess[str]],
     ],
     before: _Before,
@@ -1237,7 +1236,9 @@ def _missing_tracked(
     if kind == "file":
         isexec, object_hash = record.get("isexec"), record["hash"]
     else:
-        members = track.tracked_members(root / tracked, record, cache_dir)["files"]
+        members = track.tracked_members(
+            root / tracked, record, cache_dir, published=cache.Published(cache_dir)
+        )["files"]
         entry = next(entry for entry in members if entry["relpath"] == "run.sh")
         isexec, object_hash = entry["isexec"], entry["hash"]
     cache_object = cache.get_cache_path(cache_dir, object_hash)
@@ -1351,7 +1352,7 @@ def test_a_leave_out_dry_run_predicts_the_restore_that_gives_the_file_its_bit(
     run_out = ran.stdout + ran.stderr
     assert dry_run.returncode == 0, dry_out
     assert json.loads(dry_run.stdout) == {
-        "stages": {"t/run": {"would_run": True, "reason": "No previous run"}}
+        "stages": {"t/run": helpers.run_row(helpers.run_keys(ran.stdout)["t/run"])}
     }, dry_out
     assert ran.returncode == 0, run_out
     assert helpers.stage_statuses(ran.stdout) == {"t/run": "ran"}, run_out
@@ -1379,7 +1380,7 @@ def test_a_leave_out_dry_run_predicts_the_restore_that_links_the_whole_tree(
     run_out = ran.stdout + ran.stderr
     assert dry_run.returncode == 0, dry_out
     assert json.loads(dry_run.stdout) == {
-        "stages": {"t/run": {"would_run": True, "reason": "No previous run"}}
+        "stages": {"t/run": helpers.run_row(helpers.run_keys(ran.stdout)["t/run"])}
     }, dry_out
     assert ran.returncode == 0, run_out
     assert helpers.stage_statuses(ran.stdout) == {"t/run": "ran"}, run_out

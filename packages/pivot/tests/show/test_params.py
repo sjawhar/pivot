@@ -18,6 +18,10 @@ if TYPE_CHECKING:
     from tests.conftest import ValidLockContentFactory
 
 
+# The commit HEAD names, as a read at HEAD gives it with the contents.
+_HEAD_COMMIT = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+
 # =============================================================================
 # collect_params_from_stages Tests
 # =============================================================================
@@ -156,8 +160,8 @@ def test_get_params_from_head_with_lock_file(
     )
     mocker.patch.object(
         git,
-        "read_files_from_head",
-        return_value={".pivot/stages/test/train.lock": lock_content.encode()},
+        "read_files_at_commit",
+        return_value=({".pivot/stages/test/train.lock": lock_content.encode()}, _HEAD_COMMIT),
     )
 
     result = params.get_params_from_head()
@@ -176,7 +180,7 @@ def test_get_params_from_head_no_lock_file(
     from pivot import git
 
     helpers.register_test_stage(_helper_lock_stage, name="train", params=_LockParams())
-    mocker.patch.object(git, "read_files_from_head", return_value={})
+    mocker.patch.object(git, "read_files_at_commit", return_value=({}, _HEAD_COMMIT))
     mocker.patch.object(git, "is_git_repo_with_head", return_value=True)
 
     result = params.get_params_from_head()
@@ -193,7 +197,7 @@ def test_get_params_from_head_no_git_repo(
     from pivot import git
 
     helpers.register_test_stage(_helper_lock_stage, name="train", params=_LockParams())
-    mocker.patch.object(git, "read_files_from_head", return_value={})
+    mocker.patch.object(git, "read_files_at_commit", return_value=({}, None))
     mocker.patch.object(git, "is_git_repo_with_head", return_value=False)
 
     result = params.get_params_from_head()
@@ -212,8 +216,8 @@ def test_get_params_from_head_invalid_yaml(
     helpers.register_test_stage(_helper_lock_stage, name="train", params=_LockParams())
     mocker.patch.object(
         git,
-        "read_files_from_head",
-        return_value={".pivot/stages/train.lock": b"invalid yaml: {"},
+        "read_files_at_commit",
+        return_value=({".pivot/stages/train.lock": b"invalid yaml: {"}, _HEAD_COMMIT),
     )
 
     result = params.get_params_from_head()
@@ -232,8 +236,8 @@ def test_get_params_from_head_missing_params_key(
     lock_content = yaml.dump({"schema_version": 3, "code_manifest": {}, "deps": [], "outs": []})
     mocker.patch.object(
         git,
-        "read_files_from_head",
-        return_value={".pivot/stages/test/train.lock": lock_content.encode()},
+        "read_files_at_commit",
+        return_value=({".pivot/stages/test/train.lock": lock_content.encode()}, _HEAD_COMMIT),
     )
 
     result = params.get_params_from_head()
@@ -254,8 +258,8 @@ def test_get_params_from_head_empty_params(
     )
     mocker.patch.object(
         git,
-        "read_files_from_head",
-        return_value={".pivot/stages/test/train.lock": lock_content.encode()},
+        "read_files_at_commit",
+        return_value=({".pivot/stages/test/train.lock": lock_content.encode()}, _HEAD_COMMIT),
     )
 
     result = params.get_params_from_head()
@@ -278,11 +282,14 @@ def test_get_params_from_head_filters_by_stage_names(
     lock_b = yaml.dump({**make_valid_lock_content(params={"value": 2}), "schema_version": 3})
     mocker.patch.object(
         git,
-        "read_files_from_head",
-        return_value={
-            ".pivot/stages/test/stage_a.lock": lock_a.encode(),
-            ".pivot/stages/test/stage_b.lock": lock_b.encode(),
-        },
+        "read_files_at_commit",
+        return_value=(
+            {
+                ".pivot/stages/test/stage_a.lock": lock_a.encode(),
+                ".pivot/stages/test/stage_b.lock": lock_b.encode(),
+            },
+            _HEAD_COMMIT,
+        ),
     )
 
     result = params.get_params_from_head(["test/stage_a"])

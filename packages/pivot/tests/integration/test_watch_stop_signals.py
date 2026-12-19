@@ -551,9 +551,10 @@ stop_delivered = False
 stop_handlers = dict()
 
 raised_exception = None
+deferred_exception = None
 
 def _helper_observe_stop(signum: int, frame: object) -> None:
-    global stop_delivered, raised_exception
+    global stop_delivered, raised_exception, deferred_exception
     if not stop_delivered:
         stop_delivered = True
         (gate / "stop-delivered").write_text(signal.Signals(signum).name)
@@ -563,6 +564,12 @@ def _helper_observe_stop(signum: int, frame: object) -> None:
         raised_exception = exc
         if not (gate / "raised-id").exists():
             (gate / "raised-id").write_text(str(id(exc)))
+        trace_code = getattr(sys.gettrace(), "__code__", None)
+        # CPython unsets a trace function that an exception leaves, so a stop that lands while the
+        # trace function runs is raised from the hold loop instead.
+        if trace_code is not None and getattr(frame, "f_code", None) is trace_code:
+            deferred_exception = exc
+            return
         raise
 
 
@@ -585,6 +592,8 @@ def _helper_hold_callback() -> None:
         (gate / "callback-held").write_text({callback_kind!r})
         while not stop_delivered and not (gate / "release-callback").exists():
             time.sleep(0.01)
+        if deferred_exception is not None:
+            raise deferred_exception
     finally:
         for signum, handler in stop_handlers.items():
             if signal.getsignal(signum) is _helper_observe_stop:

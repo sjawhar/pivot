@@ -1,3 +1,4 @@
+import contextlib
 import fcntl
 import json
 import logging
@@ -424,6 +425,58 @@ def test_a_writer_through_a_linked_root_waits_for_the_lock_a_collection_takes(
         os.close(fd)
     assert entered.wait(30.0), "the unit never took the lock once it was free"
     writer.join(30.0)
+
+
+def _helper_register_until_stopped(
+    cache_dir: pathlib.Path,
+    root: pathlib.Path,
+    state_dir: pathlib.Path,
+    stop: threading.Event,
+    ended: list[BaseException | None],
+) -> None:
+    try:
+        naming.register_use(cache_dir, root, state_dir, stop=stop)
+    except exceptions.RunStopped as stopped:
+        ended.append(stopped)
+    else:
+        ended.append(None)
+
+
+def test_a_registration_waiting_for_a_collection_ends_once_its_stop_flag_is_set(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A collection holds the naming turnstile and lock exclusively, so a registration
+    (`naming.register_use`) waits. Once the stop flag it was given is set (a run's settle passes
+    the run's), it ends within a bound with `exceptions.RunStopped`, holding neither lock."""
+    root, state_dir, cache_dir = _project(tmp_path)
+    _unit(cache_dir, root, state_dir)
+    paths = naming.naming_lock_paths(cache_dir)
+    stop = threading.Event()
+    ended = list[BaseException | None]()
+    with contextlib.ExitStack() as collection:
+        for path in paths:
+            fd = os.open(path, os.O_RDWR)
+            collection.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        writer = threading.Thread(
+            target=_helper_register_until_stopped,
+            args=(cache_dir, root, state_dir, stop, ended),
+            daemon=True,
+        )
+        writer.start()
+        writer.join(1.0)
+        assert writer.is_alive(), f"the registration did not wait for the collection: {ended}"
+        stop.set()
+        writer.join(5.0)
+        assert not writer.is_alive(), "the registration went on waiting once its stop flag was set"
+    assert len(ended) == 1, ended
+    assert isinstance(ended[0], exceptions.RunStopped), ended
+    for path in paths:
+        fd = os.open(path, os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
 
 
 def test_a_mount_that_leaves_files_the_same_directory_still_changes_its_layout(

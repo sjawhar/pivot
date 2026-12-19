@@ -50,7 +50,10 @@ def _helper_restore_refusal(root: pathlib.Path, destination: pathlib.Path) -> re
         checkout_modes=[cache.CheckoutMode.COPY],
         force=True,
         target=ownership.ForcedRestore(
-            replacement=ownership.destination(destination), restored=output_hash, claims=None
+            replacement=ownership.destination(destination),
+            restored=output_hash,
+            claims=None,
+            published=cache.Published(cache_dir / "files"),
         ),
         remote_factory=_helper_unused_remote,
         state_dir=root / ".pivot",

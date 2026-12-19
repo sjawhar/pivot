@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import os
 import pathlib
+import tempfile
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -21,6 +23,7 @@ from pivot.storage import cache
 
 if TYPE_CHECKING:
     import types
+    from collections.abc import Awaitable, Callable
 
     from pytest_mock import MockerFixture
 
@@ -30,6 +33,24 @@ _OCTET_STREAM = "application/octet-stream"
 def _helper_hash(content: bytes) -> str:
     """Content-addressed key for content, as pivot's cache computes it."""
     return xxhash.xxh64(content).hexdigest()
+
+
+class _Whole:
+    """A reading (``keys.Reading``) that holds an object's whole bytes."""
+
+    def __init__(self) -> None:
+        self.data: bytearray = bytearray()
+        self.starts: int = 0
+
+    def start(self) -> None:
+        self.data = bytearray()
+        self.starts += 1
+
+    def received(self, chunk: bytes) -> None:
+        self.data += chunk
+
+    def result(self) -> bytes:
+        return bytes(self.data)
 
 
 def _response_error(status: int, message: str) -> aiohttp.ClientResponseError:
@@ -523,6 +544,25 @@ async def test_bulk_exists_empty(gcs_remote: gcs.GCSRemote) -> None:
     assert await gcs_remote.bulk_exists([]) == {}
 
 
+async def test_bulk_readable_says_each_object_the_bucket_holds_is_readable(
+    gcs_remote: gcs.GCSRemote, gcs_client: gcloud_storage.Storage
+) -> None:
+    """Cloud Storage serves a download of an object in every storage class, so bulk_readable
+    says each object the bucket holds is readable and each it lacks is absent, by metadata below
+    the threshold and by listing from it up."""
+    few = ["a1b2c3d4e5f6789a", "b2c3d4e5f6789ab1"]
+    many = [f"a{i:015x}" for i in range(60)]
+    held = {few[0], *many[::2]}
+    for cache_hash in held:
+        await _put(gcs_client, gcs_remote, cache_hash, b"content")
+
+    by_metadata = await gcs_remote.bulk_readable(few)
+    by_listing = await gcs_remote.bulk_readable(many)
+
+    assert by_metadata == {few[0]: True, few[1]: False}
+    assert by_listing == {h: h in held for h in many}
+
+
 # -----------------------------------------------------------------------------
 # upload_file
 # -----------------------------------------------------------------------------
@@ -673,6 +713,27 @@ async def test_upload_batch_shares_one_http_session(
 
     assert all(r["success"] for r in results)
     assert session_init.call_count == 1
+
+
+@pytest.mark.parametrize("size", [100, gcs.STREAM_CHUNK_SIZE + 1], ids=["small", "above-8-MiB"])
+async def test_upload_batch_sends_bytes_held_in_memory(
+    gcs_remote: gcs.GCSRemote,
+    gcs_client: gcloud_storage.Storage,
+    mocker: MockerFixture,
+    size: int,
+) -> None:
+    """An object ``upload_batch`` is given as its bytes, not a file's path, goes up from memory in
+    one simple upload, as a file does, and counts once the stored object has their size and MD5:
+    the bucket then holds exactly those bytes at the object's key."""
+    payload = os.urandom(size)
+    cache_hash = _helper_hash(payload)
+    simple = mocker.spy(gcloud_storage.Storage, "_upload_simple")
+
+    results = await gcs_remote.upload_batch([(payload, cache_hash)])
+
+    assert results == [{"hash": cache_hash, "success": True}]
+    assert simple.call_count == 1
+    assert await _get(gcs_client, gcs_remote, cache_hash) == payload
 
 
 # -----------------------------------------------------------------------------
@@ -904,6 +965,208 @@ async def test_download_batch_reports_each_failure_and_never_raises(
     assert cache.get_cache_path(files_dir, good_hash).read_bytes() == b"good"
     assert not cache.get_cache_path(files_dir, corrupt_hash).exists()
     assert not cache.get_cache_path(files_dir, missing_hash).exists()
+
+
+async def test_read_batch_reads_into_memory_and_fails_as_download_batch(
+    gcs_remote: gcs.GCSRemote,
+    tmp_path: pathlib.Path,
+    gcs_client: gcloud_storage.Storage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """read_batch gives each object's bytes to its reading in memory, checked against its hash,
+    where no temporary directory can be made (``tempfile``'s directory is a file): a corrupt or
+    missing object fails with the result download_batch gives it, and the others still arrive."""
+    good, corrupt, missing = _helper_hash(b"good"), _helper_hash(b"expected"), "0123456789abcdef"
+    await _put(gcs_client, gcs_remote, good, b"good")
+    await _put(gcs_client, gcs_remote, corrupt, b"corrupt")
+    hashes = [good, corrupt, missing]
+    downloaded = await gcs_remote.download_batch(
+        [(h, cache.get_cache_path(tmp_path / "files", h)) for h in hashes], readonly=True
+    )
+    not_a_directory = tmp_path / "unusable-tmpdir"
+    not_a_directory.write_text("")
+    monkeypatch.setattr(tempfile, "tempdir", str(not_a_directory))
+
+    results, read = await gcs_remote.read_batch({h: _Whole() for h in hashes}, concurrency=2)
+
+    assert results == downloaded
+    assert [result["success"] for result in results] == [True, False, False]
+    assert read == {good: b"good"}
+
+
+async def test_read_batch_starts_a_reading_again_when_its_read_is_retried(
+    instant_backoff: None,
+    gcs_remote: gcs.GCSRemote,
+    gcs_client: gcloud_storage.Storage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A body that stalls after its first chunk is read again from its start, so the reading
+    holds the object's bytes once, not the first attempt's chunk and then the whole object."""
+    monkeypatch.setattr(gcs, "STREAM_CHUNK_SIZE", 256)
+    monkeypatch.setattr(gcs, "STREAM_READ_TIMEOUT", 0.1)
+    body = bytes(range(256)) * 4
+    cache_hash = _helper_hash(body)
+    await _put(gcs_client, gcs_remote, cache_hash, body)
+    real_stream = gcs._stream_download_to_reading
+    attempts = 0
+    hang = asyncio.Event()
+
+    async def _stall_first_attempt(stream: Any, reading: keys.Reading[bytes]) -> str:  # noqa: ANN401 - gcloud StreamResponse
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            original_read = stream.read
+            reads = 0
+
+            async def _stalling_read(size: int) -> bytes:
+                nonlocal reads
+                reads += 1
+                if reads > 1:
+                    await hang.wait()
+                return await original_read(size)
+
+            stream.read = _stalling_read
+        return await real_stream(stream, reading)
+
+    monkeypatch.setattr(gcs, "_stream_download_to_reading", _stall_first_attempt)
+    reading = _Whole()
+
+    results, read = await gcs_remote.read_batch({cache_hash: reading})
+
+    assert results == [{"hash": cache_hash, "success": True}]
+    assert read == {cache_hash: body}
+    assert (attempts, reading.starts) == (2, 2)
+
+
+async def test_object_sizes_names_each_size_and_none_for_an_object_the_bucket_lacks(
+    gcs_remote: gcs.GCSRemote, gcs_client: gcloud_storage.Storage
+) -> None:
+    """object_sizes gives each object's size from its metadata, and None for one the bucket
+    lacks."""
+    present, missing = _helper_hash(b"twelve bytes"), "0123456789abcdef"
+    await _put(gcs_client, gcs_remote, present, b"twelve bytes")
+
+    assert await gcs_remote.object_sizes([present, missing]) == (
+        [{"hash": present, "success": True}, {"hash": missing, "success": True}],
+        {present: 12, missing: None},
+    )
+
+
+async def _helper_metadata_refusing(
+    refused: str,
+    real: Callable[..., Awaitable[object]],
+    client: gcloud_storage.Storage,
+    bucket: str,
+    object_name: str,
+    **request: object,
+) -> object:
+    """Cloud Storage's metadata of ``object_name``, as ``real`` (gcloud-aio's
+    ``download_metadata``) reads it, and a refusal (403) for the object ``refused``."""
+    if object_name == refused:
+        raise _response_error(403, "u@x.dev does not have storage.objects.get access")
+    return await real(client, bucket, object_name, **request)
+
+
+async def test_object_sizes_gives_a_refused_objects_failed_result_beside_the_others_size(
+    gcs_remote: gcs.GCSRemote, gcs_client: gcloud_storage.Storage, mocker: MockerFixture
+) -> None:
+    """Cloud Storage refuses one object's metadata request (403) and answers the other's in the
+    same batch: object_sizes gives the answered object its size, and the refused one a failed
+    result, as a failed download's, which names it with Google's message and finds no
+    unreachable remote."""
+    refused, answered = "0123456789abcdef", _helper_hash(b"twelve bytes")
+    await _put(gcs_client, gcs_remote, answered, b"twelve bytes")
+    refused_key = keys.hash_to_key(gcs_remote.prefix, refused)
+    mocker.patch.object(
+        gcloud_storage.Storage,
+        "download_metadata",
+        autospec=True,
+        side_effect=functools.partial(
+            _helper_metadata_refusing, refused_key, gcloud_storage.Storage.download_metadata
+        ),
+    )
+
+    results, sizes = await gcs_remote.object_sizes([refused, answered], concurrency=1)
+
+    failed, succeeded = results
+    assert sizes == {answered: 12}
+    assert succeeded == {"hash": answered, "success": True}
+    assert (failed["hash"], failed["success"], "connection_failed" in failed) == (
+        refused,
+        False,
+        False,
+    ), failed
+    assert "error" in failed, failed
+    assert refused_key in failed["error"], failed
+    assert "storage.objects.get" in failed["error"], failed
+
+
+async def _helper_put_encoded(
+    client: gcloud_storage.Storage, remote: gcs.GCSRemote, body: bytes
+) -> str:
+    """Store ``body`` gzip-encoded (``contentEncoding: gzip``) where ``remote`` keeps the cache
+    object of its hash, and return that hash; the stored size is the encoded size, not
+    ``body``'s."""
+    content_hash = _helper_hash(body)
+    key = keys.hash_to_key(remote.prefix, content_hash)
+    await client.upload(remote.bucket, key, body, content_type=_OCTET_STREAM, zipped=True)
+    metadata = await client.download_metadata(remote.bucket, key)
+    assert metadata.get("contentEncoding") == "gzip", metadata
+    assert int(metadata["size"]) != len(body), metadata
+    return content_hash
+
+
+async def test_object_sizes_counts_the_decoded_download_of_an_object_stored_encoded(
+    gcs_remote: gcs.GCSRemote, gcs_client: gcloud_storage.Storage, tmp_path: pathlib.Path
+) -> None:
+    """An object stored with a content encoding (gzip), whose metadata names only its encoded
+    size, is sized as its download decodes it: the size of the file a download writes."""
+    body = b"a listing line\n" * 64
+    encoded = await _helper_put_encoded(gcs_client, gcs_remote, body)
+    downloaded = tmp_path / "downloaded"
+    await gcs_remote.download_file(encoded, downloaded)
+
+    assert await gcs_remote.object_sizes([encoded]) == (
+        [{"hash": encoded, "success": True}],
+        {encoded: len(body)},
+    )
+    assert downloaded.stat().st_size == len(body)
+
+
+async def test_object_sizes_of_an_object_stored_encoded_fails_as_its_read_fails(
+    gcs_remote: gcs.GCSRemote, gcs_client: gcloud_storage.Storage, mocker: MockerFixture
+) -> None:
+    """The read that sizes an object stored encoded fails as a failed metadata request does: the
+    object's answer is a failed result, here a 403, named with Google's message."""
+    encoded = await _helper_put_encoded(gcs_client, gcs_remote, b"a listing line\n" * 64)
+    mocker.patch.object(
+        gcloud_storage.Storage,
+        "download_stream",
+        new=mocker.AsyncMock(
+            side_effect=_response_error(403, "u@x.dev does not have storage.objects.get access")
+        ),
+    )
+
+    results, sizes = await gcs_remote.object_sizes([encoded])
+
+    (failed,) = results
+    assert (failed["hash"], failed["success"], sizes) == (encoded, False, {}), failed
+    assert "error" in failed, failed
+    assert "storage.objects.get" in failed["error"], failed
+
+
+def test_the_counting_reading_counts_each_attempts_bytes_and_holds_none() -> None:
+    """The reading that sizes a decoded download counts the bytes of its latest attempt and
+    keeps nothing else."""
+    counted = gcs._Counted()
+    counted.start()
+    counted.received(b"abc")
+    counted.start()
+    for chunk in (b"abcd", b"", b"efghij"):
+        counted.received(chunk)
+
+    assert counted.result() == 10
+    assert vars(counted) == {"size": 10}
 
 
 async def test_download_batch_shares_one_http_session(

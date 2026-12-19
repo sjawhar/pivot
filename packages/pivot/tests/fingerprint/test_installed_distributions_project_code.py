@@ -431,13 +431,12 @@ def test_the_part_of_a_namespace_package_in_a_checkout_under_the_venv_is_refused
     (venv.site_packages / "checkout.pth").write_text(f"{checkout}\n")
     project = installed_dists.make_project_in(tmp_path, venv, _NAMESPACE_PIPELINE)
 
-    ran = installed_dists.run_pivot(project, "repro", "--json")
+    reason, shown = installed_dists.stage_failure(project)
 
-    shown = installed_dists.shown(ran)
-    assert ran.returncode == 1, f"pivot must refuse {installed_dists.STAGE}:\n{shown}"
-    errors = [line for line in ran.stderr.splitlines() if line.startswith("Error:")]
-    expected = f"Error: {installed_dists.STAGE_FAILED}{refusal}"
-    assert errors == [expected], f"pivot must refuse with:\n{expected}\n{shown}"
+    expected = f"{installed_dists.STAGE_FAILED}{refusal}"
+    assert reason.splitlines()[0] == expected, (
+        f"pivot must fail the stage with:\n{expected}\n{shown}"
+    )
     assert not (project.root / installed_dists.OUTPUT).exists(), (
         f"the refused {installed_dists.STAGE} must not run"
     )
@@ -475,16 +474,15 @@ def test_a_library_checkout_under_the_venv_beside_its_develop_egg_info_is_refuse
     (venv.site_packages / "foo.pth").write_text(f"{checkout}\n")
     project = installed_dists.make_project_in(tmp_path, venv, installed_dists.pipeline("foo"))
 
-    ran = installed_dists.run_pivot(project, "repro", "--json")
+    reason, shown = installed_dists.stage_failure(project)
 
-    shown = installed_dists.shown(ran)
-    assert ran.returncode == 1, f"pivot must refuse {installed_dists.STAGE}:\n{shown}"
-    errors = [line for line in ran.stderr.splitlines() if line.startswith("Error:")]
     refusal = installed_dists.UNLISTED_EGG_INFO_REFUSAL.format(
         module="foo", file="foo/__init__.py", site=checkout.resolve(), name="foo"
     )
-    expected = f"Error: {installed_dists.STAGE_FAILED}{refusal}"
-    assert errors == [expected], f"pivot must refuse with:\n{expected}\n{shown}"
+    expected = f"{installed_dists.STAGE_FAILED}{refusal}"
+    assert reason.splitlines()[0] == expected, (
+        f"pivot must fail the stage with:\n{expected}\n{shown}"
+    )
     assert not (project.root / installed_dists.OUTPUT).exists(), (
         f"the refused {installed_dists.STAGE} must not run"
     )

@@ -56,6 +56,18 @@ if typing.TYPE_CHECKING:
     from pivot.types import OutputMessage
 
 
+def refuse_hidden_dependencies(loader_modules: Collection[str]) -> None:
+    """Refuse to start workers that would import a project file in place of a module it hides
+    (``admission.refuse_hidden_dependencies``): the check a pool makes before it starts
+    workers (``WorkerPool.start``, ``WorkerPool.restart``), and each prediction of a run that
+    would start them. The children's environment is prepared first, so the check measures them
+    in the environment they start in."""
+    executor_core._ensure_deterministic_environment()  # pyright: ignore[reportPrivateUsage] - the executor's own rule for its children's environment, applied before the check
+    admission.refuse_hidden_dependencies(
+        discovery.import_session_root(), loader_modules, executor_core.POOL_CHILDREN
+    )
+
+
 @dataclass(slots=True)
 class WorkerPool:
     """Manage engine-lifetime workers and per-run communication with them.
@@ -70,7 +82,6 @@ class WorkerPool:
     _manager: SyncManager | None = None
     _output_queue: mp.Queue[OutputMessage] | None = None
     _shutdown_event: threading.Event | None = None
-    remote_unreachable_event: threading.Event | None = field(init=False, default=None)
     _accepting: bool = True
     _in_run: bool = False
     _max_workers: int = 0
@@ -91,24 +102,18 @@ class WorkerPool:
         max_workers: int,
         loader_modules: Collection[str],
         idle_timeout_s: float | None = None,
-        track_remote_unreachable: bool = False,
     ) -> None:
         """Start a run without shrinking workers warmed by earlier runs.
 
-        The children's environment is prepared first, so the check of what they import
-        measures them in the environment they start in. That check, which can wait for probe
-        interpreters, runs on a worker thread, so the caller's event loop goes on. The executor
-        is acquired after it on the caller's thread: loky 3.7 keeps one per thread.
+        The check of what the workers import (``refuse_hidden_dependencies``), which can wait for
+        probe interpreters, runs on a worker thread, so the caller's event loop goes on. The
+        executor is acquired after it on the caller's thread: loky 3.7 keeps one per thread.
+        Then the run's output-queue manager spawns on a worker thread, so the caller's other
+        stages go on settling; a stop that lands meanwhile waits for that spawn.
         """
         if self._in_run:
             return
-        executor_core._ensure_deterministic_environment()  # pyright: ignore[reportPrivateUsage] - the executor's own rule for its children's environment, applied before the check
-        await anyio.to_thread.run_sync(
-            admission.refuse_hidden_dependencies,
-            discovery.import_session_root(),
-            loader_modules,
-            executor_core.POOL_CHILDREN,
-        )
+        await anyio.to_thread.run_sync(refuse_hidden_dependencies, loader_modules)
         self._max_workers = max(self._max_workers, max_workers)
         executor = self._executor
         fresh_workers = True
@@ -135,12 +140,9 @@ class WorkerPool:
         self._executor = executor
         self._sources_token = loaded_source.token()
         self._idle_timeout_s = idle_timeout_s
-        self._output_queue = typing.cast("mp.Queue[OutputMessage]", self._new_output_queue())
-        if track_remote_unreachable:
-            assert self._manager is not None
-            # EventProxy calls the queue's manager from each worker (inspect.getsource(EventProxy));
-            # a manager that cannot make it fails the run's start, as a failed Queue() does
-            self.remote_unreachable_event = self._manager.Event()
+        self._output_queue = typing.cast(
+            "mp.Queue[OutputMessage]", await anyio.to_thread.run_sync(self._new_output_queue)
+        )
         self._shutdown_event = threading.Event()
         self._accepting = True
         self._in_run = True
@@ -150,13 +152,10 @@ class WorkerPool:
 
         ``max_workers`` is the reloaded run's width; that many fresh workers start together.
         If starting them fails, the pool holds no executor and the next ``start()`` creates
-        one, as on first use. The children's environment is prepared before the check of what
-        they import, as in ``start()``.
+        one, as on first use. It checks what the workers import first, as ``start()`` does
+        (``refuse_hidden_dependencies``).
         """
-        executor_core._ensure_deterministic_environment()  # pyright: ignore[reportPrivateUsage] - the executor's own rule for its children's environment, applied before the check
-        admission.refuse_hidden_dependencies(
-            discovery.import_session_root(), loader_modules, executor_core.POOL_CHILDREN
-        )
+        refuse_hidden_dependencies(loader_modules)
         self._max_workers = max(self._max_workers, max_workers)
         self._executor = self._replace_executor(self._idle_timeout_s, warm_workers=max_workers)
         self._sources_token = loaded_source.token()
@@ -338,7 +337,6 @@ class WorkerPool:
         self._stop_keepalives()
         self._output_queue = None
         self._shutdown_event = None
-        self.remote_unreachable_event = None
         self._in_run = False
 
     def shutdown(self) -> None:
@@ -354,7 +352,6 @@ class WorkerPool:
             self._manager = None
         self._output_queue = None
         self._shutdown_event = None
-        self.remote_unreachable_event = None
 
     def hard_cancel(self) -> None:
         """Stop workers mid-stage and signal the drain thread to stop.
@@ -395,7 +392,6 @@ class WorkerPool:
                 self._shutdown_event.set()
             self._output_queue = None
             self._shutdown_event = None
-            self.remote_unreachable_event = None
 
     @staticmethod
     def _stop_workers(executor: loky.ProcessPoolExecutor) -> None:

@@ -87,7 +87,13 @@ def _tracked_expected(
     read_members = None
     if is_dir_hash(output_hash):
         read_members = functools.cache(
-            functools.partial(track.tracked_members, pathlib.Path(data_path), pvt_data, cache_dir)
+            functools.partial(
+                track.tracked_members,
+                pathlib.Path(data_path),
+                pvt_data,
+                cache_dir,
+                published=cache.Published(cache_dir),
+            )
         )
     import_sidecar = None
     if "source" in pvt_data:
@@ -235,6 +241,7 @@ async def _checkout_main_async(
     import_sidecars: Mapping[str, pathlib.Path] | None = None,
     *,
     explicit_targets: bool = False,
+    tracked_first: bool = False,
 ) -> list[_checkout_restore.RestoreOutcome]:
     """Main async checkout logic: what restoring each tracked file and stage output did.
 
@@ -251,6 +258,9 @@ async def _checkout_main_async(
     restore, but the whole-command control-path refusal still covers them. ``explicit_targets``
     keeps an empty selection after mapped expansion distinct from an untargeted checkout.
     ``import_sidecars`` maps an import's restored path to the ``.pvt`` it was parsed from.
+    ``tracked_first`` says that an untargeted checkout's tracked restores set a write bit that a
+    stage output's restore may need, so the tracked group runs first
+    (``_checkout_restore.restore_groups``).
 
     ``output_state_dirs`` maps each stage output's path to its stage's state directory.
     """
@@ -283,6 +293,7 @@ async def _checkout_main_async(
                 errors,
                 output_state_dirs,
                 failed=selected_failed,
+                cache_dir=cache_dir,
             )
         ]
     else:
@@ -292,7 +303,7 @@ async def _checkout_main_async(
         }
         await _checkout_restore.record_listing_lookup_errors(tracked_expected, behavior, errors)
         tracked_group = _checkout_restore.restore_group(
-            tracked_expected, {}, claims, behavior, errors, None
+            tracked_expected, {}, claims, behavior, errors, None, cache_dir=cache_dir
         )
         await _checkout_restore.record_listing_lookup_errors(stage_outputs, behavior, errors)
         groups = [
@@ -304,6 +315,7 @@ async def _checkout_main_async(
                 behavior,
                 errors,
                 output_state_dirs,
+                cache_dir=cache_dir,
             ),
         ]
     if behavior is _checkout_restore.CheckoutBehavior.FORCE:
@@ -322,6 +334,7 @@ async def _checkout_main_async(
         callback=callback,
         state_dir=state_dir,
         batch=batch,
+        in_order=tracked_first,
     )
 
 
@@ -448,7 +461,9 @@ def checkout(
     unreadable = list[tuple[pathlib.Path, str]]()
     listing_errors = dict[pathlib.Path, OSError]()
     import_sidecars = dict[str, pathlib.Path]()
-    member_skip = cli_helpers.own_member_skip(cache_dir, attribute_listing_errors=True)
+    member_skip = cli_helpers.own_member_skip(
+        cache_dir, attribute_listing_errors=True, refuse_unreadable_lock=True
+    )
 
     def skip(path: pathlib.Path, data: track.PvtData | None) -> bool:
         try:
@@ -464,40 +479,43 @@ def checkout(
                 import_sidecars[str(project.normalize_path(target))] = path
         return own
 
-    tracked_files = track.discover_pvt_files(
-        project_root,
-        skip=skip,
-        unreadable=unreadable,
-        warned=cli_helpers.warned_in_context(),
-    )
+    tracked_files = track.discover_pvt_files(project_root, skip=skip, unreadable=unreadable)
 
-    # Get stage output info from lock files (cached outputs only), each mapped stage expanded
-    # into its instances when its producer is current, as a run would expand it. A checkout with
-    # no targets restores the tracked files the workspace lacks before any stage reads them, so
-    # a producer that reads one is explained as if it were there, as the run after it would be.
+    # A checkout with no targets restores the tracked files with the stage outputs, so what those
+    # restores bring back and the write bits they set are foreseen for every such checkout of a
+    # pipeline (``cli_helpers.restorable_tracked_files``); where they set a bit, the stage outputs
+    # wait for them (``_checkout_restore.restore_groups``). With no pipeline no stage output
+    # waits for them, so nothing is foreseen. Each mapped stage is expanded into its instances
+    # when its producer is current, as a run would expand it, a producer that reads a tracked file
+    # the checkout restores explained as if it were there, a directory the restore links as the
+    # cache's whole tree being the symlink it becomes.
     pipeline = cli_decorators.get_pipeline_from_context()
+    restorable = (
+        cli_helpers.restorable_tracked_files(
+            cache_dir,
+            tracked_files,
+            checkout_modes=checkout_modes,
+            force=behavior is _checkout_restore.CheckoutBehavior.FORCE,
+            listing_errors=listing_errors,
+        )
+        if not targets and pipeline is not None
+        else None
+    )
     stage_outputs = dict[str, _checkout_restore.Expected]()
     output_state_dirs = dict[str, pathlib.Path]()
     unexpanded = list[_checkout_restore.RestoreOutcome]()
     if pipeline is not None:
-        restorable = (
-            cli_helpers.restorable_tracked_files(
-                cache_dir, tracked_files, listing_errors=listing_errors
-            )
-            if not targets and pipeline.list_templates()
-            else None
-        )
         source_errors = dict[types.ArtifactIdentity, OSError]()
         result, _ = cli_helpers.expand_mapped_stages(
-            restorable=restorable, listing_errors=source_errors
+            restorable=restorable,
+            listing_errors=source_errors,
+            pullable=True,
         )
         named = cli_helpers.mapped_target_names(list(targets), result)
         source_paths = dict[types.ArtifactIdentity, pathlib.Path]()
-        failed_mapped = {
-            name
-            for name in result["not_expanded"]
-            if pipeline.get_template(name)["source"] in source_errors
-        }
+        # A template the expansion refused is not restored, and the checkout fails it with the
+        # refusal's reason, as the run fails it
+        failed_mapped = {name for name in result["not_expanded"] if name in result["refused"]}
         if source_errors:
             store = cli_helpers.require_workspace_store()
             for identity, error in source_errors.items():
@@ -505,24 +523,26 @@ def checkout(
                 ref = next(out for out in producer["outs"] if out.identity == identity)
                 source_paths[identity] = store.resolve_display_path(ref)
                 listing_errors[source_paths[identity]] = error
-            unexpanded = [
-                _checkout_restore.RestoreOutcome(
-                    "failed",
-                    name,
-                    error=display.compose("Stage '{name}' not restored: {why}", name=name, why=why),
-                )
-                for name, why in result["not_expanded"].items()
-                if name in failed_mapped and (not explicit_targets or name in named)
-            ]
+        unexpanded = [
+            _checkout_restore.RestoreOutcome(
+                "failed",
+                name,
+                error=display.compose("Stage '{name}' not restored: {why}", name=name, why=why),
+            )
+            for name, why in result["not_expanded"].items()
+            if name in failed_mapped and (not explicit_targets or name in named)
+        ]
         targets = cli_helpers.require_expanded_targets(
             tuple(name for name in named if name not in failed_mapped), result
         )
         if explicit_targets:
-            # Keep each failed selected source in the normal selection and control-path checks.
+            # Keep each selected source whose listing failed in the normal selection and
+            # control-path checks.
             targets += tuple(
-                str(source_paths[pipeline.get_template(name)["source"]])
+                str(source_paths[source])
                 for name in dict.fromkeys(named)
                 if name in failed_mapped
+                and (source := pipeline.get_template(name)["source"]) in source_paths
             )
         stage_outputs, output_state_dirs = _get_stage_output_info(cache_dir)
 
@@ -552,6 +572,7 @@ def checkout(
                     listing_errors=listing_errors,
                     import_sidecars=import_sidecars,
                     explicit_targets=explicit_targets,
+                    tracked_first=restorable is not None and bool(restorable.writable),
                 )
             )
     finally:

@@ -8,12 +8,13 @@ import os
 import pathlib
 import pickle
 import stat
+import time
 from typing import TYPE_CHECKING, cast
 
 import pytest
 
 from pivot import config, exceptions, loaders, types
-from pivot.storage import cache, naming, ownership, store, track
+from pivot.storage import cache, naming, ownership, store, track, workspace
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -79,7 +80,9 @@ def test_workspace_store_commit_and_restore(tmp_path: pathlib.Path) -> None:
     output_path.unlink()
     assert not output_path.exists()
 
-    restored = workspace_store.restore_from_cache(ref, output_hash)
+    restored = workspace_store.restore_from_cache(
+        ref, output_hash, published=cache.Published(workspace_store.cache_dir)
+    )
     assert restored is True
     assert output_path.read_text() == "hello cache"
 
@@ -143,7 +146,9 @@ def test_workspace_store_keeps_a_tracked_file_that_lands_during_restore_staging(
     monkeypatch.setattr(cache, "_checkout_with_fallback", stage_then_copy_user_file)
 
     with pytest.raises(exceptions.OutputOwnershipError, match="user.txt.pvt"):
-        workspace_store.restore_from_cache(ref, output_hash)
+        workspace_store.restore_from_cache(
+            ref, output_hash, published=cache.Published(workspace_store.cache_dir)
+        )
 
     assert landed
     assert (output_path / "user.txt").read_text() == "user bytes"
@@ -499,7 +504,12 @@ def test_workspace_store_restores_over_a_directory_it_cannot_rename_aside(
     output_path, output_hash = _helper_cached_directory_output(workspace_store, ref)
     refused = _rename_failing_aside(monkeypatch, errno.EXDEV)
 
-    assert workspace_store.restore_from_cache(ref, output_hash) is True
+    assert (
+        workspace_store.restore_from_cache(
+            ref, output_hash, published=cache.Published(workspace_store.cache_dir)
+        )
+        is True
+    )
 
     assert refused == [output_path]
     assert sorted(path.name for path in output_path.iterdir()) == ["cached.txt"]
@@ -554,7 +564,9 @@ def test_workspace_store_restore_refuses_a_tracked_file_in_a_directory_it_cannot
     refused = _rename_failing_aside(monkeypatch, errno.EXDEV)
 
     with pytest.raises(exceptions.OutputOwnershipError, match=r"user\.txt\.pvt"):
-        workspace_store.restore_from_cache(ref, output_hash)
+        workspace_store.restore_from_cache(
+            ref, output_hash, published=cache.Published(workspace_store.cache_dir)
+        )
 
     assert refused == [output_path]
     assert sorted(path.name for path in output_path.iterdir()) == [
@@ -673,8 +685,19 @@ def test_workspace_store_restore_records_pvt_members_before_writing_them(
         assert not output_path.exists()
         recorded.append(dict(members))
 
-    claims = ownership.StageClaims(locked={}, no_commit={}, recorder=record, cache_dir=None)
-    assert workspace_store.restore_from_cache(ref, output_hash, claims=claims) is True
+    claims = ownership.StageClaims(
+        locked={},
+        no_commit={},
+        recorder=record,
+        cache_dir=None,
+        published=cache.Published(None),
+    )
+    assert (
+        workspace_store.restore_from_cache(
+            ref, output_hash, claims=claims, published=cache.Published(workspace_store.cache_dir)
+        )
+        is True
+    )
 
     assert recorded == [{ownership.normalized(notes): cache.hash_file(notes)[0]}]
     assert notes.read_text() == "stage notes"
@@ -910,7 +933,9 @@ def test_workspace_store_refuses_replacing_tracked_file_inside_directory_output(
     )
 
     with pytest.raises(exceptions.PivotError, match="user-owned"):
-        workspace_store.restore_from_cache(output_ref, output_hash)
+        workspace_store.restore_from_cache(
+            output_ref, output_hash, published=cache.Published(workspace_store.cache_dir)
+        )
 
     assert tracked_path.read_text() == "user input"
     assert sidecar_path.exists()
@@ -956,7 +981,10 @@ def test_preflighted_stage_swap_reuses_metadata_but_rechecks_user_files(
     output = tmp_path / "out"
     output.mkdir()
     target = ownership.ForcedRestore(
-        replacement=ownership.stage_output(output, "p/out"), restored=None, claims=None
+        replacement=ownership.stage_output(output, "p/out"),
+        restored=None,
+        claims=None,
+        published=cache.Published(tmp_path / ".pivot" / "cache" / "files"),
     )
     assert ownership.forced_restore_refusal(tmp_path, [target]) is None
     if user_file_lands:
@@ -990,6 +1018,312 @@ def test_prepare_output_checks_metadata_before_creating_its_parent(
         workspace.prepare_output(ref)
 
     assert list(metadata.iterdir()) == []
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root searches any directory")
+@pytest.mark.parametrize(
+    ("other", "first"),
+    [
+        ("unlistable-directory", "tree"),
+        ("lock-directory", "tree"),
+        ("unwritable-directory", "other"),
+    ],
+)
+def test_a_stage_restore_meets_the_tree_lookup_where_its_prediction_meets_it(
+    tmp_path: pathlib.Path, other: str, first: str
+) -> None:
+    """A stage's restore of a directory under a symlink checkout makes its checks before it
+    writes (the output's directory written and searched), then looks the cache's whole tree up
+    before it lists that directory or takes its lock (``cache._restore_directory_from_cache``).
+    Where the lookup fails (the tree's prefix directory this user cannot search) beside one other
+    fault, the restore meets the first of the two in that order, and so does its prediction, the
+    same checks with a prediction's ``foreseen``."""
+    cache_dir = tmp_path / "cache" / "files"
+    modes = [config.CheckoutMode.SYMLINK, config.CheckoutMode.COPY]
+    workspace_store = store.WorkspaceStore(
+        tmp_path, "pipe", {}, cache_dir=cache_dir, checkout_modes=modes
+    )
+    ref = _helper_ref("stage", None, types.ArtifactTag.DIRECTORY, loaders.PathOnly())
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "a.txt").write_text("a")
+    output_hash = cache.save_to_cache(source, cache_dir, checkout_modes=modes)
+    prefix = cache.tree_path(cache_dir, output_hash["hash"]).parent
+    assert prefix.is_dir(), "the symlink checkout published the tree"
+    data = tmp_path / "data"
+    data.mkdir()
+    state_dir = tmp_path / ".pivot"
+    state_dir.mkdir()
+    if other == "lock-directory":
+        (state_dir / "locks").write_text("a file where the restore makes its locks directory")
+    mode = {"unlistable-directory": 0o333, "unwritable-directory": 0o555}.get(other)
+
+    if mode is not None:
+        data.chmod(mode)
+    prefix.chmod(0)
+    try:
+        with pytest.raises(OSError) as foreseen:
+            workspace_store.restore_problem(
+                ref,
+                output_hash,
+                foreseen=cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir),
+                published=cache.Published(workspace_store.cache_dir),
+            )
+        with pytest.raises(OSError) as met:
+            workspace_store.restore_from_cache(
+                ref,
+                output_hash,
+                state_dir=state_dir,
+                published=cache.Published(workspace_store.cache_dir),
+            )
+    finally:
+        prefix.chmod(0o755)
+        data.chmod(0o755)
+
+    assert (type(foreseen.value), str(foreseen.value)) == (type(met.value), str(met.value))
+    assert pathlib.Path(str(met.value.filename)).is_relative_to(prefix) == (first == "tree")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes in any directory")
+def test_a_stage_restore_into_a_directory_it_cannot_write_names_that_directory(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A stage output is gone and its directory is read-only: the restore's checks before it
+    writes refuse with EACCES naming the directory, not the output it would make there, which
+    does not exist, and the prediction refuses in the same words."""
+    workspace_store = store.WorkspaceStore(
+        tmp_path, "pipe", {}, cache_dir=tmp_path / "cache" / "files"
+    )
+    ref = _helper_ref("stage", None, types.ArtifactTag.DATA, loaders.Text())
+    output_path = workspace_store.prepare_output(ref)
+    output_path.write_text("cached")
+    output_hash = helpers.commit_output(workspace_store, ref, output_path)
+    output_path.unlink()
+    data = tmp_path / "data"
+
+    data.chmod(0o555)
+    try:
+        with pytest.raises(PermissionError) as foreseen:
+            workspace_store.restore_problem(
+                ref,
+                output_hash,
+                foreseen=cache.ForeseenRestores(
+                    {}, workspace.Foreseen.empty(), tmp_path / ".pivot"
+                ),
+                published=cache.Published(workspace_store.cache_dir),
+            )
+        with pytest.raises(PermissionError) as met:
+            workspace_store.restore_from_cache(
+                ref, output_hash, published=cache.Published(workspace_store.cache_dir)
+            )
+    finally:
+        data.chmod(0o755)
+
+    expected = (f"this user cannot write in {data}", errno.EACCES, str(data))
+    assert [
+        (str(error.value), error.value.errno, error.value.filename) for error in (foreseen, met)
+    ] == [expected, expected]
+    assert not output_path.exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes in any directory")
+def test_a_stage_directory_restore_writes_where_its_stale_temporaries_removal_made_it_writable(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A stage's directory output is gone; its directory is this user's, read-only, and holds a
+    restore temporary older than an hour, an empty directory. The restore removes that temporary
+    first, which sets the directory's owner write bit, then stages the output there and restores
+    it. Its checks before it writes read that chmod (``cache.restore_preflight_problem``), and so
+    does the prediction, so neither refuses."""
+    cache_dir = tmp_path / "cache" / "files"
+    modes = [config.CheckoutMode.COPY]
+    workspace_store = store.WorkspaceStore(
+        tmp_path, "pipe", {}, cache_dir=cache_dir, checkout_modes=modes
+    )
+    ref = _helper_ref("stage", None, types.ArtifactTag.DIRECTORY, loaders.PathOnly())
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "a.txt").write_text("a")
+    output_hash = cache.save_to_cache(source, cache_dir, checkout_modes=modes)
+    data = tmp_path / "data"
+    data.mkdir()
+    stale = data / ".pivot_restore_stale"
+    stale.mkdir()
+    old = time.time() - 2 * 3600
+    os.utime(stale, (old, old))
+    state_dir = tmp_path / ".pivot"
+    published = cache.Published(workspace_store.cache_dir)
+
+    data.chmod(0o555)
+    try:
+        workspace_store.restore_problem(
+            ref,
+            output_hash,
+            foreseen=cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir),
+            published=published,
+        )
+        restored = workspace_store.restore_from_cache(
+            ref, output_hash, state_dir=state_dir, published=published
+        )
+    finally:
+        data.chmod(0o755)
+
+    assert restored is True
+    assert not stale.exists()
+    assert (tmp_path / store.relative_output_path(ref) / "a.txt").read_text() == "a"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes in any directory")
+def test_a_directory_restore_whose_tree_lookup_fails_leaves_no_write_bit_for_a_later_restore(
+    tmp_path: pathlib.Path,
+) -> None:
+    """As above, but the cache's whole-tree lookup of the directory fails (its prefix directory
+    this user cannot search), which the restore meets before it removes the stale temporary: the
+    directory keeps its mode, so a later restore of another stage's file output there cannot write
+    in it. A prediction of both restores, sharing one ``foreseen``, fails each as the run does: the
+    stale removal's chmod its checks before the call read is recorded only where the call makes
+    it (``cache.restore_problem``'s ``stale_writable``)."""
+    cache_dir = tmp_path / "cache" / "files"
+    modes = [config.CheckoutMode.SYMLINK, config.CheckoutMode.COPY]
+    workspace_store = store.WorkspaceStore(
+        tmp_path, "pipe", {}, cache_dir=cache_dir, checkout_modes=modes
+    )
+    directory_ref = _helper_ref("stage", None, types.ArtifactTag.DIRECTORY, loaders.PathOnly())
+    file_ref = _helper_ref("other", None, types.ArtifactTag.DATA, loaders.Text())
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "a.txt").write_text("a")
+    directory_hash = cache.save_to_cache(source, cache_dir, checkout_modes=modes)
+    (tmp_path / "other.txt").write_text("other")
+    file_hash = cache.save_to_cache(tmp_path / "other.txt", cache_dir, checkout_modes=modes)
+    prefix = cache.tree_path(cache_dir, directory_hash["hash"]).parent
+    assert prefix.is_dir(), "the symlink checkout published the tree"
+    data = tmp_path / "data"
+    data.mkdir()
+    stale = data / ".pivot_restore_stale"
+    stale.mkdir()
+    old = time.time() - 2 * 3600
+    os.utime(stale, (old, old))
+    state_dir = tmp_path / ".pivot"
+    published = cache.Published(workspace_store.cache_dir)
+    foreseen = cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir)
+    restores = [(directory_ref, directory_hash), (file_ref, file_hash)]
+    predicted = list[pytest.ExceptionInfo[OSError]]()
+    met = list[pytest.ExceptionInfo[OSError]]()
+
+    data.chmod(0o555)
+    prefix.chmod(0)
+    try:
+        for ref, output_hash in restores:
+            with pytest.raises(OSError) as error:
+                workspace_store.restore_problem(
+                    ref, output_hash, foreseen=foreseen, published=published
+                )
+            predicted.append(error)
+        for ref, output_hash in restores:
+            with pytest.raises(OSError) as error:
+                workspace_store.restore_from_cache(
+                    ref, output_hash, state_dir=state_dir, published=published
+                )
+            met.append(error)
+        mode = stat.S_IMODE(data.stat().st_mode)
+    finally:
+        prefix.chmod(0o755)
+        data.chmod(0o755)
+
+    assert mode == 0o555
+    assert [(type(error.value), str(error.value)) for error in predicted] == [
+        (type(error.value), str(error.value)) for error in met
+    ]
+    assert pathlib.Path(str(met[0].value.filename)).is_relative_to(prefix)
+    assert met[1].value.filename == str(data)
+
+
+def _helper_lock_refusal(
+    error: OSError | None, root: pathlib.Path
+) -> tuple[str, int | None, str] | None:
+    """What a refusal at a restore lock says: its class, its number and the directory holding the
+    lock file it names, relative to ``root``; None for no refusal."""
+    if error is None:
+        return None
+    return type(error).__name__, error.errno, os.path.relpath(os.path.dirname(error.filename), root)
+
+
+def _helper_removal_met(
+    workspace_store: store.WorkspaceStore,
+    output: pathlib.Path,
+    claims: ownership.StageClaims,
+    state_dir: pathlib.Path,
+) -> OSError | None:
+    """The error the run's removal of instance ``look@x``'s ``output`` raises
+    (``WorkspaceStore.remove_outputs``), or None where it removes it."""
+    try:
+        workspace_store.remove_outputs("look@x", [output], claims, state_dir=state_dir)
+    except OSError as error:
+        return error
+    return None
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes in any directory")
+@pytest.mark.usefixtures("set_project_root")
+@pytest.mark.parametrize(
+    ("unwritable", "said", "left", "gone"),
+    [
+        pytest.param(
+            "included/.pivot/locks",
+            ("PermissionError", errno.EACCES, "included/.pivot/locks"),
+            True,
+            [],
+            id="stage-lock-directory-unwritable",
+        ),
+        pytest.param(
+            ".pivot/locks", None, False, ["data/look@x.txt"], id="project-lock-directory-unwritable"
+        ),
+    ],
+)
+def test_an_instance_removal_is_foreseen_under_the_restore_lock_its_stage_s_state_directory_holds(
+    tmp_path: pathlib.Path,
+    unwritable: str,
+    said: tuple[str, int, str] | None,
+    left: bool,
+    gone: list[str],
+) -> None:
+    """Instance look@x keeps its state in a state directory of its own (``included/.pivot``, a
+    mapped stage of an included pipeline with its own root), not the project's (``.pivot``). The
+    run's removal of its output takes the output's restore lock in the stage's directory
+    (``WorkspaceStore.remove_outputs``), and so does the prediction
+    (``WorkspaceStore.remove_outputs_problem``, given that directory): where only the stage's
+    lock directory refuses the lock, both refuse and the output stays; where only the project's
+    does, both remove the output."""
+    cache_dir = tmp_path / "cache" / "files"
+    workspace_store = store.WorkspaceStore(tmp_path, "pipe", {}, cache_dir=cache_dir)
+    output = tmp_path / "data" / "look@x.txt"
+    output.parent.mkdir()
+    output.write_text("x")
+    project_state_dir = tmp_path / ".pivot"
+    stage_state_dir = tmp_path / "included" / ".pivot"
+    for state_dir in (project_state_dir, stage_state_dir):
+        (state_dir / "locks").mkdir(parents=True)
+    claims = ownership.StageClaims(
+        locked={},
+        no_commit={},
+        recorder=None,
+        cache_dir=cache_dir,
+        published=cache.Published(cache_dir),
+    )
+    foreseen = cache.ForeseenRestores({}, workspace.Foreseen.empty(), project_state_dir)
+    removed = list[pathlib.Path]()
+
+    (tmp_path / unwritable).chmod(0o555)
+    predicted = workspace_store.remove_outputs_problem(
+        "look@x", [output], claims, foreseen=foreseen, removed=removed, state_dir=stage_state_dir
+    )
+    met = _helper_removal_met(workspace_store, output, claims, stage_state_dir)
+
+    assert str(predicted) == str(met)
+    assert _helper_lock_refusal(predicted, tmp_path) == said
+    assert output.exists() is left
+    assert [path.relative_to(tmp_path).as_posix() for path in removed] == gone
 
 
 def test_metadata_controls_use_the_layout_captured_for_the_cache_key(

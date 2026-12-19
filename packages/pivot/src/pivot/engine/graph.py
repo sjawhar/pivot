@@ -33,7 +33,6 @@ __all__ = [
     "RunnableStages",
     "get_runnable_stages",
     "read_tracked_files",
-    "tracked_overlap",
     "get_consumers",
     "get_producer",
     "get_downstream_stages",
@@ -360,9 +359,7 @@ class RunnableStages(NamedTuple):
     error of ``errors`` whose stage is that stage or upstream of it. Empty in any other run."""
     present: list[tuple[str, pivot_types.ArtifactRef]]
     """Each dependency that no stage produces and that exists, or that the restore creates, with
-    its stage (``validate_dependency_sources``' ``present``), of every stage, left out or not:
-    for a caller to read them without checking the disk again (a dry run's notice,
-    ``status.restore_limits``)."""
+    its stage (``validate_dependency_sources``' ``present``), of every stage, left out or not."""
 
 
 def get_runnable_stages(
@@ -387,9 +384,9 @@ def get_runnable_stages(
     such a file when a dependency is the file, lies inside it, or is an existing directory that
     holds it, and it gets one error per such file. ``restored_tracked`` maps each missing tracked
     path that a restore brings back to every path the restore creates inside it, as its parts
-    relative to that path (``executor.core.find_missing_tracked_files``, for a dry run with
-    ``--checkout-missing``): a missing dependency the restore creates, or that holds a path the
-    restore creates, counts as one that exists, as the run finds it after its restore
+    relative to that path (``executor.core.verify_tracked_files`` without ``writes``, for a dry
+    run with ``--checkout-missing``): a missing dependency the restore creates, or that holds a
+    path the restore creates, counts as one that exists, as the run finds it after its restore
     (``_restore_creates``), so a directory among them that holds a missing tracked file leaves
     its stage out too. ``RunnableStages.present`` holds the dependencies found on disk or
     created by the restore.
@@ -562,22 +559,6 @@ def _restore_creates(
         return False
 
     return creates
-
-
-def tracked_overlap(tracked: Collection[str]) -> Callable[[pathlib.Path], str | None]:
-    """For the absolute normalized tracked paths ``tracked``, the function that gives the one an
-    absolute normalized path is or lies inside, else the first, sorted, of those it holds, else
-    None: ``storage.path_forms.overlapping`` of both forms of the path, each tracked path keyed
-    by both of its own (``path_forms.forms_trie``), as ``get_runnable_stages`` counts a missing
-    tracked file (``_tracked_file_errors``). So "is or lies inside" by either form comes before
-    "holds" by either: the tracked path that is or holds the path, by either form, is the one
-    whose restore brings that path back. The trie of ``tracked`` is built here, once."""
-    trie = path_forms.forms_trie(tracked)
-
-    def overlap(path: pathlib.Path) -> str | None:
-        return path_forms.overlapping(trie, *path_forms.forms(path))
-
-    return overlap
 
 
 def update_stage(g: nx.DiGraph[str], stage_name: str, new_info: RegistryStageInfo) -> None:
@@ -964,28 +945,56 @@ def get_execution_order(
     stages: list[str] | None = None,
     single_stage: bool = False,
 ) -> list[str]:
-    """Get execution order using DFS postorder traversal.
+    """Get execution order using DFS postorder traversal, started from each stage in the graph's
+    own order (the order its stages were added), over every stage, or over ``stages`` and the
+    stages they depend on alone. So the order of targets follows neither the process's string
+    hashing nor the other stages the DAG holds: a DAG rebuilt without some of those, as a
+    leave-out run rebuilds it, gives the same order.
 
     Args:
         graph: Stage-only DAG (from get_stage_dag)
         stages: Optional target stages to execute (default: all stages)
-        single_stage: If True, run only the specified stages without dependencies.
-            Stages are executed in the order provided, not DAG order.
+        single_stage: If True, run only the specified stages without dependencies, in the
+            order provided except that each comes after the others whose outputs it reads, as
+            the scheduler starts them.
 
     Returns:
-        List of stage names in execution order (dependencies first, unless single_stage)
+        List of stage names in execution order (dependencies first)
     """
     if stages:
         if single_stage:
-            return stages
-        subgraph = _get_subgraph(graph, stages)
-        return list(nx.dfs_postorder_nodes(subgraph))
+            return _targets_in_graph_order(graph, stages)
+        closure = _get_closure(graph, stages)
+        # graph.subgraph(closure) iterates a closure under half the graph in the order of its
+        # set, which follows the string hashing; a graph built from it in the graph's order
+        # iterates in that order
+        nodes = [node for node in graph.nodes if node in closure]
+        ordered: nx.DiGraph[str] = nx.DiGraph()
+        ordered.add_nodes_from(nodes)
+        ordered.add_edges_from((node, dep) for node in nodes for dep in graph.successors(node))
+        return list(nx.dfs_postorder_nodes(ordered))
 
     return list(nx.dfs_postorder_nodes(graph))
 
 
-def _get_subgraph(graph: nx.DiGraph[str], source_stages: list[str]) -> nx.DiGraph[str]:
-    """Get subgraph containing sources and all their dependencies.
+def _targets_in_graph_order(graph: nx.DiGraph[str], stages: list[str]) -> list[str]:
+    """``stages`` in the order given, each moved after the others of them it reads from."""
+    targets = set(stages)
+    needs = {
+        name: (set(graph.successors(name)) & targets) if name in graph else set[str]()
+        for name in stages
+    }
+    placed = list[str]()
+    waiting = list(stages)
+    while waiting:
+        ready = next(name for name in waiting if needs[name] <= set(placed))
+        placed.append(ready)
+        waiting.remove(ready)
+    return placed
+
+
+def _get_closure(graph: nx.DiGraph[str], source_stages: list[str]) -> set[str]:
+    """Get the sources and all their dependencies.
 
     Raises:
         StageNotFoundError: If any source stage is not in the graph.
@@ -1001,4 +1010,4 @@ def _get_subgraph(graph: nx.DiGraph[str], source_stages: list[str]) -> nx.DiGrap
     nodes = set[str]()
     for stage in source_stages:
         nodes.update(nx.dfs_postorder_nodes(graph, stage))
-    return graph.subgraph(nodes)
+    return nodes

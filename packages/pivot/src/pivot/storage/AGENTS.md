@@ -13,9 +13,8 @@ Test: `uv run pytest packages/pivot/tests/storage -n auto`.
   transaction (`StateDB.apply_deferred_writes`). Two exceptions: a worker records a `*.pvt` member
   in `nocommit:` before it writes the file (`ownership.record_members`); if that fails, the stage
   fails. A committed skip writes the stage's membership (`instance_of`) into its `nocommit:`
-  records under the artifact locks it holds (`worker.record_membership`); if that fails, it is
+  records under the artifact locks it holds (`settle.record_membership`); if that fails, it is
   logged and the stage stays skipped.
-- Dependency generations live only in StateDB (`dep:`), never in lock files.
 - Writes go through `StateDB._write_transaction`: its flock on `pivot-write.lock` only adds a
   timeout (`PivotDBWriteTimeoutError`); LMDB serializes the writers.
 - `hash:` keys are absolute paths and `inode:` keys are device and inode numbers (both describe one machine's
@@ -25,6 +24,8 @@ Test: `uv run pytest packages/pivot/tests/storage -n auto`.
 ## File-hash write-back
 - A command that reads or writes workspace files saves each file's hash: pass `pending=` to
   `cache.hash_file`/`hash_directory`, then `state.save_file_hashes` or `state.FileHashBatch`.
+  A run's predictions (`--dry-run`, `--explain`) are the exception: they take the run's own path
+  with its writes off (`writes=False`), and a hash save is one of those writes.
 - Hash-cache saves are best-effort (`state.save_best_effort`, `StateDB.save_many_best_effort`):
   a failed save never fails the command.
 

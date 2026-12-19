@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 import enum
+import errno
+import fcntl
+import functools
+import hashlib
 import importlib
 import os
 import pathlib
@@ -9,7 +13,10 @@ import threading
 import time
 from typing import Any, Protocol, cast
 
-from pivot import loaders, types
+import pytest
+
+from pivot import exceptions, loaders, types
+from pivot.storage import workspace
 
 
 class _LockMode(enum.IntEnum):
@@ -324,6 +331,250 @@ def test_flock_status_callback_invoked(tmp_path: pathlib.Path) -> None:
     assert callback_calls[0][0] == key
     assert callback_calls[0][1] is _FlockLockMode.WRITE
     assert callback_calls[0][2] >= 0.0
+
+
+def _helper_free_at_once(lock_dir: pathlib.Path, key: str) -> bool:
+    """Whether WRITE on ``key`` can be taken without waiting, on the lock file the service uses
+    for it: nothing holds a lock on it."""
+    fd = os.open(lock_dir / hashlib.sha256(key.encode()).hexdigest(), os.O_CREAT | os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(fd)
+    return True
+
+
+def test_flock_wait_ends_when_its_stop_flag_is_set(tmp_path: pathlib.Path) -> None:
+    """A wait for a lock another holder keeps ends once its stop flag is set, long before the
+    holder lets go: the waiter raises ``RunStopped`` and gives back the lock it took first."""
+    lock_dir = tmp_path / "locks"
+    holder = _FlockLockService(lock_dir).acquire_many(
+        [_helper_make_request("held", _FlockLockMode.WRITE)]
+    )
+    stop = threading.Event()
+    waiting = threading.Event()
+    raised = list[BaseException]()
+
+    def _on_status(_key: str, _mode: object, _elapsed: float) -> None:
+        waiting.set()
+
+    def _waiter() -> None:
+        try:
+            _FlockLockService(lock_dir).acquire_many(
+                [
+                    _helper_make_request("first", _FlockLockMode.WRITE),
+                    _helper_make_request("held", _FlockLockMode.READ),
+                ],
+                on_status=_on_status,
+                stop=stop,
+            )
+        except BaseException as exc:  # noqa: BLE001 - the test reads what the wait raised
+            raised.append(exc)
+
+    thread = threading.Thread(target=_waiter, daemon=True)
+    try:
+        thread.start()
+        assert waiting.wait(timeout=10), "the waiter never waited for the held lock"
+        assert not _helper_free_at_once(lock_dir, "first"), "the waiter took first before held"
+        stop.set()
+        thread.join(timeout=5)
+        ended = not thread.is_alive()
+        first_free = _helper_free_at_once(lock_dir, "first")
+    finally:
+        holder.release()
+    thread.join(timeout=10)
+
+    assert ended, "the wait went on after its stop flag was set"
+    assert [type(exc) for exc in raised] == [exceptions.RunStopped], raised
+    assert first_free, "the stopped waiter kept the lock it took first"
+
+
+def test_flock_stop_flag_takes_a_free_lock(tmp_path: pathlib.Path) -> None:
+    """A stop flag ends only a wait: a lock that is free is taken while it is set."""
+    stop = threading.Event()
+    stop.set()
+    with _FlockLockService(tmp_path / "locks").acquire_many(
+        [_helper_make_request("free", _FlockLockMode.WRITE)], stop=stop
+    ):
+        assert not _helper_free_at_once(tmp_path / "locks", "free")
+
+
+def test_flock_meets_the_check_its_predictions_make_before_any_lock(tmp_path: pathlib.Path) -> None:
+    """The run's acquisition raises the error its predictions foresee (``acquire_problem``)
+    before it waits for any lock: with the first key's lock held and the second key's lock file
+    a directory, it raises that check's error at once, where taking the locks in turn would wait
+    for the first key's (and here, with its stop flag set, end in ``RunStopped``)."""
+    lock_dir = tmp_path / "locks"
+    holder = _FlockLockService(lock_dir).acquire_many(
+        [_helper_make_request("first", _FlockLockMode.WRITE)]
+    )
+    (lock_dir / hashlib.sha256(b"second").hexdigest()).mkdir()
+    requests = [
+        _helper_make_request("first", _FlockLockMode.WRITE),
+        _helper_make_request("second", _FlockLockMode.WRITE),
+    ]
+    stop = threading.Event()
+    stop.set()
+    waited = list[str]()
+
+    def _on_status(key: str, _mode: object, _elapsed: float) -> None:
+        waited.append(key)
+
+    raised: BaseException | None = None
+    try:
+        _FlockLockService(lock_dir).acquire_many(requests, on_status=_on_status, stop=stop)
+    except BaseException as exc:  # noqa: BLE001 - the test reads what the acquisition raised
+        raised = exc
+    finally:
+        holder.release()
+    predicted = _flock_mod.acquire_problem(lock_dir, requests, workspace.DISK)
+
+    assert isinstance(predicted, IsADirectoryError), predicted
+    assert (type(raised), str(raised)) == (type(predicted), str(predicted)), raised
+    assert waited == [], "the run waited for a lock before the check its predictions make"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root creates directories whatever the mode")
+def test_flock_names_a_lock_directory_it_cannot_make_as_its_predictions_do(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The lock directory and its parent are missing below a directory this user cannot write in:
+    the make fails at that parent, and the run's acquisition raises the error its predictions
+    foresee (``acquire_problem``), which names the lock directory, not the parent."""
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    lock_dir = locked / "state" / "locks"
+    requests = [_helper_make_request("first", _FlockLockMode.WRITE)]
+    locked.chmod(0o555)
+    try:
+        with pytest.raises(OSError) as raised:
+            _FlockLockService(lock_dir).acquire_many(requests)
+        predicted = _flock_mod.acquire_problem(lock_dir, requests, workspace.DISK)
+    finally:
+        locked.chmod(0o755)
+
+    assert isinstance(predicted, PermissionError), predicted
+    assert (type(raised.value), str(raised.value)) == (type(predicted), str(predicted)), raised
+    assert raised.value.filename == str(lock_dir), raised
+
+
+def _helper_open_interrupted_at_second(
+    real: Any,
+    lock_dir: pathlib.Path,
+    opened: list[int],
+    path: os.PathLike[str] | str,
+    flags: int,
+    mode: int = 0o777,
+) -> int:
+    """``os.open``, which raises ``KeyboardInterrupt`` at the second lock file opened in
+    ``lock_dir``, as a Ctrl-C between two opens; ``opened`` gets each descriptor it gave out."""
+    if pathlib.Path(path).parent != lock_dir:
+        return real(path, flags, mode)
+    if opened:
+        raise KeyboardInterrupt
+    fd = real(path, flags, mode)
+    opened.append(fd)
+    return fd
+
+
+def _helper_close_if_open_on(fd: int, path: pathlib.Path) -> bool:
+    """Whether ``fd`` is still open on ``path``'s file, closing it if so."""
+    try:
+        held = os.fstat(fd)
+    except OSError:
+        return False
+    if not os.path.samestat(held, os.stat(path)):
+        return False
+    os.close(fd)
+    return True
+
+
+def test_flock_closes_its_lock_files_when_interrupted_between_opens(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An interrupt at the second lock file's open, which is no ``OSError``, leaves the first lock
+    file's descriptor closed."""
+    lock_dir = tmp_path / "locks"
+    opened = list[int]()
+    monkeypatch.setattr(
+        os, "open", functools.partial(_helper_open_interrupted_at_second, os.open, lock_dir, opened)
+    )
+    with pytest.raises(KeyboardInterrupt):
+        _FlockLockService(lock_dir).acquire_many(
+            [
+                _helper_make_request("first", _FlockLockMode.WRITE),
+                _helper_make_request("second", _FlockLockMode.WRITE),
+            ]
+        )
+    monkeypatch.undo()
+
+    assert len(opened) == 1, opened
+    first = lock_dir / hashlib.sha256(b"first").hexdigest()
+    assert not _helper_close_if_open_on(opened[0], first), "the first lock file stayed open"
+
+
+def _helper_statvfs_refusing(
+    real: Any, refused: str, path: os.PathLike[str] | str
+) -> os.statvfs_result:
+    """``os.statvfs``, which raises ``ENOSYS`` for ``refused``, as a filesystem without statfs."""
+    if os.fspath(path) == refused:
+        raise OSError(errno.ENOSYS, os.strerror(errno.ENOSYS), os.fspath(path))
+    return real(path)
+
+
+def test_flock_takes_a_lock_whose_filesystem_gives_no_statfs(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The lock file's filesystem gives no statfs (``os.statvfs`` raises ``ENOSYS`` for it), so no
+    read tells a read-only mount there: the check its predictions make (``acquire_problem``)
+    finds nothing, and the run's acquisition takes the lock, as its open does."""
+    lock_dir = tmp_path / "locks"
+    lock_dir.mkdir()
+    lock_file = lock_dir / hashlib.sha256(b"first").hexdigest()
+    lock_file.touch()
+    requests = [_helper_make_request("first", _FlockLockMode.WRITE)]
+    monkeypatch.setattr(
+        os, "statvfs", functools.partial(_helper_statvfs_refusing, os.statvfs, str(lock_file))
+    )
+
+    try:
+        predicted = _flock_mod.acquire_problem(lock_dir, requests, workspace.DISK)
+    except OSError as raised:
+        predicted = raised
+    assert predicted is None, f"the prediction refused: {predicted}"
+    with _FlockLockService(lock_dir).acquire_many(requests):
+        assert not _helper_free_at_once(lock_dir, "first"), "the run took no lock"
+
+
+def _helper_lexists_after_mkdir(
+    real: Any, made: pathlib.Path, path: os.PathLike[str] | str
+) -> bool:
+    """``os.path.lexists``, which first makes ``made`` when asked about it, as another settle of
+    the same run makes the lock directory between the check's two reads."""
+    if os.fspath(path) == os.fspath(made):
+        made.mkdir(exist_ok=True)
+    return real(path)
+
+
+def test_flock_takes_its_locks_when_another_settle_makes_their_directory_meanwhile(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The lock directory appears between the check's read that finds no directory and its read
+    of what stands there: the check finds nothing and the run takes the lock, as concurrent
+    settles of one run do."""
+    lock_dir = tmp_path / "locks"
+    requests = [_helper_make_request("first", _FlockLockMode.WRITE)]
+    monkeypatch.setattr(
+        os.path,
+        "lexists",
+        functools.partial(_helper_lexists_after_mkdir, os.path.lexists, lock_dir),
+    )
+
+    assert _flock_mod.acquire_problem(lock_dir, requests, workspace.DISK) is None
+    with _FlockLockService(lock_dir).acquire_many(requests):
+        assert not _helper_free_at_once(lock_dir, "first"), "the run took no lock"
 
 
 def test_flock_crash_recovery_fd_close(tmp_path: pathlib.Path) -> None:

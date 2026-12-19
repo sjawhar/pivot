@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import contextlib
 import enum
-import functools
 import logging
 import operator
 import os
@@ -34,7 +33,7 @@ from typing import TYPE_CHECKING, NamedTuple, NewType, TypedDict, cast
 
 import xxhash
 
-from pivot import display, exceptions
+from pivot import display, exceptions, read_warnings
 from pivot.storage import cache
 from pivot.types import ArtifactIdentity, DirHash, DirManifestEntry
 
@@ -406,15 +405,38 @@ class OnStale(enum.Enum):
     """Refuse it at once, for ``pivot verify``: a fresh clone has no cache to fall back on."""
 
 
-@functools.cache
-def _warn_stale(problem: str) -> None:
-    """Warn once per process for each committed listing a read had to pass over, naming what
-    puts it right."""
-    logger.warning(
-        "%s; using the cache's copy of that listing. %s",
-        problem,
-        exceptions.CorruptListingError.REMEDY,
+# The check of a committed listing a read takes, keying the warning about one it passes over
+# (``read_warnings.warn_once``): a read that takes the file, or finds none, forgets it.
+_COMMITTED_CHECK = "committed listing"
+
+
+def _warn_stale(source: pathlib.Path | str, problem: str, commit: str | None) -> None:
+    """Warn about the committed listing at ``source`` that a read had to pass over, naming what
+    puts it right, once per process while that file is unchanged on disk, and again when the
+    problem comes back after a read took the file (``_read_clean``). A file read at a git
+    revision (``source`` given as text, which names the revision as given) is keyed on the
+    commit it was read at (``commit``), which never changes, so a revision that moves to another
+    commit (``HEAD``, a branch) is warned about again."""
+    message = (
+        f"{problem}; using the cache's copy of that listing. "
+        + exceptions.CorruptListingError.REMEDY
     )
+    if isinstance(source, str):
+        assert commit is not None, "bytes read at a revision come from a commit"
+        read_warnings.warn_once_at_commit(logger, source, commit, message, check=_COMMITTED_CHECK)
+    else:
+        read_warnings.warn_once(
+            logger, source, read_warnings.mtime_ns(source), message, check=_COMMITTED_CHECK
+        )
+
+
+def _read_clean(source: pathlib.Path | str | None) -> None:
+    """A read found nothing to pass over in the committed listing at ``source`` (it took the
+    file, or found none): forget a warning given before about that workspace file, so it is
+    given again if its problem comes back (``_COMMITTED_CHECK``). A file at a commit never
+    changes."""
+    if source is not None and not isinstance(source, str):
+        read_warnings.forget(logger, source, _COMMITTED_CHECK)
 
 
 _DIRECTORY_IN_THE_WAY = (
@@ -457,15 +479,51 @@ class _CachedListing(NamedTuple):
     path: pathlib.Path
 
 
+def _check_cached(
+    data: bytes, record: DirHash, path: pathlib.Path, *, recorded_by: str
+) -> _CachedListing:
+    """``data``, the bytes of the cache's listing object at ``path``, checked against ``record``
+    (``check``, naming ``path`` and ``recorded_by``). Bytes of another hash raise
+    ``CachedListingHashError`` with ``check``'s message."""
+    try:
+        return _CachedListing(check(data, record, path, recorded_by=recorded_by), path)
+    except exceptions.CorruptListingError as e:
+        raise exceptions.CachedListingHashError(str(e)) from e
+
+
+def _downloaded(
+    cache_dir: pathlib.Path, record: DirHash, data: bytes, *, recorded_by: str
+) -> _CachedListing:
+    """``data``, the bytes a remote read downloaded at ``record``'s hash, as the cache object
+    that download puts at its path in the configured cache (``cache.get_cache_path``), checked
+    as the run's read of that object checks it (``_check_cached``)."""
+    path = cache.get_cache_path(cache_dir, record["hash"])
+    return _check_cached(data, record, path, recorded_by=recorded_by)
+
+
+def _downloaded_bytes(published: cache.Published, directory_hash: str) -> bytes | None:
+    """The bytes the run's downloads put at ``directory_hash`` in the cache, which lacks that
+    object now, as ``published`` foresees them: the listing a row's read downloaded
+    (``cache.Published.listings``), else the bytes of any object a download publishes there,
+    read from the remote (``cache.Published.object_bytes``), such as an empty file at an empty
+    directory's hash; None where no download puts one there or those bytes cannot be read."""
+    members = published.listings.get(directory_hash)
+    return encode(members) if members is not None else published.object_bytes(directory_hash)
+
+
 def _read_cached(
     cache_dir: pathlib.Path | None,
     record: DirHash,
     *,
     notice: bool,
     recorded_by: str = LOCK_OR_PVT_RECORDS,
+    published: cache.Published | None = None,
 ) -> _CachedListing | None:
     """The cache's listing object at ``record``'s hash (``cache.resolve_cache_object_path``),
-    its bytes checked against ``record`` (``check``), or None with no cache or no such object.
+    its bytes checked against ``record`` (``_check_cached``), or None with no cache or no such
+    object. Where neither the configured nor the legacy cache holds it, what the run's downloads
+    put there (``published``, ``_downloaded_bytes``; None answers as an empty one) is that
+    object, as the run reads it once the download put it there (``_downloaded``).
     The lookup's ``OSError`` (a prefix directory this user cannot search) is raised as it is.
     An object that cannot be read raises ``ListingUnavailableError`` from the ``OSError``,
     naming the object and the operating system's reason (``_unreadable_reason``). An object
@@ -475,7 +533,10 @@ def _read_cached(
         return None
     cached = cache.resolve_cache_object_path(cache_dir, record["hash"], notice=notice)
     if cached is None:
-        return None
+        downloaded = None if published is None else _downloaded_bytes(published, record["hash"])
+        if downloaded is None:
+            return None
+        return _downloaded(cache_dir, record, downloaded, recorded_by=recorded_by)
     try:
         data = cached.read_bytes()
     except FileNotFoundError:
@@ -483,11 +544,12 @@ def _read_cached(
         return None
     except OSError as e:
         raise exceptions.ListingUnavailableError(_unreadable_reason(cached, e)) from e
-    try:
-        checked = check(data, record, cached, recorded_by=recorded_by)
-    except exceptions.CorruptListingError as e:
-        raise exceptions.CachedListingHashError(str(e)) from e
-    return _CachedListing(checked, cached)
+    return _check_cached(data, record, cached, recorded_by=recorded_by)
+
+
+def _cache_object_name(record: DirHash) -> str:
+    """How ``parse`` names the cache's listing object at ``record``'s hash, wherever it sits."""
+    return f"cache object {record['hash']}"
 
 
 def _resolve(
@@ -500,19 +562,29 @@ def _resolve(
     problem: exceptions.CorruptListingError | None = None,
     dangling_target: str | None = None,
     recorded_by: str = LOCK_OR_PVT_RECORDS,
+    commit: str | None = None,
+    published: cache.Published | None = None,
 ) -> tuple[CheckedBytes, pathlib.Path | str]:
     """The checked bytes of ``record``'s listing and the name ``parse`` gives where they came
     from, by the one rule every reader follows.
 
     ``found`` is the committed listing's bytes (at ``source``: a workspace file, or a file at
-    a git revision), None when there is none; ``problem`` says why a file there could not be
-    read. Committed bytes that hash to ``record`` are taken, once the cache object at
-    ``record``'s hash, when there is one, is checked to hold the same bytes. Bytes that do not,
-    or a file that cannot be read, are passed over for the cache object, which is checked and
-    never changes (``on_stale`` says whether with a warning, or refuses them at once): a shared
-    input listing that a later run of another stage moved on, a lock reverted without its
-    listing, a merge, or a run interrupted between writing the listing and the lock. Only when
-    the cache lacks that object too is the committed file refused.
+    a git revision, read at the git commit ``commit``), None when there is none; ``problem``
+    says why a file there could not be read. Committed bytes that hash to ``record`` are taken,
+    once the cache object at ``record``'s hash, when there is one, is checked to hold the same
+    bytes. Bytes that do not, or a file that cannot be read, are passed over for the cache
+    object, which is checked and never changes (``on_stale`` says whether with a warning, or
+    refuses them at once): a shared input listing that a later run of another stage moved on, a
+    lock reverted without its listing, a merge, or a run interrupted between writing the listing
+    and the lock. Only when the cache lacks that object too is the committed file refused.
+
+    ``published`` is what the run's downloads put into the cache before this read
+    (``cache.Published``; the run's is empty). Where the cache lacks the object, what a row's
+    read downloaded at its hash stands in for it (``_read_cached``): a committed file that is
+    missing or passed over gives way to it, with the same warning, as it gives way to that cache
+    object in the run. Committed bytes that hash to ``record`` are compared with the cache's own
+    object only: a downloaded object sits at its own hash, so it could differ from them only by
+    an XXH64 collision.
 
     ``dangling_target`` is the target ``os.readlink`` gave for a symlink at ``source`` whose
     target does not exist. Such a link gives no bytes, as when no file is there: it is never a
@@ -537,6 +609,7 @@ def _resolve(
             problem = e
         else:
             cached = _read_cached(cache_dir, record, notice=notice, recorded_by=recorded_by)
+            _read_clean(source)
             if cached is None:
                 return checked, source
             if cached.data != checked:
@@ -545,16 +618,21 @@ def _resolve(
                     + f"though both hash to directory {record['hash']}; refuse an XXH64 collision"
                 )
             return checked, source
+    if problem is None:
+        _read_clean(source)
     if problem is not None and on_stale is OnStale.REFUSE:
         raise problem
-    cached = _read_cached(cache_dir, record, notice=notice, recorded_by=recorded_by)
+    cached = _read_cached(
+        cache_dir, record, notice=notice, recorded_by=recorded_by, published=published
+    )
     if cached is not None:
         if problem is not None:
             if notice:
-                _warn_stale(str(problem))
+                assert source is not None, "only a named file gives a problem"
+                _warn_stale(source, str(problem), commit)
             else:
                 logger.debug("%s; using the cache's copy of that listing", problem)
-        return cached.data, f"cache object {record['hash']}"
+        return cached.data, _cache_object_name(record)
     if problem is not None:
         if cache_dir is None:
             raise problem
@@ -589,6 +667,7 @@ def _read_located(
     *,
     on_stale: OnStale = OnStale.WARN,
     recorded_by: str = LOCK_OR_PVT_RECORDS,
+    published: cache.Published | None = None,
 ) -> tuple[CheckedBytes, pathlib.Path | str]:
     """``_resolve`` for the listing file at ``committed`` in the workspace. An entry there that
     cannot give its bytes (a directory or a symlink to one, a file this user cannot read, a
@@ -617,6 +696,7 @@ def _read_located(
         problem=problem,
         dangling_target=dangling_target,
         recorded_by=recorded_by,
+        published=published,
     )
 
 
@@ -705,14 +785,33 @@ def read(
     *,
     on_stale: OnStale = OnStale.WARN,
     recorded_by: str = LOCK_OR_PVT_RECORDS,
+    published: cache.Published | None = None,
 ) -> DirListing:
-    """The listing ``record`` names, by the workspace file at ``committed`` or the cache
-    (``_resolve``), parsed. Each refusal of its hash, count or size names ``recorded_by``, who
-    records the directory: ``LOCK_OR_PVT_RECORDS``, or ``RUN_CACHE_ROW_RECORDS`` for a row's."""
+    """The listing ``record`` names, by the workspace file at ``committed`` or the cache as the
+    run's downloads leave it (``published``, ``_resolve``; None answers as an empty one, the
+    run's), parsed. Each refusal of its hash, count or size names ``recorded_by``, who records
+    the directory: ``LOCK_OR_PVT_RECORDS``, or ``RUN_CACHE_ROW_RECORDS`` for a row's."""
     data, source = _read_located(
-        committed, record, cache_dir, on_stale=on_stale, recorded_by=recorded_by
+        committed,
+        record,
+        cache_dir,
+        on_stale=on_stale,
+        recorded_by=recorded_by,
+        published=published,
     )
     return parse(data, record, source, recorded_by=recorded_by)
+
+
+def read_downloaded(
+    members: DirListing, record: DirHash, cache_dir: pathlib.Path, *, recorded_by: str
+) -> DirListing:
+    """``members``, a listing a remote read downloaded at ``record``'s hash, as ``read`` reads
+    the cache object that download leaves under the object root ``cache_dir``: its hash checked
+    by ``_read_cached``'s rule (``_downloaded``, naming the object's path in the cache), then its
+    file count and size by ``parse``, naming the object as ``_resolve`` names it. So each
+    refusal, which names ``recorded_by``, reads as the run's read of that object reads."""
+    cached = _downloaded(cache_dir, record, encode(members), recorded_by=recorded_by)
+    return parse(cached.data, record, _cache_object_name(record), recorded_by=recorded_by)
 
 
 def read_found(
@@ -721,13 +820,21 @@ def read_found(
     record: DirHash,
     cache_dir: pathlib.Path | None,
     *,
+    commit: str | None,
     recorded_by: str = LOCK_OR_PVT_RECORDS,
 ) -> DirListing:
-    """The listing ``record`` names, by committed bytes read from elsewhere (``found``, a file
-    at a git revision or in another repository, named ``source``; None when there is none) or
-    the cache (``_resolve``), parsed; hash, count and size refusals name ``recorded_by``."""
+    """The listing ``record`` names, by committed bytes read at a git revision (``found``, the
+    file named ``source`` at ``commit``; None when there is none, and ``commit`` None when the
+    revision names no commit) or the cache (``_resolve``), parsed; hash, count and size
+    refusals name ``recorded_by``."""
     data, where = _resolve(
-        found, source, record, cache_dir, on_stale=OnStale.WARN, recorded_by=recorded_by
+        found,
+        source,
+        record,
+        cache_dir,
+        on_stale=OnStale.WARN,
+        recorded_by=recorded_by,
+        commit=commit,
     )
     return parse(data, record, where, recorded_by=recorded_by)
 

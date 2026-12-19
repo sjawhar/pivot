@@ -240,7 +240,7 @@ def test_a_row_pushed_from_one_path_restores_the_stage_at_another(
     the stage from that row (`pivot repro --remote-run-cache`) with no run, and holds copy 1's
     output. Were either path, or the project root, in the run key, copy 2 would look the row up
     at another key and run the stage."""
-    bucket = shared._s3_bucket(moto_services["s3"])
+    bucket = helpers.s3_bucket(moto_services["s3"])
     made = shared._clones(
         tmp_path,
         bucket.remote,

@@ -3,6 +3,7 @@ from __future__ import annotations
 import concurrent.futures
 import errno
 import fcntl
+import functools
 import logging
 import mmap
 import multiprocessing
@@ -13,6 +14,7 @@ import re
 import shutil
 import stat
 import sys
+import tempfile
 import time
 from typing import TYPE_CHECKING, Any, cast
 
@@ -20,8 +22,18 @@ import pytest
 import xxhash
 
 from pivot import exceptions, project
-from pivot.storage import cache, listing, ownership, regular_file, state, track
-from pivot.types import DirHash, FileHash, HashInfo, is_dir_hash
+from pivot.storage import (
+    cache,
+    listing,
+    mounts,
+    ownership,
+    regular_file,
+    removal,
+    state,
+    track,
+    workspace,
+)
+from pivot.types import DirHash, DirManifestEntry, FileHash, HashInfo, is_dir_hash
 from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support
 
 if TYPE_CHECKING:
@@ -698,6 +710,84 @@ def test_restore_directory_from_cache(tmp_path: pathlib.Path) -> None:
     assert (test_dir / "file.txt").exists()
 
 
+def _helper_restore_again(
+    path: pathlib.Path, output_hash: HashInfo, cache_dir: pathlib.Path
+) -> bool:
+    """Remove the output at ``path`` and restore it from the cache through its tree."""
+    cache.remove_output(path)
+    return cache.restore_from_cache(
+        path, output_hash, cache_dir, checkout_mode=cache.CheckoutMode.SYMLINK
+    )
+
+
+def _helper_tree_warnings(caplog: pytest.LogCaptureFixture, tree: pathlib.Path) -> list[str]:
+    return [record.getMessage() for record in caplog.records if str(tree) in record.getMessage()]
+
+
+def test_a_restore_names_a_tree_whose_marker_holds_another_listing_once_until_it_changes(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A restore that passes over a whole-directory tree, whose marker holds the bytes of another
+    listing, for the tree's files restores them one by one and names the tree once while its
+    marker is unchanged on disk, however many restores read it, and again once it changes."""
+    test_dir = tmp_path / "mydir"
+    test_dir.mkdir()
+    (test_dir / "file.txt").write_text("content")
+    cache_dir = tmp_path / "cache"
+    output_hash = cache.save_to_cache(test_dir, cache_dir, checkout_mode=cache.CheckoutMode.SYMLINK)
+    assert is_dir_hash(output_hash)
+    tree = cache.tree_path(cache_dir, output_hash["hash"])
+    helpers.mark_for_another_listing(tree)
+    marker = tree.with_name(tree.name + cache.TREE_MARKER_SUFFIXES[0])
+    os.utime(marker, ns=(1_000_000_000, 1_000_000_000))
+
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.cache"):
+        restored = [_helper_restore_again(test_dir, output_hash, cache_dir) for _ in range(2)]
+        once = _helper_tree_warnings(caplog, tree)
+        os.utime(marker, ns=(2_000_000_000, 2_000_000_000))
+        restored.append(_helper_restore_again(test_dir, output_hash, cache_dir))
+
+    assert restored == [True] * 3
+    assert (test_dir / "file.txt").read_text() == "content"
+    assert len(once) == 1, once
+    assert _helper_tree_warnings(caplog, tree) == once * 2
+
+
+def test_a_restore_names_a_damaged_tree_again_once_a_restore_found_it_whole(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A restore that passes over an unmarked whole-directory tree holding a file its listing
+    does not names the tree. A restore that finds the tree whole again shows that problem
+    gone, so one that finds the same damage again names it again, though its marker is again
+    missing, as it was the first time."""
+    test_dir = tmp_path / "mydir"
+    test_dir.mkdir()
+    (test_dir / "file.txt").write_text("content")
+    cache_dir = tmp_path / "cache"
+    output_hash = cache.save_to_cache(test_dir, cache_dir, checkout_mode=cache.CheckoutMode.SYMLINK)
+    assert is_dir_hash(output_hash)
+    tree = cache.tree_path(cache_dir, output_hash["hash"])
+    marker = tree.with_name(tree.name + cache.TREE_MARKER_SUFFIXES[0])
+    stray = tree / "stray.txt"
+    tree.chmod(0o755)
+
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.cache"):
+        marker.unlink()
+        stray.write_text("stray")
+        restored = [_helper_restore_again(test_dir, output_hash, cache_dir) for _ in range(2)]
+        once = _helper_tree_warnings(caplog, tree)
+        stray.unlink()
+        restored.append(_helper_restore_again(test_dir, output_hash, cache_dir))
+        marker.unlink()
+        stray.write_text("stray")
+        restored.append(_helper_restore_again(test_dir, output_hash, cache_dir))
+
+    assert restored == [True] * 4
+    assert sorted(path.name for path in test_dir.iterdir()) == ["file.txt"]
+    assert len(once) == 1, once
+    assert _helper_tree_warnings(caplog, tree) == once * 2
+
+
 def test_restore_directory_hardlink_mode(tmp_path: pathlib.Path) -> None:
     """restore_from_cache restores directories with hardlink mode."""
     test_dir = tmp_path / "mydir"
@@ -1032,7 +1122,10 @@ def test_a_siblings_sweep_never_removes_a_backup_under_its_check(
     for name in ("one", "two"):
         os.utime(data / name, (two_hours_ago, two_hours_ago))
     target = ownership.ForcedRestore(
-        replacement=ownership.stage_output(one, "b/one"), restored=hashes["one"], claims=None
+        replacement=ownership.stage_output(one, "b/one"),
+        restored=hashes["one"],
+        claims=None,
+        published=cache.Published(cache_dir),
     )
 
     def sibling_sweeps_then_check(entry: pathlib.Path) -> None:
@@ -1300,7 +1393,7 @@ def test_cleanup_preserves_recent_temps(tmp_path: pathlib.Path) -> None:
 
     assert recent_temp.exists()
     # Cleanup
-    cache._clear_path(recent_temp)
+    removal.clear_path(recent_temp)
 
 
 def test_cleanup_skips_symlinks_via_is_dir(tmp_path: pathlib.Path) -> None:
@@ -1783,6 +1876,7 @@ def test_directory_restore_keeps_a_fresh_backup_that_gained_a_tracked_file(
         replacement=ownership.stage_output(target, "stage/out"),
         restored=output_hash,
         claims=None,
+        published=cache.Published(cache_dir),
     )
 
     def check(entry: pathlib.Path) -> None:
@@ -3726,38 +3820,6 @@ def test_missing_cache_objects_reads_a_whole_tree_where_the_restore_starts_from_
 
 
 @pytest.mark.parametrize(
-    ("kind", "named"),
-    [
-        pytest.param("fifo", "a FIFO", id="fifo"),
-        pytest.param("symlink_to_device", "a device", id="symlink_to_device"),
-    ],
-)
-def test_missing_linked_objects_refuses_an_object_swapped_for_a_fifo_or_a_device_at_once(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, kind: str, named: str
-) -> None:
-    """With ``readable``, each object the lookup finds is opened as ``open_regular_file`` opens
-    it, not by a plain open: a FIFO or a device swapped in for the object once the lookup found
-    it raises ``NotAFileError`` naming that kind and the object, at once, where a plain open of
-    the FIFO waits for a writer and one of ``/dev/null`` passes. Each call must return within
-    the hard timeout of ``helpers.call_without_waiting``."""
-    cache_dir = tmp_path / "cache" / "files"
-    source = tmp_path / "data.csv"
-    source.write_text("data")
-    output_hash = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
-    cache_object = cache.get_cache_path(cache_dir, output_hash["hash"])
-    helpers.swap_cache_object_after_lookup(monkeypatch, cache_object, kind)
-
-    with pytest.raises(exceptions.NotAFileError) as raised:
-        helpers.call_without_waiting(
-            lambda: cache.missing_linked_objects(output_hash, None, cache_dir, readable=True),
-            lambda: helpers.free_fifo(cache_object),
-            timeout=10,
-        )
-
-    assert (raised.value.kind, raised.value.filename) == (named, str(cache_object))
-
-
-@pytest.mark.parametrize(
     "old_suffix",
     [
         pytest.param(".layout-checked", id="pivot-0.3.4-layout-checked"),
@@ -4260,14 +4322,14 @@ def test_sweep_reports_and_skips_a_temporary_entry_it_cannot_remove(
     prefix = cache_dir / "ab"
     stuck = prefix / f"{cache._CACHE_TEMP_PREFIX}theirs"
     (stuck / "sub").mkdir(parents=True)
-    real_clear = cache._clear_path
+    real_clear = removal.clear_path
 
     def _clear_unless_theirs(path: pathlib.Path) -> None:
         if path == stuck:
             raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path / "sub"))
         real_clear(path)
 
-    monkeypatch.setattr(cache, "_clear_path", _clear_unless_theirs)
+    monkeypatch.setattr(removal, "clear_path", _clear_unless_theirs)
     src = tmp_path / "src"
     hashed = _helper_hashed_tree(src)
 
@@ -4443,7 +4505,7 @@ def test_make_writable_and_retry_makes_parent_writable(tmp_path: pathlib.Path) -
             pathlib.Path(path).unlink()
 
         # The retry should succeed after chmod
-        cache._make_writable_and_retry(mock_unlink, str(test_file), OSError("test"))
+        removal._make_writable_and_retry(mock_unlink, str(test_file), OSError("test"))
         assert not test_file.exists()
     finally:
         # Cleanup
@@ -4466,7 +4528,7 @@ def test_make_writable_and_retry_handles_directory(tmp_path: pathlib.Path) -> No
             pathlib.Path(path).rmdir()
 
         # Should make directory writable and allow rmdir
-        cache._make_writable_and_retry(mock_rmdir, str(ro_dir), OSError("test"))
+        removal._make_writable_and_retry(mock_rmdir, str(ro_dir), OSError("test"))
         assert call_count == 1
         assert not ro_dir.exists()
     finally:
@@ -4486,7 +4548,7 @@ def test_make_writable_and_retry_reraises_the_real_error_for_os_open(
     original = PermissionError("cannot open directory")
     try:
         with pytest.raises(OSError) as excinfo:
-            cache._make_writable_and_retry(os.open, str(unreadable), original)  # pyright: ignore[reportArgumentType] - shutil.rmtree hands os.open here at runtime; the test exercises that mismatch
+            removal._make_writable_and_retry(os.open, str(unreadable), original)  # pyright: ignore[reportArgumentType] - shutil.rmtree hands os.open here at runtime; the test exercises that mismatch
         assert excinfo.value is original
     finally:
         os.chmod(unreadable, 0o755)
@@ -4981,6 +5043,7 @@ def test_only_missing_refuses_a_tracked_member_that_lands_after_its_scan(
         replacement=ownership.stage_output(output, "p/out"),
         restored=output_hash,
         claims=None,
+        published=cache.Published(cache_dir),
         restored_members=members,
     )
     landed = False
@@ -5100,3 +5163,903 @@ def test_walk_artifact_members_stack_allowed_directory_keeps_members(
         cache.walk_artifact_members(str(root), "", None, files, dirs, [])
         assert [name for name, _ in files] == ["a/" * depth + "leaf.txt"]
         assert len(dirs) == depth
+
+
+# =============================================================================
+# What staging an object in the cache meets, foreseen
+# =============================================================================
+
+
+def _helper_object_path(tmp_path: pathlib.Path) -> pathlib.Path:
+    """Where the cache whose object root is ``tmp_path/cache/files``, made with no prefix
+    directory in it, keeps an object."""
+    files = tmp_path / "cache" / "files"
+    files.mkdir(parents=True)
+    return cache.get_cache_path(files, "a7661f1db14d7e65")
+
+
+def _helper_object_root_replaced(kind: str, path: pathlib.Path) -> None:
+    """An entry of ``kind`` (``helpers.occupy``) in place of the object root above ``path``."""
+    files = path.parent.parent
+    files.rmdir()
+    helpers.occupy(files, kind)
+
+
+def _helper_lock_occupied(kind: str, path: pathlib.Path) -> None:
+    """``path``'s prefix directory made, with an entry of ``kind`` (``helpers.occupy``) at its
+    lock's path."""
+    path.parent.mkdir()
+    helpers.occupy(path.parent / cache.PREFIX_LOCK, kind)
+
+
+def _helper_unreadable_lock(path: pathlib.Path) -> None:
+    _helper_lock_occupied("regular_file", path)
+    (path.parent / cache.PREFIX_LOCK).chmod(0)
+
+
+def _helper_unreadable_prefix(path: pathlib.Path) -> None:
+    """``path``'s prefix directory made with no lock and no read bit: the new lock records no
+    sweep, so staging sweeps the directory first, and its read of the directory fails."""
+    path.parent.mkdir()
+    path.parent.chmod(0o300)
+
+
+def _helper_killed_temporary(path: pathlib.Path) -> None:
+    """``path``'s prefix directory, this user's at mode 0o555, holding its lock, which records no
+    sweep within the hour, and a temporary a killed pivot left; both untouched for two hours."""
+    prefix = path.parent
+    prefix.mkdir()
+    lock = prefix / cache.PREFIX_LOCK
+    lock.write_text("")
+    temporary = prefix / ".pivot_tmp_killed0123"
+    temporary.write_text("")
+    killed = time.time() - 2 * 3600
+    for entry in (lock, temporary):
+        os.utime(entry, (killed, killed))
+    prefix.chmod(0o555)
+
+
+_STAGING_FAULTS: dict[str, Callable[[pathlib.Path], object]] = {
+    "nothing": lambda _: None,
+    "a file at the prefix": lambda path: helpers.occupy(path.parent, "regular_file"),
+    "a symlink loop at the prefix": lambda path: helpers.occupy(path.parent, "symlink_loop"),
+    "a file at the object root": functools.partial(_helper_object_root_replaced, "regular_file"),
+    "a symlink loop at the object root": functools.partial(
+        _helper_object_root_replaced, "symlink_loop"
+    ),
+    "an object root this user cannot write": lambda path: path.parent.parent.chmod(0o555),
+    "a directory at the lock": functools.partial(_helper_lock_occupied, "directory"),
+    "a socket at the lock": functools.partial(_helper_lock_occupied, "socket"),
+    "a symlink to nothing at the lock": functools.partial(
+        _helper_lock_occupied, "dangling_symlink"
+    ),
+    "a lock this user cannot read": _helper_unreadable_lock,
+    "a prefix this user cannot read": _helper_unreadable_prefix,
+    "a killed pivot's temporary in a prefix this user cannot write": _helper_killed_temporary,
+}
+# The faults the staging passes: the sweep of a killed pivot's temporary sets the owner write
+# bit of a prefix directory this user owns
+_STAGING_PASSES = frozenset(
+    {"nothing", "a killed pivot's temporary in a prefix this user cannot write"}
+)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the faults deny")
+@pytest.mark.parametrize("fault", list(_STAGING_FAULTS))
+def test_staging_problem_is_the_error_staging_the_object_meets(
+    tmp_path: pathlib.Path, fault: str
+) -> None:
+    """A download into the cache stages each object it brings (``staged_cache_file``), and a
+    prediction, which downloads nothing, foresees what that staging meets (``staging_problem``):
+    the same error, naming the same path, and none where the staging succeeds. Where the prefix
+    directory's lock records no sweep within the hour, the staging first sweeps the temporaries
+    killed pivots left there, and removing one sets the directory's owner write bit, so the
+    prediction reads that bit (``workspace.Foreseen``) as the staging finds it."""
+    path = _helper_object_path(tmp_path)
+    _STAGING_FAULTS[fault](path)
+
+    foreseen = cache.staging_problem(path, workspace.Foreseen.empty())
+    met: OSError | None = None
+    try:
+        with cache.staged_cache_file(path):
+            pass
+    except OSError as error:
+        met = error
+
+    assert [
+        None if error is None else (error.errno, str(error.filename)) for error in (foreseen, met)
+    ] == [None if met is None else (met.errno, str(met.filename))] * 2
+    assert (met is None) == (fault in _STAGING_PASSES), met
+
+
+def test_staging_problem_on_a_read_only_mount_names_the_lock(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a filesystem mounted read-only, staging an object fails at the open of its prefix
+    directory's lock, which it makes where none is: EROFS, naming the lock, whether one is there
+    or not."""
+    path = _helper_object_path(tmp_path)
+    path.parent.mkdir()
+    helpers.mount_read_only(monkeypatch, path.parent.parent)
+    lock_path = path.parent / cache.PREFIX_LOCK
+
+    absent = cache.staging_problem(path, workspace.Foreseen.empty())
+    lock_path.write_text("")
+    present = cache.staging_problem(path, workspace.Foreseen.empty())
+
+    assert [
+        None if problem is None else (problem.errno, problem.filename)
+        for problem in (absent, present)
+    ] == [(errno.EROFS, str(lock_path))] * 2
+
+
+def _helper_stored_file(tmp_path: pathlib.Path) -> tuple[pathlib.Path, FileHash, pathlib.Path]:
+    """A file stored in the cache at ``tmp_path/cache/files``, not executable, the record of it,
+    and the path data/skip/consume.txt it is restored to, which does not exist."""
+    cache_dir = tmp_path / "cache" / "files"
+    source = tmp_path / "source.txt"
+    source.write_text("content")
+    source.chmod(0o644)
+    stored = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
+    record: FileHash = {"hash": stored["hash"], "isexec": False}
+    return tmp_path / "data" / "skip" / "consume.txt", record, cache_dir
+
+
+def _helper_met(restore: Callable[[], object]) -> OSError | exceptions.CacheError:
+    """The error ``restore`` raises, which must raise one."""
+    try:
+        restore()
+    except (OSError, exceptions.CacheError) as error:
+        return error
+    raise AssertionError("the restore succeeded")
+
+
+def _helper_words(error: BaseException | bool | None) -> tuple[str, object, object] | bool | None:
+    """What a restore error says: its class and, for an ``OSError``, its number and the path it
+    names, else its message; a restore that is no error (None, or False for an absent object)
+    says that."""
+    if error is None or isinstance(error, bool):
+        return error
+    if isinstance(error, OSError):
+        return type(error).__name__, error.errno, str(error.filename)
+    return type(error).__name__, str(error), None
+
+
+@pytest.mark.parametrize("dangling", ["data", "data/skip"], ids=["above", "own-directory"])
+def test_restore_problem_foresees_a_symlink_to_nothing_on_the_way_as_the_restore_meets_it(
+    tmp_path: pathlib.Path, dangling: str
+) -> None:
+    """A symlink to nothing stands at a directory the restore makes on its way to the output,
+    above it or the output's own directory: the restore's make of that directory fails on it
+    with EEXIST, naming it, and so does the prediction of the restore."""
+    path, stored, cache_dir = _helper_stored_file(tmp_path)
+    link = tmp_path / dangling
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(tmp_path / "nowhere")
+
+    foreseen = cache.restore_preflight_problem(path, stored, cache_dir)
+    met = _helper_met(lambda: cache.restore_from_cache(path, stored, cache_dir))
+
+    assert (
+        _helper_words(foreseen)
+        == _helper_words(met)
+        == ("FileExistsError", errno.EEXIST, str(link))
+    )
+
+
+@pytest.mark.parametrize(
+    "modes",
+    [[cache.CheckoutMode.HARDLINK], [cache.CheckoutMode.SYMLINK, cache.CheckoutMode.HARDLINK]],
+    ids=["hardlink", "symlink-hardlink"],
+)
+@pytest.mark.parametrize("held", [True, False], ids=["held", "downloaded"])
+def test_restore_problem_foresees_a_link_to_an_object_of_another_executable_bit(
+    tmp_path: pathlib.Path, modes: list[cache.CheckoutMode], held: bool
+) -> None:
+    """The output is recorded executable and its object is not, and no COPY is among the
+    checkout modes: a link would give the file the object's bit, so the restore refuses it
+    (``CacheModeCollisionError``) before it changes the output, and so does the prediction. An
+    object the cache does not hold yet is foreseen as the download publishes it, read-only and
+    not executable."""
+    path, stored, cache_dir = _helper_stored_file(tmp_path)
+    recorded: FileHash = {"hash": stored["hash"], "isexec": True}
+    object_path = cache.get_cache_path(cache_dir, stored["hash"])
+    content = object_path.read_bytes()
+    if not held:
+        object_path.chmod(0o644)
+        object_path.unlink()
+
+    foreseen = cache.restore_problem(
+        path,
+        recorded,
+        cache_dir,
+        cache.ForeseenRestores({}, workspace.Foreseen.empty(), tmp_path / ".pivot"),
+        checkout_modes=modes,
+    )
+    if not held:
+        with cache.staged_cache_file(object_path) as staged:
+            staged.write_bytes(content)
+            staged.chmod(0o444)
+            cache.publish_cache_object(staged, object_path)
+    met = _helper_met(
+        lambda: cache.restore_from_cache(path, recorded, cache_dir, checkout_modes=modes)
+    )
+
+    assert isinstance(met, exceptions.CacheModeCollisionError), met
+    assert _helper_words(foreseen) == _helper_words(met)
+    assert not path.exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-000 object")
+@pytest.mark.parametrize(
+    "modes",
+    [
+        [cache.CheckoutMode.COPY],
+        [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY],
+        [cache.CheckoutMode.HARDLINK],
+    ],
+    ids=["copy", "hardlink-copy", "hardlink"],
+)
+def test_restore_problem_foresees_an_unreadable_member_of_a_directory_restored_file_by_file(
+    tmp_path: pathlib.Path, modes: list[cache.CheckoutMode]
+) -> None:
+    """A directory restored file by file opens each member's object (a copy reads it, a link's
+    staged entry is opened through it): one member object this user cannot read fails the
+    restore with EACCES, naming that object, as the prediction names it."""
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "a.txt").write_text("a")
+    (source / "b.txt").write_text("b")
+    cache_dir = tmp_path / "cache" / "files"
+    stored = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
+    assert is_dir_hash(stored)
+    members = cache.cached_listing(cache_dir, stored)
+    assert members is not None
+    unreadable = cache.get_cache_path(cache_dir, members["files"][1]["hash"])
+    unreadable.chmod(0)
+    path = tmp_path / "data" / "out"
+
+    foreseen = cache.restore_problem(
+        path,
+        stored,
+        cache_dir,
+        cache.ForeseenRestores({}, workspace.Foreseen.empty(), tmp_path / ".pivot"),
+        members=members,
+        checkout_modes=modes,
+    )
+    met = _helper_met(
+        lambda: cache.restore_from_cache(
+            path, stored, cache_dir, checkout_modes=modes, members=members
+        )
+    )
+
+    assert (
+        _helper_words(foreseen)
+        == _helper_words(met)
+        == ("PermissionError", errno.EACCES, str(unreadable))
+    )
+    assert not path.exists()
+
+
+@pytest.mark.parametrize(
+    "modes",
+    [[cache.CheckoutMode.HARDLINK], [cache.CheckoutMode.SYMLINK]],
+    ids=["hardlink", "symlink"],
+)
+@pytest.mark.parametrize("inside", [True, False], ids=["object-inside", "object-outside"])
+def test_restore_problem_foresees_a_link_refusal_only_where_the_object_lies_in_the_refused_cache(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    modes: list[cache.CheckoutMode],
+    inside: bool,
+) -> None:
+    """The run's registration refused this process's links into one cache: with no COPY among
+    its modes, the restore refuses a link to an object inside that cache
+    (``refuse_unregistered_link``) and links an object outside it. A prediction given the same
+    refused roots (``unregistered_roots``) foresees the refusal, in the run's words, in the first
+    case and none in the second."""
+    path, stored, cache_dir = _helper_stored_file(tmp_path)
+    refused_root = cache_dir.parent if inside else tmp_path / "other-cache"
+    refused_root.mkdir(exist_ok=True)
+    refused = cache.unregistered_roots(refused_root, [refused_root])
+    monkeypatch.setattr(cache, "_UNREGISTERED_ROOTS", dict[str, str]())
+
+    foreseen = cache.restore_problem(
+        path,
+        stored,
+        cache_dir,
+        cache.ForeseenRestores(refused, workspace.Foreseen.empty(), tmp_path / ".pivot"),
+        checkout_modes=modes,
+    )
+    cache.refuse_links_from(refused_root, [refused_root])
+    if not inside:
+        assert foreseen is None
+        assert cache.restore_from_cache(path, stored, cache_dir, checkout_modes=modes)
+        return
+    met = _helper_met(
+        lambda: cache.restore_from_cache(path, stored, cache_dir, checkout_modes=modes)
+    )
+
+    assert type(met) is exceptions.CacheError, met
+    assert _helper_words(foreseen) == _helper_words(met)
+    assert not path.exists()
+
+
+@pytest.mark.parametrize(
+    "modes",
+    [[cache.CheckoutMode.HARDLINK], [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY]],
+    ids=["hardlink", "hardlink-copy"],
+)
+@pytest.mark.parametrize("outside", [0, 1], ids=["first-outside", "second-outside"])
+def test_restore_problem_takes_each_member_on_its_side_of_the_refused_cache(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    modes: list[cache.CheckoutMode],
+    outside: int,
+) -> None:
+    """A directory of two files is restored file by file from a cache whose links the run's
+    registration refuses, and one member's object lies outside that cache (its prefix directory
+    links to another place): the restore decides each object by where it lies, linking the one
+    outside and, for the one inside, copying it where COPY is among the modes, else refusing the
+    link at that member, after the members before it. The prediction decides each member alike
+    and ends where and as the restore ends."""
+    path, stored, members, cache_dir = _helper_stored_directory(tmp_path, cache.CheckoutMode.COPY)
+    prefixes = [cache.get_cache_path(cache_dir, entry["hash"]).parent for entry in members["files"]]
+    assert prefixes[0] != prefixes[1], "each member's object has a prefix directory of its own"
+    elsewhere = tmp_path / "elsewhere" / prefixes[outside].name
+    elsewhere.parent.mkdir()
+    shutil.move(prefixes[outside], elsewhere)
+    prefixes[outside].symlink_to(elsewhere)
+    refused_root = cache_dir.parent
+    refused = cache.unregistered_roots(refused_root, [refused_root])
+    monkeypatch.setattr(cache, "_UNREGISTERED_ROOTS", dict[str, str]())
+
+    foreseen = cache.restore_problem(
+        path,
+        stored,
+        cache_dir,
+        cache.ForeseenRestores(refused, workspace.Foreseen.empty(), tmp_path / ".pivot"),
+        members=members,
+        checkout_modes=modes,
+    )
+    cache.refuse_links_from(refused_root, [refused_root])
+    if cache.CheckoutMode.COPY in modes:
+        assert foreseen is None
+        assert cache.restore_from_cache(
+            path, stored, cache_dir, checkout_modes=modes, members=members
+        )
+        return
+    met = _helper_met(
+        lambda: cache.restore_from_cache(
+            path, stored, cache_dir, checkout_modes=modes, members=members
+        )
+    )
+
+    inside = cache.get_cache_path(cache_dir, members["files"][1 - outside]["hash"])
+    assert type(met) is exceptions.CacheError, met
+    assert str(inside) in str(met)
+    assert _helper_words(foreseen) == _helper_words(met)
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("bound", [True, False], ids=["two-mount-points", "one-mount-point"])
+def test_restore_problem_foresees_a_hard_link_across_mount_points_of_one_filesystem(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, bound: bool
+) -> None:
+    """The kernel refuses a hard link between two mount points even of one filesystem (bind
+    mounts share a device), with EXDEV. Where the mount table puts the cache and the output's
+    directory on two mount points of one device, a hardlink-only restore meets that, as the
+    mount table tells (``mounts.mount_point``): the prediction names the object and the link as
+    the checkout does. On one mount point it links."""
+    path, stored, cache_dir = _helper_stored_file(tmp_path)
+    path.parent.mkdir(parents=True)
+    device = os.stat(tmp_path).st_dev
+    points = [tmp_path / "cache", tmp_path / "data"] if bound else [tmp_path]
+    table = tmp_path / "mountinfo"
+    table.write_text(
+        "".join(
+            f"{index} 1 {os.major(device)}:{os.minor(device)} / {os.path.realpath(point)} rw"
+            + " - ext4 /dev/bound rw\n"
+            for index, point in enumerate(points, start=2)
+        )
+    )
+    monkeypatch.setattr(mounts, "_MOUNTINFO", table)
+    monkeypatch.setattr(mounts, "_MOUNTS_MEMO", mounts._MountsMemo())
+
+    foreseen = cache.restore_problem(
+        path,
+        stored,
+        cache_dir,
+        cache.ForeseenRestores({}, workspace.Foreseen.empty(), tmp_path / ".pivot"),
+        checkout_modes=[cache.CheckoutMode.HARDLINK],
+    )
+
+    if bound:
+        assert isinstance(foreseen, OSError)
+        object_path = cache.get_cache_path(cache_dir, stored["hash"])
+        assert (foreseen.errno, foreseen.filename, foreseen.filename2) == (
+            errno.EXDEV,
+            str(object_path),
+            str(path),
+        )
+    else:
+        assert foreseen is None
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root renames any entry of a sticky directory")
+@pytest.mark.parametrize("kind", ["file", "directory"])
+def test_restore_problem_foresees_a_sticky_directory_refusing_the_swap(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """The output's directory is sticky, and another user owns both it and the entry the restore
+    replaces: the kernel refuses the restore's rename of its staged file over that entry, or of
+    that directory aside (EPERM), so the restore fails, naming the output, not a random staging
+    name, and changes nothing. The prediction foresees that error in the same words. Without
+    root no test makes another user own an entry, so the prediction reads another user as the
+    owner of the directory and of the entry (``os.stat``, ``os.lstat``), and the run's rename
+    meets EPERM."""
+    stored: HashInfo
+    members = None
+    if kind == "file":
+        path, stored, cache_dir = _helper_stored_file(tmp_path)
+        path.parent.mkdir(parents=True)
+        path.write_text("old")
+        method = "replace"
+    else:
+        path, stored, members, cache_dir = _helper_stored_directory(
+            tmp_path, cache.CheckoutMode.COPY
+        )
+        (path / "old").mkdir(parents=True)
+        method = "rename"
+    path.parent.chmod(0o1777)
+    real = getattr(pathlib.Path, method)
+
+    def refused(self: pathlib.Path, target: str | os.PathLike[str]) -> pathlib.Path:
+        moved = pathlib.Path(target) if method == "replace" else self
+        if moved == path:
+            # As the kernel's rename error, with both names (the fourth argument is winerror)
+            raise PermissionError(
+                errno.EPERM, os.strerror(errno.EPERM), str(self), None, str(target)
+            )
+        return real(self, target)
+
+    modes = [cache.CheckoutMode.COPY]
+    with monkeypatch.context() as other_user:
+        helpers.stat_names_another_owner(other_user, path.parent, path)
+        foreseen = cache.restore_problem(
+            path,
+            stored,
+            cache_dir,
+            cache.ForeseenRestores({}, workspace.Foreseen.empty(), tmp_path / ".pivot"),
+            members=members,
+            checkout_modes=modes,
+        )
+    monkeypatch.setattr(pathlib.Path, method, refused)
+    met = _helper_met(
+        lambda: cache.restore_from_cache(
+            path, stored, cache_dir, checkout_modes=modes, members=members
+        )
+    )
+
+    assert _helper_words(met) == ("PermissionError", errno.EPERM, str(path))
+    assert str(foreseen) == str(met)
+    assert [entry.name for entry in path.parent.iterdir()] == [path.name]
+    if kind == "file":
+        assert path.read_text() == "old"
+    else:
+        assert [entry.name for entry in path.iterdir()] == ["old"]
+
+
+def test_restore_replaces_a_symlink_output_into_a_read_only_cache_as_foreseen(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The output is a symlink into a cache on a filesystem mounted read-only, and its record now
+    names another object that cache holds. A COPY restore stages its copy beside the link and
+    renames it over the link, writes in the output's own directory, so it replaces the link, and
+    the stage's preflight and the prediction foresee nothing: the read-only check reads where the
+    write lands, not the link's target."""
+    path, stored, cache_dir = _helper_stored_file(tmp_path)
+    old = tmp_path / "old.txt"
+    old.write_text("old")
+    linked = cache.save_to_cache(old, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
+    path.parent.mkdir(parents=True)
+    path.symlink_to(cache.get_cache_path(cache_dir, linked["hash"]))
+    helpers.mount_read_only(monkeypatch, tmp_path / "cache")
+    modes = [cache.CheckoutMode.COPY]
+    state_dir = tmp_path / ".pivot"
+    foreseen = cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir)
+
+    preflight = cache.restore_preflight_problem(
+        path, stored, cache_dir, foreseen, checkout_modes=modes
+    )
+    predicted = cache.restore_problem(path, stored, cache_dir, foreseen, checkout_modes=modes)
+    restored = cache.restore_from_cache(
+        path, stored, cache_dir, checkout_modes=modes, state_dir=state_dir
+    )
+
+    assert (preflight, predicted, restored) == (None, None, True)
+    assert not path.is_symlink()
+    assert path.read_text() == "content"
+
+
+def test_restore_removes_a_killed_symlink_restore_s_link_into_a_read_only_cache_as_foreseen(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A killed SYMLINK-mode restore left its staging entry beside the output as a symlink into a
+    cache on a filesystem mounted read-only. The restore's cleanup unlinks that link, a write in
+    the output's own directory, then restores, and the prediction foresees the removal passing,
+    not the cache's read-only mount."""
+    path, stored, cache_dir = _helper_stored_file(tmp_path)
+    path.parent.mkdir(parents=True)
+    staging = cache.restore_staging_path(path)
+    staging.symlink_to(cache.get_cache_path(cache_dir, stored["hash"]))
+    helpers.mount_read_only(monkeypatch, tmp_path / "cache")
+    modes = [cache.CheckoutMode.COPY]
+    state_dir = tmp_path / ".pivot"
+
+    predicted = cache.restore_problem(
+        path,
+        stored,
+        cache_dir,
+        cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir),
+        checkout_modes=modes,
+    )
+    restored = cache.restore_from_cache(
+        path, stored, cache_dir, checkout_modes=modes, state_dir=state_dir
+    )
+
+    assert (predicted, restored) == (None, True)
+    assert not os.path.lexists(staging)
+    assert path.read_text() == "content"
+
+
+@pytest.fixture
+def other_device_dir(tmp_path: pathlib.Path) -> Generator[pathlib.Path]:
+    """A directory on another device than ``tmp_path``, removed afterwards; skips where this
+    machine has none (``/dev/shm`` on the same device, or none to write)."""
+    shm = pathlib.Path("/dev/shm")
+    if not os.access(shm, os.W_OK) or os.stat(shm).st_dev == os.stat(tmp_path).st_dev:
+        pytest.skip("no writable directory on another device than the test's")
+    made = pathlib.Path(tempfile.mkdtemp(dir=shm))
+    try:
+        yield made
+    finally:
+        shutil.rmtree(made, ignore_errors=True)
+
+
+@pytest.mark.parametrize(
+    "modes",
+    [[cache.CheckoutMode.HARDLINK], [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY]],
+    ids=["hardlink", "hardlink-copy"],
+)
+def test_restore_problem_foresees_a_hard_link_across_devices(
+    tmp_path: pathlib.Path, other_device_dir: pathlib.Path, modes: list[cache.CheckoutMode]
+) -> None:
+    """The cache is on another device than the output: a hard link fails there with EXDEV, so the
+    restore copies where COPY comes next, and else fails, naming the object and the output, as
+    the prediction of the restore says."""
+    source = tmp_path / "source.txt"
+    source.write_text("content")
+    cache_dir = other_device_dir / "files"
+    stored = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
+    record: FileHash = {"hash": stored["hash"], "isexec": False}
+    path = tmp_path / "data" / "out.txt"
+
+    foreseen = cache.restore_problem(
+        path,
+        record,
+        cache_dir,
+        cache.ForeseenRestores({}, workspace.Foreseen.empty(), tmp_path / ".pivot"),
+        checkout_modes=modes,
+    )
+    if cache.CheckoutMode.COPY in modes:
+        assert foreseen is None
+        assert cache.restore_from_cache(path, record, cache_dir, checkout_modes=modes)
+        return
+    met = _helper_met(
+        lambda: cache.restore_from_cache(path, record, cache_dir, checkout_modes=modes)
+    )
+
+    assert isinstance(met, OSError) and isinstance(foreseen, OSError), (met, foreseen)
+    assert [(error.errno, error.filename, error.filename2) for error in (foreseen, met)] == [
+        (errno.EXDEV, str(cache.get_cache_path(cache_dir, record["hash"])), str(path))
+    ] * 2
+    assert not path.exists()
+
+
+def _helper_restores_beside_a_refused_rename(
+    monkeypatch: pytest.MonkeyPatch,
+    path: pathlib.Path,
+    record: FileHash,
+    cache_dir: pathlib.Path,
+    modes: list[cache.CheckoutMode],
+    state_dir: pathlib.Path,
+) -> tuple[OSError | exceptions.CacheError | bool | None, bool, frozenset[pathlib.Path]]:
+    """With ``path``'s directory made sticky, the prediction of a restore of ``record`` at
+    ``path`` with ``modes``, reading another user as the owner of that directory and of ``path``
+    (``os.stat``, ``os.lstat``), where a rename of ``path`` meets EPERM; then the restore itself,
+    and the bits the prediction foresees. Without root no test makes another user own an entry,
+    so only what the prediction reads is another user's."""
+    path.parent.chmod(0o1777)
+    foreseen = cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir)
+    with monkeypatch.context() as other_user:
+        helpers.stat_names_another_owner(other_user, path.parent, path)
+        predicted = cache.restore_problem(path, record, cache_dir, foreseen, checkout_modes=modes)
+    restored = cache.restore_from_cache(
+        path, record, cache_dir, checkout_modes=modes, state_dir=state_dir
+    )
+    return predicted, restored, foreseen.workspace.bits()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root renames any entry of a sticky directory")
+def test_restore_problem_foresees_no_rename_of_a_hard_link_the_restore_leaves_in_place(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The output is already a hard link of its object, in a sticky directory where a rename of
+    it would be refused: a HARDLINK-first restore leaves it as it is, staging and renaming
+    nothing (``cache._already_checked_out``), and the prediction reads the same test, so it
+    foresees no refusal of a rename the restore never makes."""
+    path, record, cache_dir = _helper_stored_file(tmp_path)
+    path.parent.mkdir(parents=True)
+    target = cache.get_cache_path(cache_dir, record["hash"])
+    os.link(target, path)
+    modes = [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY]
+
+    found = _helper_restores_beside_a_refused_rename(
+        monkeypatch, path, record, cache_dir, modes, tmp_path / ".pivot"
+    )
+
+    assert found == (None, True, set())
+    assert os.path.samefile(path, target)
+    assert [entry.name for entry in path.parent.iterdir()] == [path.name]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root renames any entry of a sticky directory")
+def test_restore_problem_foresees_a_symlink_left_in_place_after_a_hard_link_across_devices(
+    tmp_path: pathlib.Path, other_device_dir: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cache is on another device than the output, which is already a symlink to its object,
+    in a sticky directory where a rename of it would be refused. A HARDLINK-then-SYMLINK
+    restore's hard link fails with EXDEV; its SYMLINK checkout then finds the symlink already in
+    place and leaves it as it is (``cache._already_checked_out``, read at each mode the restore
+    tries, not only its first). The prediction reads the same test at the same mode, so it
+    foresees no refusal of a rename the restore never makes."""
+    source = tmp_path / "source.txt"
+    source.write_text("content")
+    cache_dir = other_device_dir / "files"
+    stored = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
+    record: FileHash = {"hash": stored["hash"], "isexec": False}
+    target = cache.get_cache_path(cache_dir, record["hash"])
+    path = tmp_path / "data" / "out.txt"
+    path.parent.mkdir()
+    path.symlink_to(target)
+    linked = os.lstat(path)
+    modes = [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.SYMLINK]
+
+    found = _helper_restores_beside_a_refused_rename(
+        monkeypatch, path, record, cache_dir, modes, tmp_path / ".pivot"
+    )
+
+    assert found == (None, True, set())
+    assert (os.readlink(path), os.lstat(path).st_ino) == (str(target), linked.st_ino)
+    assert [entry.name for entry in path.parent.iterdir()] == [path.name]
+
+
+def _helper_stored_directory(
+    tmp_path: pathlib.Path, mode: cache.CheckoutMode
+) -> tuple[pathlib.Path, DirHash, listing.DirListing, pathlib.Path]:
+    """A directory of two files stored in the cache at ``tmp_path/cache/files`` with ``mode``
+    (SYMLINK also makes its whole tree), its record, its listing, and the path data/out it is
+    restored to, which does not exist."""
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "a.txt").write_text("a")
+    (source / "b.txt").write_text("b")
+    cache_dir = tmp_path / "cache" / "files"
+    stored = cache.save_to_cache(source, cache_dir, checkout_mode=mode)
+    assert is_dir_hash(stored)
+    members = cache.cached_listing(cache_dir, stored)
+    assert members is not None
+    return tmp_path / "data" / "out", stored, members, cache_dir
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root searches a mode-000 directory")
+@pytest.mark.parametrize("fault", ["a directory at its lock", "its tree unsearchable"])
+def test_restore_problem_foresees_what_a_directory_restore_meets_before_its_checkouts(
+    tmp_path: pathlib.Path, fault: str
+) -> None:
+    """A directory restore looks its whole tree up first, then takes its restore lock in the state
+    directory's ``locks``: a directory standing at its lock file, or a tree directory this user
+    cannot search, fails it before it writes, and the prediction of the restore meets the same
+    error, naming the same path."""
+    path, stored, members, cache_dir = _helper_stored_directory(
+        tmp_path, cache.CheckoutMode.SYMLINK
+    )
+    state_dir = tmp_path / ".pivot"
+    unsearchable = cache.tree_path(cache_dir, stored["hash"]).parent
+    if fault == "a directory at its lock":
+        (state_dir / "locks" / f".pivot_restore_lock_{cache._restore_target_token(path)}").mkdir(
+            parents=True
+        )
+    else:
+        unsearchable.chmod(0)
+    modes = [cache.CheckoutMode.SYMLINK]
+    try:
+        foreseen = cache.restore_problem(
+            path,
+            stored,
+            cache_dir,
+            cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir),
+            members=members,
+            checkout_modes=modes,
+        )
+        met = _helper_met(
+            lambda: cache.restore_from_cache(
+                path, stored, cache_dir, checkout_modes=modes, members=members, state_dir=state_dir
+            )
+        )
+    finally:
+        unsearchable.chmod(0o755)
+
+    assert _helper_words(foreseen) == _helper_words(met), (foreseen, met)
+    assert isinstance(met, OSError), met
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root lists a directory without its read bit")
+def test_restore_problem_foresees_a_directory_restore_into_a_directory_it_cannot_list(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A directory restore lists the directory its path goes in for stale temporaries before it
+    writes: where this user can write in and search that directory but not list it, the restore
+    fails there, and the prediction of the restore names that directory as the restore does."""
+    path, stored, members, cache_dir = _helper_stored_directory(tmp_path, cache.CheckoutMode.COPY)
+    path.parent.mkdir()
+    path.parent.chmod(0o300)
+    modes = [cache.CheckoutMode.COPY]
+    try:
+        foreseen = cache.restore_problem(
+            path,
+            stored,
+            cache_dir,
+            cache.ForeseenRestores({}, workspace.Foreseen.empty(), tmp_path / ".pivot"),
+            members=members,
+            checkout_modes=modes,
+        )
+        met = _helper_met(
+            lambda: cache.restore_from_cache(
+                path, stored, cache_dir, checkout_modes=modes, members=members
+            )
+        )
+    finally:
+        path.parent.chmod(0o755)
+
+    assert (
+        _helper_words(foreseen)
+        == _helper_words(met)
+        == (
+            "PermissionError",
+            errno.EACCES,
+            str(path.parent),
+        )
+    )
+
+
+# =============================================================================
+# Hashing the workspace as the run's downloads leave the cache (a prediction)
+# =============================================================================
+
+
+def _helper_links_to_lost_objects(
+    tmp_path: pathlib.Path,
+) -> tuple[pathlib.Path, pathlib.Path, dict[str, DirManifestEntry]]:
+    """A cache at ``tmp_path/cache`` and, beside it, a directory whose two files are symlinks to
+    their objects, as a file-by-file symlink checkout leaves them, and a single file that is such
+    a link; then the cache loses every object. Returns the cache, the workspace and each lost
+    object's listing entry, by relpath."""
+    files = tmp_path / "cache"
+    workspace = tmp_path / "work"
+    (workspace / "dir").mkdir(parents=True)
+    entries = dict[str, DirManifestEntry]()
+    for relpath, data in (("dir/a.txt", b"a\n"), ("dir/b.txt", b"bb\n"), ("single.txt", b"c\n")):
+        source = tmp_path / "source"
+        source.write_bytes(data)
+        record = cache.save_to_cache(source, files, checkout_mode=cache.CheckoutMode.COPY)
+        assert not is_dir_hash(record)
+        target = cache.get_cache_path(pathlib.Path(os.path.realpath(files)), record["hash"])
+        (workspace / relpath).symlink_to(target)
+        entries[relpath] = DirManifestEntry(
+            relpath=relpath.removeprefix("dir/"), hash=record["hash"], size=len(data), isexec=False
+        )
+    shutil.rmtree(files)
+    files.mkdir()
+    return files, workspace, entries
+
+
+def test_a_link_to_an_object_a_download_publishes_is_hashed_as_that_objects_file(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The run's download of a remote row publishes each object the row names that the cache
+    lacks, read-only, where nothing stands at its path; a symlink checkout's link to such an
+    object is then that object's file. A prediction's hash given what the downloads publish
+    (``cache.Published``) counts each link so: a directory member with the size its listing
+    records and no execute bit, a single file by its object. A link to an object no download
+    publishes, or one whose listing size nobody read, stays out of the hash, as it does now."""
+    files, workspace, entries = _helper_links_to_lost_objects(tmp_path)
+    members = [entries["dir/a.txt"], entries["dir/b.txt"]]
+    listed = listing.DirListing(files=members, empty_dirs=[])
+    published = cache.Published(files)
+    published.add_row(
+        [entry["hash"] for entry in entries.values()],
+        {"0123456789abcdef": listed},
+    )
+    sizeless = cache.Published(files)
+    sizeless.add_row([entry["hash"] for entry in members], {})
+
+    now = cache.hash_directory(workspace / "dir", cache_dir=files)
+    foreseen = cache.hash_directory(workspace / "dir", cache_dir=files, published=published)
+    unsized = cache.hash_directory(workspace / "dir", cache_dir=files, published=sizeless)
+    single = cache.hash_file_record(workspace / "single.txt", published=published)
+    with pytest.raises(FileNotFoundError):
+        cache.hash_file_record(workspace / "single.txt", published=sizeless)
+
+    assert now["listing"]["files"] == []
+    assert foreseen["listing"] == listed
+    assert unsized["listing"]["files"] == []
+    assert single == FileHash(hash=entries["single.txt"]["hash"], isexec=False)
+
+
+def test_a_link_to_an_object_whose_path_an_entry_holds_is_not_foreseen(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A download keeps an entry that stands at its object's path (``publish_cache_object``), a
+    symlink to nothing here, so the link stays a link to no object after it: a prediction's hash
+    of the file fails as the run's does."""
+    files, workspace, entries = _helper_links_to_lost_objects(tmp_path)
+    single = entries["single.txt"]["hash"]
+    held = cache.get_cache_path(files, single)
+    held.parent.mkdir()
+    held.symlink_to(tmp_path / "nothing")
+    published = cache.Published(files)
+    published.add_row([single], {})
+
+    with pytest.raises(FileNotFoundError):
+        cache.hash_file_record(workspace / "single.txt", published=published)
+
+
+def test_a_published_object_takes_its_size_from_a_download_then_the_checked_listing_then_the_remote(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A link to an object a remote row names takes the size a listing that row's read
+    downloaded records for it; else the one the listing the caller compares with records, read
+    only where a downloaded listing leaves a key unsized; else the remote's. An absent remote
+    object stays without a size. Nothing keeps a size."""
+    downloaded, checked, remote, absent = "1" * 16, "2" * 16, "3" * 16, "4" * 16
+    asked = list[list[str]]()
+
+    def read_sizes(hashes: list[str]) -> dict[str, int | None]:
+        asked.append(sorted(hashes))
+        return {content_hash: 7 if content_hash == remote else None for content_hash in hashes}
+
+    reads_of_listing = list[str]()
+
+    def listed() -> listing.DirListing:
+        reads_of_listing.append("read")
+        return listing.DirListing(
+            files=[DirManifestEntry(relpath="b", hash=checked, size=6, isexec=False)],
+            empty_dirs=[],
+        )
+
+    published = cache.Published(tmp_path / "files", read_sizes=read_sizes)
+    members = listing.DirListing(
+        files=[DirManifestEntry(relpath="a", hash=downloaded, size=5, isexec=False)],
+        empty_dirs=[],
+    )
+    published.add_row([downloaded, checked, remote, absent], {"0123456789abcdef": members})
+
+    alone = published.sizes_of({downloaded}, listed)
+    every = published.sizes_of({downloaded, checked, remote, absent}, listed)
+
+    assert alone == {downloaded: 5}
+    assert every == {downloaded: 5, checked: 6, remote: 7}
+    assert reads_of_listing == ["read"]
+    assert asked == [sorted([remote, absent])]

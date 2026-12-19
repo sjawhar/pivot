@@ -69,6 +69,8 @@ preprocess (produces data/clean.csv)
   train (consumes data/clean.csv)
 ```
 
+A run of named stages takes the same traversal over them and the stages they depend on alone, started from each in the graph's order (stages in the order they were registered, mapped stages after them). So its order follows neither the process's string hashing nor the stages a leave-out run leaves out, and every prediction of that run takes the same order.
+
 #### Dependency Resolution
 
 The graph builder matches each dependency to its producer by artifact identity: `_build_outputs_map()` maps every output's `ArtifactIdentity` (producing stage plus output key) to that stage, and a dependency handle carries the identity of the output it was created from. A dependency on one file of a directory output carries its own identity (the directory's key with the file's path appended) and hangs from the directory's node (`types.source_identity`), so the edge exists while its lock records only that file. A dependency with no producer is a pipeline input, resolved to its bound workspace path by the store. Paths play no part in matching, so two stages can never be linked by an accidental path prefix. Paths still decide where outputs land, so `StageRegistry.add_existing` refuses an output whose workspace path (`storage/store.py` `relative_output_path`) equals, contains, or lies inside another registered output's path.
@@ -177,8 +179,15 @@ Lock files use relative paths for portability across machines.
 │       ├── preprocess.lock
 │       ├── preprocess=.listing
 │       └── train.lock
-└── state.lmdb/          # LMDB database (hash cache, generations, run cache, remote index)
+└── state.lmdb/          # LMDB database (hash cache, run cache, remote index)
 ```
+
+`pivot.skip.decide` supplies execution and predictions with one outcome:
+`skip`, `restore`, `run_cache`, `run`, `cannot_run` or `waits`. The coordinator
+settles under artifact locks; a worker only executes an already-decided run.
+Local rows are always considered when eligible, remote rows only when opted in.
+No skip state is kept apart from the lock and the run cache. See
+[The skip decision](../concepts/caching.md#the-skip-decision).
 
 ## Key Design Decisions
 

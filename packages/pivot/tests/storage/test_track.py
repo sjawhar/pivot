@@ -8,7 +8,7 @@ import xxhash
 import yaml
 
 from pivot import exceptions, types
-from pivot.storage import listing, track
+from pivot.storage import cache, listing, track
 from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support
 
 _A = xxhash.xxh64(b"a").hexdigest()
@@ -600,7 +600,12 @@ def test_tracked_members_are_read_from_the_listing_file_beside_the_pvt(
     track.write_pvt_file(tmp_path / "images.pvt", _RECORD)
     (tmp_path / "images.pvt.listing").write_bytes(_LISTING)
 
-    assert track.tracked_members(tmp_path / "images", _RECORD, cache_dir=None) == _MEMBERS
+    assert (
+        track.tracked_members(
+            tmp_path / "images", _RECORD, cache_dir=None, published=cache.Published(None)
+        )
+        == _MEMBERS
+    )
 
 
 def test_tracked_members_fall_back_to_the_cache_object_at_the_directory_hash(
@@ -614,7 +619,12 @@ def test_tracked_members_fall_back_to_the_cache_object_at_the_directory_hash(
     cache_object.write_bytes(_LISTING)
     track.write_pvt_file(tmp_path / "images.pvt", _RECORD)
 
-    assert track.tracked_members(tmp_path / "images", _RECORD, cache_dir) == _MEMBERS
+    assert (
+        track.tracked_members(
+            tmp_path / "images", _RECORD, cache_dir, published=cache.Published(cache_dir)
+        )
+        == _MEMBERS
+    )
 
 
 def test_tracked_members_refuse_a_listing_file_that_does_not_hash_to_the_pvt(
@@ -625,7 +635,9 @@ def test_tracked_members_refuse_a_listing_file_that_does_not_hash_to_the_pvt(
     (tmp_path / "images.pvt.listing").write_bytes(_LISTING.replace(b"a.txt", b"b.txt"))
 
     with pytest.raises(exceptions.CorruptListingError, match=r"images\.pvt\.listing"):
-        track.tracked_members(tmp_path / "images", _RECORD, cache_dir=None)
+        track.tracked_members(
+            tmp_path / "images", _RECORD, cache_dir=None, published=cache.Published(None)
+        )
 
 
 # Directory .pvt files an older pivot wrote, with the directory's files inline
@@ -651,6 +663,141 @@ def test_read_pvt_file_reads_an_old_directory_pvt_as_its_listing_record_warning_
     assert [path.name for path in tmp_path.iterdir()] == ["images.pvt"]
 
 
+def _helper_touch(path: pathlib.Path, seconds: int) -> None:
+    """Give ``path`` the mtime ``seconds``, as an edit of it does."""
+    os.utime(path, ns=(seconds * 1_000_000_000, seconds * 1_000_000_000))
+
+
+def _helper_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        record.getMessage() for record in caplog.records if record.name == "pivot.storage.track"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("beside", "named"),
+    [
+        pytest.param({}, ("images.pvt",), id="old-format"),
+        pytest.param(
+            {"images.pvt.listing": _LISTING},
+            ("images.pvt", "images.pvt.listing"),
+            id="stale-listing-beside-it",
+        ),
+    ],
+)
+def test_an_old_directory_pvt_is_named_once_until_it_changes_on_disk(
+    tmp_path: pathlib.Path,
+    caplog: pytest.LogCaptureFixture,
+    beside: dict[str, bytes],
+    named: tuple[str, ...],
+) -> None:
+    """Reads of an older pivot's directory .pvt, alone or with a listing this pivot wrote before
+    beside it, name it once while it is unchanged on disk, and again once it changes, as a
+    long-lived process reads it."""
+    pvt_path = tmp_path / "images.pvt"
+    pvt_path.write_text(_OLD_PVT)
+    for name, data in beside.items():
+        (tmp_path / name).write_bytes(data)
+    _helper_touch(pvt_path, 1)
+
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.track"):
+        for _ in range(2):
+            track.read_pvt_file(pvt_path)
+        once = _helper_warnings(caplog)
+        _helper_touch(pvt_path, 2)
+        for _ in range(2):
+            track.read_pvt_file(pvt_path)
+
+    assert len(once) == 1, once
+    warnings = _helper_warnings(caplog)
+    assert len(warnings) == 2, warnings
+    assert all(name in warning for name in named for warning in warnings), warnings
+
+
+def test_an_old_directory_pvt_names_its_stale_listing_again_once_it_comes_back(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An older pivot's directory .pvt with a listing this pivot wrote beside it is named with
+    the `git rm` that removes the listing; once the listing is gone a read names the older
+    format alone, and when the listing comes back (checked out again) the next read gives the
+    `git rm` advice again, though the .pvt never changed. A read of the .pvt rewritten in this
+    pivot's format and then put back, at the same modification time, names it again too."""
+    pvt_path = tmp_path / "images.pvt"
+    pvt_path.write_text(_OLD_PVT)
+    stale = tmp_path / "images.pvt.listing"
+    _helper_touch(pvt_path, 1)
+
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.track"):
+        for beside in (True, True, False, True):
+            if beside:
+                stale.write_bytes(_LISTING)
+            else:
+                stale.unlink()
+            track.read_pvt_file(pvt_path)
+        stale.unlink()
+        track.write_pvt_file(pvt_path, _RECORD)
+        track.read_pvt_file(pvt_path)
+        pvt_path.write_text(_OLD_PVT)
+        _helper_touch(pvt_path, 1)
+        track.read_pvt_file(pvt_path)
+
+    warnings = _helper_warnings(caplog)
+    assert ["images.pvt.listing" in warning for warning in warnings] == [True, False, True, False]
+    assert len(set(warnings)) == 2, warnings
+
+
+def test_discover_pvt_files_names_a_skipped_pvt_once_until_it_changes_on_disk(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A .pvt discovery leaves out is named once across two discoveries, as a pull and the
+    checkout it runs discover, and again once it changes on disk."""
+    pvt_path = tmp_path / "broken.csv.pvt"
+    pvt_path.write_text("path: [unclosed\n")
+    _helper_touch(pvt_path, 1)
+
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.track"):
+        for _ in range(2):
+            assert track.discover_pvt_files(tmp_path) == {}
+        once = _helper_warnings(caplog)
+        _helper_touch(pvt_path, 2)
+        for _ in range(2):
+            track.discover_pvt_files(tmp_path)
+
+    assert len(once) == 1, once
+    warnings = _helper_warnings(caplog)
+    assert len(warnings) == 2, warnings
+    assert all(str(pvt_path) in warning for warning in warnings), warnings
+
+
+def test_discover_pvt_files_names_a_skip_again_once_a_read_found_it_gone(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A .pvt left out because its path leads out of the project through a symbolic link, then
+    read with the link moved inside (which draws another warning), is named again when the link
+    is moved back out, though the .pvt never changed: the read in between showed that problem
+    gone. Read again with nothing changed, it is not named."""
+    root = tmp_path / "project"
+    (root / "inside").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = root / "link"
+    pvt_path = root / "x.csv.pvt"
+    track.write_pvt_file(pvt_path, track.PvtData(path="link/x.csv", hash="0" * 16, size=1))
+    _helper_touch(pvt_path, 1)
+
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.track"):
+        for target in (outside, outside, root / "inside", outside, outside):
+            link.unlink(missing_ok=True)
+            link.symlink_to(target, target_is_directory=True)
+            assert track.discover_pvt_files(root) == (
+                {str(link / "x.csv"): track.read_pvt_file(pvt_path)} if target != outside else {}
+            )
+
+    warnings = _helper_warnings(caplog)
+    assert ["outside the project root" in warning for warning in warnings] == [True, False, True]
+    assert "is not the .pvt's own name" in warnings[1]
+
+
 def test_tracked_members_of_an_old_directory_pvt_are_the_files_it_lists(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -660,7 +807,12 @@ def test_tracked_members_of_an_old_directory_pvt_are_the_files_it_lists(
     pvt_data = track.read_pvt_file(pvt_path)
     assert pvt_data is not None
 
-    assert track.tracked_members(tmp_path / "images", pvt_data, cache_dir=None) == _MEMBERS
+    assert (
+        track.tracked_members(
+            tmp_path / "images", pvt_data, cache_dir=None, published=cache.Published(None)
+        )
+        == _MEMBERS
+    )
     assert pvt_path.read_text() == _OLD_PVT, "an old .pvt is never rewritten"
 
 

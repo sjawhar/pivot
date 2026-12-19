@@ -48,6 +48,7 @@ import xxhash
 
 from pivot import (
     ast_utils,
+    depth_bound,
     display,
     exceptions,
     gc_guard,
@@ -218,15 +219,16 @@ _PIVOT_PACKAGE_DIRS = (pathlib.Path(__file__).resolve().parent, *_pivot_tui_dirs
 # Note: this cache, the caches below and the persistent-cache state after them have no lock.
 # Stages are fingerprinted in the process that runs the pipeline, never in a worker (a worker is
 # a process of its own, with its own memory). There a stage is fingerprinted on the thread that
-# asks for it: `pivot status` and `pivot commit` on their main thread, the engine's skip check
-# and watched startup snapshot in anyio worker threads, a stage the skip check did not
-# fingerprint (`--force`, no lock yet) on the engine's event loop as it is sent to a worker
-# (`executor.core.prepare_worker_info`), a watch reload in a daemon thread. Those ask for one
-# stage at a time. An engine that serves RPC (`pivot repro --tui`, `pivot repro --watch
-# --serve`, `pivot run --tui`) does not: it fingerprints for an `explain` request on its event
-# loop and for a `commit` request in a worker thread, waiting only for the startup snapshot and a
-# reload (`Engine.wait_for_fingerprints`), so either can run while a run's skip check, or the
-# other request, fingerprints on another thread, and both use these caches at once.
+# asks for it: `pivot status` and `pivot commit` on their main thread, a run's start on the
+# engine's event loop (`engine.start.plan`), a run's settle on its settle thread
+# (`decision_inputs.prepare`), the watched startup snapshot in anyio worker threads, a watch
+# reload in a daemon thread. An engine that serves RPC (`pivot repro --tui`, `pivot repro --watch
+# --serve`, `pivot run --tui`) also fingerprints for an `explain` request and for a `commit`
+# request in worker threads, waiting only for the startup snapshot and a reload
+# (`Engine.wait_for_fingerprints`). The settles, the startup snapshot and those requests, which
+# share registry entries, take turns on the engine's lock (`Engine.fingerprinting`). A reload
+# fingerprints the new pipeline's own entries without it, so a request that began before the
+# reload can fingerprint on another thread meanwhile, and both use these caches at once.
 _hash_function_ast_cache: "weakref.WeakKeyDictionary[Callable[..., Any], loaded_source.CacheEntry[str]]" = weakref.WeakKeyDictionary()
 
 # Cache for getclosurevars results. This is expensive (~0.5ms per call) and the same
@@ -424,6 +426,17 @@ class SourceEvidence:
             and self.current()
         )
 
+    def read_files(self) -> Iterator[tuple[str, str]]:
+        """The filename and digest of each source file the attempt read: the bytes each code
+        record it used was compiled from, and each file it hashed. A file it found missing or
+        unreadable has no digest and is left out."""
+        for witness in self.records.values():
+            if witness.loaded.digest is not None:
+                yield witness.loaded.filename, witness.loaded.digest
+        for filename, digest in self.files.items():
+            if digest:
+                yield filename, digest
+
 
 # The evidence of the innermost active attempt (`source_evidence`), None outside every attempt.
 # `_active_source_map` stays separate: its node-local lifetime differs from the attempt's.
@@ -432,6 +445,11 @@ _active_evidence: contextvars.ContextVar[SourceEvidence | None] = contextvars.Co
 )
 _retrying: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "fingerprint_retrying", default=False
+)
+# What each attempt that raised inside `failed_attempt_reads` read (`SourceEvidence.read_files`),
+# None outside it: a raising attempt merges nothing into the one that encloses it.
+_failed_reads: contextvars.ContextVar[set[tuple[str, str]] | None] = contextvars.ContextVar(
+    "fingerprint_failed_reads", default=None
 )
 
 
@@ -618,6 +636,10 @@ def source_evidence(*, merge: bool = True, prefix: str = "") -> Iterator[SourceE
     )
     try:
         yield evidence
+    except BaseException:
+        if (failed := _failed_reads.get()) is not None:
+            failed.update(evidence.read_files())
+        raise
     finally:
         _active_evidence.reset(evidence_token)
         _active_source_map.reset(sources_token)
@@ -675,6 +697,18 @@ def until_current[T](compute: Callable[[], T], *, prefix: str = "") -> tuple[T, 
                 return result, evidence
     finally:
         _retrying.reset(token)
+
+
+@contextlib.contextmanager
+def failed_attempt_reads() -> Iterator[set[tuple[str, str]]]:
+    """The source files, as `SourceEvidence.read_files` gives them, that each attempt
+    (`source_evidence`) that raised inside the block read, nested attempts included."""
+    reads = set[tuple[str, str]]()
+    token = _failed_reads.set(reads)
+    try:
+        yield reads
+    finally:
+        _failed_reads.reset(token)
 
 
 def source_file_record(path: str) -> str | None:
@@ -939,7 +973,8 @@ def _producing_state_dir() -> pathlib.Path | None:
 
     try:
         return state_dir.locate_state_dir(project.get_project_root())
-    except Exception:
+    except Exception as error:
+        depth_bound.reached_if(error)
         # ConfigError (unusable value), ProjectNotInitializedError, UnicodeDecodeError, etc.
         return None
 
@@ -980,12 +1015,17 @@ def _get_state_db() -> "StateDB | None":
     When that directory changes, as for a pipeline loaded after an edit of ``core.state_dir``,
     the handle is closed and the new directory's opened, so no handle outlives the resolution
     it was opened for. One that fails to open is not tried again until the directory changes
-    or the caches flush (graceful degradation).
+    or the caches flush (graceful degradation). A directory with no database yet is a miss
+    and is looked at again by the next lookup: opening a StateDB makes the directory and the
+    database, a write a read-only command, such as a prediction of a run, must not make, and
+    a run makes them at its start (``storage.state.open_state_database``).
 
     Not thread-safe: nothing guards this state, and two threads of one process can fingerprint at
     once (see the comment on `_hash_function_ast_cache`). Workers use separate memory spaces.
     """
     global _state_db, _state_db_init_attempted, _state_db_dir
+    from pivot.storage import state
+
     state_dir = _producing_state_dir()
     if state_dir != _state_db_dir:
         _close_state_db()
@@ -994,14 +1034,16 @@ def _get_state_db() -> "StateDB | None":
         return _state_db
     if _state_db_init_attempted or state_dir is None:
         return None  # Already tried and failed, or no directory to read
-    _state_db_init_attempted = True
+    if not state.has_database(state_dir):
+        return None
     try:
-        from pivot.storage import state
-
         _state_db = state.StateDB(state_dir, readonly=True)
         return _state_db
-    except Exception:
-        # OSError (filesystem), ImportError (module), lmdb.Error, etc.
+    except Exception as error:
+        # OSError (filesystem), lmdb.Error, etc. A recursion bound is not recorded as a failed
+        # open: the attempt at a fixed depth opens the database again.
+        depth_bound.reached_if(error)
+        _state_db_init_attempted = True
         return None
 
 
@@ -1048,6 +1090,7 @@ def identity_text(func: Callable[..., Any], part: object) -> str:
         with gc_guard.pause_gc():
             return json.dumps(part, sort_keys=True)
     except RecursionError:
+        depth_bound.reached()
         message = f"{_identity_subject(func)} is nested too deep to fingerprint"
         raise _DeepInputRefusal(message) from None
 
@@ -1272,7 +1315,8 @@ def _read_manifest_cache(stage_name: str, func: Callable[..., Any]) -> dict[str,
         return None
     try:
         raw = db.get_raw(key)
-    except Exception:
+    except Exception as error:
+        depth_bound.reached_if(error)
         return None
     if raw is None:
         return None
@@ -1950,7 +1994,10 @@ def _manifest_row(raw: bytes) -> dict[str, Any] | None:
     try:
         with gc_guard.pause_gc():
             data: object = json.loads(raw)
-    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    except RecursionError:
+        depth_bound.reached()
         return None
     if not isinstance(data, dict):
         return None
@@ -2565,6 +2612,7 @@ def _parse_source(
     except SyntaxError:
         return None
     except RecursionError:
+        depth_bound.reached()
         raise _DeepInputRefusal(_deep_source_message(target)) from None
 
 
@@ -3247,7 +3295,8 @@ def _module_spec_without_import(name: str) -> importlib.machinery.ModuleSpec | N
                 spec = importlib.machinery.PathFinder.find_spec(part, path)
                 if spec is None and index == 0:
                     spec = importlib.util.find_spec(part)
-            except Exception:  # noqa: BLE001 - any finder error means "not found"
+            except Exception as error:  # noqa: BLE001 - any finder error means "not found"
+                depth_bound.reached_if(error)
                 spec = None
             if spec is None:
                 return None
@@ -3320,7 +3369,7 @@ def read_submodules(manifest: Mapping[str, str]) -> tuple[str, ...]:
     The coordinator sends each with the stage, by name where cloudpickle pickles it by reference
     and as the module where it pickles it by value and Pivot's own pickler pickles it alone or
     refuses a value it holds (`executor.core._pickles_alone`), for its worker to bind on the
-    package (`executor.core.prepare_worker_info`).
+    package (`executor.core.add_sent_submodules`).
     A lock does not record these keys (`as_locked`), so the registry keeps the names beside the
     stage's fingerprint (`registry.RegistryStageInfo`)."""
     return tuple(
@@ -3700,6 +3749,7 @@ def _process_class_body_dependencies(cls: type) -> None:
     except SyntaxError:
         return
     except RecursionError:
+        depth_bound.reached()
         _record_refusal(_deep_source_message(cls), downgradable=False)
         return
     class_def = next((node for node in tree.body if isinstance(node, ast.ClassDef)), None)
@@ -4519,7 +4569,8 @@ def _is_unsafe_fingerprinting_enabled() -> bool:
     except (ImportError, FileNotFoundError, AttributeError):
         # Config not available yet (early in pipeline lifecycle)
         return False
-    except Exception:
+    except Exception as error:
+        depth_bound.reached_if(error)
         _logger.debug("Failed to read unsafe_fingerprinting config", exc_info=True)
         return False
 
@@ -4637,7 +4688,8 @@ def _attribute_or_none(value: Any, name: str) -> Any:
     config, an `AttrDict`, a lazy object) says the attribute is absent."""
     try:
         return getattr(value, name, None)
-    except Exception:  # the error of the value's own `__getattr__` or property
+    except Exception as error:  # the error of the value's own `__getattr__` or property
+        depth_bound.reached_if(error)
         return None
 
 
@@ -4928,6 +4980,7 @@ def _attributes_read(func: Callable[..., Any], chain: str) -> list[str]:
         with gc_guard.pause_gc():
             usage = ast_utils.extract_module_attr_usage(target, follow_wrapped=False)
     except RecursionError:
+        depth_bound.reached()
         # The reads are unknown, so the stage is refused; the walk goes on to its other edges.
         _record_refusal(_deep_source_message(target), downgradable=False)
         return []
@@ -5081,6 +5134,7 @@ def _process_default_values(func: Callable[..., Any]) -> None:
             with gc_guard.pause_gc():
                 source = ast.unparse(expression) if expression is not None else parameter
         except RecursionError:
+            depth_bound.reached()
             # The expression is refused; the default's own object is still walked, named by its
             # parameter as a default with no expression is.
             _record_refusal(_deep_source_message(func), downgradable=False)
@@ -5291,6 +5345,7 @@ def _parse_function(func: Callable[..., Any]) -> ast.FunctionDef | ast.AsyncFunc
     except (ValueError, SyntaxError):
         return None
     except RecursionError:
+        depth_bound.reached()
         raise _DeepInputRefusal(_deep_source_message(func)) from None
 
 
@@ -5307,7 +5362,10 @@ def _literal_value(expression: ast.expr | None) -> object:
     try:
         with gc_guard.pause_gc():
             return ast.literal_eval(expression)
-    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+    except (ValueError, TypeError, SyntaxError, MemoryError):
+        return _NOT_A_LITERAL
+    except RecursionError:
+        depth_bound.reached()
         return _NOT_A_LITERAL
 
 
@@ -5371,6 +5429,7 @@ def _equals_literal_set(value: set[object], literal: set[object]) -> bool:
                 return False
             return all(any(equals_literal(member, item) for item in literal) for member in members)
     except RecursionError:
+        depth_bound.reached()
         return False
 
 
@@ -5416,7 +5475,8 @@ def _resolve_annotations_individually(func: Callable[..., Any]) -> dict[str, Any
             try:
                 with gc_guard.pause_gc():
                     result = eval(annotation, globalns)
-            except Exception:
+            except Exception as error:
+                depth_bound.reached_if(error)
                 continue
             if isinstance(result, str):
                 result = _dict_get(globalns, result, result)
@@ -5457,7 +5517,8 @@ def _resolved_type_hints(func: Callable[..., Any]) -> dict[str, Any]:
                     globalns = None
                 with gc_guard.pause_gc():
                     hints = typing.get_type_hints(func, globalns=globalns)
-            except Exception:
+            except Exception as error:
+                depth_bound.reached_if(error)
                 hints = _resolve_annotations_individually(func)
         # Cache result if function is weakly referenceable
         with contextlib.suppress(TypeError):
@@ -5496,10 +5557,12 @@ def _hint_parts(func: Callable[..., Any]) -> _HintParts:
                     try:
                         _collect_hint_classes(hint, parts)
                     except RecursionError:
+                        depth_bound.reached()
                         too_deep = True
                         del parts.classes[classes:], parts.modules[modules:]
                         _collect_deep_hint_classes(hint, parts)
         except RecursionError:
+            depth_bound.reached()
             raise _DeepInputRefusal(_deep_hint_message(func)) from None
         return parts._replace(too_deep=too_deep)
 
@@ -5715,7 +5778,7 @@ def _compute_schema_parts(model: type[_PydanticModelProtocol]) -> _SchemaParts:
             schema_raw = model.model_json_schema(schema_generator=parameters.SortedSetJsonSchema)
             schema = _strip_schema_metadata(schema_raw)
     except RecursionError:
-        pass
+        depth_bound.reached()
     except ValueError as error:
         if str(error) not in parameters.SERIALIZATION_DEPTH_ERRORS:
             raise
@@ -5743,6 +5806,7 @@ def _compute_schema_parts(model: type[_PydanticModelProtocol]) -> _SchemaParts:
         with gc_guard.pause_gc():
             serialized = json.dumps(payload, sort_keys=True)
     except RecursionError:
+        depth_bound.reached()
         return _SchemaParts(None, defaults, [], schema_too_deep=True)
     return _SchemaParts(xxhash.xxh64(serialized.encode()).hexdigest(), defaults, [])
 
@@ -5768,6 +5832,7 @@ def _model_field_classes(model: Any) -> tuple[list[type], bool]:
                 try:
                     found.extend(_annotation_classes(annotation))
                 except RecursionError:
+                    depth_bound.reached()
                     too_deep = True
                     found.extend(
                         part
@@ -6027,7 +6092,7 @@ class _FormBuilder:
             with gc_guard.pause_gc():
                 return json.dumps(form)
         except RecursionError:
-            pass
+            depth_bound.reached()
         if not self.deep:
             self.deep = True
             self.too_deep(_DeepInputRefusal(f"{self.subject} is nested too deep to fingerprint"))
@@ -6039,6 +6104,7 @@ class _FormBuilder:
             with gc_guard.pause_gc():
                 return [json.dumps(form) for form in forms]
         except RecursionError:
+            depth_bound.reached()
             return [self.text(form) for form in forms]
 
     def sort(self, entries: list[Any]) -> None:
@@ -8231,9 +8297,9 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
                                 func, persistent_cached, admission, revision=revision
                             )
                             return persistent_cached
-                    except Exception:
+                    except Exception as error:
                         # LMDB errors shouldn't break fingerprinting
-                        pass
+                        depth_bound.reached_if(error)
 
         # 3. Compute hash. It refuses only a source too deep for `ast.dump`
         # (`_DeepInputRefusal`), which escapes before either cache below stores anything; a class
@@ -8400,6 +8466,7 @@ def _compute_function_hash(func: Callable[..., Any]) -> str:
                 ast_str = ast.dump(tree, annotate_fields=True, include_attributes=False)
         except RecursionError:
             metrics.end(step, _t_step)
+            depth_bound.reached()
             raise _DeepInputRefusal(_deep_source_message(func)) from None
         metrics.end(step, _t_step)
         return xxhash.xxh64(ast_str.encode()).hexdigest()
@@ -8457,6 +8524,7 @@ def _sourceless_digest(cls: type, parts: list[Any]) -> str:
         with gc_guard.pause_gc():
             text = json.dumps(parts)
     except RecursionError:
+        depth_bound.reached()
         message = f"{_class_entry_subject(cls)} is nested too deep to fingerprint"
         raise _DeepInputRefusal(message) from None
     return xxhash.xxh64(text.encode()).hexdigest()
@@ -8759,7 +8827,8 @@ def fingerprinted_by_name(obj: Any) -> bool:
         return True
     try:
         mark = object.__getattribute__(obj, _BY_NAME_MARK)
-    except Exception:
+    except Exception as error:
+        depth_bound.reached_if(error)
         return False
     return mark is obj
 
@@ -8855,7 +8924,9 @@ def _mark_chain(obj: Any) -> Iterator[Any]:
     while True:
         try:
             current = next(chain)
-        except Exception:  # StopIteration at the end, or the error of user code in a lookup
+        # StopIteration at the end, or the error of user code in a lookup
+        except Exception as error:
+            depth_bound.reached_if(error)
             return
         yield current
 

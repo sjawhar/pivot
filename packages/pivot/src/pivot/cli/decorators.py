@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING, Any, cast
 
 import click
 
-from pivot import discovery, display, exceptions, hooks, metrics
+from pivot import discovery, display, exceptions, hooks, metrics, project
+from pivot import state_dir as state_dir_mod
 from pivot.cli import errors
 
 logger = logging.getLogger(__name__)
@@ -22,6 +23,15 @@ if TYPE_CHECKING:
 # Context key for storing the discovered Pipeline
 PIPELINE_CONTEXT_KEY = "_pivot_pipeline"
 ALL_PIPELINES_CONTEXT_KEY = "_pivot_all_pipelines"
+
+
+def _refuse_where_the_run_refuses() -> None:
+    try:
+        root = project.get_project_root()
+    except exceptions.ProjectNotInitializedError:
+        # Discovery names the missing project, as for every other command
+        return
+    state_dir_mod.require_usable_state_dir(root)
 
 
 def with_error_handling[**P, R](func: Callable[P, R]) -> Callable[P, R]:
@@ -64,6 +74,8 @@ def pivot_command(
     auto_discover: bool = True,
     allow_all: bool = False,
     fail_on_partial_discovery: bool = False,
+    refuse_unusable_state_dir: bool = False,
+    check_usage: Callable[..., None] | None = None,
     **attrs: Any,
 ) -> Callable[[Callable[..., Any]], click.Command]:
     """Create a Click command with Pivot error handling and optional auto-discovery.
@@ -78,6 +90,14 @@ def pivot_command(
             don't need the registry (e.g., init, schema).
         allow_all: If True, add --all flag for multi-pipeline discovery.
         fail_on_partial_discovery: Exit 1 after the command if --all skipped a failed load.
+        refuse_unusable_state_dir: Refuse before discovery where the run refuses on its state
+            directory (``state_dir.start_refusal``), in that one error line, before the load's
+            warning that the path cannot be used. Set it on each command that runs the
+            pipeline or predicts or decides its run, its dry runs and ``--explain`` included.
+        check_usage: Raises the command's usage errors (``click.UsageError``, exit 2) from its
+            options alone, before anything else is checked or read, the state directory and
+            discovery included. It is called with the command's options as keywords, with
+            ``all_pipelines`` among them.
         **attrs: Additional arguments passed to click.command()
 
     Returns:
@@ -98,6 +118,10 @@ def pivot_command(
 
             _t_total = metrics.start()
             try:
+                if check_usage is not None:
+                    check_usage(all_pipelines=use_all, **kwargs)
+                if refuse_unusable_state_dir:
+                    _refuse_where_the_run_refuses()
                 # Check if Pipeline is already in context (e.g., when invoking subcommand)
                 if (auto_discover or use_all) and not _has_pipeline_in_context():
                     try:

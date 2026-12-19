@@ -121,6 +121,7 @@ def own_member_skip(
     cache_dir: pathlib.Path,
     *,
     attribute_listing_errors: bool = False,
+    refuse_unreadable_lock: bool = False,
 ) -> Callable[[pathlib.Path, track.PvtData | None], bool]:
     """Whether a ``*.pvt`` file is a stage's own member of its output
     (``ownership.stage_members``, the rule every write, restore and commit uses): ``skip`` for
@@ -140,7 +141,11 @@ def own_member_skip(
     Any other ``*.pvt`` in an output is the user's: discovery keeps it, and every restore of that
     output refuses it. A stage's claims are read only for an output that holds a ``*.pvt``.
     ``attribute_listing_errors`` (checkout's) raises ``ownership.ListingLookupError`` for an
-    output whose listing lookup fails (``ownership.members_reader``).
+    output whose listing lookup fails (``ownership.members_reader``). A stage of ``stages`` whose
+    lock raises ``OSError`` claims each ``*.pvt`` in its outputs, and its decision fails it on
+    that lock, as the run, its predictions and ``pivot status`` take it; with
+    ``refuse_unreadable_lock`` (checkout, verify, track, update, gc, push, pull and fetch, which
+    act on the files) that error raises here, naming the lock (``ownership.members_reader``).
     """
     outputs = ownership.registry_outputs(
         stages, lambda out: project_root / store_mod.relative_output_path(out), default_state_dir
@@ -150,6 +155,7 @@ def own_member_skip(
         lambda path: ownership.locked_output(path, outputs[path], cache_dir),
         cache_dir,
         attribute_listing_errors=attribute_listing_errors,
+        refuse_unreadable_lock=refuse_unreadable_lock,
     )
     recorded = functools.cache(
         functools.partial(
@@ -167,7 +173,8 @@ def own_member_skip(
         loaded = [output for output in path.parents if output in outputs]
         if loaded:
             return any(
-                ownership.is_stage_member(path, data, members_of(output), path) for output in loaded
+                ownership.is_stage_member(path, data, members_of(output), path, cache_dir)
+                for output in loaded
             )
         other = recorded()
         # A --no-commit member counts while it holds what the stage wrote, whether or not it
@@ -180,7 +187,7 @@ def own_member_skip(
         ):
             return True
         return any(
-            ownership.is_stage_member(path, data, other.members_of(output), path)
+            ownership.is_stage_member(path, data, other.members_of(output), path, cache_dir)
             for output in path.parents
             if output in other.outputs
         )

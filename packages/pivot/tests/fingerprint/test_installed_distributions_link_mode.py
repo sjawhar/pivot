@@ -230,14 +230,11 @@ def test_a_linked_library_whose_record_is_lost_runs_with_the_copied_ones_warning
 
 
 def _helper_refusal(project: installed_dists.Project, site: pathlib.Path) -> str:
-    """The refusal `pivot repro --json` exits 1 with in `project`, from its `Error:` line, with
-    the venv's resolved site-packages `site` written `{site}`; the test fails unless it exits 1."""
-    ran = installed_dists.run_pivot(project, "repro", "--json")
-    shown = installed_dists.shown(ran)
-    assert ran.returncode == 1, f"pivot must refuse {installed_dists.STAGE}:\n{shown}"
-    errors = [line for line in ran.stderr.splitlines() if line.startswith("Error:")]
-    assert len(errors) == 1, f"pivot must print one Error: line:\n{shown}"
-    return errors[0].replace(str(site.resolve()), "{site}")
+    """The first line of the reason `pivot repro --json` fails the stage with in `project`, alone
+    and `cannot_run` (`installed_dists.stage_failure`), with the venv's resolved site-packages
+    `site` written `{site}`."""
+    reason, _ = installed_dists.stage_failure(project)
+    return reason.splitlines()[0].replace(str(site.resolve()), "{site}")
 
 
 def test_a_linked_library_whose_record_is_lost_is_refused_as_a_copied_one_is(
@@ -305,8 +302,8 @@ def test_a_broken_install_refuses_the_stage_with_one_error_in_a_copied_and_a_lin
     its own project and the same pipeline, then one installed file damaged in each (`damaged`,
     relative to site-packages, overwritten with `text` or deleted): the reached `Fix_Lib`'s
     `direct_url.json` made `[]`, which is no JSON object; `fixdep`'s RECORD deleted; `fixdep`'s
-    `direct_url.json` made `[]`. The copied venv refuses the stage with `refusal`, after the
-    stage's name, once (`STAGE_FAILED`), and the linked venv refuses it with the same `Error:` line.
+    `direct_url.json` made `[]`. The copied venv fails the stage alone with `refusal`, after the
+    stage's name, once (`STAGE_FAILED`), and the linked venv fails it with the same reason.
     Only `reached-unclassified` depends on `fingerprint.is_library_file` taking as library code a
     linked module that only the RECORD of a distribution Pivot cannot classify lists.
     The two `dependency-` cases guard the parity of the two venvs on a path that the
@@ -323,7 +320,7 @@ def test_a_broken_install_refuses_the_stage_with_one_error_in_a_copied_and_a_lin
         installed_dists.damage(project.venv.site_packages / damaged, text)
         refusals[link_mode] = _helper_refusal(project, project.venv.site_packages)
 
-    expected = f"Error: {installed_dists.STAGE_FAILED}{refusal}"
+    expected = f"{installed_dists.STAGE_FAILED}{refusal}"
     assert refusals["copy"] == expected, (
         f"the copied venv must refuse with:\n{expected}\n{refusals['copy']}"
     )

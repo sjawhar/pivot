@@ -126,25 +126,28 @@ def _helper_unreadable(tmp_path: pathlib.Path, link: pathlib.Path) -> dict[str, 
 
 
 def _helper_reported(
-    proc: subprocess.CompletedProcess[str], link: pathlib.Path, returncode: int
+    proc: subprocess.CompletedProcess[str], link: pathlib.Path, returncode: int, mentions: int = 1
 ) -> str:
-    """The command exited ``returncode`` and printed one message naming ``link`` and what to
-    do, once, and no exception class, traceback or ``Exit(``."""
+    """The command exited ``returncode`` and printed a message naming ``link`` and what to do,
+    ``mentions`` times (once for each stage it names the link for), and no exception class,
+    traceback or ``Exit(``."""
     out = proc.stdout + proc.stderr
     assert proc.returncode == returncode, out
     assert "Error in sitecustomize" not in out, out
     # Without whitespace, so a line wrapped by the console still matches.
     flat = "".join(out.split())
-    assert flat.count("Cannotreadsymlink") == 1, out
+    assert flat.count("Cannotreadsymlink") == mentions, out
     assert "".join(f"Cannot read symlink '{link}':".split()) in flat, out
     assert "readable,orremovethelink." in flat, out
     assert _EXCEPTION_TEXT.search(out) is None, out
     return out
 
 
-def _helper_refused(proc: subprocess.CompletedProcess[str], link: pathlib.Path) -> str:
-    """The command exited 1 with one error naming ``link`` and what to do, and nothing else."""
-    return _helper_reported(proc, link, 1)
+def _helper_refused(
+    proc: subprocess.CompletedProcess[str], link: pathlib.Path, mentions: int = 1
+) -> str:
+    """The command exited 1 with errors naming ``link`` and what to do, and nothing else."""
+    return _helper_reported(proc, link, 1, mentions)
 
 
 def test_repro_fails_the_stage_and_keeps_an_unreadable_user_symlink(
@@ -171,8 +174,9 @@ def test_repro_fails_the_stage_and_keeps_an_unreadable_user_symlink(
 
 
 def test_commit_refuses_an_unreadable_checkout_link(tmp_path: pathlib.Path) -> None:
-    """``pivot commit`` of the stage whose output holds the link, and of the stage that reads
-    that output: each stage is skipped naming the link, and no lock changes."""
+    """``pivot commit`` of the stage whose output holds the link, and of every stage: each stage,
+    the one whose output holds it and the one that reads that output, is skipped naming the
+    link, and no lock changes."""
     root = _helper_project(tmp_path)
     link = root / "data" / "p" / "big" / "f0.txt"
     locks = {name: root / ".pivot" / "stages" / "p" / f"{name}.lock" for name in ("big", "use")}
@@ -180,10 +184,12 @@ def test_commit_refuses_an_unreadable_checkout_link(tmp_path: pathlib.Path) -> N
     env = _helper_unreadable(tmp_path, link)
 
     output = _helper_refused(_pivot(root, "commit", "p/big", env=env), link)
-    downstream = _helper_refused(_pivot(root, "commit", env=env), link)
+    every = _helper_refused(_pivot(root, "commit", env=env), link, mentions=2)
 
     assert "Failed 1 stage(s)" in output, output
-    assert "unreadable deps" in downstream, downstream
+    assert "Failed 2 stage(s)" in every, every
+    refusal = f"Stage 'p/use': Unreadable deps: p/big (Cannot read symlink '{link}':"
+    assert "".join(refusal.split()) in "".join(every.split()), every
     assert {name: path.read_bytes() for name, path in locks.items()} == before
 
 
@@ -293,10 +299,12 @@ def test_report_commands_give_an_unreadable_link_once(
 
 
 def test_tracked_directory_commands_refuse_an_unreadable_link(tmp_path: pathlib.Path) -> None:
-    """A tracked directory with the link: ``pivot track --force`` does not record the directory
-    without it, ``pivot status`` (with or without ``--tracked-only``) does not call it modified,
-    and ``pivot run`` and ``pivot repro`` stop before any stage runs. Each refuses naming the
-    link."""
+    """A tracked directory with the link, which no stage reads: ``pivot track --force`` does not
+    record the directory without it, and ``pivot status --tracked-only``, which reports on the
+    tracked paths alone, does not call it modified; each refuses naming the link. ``pivot
+    status``, ``pivot run`` and ``pivot repro`` refuse nothing, as a stage that read it would be
+    the only one that cannot run, and each warns once naming the link, as the predictions of the
+    run and of the repro do."""
     root = _helper_project(tmp_path)
     link = root / "raw" / "t0.txt"
     pvt = root / "raw.pvt"
@@ -305,9 +313,11 @@ def test_tracked_directory_commands_refuse_an_unreadable_link(tmp_path: pathlib.
 
     _helper_refused(_pivot(root, "track", "--force", "raw", env=env), link)
     _helper_refused(_pivot(root, "status", "--tracked-only", env=env), link)
-    _helper_refused(_pivot(root, "status", env=env), link)
-    _helper_refused(_pivot(root, "run", "p/big", env=env), link)
-    _helper_refused(_pivot(root, "repro", env=env), link)
+    status = _helper_reported(_pivot(root, "status", env=env), link, 0)
+    for command in (("run", "p/big"), ("repro",)):
+        _helper_reported(_pivot(root, *command, "--dry-run", env=env), link, 0)
+        _helper_reported(_pivot(root, *command, env=env), link, 0)
 
+    assert "raw" in status and "unreadable" in status, status
     assert pvt.read_bytes() == pvt_before
     assert link.is_symlink()

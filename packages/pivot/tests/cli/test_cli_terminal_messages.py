@@ -21,6 +21,7 @@ import rich.console
 from pivot import (
     cli,
     compose,
+    decision_inputs,
     discovery,
     display,
     exceptions,
@@ -243,6 +244,7 @@ def test_nested_mapping_refusal_keeps_layout_and_raw_reason(
 
     result = expansion.empty_expansion()
     result["not_expanded"]["demo/cut"] = reason
+    result["refused"].add("demo/cut")
     row = status.not_expanded_status(result)[0]
     assert row["reason"] == "Not yet expanded: " + raw
     assert display.terminal_message(row["reason"]) == "Not yet expanded: " + shown
@@ -710,7 +712,7 @@ def test_terminal_command_message_layout(
             + "paths = [pathlib.Path(field).absolute(), pathlib.Path('other').absolute()]\n"
             + "for path in paths:\n    path.write_bytes(b'changed')\n"
             + "files = {str(path): _checkout_restore.Expected(types.FileHash(hash='0123456789abcdef', isexec=False)) for path in paths}\n"
-            + "targets = _checkout_restore._restore_targets(files, {}, {}, _checkout_restore.CheckoutBehavior.ERROR)\n"
+            + "targets = _checkout_restore._restore_targets(files, {}, {}, _checkout_restore.CheckoutBehavior.ERROR, cache_dir=pathlib.Path('.pivot/cache/files'))\n"
             + "async def restored():\n"
             + "    return await _checkout_restore._checkout_files_async(files, pathlib.Path('.pivot/cache/files'), [cache.CheckoutMode.COPY], _checkout_restore.CheckoutBehavior.ERROR, targets=targets)\n"
             + "outcomes = asyncio.run(restored())\n"
@@ -833,14 +835,16 @@ def test_terminal_missing_tracked_tip_keeps_its_authored_lines(
     tracked = probe.run(root, "track", field)
     assert tracked.status == 0, tracked
     (root / field).unlink()
-    result = probe.run(root, "repro", "--dry-run")
-    assert result.status == 1, result
-    expected = (
-        f"Error: Stage 'demo/read' depends on input '{visible}' "
-        + f"(path {visible}), which does not exist\n\n"
-        + "Tip: Ensure the file exists or is produced by another stage\n"
-    )
-    assert result.stderr.endswith(expected.encode()), result
+    predicted = probe.run(root, "repro", "--dry-run")
+    ran = probe.run(root, "repro")
+    assert (predicted.status, ran.status) == (1, 1), (predicted, ran)
+    # The dry run refuses with the run's own error and tip
+    error = ran.stderr[ran.stderr.rindex(b"Error: ") :]
+    assert predicted.stderr.endswith(error), (predicted, ran)
+    assert error.startswith(b"Error: The following tracked files are missing:\n"), ran
+    assert f"  - {root}/{visible}\n".encode() in error, ran
+    assert f"Tip: Run 'pivot checkout {root}/{visible}' to restore".encode() in error, ran
+    assert field.encode() not in error, ran
 
 
 def test_terminal_transfer_errors_keep_list_layout_and_raw_input(
@@ -874,7 +878,10 @@ def test_terminal_failed_explanation_keeps_warning_and_reason_layout(
     fixture = _helper_fixture()
     error = exceptions.TrackedFileMissingError([cases.FRAGMENT])
     with caplog.at_level(logging.WARNING, logger="pivot.status"):
-        explanation = status._failed_explanation(cases.FRAGMENT, error)
+        explanation = status._failed_explanation(
+            cases.FRAGMENT,
+            decision_inputs.failed_decision(cases.FRAGMENT, error, None),
+        )
     record = caplog.records[-1]
     assert logging.Formatter("%(message)s").format(record) == (
         "Failed to get explanation for " + cases.FRAGMENT + ": " + fixture["raw"]
@@ -888,11 +895,14 @@ def test_terminal_failed_explanation_keeps_warning_and_reason_layout(
         stage_name=cases.FRAGMENT,
         will_run=True,
         is_forced=False,
-        reason="Error: " + fixture["raw"],
+        reason=fixture["raw"],
         code_changes=[],
         param_changes=[],
         dep_changes=[],
         upstream_stale=[],
+        outcome="cannot_run",
+        run_key=None,
+        waits_on=[],
     )
     restored = pickle.loads(pickle.dumps(explanation))
     assert json.loads(display.to_json(restored)) == explanation
@@ -901,7 +911,7 @@ def test_terminal_failed_explanation_keeps_warning_and_reason_layout(
     assert output.getvalue() == (
         "\nStage: "
         + cases.VISIBLE_FRAGMENT
-        + "\n  Status: WILL RUN\n  Reason: Error: "
+        + "\n  Status: WILL FAIL\n  Reason: "
         + fixture["terminal"]
         + "\n"
     )
@@ -941,7 +951,7 @@ def test_terminal_pull_failed_explanation_keeps_nested_layout(
     fixture = _helper_fixture()
     assert result.status == 0, result
     assert result.stdout.endswith(
-        ("  demo/read: Error: Unexpected ValueError: " + fixture["terminal"] + "\n").encode()
+        ("  demo/read: Unexpected ValueError: " + fixture["terminal"] + "\n").encode()
     ), result
     assert (
         "Failed to get explanation for demo/read: Unexpected ValueError: " + fixture["terminal"]

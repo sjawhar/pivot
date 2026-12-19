@@ -3,10 +3,12 @@ from __future__ import annotations
 import _imp
 import contextlib
 import dataclasses
+import functools
 import importlib
 import importlib.abc
 import importlib.machinery
 import importlib.util
+import inspect
 import itertools
 import logging
 import os
@@ -28,6 +30,7 @@ from pivot import (
     loaded_source,
     metrics,
     project,
+    registry,
     source_compilation,
     types,
 )
@@ -37,7 +40,7 @@ from pivot.storage import ownership
 from pivot.storage import store as store_mod
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
     from importlib.abc import PathEntryFinder
 
     from pivot import source_types
@@ -698,7 +701,8 @@ def _require_project_state(pipeline: PipelineLike, project_root: pathlib.Path) -
 
     Inputs and outputs resolve against the project root, but ``root=`` moves a stage's lock
     files and half its StateDB, so a ``root=`` other than the project root splits one stage's
-    state across two directories. Stages from another pipeline carry that pipeline's root.
+    state across two directories. Stages from another pipeline carry that pipeline's root, a
+    mapped stage's too, whose instances keep their state there.
     While the project config cannot be read or its state directory cannot be used, stages keep
     0.5.2's ``.pivot`` (``state_dir.state_dir_or_default``), and that is what is checked.
     """
@@ -711,11 +715,15 @@ def _require_project_state(pipeline: PipelineLike, project_root: pathlib.Path) -
             f"Pipeline '{pipeline.name}' sets root={pipeline.root}, {advice}"
         )
     expected_state_dir = state_dir_mod.state_dir_or_default(project_root).resolve()
-    for stage_name in pipeline.list_stages():
-        state_dir = pipeline.get_stage(stage_name)["state_dir"]
+    stages = itertools.chain(
+        (pipeline.get_stage(name) for name in pipeline.list_stages()),
+        (pipeline.get_template(name)["info"] for name in pipeline.list_templates()),
+    )
+    for info in stages:
+        state_dir = info["state_dir"]
         if state_dir is not None and state_dir.resolve() != expected_state_dir:
             raise exceptions.PipelineConfigError(
-                f"Stage '{stage_name}' comes from a pipeline that sets root={state_dir.parent}, "
+                f"Stage '{info['name']}' comes from a pipeline that sets root={state_dir.parent}, "
                 + advice
             )
     refuse_cache_overlaps(pipeline, project_root)
@@ -817,6 +825,90 @@ def require_current_source_files(
         raise exceptions.PipelineConfigError(
             f"Pipeline '{pipeline.name}' holds code from an older load of {', '.join(changed)}. "
             + f"Running it would record a fingerprint of different code. {remedy}"
+        )
+
+
+def fingerprint_with_evidence(
+    stage_name: str, info: RegistryStageInfo, *, use_manifest_cache: bool = True
+) -> tuple[registry.ComputedFingerprint, fingerprint.SourceEvidence]:
+    """The fingerprint of the stage ``stage_name`` whose registry entry is ``info``, as a run
+    computes it (``api.stage_fingerprint``), with the source evidence it was computed from."""
+    return fingerprint.until_current(
+        functools.partial(
+            registry.compute_fingerprint, stage_name, info, use_manifest_cache=use_manifest_cache
+        )
+    )
+
+
+def loaded_sources(pipeline: PipelineLike) -> Mapping[str, tuple[str, str]]:
+    """The filename and digest of the bytes each user module was loaded from as ``pipeline``
+    loaded: what its load kept (``_load_pipeline_from_module``), or, for a pipeline built
+    outside discovery, this process's records, kept on it at this first call. A pipeline that is
+    no ``compose.Pipeline`` keeps none, so this process's records stand for its load."""
+    from pivot.compose import Pipeline
+
+    current = loaded_source.user_sources()
+    if not isinstance(pipeline, Pipeline):
+        return current
+    if pipeline.user_sources is None:
+        pipeline.remember_user_sources(current)
+    loaded = pipeline.user_sources
+    assert loaded is not None
+    return loaded
+
+
+def require_decided_sources_on_disk(
+    pipeline: PipelineLike, stages: Iterable[str], loaded: Mapping[str, tuple[str, str]]
+) -> None:
+    """Refuse decisions of ``stages``, stages and mapped stages of ``pipeline``, whose loaded
+    code no longer matches its source files on disk. Each file is held to the digest of the
+    bytes it was loaded from: the files of the modules the pipeline's own load ran
+    (``source_files``); for each stage the file of each module its manifest names, read from
+    ``loaded`` (``loaded_sources``) before this process's later records; and each file its
+    fingerprint's source evidence read. A stage whose fingerprinting raises has no manifest: it
+    is held to the file of the module that defines its function, from the same records, and to
+    each file the failed attempt read."""
+    from pivot.compose import Pipeline
+
+    files = set(pipeline.source_files) if isinstance(pipeline, Pipeline) else set[tuple[str, str]]()
+    current = loaded_source.user_sources()
+    known = set(loaded) | set(current)
+    templates = pipeline.list_templates()
+    for name in stages:
+        info = (
+            pipeline.get_template(name)["info"] if name in templates else pipeline.get_stage(name)
+        )
+        with fingerprint.failed_attempt_reads() as failed:
+            try:
+                if name in templates:
+                    computed, evidence = fingerprint_with_evidence(name, info)
+                    manifest = computed.manifest
+                else:
+                    manifest = pipeline.ensure_fingerprint(name)
+                    evidence = info["source_evidence"] if "source_evidence" in info else None
+            except exceptions.PivotError:
+                # The error is that stage's alone: it must not keep the others' code from a check.
+                files.update(failed)
+                module = inspect.unwrap(info["func"]).__module__
+                if (source := loaded.get(module, current.get(module))) is not None:
+                    files.add(source)
+                continue
+        for module in loaded_source.manifest_modules(
+            manifest, [types.identity_key(out.identity) for out in info["outs"]], known
+        ):
+            source = loaded.get(module, current.get(module))
+            if source is not None:
+                files.add(source)
+        if evidence is not None:
+            # Each file the fingerprint read, the stage's own file among them, which its manifest
+            # names by no module (`self:<name>`). Two baselines for one file both stay: the disk
+            # can match at most one of them.
+            files.update(evidence.read_files())
+    if changed := loaded_source.changed_on_disk(files):
+        raise exceptions.PipelineConfigError(
+            f"Pipeline '{pipeline.name}' holds code from an older load of {', '.join(changed)}. "
+            + "Deciding its stages would use a fingerprint of different code. "
+            + _RELOAD_THE_PIPELINE
         )
 
 
@@ -1015,6 +1107,7 @@ def _load_pipeline_from_module(
                 pipeline_obj.remember_source_files(
                     loaded_source.snapshot_files(session.owned_modules)
                 )
+                pipeline_obj.remember_user_sources(loaded_source.user_sources())
             return pipeline_obj
 
         for name, value in module_dict.items():

@@ -197,6 +197,76 @@ List the registered stages, and each template of a mapped stage (`pipeline.map`)
 
 The TUI asks once it connects, and again after each reload, so that a template's row reads "not yet expanded" before the `stages_expanded` event arrives.
 
+### explain
+
+The `explain` query takes `stage` and predicts through `pivot.skip.decide`, as
+`pivot status --explain` does. A decided stage or instance retains all existing
+explanation fields and adds `outcome`, `run_key` and `waits_on`. The six outcomes
+are `skip`, `restore`, `run_cache`, `run`, `cannot_run` and `waits`. The run key
+is the full 64-hex key when inputs are known, otherwise null. `waits_on` names
+direct producers that must finish first, not every stale ancestor, and, for a
+stage that reads a path an existing instance of a waiting mapped stage holds,
+that mapped stage.
+
+Local rows are always considered when eligible. The query predicts with the
+options of the run it predicts (below): a watch or serve session reads no remote
+run-cache row, whatever `remote.run_cache` says, and a one-shot `--tui` run reads
+none either; under that run's `--no-commit` the query plans a run that commits
+nothing (no instance is removed, and an expansion reads its producer's keys as
+that run reads them), under its `--force` one that forces every stage, under its
+`--checkout-missing` one whose restore brings back each missing tracked file it
+can, as `pivot repro --dry-run --checkout-missing` foresees it, and, for a
+one-shot run across every pipeline with `--keep-going`, one that leaves out each
+stage a missing input breaks, a reader of a missing tracked file included, and
+each target whose stage it leaves out. The query restores nothing and downloads
+no objects into the cache.
+Where that run's start refuses before any stage at its state-directory check (no
+state database there, and none can be made) or at its `--checkout-missing`
+restore of the missing tracked files (one that fails outside leave-out mode),
+the query answers each stage `cannot_run`, with that refusal as its reason and no
+run key, as `pivot status` answers a state directory it cannot use. A
+`params.yaml` the start cannot load fails the query with that error. The query
+takes none of the start's other refusals, as `pivot status` takes none: the
+checks of the state and source files the pipeline loaded with, of the project's
+registration in the cache, of a state database this user cannot write, of a
+missing input outside leave-out mode (each stage that reads one is `cannot_run`),
+of the incremental outputs and of the resources.
+
+The query predicts one run. In a one-shot `pivot repro --tui` it is that
+command's own run, of its targets. In a watch or serve session it is the
+session's rerun, the run a reload starts, of the stages that reload takes
+(`Engine.rerun_stages`): every stage for an untargeted session; for a targeted
+one, its targets and the stages of each `pipeline.py` it names, as the file holds
+them now; none where a reload left it no target. Across every pipeline with
+`--keep-going`, the reload leaves out the stages a missing input breaks before the
+rerun starts, a tracked file the start's own pass finds missing counting wherever a
+stage reads it, inside a directory it reads too, unless that leaves none, when it
+reruns every stage, and each target whose stage it leaves out. The rerun's start
+checks every stage's inputs again: it
+leaves each stage a missing input breaks, and every stage below it, out of its
+graph, with a `Skipping:` warning for each, and waits for the input where that
+leaves none. The query walks
+the stages that run takes, its targets as given, so an instance target adds that
+instance alone, and explains the stage from that walk, since a stage the run
+settles first can change what the stage reads, such as a directory its restore
+makes writable or an instance an expansion removes. An instance target whose key
+its mapped stage's source no longer holds fails that mapped stage with the run's
+reason, and the query explains the mapped stage and each instance of it with that
+failure. It does not predict an RPC `run` that names other stages, or a `run` with
+no stages, which runs every stage. A stage outside that run, such as an instance
+the run does not add, is explained by the walk of its own run, with the same
+options outside leave-out mode. The walk gives the warnings logged while it
+decides the stage and the stages its own run takes; of every other stage it holds
+back, in its own thread, the warnings of its steps and removals, which
+`pivot.status` and `pivot.orphans` log, and gives any other warning, a read's
+included. It saves the file hashes it read, of every stage it walks, as `pivot
+status` does.
+
+`stage_completed` events returned by `events_since` also carry the additive
+`outcome` and `run_key` fields when a stage decision was made. They are absent
+on events without a decision, such as blocked, cancelled or expansion-failure
+results. Execution's JSONL schema remains version 4.
+
 ### Mapped stage names in `run`, `stage_info` and `explain`
 
 A template (`demo/cut`) and an instance (`demo/cut@a`) are names these methods take, as the CLI does. `engine/stage_queries.py` answers all three:
@@ -206,10 +276,15 @@ A template (`demo/cut`) and an instance (`demo/cut@a`) are names these methods t
   - the running or latest run failed the template, or a template it is mapped over (`Engine.expansion_failure`): `'demo/cut@a' is not yet expanded: 'demo/cut' failed in the latest run: cannot expand over the files of 'demo/plan': ...`, or `'demo/build' is mapped over 'demo/cut', which failed in the latest run: ...`;
   - the run's targets named other instances of it: `'demo/cut@b' is not yet expanded: 'demo/cut' added only the instances its run's targets name`;
   - otherwise: `'demo/cut@a' is not yet expanded: 'demo/cut' adds its instances when a run finds 'demo/plan' current`.
-- `explain` of a template explains each instance it expanded into: `will_run` is true when one would run, and `reason` reads `Expanded into 3 stages; would run: demo/cut@b (Input dependencies changed)` or `Expanded into 3 stages; none would run`. A template that has not expanded, or an instance not expanded, gets `will_run: true` and a reason starting `Not yet expanded:`, followed by what it waits for as `stage_info` gives it.
-- Once a run has read the producer's files to expand a template (`Engine.expansion_keys`: until the next run starts), an instance whose key no file has names no stage: `stage_info` and `explain` refuse it as `pivot status` refuses its name, `Unknown stage(s): demo/cut@zzz`.
-- `explain` reads lock files in a worker thread, but takes the registry's stages and the `params.yaml` overrides on the event loop first: a run start removes every instance there, so the thread never reads a registry a run start is changing.
+- `explain` of a template explains each instance it expanded into: `will_run` is true when one would run, and `reason` reads `Expanded into 3 stages; would run: demo/cut@b (Input dependencies changed)` or `Expanded into 3 stages; none would run`. A template that has not expanded, or an instance not expanded, is decided afresh on an expanded copy of the pipeline, as `stage_decisions` decides it and as the session's next run expands it from the start, never from the record of a run that failed it: a template that expands is explained by its instances, and an instance it adds by its own decision; a template whose expansion is refused, or an instance of it, gets `will_run: true` and a reason starting `Not yet expanded:`, followed by the refusal; one that waits gets the same, followed by what it waits for.
+- Once a run has read the producer's files to expand a template (`Engine.expansion_keys`: until the next run starts), an instance whose key no file has names no stage: `stage_info` and `explain` refuse it as `pivot status` refuses its name, `Unknown stage(s): demo/cut@zzz`. Where the predicted run's own targets name such an instance, that run fails its template instead, and `explain` of the template or of any instance of it answers with that failure: `cannot_run`, its reason the run's.
+- `explain` runs the shared prediction walk in a worker thread while holding `Engine.reading_registry()`: a run start's removal of the instances, and an expansion's adding them, wait until the walk has read the registry. The walk reads `params.yaml` in the thread, not from an event-loop snapshot of the overrides, and the thread asks the engine for the run it predicts (`Engine.predicted_run`), whose session rerun can check the stages' inputs on disk (`Engine.rerun_stages`), so that check does not block the event loop.
 - `commit` reads the registry in its worker thread, so it holds `Engine.reading_registry()` while the thread runs: a run start's removal of the instances, and an expansion's adding them, wait until the commit has read every stage.
+
+An expanded template's summary has no single stage outcome or run key.
+An unexpanded template or instance carries `run_key: null` and the outcome
+`stage_decisions` names: `cannot_run` with `waits_on: []` while its expansion
+is refused, else `waits` with the mapped stages or producer it waits for.
 
 ### cancel
 

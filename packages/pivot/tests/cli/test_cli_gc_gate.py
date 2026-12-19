@@ -158,7 +158,6 @@ def _helper_two_runs_one_row(space: Workspace, hash_info: types.HashInfo) -> Non
             )
         db.apply_deferred_writes(
             _STAGE,
-            [],
             types.DeferredWrites(
                 run_cache_input_hash="0123456789abcdef",
                 run_cache_entry=run_history.RunCacheEntry(

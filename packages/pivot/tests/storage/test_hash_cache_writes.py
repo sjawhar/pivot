@@ -215,6 +215,7 @@ def test_a_write_just_after_a_copy_restore_is_not_recorded_as_the_cached_content
             replacement=ownership.tracked_restore(target),
             restored=FileHash(hash=file_hash, isexec=False),
             claims=None,
+            published=cache.Published(cache_dir),
         ),
         batch=batch,
     )

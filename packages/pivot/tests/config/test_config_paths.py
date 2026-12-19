@@ -1,3 +1,4 @@
+import logging
 import os
 import pathlib
 import pickle
@@ -352,21 +353,6 @@ def test_a_kept_path_outcome_survives_pickling(fallback: bool) -> None:
     )
 
 
-def test_a_pipeline_keeps_the_fallback_for_a_path_that_cannot_be_a_directory() -> None:
-    """A pipeline's stages record `.pivot` for such a path, so its runs use `.pivot` too."""
-    path = pathlib.Path("/project/s1")
-    failing = exceptions.StateDirTargetError("why", path, False)
-
-    kept = state_dir_mod.kept_by_pipeline(failing)
-
-    assert isinstance(kept, exceptions.StateDirTargetError)
-    assert (str(kept), kept.path, kept.fallback) == ("why", path, True)
-    usable = pathlib.Path("/project/state")
-    empty = exceptions.EmptyStateDirError("empty")
-    assert state_dir_mod.kept_by_pipeline(usable) is usable
-    assert state_dir_mod.kept_by_pipeline(empty) is empty
-
-
 # --- Error handling tests ---
 
 
@@ -463,3 +449,183 @@ def test_cache_stage_overlap_preserves_component_boundaries(
 
     expected = project_root / "state" / "cache" if fallback else project_root / cache_value
     assert actual == expected
+
+
+def _helper_touch(path: pathlib.Path, seconds: int) -> None:
+    """Give ``path`` the mtime ``seconds``, as an edit of it does."""
+    os.utime(path, ns=(seconds * 1_000_000_000, seconds * 1_000_000_000))
+
+
+def _helper_state_dir_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [record.getMessage() for record in caplog.records if record.name == "pivot.state_dir"]
+
+
+def _helper_fall_back(project_root: pathlib.Path) -> None:
+    """One command's record that reports: the state directory of a command 0.5.2 ran."""
+    token = state_dir_mod.begin_invocation(report=True)
+    try:
+        assert state_dir_mod.state_dir_or_default(project_root) == project_root / ".pivot"
+    finally:
+        state_dir_mod.end_invocation(token)
+
+
+def test_an_unusable_core_state_dir_is_named_once_until_its_config_changes(
+    project_root: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Two commands of one process that fall back from a ``core.state_dir`` that cannot be used
+    name it once while `.pivot/config.yaml` is unchanged on disk, and again once it changes."""
+    config_path = project_root / ".pivot" / "config.yaml"
+    _write_config(project_root, "core:\n  state_dir: ''\n")
+    _helper_touch(config_path, 1)
+    caplog.set_level(logging.WARNING, logger="pivot.state_dir")
+
+    for _ in range(2):
+        _helper_fall_back(project_root)
+    once = _helper_state_dir_warnings(caplog)
+    _helper_touch(config_path, 2)
+    _helper_fall_back(project_root)
+
+    assert len(once) == 1, once
+    assert _helper_state_dir_warnings(caplog) == once * 2
+
+
+def _helper_report_ignored_global(project_root: pathlib.Path) -> None:
+    token = state_dir_mod.begin_invocation(report=True)
+    try:
+        state_dir_mod.warn_if_global_state_dir_ignored(project_root, shadowed=False)
+    finally:
+        state_dir_mod.end_invocation(token)
+
+
+def test_an_ignored_global_core_state_dir_is_named_once_until_the_global_file_changes(
+    project_root: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Two commands of one process name the global ``core.state_dir`` they ignore once while the
+    global config file is unchanged on disk, and again once it changes."""
+    global_path = config_files.get_global_config_path()
+    global_path.parent.mkdir(parents=True)
+    global_path.write_text("core:\n  state_dir: elsewhere\n")
+    _helper_touch(global_path, 1)
+    caplog.set_level(logging.WARNING, logger="pivot.state_dir")
+
+    for _ in range(2):
+        _helper_report_ignored_global(project_root)
+    once = _helper_state_dir_warnings(caplog)
+    _helper_touch(global_path, 2)
+    _helper_report_ignored_global(project_root)
+
+    assert len(once) == 1, once
+    assert str(global_path) in once[0]
+    assert _helper_state_dir_warnings(caplog) == once * 2
+
+
+def test_an_ignored_global_core_state_dir_put_back_after_a_clean_read_is_named_again(
+    project_root: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A command that finds no ``core.state_dir`` in the global config file shows the warning
+    given before gone, so the value put back, at the file's old modification time (a copy that
+    keeps its times), is named again."""
+    global_path = config_files.get_global_config_path()
+    global_path.parent.mkdir(parents=True)
+    caplog.set_level(logging.WARNING, logger="pivot.state_dir")
+
+    for text in (
+        ("core:\n  state_dir: elsewhere\n",) * 2
+        + ("cache:\n  dir: c\n",)
+        + ("core:\n  state_dir: elsewhere\n",)
+    ):
+        global_path.write_text(text)
+        _helper_touch(global_path, 1)
+        _helper_report_ignored_global(project_root)
+
+    warnings = _helper_state_dir_warnings(caplog)
+    assert len(warnings) == 2, warnings
+    assert len(set(warnings)) == 1, warnings
+
+
+def _helper_load_as_a_library(project_root: pathlib.Path) -> None:
+    """One library entry point's record, reporting the state directory a load decided."""
+    with state_dir_mod.entry_invocation():
+        resolution = state_dir_mod.resolution_for(project_root)
+        assert isinstance(resolution, exceptions.StateDirTargetError)
+        state_dir_mod.report_unusable_path_to_library(project_root, resolution)
+
+
+def test_a_path_that_cannot_be_the_state_directory_is_named_to_a_library_once_until_it_changes(
+    project_root: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Two pipeline loads of one library caller name a ``core.state_dir`` path that cannot be a
+    directory once while that path is unchanged on disk, and again once it changes, though
+    `.pivot/config.yaml` does not."""
+    _write_config(project_root, "core:\n  state_dir: s1\n")
+    target = project_root / "s1"
+    target.write_text("a regular file\n")
+    _helper_touch(target, 1)
+    caplog.set_level(logging.WARNING, logger="pivot.state_dir")
+
+    for _ in range(2):
+        _helper_load_as_a_library(project_root)
+    once = _helper_state_dir_warnings(caplog)
+    _helper_touch(target, 2)
+    _helper_load_as_a_library(project_root)
+
+    assert len(once) == 1, once
+    assert _helper_state_dir_warnings(caplog) == once * 2
+
+
+def _helper_state_dir(project_root: pathlib.Path) -> pathlib.Path:
+    """One command's record that reports: the state directory of a command 0.5.2 ran."""
+    token = state_dir_mod.begin_invocation(report=True)
+    try:
+        return state_dir_mod.state_dir_or_default(project_root)
+    finally:
+        state_dir_mod.end_invocation(token)
+
+
+def test_a_fallback_from_a_path_that_cannot_be_the_state_directory_is_named_until_it_changes(
+    project_root: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Commands that fall back from a ``core.state_dir`` path that cannot be a directory name it
+    once while that path is unchanged on disk, and again once it changes, though
+    `.pivot/config.yaml` does not."""
+    _write_config(project_root, "core:\n  state_dir: s1\n")
+    target = project_root / "s1"
+    target.write_text("a regular file\n")
+    _helper_touch(target, 1)
+    caplog.set_level(logging.WARNING, logger="pivot.state_dir")
+
+    dirs = [_helper_state_dir(project_root) for _ in range(2)]
+    once = _helper_state_dir_warnings(caplog)
+    _helper_touch(target, 2)
+    dirs.append(_helper_state_dir(project_root))
+
+    assert dirs == [project_root / ".pivot"] * 3
+    assert len(once) == 1, once
+    assert str(target) in once[0]
+    assert _helper_state_dir_warnings(caplog) == once * 2
+
+
+def test_a_state_directory_path_put_right_and_broken_again_is_named_again(
+    project_root: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A command that finds the ``core.state_dir`` path usable shows its problem gone: when a
+    later command finds it broken again, in the very state named before, it names it again."""
+    _write_config(project_root, "core:\n  state_dir: s1\n")
+    target = project_root / "s1"
+    target.write_text("a regular file\n")
+    _helper_touch(target, 1)
+    caplog.set_level(logging.WARNING, logger="pivot.state_dir")
+
+    dirs = [_helper_state_dir(project_root)]
+    once = _helper_state_dir_warnings(caplog)
+    target.unlink()
+    target.mkdir()
+    dirs.append(_helper_state_dir(project_root))
+    target.rmdir()
+    target.write_text("a regular file\n")
+    _helper_touch(target, 1)
+    dirs.append(_helper_state_dir(project_root))
+
+    assert dirs == [project_root / ".pivot", target, project_root / ".pivot"]
+    assert len(once) == 1, once
+    assert _helper_state_dir_warnings(caplog) == once * 2

@@ -25,6 +25,19 @@ def _lock_writes(root: pathlib.Path, instances: tuple[str, ...]) -> dict[str, in
     return {name: (stages / f"{name}.lock").stat().st_mtime_ns for name in instances}
 
 
+def _locks(root: pathlib.Path) -> set[str]:
+    """Each stage, instance or not, that keeps a lock in `.pivot/stages`, by name."""
+    stages = root / ".pivot" / "stages"
+    return {str(path.relative_to(stages)).removesuffix(".lock") for path in stages.rglob("*.lock")}
+
+
+def _explained_names(text: str) -> set[str]:
+    """Each name a `Stage:` line of `--explain` shows."""
+    return {
+        line.removeprefix("Stage: ") for line in text.splitlines() if line.startswith("Stage: ")
+    }
+
+
 def test_a_stage_no_longer_mapped_loses_its_old_instances_in_the_next_run(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -103,6 +116,50 @@ def test_status_and_dry_run_name_the_old_instances_and_remove_nothing(
         row["status"] for row in json.loads(map_removal_project.stdout(targeted))["stages"]
     }
     assert map_removal_project.snapshot(root) == before, "status or a dry run changed a file"
+
+
+@pytest.mark.parametrize(
+    ("args", "removed"),
+    [
+        pytest.param(("p/count",), map_removal_project.OLD_COUNTS, id="the_unmapped_stage"),
+        pytest.param(("p/plan",), (), id="the_producer_alone"),
+        pytest.param(("--no-commit", "p/count"), (), id="no_commit"),
+    ],
+)
+def test_run_dry_run_names_the_instances_the_run_then_removes(
+    tmp_path: pathlib.Path, args: tuple[str, ...], removed: tuple[str, ...]
+) -> None:
+    """`p/count` is no longer mapped, and key b left the listing of `p/plan`, which `p/pack` is
+    still mapped over. `pivot run` expands no mapped stage, so it never removes `p/pack@b`; it
+    removes the old instances of a `p/count` it runs, unless it commits nothing. Its dry run
+    (`would_remove` in `--json`, `Would remove:` in text) and `--explain` with the same
+    arguments name exactly the instances whose locks the run then removes."""
+    root, home = map_removal_project.project(tmp_path, map_removal_project.MAPPED)
+    (root / "pipeline.py").write_text(map_removal_project.unmap_count())
+    map_removal_project.write_plan(root, {"a": 1, "c": 3})
+    map_removal_project.ok(helpers.run_pivot(root, home, "repro", "p/plan"))
+    rows = map_removal_project.status_rows(root, home)
+    assert {name for name, status in rows.items() if status == "orphaned"} == {
+        *map_removal_project.OLD_COUNTS,
+        "p/pack@b",
+    }, rows
+    targets = {arg for arg in args if not arg.startswith("--")}
+    before = _locks(root)
+
+    as_json = json.loads(
+        map_removal_project.stdout(
+            helpers.run_pivot(root, home, "run", "--dry-run", "--json", *args)
+        )
+    )
+    text = map_removal_project.stdout(helpers.run_pivot(root, home, "run", "--dry-run", *args))
+    explained = map_removal_project.ok(helpers.run_pivot(root, home, "run", "--explain", *args))
+    map_removal_project.ok(helpers.run_pivot(root, home, "run", *args))
+    lost = before - _locks(root)
+
+    assert lost == set(removed), lost
+    assert set(as_json["would_remove"] if "would_remove" in as_json else {}) == lost, as_json
+    assert {name for name in before - targets if f"  {name}: " in text} == lost, text
+    assert _explained_names(explained) - targets == lost, explained
 
 
 def test_a_no_commit_run_keeps_the_old_instances_and_the_next_run_names_them(
@@ -246,15 +303,16 @@ def test_a_tracked_file_in_an_old_instance_keeps_that_instance_whole(
     for instance in ("p/pack@a", "p/pack@c"):
         assert map_removal_project.instance_files(root, instance) == [], instance
         assert not map_removal_project.outputs(root, instance).exists(), instance
-    assert map_removal_project.status_rows(root, home)["p/pack@b"] == "orphaned"
+    assert "p/pack@b" not in map_removal_project.status_rows(root, home)
 
 
-def test_an_instance_lock_recording_another_path_is_listed_and_kept_with_a_warning(
+def test_an_instance_lock_recording_another_path_is_kept_with_a_warning_and_not_listed(
     tmp_path: pathlib.Path,
 ) -> None:
     """`p/count@b`'s lock names `p/count` in `instance_of`, so it is an old instance of it, but
-    it records an output path no instance of `p/count` writes: `pivot status` lists it with the
-    others, and the run that removes them refuses it, saying why, and keeps its files."""
+    it records an output path no instance of `p/count` writes: the run that removes the others
+    refuses it, saying why, and keeps its files, so `pivot status` lists the others alone and
+    counts its lock among the files of removed stages."""
     root, home = map_removal_project.project(tmp_path, map_removal_project.MAPPED)
     lock_path = root / ".pivot" / "stages" / "p" / "count@b.lock"
     assert "instance_of: p/count\n" in lock_path.read_text()
@@ -267,11 +325,12 @@ def test_an_instance_lock_recording_another_path_is_listed_and_kept_with_a_warni
     text = map_removal_project.ok(helpers.run_pivot(root, home, "status", "--stages-only"))
     ran = map_removal_project.ok(helpers.run_pivot(root, home, "repro"))
 
-    assert {name for name, status in rows.items() if status == "orphaned"} == set(
-        map_removal_project.OLD_COUNTS
-    )
-    assert "3 orphaned instances" in text, text
-    assert "orphaned lock or listing" not in text, text
+    assert {name for name, status in rows.items() if status == "orphaned"} == {
+        "p/count@a",
+        "p/count@c",
+    }
+    assert "2 orphaned instances" in text, text
+    assert map_removal_project.removed_stage_report(1) in text, text
     assert (
         "Cannot remove 'p/count@b', an instance of 'p/count', which is no longer mapped: its "
         + "record has the output path 'data/p/other.yaml', which no output of it can have"

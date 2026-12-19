@@ -4746,6 +4746,24 @@ def test_a_two_function_wrapped_cycle_is_refused_by_name(tmp_path: pathlib.Path)
     assert "break" in message.lower(), message
 
 
+def _helper_refused_and_named(project: pathlib.Path, home: pathlib.Path) -> str:
+    """`pivot status --json` names t/use ``cannot_run``, and `pivot repro --json` fails it alone,
+    ``cannot_run``, with the same reason, and exits 1; returns that reason."""
+    status = helpers.run_pivot(project, home, "status", "--json")
+    assert status.returncode == 0, status.stdout + status.stderr
+    (row,) = json.loads(status.stdout)["stages"]
+    assert (row["name"], row["outcome"]) == ("t/use", "cannot_run"), row
+    ran = helpers.run_pivot(project, home, "repro", "--json")
+    assert ran.returncode == 1, ran.stdout + ran.stderr
+    failed = helpers.completed_stages(ran.stdout)["t/use"]
+    assert (failed["status"], failed["outcome"], failed["reason"]) == (
+        "failed",
+        "cannot_run",
+        row["reason"],
+    ), (failed, row)
+    return row["reason"]
+
+
 @pytest.mark.parametrize("slotted", [False, True], ids=["method", "slot"])
 def test_a_user_generic_alias_subclass_is_refused_instead_of_losing_its_code_or_state(
     tmp_path: pathlib.Path, slotted: bool
@@ -4769,10 +4787,8 @@ def test_a_user_generic_alias_subclass_is_refused_instead_of_losing_its_code_or_
         },
     )
 
-    refused = helpers.run_pivot(project, home, "status" if slotted else "repro")
+    message = _helper_refused_and_named(project, home)
 
-    message = refused.stdout + refused.stderr
-    assert refused.returncode != 0, message
     assert "Alias" in message and "StageParams" in message, message
     assert "state" in message, message
 
@@ -4826,11 +4842,9 @@ def test_reading_ordered_dict_order_runs_no_user_key_hash(
         },
     )
 
-    result = helpers.run_pivot(project, home, "status")
+    message = _helper_refused_and_named(project, home)
 
-    message = result.stdout + result.stderr
     assert not (project / "hooks.log").exists(), message
-    assert result.returncode != 0, message
     refused_type = "OrderedSub" if container == "subclass" else "OrderedDict"
     assert refused_type in message and "StageParams" in message, message
 

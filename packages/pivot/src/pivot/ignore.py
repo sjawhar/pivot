@@ -52,6 +52,8 @@ import unicodedata
 from collections.abc import Callable
 from typing import NamedTuple, override
 
+from pivot import read_warnings
+
 logger = logging.getLogger(__name__)
 
 # Paths that can never be ignored regardless of patterns
@@ -208,8 +210,7 @@ class IgnoreFilter:
     _lock: threading.Lock
     _project_root: pathlib.Path | None
     _patterns: tuple[_Pattern, ...] | None
-    _project_mtime: float | None
-    _warned_dirs: set[str]
+    _project_mtime_ns: int | None
 
     def __init__(self, project_root: pathlib.Path | None = None) -> None:
         self._lock = threading.Lock()
@@ -217,8 +218,7 @@ class IgnoreFilter:
 
         # Cached state
         self._patterns = None
-        self._project_mtime = None
-        self._warned_dirs = set()
+        self._project_mtime_ns = None
 
     @override
     def __reduce__(self) -> tuple[type[IgnoreFilter], tuple[pathlib.Path | None]]:
@@ -280,6 +280,7 @@ class IgnoreFilter:
         directory_str = self._normalize_path(directory)
         patterns = self._snapshot()
         if not patterns or self._is_protected(directory_str):
+            self._directory_kept(directory_str)
             return None
         at_root = directory_str == "."
         # A line over the star-run limit is matched here by its ``input_match``, which errs
@@ -294,6 +295,7 @@ class IgnoreFilter:
         if excluding is not None:
             self._warn_ignored_directory(directory_str, excluding)
             return None
+        self._directory_kept(directory_str)
 
         text_prefix = "" if at_root else directory_str + "/"
         prefix = b"" if at_root else _encode(directory_str) + b"/"
@@ -306,35 +308,45 @@ class IgnoreFilter:
 
         return ignored
 
+    def _directory_kept(self, directory: str) -> None:
+        """A check found ``directory`` not ignored: forget the warning given before that
+        .pivotignore ignored it (``_warn_ignored_directory``), so a pattern that ignores it again
+        is named again."""
+        if self._project_root is not None:
+            read_warnings.forget(logger, self._project_root / directory)
+
     def invalidate(self) -> None:
         """Force reload of patterns on next access."""
         with self._lock:
             self._patterns = None
-            self._project_mtime = None
+            self._project_mtime_ns = None
 
     def _warn_ignored_directory(self, directory: str, excluding: _Pattern) -> None:
-        """Warn once per directory that .pivotignore ignores it, so its hash keeps every file."""
-        with self._lock:
-            if directory in self._warned_dirs:
-                return
-            self._warned_dirs.add(directory)
-        if excluding.input_match is _matches_everything:  # a line over _MAX_STAR_RUNS
-            logger.warning(
-                "Input directory %s is taken to be ignored by .pivotignore (pattern %r at %s): "
-                + "the line has more runs of '*' than Pivot matches, so Pivot takes it to match "
-                + "every input directory and hashes every file in this one. Shorten the pattern.",
-                directory,
-                excluding.text,
-                excluding.source,
-            )
+        """Warn that .pivotignore ignores the input directory ``directory``, so its hash keeps
+        every file, once per process while .pivotignore is unchanged on disk, and again after a
+        check found the directory kept (``_directory_kept``). The warning is keyed on the
+        directory, with .pivotignore's state, apart from the warnings a read of .pivotignore
+        gives, which a read that gives none forgets (``_load_ignore_file``)."""
+        if self._project_root is None:
             return
-        logger.warning(
-            "Input directory %s is ignored by .pivotignore (pattern %r at %s), so Pivot hashes "
-            + "every file in it: .pivotignore leaves files out only inside a directory it does "
-            + "not ignore. Narrow the pattern to name only files inside it.",
-            directory,
-            excluding.text,
-            excluding.source,
+        with self._lock:
+            mtime_ns = self._project_mtime_ns
+        if excluding.input_match is _matches_everything:  # a line over _MAX_STAR_RUNS
+            message = (
+                f"Input directory {directory} is taken to be ignored by .pivotignore (pattern "
+                + f"{excluding.text!r} at {excluding.source}): the line has more runs of '*' than "
+                + "Pivot matches, so Pivot takes it to match every input directory and hashes "
+                + "every file in this one. Shorten the pattern."
+            )
+        else:
+            message = (
+                f"Input directory {directory} is ignored by .pivotignore (pattern "
+                + f"{excluding.text!r} at {excluding.source}), so Pivot hashes every file in it: "
+                + ".pivotignore leaves files out only inside a directory it does not ignore. "
+                + "Narrow the pattern to name only files inside it."
+            )
+        read_warnings.warn_once(
+            logger, self._project_root / directory, -1 if mtime_ns is None else mtime_ns, message
         )
 
     def _snapshot(self) -> tuple[_Pattern, ...]:
@@ -353,12 +365,12 @@ class IgnoreFilter:
         if self._project_root is not None:
             project_path = self._project_root / ".pivotignore"
             try:
-                current_mtime = project_path.stat().st_mtime
-                if current_mtime != self._project_mtime:
+                current_mtime_ns = project_path.stat().st_mtime_ns
+                if current_mtime_ns != self._project_mtime_ns:
                     return True
             except OSError:
                 # File deleted, permissions changed, or other access error - reload to handle gracefully
-                if self._project_mtime is not None:
+                if self._project_mtime_ns is not None:
                     return True
 
         return False
@@ -366,9 +378,9 @@ class IgnoreFilter:
     def _reload(self) -> None:
         """Reload patterns from the project .pivotignore."""
         if self._project_root is None:
-            self._patterns, self._project_mtime = (), None
+            self._patterns, self._project_mtime_ns = (), None
             return
-        self._patterns, self._project_mtime = _load_ignore_file(
+        self._patterns, self._project_mtime_ns = _load_ignore_file(
             self._project_root / ".pivotignore", ".pivotignore"
         )
 
@@ -416,10 +428,19 @@ class IgnoreFilter:
         return original.endswith("/")
 
 
+# The check of whether an ignore file can be read, keying its read failure apart from the
+# warnings about its lines (``read_warnings.warn_once``).
+_READ_CHECK = "read"
+
+
 def _load_ignore_file(
     path: pathlib.Path, source_name: str
-) -> tuple[tuple[_Pattern, ...], float | None]:
-    """The patterns of the ignore file at ``path`` and its mtime (from fstat, so the two agree).
+) -> tuple[tuple[_Pattern, ...], int | None]:
+    """The patterns of the ignore file at ``path`` and its ``st_mtime_ns`` (from fstat, so the
+    two agree). Each warning about the file is given once per process while it is unchanged on
+    disk (``read_warnings.warn_once``), however many filters read it; a read that finds the file
+    readable, absent, or with no pattern to name, shows the problem named before gone, so it is
+    named again if it comes back.
 
     The file is read as bytes, as git reads it, so no content can make it fail: a byte that is
     not UTF-8 matches the same byte in a name.
@@ -427,18 +448,37 @@ def _load_ignore_file(
     try:
         with open(path, "rb") as f:
             data = f.read()
-            mtime = os.fstat(f.fileno()).st_mtime
+            mtime_ns = os.fstat(f.fileno()).st_mtime_ns
     except FileNotFoundError:
+        read_warnings.forget(logger, path, _READ_CHECK)
+        read_warnings.forget(logger, path)
         return (), None
     except OSError as e:
-        logger.warning(f"Failed to read {source_name}: {e}")
+        read_warnings.warn_once(
+            logger,
+            path,
+            read_warnings.mtime_ns(path),
+            f"Failed to read {source_name}: {e}",
+            check=_READ_CHECK,
+        )
         return (), None
-    return _parse(data, source_name), mtime
+    read_warnings.forget(logger, path, _READ_CHECK)
+    warned = False
+
+    def warn(message: str) -> None:
+        nonlocal warned
+        warned = True
+        read_warnings.warn_once(logger, path, mtime_ns, message)
+
+    patterns = _parse(data, source_name, warn)
+    if not warned:
+        read_warnings.forget(logger, path)
+    return patterns, mtime_ns
 
 
-def _parse(data: bytes, source_name: str) -> tuple[_Pattern, ...]:
+def _parse(data: bytes, source_name: str, warn: Callable[[str], None]) -> tuple[_Pattern, ...]:
     """Parse an ignore file's bytes as git's ``add_patterns_from_buffer`` and
-    ``parse_path_pattern`` do."""
+    ``parse_path_pattern`` do, giving each warning about a line to ``warn``."""
     data = data.removeprefix(b"\xef\xbb\xbf")
     lines = data.split(b"\n")
     if lines[-1] == b"":
@@ -460,7 +500,7 @@ def _parse(data: bytes, source_name: str) -> tuple[_Pattern, ...]:
             body = _merge_starstar_components(body.removeprefix(b"/"))
         compiled = _compile(body)
         if compiled is None:
-            logger.warning(
+            warn(
                 f"Invalid pattern on line {line_number} of {source_name}: '{text}' - git never "
                 + "matches it (a lone trailing backslash, or an unclosed or unknown [...] class)"
             )
@@ -476,7 +516,7 @@ def _parse(data: bytes, source_name: str) -> tuple[_Pattern, ...]:
             # too many), never leave out a file git keeps (a stage that should rerun). It matches
             # no input directory: there matching would decide the input is not ignored, turn a
             # whole input into a filtered one, and let an earlier ``build/`` leave out a file.
-            logger.warning(
+            warn(
                 f"Negation on line {line_number} of {source_name} ('{text}') has {recursing} "
                 + "runs of '*' that try more than one place; Pivot matches at most "
                 + f"{_MAX_STAR_RUNS}, so it takes it to match every member and no input "
@@ -487,7 +527,7 @@ def _parse(data: bytes, source_name: str) -> tuple[_Pattern, ...]:
             # It matches no member, which can only keep a file git leaves out. It matches every
             # input directory: where git ignores the input, filtering it instead could leave out
             # a file git counts (``IgnoreFilter.member_filter`` hashes an ignored input whole).
-            logger.warning(
+            warn(
                 f"Pattern on line {line_number} of {source_name} ('{text}') has {recursing} "
                 + "runs of '*' that try more than one place; Pivot matches at most "
                 + f"{_MAX_STAR_RUNS}, so it takes it to match no member and every input "

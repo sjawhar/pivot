@@ -22,14 +22,19 @@ last sections).
 from __future__ import annotations
 
 import json
+import os
 from typing import TYPE_CHECKING
 
+import pytest
+
+from pivot import api, discovery
 from pivot.storage import cache, state
 from tests import helpers
 from tests.cli import map_removal_project
 
 if TYPE_CHECKING:
     import pathlib
+    from collections.abc import Callable
 
 _REASON = "its key left the listing of 'p/plan'"
 
@@ -176,7 +181,8 @@ def test_an_instance_whose_output_holds_a_tracked_file_is_kept_whole(
     tmp_path: pathlib.Path,
 ) -> None:
     """A file tracked inside a dropped instance's output is the user's: the run keeps that
-    instance whole, says why, and removes the other dropped instances."""
+    instance whole, says why, and removes the other dropped instances; status does not promise
+    the kept one's removal, which the next run refuses again."""
     root, home = map_removal_project.dropped_by_the_producer_alone(tmp_path)
     notes = root / "data" / "p" / "pack@b" / "notes.txt"
     notes.write_text("mine\n")
@@ -190,7 +196,7 @@ def test_an_instance_whose_output_holds_a_tracked_file_is_kept_whole(
     assert notes.read_text() == "mine\n"
     assert map_removal_project.instance_files(root, "p/cut@b") == []
     assert not map_removal_project.outputs(root, "p/cut@b").exists()
-    assert map_removal_project.status_rows(root, home)["p/pack@b"] == "orphaned"
+    assert "p/pack@b" not in map_removal_project.status_rows(root, home)
 
 
 def test_naming_an_orphaned_instance_is_refused_and_removes_nothing(
@@ -350,7 +356,7 @@ def test_a_no_commit_record_with_path_traversal_keeps_the_instance_and_other_fil
     assert {path.name: path.read_bytes() for path in output.iterdir()} == contents
     with state.StateDB(root / ".pivot") as state_db:
         assert state_db.get_no_commit_record("p/pack@b") == record
-    assert map_removal_project.status_rows(root, home)["p/pack@b"] == "orphaned"
+    assert "p/pack@b" not in map_removal_project.status_rows(root, home)
 
 
 def test_a_changed_template_with_a_no_commit_record_removes_only_the_recorded_path(
@@ -407,7 +413,7 @@ def test_a_legacy_no_commit_record_without_paths_is_reported_and_kept(
     tmp_path: pathlib.Path,
 ) -> None:
     """A record from an older run has no paths, so the run cannot prove which current path it
-    owns. It warns, keeps the record and output, and status keeps reporting the orphan."""
+    owns. It warns and keeps the record and output, and status does not promise the removal."""
     root, home = map_removal_project.project(tmp_path, no_commit=True)
     map_removal_project.rewrite_no_commit_record(root / ".pivot", "p/cut@b", {"output_paths": None})
     map_removal_project.write_plan(root, {"a": 1, "c": 3})
@@ -417,12 +423,12 @@ def test_a_legacy_no_commit_record_without_paths_is_reported_and_kept(
     assert "Cannot remove 'p/cut@b', whose key left the plan" in ran, ran
     assert "without paths" in ran, ran
     assert map_removal_project.outputs(root, "p/cut@b").is_file()
-    assert map_removal_project.status_rows(root, home)["p/cut@b"] == "orphaned"
+    assert "p/cut@b" not in map_removal_project.status_rows(root, home)
 
 
 def test_a_refused_incremental_run_promises_no_removal(tmp_path: pathlib.Path) -> None:
-    """A run that refuses an incremental stage before expansion never removes an orphan, so
-    status and dry-run list none."""
+    """A run that refuses an incremental stage before expansion never removes an orphan: status
+    lists none, and the dry run refuses as the run does, so it promises none."""
     root, home = map_removal_project.dropped_by_the_producer_alone(tmp_path)
     (root / "pipeline.py").write_text(
         map_removal_project.PIPELINE.replace(
@@ -442,10 +448,349 @@ def test_a_refused_incremental_run_promises_no_removal(tmp_path: pathlib.Path) -
     (root / "data" / "p" / "grow.txt").write_text("uncached\n")
 
     rows = map_removal_project.status_rows(root, home)
-    dry_run = map_removal_project.ok(helpers.run_pivot(root, home, "repro", "--dry-run"))
+    dry_run = helpers.run_pivot(root, home, "repro", "--dry-run")
 
     assert "orphaned" not in rows.values(), rows
+    assert dry_run.returncode == 1, dry_run.stdout + dry_run.stderr
+    assert "--allow-uncached-incremental" in dry_run.stderr, dry_run.stderr
+    assert "Would remove" not in dry_run.stdout + dry_run.stderr, dry_run.stdout
+
+
+# map_removal_project.PIPELINE with p/cut's output incremental: p/cut@<key> keeps
+# data/p/cut@<key>.yaml from its last run
+_INCREMENTAL_CUT_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, incremental, loaders, stage
+
+
+@stage
+def plan(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    if any(value < 0 for value in entries.values()):
+        raise ValueError("a negative entry")
+    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
+
+
+@stage
+def cut(
+    entry: dict[str, int], previous: dict[str, int]
+) -> Annotated[dict[str, int], incremental]:
+    return {"cut": entry["value"] * 2}
+
+
+@stage
+def pack(
+    cut: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {"cut.yaml": cut, "doubled.yaml": {"value": cut["cut"] * 2}}
+
+
+with Pipeline("p") as pipeline:
+    planned = plan(pipeline.input("plan.yaml", t=dict[str, int]))
+    pack(cut(pipeline.map(planned), pipeline.previous()))
+"""
+
+
+def test_a_mapped_stage_refused_at_expansion_promises_no_removal(tmp_path: pathlib.Path) -> None:
+    """Key b left `p/plan`'s listing while `p/cut@a`'s incremental output is on disk with no lock
+    recording it, so the run fails `p/cut` before it adds an instance and blocks `p/pack`: it
+    expands neither, and removes no instance of either. The dry run shows `p/cut` would fail and
+    exits 0, and promises no removal; status lists no orphan."""
+    root, home = map_removal_project.project(tmp_path, _INCREMENTAL_CUT_PIPELINE)
+    map_removal_project.write_plan(root, {"a": 1, "c": 3})
+    map_removal_project.ok(helpers.run_pivot(root, home, "repro", "p/plan"))
+    (root / ".pivot" / "stages" / "p" / "cut@a.lock").unlink()
+
+    rows = map_removal_project.status_rows(root, home)
+    dry_run = map_removal_project.ok(helpers.run_pivot(root, home, "repro", "--dry-run"))
+    as_json = json.loads(
+        map_removal_project.stdout(helpers.run_pivot(root, home, "repro", "--dry-run", "--json"))
+    )
+    ran = helpers.run_pivot(root, home, "repro")
+
+    assert "orphaned" not in rows.values(), rows
+    assert "  p/cut: would fail (" in dry_run, dry_run
     assert "Would remove" not in dry_run, dry_run
+    refused = as_json["stages"]["p/cut"]
+    assert refused["outcome"] == "cannot_run", as_json
+    assert "incremental output files exist but are not in cache" in refused["reason"], as_json
+    assert "would_remove" not in as_json, as_json
+    assert ran.returncode == 1, ran.stdout + ran.stderr
+    assert map_removal_project.removals(ran.stdout + ran.stderr) == [], ran.stdout
+    for instance in map_removal_project.DROPPED:
+        map_removal_project.assert_kept_whole(root, instance)
+
+
+def test_a_mapped_stage_refused_over_a_missing_tracked_file_promises_no_removal(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Key b left `p/plan`'s listing, and `p/cut@a`'s output is a missing tracked file that no
+    cache holds. A run of `p/cut` keeps going past the missing file, as a run given targets
+    does, then fails `p/cut` when it expands it (an instance's output over a missing tracked
+    file), so it removes no instance. `pivot status p/cut`, in text and in JSON, promises no
+    removal either."""
+    root, home = map_removal_project.dropped_by_the_producer_alone(tmp_path)
+    output = map_removal_project.outputs(root, "p/cut@a")
+    output.unlink()
+    helpers.track_without_data(output)
+
+    text = map_removal_project.ok(helpers.run_pivot(root, home, "status", "--stages-only", "p/cut"))
+    document = map_removal_project.status_document(root, home, "p/cut")
+    ran = helpers.run_pivot(root, home, "repro", "p/cut")
+
+    out = ran.stdout + ran.stderr
+    assert ran.returncode == 1, out
+    assert map_removal_project.removals(out) == [], out
+    for instance in map_removal_project.DROPPED:
+        map_removal_project.assert_kept_whole(root, instance)
+    assert "orphaned" not in {row["status"] for row in document["stages"]}, document
+    assert _REASON not in text, text
+
+
+_ORPHAN_BESIDE_INCREMENTAL_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, StageParams, directory, incremental, stage
+
+
+class ValueParams(StageParams):
+    value: str = "a"
+
+
+@stage
+def plan(params: ValueParams) -> Annotated[dict[str, str], directory]:
+    return {f"{name}.txt": name for name in params.value.split()}
+
+
+@stage
+def read(raw: str) -> str:
+    return raw.upper()
+
+
+@stage
+def grow(raw: str, previous: str) -> Annotated[str, incremental]:
+    return previous + raw
+
+
+with Pipeline("test") as pipeline:
+    read(raw=pipeline.map(plan(params=ValueParams())))
+    grow(raw=pipeline.input("input.txt"), previous=pipeline.previous())
+"""
+
+
+def _orphan_beside_an_incremental_stage(
+    tmp_path: pathlib.Path,
+) -> tuple[pathlib.Path, pathlib.Path]:
+    """`_ORPHAN_BESIDE_INCREMENTAL_PIPELINE` run over keys a and b, then `pivot run test/plan`
+    over key a alone, which expands nothing: test/read@b is orphaned."""
+    home = tmp_path / "home"
+    home.mkdir()
+    root = tmp_path / "project"
+    root.mkdir()
+    for args in (
+        ("git", "init", "-q"),
+        ("git", "config", "user.email", "t@example.com"),
+        ("git", "config", "user.name", "t"),
+    ):
+        map_removal_project.ok(helpers.run_cli(root, home, *args))
+    map_removal_project.ok(helpers.run_pivot(root, home, "init"))
+    (root / "pipeline.py").write_text(_ORPHAN_BESIDE_INCREMENTAL_PIPELINE)
+    (root / "data" / "raw").mkdir(parents=True)
+    (root / "data" / "raw" / "input.txt").write_text("x\n")
+    (root / "params.yaml").write_text("test/plan:\n  value: a b\n")
+    map_removal_project.ok(helpers.run_pivot(root, home, "repro"))
+    (root / "params.yaml").write_text("test/plan:\n  value: a\n")
+    map_removal_project.ok(helpers.run_pivot(root, home, "run", "test/plan"))
+    return root, home
+
+
+def _replaced_by_a_directory(lock_file: pathlib.Path) -> None:
+    lock_file.unlink()
+    lock_file.mkdir()
+
+
+def _incremental_lock_unreadable(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    """`_orphan_beside_an_incremental_stage` with test/grow's lock a directory: the run start's
+    check of test/grow's incremental output reads it, and so does test/grow's decision."""
+    root, home = _orphan_beside_an_incremental_stage(tmp_path)
+    _replaced_by_a_directory(root / ".pivot" / "stages" / "test" / "grow.lock")
+    return root, home
+
+
+def _instance_lock_unreadable(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    """Key b left `p/plan`'s listing, and the lock of `p/cut@a`, whose output is incremental, is
+    a directory: the expansion of `p/cut` reads it, and so does `p/cut@a`'s decision."""
+    root, home = map_removal_project.project(tmp_path, _INCREMENTAL_CUT_PIPELINE)
+    map_removal_project.write_plan(root, {"a": 1, "c": 3})
+    map_removal_project.ok(helpers.run_pivot(root, home, "repro", "p/plan"))
+    _replaced_by_a_directory(root / ".pivot" / "stages" / "p" / "cut@a.lock")
+    return root, home
+
+
+def _users_file_in_an_orphan(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    """Key b left `p/plan`'s listing, and a file tracked inside `p/pack@b`'s output is the
+    user's: the run removes `p/cut@b` and refuses to remove `p/pack@b`."""
+    root, home = map_removal_project.dropped_by_the_producer_alone(tmp_path)
+    (map_removal_project.outputs(root, "p/pack@b") / "notes.txt").write_text("mine\n")
+    map_removal_project.ok(helpers.run_pivot(root, home, "track", "data/p/pack@b/notes.txt"))
+    return root, home
+
+
+def _orphans_restore_lock_blocked(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    """Key b left `p/plan`'s listing, and a directory stands where the restore lock of
+    `p/pack@b`'s output belongs: the run's removal of that output fails taking its lock, before
+    it deletes anything, so the run keeps `p/pack@b` and removes `p/cut@b`."""
+    root, home = map_removal_project.dropped_by_the_producer_alone(tmp_path)
+    output = map_removal_project.outputs(root, "p/pack@b")
+    token = cache._restore_target_token(output)
+    blocked = root / ".pivot" / "locks" / f".pivot_restore_lock_{token}"
+    blocked.unlink(missing_ok=True)
+    blocked.mkdir(parents=True, exist_ok=True)
+    return root, home
+
+
+def _orphans_lock_directory_unwritable(
+    tmp_path: pathlib.Path,
+) -> tuple[pathlib.Path, pathlib.Path]:
+    """Key b left `p/plan`'s listing, and `.pivot/stages/p`, which holds the locks and listings
+    of `p`'s stages, is this user's without its owner write bit: the run's removal of each orphan
+    deletes its outputs, then fails unlinking its listing or lock, which no removal makes
+    writable, so the run keeps both orphans."""
+    root, home = map_removal_project.dropped_by_the_producer_alone(tmp_path)
+    (root / ".pivot" / "stages" / "p").chmod(0o555)
+    return root, home
+
+
+def _lock_file_report(root: pathlib.Path, kept: list[str]) -> list[str]:
+    """What `pivot status` suggests of the lock and listing files of ``kept``, orphans the run
+    keeps, the only files of removed stages in these projects: their count, or nothing for
+    none."""
+    files = sum(len(map_removal_project.instance_files(root, orphan)) for orphan in kept)
+    return [map_removal_project.removed_stage_report(files)] if files else []
+
+
+def _decided(root: pathlib.Path) -> dict[str, str]:
+    """Each stage's outcome as `pivot.api.stage_decisions` names it, of the pipeline at
+    ``root`` loaded in this process as a command loads it."""
+    with pytest.MonkeyPatch.context() as patch, api.project_scope(root):
+        patch.chdir(root)
+        patch.syspath_prepend(str(root))
+        pipeline = discovery.discover_pipeline(project_root=root)
+        assert pipeline is not None, "the project defines a pipeline"
+        return {row["stage"]: row["outcome"] for row in api.stage_decisions(pipeline)}
+
+
+@pytest.mark.parametrize(
+    ("setup", "run_options", "orphans", "removed", "stage", "outcome"),
+    [
+        pytest.param(
+            _orphan_beside_an_incremental_stage,
+            (),
+            ("test/read@b",),
+            ["test/read@b"],
+            "test/grow",
+            "skip",
+            id="every-lock-readable",
+        ),
+        pytest.param(
+            _incremental_lock_unreadable,
+            ("--keep-going",),
+            ("test/read@b",),
+            ["test/read@b"],
+            "test/grow",
+            "cannot_run",
+            id="incremental-lock-unreadable",
+        ),
+        pytest.param(
+            _instance_lock_unreadable,
+            (),
+            map_removal_project.DROPPED,
+            sorted(map_removal_project.DROPPED),
+            "p/cut@a",
+            "cannot_run",
+            id="instance-lock-unreadable",
+        ),
+        pytest.param(
+            _users_file_in_an_orphan,
+            (),
+            map_removal_project.DROPPED,
+            ["p/cut@b"],
+            "p/pack@a",
+            "skip",
+            id="removal-refused",
+        ),
+        pytest.param(
+            _orphans_restore_lock_blocked,
+            (),
+            map_removal_project.DROPPED,
+            ["p/cut@b"],
+            "p/pack@a",
+            "skip",
+            id="removal-fails",
+        ),
+        pytest.param(
+            _orphans_lock_directory_unwritable,
+            (),
+            map_removal_project.DROPPED,
+            [],
+            "p/pack@a",
+            "skip",
+            id="lock-unlink-fails",
+            marks=pytest.mark.skipif(os.geteuid() == 0, reason="root unlinks whatever the mode"),
+        ),
+    ],
+)
+def test_status_promises_an_orphans_removal_exactly_when_the_run_removes_it(
+    tmp_path: pathlib.Path,
+    setup: Callable[[pathlib.Path], tuple[pathlib.Path, pathlib.Path]],
+    run_options: tuple[str, ...],
+    orphans: tuple[str, ...],
+    removed: list[str],
+    stage: str,
+    outcome: str,
+) -> None:
+    """`pivot status --json` lists an orphaned instance, and `pivot repro --dry-run --json` names
+    it in `would_remove`, exactly when `pivot repro` of the same state removes it, and status
+    names every stage's outcome as `pivot.api.stage_decisions` does. A lock the run cannot read
+    fails that stage alone, test/grow or `p/cut@a`, and the run still removes the orphans of each
+    mapped stage it expands. An orphan whose removal the run refuses, for a user's file, or whose
+    removal fails, at its output's restore lock, or at the unlink of its listing or lock once its
+    outputs are gone, stays, and neither prediction names it: status counts its lock and listing
+    files among those of removed stages instead.
+
+    Status lists the removals of a run that nothing stops early. Under fail-fast, test/grow's
+    failure can end the run before test/read expands, as its settle and test/plan's run at once,
+    so that removal is then timing's: that state runs with `--keep-going`. `p/cut` and `p/pack`
+    both expand before `p/cut@a` settles, so that state runs as `pivot repro` alone."""
+    root, home = setup(tmp_path)
+    assert all(map_removal_project.instance_files(root, orphan) for orphan in orphans), orphans
+
+    shown = json.loads(
+        map_removal_project.stdout(helpers.run_pivot(root, home, "status", "--json"))
+    )
+    reported = _lock_file_report(root, [orphan for orphan in orphans if orphan not in removed])
+    dry_run = json.loads(
+        map_removal_project.stdout(
+            helpers.run_pivot(root, home, "repro", "--dry-run", "--json", *run_options)
+        )
+    )
+    decided = _decided(root)
+    ran = helpers.run_pivot(root, home, "repro", *run_options)
+
+    promised = sorted(row["name"] for row in shown["stages"] if row["status"] == "orphaned")
+    gone = sorted(
+        orphan for orphan in orphans if not map_removal_project.instance_files(root, orphan)
+    )
+    assert promised == gone, ran.stdout + ran.stderr
+    assert sorted(dry_run.get("would_remove", {})) == gone, dry_run
+    assert gone == removed, ran.stdout + ran.stderr
+    named = {row["name"]: row["outcome"] for row in shown["stages"] if row["status"] != "orphaned"}
+    assert named == decided, shown
+    assert named[stage] == outcome, shown
+    locks = [line for line in shown.get("suggestions", []) if "lock" in line]
+    assert locks == reported, shown
 
 
 def test_a_no_commit_record_in_the_old_state_directory_is_removed_from_it(

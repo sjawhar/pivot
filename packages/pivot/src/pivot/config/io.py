@@ -7,7 +7,6 @@ import os
 import pathlib
 import secrets
 import stat
-import warnings
 from collections.abc import Generator, Iterable
 from typing import TYPE_CHECKING, Any, NamedTuple, cast, get_origin, override
 
@@ -15,7 +14,6 @@ import pydantic
 import ruamel.yaml
 import ruamel.yaml.comments
 import ruamel.yaml.emitter
-import ruamel.yaml.error
 import ruamel.yaml.events
 import ruamel.yaml.nodes
 import ruamel.yaml.representer
@@ -159,12 +157,19 @@ def _load_config_preserving_structure(path: pathlib.Path) -> dict[str, Any] | No
     return None if data is None else config_files.require_mapping(data, path)
 
 
-def parse_config_yaml(raw: bytes, source: str) -> object:
-    """Parse config file contents with the YAML 1.2 parser that reads config files.
+def parse_config_yaml(raw: bytes, source: str, *, path: str, commit: str) -> object:
+    """Parse config file contents with the YAML 1.2 parser that reads config files: the bytes
+    of the file at ``path`` at the git commit ``commit``, which never changes, so each anchor
+    they give again is named once per process (``config_files.reused_anchors_named_at_commit``).
 
     Returns the document as parsed, which may be a mapping or not.
     """
-    return config_files.parse_yaml(raw, source, as_dict=False)
+    return config_files.parse_yaml(
+        raw,
+        source,
+        as_dict=False,
+        name_reused_anchor=config_files.reused_anchors_named_at_commit(path, commit),
+    )
 
 
 def _yaml_text(
@@ -181,10 +186,8 @@ def _yaml_text(
 
 
 def _read_back(text: str, path: pathlib.Path) -> object:
-    """The file's original read already reported each reused-anchor warning."""
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", ruamel.yaml.error.ReusedAnchorWarning)
-        return config_files.parse_yaml(text, path, as_dict=False)
+    """The file's original read already named each anchor it gives again."""
+    return config_files.parse_yaml(text, path, as_dict=False, name_reused_anchor=None)
 
 
 def _written_text(path: pathlib.Path, data: dict[str, Any], header: str) -> str:

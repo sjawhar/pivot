@@ -189,16 +189,22 @@ def test_dry_run_keep_going_leaves_out_a_mapped_stage_and_its_orphan(
 
     document, stderr = helpers.dry_run_keep_going(root, home)
     ran, events = helpers.run_keep_going(root, home)
+    run_keys = helpers.run_keys(ran.stdout)
 
     assert document == {
         "stages": {
             "left/plan": (
-                {"would_run": True, "reason": "Input dependencies changed"}
+                {
+                    "would_run": True,
+                    "reason": "Input dependencies changed",
+                    "outcome": "run",
+                    "run_key": run_keys["left/plan"],
+                }
                 if stale
-                else helpers.UNCHANGED_ROW
+                else helpers.unchanged_row(run_keys["left/plan"])
             ),
-            "healthy/plan": helpers.UNCHANGED_ROW,
-            "healthy/keep@a": helpers.UNCHANGED_ROW,
+            "healthy/plan": helpers.unchanged_row(run_keys["healthy/plan"]),
+            "healthy/keep@a": helpers.unchanged_row(run_keys["healthy/keep@a"]),
         },
         "would_remove": {"healthy/keep@b": _ORPHAN_REASON},
     }, stderr
@@ -265,7 +271,10 @@ def test_dry_run_keep_going_names_a_failed_restore_under_a_mapped_stage_as_the_r
     assert "not in local cache" not in reason, reason
     helpers.ok(dry_run)
     assert json.loads(dry_run.stdout) == {
-        "stages": {"p/plan": helpers.UNCHANGED_ROW, "p/cut": {"would_run": False, "reason": reason}}
+        "stages": {
+            "p/plan": helpers.unchanged_row(helpers.run_keys(ran.stdout)["p/plan"]),
+            "p/cut": helpers.refused_row(reason),
+        }
     }, dry_run.stdout
     # The run's error names the path its checkout opened, which its link modes stage first
     assert helpers.restore_warnings(dry_run.stderr) == [
@@ -286,11 +295,17 @@ def test_dry_run_keep_going_checks_only_the_instances_a_target_names(
 
     document, stderr = helpers.dry_run_keep_going(root, home, "p/cut@b")
     ran, _ = helpers.run_keep_going(root, home, "p/cut@b")
+    run_keys = helpers.run_keys(ran.stdout)
 
     assert document == {
         "stages": {
-            "p/plan": helpers.UNCHANGED_ROW,
-            "p/cut@b": {"would_run": True, "reason": "No previous run"},
+            "p/plan": helpers.unchanged_row(run_keys["p/plan"]),
+            "p/cut@b": {
+                "would_run": True,
+                "reason": "No previous run",
+                "outcome": "run",
+                "run_key": run_keys["p/cut@b"],
+            },
         }
     }, stderr
     assert ran.returncode == 0, ran.stdout + ran.stderr
@@ -316,6 +331,7 @@ def test_dry_run_keep_going_plans_only_the_keys_an_instance_target_names(
     every, _ = helpers.dry_run_keep_going(root, home)
     document, stderr = helpers.dry_run_keep_going(root, home, "p/cut@a")
     ran, _ = helpers.run_keep_going(root, home, "p/cut@a")
+    first_keys, run_keys = helpers.run_keys(first.stdout), helpers.run_keys(ran.stdout)
 
     assert first.returncode == 1, first.stdout + first.stderr
     clash = (
@@ -326,15 +342,20 @@ def test_dry_run_keep_going_plans_only_the_keys_an_instance_target_names(
     assert (cut["status"], cut["reason"]) == ("failed", clash), first.stdout
     assert every == {
         "stages": {
-            "p/plan": helpers.UNCHANGED_ROW,
-            "p/cut@b/y": helpers.UNCHANGED_ROW,
-            "p/cut": {"would_run": False, "reason": clash},
+            "p/plan": helpers.unchanged_row(first_keys["p/plan"]),
+            "p/cut@b/y": helpers.unchanged_row(first_keys["p/cut@b/y"]),
+            "p/cut": helpers.refused_row(clash),
         }
     }, every
     assert document == {
         "stages": {
-            "p/plan": helpers.UNCHANGED_ROW,
-            "p/cut@a": {"would_run": True, "reason": "No previous run"},
+            "p/plan": helpers.unchanged_row(run_keys["p/plan"]),
+            "p/cut@a": {
+                "would_run": True,
+                "reason": "No previous run",
+                "outcome": "run",
+                "run_key": run_keys["p/cut@a"],
+            },
         }
     }, stderr
     assert ran.returncode == 0, ran.stdout + ran.stderr
@@ -356,9 +377,13 @@ def test_dry_run_keep_going_removes_no_instance_of_a_key_its_targets_leave_out(
 
     document, stderr = helpers.dry_run_keep_going(root, home, "p/cut@a")
     ran, events = helpers.run_keep_going(root, home, "p/cut@a")
+    run_keys = helpers.run_keys(ran.stdout)
 
     assert document == {
-        "stages": {"p/plan": helpers.UNCHANGED_ROW, "p/cut@a": helpers.UNCHANGED_ROW}
+        "stages": {
+            "p/plan": helpers.unchanged_row(run_keys["p/plan"]),
+            "p/cut@a": helpers.unchanged_row(run_keys["p/cut@a"]),
+        }
     }, stderr
     assert ran.returncode == 0, ran.stdout + ran.stderr
     assert helpers.stage_statuses(ran.stdout) == {"p/plan": "cached", "p/cut@a": "cached"}, (
@@ -392,7 +417,10 @@ def test_dry_run_keep_going_fails_a_mapped_stage_whose_incremental_output_is_not
     ), reason
     assert "cut@a.txt\n\nRunning the pipeline will DELETE these files" in reason, reason
     assert document == {
-        "stages": {"p/plan": helpers.UNCHANGED_ROW, "p/cut": {"would_run": False, "reason": reason}}
+        "stages": {
+            "p/plan": helpers.unchanged_row(helpers.run_keys(ran.stdout)["p/plan"]),
+            "p/cut": helpers.refused_row(reason),
+        }
     }, stderr
     assert statuses.keys() == document["stages"].keys()
 
@@ -411,11 +439,17 @@ def test_dry_run_keep_going_expands_a_mapped_stage_over_an_uncached_incremental_
     assert ran.returncode == 0, ran.stdout + ran.stderr
     statuses = helpers.stage_statuses(ran.stdout)
     assert statuses == {"p/plan": "cached", "p/cut@a": "ran", "p/cut@b": "cached"}, ran.stdout
+    run_keys = helpers.run_keys(ran.stdout)
     assert document == {
         "stages": {
-            "p/plan": helpers.UNCHANGED_ROW,
-            "p/cut@a": {"would_run": True, "reason": "No previous run"},
-            "p/cut@b": helpers.UNCHANGED_ROW,
+            "p/plan": helpers.unchanged_row(run_keys["p/plan"]),
+            "p/cut@a": {
+                "would_run": True,
+                "reason": "No previous run",
+                "outcome": "run",
+                "run_key": run_keys["p/cut@a"],
+            },
+            "p/cut@b": helpers.unchanged_row(run_keys["p/cut@b"]),
         }
     }, stderr
     assert statuses.keys() == document["stages"].keys()

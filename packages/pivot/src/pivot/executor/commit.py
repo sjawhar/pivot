@@ -7,12 +7,15 @@ stages with --no-commit or making manual edits.
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import pathlib
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from pivot import (
     config,
+    decision_inputs,
     display,
     exceptions,
     parameters,
@@ -23,12 +26,17 @@ from pivot import (
     skip,
     types,
 )
+from pivot import fingerprint as fingerprint_mod
 from pivot import state_dir as state_dir_mod
-from pivot.executor import worker
-from pivot.storage import cache, listing, lock, naming
+from pivot.executor import settle
+from pivot.storage import artifact_lock, cache, listing, lock, naming, stage_files
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import ArtifactTag, DeferredWrites, HashInfo, LockData
+
+if TYPE_CHECKING:
+    import threading
+    from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +48,7 @@ def commit_stages(
     *,
     stale_only: bool = False,
     warn_left_out_symlinks: bool = True,
+    fingerprinting: threading.Lock | None = None,
 ) -> tuple[list[str], list[str]]:
     """Commit current workspace state for stages.
 
@@ -58,13 +67,18 @@ def commit_stages(
             (``Pipeline.map``) this way once their producers are committed.
         warn_left_out_symlinks: Log the warning naming symlinks a directory output leaves
             out. A quiet command turns it off.
+        fingerprinting: Held around each stage's fingerprint alone, where given
+            (``engine.Engine.fingerprinting``).
 
     Returns:
         Tuple of (committed, failed) stage name lists.
 
     A library caller's commit holds one state-directory record, started with the directories
     the pipeline resolved when it loaded (``state_dir.entry_invocation``), so its locks, its
-    database writes and its fingerprints use the directory its stages' locks are in.
+    database writes and its fingerprints use the directory its stages' locks are in. Where a run
+    refuses before any stage on that state directory, the commit refuses with the same error
+    before it records any stage (``state_dir.start_refusal``), and so where this user cannot
+    write the state database there (``state.open_state_database``).
     """
     with state_dir_mod.entry_invocation(pipeline.resolved_state_dirs):
         return _commit_stages(
@@ -73,6 +87,7 @@ def commit_stages(
             force,
             stale_only=stale_only or stage_names is None,
             warn_left_out_symlinks=warn_left_out_symlinks,
+            fingerprinting=fingerprinting,
         )
 
 
@@ -83,7 +98,11 @@ def _commit_stages(
     *,
     stale_only: bool,
     warn_left_out_symlinks: bool,
+    fingerprinting: threading.Lock | None,
 ) -> tuple[list[str], list[str]]:
+    state_dir_mod.require_usable_state_dir(project.get_project_root())
+    default_state_dir = config.locate_state_dir()
+    state_mod.open_state_database(default_state_dir, writes=True)
     all_stage_names = pipeline.list_stages()
 
     # Resolve target stages
@@ -96,7 +115,6 @@ def _commit_stages(
     else:
         targets = all_stage_names
 
-    default_state_dir = config.locate_state_dir()
     project_root = project.get_project_root()
     store = store_mod.WorkspaceStore(
         project_root=project_root,
@@ -108,67 +126,66 @@ def _commit_stages(
 
     committed = list[str]()
     failed = list[str]()
-    overrides = parameters.load_params_yaml(pipeline)
+    # As the run loads it: a value one stage's params class rejects fails that stage alone
+    overrides = parameters.load_params_yaml(pipeline, validate_values=False)
 
-    state_dbs = dict[pathlib.Path, state_mod.StateDB]()
-
-    def _get_state_db(stage_state_dir: pathlib.Path) -> state_mod.StateDB:
-        if stage_state_dir not in state_dbs:
-            state_dbs[stage_state_dir] = state_mod.StateDB(stage_state_dir)
-        return state_dbs[stage_state_dir]
+    state_dbs = decision_inputs.StateDBs()
 
     try:
         for stage_name in targets:
             stage_info = pipeline.get_stage(stage_name)
             stage_state_dir = registry.get_stage_state_dir(stage_info, default_state_dir)
-            stage_db = _get_state_db(stage_state_dir)
-            stages_dir = lock.get_stages_dir(stage_state_dir)
-
-            # 1. Get fingerprint
-            fingerprint = pipeline.ensure_fingerprint(stage_name)
-
-            # 2. Get effective params
-            current_params = parameters.get_effective_params(
-                stage_info["params"], stage_name, overrides
+            step = decision_inputs.Step(
+                stage_name,
+                store=store,
+                state_dir=stage_state_dir,
+                project_root=project_root,
+                force=force,
             )
-
-            # 3. Hash deps (pass state_db for hash caching)
-            hashed_dirs = dict[str, listing.HashedDirectory]()
-            dep_hashes, missing, unreadable, _ = worker.hash_dependencies(
-                stage_info["deps"], store, stage_db, hashed_dirs=hashed_dirs
+            checked = step.run(
+                functools.partial(
+                    _check,
+                    step,
+                    pipeline,
+                    stage_info,
+                    overrides=overrides,
+                    open_db=state_dbs.write,
+                    stale_only=stale_only,
+                    fingerprinting=fingerprinting,
+                ),
+                _refused,
             )
-            if missing:
-                logger.error(
-                    "Stage '%s': missing deps: %s — skipping", stage_name, ", ".join(missing)
-                )
-                failed.append(stage_name)
+            if checked is None:
                 continue
-            if unreadable:
+            if isinstance(checked, str):
+                # A fingerprint's error already names the stage this line names
                 logger.error(
-                    "Stage '%s': unreadable deps: %s — skipping",
+                    "Stage '%s': %s — skipping",
                     stage_name,
-                    ", ".join(unreadable),
+                    fingerprint_mod.without_stage_prefix(checked, stage_name),
                 )
                 failed.append(stage_name)
                 continue
-
+            fingerprint = checked.prepared.code.manifest
+            stage_db = checked.stage_db
+            current_params = checked.params
+            dep_hashes = checked.dep_hashes
+            hashed_dirs = checked.hashed_dirs
             dep_hashes_by_identity = {
                 types.identity_from_key(key): info for key, info in dep_hashes.items()
             }
             stage_outs = stage_info["outs"]
-
-            out_paths = [types.identity_key(out.identity) for out in stage_outs]
-            production_lock = lock.StageLock(stage_name, stages_dir)
-            previous_lock = production_lock.read(cache_dir=worker.store_cache_dir(store))
+            production_lock = checked.stage_lock
+            previous_lock = checked.previous_lock
             # A --no-commit run left a record of the code it ran on which inputs; it decides once
-            # the outputs are hashed, so a stage with one is never skipped here. The run writes
-            # its keys together and the reader drops a malformed key on its own, so a record
-            # without the manifest and the output hashes (one holding only another feature's key)
-            # decides nothing. The run's outputs and inputs are each taken by hash and executable
-            # bit (``_recorded_hashes_and_bits``). A record an older Pivot wrote holds no inputs or
-            # no bits (``run_lacks``): its outputs are matched by their bytes alone, and they
-            # cannot be checked against the inputs of now.
-            run_record = stage_db.get_no_commit_record(stage_name)
+            # the outputs are hashed, so a stage with one is never skipped by its lock
+            # (``_check``). The run writes its keys together and the reader drops a malformed key
+            # on its own, so a record without the manifest and the output hashes (one holding
+            # only another feature's key) decides nothing. The run's outputs and inputs are each
+            # taken by hash and executable bit (``_recorded_hashes_and_bits``). A record an older
+            # Pivot wrote holds no inputs or no bits (``run_lacks``): its outputs are matched by
+            # their bytes alone, and they cannot be checked against the inputs of now.
+            run_record = checked.run_record
             run_manifest: dict[str, str] | None = None
             run_outputs: dict[str, types.HashAndBit] | None = None
             run_inputs: tuple[dict[str, types.HashAndBit], dict[str, object]] | None = None
@@ -194,26 +211,15 @@ def _commit_stages(
             # The stage's own *.pvt files are the ones its lock or its nocommit: record lists.
             # Every other *.pvt in an output is a user's: the commit refuses before it would
             # claim one, so a later run cannot delete it as the stage's.
-            claims = worker.stage_claims(
+            claims = stage_files.stage_claims(
                 store,
                 stage_outs,
                 previous_lock,
                 run_record,
                 project_root,
                 stage_lock=production_lock,
+                published=cache.Published(store.cache_dir),
             )
-
-            # 4. If not force and committing stale stages only, check lock — skip if unchanged
-            if not force and stale_only and previous_lock is not None and run_manifest is None:
-                decision = skip.check_stage(
-                    lock_data=previous_lock,
-                    fingerprint=fingerprint,
-                    params=current_params,
-                    dep_hashes=dep_hashes_by_identity,
-                    out_paths=[out.identity for out in stage_outs],
-                )
-                if not decision["changed"]:
-                    continue
 
             # 5. Hash and publish every output before the naming unit, so a large output's
             # reading and copying holds no lock a waiting collection would turn into a stall for
@@ -405,7 +411,7 @@ def _commit_stages(
             # nocommit: record's, or the previous lock's that a trust-me commit keeps) may have
             # left the cache since. Fetch each again before the unit (no download inside one);
             # inside it, the reads the lock will record must be in the cache.
-            fetches = reads.Recording(worker.store_cache_dir(store))
+            fetches = reads.Recording(store.cache_dir)
             unfetched = reads.fetch_missing([*run_reads, *lock_reads], fetches)
 
             # 6. Under the naming lock (shared), the naming step only: re-check and link each
@@ -512,7 +518,7 @@ def _commit_stages(
                     production_lock.write(
                         new_lock_data,
                         hashed_dirs=hashed_dirs,
-                        input_paths=worker.input_listing_paths(
+                        input_paths=stage_files.input_listing_paths(
                             stage_info["deps"], store, new_lock_data["dep_hashes"]
                         ),
                         cache_dir=store.cache_dir,
@@ -526,15 +532,11 @@ def _commit_stages(
             # 8. Update StateDB
             run_id = run_history.generate_run_id()
 
-            dep_gen_map = worker.compute_dep_generation_map(stage_info["deps"], stage_db)
-
             # An unsafe fingerprint may match a run whose captured values differed, and a carried
             # rerun mark means the outputs came from code the fingerprint does not describe: never
             # file either. A carried mark also removes any entry an earlier run filed at this key.
             deferred = DeferredWrites(clear_no_commit_record=True)
-            if dep_gen_map:
-                deferred["dep_generations"] = dep_gen_map
-            if reusable and not stage_info["unsafe_fingerprint"]:
+            if reusable and not checked.prepared.code.unsafe_fingerprint:
                 cached_paths = {
                     types.identity_key(out.identity)
                     for out in stage_outs
@@ -560,14 +562,118 @@ def _commit_stages(
             if fetched := fetches.fetched():
                 deferred["remote_hashes"] = fetched
 
-            stage_db.apply_deferred_writes(stage_name, out_paths, deferred)
+            stage_db.apply_deferred_writes(stage_name, deferred)
 
             committed.append(stage_name)
     finally:
-        for db in state_dbs.values():
-            db.close()
+        state_dbs.close()
 
     return committed, failed
+
+
+class _Checked(NamedTuple):
+    """A stage the commit records, as its step read it (``_check``)."""
+
+    prepared: decision_inputs.Prepared
+    params: dict[str, Any]
+    stage_db: state_mod.StateDB
+    stage_lock: lock.StageLock
+    previous_lock: LockData | None
+    run_record: types.NoCommitRecord | None
+    dep_hashes: dict[str, HashInfo]
+    hashed_dirs: dict[str, listing.HashedDirectory]
+
+
+def _check(  # noqa: PLR0913 - the stage's step beside where the commit reads it
+    step: decision_inputs.Step,
+    pipeline: registry.PipelineLike,
+    stage_info: registry.RegistryStageInfo,
+    *,
+    overrides: parameters.ParamsOverrides,
+    open_db: Callable[[pathlib.Path], state_mod.StateDB],
+    stale_only: bool,
+    fingerprinting: threading.Lock | None,
+) -> _Checked | str | None:
+    """The stage the commit records, through its step (``decision_inputs.Step``), opened as the
+    run's settle opens it (``settle.open_step``), its state directory made by its database's open
+    (``open_db``): the reason it refuses it, for a failed stage; or None for a stage it leaves as
+    it is. Params that do not validate refuse it first, as they do in the run.
+
+    A commit of the stale stages (``stale_only``) fails a stage where the run would take its
+    artifact locks and could not (``settle.StepWrites.lock``, foreseen: it takes none), takes
+    each refusal from the decision (``skip.decide``'s cannot_run, a restart proof and an output
+    link it cannot read included), and leaves a stage the decision skips or restores, unless a
+    ``--no-commit`` run's record is left for it, which only the outputs' hashes can settle. A
+    commit of named stages asks no decision: it refuses only what it cannot record (params that
+    do not validate, a missing or unreadable dependency). ``fingerprinting``, where given, is
+    held around the stage's fingerprint alone (``commit_stages``)."""
+    # The commit downloads nothing: its step reads the cache as it is
+    published = cache.Published(step.store.cache_dir)
+    opened = settle.open_step(
+        step,
+        None,
+        functools.partial(
+            decision_inputs.prepare_held,
+            fingerprinting,
+            pipeline,
+            stage_info,
+            overrides=overrides,
+            project_root=step.project_root,
+        ),
+        None,
+        published=published,
+    )
+    params = opened.params
+    if isinstance(params, skip.Decision):
+        return params.reason
+    stage_db = open_db(step.state_dir)
+    hashed_dirs = dict[str, listing.HashedDirectory]()
+    dep_hashes, missing, unreadable, _ = stage_files.hash_dependencies(
+        stage_info["deps"], step.store, stage_db, hashed_dirs=hashed_dirs
+    )
+    run_record = stage_db.get_no_commit_record(step.name)
+    if stale_only:
+        stage = opened.prepared.stage
+        settle.StepWrites(None, published).lock(step, stage, artifact_lock.LockMode.READ)
+        decided = step.decide(
+            stage,
+            functools.partial(open_db, step.state_dir),
+            known={types.identity_from_key(key): info for key, info in dep_hashes.items()},
+            published=published,
+        )
+        decision = decided.decision
+        stage_lock, previous_lock = decided.stage_lock, decided.lock_data
+        if decision.outcome == "cannot_run":
+            return decision.reason
+        records_a_run = (
+            run_record is not None
+            and "code_manifest" in run_record
+            and "output_hashes" in run_record
+        )
+        if decision.outcome in ("skip", "restore") and not records_a_run:
+            return None
+    else:
+        stage_lock, previous_lock = step.read_lock()
+    if missing:
+        return skip.missing_deps_reason(missing)
+    if unreadable:
+        return skip.unreadable_deps_reason(unreadable)
+    return _Checked(
+        opened.prepared,
+        params,
+        stage_db,
+        stage_lock,
+        previous_lock,
+        run_record,
+        dep_hashes,
+        hashed_dirs,
+    )
+
+
+def _refused(decision: skip.Decision, error: Exception) -> str:
+    """The reason a stage whose step failed is refused (``decision_inputs.Step.run``)."""
+    del error
+    return decision.reason
 
 
 def _recorded_hashes_and_bits(
@@ -617,18 +723,20 @@ def _output_failure(
 def _missing_under(exc: FileNotFoundError, out_path: pathlib.Path) -> pathlib.Path | None:
     """Identify the missing output path from ``exc``, or return None.
 
-    Use the first path when it is at or under ``out_path`` and is not a restore staging name.
-    For a restore staging name there, use its directory only when that directory is at or
-    under ``out_path`` and gone. Otherwise use the second path's directory only when the
-    second path is at or under ``out_path`` and that directory is gone.
+    For the first path, at or under ``out_path``: its directory when that directory is at or
+    under ``out_path`` and gone (a member's directory that vanished, whether the error names the
+    member, as a staged entry's replace does, or its restore staging name); else the path
+    itself where it is gone and is no restore staging name. A replace whose staged source
+    vanished names the member it replaces, which stands. Otherwise use the second path's
+    directory only when the second path is at or under ``out_path`` and that directory is gone.
     """
     if _is_under(exc.filename, out_path):
         source = pathlib.Path(os.fsdecode(exc.filename))
-        if not cache.is_restore_staging_name(source.name):
-            return source
         parent = source.parent
         if parent.is_relative_to(out_path) and not os.path.lexists(parent):
             return parent
+        if not cache.is_restore_staging_name(source.name) and not os.path.lexists(source):
+            return source
     if _is_under(exc.filename2, out_path):
         directory = os.path.dirname(os.fsdecode(exc.filename2))
         if not os.path.lexists(directory):

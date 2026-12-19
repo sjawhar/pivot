@@ -18,7 +18,10 @@ import shutil
 import subprocess
 import sys
 
+import loky.process_executor
 import pytest
+
+from pivot import decision_inputs
 
 _PIVOT = str(pathlib.Path(sys.executable).parent / "pivot")
 
@@ -63,8 +66,8 @@ with Pipeline("p") as pipeline:
     die()
 """
 
-# loky's message for a worker that exited with code 3: the reason `pivot repro --json` reports
-# for the stage, unchanged by how the error is logged.
+# loky's message for a worker that exited with code 3: the message of the error the stage fails
+# with, which `pivot repro --json` reports through the one formatter, unchanged by its logging.
 _WORKER_DIED = (
     "A worker process managed by the executor was unexpectedly terminated. This could be caused "
     + "by a segmentation fault while calling the function or by an excessive memory usage "
@@ -169,7 +172,8 @@ def test_checkout_with_missing_cache_objects_exits_1_after_its_report(
 def test_a_dead_worker_is_one_error_line_and_only_verbose_shows_its_traceback(
     tmp_path: pathlib.Path,
 ) -> None:
-    """A dead worker produces one stage-error line with its kind and full escaped reason.
+    """A dead worker produces one stage-error line with its kind and full escaped reason, the
+    one formatter's (``decision_inputs.failed_reason``) of loky's error.
 
     The JSON reason stays raw. Only verbose output adds a traceback.
     """
@@ -190,17 +194,18 @@ def test_a_dead_worker_is_one_error_line_and_only_verbose_shows_its_traceback(
         for event in events
         if event["type"] == "stage_complete"
     ]
-    assert completed == [("p/die", "failed", _WORKER_DIED)], as_json.stdout + as_json.stderr
-    shown_reason = completed[0][2].replace("\n", "\\x0a")
+    reason = decision_inputs.failed_reason(
+        loky.process_executor.TerminatedWorkerError(_WORKER_DIED)
+    )
+    assert completed == [("p/die", "failed", reason)], as_json.stdout + as_json.stderr
+    shown_reason = reason.replace("\n", "\\x0a")
 
-    prefix = "Stage p/die failed: Unexpected TerminatedWorkerError: "
     for proc in (default, verbose):
         out = proc.stdout + proc.stderr
         assert proc.returncode == 1, out
         stage_errors = [line for line in out.splitlines() if line.startswith("Stage p/die failed:")]
         assert len(stage_errors) == 1, out
         assert "\\x0a" in stage_errors[0], stage_errors
-        assert stage_errors[0].startswith(prefix), stage_errors
-        assert stage_errors[0].removeprefix(prefix) == shown_reason, stage_errors
+        assert stage_errors[0] == f"Stage p/die failed: {shown_reason}", stage_errors
     assert _TRACEBACK not in default.stdout + default.stderr
     assert _TRACEBACK in verbose.stdout + verbose.stderr

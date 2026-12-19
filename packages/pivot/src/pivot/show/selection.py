@@ -279,10 +279,14 @@ def _head_listing(at_head: _HeadListing, record: types.DirHash) -> listing.DirLi
     none holds it."""
     if not isinstance(at_head, str):
         return at_head
-    content = git.read_file_from_revision(at_head, "HEAD")
+    content, commit = git.read_file_at_commit(at_head, "HEAD")
     try:
         return listing.read_found(
-            content, f"{at_head} at HEAD", record, config.locate_cache_dir() / "files"
+            content,
+            f"{at_head} at HEAD",
+            record,
+            config.locate_cache_dir() / "files",
+            commit=commit,
         )
     except exceptions.ListingMissingError:
         return None

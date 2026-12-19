@@ -14,6 +14,7 @@ What it gives:
 - ``project_scope`` and ``cache_files_dir`` read another project, and where it keeps its cache
   objects.
 - ``stage_fingerprint`` is a stage's code manifest as a run computes it and a lock records it.
+- ``stage_decisions`` predicts reuse, restores and runs, with run keys and waiting producers.
 - ``manifest_value`` is the value one key of that manifest records for the object it names,
   for a lock whose stage no walk reaches (a stage renamed or gone, or another checkout's).
   Pivot is to narrow module constants and defaults to scalars; then what it returns for a
@@ -29,11 +30,10 @@ What it gives:
 
 from __future__ import annotations
 
-import functools
 import sys
 from typing import TYPE_CHECKING, Any, cast
 
-from pivot import fingerprint, installed_distributions, registry
+from pivot import fingerprint, installed_distributions, registry, types
 from pivot import hooks as hooks_mod
 from pivot.config import io as config_io
 from pivot.config import models as config_models
@@ -53,6 +53,7 @@ __all__ = [
     "RegistryStageInfo",
     "RunPlan",
     "RunRequest",
+    "StageDecision",
     "cache_files_dir",
     "distribution_key_values",
     "find_module_spec",
@@ -61,6 +62,7 @@ __all__ = [
     "main",
     "manifest_value",
     "project_scope",
+    "stage_decisions",
     "stage_fingerprint",
 ]
 
@@ -70,6 +72,7 @@ RunPlan = hooks_mod.RunPlan
 ComputedFingerprint = registry.ComputedFingerprint
 RegistryStageInfo = registry.RegistryStageInfo
 PipelineLike = registry.PipelineLike
+StageDecision = types.StageDecision
 
 
 def main(hooks: Hooks | None = None) -> None:
@@ -128,15 +131,91 @@ def stage_fingerprint(
     included; ``use_manifest_cache=False`` walks the stage's code even where that cache holds it.
     Raises ``pivot.exceptions.PivotError`` naming the stage when Pivot refuses to fingerprint it.
     """
-    computed, _evidence = fingerprint.until_current(
-        functools.partial(
-            registry._compute_fingerprint,  # pyright: ignore[reportPrivateUsage] - the API is the registry's public entry
-            stage_name,
-            info,
-            use_manifest_cache=use_manifest_cache,
-        )
+    from pivot import discovery
+
+    computed, _evidence = discovery.fingerprint_with_evidence(
+        stage_name, info, use_manifest_cache=use_manifest_cache
     )
     return computed
+
+
+def stage_decisions(
+    pipeline: PipelineLike,
+    targets: list[str] | None = None,
+    *,
+    single_stage: bool = False,
+    force: bool = False,
+    remote_run_cache: bool | None = None,
+) -> list[StageDecision]:
+    """Predict each stage in execution order without running or restoring it.
+
+    ``skip`` means its lock and workspace outputs match; ``restore`` restores outputs from the
+    cache under a matching lock; ``run_cache`` restores a matching local or remote row. ``run``
+    executes code, ``cannot_run`` names a refusal, and ``waits`` needs other stages first: its
+    direct producers, or a mapped stage that waits, which the run can still expand, whose
+    existing instance holds a path it reads.
+    Where ``pivot repro`` refuses before any stage on the project's state directory (no state
+    database there and none can be made, as for a ``core.state_dir`` path that cannot be a
+    directory), every stage is ``cannot_run`` with that error as its reason. A state database
+    there that this user cannot write, such as a read-only replica, is read, and refuses nothing.
+    The list includes instances and mapped stages not yet expanded, but no orphaned instance.
+    Each row has ``stage``, ``outcome``, ``source``, ``reason``, ``run_key`` and ``waits_on``.
+    A run key is the 64-hex key when inputs are known, otherwise None. ``waits_on`` names the
+    direct producers that are not current: one whose decision is run, waits or cannot_run, and
+    one whose step failed after its decision returned, which keeps that decision's outcome, run
+    key and source, with the error as its reason. One case names a stage that is no direct
+    producer: a stage that reads a path an existing instance of a waiting mapped stage holds, by
+    that instance's lock, waits on that mapped stage, whose expansion may remove the path, where
+    the run can still expand it. A mapped stage that waits names the producer of each input it
+    declares that is not current, in the order it declares them: a mapped stage it is mapped
+    over that is not expanded, its producer, or the producer of an input its instances share.
+    Other outcomes have no waits.
+
+    Each target names a stage, a mapped stage or an instance (``<mapped stage>@<key>``) as every
+    command takes it (``names.resolve_target``): by its whole name, or by the part after a ``/``
+    of exactly one such name (``train``, ``cut@a``).
+
+    ``single_stage`` predicts ``pivot run <targets>`` from workspace input bytes, in the run's
+    order (each target after the targets it reads from, else as given), waiting only on a
+    selected target. With ``targets=None`` it decides every stage alone, as commit does. It
+    reads no remote row. Otherwise ``remote_run_cache=None`` reads ``remote.run_cache``.
+
+    The project is the one at the pipeline's own root. Raises ``PipelineConfigError`` where the
+    run refuses the pipeline: a pipeline it includes sets a ``root=`` other than that project's,
+    a fingerprinted source file changed, disappeared or cannot be read on disk, or the state
+    directory moved since load;
+    ``StageNotFoundError`` for targets that name nothing or more than one; ``RemoteError`` for an
+    unusable requested remote; and ``ValueError`` for ``single_stage=True,
+    remote_run_cache=True``. Mapped targets refuse single-stage mode.
+    A value reassigned in the caller's own process, with no source file changed, is not followed.
+    A caller that changes code must load the pipeline again; this function never reloads it.
+    """
+    from pivot import discovery, project, status
+    from pivot import state_dir as state_dir_mod
+
+    if single_stage and remote_run_cache:
+        raise ValueError(
+            "pivot run reads no remote run-cache row: remote_run_cache=True cannot be given "
+            + "with single_stage=True"
+        )
+    with (
+        config_io.project_bound(pipeline.root),
+        state_dir_mod.entry_invocation(pipeline.resolved_state_dirs),
+    ):
+        discovery.require_project_roots(pipeline, project.get_project_root())
+        discovery.require_current_state_dirs(pipeline)
+        loaded = discovery.loaded_sources(pipeline)
+        decisions = status.stage_decisions(
+            pipeline,
+            targets,
+            single_stage=single_stage,
+            force=force,
+            remote_run_cache=remote_run_cache,
+        )
+        discovery.require_decided_sources_on_disk(
+            pipeline, [decision["stage"] for decision in decisions], loaded
+        )
+        return decisions
 
 
 def manifest_value(key: str, obj: Any) -> str | None:

@@ -7,6 +7,7 @@ drifts from a lock's value fails here; the hooks are checked through a real ``pi
 
 import collections.abc
 import contextlib
+import importlib
 import importlib.util
 import inspect
 import json
@@ -15,7 +16,7 @@ import pathlib
 import sys
 import textwrap
 import types
-from typing import cast
+from typing import Any, cast
 
 import pytest
 import yaml
@@ -27,12 +28,14 @@ from pivot import (
     discovery,
     fingerprint,
     installed_distributions,
+    loaded_source,
     loaders,
     project,
     registry,
 )
 from pivot import exceptions as pivot_exceptions
 from tests import helpers, installed_dists
+from tests.fingerprint import source_races
 
 _MODULE = "api_keys"
 
@@ -309,7 +312,7 @@ def test_stage_fingerprint_is_the_manifest_a_run_records(
 
     found = api.stage_fingerprint("api/use", info)
 
-    assert found == registry._compute_fingerprint("api/use", info)
+    assert found == registry.compute_fingerprint("api/use", info)
     assert found.unsafe is False
     loader_keys = {
         key: value
@@ -1100,3 +1103,750 @@ def test_manifest_value_reads_loader_methods_under_kind_named_dependencies_and_o
         "out:keyed/make:schema:func:pipeline.decorate",
         "out:keyed/make:default:const:pipeline.SHOUT",
     } <= set(refused), refused
+
+
+def _helper_decision_value() -> str:
+    return "old"
+
+
+def _helper_decision_read(raw: str) -> str:
+    return raw.upper()
+
+
+def _decision_project(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    root, home = helpers.git_project(tmp_path)
+    helpers.create_pipeline_py(
+        [_helper_decision_value, _helper_decision_read],
+        path=root,
+        names={"_helper_decision_value": "value", "_helper_decision_read": "read"},
+        args={"read": {"raw": "value_out"}},
+    )
+    return root, home
+
+
+def _decisions(
+    pipeline: api.PipelineLike, targets: list[str] | None = None, **options: Any
+) -> list[dict[str, Any]]:
+    decide = cast("collections.abc.Callable[..., list[dict[str, Any]]]", api.stage_decisions)
+    return decide(pipeline, targets, **options)
+
+
+def _load_decision_pipeline(root: pathlib.Path) -> api.PipelineLike:
+    pipeline = discovery.discover_pipeline(project_root=root)
+    assert pipeline is not None
+    return pipeline
+
+
+def _assert_reload_refusal(message: str, changed: pathlib.Path) -> None:
+    """The refusal ``message`` names the source file ``changed``, whose loaded code no longer
+    matches the disk, and tells the caller to load the pipeline again."""
+    assert str(changed) in message, message
+    assert "load the pipeline again" in message.lower(), message
+
+
+def _assert_status_reports_code_changed(
+    root: pathlib.Path, home: pathlib.Path, env: dict[str, str]
+) -> None:
+    """A fresh ``pivot status --json`` reports the one stage stale because its code changed."""
+    fresh = helpers.run_pivot(root, home, "status", "--json", extra_env=env)
+    helpers.ok(fresh)
+    (row,) = json.loads(fresh.stdout)["stages"]
+    assert (row["name"], row["status"], row["reason"]) == ("held/value", "stale", "Code changed")
+
+
+def _damage(path: pathlib.Path, damage: str) -> None:
+    """Remove the source file ``path``; ``unreadable`` puts a directory in its place, ``fifo`` a
+    FIFO."""
+    path.unlink()
+    if damage == "unreadable":
+        path.mkdir()
+    if damage == "fifo":
+        os.mkfifo(path)
+
+
+@pytest.mark.parametrize("damage", ["removed", "unreadable", "fifo"])
+def test_a_pipeline_held_across_a_removed_or_unreadable_source_is_refused(
+    tmp_path: pathlib.Path, damage: str
+) -> None:
+    root, home = _decision_project(tmp_path)
+    helpers.ok(helpers.run_pivot(root, home, "repro"))
+    with api.project_scope(root):
+        pipeline = _load_decision_pipeline(root)
+        assert [row["outcome"] for row in _decisions(pipeline)] == ["skip", "skip"]
+        changed = root / "pipeline.py"
+        assert loaded_source.digest(str(changed)) is not None
+        _damage(changed, damage)
+        with pytest.raises(pivot_exceptions.PipelineConfigError) as refused:
+            helpers.call_without_waiting(
+                lambda: _decisions(pipeline), lambda: helpers.free_fifo(changed), timeout=10
+            )
+        _assert_reload_refusal(str(refused.value), changed)
+
+
+def test_a_source_edited_between_load_and_the_first_call_is_refused(
+    tmp_path: pathlib.Path,
+) -> None:
+    root, _home = _decision_project(tmp_path)
+    with api.project_scope(root):
+        pipeline = _load_decision_pipeline(root)
+        changed = root / "pipeline.py"
+        assert loaded_source.digest(str(changed)) is not None
+        changed.write_text(changed.read_text().replace('return "old"', 'return "new body"'))
+        with pytest.raises(pivot_exceptions.PipelineConfigError) as refused:
+            _decisions(pipeline)
+        _assert_reload_refusal(str(refused.value), changed)
+
+
+_VALUE_STAGE = "from pivot import stage\n\n@stage\ndef value() -> str:\n    return 'old'\n"
+_VALUE_HELPER = "def helper() -> str:\n    return 'old'\n"
+_IMPORTS_VALUE = "from {module} import value\n"
+_CALLS_HELPER = (
+    "import {module}\nfrom pivot import stage\n\n"
+    + "@stage\ndef value() -> str:\n    return {module}.helper()\n"
+)
+_VALUE_CONSTANT = "VALUE = 'old'\n"
+_READS_CONSTANT = (
+    "import {module}\nfrom pivot import stage\n\n"
+    + "@stage\ndef value() -> str:\n    return {module}.VALUE\n"
+)
+"""A stage that reads a module's constant, which its manifest names: the stage calls no code of
+that module."""
+_FIRST_CALL_MODULES = [
+    pytest.param("project", "first_call_local", _VALUE_STAGE, _IMPORTS_VALUE, id="local_stage"),
+    pytest.param(
+        "external", "first_call_external", _VALUE_STAGE, _IMPORTS_VALUE, id="external_stage"
+    ),
+    pytest.param(
+        "external", "first_call_helper", _VALUE_HELPER, _CALLS_HELPER, id="external_helper"
+    ),
+]
+
+
+def _first_call_project(
+    tmp_path: pathlib.Path, place: str, module: str, text: str, reach: str
+) -> tuple[pathlib.Path, pathlib.Path]:
+    """Build the same pipeline with its stage or helper inside or outside the project."""
+    root = tmp_path / "project"
+    for directory in (root / ".pivot", root / ".git", tmp_path / place):
+        directory.mkdir(parents=True, exist_ok=True)
+    changed = tmp_path / place / f"{module}.py"
+    changed.write_text(text)
+    (root / "pipeline.py").write_text(
+        "from pivot import Pipeline\n"
+        + reach.format(module=module)
+        + '\nwith Pipeline("held") as pipeline:\n    value()\n'
+    )
+    return root, changed
+
+
+def _importable(monkeypatch: pytest.MonkeyPatch, changed: pathlib.Path) -> None:
+    """Keep temporary source modules from leaking between parametrized cases."""
+    monkeypatch.syspath_prepend(str(changed.parent))
+    monkeypatch.setitem(sys.modules, changed.stem, None)
+    monkeypatch.delitem(sys.modules, changed.stem)
+
+
+def _held_project(
+    tmp_path: pathlib.Path, place: str, module: str, text: str, reach: str
+) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, dict[str, str]]:
+    """``_first_call_project`` as a git project that ``pivot repro`` has run once, so its stage
+    has a lock: its root, its home, the module's file and the environment that finds it."""
+    home = helpers.git_project(tmp_path)[1]
+    root, changed = _first_call_project(tmp_path, place, module, text, reach)
+    env = {"PYTHONPATH": str(changed.parent)}
+    helpers.ok(helpers.run_pivot(root, home, "repro", extra_env=env))
+    return root, home, changed, env
+
+
+_HELD_MODULES = [
+    pytest.param("project", "held_local", _VALUE_STAGE, _IMPORTS_VALUE, id="local_stage"),
+    pytest.param("external", "held_external", _VALUE_STAGE, _IMPORTS_VALUE, id="external_stage"),
+    pytest.param("external", "held_helper", _VALUE_HELPER, _CALLS_HELPER, id="external_helper"),
+]
+
+
+@pytest.mark.parametrize(("place", "module", "text", "reach"), _HELD_MODULES)
+def test_a_pipeline_held_across_a_source_edit_is_refused(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    place: str,
+    module: str,
+    text: str,
+    reach: str,
+) -> None:
+    """The stage's module lies in the project root or in a directory outside it on the import
+    path, or the stage calls a helper of a module outside it, and `pipeline.py`'s own import
+    statement loads that module as discovery loads the pipeline. An edit of that module after a
+    decision is refused, naming it, and a fresh `pivot status` reports the stage's code changed."""
+    root, home, changed, env = _held_project(tmp_path, place, module, text, reach)
+    _importable(monkeypatch, changed)
+    with api.project_scope(root):
+        pipeline = _load_decision_pipeline(root)
+        assert loaded_source.digest(str(changed)) is not None
+        first = _decisions(pipeline)
+        assert [(row["stage"], row["outcome"]) for row in first] == [("held/value", "skip")]
+        changed.write_text(text.replace("'old'", "'new body'"))
+        with pytest.raises(pivot_exceptions.PipelineConfigError) as refused:
+            _decisions(pipeline)
+    _assert_reload_refusal(str(refused.value), changed)
+    _assert_status_reports_code_changed(root, home, env)
+
+
+@pytest.mark.parametrize(("place", "module", "text", "reach"), _FIRST_CALL_MODULES)
+def test_a_module_edited_between_load_and_the_first_call_is_refused(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    place: str,
+    module: str,
+    text: str,
+    reach: str,
+) -> None:
+    """Discovery's ordinary pipeline imports retain the loaded bytes, even before any decision."""
+    root, changed = _first_call_project(tmp_path, place, module, text, reach)
+    _importable(monkeypatch, changed)
+    with api.project_scope(root):
+        pipeline = _load_decision_pipeline(root)
+        assert loaded_source.digest(str(changed)) is not None
+        changed.write_text(text.replace("'old'", "'new body'"))
+        with pytest.raises(pivot_exceptions.PipelineConfigError) as refused:
+            _decisions(pipeline)
+    _assert_reload_refusal(str(refused.value), changed)
+
+
+@pytest.mark.parametrize(("place", "module", "text", "reach"), _FIRST_CALL_MODULES)
+def test_an_unchanged_module_is_decided_on_the_first_call(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    place: str,
+    module: str,
+    text: str,
+    reach: str,
+) -> None:
+    """An unchanged module must not cause a false source-change refusal."""
+    root, changed = _first_call_project(tmp_path, place, module, text, reach)
+    _importable(monkeypatch, changed)
+    with api.project_scope(root):
+        pipeline = _load_decision_pipeline(root)
+        assert loaded_source.digest(str(changed)) is not None
+        decided = _decisions(pipeline)
+    assert [(row["stage"], row["outcome"]) for row in decided] == [("held/value", "run")]
+
+
+@pytest.mark.parametrize("damage", ["removed", "unreadable", "fifo"])
+def test_a_pipeline_held_across_a_removed_or_unreadable_external_helper_is_refused(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    """A helper module outside the project root, which the stage calls, removed or made
+    unreadable after the pipeline was loaded and decided: ``stage_decisions`` refuses, naming
+    the helper's file."""
+    root, changed = _first_call_project(
+        tmp_path, "external", "damaged_helper", _VALUE_HELPER, _CALLS_HELPER
+    )
+    _importable(monkeypatch, changed)
+    with api.project_scope(root):
+        pipeline = _load_decision_pipeline(root)
+        assert loaded_source.digest(str(changed)) is not None
+        assert [(row["stage"], row["outcome"]) for row in _decisions(pipeline)] == [
+            ("held/value", "run")
+        ]
+        _damage(changed, damage)
+        with pytest.raises(pivot_exceptions.PipelineConfigError) as refused:
+            helpers.call_without_waiting(
+                lambda: _decisions(pipeline), lambda: helpers.free_fifo(changed), timeout=10
+            )
+    _assert_reload_refusal(str(refused.value), changed)
+
+
+_BESIDE_A_BROKEN_MAPPED_STAGE = """\
+from typing import Annotated
+
+from beside_broken import value
+from pivot import Pipeline, directory, stage
+
+
+@stage
+def plan() -> Annotated[dict[str, str], directory]:
+    return {"a.txt": "a"}
+
+
+@stage
+def cut(entry: str) -> str:
+    return entry + str(len(globals()))
+
+
+with Pipeline("held") as pipeline:
+    cut(pipeline.map(plan()))
+    value()
+"""
+"""`held/cut`, mapped over `held/plan`'s files, calls ``globals()``, so fingerprinting it
+raises; `held/value` comes from the module `beside_broken` outside the project."""
+
+_BESIDE_A_BROKEN_PLAIN_STAGE = """\
+from beside_broken import value
+from pivot import Pipeline, stage
+
+
+@stage
+def plan() -> str:
+    return "a"
+
+
+@stage
+def cut(entry: str) -> str:
+    return entry + str(len(globals()))
+
+
+with Pipeline("held") as pipeline:
+    cut(plan())
+    value()
+"""
+"""`held/cut`, a plain stage reading `held/plan`'s output, calls ``globals()``, so
+fingerprinting it raises; `held/value` comes from the module `beside_broken` outside the
+project."""
+
+
+def _helper_template_info(pipeline: api.PipelineLike, name: str) -> registry.RegistryStageInfo:
+    return pipeline.get_template(name)["info"]
+
+
+def _helper_stage_info(pipeline: api.PipelineLike, name: str) -> registry.RegistryStageInfo:
+    return pipeline.get_stage(name)
+
+
+@pytest.mark.parametrize(
+    ("pipeline_text", "info_of"),
+    [
+        pytest.param(_BESIDE_A_BROKEN_MAPPED_STAGE, _helper_template_info, id="mapped"),
+        pytest.param(_BESIDE_A_BROKEN_PLAIN_STAGE, _helper_stage_info, id="plain"),
+    ],
+)
+def test_a_stage_whose_fingerprint_raises_leaves_every_other_stage_held_to_its_source(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline_text: str,
+    info_of: collections.abc.Callable[[api.PipelineLike, str], registry.RegistryStageInfo],
+) -> None:
+    """A decided stage whose fingerprinting raises does not keep any other decided stage from its
+    check: `held/value`'s module, edited after the load, is refused, naming its file, beside the
+    stage `held/cut` whose fingerprint raises, a mapped stage or a plain one."""
+    root, changed = _first_call_project(
+        tmp_path, "external", "beside_broken", _VALUE_STAGE, _IMPORTS_VALUE
+    )
+    (root / "pipeline.py").write_text(pipeline_text)
+    _importable(monkeypatch, changed)
+    with api.project_scope(root):
+        pipeline = _load_decision_pipeline(root)
+        with pytest.raises(pivot_exceptions.PivotError, match="globals"):
+            api.stage_fingerprint("held/cut", info_of(pipeline, "held/cut"))
+        changed.write_text(_VALUE_STAGE.replace("'old'", "'new body'"))
+        with pytest.raises(pivot_exceptions.PipelineConfigError) as refused:
+            _decisions(pipeline)
+    _assert_reload_refusal(str(refused.value), changed)
+
+
+_REFUSED_STAGE = (
+    "from pivot import stage\n\nTABLE = dict(v='old')\n\n"
+    + "@stage\ndef value() -> str:\n    return TABLE['v']\n"
+)
+_REFUSED_CALLS_HELPER = (
+    "import {module}\nfrom pivot import stage\n\nTABLE = dict(v=1)\n\n"
+    + "@stage\ndef value() -> str:\n    return {module}.helper() + str(TABLE)\n"
+)
+_REFUSED_MODULES = [
+    pytest.param("refused_external", _REFUSED_STAGE, _IMPORTS_VALUE, id="external_stage"),
+    pytest.param("refused_helper", _VALUE_HELPER, _REFUSED_CALLS_HELPER, id="external_helper"),
+]
+"""A stage whose fingerprint Pivot refuses, because it reads a module-level dict: the stage's
+module lies outside the project, or the stage, in `pipeline.py`, calls a helper of a module outside
+it."""
+
+
+@pytest.mark.parametrize(("module", "text", "reach"), _REFUSED_MODULES)
+def test_an_external_source_of_a_stage_whose_fingerprint_raises_edited_after_a_decision_is_refused(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, module: str, text: str, reach: str
+) -> None:
+    """The module outside the project that the refused stage's fingerprint read, edited after
+    the stage was decided `cannot_run`: the next ``stage_decisions`` call refuses, naming its
+    file."""
+    root, changed = _first_call_project(tmp_path, "external", module, text, reach)
+    _importable(monkeypatch, changed)
+    with api.project_scope(root):
+        pipeline = _load_decision_pipeline(root)
+        assert [(row["stage"], row["outcome"]) for row in _decisions(pipeline)] == [
+            ("held/value", "cannot_run")
+        ]
+        changed.write_text(text.replace("'old'", "'new body'"))
+        with pytest.raises(pivot_exceptions.PipelineConfigError) as refused:
+            _decisions(pipeline)
+    _assert_reload_refusal(str(refused.value), changed)
+
+
+@pytest.mark.parametrize(("module", "text", "reach"), _REFUSED_MODULES)
+def test_unchanged_external_sources_of_a_stage_whose_fingerprint_raises_are_decided_again(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, module: str, text: str, reach: str
+) -> None:
+    """With no source file changed, a second ``stage_decisions`` call decides the refused stage
+    `cannot_run` again and raises nothing."""
+    root, changed = _first_call_project(tmp_path, "external", module, text, reach)
+    _importable(monkeypatch, changed)
+    with api.project_scope(root):
+        pipeline = _load_decision_pipeline(root)
+        first = _decisions(pipeline)
+        second = _decisions(pipeline)
+    assert [(row["stage"], row["outcome"]) for row in first] == [("held/value", "cannot_run")]
+    assert second == first
+
+
+_BROKEN_BETWEEN = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def first() -> str:
+    return "first"
+
+
+@stage
+def broken(first: str) -> str:
+    return first + str(len(globals()))
+
+
+@stage
+def below(broken: str) -> str:
+    return broken
+
+
+@stage
+def apart() -> str:
+    return "apart"
+
+
+with Pipeline("p") as pipeline:
+    below(broken=broken(first=first()))
+    apart()
+"""
+"""`p/broken` reads ``globals()``, which fingerprinting refuses; `p/first` is above it,
+`p/below` reads its output and `p/apart` reads nothing."""
+
+
+def test_a_stage_whose_fingerprint_raises_waits_below_a_stage_that_runs_then_fails_alone(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Below `p/first`, which runs, `stage_decisions` decides `p/broken`, whose fingerprint
+    raises, waits on it, and `p/below` waits on `p/broken`; `p/apart` runs. `pivot repro
+    --keep-going` runs `p/first` and `p/apart`, fails `p/broken` alone with its fingerprint error,
+    cannot_run with no run key, blocks `p/below` behind it, and exits 1. Then `stage_decisions` and
+    `pivot status --json` name `p/broken` cannot_run with the run's reason, and `p/below` waits on
+    it."""
+    root, home = helpers.git_project(tmp_path)
+    (root / "pipeline.py").write_text(_BROKEN_BETWEEN)
+
+    with api.project_scope(root):
+        before = _decisions(_load_decision_pipeline(root))
+    ran = helpers.run_pivot(root, home, "repro", "--keep-going", "--json")
+    shown = helpers.run_pivot(root, home, "status", "--json")
+    with api.project_scope(root):
+        after = _decisions(_load_decision_pipeline(root))
+
+    def outcomes(rows: list[dict[str, Any]]) -> dict[str, tuple[str, bool, list[str]]]:
+        return {
+            row["stage"]: (row["outcome"], row["run_key"] is None, row["waits_on"]) for row in rows
+        }
+
+    assert [row["stage"] for row in before] == ["p/first", "p/broken", "p/below", "p/apart"]
+    assert outcomes(before) == {
+        "p/first": ("run", False, []),
+        "p/broken": ("waits", True, ["p/first"]),
+        "p/below": ("waits", True, ["p/broken"]),
+        "p/apart": ("run", False, []),
+    }, before
+    assert ran.returncode == 1, ran.stdout + ran.stderr
+    completed = helpers.completed_stages(ran.stdout)
+    assert {name: event["status"] for name, event in completed.items()} == {
+        "p/first": "ran",
+        "p/broken": "failed",
+        "p/below": "blocked",
+        "p/apart": "ran",
+    }, completed
+    broken = completed["p/broken"]
+    assert (broken["outcome"], broken["run_key"]) == ("cannot_run", None), completed
+    reason = broken["reason"]
+    assert isinstance(reason, str), broken
+    assert "Stage 'p/broken': fingerprinting failed" in reason, broken
+    assert outcomes(after) == {
+        "p/first": ("skip", False, []),
+        "p/broken": ("cannot_run", True, []),
+        "p/below": ("waits", True, ["p/broken"]),
+        "p/apart": ("skip", False, []),
+    }, after
+    assert {row["stage"]: row for row in after}["p/broken"]["reason"] == reason, after
+    helpers.ok(shown)
+    statuses = {row["name"]: row for row in json.loads(shown.stdout)["stages"]}
+    assert statuses["p/broken"]["reason"] == reason, statuses
+
+
+_PRE_IMPORTED_MODULES = [
+    pytest.param(_VALUE_STAGE, _IMPORTS_VALUE, id="external_stage"),
+    pytest.param(_VALUE_HELPER, _CALLS_HELPER, id="external_helper"),
+    pytest.param(_VALUE_CONSTANT, _READS_CONSTANT, id="external_constant"),
+]
+
+
+def _pre_import(monkeypatch: pytest.MonkeyPatch, changed: pathlib.Path) -> None:
+    """Import the module ``changed`` by its name before discovery, as a program that runs Pivot
+    does with a plain ``sys.path`` import: no recorder sees it compile, so discovery reads its
+    bytes from the disk. The process start is placed after the file's last change, as for a
+    program started after the module was written."""
+    _importable(monkeypatch, changed)
+    importlib.import_module(changed.stem)
+    source_races.started_now(monkeypatch)
+
+
+@pytest.mark.parametrize(("text", "reach"), _PRE_IMPORTED_MODULES)
+def test_a_module_imported_before_discovery_and_edited_before_the_first_call_is_refused(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, text: str, reach: str
+) -> None:
+    """A program imports a module outside the project the ordinary way, after ``pivot`` and
+    before discovery, so Pivot reads its bytes from the disk when it discovers the project. The
+    module is edited before the first ``stage_decisions`` call, which refuses, naming its file."""
+    root, changed = _first_call_project(tmp_path, "external", "pre_imported", text, reach)
+    _pre_import(monkeypatch, changed)
+    with api.project_scope(root):
+        pipeline = _load_decision_pipeline(root)
+        assert loaded_source.digest(str(changed)) is not None
+        changed.write_text(text.replace("'old'", "'new body'"))
+        with pytest.raises(pivot_exceptions.PipelineConfigError) as refused:
+            _decisions(pipeline)
+    _assert_reload_refusal(str(refused.value), changed)
+
+
+@pytest.mark.parametrize(("text", "reach"), _PRE_IMPORTED_MODULES)
+def test_a_module_imported_before_discovery_and_edited_after_a_decision_is_refused(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, text: str, reach: str
+) -> None:
+    """A program imports a module outside the project the ordinary way, after ``pivot`` and
+    before discovery, so discovery's own imports are not what records its bytes, and decides the
+    stages of the pipeline it loads, which a run has made current. The module is edited: the
+    next ``stage_decisions`` call on the pipeline it still holds refuses, naming its file, and a
+    fresh `pivot status` reports the stage's code changed."""
+    root, home, changed, env = _held_project(tmp_path, "external", "pre_imported", text, reach)
+    _pre_import(monkeypatch, changed)
+    with api.project_scope(root):
+        pipeline = _load_decision_pipeline(root)
+        assert loaded_source.digest(str(changed)) is not None
+        first = _decisions(pipeline)
+        assert [(row["stage"], row["outcome"]) for row in first] == [("held/value", "skip")]
+        changed.write_text(text.replace("'old'", "'new body'"))
+        with pytest.raises(pivot_exceptions.PipelineConfigError) as refused:
+            _decisions(pipeline)
+    _assert_reload_refusal(str(refused.value), changed)
+    _assert_status_reports_code_changed(root, home, env)
+
+
+def test_stage_decisions_names_a_current_stage_skip(tmp_path: pathlib.Path) -> None:
+    root, home = _decision_project(tmp_path)
+    seeded = helpers.run_pivot(root, home, "repro", "--jsonl")
+    helpers.ok(seeded)
+    with api.project_scope(root):
+        (row,) = _decisions(_load_decision_pipeline(root), ["test/value"])
+    assert row == {
+        "stage": "test/value",
+        "outcome": "skip",
+        "source": "local",
+        "reason": "unchanged",
+        "run_key": helpers.run_keys(seeded.stdout)["test/value"],
+        "waits_on": [],
+    }
+
+
+def test_stage_decisions_names_a_hand_edited_output_restore(tmp_path: pathlib.Path) -> None:
+    root, home = _decision_project(tmp_path)
+    seeded = helpers.run_pivot(root, home, "repro", "--jsonl")
+    helpers.ok(seeded)
+    output = root / "data/test/value.txt"
+    output.unlink()
+    output.write_text("hand edited")
+    with api.project_scope(root):
+        (row,) = _decisions(_load_decision_pipeline(root), ["test/value"])
+    assert row == {
+        "stage": "test/value",
+        "outcome": "restore",
+        "source": "local",
+        "reason": "restore outputs from cache",
+        "run_key": helpers.run_keys(seeded.stdout)["test/value"],
+        "waits_on": [],
+    }
+    assert output.read_text() == "hand edited", "a prediction must not restore the output"
+
+
+def test_stage_decisions_names_a_row_hit_run_cache(tmp_path: pathlib.Path) -> None:
+    root, home = _decision_project(tmp_path)
+    raw = root / "data/raw/input.txt"
+    raw.parent.mkdir(parents=True)
+    raw.write_text("a")
+    helpers.create_pipeline_py(
+        [_helper_decision_read],
+        path=root,
+        names={"_helper_decision_read": "read"},
+        args={"read": {"raw": "pipeline.input('input.txt')"}},
+    )
+    first = helpers.run_pivot(root, home, "repro", "--jsonl")
+    helpers.ok(first)
+    key = helpers.run_keys(first.stdout)["test/read"]
+    raw.write_text("b")
+    helpers.ok(helpers.run_pivot(root, home, "repro"))
+    raw.write_text("a")
+    with api.project_scope(root):
+        (row,) = _decisions(_load_decision_pipeline(root))
+    assert row == {
+        "stage": "test/read",
+        "outcome": "run_cache",
+        "source": "local",
+        "reason": "local run cache",
+        "run_key": key,
+        "waits_on": [],
+    }
+
+
+def test_stage_decisions_names_a_changed_stage_run(tmp_path: pathlib.Path) -> None:
+    root, home = _decision_project(tmp_path)
+    helpers.ok(helpers.run_pivot(root, home, "repro"))
+    path = root / "pipeline.py"
+    path.write_text(path.read_text().replace('return "old"', 'return "new body"'))
+    with api.project_scope(root):
+        (row,) = _decisions(_load_decision_pipeline(root), ["test/value"])
+    assert (row["stage"], row["outcome"], row["source"], row["reason"], row["waits_on"]) == (
+        "test/value",
+        "run",
+        None,
+        "Code changed",
+        [],
+    )
+    ran = helpers.run_pivot(root, home, "repro", "--jsonl")
+    helpers.ok(ran)
+    assert row["run_key"] == helpers.run_keys(ran.stdout)["test/value"]
+
+
+def test_stage_decisions_names_a_missing_dependency_cannot_run(tmp_path: pathlib.Path) -> None:
+    root, _home = _decision_project(tmp_path)
+    helpers.create_pipeline_py(
+        [_helper_decision_read],
+        path=root,
+        names={"_helper_decision_read": "read"},
+        args={"read": {"raw": "pipeline.input('data/raw/absent.txt', path='data/raw/absent.txt')"}},
+    )
+    with api.project_scope(root):
+        (row,) = _decisions(_load_decision_pipeline(root))
+    assert row == {
+        "stage": "test/read",
+        "outcome": "cannot_run",
+        "source": None,
+        "reason": "Missing deps: data/raw/absent.txt",
+        "run_key": None,
+        "waits_on": [],
+    }
+
+
+def test_stage_decisions_names_a_stage_below_a_change_waits(tmp_path: pathlib.Path) -> None:
+    root, _home = _decision_project(tmp_path)
+    with api.project_scope(root):
+        rows = _decisions(_load_decision_pipeline(root))
+    assert [(row["stage"], row["outcome"], row["waits_on"]) for row in rows] == [
+        ("test/value", "run", []),
+        ("test/read", "waits", ["test/value"]),
+    ]
+    assert rows[1]["run_key"] is None
+    assert rows[1]["reason"] == "Upstream stale (test/value)"
+
+
+def test_stage_decisions_lists_the_execution_order_with_a_mapped_stage_in_place(
+    tmp_path: pathlib.Path,
+) -> None:
+    root, _home = helpers.git_project(tmp_path)
+    (root / "pipeline.py").write_text(helpers.MAPPED_FILE_PIPELINE)
+    with api.project_scope(root):
+        rows = _decisions(_load_decision_pipeline(root))
+    assert [(row["stage"], row["outcome"], row["waits_on"]) for row in rows] == [
+        ("p/plan", "run", []),
+        ("p/cut", "waits", ["p/plan"]),
+    ]
+    assert rows[1]["run_key"] is None
+
+
+# p/plan writes a file per letter of p/source's output, and p/cut is mapped over them
+_UPSTREAM_MAPPED_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, stage
+
+
+@stage
+def source() -> str:
+    return "ab"
+
+
+@stage
+def plan(source: str) -> Annotated[dict[str, str], directory]:
+    return {f"{letter}.txt": letter for letter in source}
+
+
+@stage
+def cut(entry: str) -> str:
+    return entry
+
+
+with Pipeline("p") as pipeline:
+    cut(pipeline.map(plan(source())))
+"""
+
+
+def test_stage_decisions_single_stage_expands_a_mapped_stage_whose_producer_alone_is_current(
+    tmp_path: pathlib.Path,
+) -> None:
+    """p/source's code changes but not its output, so p/plan, decided alone, is current while
+    p/source above it would run. `stage_decisions(single_stage=True)`, `pivot run`'s surface,
+    decides each stage alone, as `pivot run p/plan --dry-run` decides p/plan: p/plan skips and
+    p/cut expands, with each instance decided as `stage_decisions` decides it once `pivot
+    commit` has recorded p/source, which makes p/plan current with its upstream too."""
+    root, home = helpers.git_project(tmp_path)
+    path = root / "pipeline.py"
+    path.write_text(_UPSTREAM_MAPPED_PIPELINE)
+    helpers.ok(helpers.run_pivot(root, home, "repro"))
+    path.write_text(path.read_text().replace('return "ab"', 'return "a" + "b"'))
+
+    with api.project_scope(root):
+        alone = _decisions(_load_decision_pipeline(root), single_stage=True)
+    run_plan = helpers.run_pivot(root, home, "run", "p/plan", "--dry-run", "--json")
+    helpers.ok(run_plan)
+    helpers.ok(helpers.run_pivot(root, home, "commit"))
+    with api.project_scope(root):
+        committed = _decisions(_load_decision_pipeline(root))
+
+    assert [(row["stage"], row["outcome"]) for row in alone] == [
+        ("p/source", "run"),
+        ("p/plan", "skip"),
+        ("p/cut@a", "skip"),
+        ("p/cut@b", "skip"),
+    ], alone
+    assert json.loads(run_plan.stdout)["stages"]["p/plan"]["would_run"] is False, run_plan.stdout
+    assert [row for row in alone if row["stage"].startswith("p/cut")] == [
+        row for row in committed if row["stage"].startswith("p/cut")
+    ], committed
+
+
+def test_stage_decisions_refuses_the_remote_with_single_stage(tmp_path: pathlib.Path) -> None:
+    root, _home = _decision_project(tmp_path)
+    with api.project_scope(root), pytest.raises(ValueError) as refused:
+        _decisions(_load_decision_pipeline(root), single_stage=True, remote_run_cache=True)
+    message = str(refused.value)
+    assert "remote_run_cache" in message, message
+    assert "single_stage" in message, message
+
+
+def test_stage_decisions_refuses_a_moved_state_dir(tmp_path: pathlib.Path) -> None:
+    root, _home = _decision_project(tmp_path)
+    with api.project_scope(root):
+        pipeline = _load_decision_pipeline(root)
+    (root / ".pivot/config.yaml").write_text("core:\n  state_dir: moved\n")
+    with pytest.raises(pivot_exceptions.PipelineConfigError, match="Load the pipeline again"):
+        _decisions(pipeline)

@@ -11,7 +11,14 @@ from pivot.remote import batch, keys
 from pivot.remote import config as remote_config
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+    from collections.abc import (
+        AsyncGenerator,
+        AsyncIterator,
+        Awaitable,
+        Callable,
+        Mapping,
+        Sequence,
+    )
     from pathlib import Path
 
     import aioboto3
@@ -19,7 +26,11 @@ if TYPE_CHECKING:
     from aiobotocore.config import AioConfig
     from botocore.exceptions import BotoCoreError, ClientError
     from types_aiobotocore_s3 import S3Client
-    from types_aiobotocore_s3.type_defs import GetObjectOutputTypeDef
+    from types_aiobotocore_s3.type_defs import (
+        GetObjectOutputTypeDef,
+        HeadObjectOutputTypeDef,
+        ObjectTypeDef,
+    )
 
     from pivot.types import TransferResult
 
@@ -28,11 +39,6 @@ logger = logging.getLogger(__name__)
 # Constants for S3 operations
 STREAM_CHUNK_SIZE = 8 * 1024 * 1024  # 8MB chunks for streaming
 STREAM_READ_TIMEOUT = 60  # Seconds to wait for each chunk read
-
-# Cached S3 config to avoid re-parsing config on every call.
-# Safe without locking - asyncio is single-threaded, worst case race just
-# creates duplicate config (harmless).
-_cached_s3_config: AioConfig | None = None
 
 
 class _MultipartPart(TypedDict):
@@ -43,17 +49,15 @@ class _MultipartPart(TypedDict):
 
 
 def _get_s3_config() -> AioConfig:
-    """Get standard S3 client config with retries and timeouts (cached)."""
-    global _cached_s3_config
-    if _cached_s3_config is None:
-        from aiobotocore.config import AioConfig
+    """S3 client config with the current project's retries and connect timeout, read anew for
+    each client: one process can read several projects (``pivot.api``) or reload its config."""
+    from aiobotocore.config import AioConfig
 
-        _cached_s3_config = AioConfig(
-            retries={"max_attempts": config.get_remote_retries()},
-            connect_timeout=config.get_remote_connect_timeout(),
-            read_timeout=STREAM_READ_TIMEOUT,
-        )
-    return _cached_s3_config
+    return AioConfig(
+        retries={"max_attempts": config.get_remote_retries()},
+        connect_timeout=config.get_remote_connect_timeout(),
+        read_timeout=STREAM_READ_TIMEOUT,
+    )
 
 
 def _error_code(e: ClientError) -> str | None:
@@ -92,6 +96,34 @@ _AUTH_ERROR_MESSAGE = (
 def _is_auth_error(e: ClientError) -> bool:
     """Check if botocore ClientError is an authentication error."""
     return _error_code(e) in _AUTH_ERROR_CODES
+
+
+# The storage classes whose objects S3 serves no GET of until a restore of the object completes;
+# Glacier Instant Retrieval (GLACIER_IR) serves its objects at once, as STANDARD does
+_ARCHIVE_CLASSES = frozenset({"GLACIER", "DEEP_ARCHIVE"})
+# Intelligent-Tiering, whose objects in its opt-in archive tiers (a HEAD's ArchiveStatus) S3 serves
+# no GET of until a restore completes; in its other tiers, at once. A listing names the class but
+# not the tier
+_TIERED_CLASS = "INTELLIGENT_TIERING"
+_ARCHIVE_TIERS = frozenset({"ARCHIVE_ACCESS", "DEEP_ARCHIVE_ACCESS"})
+# The classes of the objects a listing cannot answer for: only a HEAD gives their tier and
+# restore state
+_HEADED_CLASSES = _ARCHIVE_CLASSES | {_TIERED_CLASS}
+
+
+def _served(storage_class: str | None, archive_status: str | None, restored: bool) -> batch.Held:
+    """Whether S3 serves a GET of an object it holds in ``storage_class`` (None: STANDARD, which S3
+    leaves out) and, in Intelligent-Tiering, in the tier ``archive_status`` names (None: one read
+    at once), ``restored`` where a restore of it completed: True, else why not."""
+    if restored:
+        return True
+    if storage_class in _ARCHIVE_CLASSES:
+        return batch.Unreadable(f"archived in {storage_class} with no completed restore")
+    if storage_class == _TIERED_CLASS and archive_status in _ARCHIVE_TIERS:
+        return batch.Unreadable(
+            f"archived in the {archive_status} tier of {storage_class} with no completed restore"
+        )
+    return True
 
 
 # The error codes of a conditional row write whose condition failed: a create finds a row there
@@ -173,10 +205,24 @@ async def _stream_download_to_fd(
             stream.close()  # pyright: ignore[reportUnknownMemberType]
 
 
-async def _download_verified(
-    s3: S3Client, bucket: str, key: str, dest: Path, expected_hash: str
-) -> None:
-    """Stream bucket/key into the existing file ``dest`` and check its xxh64 digest.
+async def _stream_download_to_reading[T](
+    response: GetObjectOutputTypeDef, reading: keys.Reading[T]
+) -> str:
+    """Give ``reading`` an S3 response body (``keys.stream_to_reading``); return its xxh64
+    integrity digest."""
+    stream = response["Body"]
+    try:
+        return await keys.stream_to_reading(
+            lambda: asyncio.wait_for(stream.read(STREAM_CHUNK_SIZE), timeout=STREAM_READ_TIMEOUT),
+            reading,
+        )
+    finally:
+        with contextlib.suppress(Exception):
+            stream.close()  # pyright: ignore[reportUnknownMemberType]
+
+
+async def _get_object(s3: S3Client, bucket: str, key: str) -> GetObjectOutputTypeDef:
+    """S3's answer to a get of the cache object bucket/key, its body unread.
 
     A request that ends in botocore's ``ConnectionError`` after ``remote.retries`` retries (DNS
     failure, refused, connect timeout, a proxy or TLS failure, or a connection reset, which
@@ -186,7 +232,7 @@ async def _download_verified(
     from botocore import exceptions as botocore_exc
 
     try:
-        response = await s3.get_object(Bucket=bucket, Key=key)
+        return await s3.get_object(Bucket=bucket, Key=key)
     except botocore_exc.ConnectionError as exc:
         raise exceptions.RemoteUnreachableError(f"Failed to download from S3: {exc}") from exc
     except Exception as exc:
@@ -198,6 +244,14 @@ async def _download_verified(
                 f"Access denied to {bucket}/{key}. Check AWS credentials."
             ) from exc
         raise exceptions.RemoteError(f"Failed to download from S3: {exc}") from exc
+
+
+async def _download_verified(
+    s3: S3Client, bucket: str, key: str, dest: Path, expected_hash: str
+) -> None:
+    """Stream bucket/key (``_get_object``) into the existing file ``dest`` and check its xxh64
+    digest."""
+    response = await _get_object(s3, bucket, key)
     fd = os.open(dest, os.O_WRONLY | os.O_TRUNC)
     try:
         actual_hash = await _stream_download_to_fd(response, fd)
@@ -207,33 +261,38 @@ async def _download_verified(
     keys.check_digest(expected_hash, actual_hash, f"{bucket}/{key}")
 
 
+async def _read_verified[T](
+    s3: S3Client, bucket: str, key: str, expected_hash: str, reading: keys.Reading[T]
+) -> T:
+    """What ``reading`` makes of the bytes of bucket/key (``_get_object``), given to it as they
+    come, once their xxh64 digest is ``expected_hash``; failures as ``_download_verified``'s."""
+    response = await _get_object(s3, bucket, key)
+    actual_hash = await _stream_download_to_reading(response, reading)
+    keys.check_digest(expected_hash, actual_hash, f"{bucket}/{key}")
+    return reading.result()
+
+
 async def _stream_upload(
     s3: S3Client,
     bucket: str,
     key: str,
-    local_path: Path,
+    source: Path | bytes,
 ) -> None:
-    """Upload file to S3 with streaming to avoid memory exhaustion on large files."""
-    file_size = local_path.stat().st_size
+    """Upload a local file, or bytes held in memory, to S3: one ``put_object`` up to
+    ``STREAM_CHUNK_SIZE``, a multipart upload above it, so a large file is never read whole."""
+    with keys.open_upload(source) as opened:
+        if opened.size <= STREAM_CHUNK_SIZE:
+            await s3.put_object(Bucket=bucket, Key=key, Body=opened.body.read())
+            return
 
-    # For small files (<= 8MB), use simple put_object
-    if file_size <= STREAM_CHUNK_SIZE:
-        with local_path.open("rb") as f:
-            await s3.put_object(Bucket=bucket, Key=key, Body=f.read())
-        return
+        # For large files, use multipart upload
+        mpu = await s3.create_multipart_upload(Bucket=bucket, Key=key)
+        upload_id: str = mpu["UploadId"]
+        parts = list[_MultipartPart]()
 
-    # For large files, use multipart upload
-    mpu = await s3.create_multipart_upload(Bucket=bucket, Key=key)
-    upload_id: str = mpu["UploadId"]
-    parts = list[_MultipartPart]()
-
-    try:
-        with local_path.open("rb") as f:
-            part_number = 1
-            while True:
-                chunk = f.read(STREAM_CHUNK_SIZE)
-                if not chunk:
-                    break
+        try:
+            chunks = iter(lambda: opened.body.read(STREAM_CHUNK_SIZE), b"")
+            for part_number, chunk in enumerate(chunks, start=1):
                 part_response = await s3.upload_part(
                     Bucket=bucket,
                     Key=key,
@@ -242,21 +301,20 @@ async def _stream_upload(
                     Body=chunk,
                 )
                 parts.append(_MultipartPart(PartNumber=part_number, ETag=part_response["ETag"]))
-                part_number += 1
 
-        await s3.complete_multipart_upload(
-            Bucket=bucket,
-            Key=key,
-            UploadId=upload_id,
-            MultipartUpload={"Parts": parts},  # pyright: ignore[reportArgumentType] - _MultipartPart is compatible with CompletedPartTypeDef
-        )
-    except Exception:
-        try:
-            await s3.abort_multipart_upload(Bucket=bucket, Key=key, UploadId=upload_id)
-        except Exception as abort_error:
-            reason = exceptions.describe_error(abort_error)
-            logger.warning(f"Failed to abort multipart upload {upload_id}: {reason}")
-        raise
+            await s3.complete_multipart_upload(
+                Bucket=bucket,
+                Key=key,
+                UploadId=upload_id,
+                MultipartUpload={"Parts": parts},  # pyright: ignore[reportArgumentType] - _MultipartPart is compatible with CompletedPartTypeDef
+            )
+        except Exception:
+            try:
+                await s3.abort_multipart_upload(Bucket=bucket, Key=key, UploadId=upload_id)
+            except Exception as abort_error:
+                reason = exceptions.describe_error(abort_error)
+                logger.warning(f"Failed to abort multipart upload {upload_id}: {reason}")
+            raise
 
 
 class S3Remote:
@@ -331,19 +389,70 @@ class S3Remote:
                 ) from e
             yield s3
 
-    async def _head_exists(self, s3: S3Client, hash_: str, error: str) -> bool:
-        """HEAD the cache object ``hash_``; other failures raise ``S3 <error>: <cause>``."""
+    async def _head(self, s3: S3Client, hash_: str, error: str) -> HeadObjectOutputTypeDef | None:
+        """S3's answer to a HEAD of the cache object ``hash_``, None when S3 has no such object;
+        other failures raise ``S3 <error>: <cause>``."""
         from botocore import exceptions as botocore_exc
 
         try:
-            await s3.head_object(
+            return await s3.head_object(
                 Bucket=self._bucket,
                 Key=keys.hash_to_key(self._prefix, hash_),
             )
-            return True
         except botocore_exc.ClientError as e:
             if _is_not_found_error(e):
-                return False
+                return None
+            if _is_auth_error(e):
+                raise exceptions.RemoteConnectionError(_AUTH_ERROR_MESSAGE) from e
+            raise exceptions.RemoteConnectionError(f"S3 {error}: {e}") from e
+        except botocore_exc.NoCredentialsError as e:
+            raise exceptions.RemoteConnectionError(_AUTH_ERROR_MESSAGE) from e
+
+    async def _head_exists(self, s3: S3Client, hash_: str, error: str) -> bool:
+        """HEAD the cache object ``hash_``; other failures raise ``S3 <error>: <cause>``."""
+        return await self._head(s3, hash_, error) is not None
+
+    async def _head_readable(self, s3: S3Client, hash_: str) -> batch.Held:
+        """Whether S3 holds the cache object ``hash_`` and serves a GET of it (``_served``), from
+        one HEAD (``_head``, failing as ``bulk_exists``'s HEAD fails): its ``StorageClass``, its
+        ``ArchiveStatus`` (an Intelligent-Tiering object's archive tier), and its ``Restore``
+        header, which says ``ongoing-request="false"`` once a restore completed."""
+        head = await self._head(s3, hash_, f"HEAD error for {hash_}")
+        if head is None:
+            return False
+        # The stubs call these required; S3 leaves out a STANDARD object's class, the tier of an
+        # object outside an archive tier, and the header of an object no restore was asked for
+        storage_class = cast("str | None", head.get("StorageClass"))
+        archive_status = cast("str | None", head.get("ArchiveStatus"))
+        restore = cast("str | None", head.get("Restore"))
+        restored = restore is not None and 'ongoing-request="false"' in restore
+        return _served(storage_class, archive_status, restored)
+
+    async def _head_size(self, s3: S3Client, hash_: str) -> int | None:
+        """The size of the cache object ``hash_`` from a HEAD (``_head``), None when S3 has no
+        such object; a request that ends in botocore's ``ConnectionError`` after
+        ``remote.retries`` retries raises ``RemoteUnreachableError``, as ``_get_object``'s does."""
+        from botocore import exceptions as botocore_exc
+
+        try:
+            head = await self._head(s3, hash_, f"HEAD error for {hash_}")
+        except botocore_exc.ConnectionError as exc:
+            raise exceptions.RemoteUnreachableError(f"Cannot reach S3: {exc}") from exc
+        return None if head is None else head["ContentLength"]
+
+    async def _objects(
+        self, s3: S3Client, key_prefix: str, error: str
+    ) -> AsyncGenerator[ObjectTypeDef]:
+        """Every object under ``key_prefix`` as S3's listing describes it; a failure raises
+        ``S3 <error>: <cause>``."""
+        from botocore import exceptions as botocore_exc
+
+        try:
+            paginator = s3.get_paginator("list_objects_v2")
+            async for page in paginator.paginate(Bucket=self._bucket, Prefix=key_prefix):
+                for obj in page.get("Contents", []):
+                    yield obj
+        except botocore_exc.ClientError as e:
             if _is_auth_error(e):
                 raise exceptions.RemoteConnectionError(_AUTH_ERROR_MESSAGE) from e
             raise exceptions.RemoteConnectionError(f"S3 {error}: {e}") from e
@@ -351,22 +460,28 @@ class S3Remote:
             raise exceptions.RemoteConnectionError(_AUTH_ERROR_MESSAGE) from e
 
     async def _list_names(self, s3: S3Client, key_prefix: str, error: str) -> AsyncGenerator[str]:
-        """Every key under ``key_prefix``; a failure raises ``S3 <error>: <cause>``."""
-        from botocore import exceptions as botocore_exc
+        """Every key under ``key_prefix`` (``_objects``); a failure raises
+        ``S3 <error>: <cause>``."""
+        objects = self._objects(s3, key_prefix, error)
+        async with contextlib.aclosing(objects):
+            async for obj in objects:
+                key = obj.get("Key")
+                if key is not None:
+                    yield key
 
-        try:
-            paginator = s3.get_paginator("list_objects_v2")
-            async for page in paginator.paginate(Bucket=self._bucket, Prefix=key_prefix):
-                for obj in page.get("Contents", []):
-                    key = obj.get("Key")
-                    if key is not None:
-                        yield key
-        except botocore_exc.ClientError as e:
-            if _is_auth_error(e):
-                raise exceptions.RemoteConnectionError(_AUTH_ERROR_MESSAGE) from e
-            raise exceptions.RemoteConnectionError(f"S3 {error}: {e}") from e
-        except botocore_exc.NoCredentialsError as e:
-            raise exceptions.RemoteConnectionError(_AUTH_ERROR_MESSAGE) from e
+    async def _list_readable(
+        self, s3: S3Client, key_prefix: str
+    ) -> AsyncGenerator[tuple[str, batch.Held | None]]:
+        """Every key under ``key_prefix``, from the listing (``_objects``, failing as
+        ``bulk_exists``'s listing fails), with True for an object S3 serves a GET of whatever its
+        tier and restore state, and None for one whose class only a HEAD can answer for
+        (``_HEADED_CLASSES``), which ``batch.bulk_readable`` asks of ``_head_readable``."""
+        objects = self._objects(s3, key_prefix, "LIST error")
+        async with contextlib.aclosing(objects):
+            async for obj in objects:
+                key = obj.get("Key")
+                if key is not None:
+                    yield key, None if obj.get("StorageClass") in _HEADED_CLASSES else True
 
     async def exists(self, cache_hash: str) -> bool:
         """Check if hash exists on remote via HEAD request."""
@@ -391,6 +506,39 @@ class S3Remote:
             prefix=self._prefix,
             label="S3",
             metric="storage.bulk_exists",
+        )
+
+    async def bulk_readable(
+        self, hashes: list[str], concurrency: int = batch.DEFAULT_CONCURRENCY
+    ) -> dict[str, batch.Held]:
+        """``bulk_exists``'s check, with each object S3 serves no GET of now named
+        ``batch.Unreadable`` (``_served``): small batches read each HEAD's storage class, archive
+        tier and restore state (``_head_readable``); large ones list by 2-char prefix as
+        ``bulk_exists`` does, and HEAD each object asked for whose listed class only a HEAD can
+        answer for (``_list_readable``), so a bucket holding none sends no request more."""
+        return await batch.bulk_readable(
+            hashes,
+            concurrency,
+            open_client=self._client,
+            readable_one=self._head_readable,
+            list_readable=self._list_readable,
+            prefix=self._prefix,
+            label="S3",
+            metric="storage.bulk_readable",
+        )
+
+    async def object_sizes(
+        self, hashes: list[str], concurrency: int = batch.DEFAULT_CONCURRENCY
+    ) -> tuple[list[TransferResult], dict[str, int | None]]:
+        """The size of each cache object of ``hashes``, from one HEAD each: each HEAD's result, a
+        failed one as a failed download's, and each size by hash, None for an object S3 lacks
+        (``batch.object_sizes``)."""
+        return await batch.object_sizes(
+            hashes,
+            concurrency,
+            open_client=self._client,
+            size_one=self._head_size,
+            metric="storage.object_sizes",
         )
 
     async def iter_hashes(self) -> AsyncIterator[str]:
@@ -444,18 +592,19 @@ class S3Remote:
         except botocore_exc.NoCredentialsError as e:
             raise exceptions.RemoteConnectionError(_AUTH_ERROR_MESSAGE) from e
 
-    async def _upload_one(self, s3: S3Client, hash_: str, local_path: Path) -> None:
-        await _stream_upload(s3, self._bucket, keys.hash_to_key(self._prefix, hash_), local_path)
+    async def _upload_one(self, s3: S3Client, hash_: str, source: Path | bytes) -> None:
+        await _stream_upload(s3, self._bucket, keys.hash_to_key(self._prefix, hash_), source)
 
     async def upload_batch(
         self,
-        items: list[tuple[Path, str]],
+        items: Sequence[tuple[Path | bytes, str]],
         concurrency: int = batch.DEFAULT_CONCURRENCY,
         callback: Callable[[int, int, str], None] | None = None,
     ) -> list[TransferResult]:
-        """Upload multiple files in parallel with streaming for large files."""
+        """Upload many objects in parallel, each from a local file or its bytes held in memory
+        (``_stream_upload``)."""
         return await batch.transfer_batch(
-            [(h, p) for p, h in items],
+            [(h, source) for source, h in items],
             concurrency,
             callback,
             open_client=self._client,
@@ -496,6 +645,22 @@ class S3Remote:
             open_client=self._client,
             transfer_one=download_one,
             metric="storage.download_batch",
+        )
+
+    async def read_batch[T](
+        self, readings: Mapping[str, keys.Reading[T]], concurrency: int = batch.DEFAULT_CONCURRENCY
+    ) -> tuple[list[TransferResult], dict[str, T]]:
+        """Give each cache object of ``readings`` to its reading as its bytes come, in parallel,
+        each checked against its hash before its reading's result is taken; a failed read is
+        reported in its result, never raised (``batch.read_batch``)."""
+        return await batch.read_batch(
+            readings,
+            concurrency,
+            open_client=self._client,
+            read_one=lambda s3, hash_, reading: _read_verified(
+                s3, self._bucket, keys.hash_to_key(self._prefix, hash_), hash_, reading
+            ),
+            metric="storage.read_batch",
         )
 
     async def _write_row(

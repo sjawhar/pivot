@@ -24,7 +24,7 @@ from pivot import (
 )
 from pivot.storage import cache, state
 from pivot.storage import store as store_mod
-from pivot.types import ArtifactIdentity, ArtifactRef, ArtifactTag, identity_key
+from pivot.types import ArtifactIdentity, ArtifactRef, ArtifactTag
 
 if TYPE_CHECKING:
     import multiprocessing as mp
@@ -136,7 +136,6 @@ def _make_stage_info(
             else ()
         ),
         "loaded_sources_token": "",
-        "remote_run_cache": None,
     }
 
 
@@ -148,10 +147,8 @@ def _apply_deferred_writes(
     if "deferred_writes" not in result:
         return
     deferred = result["deferred_writes"]
-    out_keys = [identity_key(out.identity) for out in stage_info["outs"]]
-
     with state.StateDB(stage_info["state_dir"]) as state_db:
-        state_db.apply_deferred_writes(stage_name, out_keys, deferred)
+        state_db.apply_deferred_writes(stage_name, deferred)
 
 
 def _read_output(stage_info: WorkerStageInfo, ref: ArtifactRef) -> str:
@@ -210,7 +207,7 @@ def test_no_fingerprint_stage_skips_when_unchanged(
     assert result1["status"] == "ran", f"Expected ran, got: {result1}"
     _apply_deferred_writes("no_fp", stage_info, result1)
 
-    result2 = executor.execute_stage("no_fp", stage_info, worker_env, output_queue)
+    result2, _ = helpers.settle_and_execute("no_fp", stage_info, worker_env, output_queue)
     assert result2["status"] == "cached", f"Expected skip, got: {result2}"
 
 
@@ -263,7 +260,7 @@ def test_no_fingerprint_reruns_on_source_file_change(
         mod2.stage_func, tmp_path, code_fingerprint=fp2, outs=[out]
     )
 
-    result2 = executor.execute_stage("src_fp", stage_info_changed, worker_env, output_queue)
+    result2, _ = helpers.settle_and_execute("src_fp", stage_info_changed, worker_env, output_queue)
     assert result2["status"] == "ran", f"Expected re-run, got: {result2}"
     assert result2["reason"] == "Code changed", "Expected Code changed reason"
     assert _read_output(stage_info_changed, out) == "v2-changed", "Re-run should write v2"
@@ -305,7 +302,9 @@ def test_no_fingerprint_reruns_on_code_deps_change(
         code_deps=("helper.py",),
     )
 
-    result2 = executor.execute_stage("no_fp_dep", stage_info_changed, worker_env, output_queue)
+    result2, _ = helpers.settle_and_execute(
+        "no_fp_dep", stage_info_changed, worker_env, output_queue
+    )
     assert result2["status"] == "ran", f"Expected re-run, got: {result2}"
     assert result2["reason"] == "Code changed", "Expected Code changed reason"
 
@@ -331,7 +330,7 @@ def test_no_fingerprint_skip_unrelated_change(
     _apply_deferred_writes("no_fp", stage_info, result1)
 
     (tmp_path / "unrelated.txt").write_text("unrelated")
-    result2 = executor.execute_stage("no_fp", stage_info, worker_env, output_queue)
+    result2, _ = helpers.settle_and_execute("no_fp", stage_info, worker_env, output_queue)
     assert result2["status"] == "cached", f"Expected skip, got: {result2}"
 
 
@@ -373,10 +372,10 @@ def test_no_fingerprint_mixed_pipeline(
     assert result1_no_fp["status"] == "ran", f"Expected ran, got: {result1_no_fp}"
     _apply_deferred_writes("no_fp", no_fp_info, result1_no_fp)
 
-    result2_ast = executor.execute_stage("ast_stage", ast_info, worker_env, output_queue)
+    result2_ast, _ = helpers.settle_and_execute("ast_stage", ast_info, worker_env, output_queue)
     assert result2_ast["status"] == "cached", f"Expected skip, got: {result2_ast}"
 
-    result2_no_fp = executor.execute_stage("no_fp", no_fp_info, worker_env, output_queue)
+    result2_no_fp, _ = helpers.settle_and_execute("no_fp", no_fp_info, worker_env, output_queue)
     assert result2_no_fp["status"] == "cached", f"Expected skip, got: {result2_no_fp}"
 
 

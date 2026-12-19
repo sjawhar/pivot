@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import functools
+import gc as gc_mod  # the submodule pivot.cli.gc rebinds the plain name
 import importlib
 import linecache
 import logging
@@ -106,6 +107,10 @@ _standalone_invocation = contextvars.ContextVar("standalone_invocation", default
 # Set by the console entry point for its own ``PivotGroup.main`` call, which takes it: a call
 # nested inside that one finds it unset and restores what it found, as an embedder's call does.
 _console_call = contextvars.ContextVar("console_call", default=False)
+# Set by the console entry point until its command's module is imported: the console process
+# freezes for the collector only what its start made, never what a watch or serve session's
+# reloads and runs make, nor anything in an embedder's process.
+_freeze_after_command_import = contextvars.ContextVar("freeze_after_command_import", default=False)
 # The handler whose ``StreamHandler.emit`` hook runs in this context, with the text its
 # ``Handler.format`` hook last returned in that call. The emit hook leaves alone only that same
 # string, returned unchanged, so no text is treated twice and no text added after the hook goes
@@ -613,7 +618,19 @@ class PivotGroup(click.Group):
             return None
 
         module_path, attr_name, _help = _LAZY_COMMANDS[cmd_name]
-        module = importlib.import_module(module_path)
+        if not _freeze_after_command_import.get():
+            return getattr(importlib.import_module(module_path), attr_name)
+        _freeze_after_command_import.set(False)
+        # What the command's import makes lives until the console process exits, so the
+        # collector need not trace it while the import runs, nor in each later full collection.
+        enabled = gc_mod.isenabled()
+        gc_mod.disable()
+        try:
+            module = importlib.import_module(module_path)
+        finally:
+            if enabled:
+                gc_mod.enable()
+        gc_mod.freeze()
         return getattr(module, attr_name)
 
     @override
@@ -779,11 +796,14 @@ def _console_main() -> None:
     through process shutdown."""
     token = _standalone_invocation.set(True)
     console = _console_call.set(True)
+    freeze = _freeze_after_command_import.set(True)
+    gc_mod.freeze()
     warnings.formatwarning = _format_warning
     _install_log_hooks()
     try:
         cli()
     finally:
+        _freeze_after_command_import.reset(freeze)
         _console_call.reset(console)
         _standalone_invocation.reset(token)
 

@@ -2,8 +2,7 @@
 
 Pivot's cache ensures you never re-run a stage whose inputs haven't
 changed. It is content-addressed (same inputs → same outputs), per-file
-(not per-directory), and uses a three-tier skip algorithm to decide as
-fast as possible.
+(not per-directory), and uses one skip decision for execution and predictions.
 
 ## Content-Addressable Cache
 
@@ -441,106 +440,243 @@ single file's record. It skips each `.pvt` of a file this Pivot writes, with
 `Skipping <path>: invalid or unreadable tracking data`, and its `pivot gc` refuses to collect
 while a lock, `.pvt` or run-cache row this Pivot wrote records a single file's bit.
 
-## Three-Tier Skip Algorithm
+## The skip decision
 
-When a stage is about to execute, the worker decides whether to skip it.
-The algorithm is designed to answer as quickly as possible, falling through
-to more expensive checks only when needed.
+`pivot.skip.decide` chooses one outcome for each stage. The coordinator uses it
+before dispatching work, and `pivot commit` to choose what it commits;
+`pivot status`, explanations, dry runs, `pivot verify`, the RPC `explain` query
+and `pivot.api.stage_decisions` use it to predict without running or restoring
+anything. Workers do not make another skip decision.
 
-### Tier 1: Generation Tracking — O(1)
+Every caller reaches `decide` through one per-stage step (`decision_inputs.Step`).
+It builds the stage with one fingerprint function, reads its lock and takes each
+dependency's hash from its producer's decided result. Any error in the step is
+that stage's `cannot_run`, with one formatter's reason, a stage whose fingerprint
+cannot be computed included: the run fails that stage as it fails any other. The
+run settles a stage only once the producers it waits on are current, so a
+prediction decides such a stage `waits` even where its lock cannot be read or its
+fingerprint cannot be computed. The run's settle, the
+prediction walk and `pivot commit` differ only in what they apply. The
+coordinator decides under artifact locks and applies restores; workers run only
+stages already decided to run.
 
-StateDB maintains a monotonic **generation counter** for every output
-file. When a stage runs and produces `data/demo/clean.jsonl`, the generation
-for that file is incremented. The stage also records the generation of each
-dependency at the time it ran.
+A prediction takes the run's own steps with the writes switched off at the write
+points, so it refuses or fails exactly where and as its run does. It gives the
+run's outcome wherever that outcome is fixed before the run starts: by the state
+before the run, by Pivot's own checks of that state (a prediction's own reads of
+a state the run meets in a step of its own included), and by the effects of work
+the DAG orders earlier, the run's own fixed actions included, such as the
+removal of the instances no plan holds.
 
-On the next run, the worker checks: "are my dependency generations the
-same as when I last ran?" This is a handful of integer comparisons — no
-file I/O at all.
+The run removes the instances no plan holds: before any stage, those a stage
+keeps from when it was mapped, and as each mapped stage expands, those whose key
+left its producer's listing. Every prediction takes the same removals with their
+writes off (`orphans.orphan_removal`) and decides each later stage on the
+workspace they leave; an instance the run keeps, for a user's file in its output
+or a record it cannot read, keeps its files in the prediction too. An expansion
+whose producer's listing cannot be read again, or whose lock on the producer's
+directory cannot be taken (its lock directory or lock file cannot be opened),
+removes nothing, with a warning, in the run and in every prediction, and the run
+goes on. A removal's own steps are foreseen too: its output's restore lock in the
+stage's state directory, a backup a killed removal left, the write bit it sets on
+a directory it must write in (which a later restore there then finds), and,
+where deleting a directory fails partway, the entries deleted before the
+failure, the rest going back; then the clear of the instance's `nocommit:`
+records and the unlink of its listings and lock, each reading the write bits
+the run's chmods set before it, where a write that fails keeps the instance,
+with the outputs deleted before it gone. A removal deletes an instance's output
+paths in sorted order, in the run and in every prediction. A mapped stage that
+waits names no removal and no orphaned lock file, as it names no instance; a
+later stage that reads a path an existing instance of it holds, by that
+instance's lock, `waits` on that mapped stage where the run can still expand it.
+The run cannot expand a mapped stage that reads the output of a stage that is
+`cannot_run` or whose step fails, directly or through stages that wait: its
+producer, a mapped stage it is mapped over, or the producer of an input its
+instances share. The run blocks such a mapped stage, and every prediction shows
+it `waits`, expands and removes nothing for it, and adds it to no later stage's
+`waits_on`.
 
-If generations match, each file input's owner execute bit is the one the
-lock records, **and** the code fingerprint and params haven't changed, the
-stage is skipped immediately. A lock that records a single file with no bit
-is never skipped here.
+Two classes of outcome are outside that rule, and a difference in a stage's run
+key, or in what a prediction says the run removes or leaves, that follows from a
+case of either class is in that class:
 
-### Tier 2: Lock File Comparison — O(n)
+1. **An outcome that depends on the order or timing of work the DAG does not
+   order,** where that order changes from one schedule to the next. A prediction
+   gives the outcome of the execution order. An order Pivot's own code picks
+   within one step, such as the paths of an instance's removal, is not a
+   schedule: the run and every prediction take the same order.
+   - Stages with no order between them settle at the same time in the run.
+     Where one such stage's remote-row download brings an object that another
+     reads by hash, the run's outcome for the reader can depend on which settles
+     first; a prediction gives the outcome of the execution order, as it does
+     where a failing stage ends a fail-fast run before a mapped stage expands.
+   - With more than one worker, a stage the run starts just before a mapped stage
+     expands can read a path that expansion's removal deletes while the removal
+     runs; a prediction gives the outcome of the order, in which every mapped
+     stage the run reaches together expands, and removes, before any instance
+     they add settles.
+   - `pivot checkout` restores its tracked paths at once, and its expansion of
+     the mapped stages foresees them in the order it starts them, as if each
+     ended before the next began.
+   - A run that pushes as it goes (`pivot repro --push`, or
+     `remote.push_on_repro`) can let a later stage's remote-row read find objects
+     that an earlier stage's push uploaded, so that stage restores where it would
+     otherwise run; a prediction pushes nothing.
+2. **What a stage sees after a fault that the state before the run, as Pivot's
+   checks read it, does not fix.** The failing stage keeps its decision. A
+   refusal that the state before the run fixes, and that Pivot's checks read,
+   stays strict.
+   - A write that fails after the read that checked it (a full disk, an I/O
+     error, a change between the read and the write) is the run's alone. So is
+     what reads cannot tell in a removal: a filesystem that cannot rename a
+     directory aside, a mount point, a refusal of a security module or a file
+     attribute, a backup that cannot go back.
+   - A prediction does not check a remote non-listing object's bytes against its
+     hash, but for an object it reads whole (a `*.pvt` a symlink names, a
+     directory listing an earlier row's read brought), whose digest the read
+     checks. Only `pivot repro` detects that corruption in any other object.
+   - A prediction asks the remote for the size of an object only a row's download
+     brings, where no listing records it, and reads the bytes of such an object
+     it reads whole; the run downloads the object and makes neither request.
+     Where either request fails (a network fault between the row read and that
+     read), the prediction names the failure once, while the run's download can
+     still succeed. A failure that finds the remote unreachable ends the
+     prediction's reads of that remote, as the run reads no row after its own
+     such failure; any other failure, such as a digest that does not match, is
+     that object's alone, and the remote stays readable.
 
-If generation tracking can't confirm a skip (first run, StateDB cleared,
-generations diverged), the worker falls through to a full comparison:
+A command-line usage error is outside this rule. A process whose real and
+effective user or group differ is not: every access read Pivot makes uses the
+effective ids where the platform supports them, as the run's opens do.
 
-1. Recompute the code fingerprint manifest, including call-site input wiring
-   (parameter bindings, collection kind and order, and every input's declared path)
-2. Serialise current parameters
-3. Hash all dependency files (xxhash64, with StateDB-cached results) and read
-   each file's executable bit
-4. Compare all three against the lock file
+The first stage a run sends to a worker starts its worker pool, which first
+refuses a project file that would hide a module its workers import. A prediction
+of a one-shot run makes the same check when a stage it decides would go to a
+worker, and refuses with the run's error. A watch session's run fails each such
+stage instead, so its prediction does not refuse. A watch session fingerprints
+every stage before its first run and waits, with its pipeline invalid, where one
+fails; its prediction refuses with the errors the session shows.
 
-If everything matches, the stage is skipped. The worker also restores any
-missing output files from the cache at this point.
+| Outcome | Meaning |
+|---------|---------|
+| `skip` | The lock matches and workspace outputs need no restore. |
+| `restore` | The lock matches, but missing or edited outputs must be restored from the local cache. |
+| `run_cache` | A local or requested remote run-cache row can restore the stage without executing it. |
+| `run` | Execute the stage function. |
+| `cannot_run` | Invalid params, missing or unreadable inputs, an output link the check cannot read, or a refusal prevent execution. |
+| `waits` | A prediction needs direct input producers to finish, or a mapped stage that waits to expand and that the run can still expand, whose existing instances hold a path the stage reads, before it can decide the stage's inputs. |
 
-### Tier 3: Run Cache — O(1) lookup
+Each decision carries a `reason`, a `run_key` and `waits_on`. The run key is
+64 hex characters when the inputs are known, otherwise null: invalid params,
+missing or unreadable inputs and waiting stages have no key. `waits_on` lists
+only the direct producers that are not current, not every stale ancestor: one
+whose outcome is `run`, `cannot_run` or `waits`, and one whose step fails after
+its decision returned, whatever its outcome. In one case it names a stage that
+is no direct producer: a stage that reads a path an existing instance of a
+waiting mapped stage holds, by that instance's lock, `waits` on that mapped
+stage, whose expansion may remove the path, where the run can still expand it.
+A mapped stage that waits names the producer of each input it declares that is
+not current, in the order it declares them: a mapped stage it is mapped over
+that is not expanded, its producer, or the producer of an input its instances
+share. Its reason names each. It is empty for other outcomes.
 
-If tier 2 says the stage *should* run (something changed), there's one
-more chance to skip. Pivot computes an **input hash** from the
-combination of:
+A step that fails after its decision returned (a restore that cannot read the
+cache object of the locked version, an output path on a read-only mount) keeps
+that decision's outcome, run key and `source`, with the error as its reason. The
+run fails the stage and blocks its consumers; every prediction shows each
+consumer as `waits` on it, and `pivot verify` fails it with the error. Every view
+that counts stages (the status views, the dry run's `would_run`, the `--explain`
+summaries, the RPC answer for a mapped stage) counts it where it counts a
+`cannot_run` stage.
 
-- Code fingerprint (including call-site input wiring)
-- Current parameters
-- Dependency hashes, each single file's with its executable bit
-- Output specs (identities and formats)
+### Decision order
 
-This input hash is looked up in the run cache
-(`runcache:<stage>:<input_hash>` in StateDB). If a previous run with
-identical inputs exists, Pivot restores its outputs from cache and writes
-a new lock file — without executing the stage function. No key an earlier
-Pivot wrote matches one this Pivot computes (see
-[Records written before Pivot recorded executable bits](#records-written-before-pivot-recorded-executable-bits)).
+1. Validate effective parameters, then obtain dependency hashes and executable
+   bits. Invalid params or missing or unreadable dependencies give `cannot_run`.
+   Compute the run key only when the inputs are known.
+2. Unless forced, refuse a lock with an incremental restart proof.
+3. Compare the code fingerprint, parameters, dependency hashes and output
+   identities with the lock. Code includes call-site input wiring: parameter
+   bindings, collection kind and order, and each input's declared path.
+   The comparison checks recorded read-object availability unless forced,
+   waiting or missing a lock. A waiting prediction then gives `waits`, keeping
+   its diffs; a forced stage gives `run` and reads no row.
+4. Check outputs for a matching lock, or when missing read objects alone made
+   the comparison recoverable. With a matching lock, available outputs give
+   `skip` or `restore`; edited outputs are restored, not accepted as new results.
+   An output holding a link the check cannot read gives `cannot_run` naming the
+   link: a run or a restore would replace it. Missing cache objects or
+   unrecorded empty directories can require `run`. An eligible local row may
+   still restore them, but a matching lock never falls back to a remote row.
+5. Otherwise, try an eligible local run-cache row. Only when no local row is
+   filed at that key, and no lock matches, try the remote row when opted in.
+   A filed local row that cannot restore the stage (`skip.LocalRow.UNUSABLE`)
+   gives `run` with the lock comparison's reason; it never triggers a remote
+   lookup. A usable row gives `run_cache`, with `source` `local` or `remote`.
+6. With no reusable result, give `run`, retaining any recovery suggestion.
+   A remote miss other than no row also names why the row could not be used.
 
-This handles cases like: "I changed a parameter, ran the pipeline, then
-changed it back." The original outputs are still in cache and can be
-restored.
+Incremental stages, unsafe fingerprints, outputs the run cache does not restore
+(such as metrics), and source-trust rerun marks make rows ineligible. Force
+also bypasses row reads. No skip state is kept apart from the lock and the run
+cache; an older lock's `dep_generations` key is ignored, with no migration.
 
-With `--remote-run-cache` (or `remote.run_cache: true`), tier 3 also reads
-the default remote: when no lock matches and the local run cache has no row
-for the input hash, Pivot reads the stage's row from the remote at the full
-64-hex run key (the input hash is its first 16 characters), downloads only
-the objects the row names, checks each against its hash, and restores the
-outputs without executing the stage. The row is then kept in the local run
-cache. A row that cannot restore the stage is named on stderr and the stage
-runs. Another machine sends rows with `pivot push --remote-run-cache` or
-`pivot repro --push`; see
+### Run-cache keys and restores
+
+The run key combines the code fingerprint, effective parameters, dependency
+hashes (each single file's with its executable bit) and output specs. The local
+StateDB key is `runcache:<stage>:<input_hash>`, where `input_hash` is the first
+16 characters of the full run key. The executable-bit format change of these
+keys is described under
+[Records written before Pivot recorded executable bits](#records-written-before-pivot-recorded-executable-bits).
+
+After a parameter changes and changes back, the local row can restore the
+original outputs even though the current lock describes another run. Both
+execution and predictions consider that row without an option.
+
+`--remote-run-cache` (or `remote.run_cache: true`) adds the default remote's
+row at the full run key. Execution downloads and verifies the objects it names,
+restores outputs and records the row locally; a committed restore writes the
+restored lock. Predictions only check the row and object availability. A
+directory listing absent from the cache is read into memory, not stored in the
+cache or written anywhere on disk. See
 [Sharing Run-Cache Rows](../guides/remote-storage.md#sharing-run-cache-rows).
+`pivot run` and `stage_decisions(single_stage=True)` never read remote rows.
 
-Every run prunes the run history to `core.run_history_retention` runs
-(100 by default). When the history holds more runs than that, the prune
-drops the oldest and the run-cache rows older than the oldest run it keeps.
-`pivot commit` files a row too, under a run ID of no recorded run, and the
-prune keeps it as long as it keeps the rows of runs of the same age. A
-collection (`pivot gc`) applies the same prune.
+When a symlink points to an object an earlier row's download brings, a prediction
+uses a directory listing's recorded size, or asks the remote for the size; the run
+makes no size request, since it downloads the object. For a GCS object stored with
+a content encoding, that request streams the decoded bytes to count them. Where such
+a link is a `*.pvt` file an ownership check reads, the prediction reads that object's
+bytes from the remote into memory, as the run reads the file its download leaves.
+Size and byte results are memoized for the command. A failed size or byte request is
+named once and keeps every row hit already found. One that finds the remote
+unreachable ends the command's reads of that remote, as an unreachable row read
+does; any other failure is that object's alone. `pivot status` names each failed
+remote read once, whichever of its walks meets it, and none of its later walks reads
+a remote that an earlier one found unreachable.
 
-### Decision Flow
+Every run prunes history to `core.run_history_retention` runs (100 by default),
+dropping rows older than the oldest retained run. A `pivot commit` row has a new
+run ID of no recorded run and follows the same age rule. A remote row filed with
+run ID `__remote__` survives history pruning. `pivot gc` applies the same prune.
 
-```
-┌─────────────────────────┐
-│ Tier 1: Generation check│──match──→ SKIP
-│ (O(1), no file I/O)     │
-└────────┬────────────────┘
-         │ miss
-┌────────▼────────────────┐
-│ Tier 2: Lock comparison │──match──→ SKIP
-│ (O(n), hash deps)       │
-└────────┬────────────────┘
-         │ changed
-┌────────▼────────────────┐
-│ Tier 3: Run cache       │──hit────→ SKIP (restore outputs)
-│ (O(1), StateDB lookup;  │
-│ then the remote's row   │
-│ with --remote-run-cache)│
-└────────┬────────────────┘
-         │ miss
-         ▼
-       EXECUTE
-```
+### Missing files and read objects
+
+`--allow-missing` lets predictions use recorded dependency hashes when workspace
+inputs are absent. It does not waive output or read-object availability checks.
+`pivot verify --allow-missing` checks missing objects against the remote in its
+own batch; a recoverable prediction alone is not proof that the objects exist.
+Verification accepts matching-lock outcomes `skip` and `restore`, not a
+`run_cache` outcome that would replace a mismatching lock.
+
+For objects recorded under a lock's `reads`, a local cache miss remains current
+when the local remote index records the object for the default remote's current
+URL. That check sends no remote request. An unindexed missing object requires
+`run`; when a default remote may supply it and all outputs are recoverable,
+surfaces that report recovery may suggest `pull_reads`. `--allow-missing`
+does not suppress this check.
+
 
 ## File Change Detection
 
@@ -585,8 +721,9 @@ or sshfs, NFS, overlayfs, tmpfs without `inode64`), and on systems without
 `/proc/self/mountinfo` such as macOS, a copy's outputs are read once instead. A copied output is a
 new file and is read once: `pivot status` saves the hashes it computed, so the next `pivot status`
 reads none of them. Every command that hashes a dependency or an output saves its hash the same
-way, also those that write no lock file: `pivot repro --no-commit`, `--dry-run` and `--explain`,
-`pivot verify`, `pivot diff` and `pivot plots diff`. The tracked-file pass of `pivot status`, and
+way, also those that write no lock file: `pivot repro --no-commit`, `pivot verify`, `pivot diff`
+and `pivot plots diff`. A run's predictions (`--dry-run` and `--explain`) save none: they take the
+run's own path with its writes switched off. The tracked-file pass of `pivot status`, and
 commands that materialize or track files (`pivot checkout`, `get`, `import`, `update`, `track` and
 restore), may create `state.lmdb` when they have hashes to save. The read-only comparison passes
 of explanations, diff and plots diff never create it. A save is skipped, never an error, when the
@@ -662,44 +799,20 @@ entry. Delete it (see [A Cache Several Projects Share](#a-cache-several-projects
 
 ### `pivot status --explain`
 
-Shows, for each stage, whether `pivot repro` would run it and why. It compares
-the stage's code, params and input hashes with its lock file (tier 2). It does
-not read generations (tier 1), and without `--remote-run-cache` (or
-`remote.run_cache: true`) it does not look up the run cache (tier 3), so a stage
-that `pivot repro` would restore from the run cache shows as `WILL RUN`. Here
-`params.yaml` sets `min_value: 150`, a value an earlier run used:
+Shows whether `pivot repro` would run, restore or skip each stage and why.
+It always considers local run-cache rows; `--remote-run-cache` (or
+`remote.run_cache: true`) adds remote rows. A row hit is a restore, not an
+execution: text says `RESTORE (local run cache)` or
+`RESTORE (remote run cache)`. A matching lock whose outputs need repair says
+`RESTORE`; a matching workspace says `SKIP`.
 
-```
-$ pivot status --explain
-Stage: accept/clean
-  Status: WILL RUN
-  Reason: Params changed
+`pivot repro --dry-run` prints `would skip`, `would restore`, `would run`,
+`would fail` or `would wait`. Its `--explain` takes precedence over `--dry-run`.
+`pivot run --dry-run <targets>` and `pivot run --explain <targets>` predict
+only the selected stages, using workspace bytes for inputs not produced by
+another selected target, and read no remote row. Predictions run no
+`before_run` hook. Nothing is restored or downloaded into the cache.
 
-  Param Changes:
-    min_value
-      Old: 0.0
-      New: 150.0
-
-Stage: accept/summarize
-  Status: WILL RUN
-  Reason: Upstream stale (accept/clean)
-
-Summary: 2 will run, 0 unchanged
-$ pivot repro
-  [1–2/2] ○ 2 cached
-```
-
-With `--remote-run-cache` (or `remote.run_cache: true`), `pivot status`, its
-`--explain`, and `pivot repro --explain` and `--dry-run` take tier 3 through the
-one function the run's tier 3 calls. A stage that no lock matches and that the
-local run cache's row, or the remote's, would restore is counted cached by
-`pivot status`, which names the remote's on a line
-`⇣ N stages in the remote run cache: …`; `--explain` shows it as `SKIP` with the
-reason `local run cache`, or as `SKIP (remote run cache)`; and `pivot repro
---dry-run` prints `would skip (local run cache)` or
-`would skip (remote run cache)`. Nothing is restored and nothing from the remote enters
-the cache: a directory listing the cache lacks is read from the remote into a
-temporary directory.
 
 ### `pivot checkout`
 

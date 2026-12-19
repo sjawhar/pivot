@@ -185,10 +185,12 @@ def _restore_targets(
     behavior: CheckoutBehavior,
     *,
     failed: Collection[str] = (),
+    cache_dir: pathlib.Path,
 ) -> dict[str, ownership.ForcedRestore]:
     """What restoring each file replaces, for ``ownership.forced_restore_refusal``: a stage
     output (path -> the stage, when the target named it) as that stage's output, with its claims;
-    any other path as a tracked path's own restore. In-place directory restores validate their
+    any other path as a tracked path's own restore. Each reads its ``.pvt`` files in the cache at
+    ``cache_dir`` (the object root) as it stands. In-place directory restores validate their
     listing before the metadata walk, so an escaping member keeps its path-traversal error.
 
     ``failed`` also includes selected undecided sidecars with no expected content. The control-path
@@ -210,6 +212,7 @@ def _restore_targets(
                 # The restore reports an unavailable listing; metadata paths still refuse.
                 continue
             cache.validate_restore_members(path, members)
+    published = cache.Published(cache_dir)
     targets = dict[str, ownership.ForcedRestore]()
     for path, expected in files.items():
         target = ownership.ForcedRestore(
@@ -220,6 +223,7 @@ def _restore_targets(
             ),
             restored=expected.output_hash,
             claims=claims.get(path) if path in stage_output_paths else None,
+            published=published,
         )
         if expected.read_members is not None:
             target["read_restored_members"] = expected.read_members
@@ -239,17 +243,6 @@ def refuse(targets: Iterable[ownership.ForcedRestore]) -> None:
     refusal = ownership.forced_restore_refusal(project.get_project_root(), targets)
     if refusal is not None:
         raise click.ClickException(display.text_of(refusal))
-
-
-def _refuse_swap(target: ownership.ForcedRestore, entry: pathlib.Path) -> None:
-    """Raise the refusal, naming the target, if the entry its swap removes, now at ``entry``,
-    holds a user's file (``ownership.swap_refusal``). It stays the ``OutputOwnershipError`` it is,
-    so a restore's cleanup of a backup a killed command left keeps that backup with a warning
-    (``cache._remove_backup_left``); ``_checkout_files_async`` reports a swap's refusal like the
-    others."""
-    refusal = ownership.swap_refusal(project.get_project_root(), target, entry)
-    if refusal is not None:
-        raise refusal
 
 
 def _restore_path_sync(
@@ -412,7 +405,7 @@ def _restore_path_locked(
         state_dir=state_dir,
         lock_token=lock_token,
         members=members,
-        before_swap=functools.partial(_refuse_swap, target),
+        before_swap=functools.partial(ownership.refuse_swap, project.get_project_root(), target),
         recorded=restored,
     )
     if not success:
@@ -469,7 +462,7 @@ async def _checkout_files_async(
         except click.ClickException as e:
             immediate_errors.append(RestoreOutcome("failed", path.name, error=e.message))
         except exceptions.OutputOwnershipError as e:
-            # A swap's refusal (_refuse_swap), reported with the other immediate failures
+            # A swap's refusal (ownership.refuse_swap), reported with the other immediate failures
             immediate_errors.append(RestoreOutcome("failed", path.name, error=display.text_of(e)))
 
     # Anything else a restore raises leaves as an exception group, which the command's error
@@ -548,14 +541,18 @@ def restore_group(
     hash_state_dirs: Mapping[str, pathlib.Path] | None,
     *,
     failed: Collection[str] = (),
+    cache_dir: pathlib.Path,
 ) -> RestoreGroup:
     """The targets of ``files`` whose listing lookup has not failed (``errors``), and what each
-    replaces. A failed target fails alone and reaches no ownership preflight or restore; the
-    control-path refusal still covers it (``_restore_targets``)."""
+    replaces, each reading its ``.pvt`` files in the cache at ``cache_dir`` (the object root). A
+    failed target fails alone and reaches no ownership preflight or restore; the control-path
+    refusal still covers it (``_restore_targets``)."""
     failed = set(failed) | {value for value in files if pathlib.Path(value) in errors}
     return RestoreGroup(
         {value: expected for value, expected in files.items() if value not in failed},
-        _restore_targets(files, stage_output_paths, claims, behavior, failed=failed),
+        _restore_targets(
+            files, stage_output_paths, claims, behavior, failed=failed, cache_dir=cache_dir
+        ),
         hash_state_dirs,
     )
 
@@ -579,10 +576,20 @@ async def restore_groups(
     callback: Callable[[int, int, str], None] | None,
     state_dir: pathlib.Path | None,
     batch: state.FileHashBatch | None,
+    in_order: bool = False,
 ) -> list[RestoreOutcome]:
-    """Restore every group's targets together, counting progress over all of them, and return
+    """Restore each group's targets together, counting progress over all of them, and return
     what each did: the failure of each target in ``errors`` first, then each group's outcomes in
-    group order."""
+    group order. Every expected per-target failure is an outcome, so a group that fails a target
+    still lets the other groups finish; an unexpected exception propagates.
+
+    ``in_order`` runs the groups one after another, else all at once. An untargeted checkout's
+    tracked group runs first where its restores are foreseen to set a write bit
+    (``executor.tracked_restore.RestorableTracked.writable``): a stage output's restore may then
+    write in that directory, as the run after a checkout finds it and as the checkout's expansion
+    of the mapped stages foresees it. Where they set none, no stage output's restore needs them,
+    so the stage outputs neither wait for the slowest tracked restore nor stay unstarted when a
+    tracked restore raises."""
     combined_total = sum(len(group.files) for group in groups)
     shared_completed = 0
 
@@ -592,23 +599,22 @@ async def restore_groups(
         if callback:
             callback(shared_completed, combined_total, filename)
 
-    # Both groups report every expected per-target failure in their outcomes, so neither can
-    # cancel the other before the summary. An unexpected exception still propagates.
-    results = await asyncio.gather(
-        *(
-            _checkout_files_async(
-                group.files,
-                cache_dir,
-                checkout_modes,
-                behavior,
-                shared_callback if callback else None,
-                state_dir=state_dir,
-                hash_state_dirs=group.hash_state_dirs,
-                targets=group.targets,
-                batch=batch,
-            )
-            for group in groups
+    async def restore(group: RestoreGroup) -> list[RestoreOutcome]:
+        return await _checkout_files_async(
+            group.files,
+            cache_dir,
+            checkout_modes,
+            behavior,
+            shared_callback if callback else None,
+            state_dir=state_dir,
+            hash_state_dirs=group.hash_state_dirs,
+            targets=group.targets,
+            batch=batch,
         )
-    )
+
+    if in_order:
+        results = [await restore(group) for group in groups]
+    else:
+        results = await asyncio.gather(*(restore(group) for group in groups))
     failed = [_listing_failure(path, error) for path, error in errors.items()]
     return failed + [outcome for outcomes in results for outcome in outcomes]

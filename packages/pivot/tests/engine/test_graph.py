@@ -3,8 +3,11 @@
 
 from __future__ import annotations
 
+import json
 import pickle
 import random
+import subprocess
+import sys
 from typing import TYPE_CHECKING
 
 import networkx as nx
@@ -534,7 +537,9 @@ def _helper_missing_tracked(root: Path, *paths: str) -> list[str]:
     The directory holding each path exists, since it holds the .pvt."""
     for path in paths:
         helpers.track_without_data(root / path)
-    return executor_core.find_missing_tracked_files(root).missing.paths
+    return executor_core.verify_tracked_files(
+        root, writes=False, tolerate_missing=True, outputs={}, links_refused={}
+    ).missing.paths
 
 
 def _helper_runnable(
@@ -889,7 +894,9 @@ def test_get_runnable_stages_reports_a_missing_tracked_file_a_fifo_stands_in_onc
     helpers.occupy(fifo, "fifo")
     (set_project_root / "data" / "alias").symlink_to("dir/x.csv")
     missing = helpers.call_without_waiting(
-        lambda: executor_core.find_missing_tracked_files(set_project_root).missing.paths,
+        lambda: executor_core.verify_tracked_files(
+            set_project_root, writes=False, tolerate_missing=True, outputs={}, links_refused={}
+        ).missing.paths,
         lambda: helpers.free_fifo(fifo),
     )
     stages = {
@@ -1059,7 +1066,8 @@ def test_get_execution_order_single_stage_mode(tmp_path: Path) -> None:
 
 
 def test_get_execution_order_single_stage_preserves_order(tmp_path: Path) -> None:
-    """get_execution_order with single_stage=True preserves input order."""
+    """get_execution_order with single_stage=True preserves the input order of independent
+    stages."""
     input_identity = ArtifactIdentity("source", "input.csv")
     out_a = ArtifactIdentity("stage_a", "a.csv")
     out_b = ArtifactIdentity("stage_b", "b.csv")
@@ -1076,6 +1084,31 @@ def test_get_execution_order_single_stage_preserves_order(tmp_path: Path) -> Non
     order = graph.get_execution_order(stage_dag, stages=["stage_b", "stage_a"], single_stage=True)
 
     assert order == ["stage_b", "stage_a"]
+
+
+def test_get_execution_order_single_stage_puts_a_target_after_the_targets_it_reads(
+    tmp_path: Path,
+) -> None:
+    """single_stage keeps the order given, except that a target comes after each other target
+    whose output it reads, as the scheduler starts it; a target that reads none keeps its
+    place."""
+    input_identity = ArtifactIdentity("source", "input.csv")
+    out_a = ArtifactIdentity("stage_a", "a.csv")
+    out_b = ArtifactIdentity("stage_b", "b.csv")
+    out_c = ArtifactIdentity("stage_c", "c.csv")
+
+    stages = {
+        "stage_a": _create_stage("stage_a", [input_identity], [out_a]),
+        "stage_b": _create_stage("stage_b", [out_a], [out_b]),
+        "stage_c": _create_stage("stage_c", [input_identity], [out_c]),
+    }
+    stage_dag = graph.get_stage_dag(graph.build_graph(stages))
+
+    order = graph.get_execution_order(
+        stage_dag, stages=["stage_b", "stage_c", "stage_a"], single_stage=True
+    )
+
+    assert order == ["stage_c", "stage_a", "stage_b"]
 
 
 # --- Additional edge case tests ---
@@ -1244,6 +1277,66 @@ def test_get_execution_order_with_stages_returns_subgraph_order(tmp_path: Path) 
     # C must come after A and B
     assert order.index("stage_c") > order.index("stage_a")
     assert order.index("stage_c") > order.index("stage_b")
+
+
+# Run under a set PYTHONHASHSEED: the execution order of each stage DAG pickled at argv[1] for
+# the targets pickled with them, as JSON
+_ORDERS = """\
+import json
+import pathlib
+import pickle
+import sys
+
+from pivot.engine import graph
+
+dags, targets = pickle.loads(pathlib.Path(sys.argv[1]).read_bytes())
+print(json.dumps([graph.get_execution_order(dag, targets) for dag in dags]))
+"""
+
+
+def test_get_execution_order_of_targets_is_one_order_in_every_process(tmp_path: Path) -> None:
+    """The targets tb and ta, whose stages hold under half of the stage DAG, take the order a
+    search gives that starts from each of their stages in the graph's own order: a, b, ta, tb.
+    Every process gives it, whatever its string hashing, on the whole DAG and on the DAG rebuilt
+    without z, as a leave-out run rebuilds it. z, registered first, reads b's output alone, so
+    the order of every stage of the whole DAG takes b before a."""
+    source = ArtifactIdentity("source", "input.csv")
+    unrelated = [f"u{index}" for index in range(6)]
+    outs = {name: ArtifactIdentity(name, f"{name}.csv") for name in ("z", "a", "b", "ta", "tb")}
+    stages = {
+        "z": _create_stage("z", [outs["b"]], [outs["z"]]),
+        "a": _create_stage("a", [source], [outs["a"]]),
+        "b": _create_stage("b", [source], [outs["b"]]),
+        **{
+            name: _create_stage(name, [source], [ArtifactIdentity(name, f"{name}.csv")])
+            for name in unrelated
+        },
+        "ta": _create_stage("ta", [outs["a"]], [outs["ta"]]),
+        "tb": _create_stage("tb", [outs["b"]], [outs["tb"]]),
+    }
+    whole = graph.get_stage_dag(graph.build_graph(stages))
+    rebuilt = graph.get_stage_dag(
+        graph.build_graph({name: info for name, info in stages.items() if name != "z"})
+    )
+    dags = tmp_path / "dags.pickle"
+    dags.write_bytes(pickle.dumps(([whole, rebuilt], ["tb", "ta"])))
+    # Hash seeds under which a set of a, b, ta and tb yields them in three different orders
+    seeds = ("0", "7", "8")
+
+    orders = {
+        seed: json.loads(
+            subprocess.run(
+                [sys.executable, "-c", _ORDERS, str(dags)],
+                env={**helpers.clean_env(), "PYTHONHASHSEED": seed},
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+        )
+        for seed in seeds
+    }
+
+    assert orders == dict.fromkeys(seeds, [["a", "b", "ta", "tb"]] * 2), orders
 
 
 # --- extract_graph_view tests ---
