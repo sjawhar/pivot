@@ -108,7 +108,9 @@ overrides values by qualified stage name (`scores/scale:` for every variant, `sc
 
 Every setting a stage uses is a `StageParams` field. Pivot fingerprints a module-level scalar, tuple or frozenset of
 scalars, or compiled regex a stage reads, so editing one reruns it, and refuses any other module-level value (a list,
-dict, set, enum member, instance or bound method), naming it. `@pivot.fingerprint_by_name` hides a helper's changes
+dict, set, enum member, instance or bound method), naming it. Objects that share a name (one defined twice in a module,
+or classes one factory makes) and hold different values are refused: give each its own name or definition, or move the
+value into `StageParams`; making the values equal is no fix. `@pivot.fingerprint_by_name` hides a helper's changes
 from Pivot: read its section at https://sjawhar.github.io/pivot/concepts/fingerprinting/ before you use it.
 
 ## Variants and several pipelines
