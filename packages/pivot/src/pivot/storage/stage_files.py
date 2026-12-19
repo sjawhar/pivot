@@ -6,13 +6,14 @@ import pathlib
 from typing import TYPE_CHECKING, Literal, NamedTuple, overload
 
 from pivot import exceptions, metrics, read_warnings, types
-from pivot.storage import cache, listing, ownership, track
+from pivot.storage import cache, listing, ownership, path_forms, track
 from pivot.types import FileHashEntry, HashInfo, LockData, is_dir_hash
 
 if TYPE_CHECKING:
     import threading
     from collections.abc import Callable, Mapping
 
+    from pivot import explain
     from pivot.storage import lock, state
     from pivot.storage import store as store_mod
 
@@ -181,17 +182,39 @@ class _ListingOnce:
 _LISTING_CHECK = "listing"
 
 
-def _checked_hash(
+def after_removals(
+    directory: pathlib.Path, members: listing.DirListing, removed: explain.RemovedPaths
+) -> listing.HashedDirectory | None:
+    """The directory at ``directory``, which holds the tree ``members`` lists, hashed once the
+    run's removals of instances no plan holds delete each entry of ``removed`` it holds: the
+    entry and every member below it leave it, and a directory that held nothing else stays,
+    empty (``cache.filter_listing``). None for a directory that holds none. The hash of a
+    directory follows no symlink below it, so an entry counts by where it stands
+    (``RemovedPaths.entries``)."""
+    root = path_forms.resolved(directory).parts
+    if not removed.entries.has_subtrie(root):
+        return None
+    gone = {"/".join(parts[len(root) :]) for parts in removed.entries.keys(prefix=root)}
+    return cache.filter_listing(members, lambda relpath, _is_dir: relpath in gone)
+
+
+def _checked_hash(  # noqa: PLR0913 - the output beside where its check reads it
     output_path: pathlib.Path,
     store: store_mod.WorkspaceStore,
     state_db: state.StateDB | None,
     file_hash_entries: list[FileHashEntry] | None,
     published: cache.Published,
     listed: Callable[[], listing.DirListing | None] | None,
+    removed: explain.RemovedPaths | None,
 ) -> tuple[HashInfo | None, listing.DirListing | None]:
     """The output at ``output_path`` as an output check hashes it (``hash_output``, with
     ``published`` and the listing ``listed`` reads), its directory's listing; None for both
-    where it cannot be read. ``file_hash_entries`` receives the entry of each file read."""
+    where it cannot be read. With a prediction's ``removed``, the paths the run's removals of
+    instances no plan holds delete first, as they leave it: an output that is or lies inside
+    one is missing, and a directory that holds one is hashed without it (``after_removals``).
+    ``file_hash_entries`` receives the entry of each file read."""
+    if removed is not None and removed.deletes(output_path):
+        return None, None
     read = list[tuple[pathlib.Path, os.stat_result, str]]()
     try:
         hashed = hash_output(
@@ -209,7 +232,10 @@ def _checked_hash(
         hashed = None, None
     if file_hash_entries is not None:
         file_hash_entries.extend(cache.deferred_file_hash_entries(read))
-    return hashed
+    if removed is None or hashed[1] is None:
+        return hashed
+    after = after_removals(output_path, hashed[1], removed)
+    return hashed if after is None else (after["record"], after["listing"])
 
 
 @overload
@@ -229,6 +255,7 @@ def restore_outputs_to_hashes(
     recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
     published: cache.Published,
     foreseen: cache.ForeseenRestores | None = None,
+    removed: explain.RemovedPaths | None = None,
     stop: threading.Event | None = None,
 ) -> bool: ...
 
@@ -250,6 +277,7 @@ def restore_outputs_to_hashes(
     recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
     published: cache.Published,
     foreseen: cache.ForeseenRestores | None = None,
+    removed: explain.RemovedPaths | None = None,
     stop: threading.Event | None = None,
 ) -> OutputRestoreResult: ...
 
@@ -270,6 +298,7 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
     recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
     published: cache.Published,
     foreseen: cache.ForeseenRestores | None = None,
+    removed: explain.RemovedPaths | None = None,
     stop: threading.Event | None = None,
 ) -> bool | OutputRestoreResult:
     """Verify outputs match their recorded records and restore cacheable mismatches. A single
@@ -293,7 +322,10 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
     each output it would restore meets before it writes, as reads tell
     (``store.WorkspaceStore.restore_problem``), and stops where the restore stops, at the first
     output it cannot get or that holds empty directories its listing does not record: a
-    prediction of the restore ends as it ends.
+    prediction of the restore ends as it ends. A prediction's ``removed`` holds the paths the
+    run's removals of instances no plan holds delete before the stage settles (the run's is
+    None, as it reads the disk they left): the check hashes an output as they leave it
+    (``_checked_hash``) and the restore's ownership checks read them as gone.
     ``published`` is what the run's downloads put into the cache before it reads
     (``cache.Published``; the run's is empty): the check hashes an output as they leave it, with
     the listing it compares with read first for the size of an object a link names, asks the
@@ -303,6 +335,7 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
     ``exceptions.RunStopped``. A listing that cannot be restored from is named once while the
     file the read took first is unchanged on disk (``_ListingOnce``).
     """
+    removals = removed if removed is not None and removed.entries else None
     unavailable = list[types.ArtifactRef]()
     empty_dirs_unrecorded = list[types.ArtifactRef]()
     to_restore = list[types.ArtifactRef]()
@@ -323,6 +356,7 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
                 file_hash_entries,
                 published,
                 None if listed is None else listed.read,
+                removals,
             )
             if actual_hash == expected_hash:
                 continue
@@ -349,6 +383,7 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
                             claims=claims,
                             foreseen=foreseen,
                             published=published,
+                            removed=removals,
                         )
                     continue
                 restored = list[tuple[pathlib.Path, os.stat_result, str]]()

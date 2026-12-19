@@ -324,10 +324,10 @@ def test_a_state_database_on_a_read_only_filesystem_is_not_used(
     modes = _helper_read_only(state_dir, lock_writable=True)
     real_access = os.access
 
-    def _access(path: str | os.PathLike[str], mode: int) -> bool:
+    def _access(path: str | os.PathLike[str], mode: int, *, effective_ids: bool = False) -> bool:
         if os.fspath(path).endswith("lock.mdb"):
             return False
-        return real_access(path, mode)
+        return real_access(path, mode, effective_ids=effective_ids)
 
     monkeypatch.setattr(os, "access", _access)
     try:

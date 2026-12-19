@@ -31,7 +31,7 @@ import watchfiles
 import yaml
 
 from conftest import isolated_pivot_dir, send_rpc
-from pivot import cli, compose, executor, loaders, types
+from pivot import api, cli, compose, discovery, exceptions, executor, loaders, types
 from pivot.cli import _run_common
 from pivot.engine import agent_rpc, engine, sinks
 from pivot.engine import types as engine_types
@@ -621,6 +621,74 @@ def test_repro_of_a_pipeline_file_refuses_a_root_below_the_project(
         assert result.exit_code == 1, result.output
         assert "Pipeline 'sub' sets root=" in result.output, result.output
         assert not list(cwd.rglob("*.lock")), "no stage may run, so no lock is written"
+
+
+# A pipeline included from its own root, sub, holding only a mapped stage, whose instances would
+# keep their state in sub/.pivot
+_INCLUDED_MAPPED_ROOT_PIPELINE = """\
+import pathlib
+from typing import Annotated
+
+from pivot import Pipeline, directory, loaders, stage
+
+
+@stage
+def plan(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
+
+
+@stage
+def cut(entry: dict[str, int]) -> dict[str, int]:
+    return {"cut": entry["value"] * 2}
+
+
+with Pipeline("top") as pipeline:
+    planned = plan(pipeline.input("plan.yaml", t=dict[str, int]))
+
+with Pipeline("sub", root=pathlib.Path(__file__).parent / "sub") as sub:
+    cut(sub.map(planned))
+
+pipeline.include(sub)
+"""
+
+
+def _helper_decisions_of_the_discovered_pipeline() -> None:
+    """``api.stage_decisions`` of the pipeline discovery finds in the current project."""
+    pipeline = discovery.discover_pipeline()
+    assert pipeline is not None, "the project defines a pipeline"
+    api.stage_decisions(pipeline)
+
+
+def test_repro_status_and_stage_decisions_refuse_a_mapped_stage_included_from_its_own_root(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """A pipeline included from its own root, sub, holding only a mapped stage, would keep each
+    instance's lock and StateDB in sub/.pivot, outside the project's state directory. Discovery
+    refuses it as it refuses such a plain stage (``discovery._require_project_state``), so
+    ``pivot repro``, ``pivot status`` and ``stage_decisions`` of the discovered pipeline all give
+    that one error, before any stage, writing no lock and no sub/.pivot."""
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        (cwd / "pipeline.py").write_text(_INCLUDED_MAPPED_ROOT_PIPELINE)
+        plan_input = cwd / "data" / "raw" / "plan.yaml"
+        plan_input.parent.mkdir(parents=True)
+        plan_input.write_text("a: 1\n")
+        (cwd / "sub").mkdir()
+
+        with pytest.raises(exceptions.PipelineConfigError) as decided:
+            _helper_decisions_of_the_discovered_pipeline()
+        ran = runner.invoke(cli.cli, ["repro"])
+        shown = runner.invoke(cli.cli, ["status"])
+
+        refusal = str(decided.value)
+        assert "'sub/cut'" in refusal, refusal
+        assert f"root={cwd / 'sub'}," in refusal, refusal
+        assert (ran.exit_code, shown.exit_code) == (1, 1), ran.output + shown.output
+        assert refusal in ran.output, ran.output
+        assert refusal in shown.output, shown.output
+        assert not list(lock.get_stages_dir(cwd / ".pivot").rglob("*.lock")), "no stage ran"
+        assert not (cwd / "sub" / ".pivot").exists()
 
 
 _SYMLINKED_STATE_PIPELINE = """

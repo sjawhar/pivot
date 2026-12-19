@@ -12,11 +12,12 @@ import pytest
 
 from conftest import isolated_pivot_dir
 from pivot import cli, discovery, orphans, status, types
-from pivot.storage import artifact_lock, cache, lock
+from pivot.engine import engine as engine_mod
+from pivot.storage import artifact_lock, cache, lock, state
 from tests.cli import map_removal_project
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Callable, Collection
 
     import click.testing
 
@@ -360,6 +361,60 @@ def test_a_producer_lock_the_removal_cannot_take_removes_nothing_in_the_run_or_a
     assert "p/plan" in warned["run"][0], warned
 
 
+def _database_data_file_read_only(root: pathlib.Path) -> None:
+    """The state database's data file read-only to this user."""
+    (root / ".pivot" / "state.lmdb" / "data.mdb").chmod(0o444)
+
+
+def _database_write_lock_read_only(root: pathlib.Path) -> None:
+    """The state database's write lock file, which each write transaction opens, read-only."""
+    (root / ".pivot" / "state.lmdb" / "pivot-write.lock").chmod(0o444)
+
+
+def _lock_directory_read_only(root: pathlib.Path) -> None:
+    """`.pivot/stages/p`, which holds p/pack@x's listing and lock, without its write bits."""
+    (root / ".pivot" / "stages" / "p").chmod(0o555)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes a file or directory whatever its mode")
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        pytest.param(_database_data_file_read_only, id="database-data-file-read-only"),
+        pytest.param(_database_write_lock_read_only, id="database-write-lock-read-only"),
+        pytest.param(_lock_directory_read_only, id="lock-directory-read-only"),
+    ],
+)
+def test_each_write_after_an_orphans_outputs_is_foreseen_with_the_runs_error(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    spoil: Callable[[pathlib.Path], None],
+) -> None:
+    """p/pack@x keeps a `nocommit:` record beside its listing and lock. Once its outputs are
+    gone, the run's removal clears that record, then unlinks its listing and lock; where the
+    database or the directory of the lock refuses that write, the run fails there and keeps the
+    instance. The foreseen removal meets the same error."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        pipeline = _committed(runner, root)
+        state_dir = root / ".pivot"
+        map_removal_project.rewrite_no_commit_record(
+            state_dir, "p/pack@x", {"instance_of": "p/pack"}
+        )
+        spoil(root)
+        removal = _removal(root, pipeline, [])
+        assert removal is not None
+        assert removal.record_dirs == [state_dir]
+
+        foreseen = orphans.records_and_files_problem(removal, set[pathlib.Path]())
+        with pytest.raises((state.StateDBError, OSError)) as raised:
+            engine_mod._apply_removal(
+                status._make_workspace_store(pipeline), "p/pack@x", state_dir, removal
+            )
+
+    assert foreseen is not None
+    assert (type(foreseen), str(foreseen)) == (type(raised.value), str(raised.value))
+
+
 def _outcome(walked: status.WalkResult, stage: str) -> str:
     """``stage``'s outcome as ``walked`` decided it."""
     explanation = walked.explanations[stage]
@@ -564,6 +619,7 @@ def test_a_removal_that_fails_partway_counts_only_what_it_deleted(tmp_path: path
         _checks_nothing,
         cache.ForeseenRestores({}, set[pathlib.Path](), tmp_path / ".pivot"),
         removed,
+        state_dir=tmp_path / ".pivot",
     )
 
     assert problem is not None

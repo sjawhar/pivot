@@ -5733,6 +5733,84 @@ def test_restore_problem_foresees_a_hard_link_across_devices(
     assert not path.exists()
 
 
+def _helper_restores_beside_a_refused_rename(
+    monkeypatch: pytest.MonkeyPatch,
+    path: pathlib.Path,
+    record: FileHash,
+    cache_dir: pathlib.Path,
+    modes: list[cache.CheckoutMode],
+    state_dir: pathlib.Path,
+) -> tuple[OSError | exceptions.CacheError | bool | None, bool, set[pathlib.Path]]:
+    """With ``path``'s directory made sticky, the prediction of a restore of ``record`` at
+    ``path`` with ``modes``, reading another user as the owner of that directory and of ``path``
+    (``os.stat``, ``os.lstat``), where a rename of ``path`` meets EPERM; then the restore itself,
+    and the bits the prediction foresees. Without root no test makes another user own an entry,
+    so only what the prediction reads is another user's."""
+    path.parent.chmod(0o1777)
+    foreseen = cache.ForeseenRestores({}, set(), state_dir)
+    with monkeypatch.context() as other_user:
+        helpers.stat_names_another_owner(other_user, path.parent, path)
+        predicted = cache.restore_problem(path, record, cache_dir, foreseen, checkout_modes=modes)
+    restored = cache.restore_from_cache(
+        path, record, cache_dir, checkout_modes=modes, state_dir=state_dir
+    )
+    return predicted, restored, foreseen.writable
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root renames any entry of a sticky directory")
+def test_restore_problem_foresees_no_rename_of_a_hard_link_the_restore_leaves_in_place(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The output is already a hard link of its object, in a sticky directory where a rename of
+    it would be refused: a HARDLINK-first restore leaves it as it is, staging and renaming
+    nothing (``cache._already_checked_out``), and the prediction reads the same test, so it
+    foresees no refusal of a rename the restore never makes."""
+    path, record, cache_dir = _helper_stored_file(tmp_path)
+    path.parent.mkdir(parents=True)
+    target = cache.get_cache_path(cache_dir, record["hash"])
+    os.link(target, path)
+    modes = [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY]
+
+    found = _helper_restores_beside_a_refused_rename(
+        monkeypatch, path, record, cache_dir, modes, tmp_path / ".pivot"
+    )
+
+    assert found == (None, True, set())
+    assert os.path.samefile(path, target)
+    assert [entry.name for entry in path.parent.iterdir()] == [path.name]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root renames any entry of a sticky directory")
+def test_restore_problem_foresees_a_symlink_left_in_place_after_a_hard_link_across_devices(
+    tmp_path: pathlib.Path, other_device_dir: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cache is on another device than the output, which is already a symlink to its object,
+    in a sticky directory where a rename of it would be refused. A HARDLINK-then-SYMLINK
+    restore's hard link fails with EXDEV; its SYMLINK checkout then finds the symlink already in
+    place and leaves it as it is (``cache._already_checked_out``, read at each mode the restore
+    tries, not only its first). The prediction reads the same test at the same mode, so it
+    foresees no refusal of a rename the restore never makes."""
+    source = tmp_path / "source.txt"
+    source.write_text("content")
+    cache_dir = other_device_dir / "files"
+    stored = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
+    record: FileHash = {"hash": stored["hash"], "isexec": False}
+    target = cache.get_cache_path(cache_dir, record["hash"])
+    path = tmp_path / "data" / "out.txt"
+    path.parent.mkdir()
+    path.symlink_to(target)
+    linked = os.lstat(path)
+    modes = [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.SYMLINK]
+
+    found = _helper_restores_beside_a_refused_rename(
+        monkeypatch, path, record, cache_dir, modes, tmp_path / ".pivot"
+    )
+
+    assert found == (None, True, set())
+    assert (os.readlink(path), os.lstat(path).st_ino) == (str(target), linked.st_ino)
+    assert [entry.name for entry in path.parent.iterdir()] == [path.name]
+
+
 def _helper_stored_directory(
     tmp_path: pathlib.Path, mode: cache.CheckoutMode
 ) -> tuple[pathlib.Path, DirHash, listing.DirListing, pathlib.Path]:

@@ -274,6 +274,28 @@ def status(  # noqa: PLR0913 - one value per option
     show_tracked = show_all or tracked_only
     show_remote = remote_only or remote
 
+    # The remote status corrects the remote index to the remote's listing (``compare_status``),
+    # and a stage's decision counts an object the index records as on the remote: correcting it
+    # first decides each stage on the index as the command leaves it, as the next run reads it
+    resolved_cache_dir = config.locate_cache_dir()
+    remote_status: RemoteSyncInfo | None = None
+    if show_remote:
+        try:
+            remote_status = status_mod.get_remote_status(
+                None,
+                resolved_cache_dir,
+                functools.partial(cli_remote.untargeted_pull_count, resolved_cache_dir),
+            )
+        except exceptions.RemoteNotConfiguredError:
+            if remote_only:
+                raise click.ClickException(
+                    "No remotes configured. Use `pivot config set remotes.<name> <url>`."
+                ) from None
+            if not quiet:
+                click.echo("No remotes configured", err=output_json)
+        except exceptions.RemoteError as e:
+            raise click.ClickException(f"Remote error: {e}") from e
+
     # The run makes its state directory before a stage reads a lock, so a notice the walk gives
     # about locks in the other state directory reads the disk as the run's does
     state_dir = config.get_state_dir() if pipeline is not None and not quiet else None
@@ -296,7 +318,6 @@ def status(  # noqa: PLR0913 - one value per option
             )
     expansion_result = walked.mapped
 
-    resolved_cache_dir = config.locate_cache_dir()
     if state_dir is not None:
         # Warn, refusing nothing, about a tracked file saved in an output before track refused it
         for warning in ownership.saved_input_warnings(
@@ -322,30 +343,31 @@ def status(  # noqa: PLR0913 - one value per option
     unexpanded_rows = list[console.ExplainRow]()
     orphaned = list[PipelineStatusInfo]()
     tracked_status = list[TrackedFileInfo]()
-    remote_status: RemoteSyncInfo | None = None
 
     orphaned_locks = list[str]()
 
     if show_stages and pipeline is not None:
         # The orphan and lock-file reports take every mapped stage's expansion, whatever the
         # targets: a file of a mapped stage the targets' walk leaves out is no orphan otherwise.
-        # That walk keeps what the targets' walk settled and reads no remote row, and it warns
-        # about nothing (``_warnings_held_back``): the targets' walk named each warning of the
-        # stages shown once, and a stage outside the targets is not shown. A remote size or byte
-        # read it takes on from the targets' walk can still fail, and that remote is named once.
+        # That walk keeps every decision of the targets' walk and reads the command's remote rows
+        # for the stages that walk never reached, through that walk's reads of the remote, so a
+        # remote it found unreachable is read no more; it warns about nothing
+        # (``_warnings_held_back``): the targets' walk named each warning of the stages shown
+        # once, and a stage outside the targets is not shown. A remote row, size or byte read it
+        # meets first can still fail, and that remote is named once.
         reported = expansion_result
+        reads = walked.remote_reads
         if resolved is not None:
-            reads = walked.remote_reads
             given = 0 if reads is None else len(reads.failures)
             with _warnings_held_back():
                 _, everything = status_mod.walk_decisions(
                     pipeline,
                     None,
                     None,
-                    None,
+                    run_cache_remote,
                     single_stage=False,
                     force=False,
-                    known=walked.settled(),
+                    known=walked,
                 )
             status_mod.give_held_back_failures(reads, given)
             reported = everything.mapped
@@ -354,15 +376,18 @@ def status(  # noqa: PLR0913 - one value per option
         unexpanded_rows = explain_rows(expansion_result, pipeline)
         # An instance no plan holds that a run of the same targets removes, by that run's own
         # plan and its walk, which decides each removal as the run does, reading the command's
-        # remote as the run reads it, and none where that run refuses before any stage
-        # (``cli_helpers.run_removed_instances``, asked only where an orphan is there to decide
-        # on). The lock-file report counts every other old instance, one whose removal the run
-        # refuses included, so neither report hides one.
+        # remote as the run reads it, through the command's own reads of it, and none where that
+        # run refuses before any stage (``cli_helpers.run_removed_instances``, asked only where
+        # an orphan is there to decide on). The lock-file report counts every other old
+        # instance, one whose removal the run refuses included, so neither report hides one.
         orphans = status_mod.orphaned_instances(pipeline, reported)
         if orphans:
-            # A run's plan and walk, for its promise alone: it warns about nothing either
+            # A run's plan and walk, for its promise alone: it warns about nothing either, but a
+            # remote size, byte or row read it meets first can fail, and that remote is named once
+            given = 0 if reads is None else len(reads.failures)
             with _warnings_held_back():
-                orphans = cli_helpers.run_removed_instances(given_targets, run_cache_remote)
+                orphans = cli_helpers.run_removed_instances(given_targets, run_cache_remote, reads)
+            status_mod.give_held_back_failures(reads, given)
         orphaned = status_mod.orphaned_status(pipeline, orphans)
         orphaned_locks = status_mod.find_orphaned_lock_files(
             all_stages, pipeline, orphans, reported
@@ -402,23 +427,6 @@ def status(  # noqa: PLR0913 - one value per option
         finally:
             if pbar is not None:
                 pbar.close()
-
-    if show_remote:
-        try:
-            remote_status = status_mod.get_remote_status(
-                None,
-                resolved_cache_dir,
-                functools.partial(cli_remote.untargeted_pull_count, resolved_cache_dir),
-            )
-        except exceptions.RemoteNotConfiguredError:
-            if remote_only:
-                raise click.ClickException(
-                    "No remotes configured. Use `pivot config set remotes.<name> <url>`."
-                ) from None
-            if not quiet:
-                click.echo("No remotes configured", err=output_json)
-        except exceptions.RemoteError as e:
-            raise click.ClickException(f"Remote error: {e}") from e
 
     import_statuses = list[ImportStatusInfo]()
     if check_imports:

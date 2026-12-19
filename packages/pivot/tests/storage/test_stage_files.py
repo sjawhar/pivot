@@ -4,14 +4,19 @@ import errno
 import logging
 import os
 import pathlib
+import shutil
+from typing import TYPE_CHECKING
 
 import pytest
 
-from pivot import config, decision_inputs, exceptions, run_history, types
+from pivot import config, decision_inputs, exceptions, explain, run_history, types
 from pivot.storage import cache, listing, lock, stage_files
 from pivot.storage import store as store_mod
 from pivot.types import FileHash, LockData
 from tests import helpers
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def _helper_rewrite(path: pathlib.Path, data: bytes) -> None:
@@ -532,3 +537,100 @@ def test_a_foreseen_restore_meets_the_link_refusal_the_run_meets(
 
     assert str(foreseen.value) == str(restored.value)
     assert str(foreseen.value).startswith("Refusing to link"), foreseen.value
+
+
+def _helper_file_output(store: store_mod.WorkspaceStore) -> tuple[types.ArtifactRef, pathlib.Path]:
+    """A file output of ``helpers.WORKER_STAGE``, written."""
+    ref = helpers.artifact_ref(helpers.WORKER_STAGE)
+    path = store.prepare_output(ref)
+    path.write_text("a")
+    return ref, path
+
+
+def _helper_directory_output(
+    store: store_mod.WorkspaceStore,
+) -> tuple[types.ArtifactRef, pathlib.Path]:
+    """A directory output of ``helpers.WORKER_STAGE`` holding a.txt and cut@x.yaml, written."""
+    ref = helpers.artifact_ref(helpers.WORKER_STAGE, tag=types.ArtifactTag.DIRECTORY)
+    path = store.prepare_output(ref)
+    (path / "a.txt").write_text("a")
+    (path / "cut@x.yaml").write_text("cut: 2\n")
+    return ref, path
+
+
+def _helper_itself(output: pathlib.Path) -> pathlib.Path:
+    return output
+
+
+def _helper_its_directory(output: pathlib.Path) -> pathlib.Path:
+    return output.parent
+
+
+def _helper_a_member(output: pathlib.Path) -> pathlib.Path:
+    return output / "cut@x.yaml"
+
+
+def _helper_delete(path: pathlib.Path) -> None:
+    """Delete ``path`` as the run's removal does: a directory with all it holds."""
+    if path.is_dir():
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
+def _helper_removals_check(
+    store: store_mod.WorkspaceStore,
+    ref: types.ArtifactRef,
+    hashes: dict[types.ArtifactIdentity, types.HashInfo],
+    removed: explain.RemovedPaths | None,
+) -> stage_files.OutputRestoreResult:
+    """The check a decision makes of ``ref`` against ``hashes``, its lock's, with a prediction's
+    ``removed`` (the run's is None)."""
+    return stage_files.restore_outputs_to_hashes(
+        store,
+        [ref],
+        hashes,
+        None,
+        restore=False,
+        report_changes=True,
+        published=cache.Published(store.cache_dir),
+        removed=removed,
+    )
+
+
+@pytest.mark.parametrize(
+    ("written", "removal"),
+    [
+        pytest.param(_helper_file_output, _helper_itself, id="a-file-output"),
+        pytest.param(_helper_file_output, _helper_its_directory, id="the-directory-holding-it"),
+        pytest.param(_helper_directory_output, _helper_itself, id="a-directory-output"),
+        pytest.param(_helper_directory_output, _helper_a_member, id="a-file-inside-it"),
+    ],
+)
+def test_a_check_reads_an_output_as_the_removals_before_it_leave_it(
+    tmp_path: pathlib.Path,
+    written: Callable[[store_mod.WorkspaceStore], tuple[types.ArtifactRef, pathlib.Path]],
+    removal: Callable[[pathlib.Path], pathlib.Path],
+) -> None:
+    """The run's removals of instances no plan holds delete a path before a stage settles: a
+    file output, the directory holding it, a directory output, or a file inside one. Given that
+    path (``explain.RemovedPaths``), a prediction's check of the output finds it to restore from
+    the cache, as the run's check finds it once the path is deleted, where a check that reads the
+    workspace before the removal finds it matching its record."""
+    (tmp_path / ".pivot" / "cache" / "files").mkdir(parents=True)
+    store = helpers.workspace_store(tmp_path, {})
+    assert store.cache_dir is not None
+    ref, output = written(store)
+    hashes = {ref.identity: cache.save_to_cache(output, store.cache_dir)}
+    gone = removal(output)
+    removed = explain.RemovedPaths.empty()
+    removed.add([gone])
+
+    before = _helper_removals_check(store, ref, hashes, None)
+    foreseen = _helper_removals_check(store, ref, hashes, removed)
+    _helper_delete(gone)
+    ran = _helper_removals_check(store, ref, hashes, None)
+
+    assert before.to_restore == []
+    assert foreseen == ran
+    assert ran.to_restore == [ref]

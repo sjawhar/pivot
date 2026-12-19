@@ -91,7 +91,7 @@ from pivot.types import (
 
 if TYPE_CHECKING:
     import multiprocessing as mp
-    from collections.abc import AsyncGenerator, Callable, Collection, Iterable, Iterator, Mapping
+    from collections.abc import AsyncGenerator, Callable, Collection, Iterable, Mapping
 
     import networkx as nx
     from anyio.abc import ObjectSendStream, TaskGroup, TaskStatus
@@ -142,8 +142,21 @@ class PredictedRun(NamedTuple):
     request: RunRequested
     """Its run options."""
     leave_out: bool
-    """It leaves out each stage a missing input breaks, across every pipeline that keeps going
-    (``engine.graph.skips_missing_dependencies``)."""
+    """It is in leave-out mode, as the run's start decides it (``engine.graph.is_leave_out_mode``):
+    a one-shot run across every pipeline that keeps going, which leaves out each stage a missing
+    input breaks; a session's rerun never is, its stages chosen before it runs
+    (``Engine.rerun_stages``)."""
+
+
+class RerunStages(NamedTuple):
+    """The stages a session's reload reruns (``Engine.rerun_stages``)."""
+
+    stages: list[str]
+    """The stages, templates and instances it runs, by name, as its request names them; none
+    where a targeted session has no target left."""
+    gone: list[str]
+    """Where a targeted session has no target left, each of its targets with why it is gone,
+    which the reload logs; else none."""
 
 
 class _PendingStage(NamedTuple):
@@ -2063,42 +2076,80 @@ class Engine:
         async with self._emit_lock:
             await self._send_run_end(run_id)
 
-    def session_targets(self) -> list[str] | None:
-        """The stages the session's runs take, None for every stage: a targeted session's
-        targets and the stages of each ``pipeline.py`` it names, as its reload's rerun takes
-        them, that the loaded pipeline still holds (``_current_targets``)."""
+    def rerun_stages(self) -> RerunStages:
+        """The stages the session's reload reruns (``_reload_and_rerun``), of the pipeline as a
+        reload leaves it, every stage and template and no instance: every one, or a targeted
+        session's targets, an instance target as given, and the stages of each ``pipeline.py``
+        it names, that the pipeline still holds (``_current_targets``). Across all pipelines
+        with keep-going, the stages a missing dependency breaks are left out, as the disk holds
+        their inputs now (``engine.graph.get_runnable_stages``), unless that leaves none, when
+        every stage stays, and so is each target whose stage is left out; any other run checks
+        dependencies when it starts. The RPC ``explain`` of a session predicts the run of these
+        (``predicted_run``)."""
+        pipeline = self._require_pipeline()
+        templates = pipeline.list_templates()
+        instances = {name for template in templates for name in pipeline.instances_of(template)}
+        all_stages = {
+            name: info for name, info in self._get_graph_stages().items() if name not in instances
+        }
+        stages = list(all_stages)
+        left_out = dict[str, exceptions.DependencyNotFoundError]()
+        if engine_graph.skips_missing_dependencies(
+            all_pipelines=self._all_pipelines, on_error=self._session_on_error
+        ):
+            store = store_mod.WorkspaceStore(
+                project_root=project.get_project_root(),
+                pipeline_name=pipeline.name,
+                input_bindings=pipeline.input_bindings,
+            )
+            runnable = engine_graph.get_runnable_stages(
+                all_stages, store, all_pipelines=True, on_error=self._session_on_error
+            )
+            left_out = runnable.left_out
+            stages = list(runnable.stages or all_stages)
         if self._session_targets is None:
-            return None
-        return self._current_targets(
-            list(dict.fromkeys([*self._session_targets, *sorted(self._pipeline_file_stages)]))
-        )
+            return RerunStages(stages, [])
+        schedulable = set(stages)
+        targets = list(dict.fromkeys([*self._session_targets, *sorted(self._pipeline_file_stages)]))
+        kept = [
+            name
+            for name in self._current_targets(targets)
+            if registry.run_target(name, templates) in schedulable
+        ]
+        if kept:
+            return RerunStages(kept, [])
+        gone = list[str]()
+        for name in targets:
+            cause = left_out.get(registry.run_target(name, templates))
+            reason = cause.format_user_message() if cause else "no longer in the pipeline"
+            gone.append(display.compose("{name}: {reason}", name=name, reason=reason))
+        return RerunStages([], gone)
 
     def predicted_run(self) -> PredictedRun:
         """The run the RPC ``explain`` predicts (``engine.stage_queries``): in a one-shot engine
         (``run(exit_on_completion=True)``, as ``pivot repro --tui`` runs one), the run it runs or
-        ran, as it took it (``_latest_request``: that command's targets and options); else, and
-        before such an engine takes its run, the session's rerun of its targets
-        (``session_targets``, as a reload starts it) with the session's run options and error
-        mode. A run across every pipeline that keeps going leaves out each stage a missing input
-        breaks, as the one-shot run does (``engine.graph.is_leave_out_mode``) and a reload's
-        rerun does before it plans."""
+        ran, as it took it (``_latest_request``: that command's targets and options), in
+        leave-out mode where that run's start is (``engine.graph.is_leave_out_mode``); else, and
+        before such an engine takes its run, the session's rerun of the stages a reload reruns
+        (``rerun_stages``), named as its request names them, with the session's run options and
+        error mode."""
         latest = self._latest_request
         if self._exit_on_completion and latest is not None:
-            targets = latest["stages"] or None
-            request = latest
-        else:
-            targets = self.session_targets()
-            request = self.session_request(targets, force=False, reason="explain")
-            request["on_error"] = self._session_on_error
-        on_error = request["on_error"]
-        assert on_error is not None, "_handle_waiting_request gives each request a mode"
-        return PredictedRun(
-            targets,
-            request,
-            engine_graph.skips_missing_dependencies(
-                all_pipelines=self._all_pipelines, on_error=on_error
-            ),
-        )
+            on_error = latest["on_error"]
+            assert on_error is not None, "_handle_waiting_request gives each request a mode"
+            return PredictedRun(
+                latest["stages"] or None,
+                latest,
+                engine_graph.is_leave_out_mode(
+                    all_pipelines=self._all_pipelines,
+                    on_error=on_error,
+                    watching=self._watches_filesystem(),
+                ),
+            )
+        stages = self.rerun_stages().stages
+        request = self.session_request(stages, force=False, reason="explain")
+        request["on_error"] = self._session_on_error
+        return PredictedRun(stages, request, False)
 
     def _current_targets(self, names: list[str]) -> list[str]:
         """The names of ``names`` the loaded pipeline still holds, in their order.
@@ -2881,7 +2932,7 @@ class Engine:
         if self._effective_max_workers - len(self._futures) - len(self._settling) <= 0:
             return 0
         started = 0
-        for stage_name in self._stage_names_as_added():
+        for stage_name in self._scheduler.unfinished_in_order():
             if self._effective_max_workers - len(self._futures) - len(self._settling) <= 0:
                 break
             if self._cancel_event.is_set() or self._scheduler.stop_starting_new:
@@ -3347,19 +3398,6 @@ class Engine:
             stage_name, result, start_time, scope.state_dir, run_id=scope.run_id
         )
         self._queue_push(stage_name, result, scope.state_dir, on_lock=on_lock)
-
-    def _stage_names_as_added(self) -> Iterator[str]:
-        """Each stage of the schedule in order, then each a template adds while this iterates."""
-        states = self._scheduler.stage_states
-        names = list(states)
-        position = 0
-        while True:
-            if position == len(names):
-                if len(states) == len(names):
-                    return
-                names.extend(itertools.islice(states, len(names), None))
-            yield names[position]
-            position += 1
 
     async def _expand_template(
         self,
@@ -4205,8 +4243,8 @@ class Engine:
         )
 
     async def _reload_and_rerun(self) -> bool:
-        """Reload the edited pipeline off the event loop, then re-run every stage, or the
-        targets the session was started with (``targets``).
+        """Reload the edited pipeline off the event loop, then re-run the stages a reload reruns
+        (``rerun_stages``): every stage, or the targets the session was started with.
 
         New requests wait in the restart queue while the reload holds runs. The hold is released
         before its re-run starts and on every exit. After a rejected reload, requests wait for a
@@ -4266,52 +4304,14 @@ class Engine:
                     if isinstance(source, FilesystemSource):
                         source.set_watch_paths(watch_paths)
 
-            # Re-run every stage, or the session's targets where it has them: a targeted session
-            # keeps its targets across a reload, an instance of a mapped stage as given and a named
-            # pipeline.py as what the file holds now. Across all pipelines with keep-going, leave
-            # out the stages a missing dependency breaks, unless none is left; any other run checks
-            # dependencies when it starts.
-            stages = list(all_stages)
-            left_out = dict[str, exceptions.DependencyNotFoundError]()
-            if engine_graph.skips_missing_dependencies(
-                all_pipelines=self._all_pipelines, on_error=self._session_on_error
-            ):
-                pipeline = self._require_pipeline()
-                store = store_mod.WorkspaceStore(
-                    project_root=project.get_project_root(),
-                    pipeline_name=pipeline.name,
-                    input_bindings=pipeline.input_bindings,
+            rerun = self.rerun_stages()
+            stages = rerun.stages
+            if rerun.gone:
+                _logger.info(
+                    "No target of this watch session is left after the reload (%s)",
+                    display.join("; ", rerun.gone),
                 )
-                runnable = engine_graph.get_runnable_stages(
-                    all_stages, store, all_pipelines=True, on_error=self._session_on_error
-                )
-                left_out = runnable.left_out
-                stages = list(runnable.stages or all_stages)
             templates = self._require_pipeline().list_templates()
-            if self._session_targets is not None:
-                schedulable = set(stages)
-                targets = list(
-                    dict.fromkeys([*self._session_targets, *sorted(self._pipeline_file_stages)])
-                )
-                stages = [
-                    name
-                    for name in self._current_targets(targets)
-                    if registry.run_target(name, templates) in schedulable
-                ]
-                if not stages:
-                    reasons = list[str]()
-                    for name in targets:
-                        cause = left_out.get(registry.run_target(name, templates))
-                        reason = (
-                            cause.format_user_message() if cause else "no longer in the pipeline"
-                        )
-                        reasons.append(
-                            display.compose("{name}: {reason}", name=name, reason=reason)
-                        )
-                    _logger.info(
-                        "No target of this watch session is left after the reload (%s)",
-                        display.join("; ", reasons),
-                    )
 
             if stages:
                 # Restart the worker pool with the re-run's width of fresh workers so the next run

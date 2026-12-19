@@ -701,7 +701,8 @@ def _require_project_state(pipeline: PipelineLike, project_root: pathlib.Path) -
 
     Inputs and outputs resolve against the project root, but ``root=`` moves a stage's lock
     files and half its StateDB, so a ``root=`` other than the project root splits one stage's
-    state across two directories. Stages from another pipeline carry that pipeline's root.
+    state across two directories. Stages from another pipeline carry that pipeline's root, a
+    mapped stage's too, whose instances keep their state there.
     While the project config cannot be read or its state directory cannot be used, stages keep
     0.5.2's ``.pivot`` (``state_dir.state_dir_or_default``), and that is what is checked.
     """
@@ -714,11 +715,15 @@ def _require_project_state(pipeline: PipelineLike, project_root: pathlib.Path) -
             f"Pipeline '{pipeline.name}' sets root={pipeline.root}, {advice}"
         )
     expected_state_dir = state_dir_mod.state_dir_or_default(project_root).resolve()
-    for stage_name in pipeline.list_stages():
-        state_dir = pipeline.get_stage(stage_name)["state_dir"]
+    stages = itertools.chain(
+        (pipeline.get_stage(name) for name in pipeline.list_stages()),
+        (pipeline.get_template(name)["info"] for name in pipeline.list_templates()),
+    )
+    for info in stages:
+        state_dir = info["state_dir"]
         if state_dir is not None and state_dir.resolve() != expected_state_dir:
             raise exceptions.PipelineConfigError(
-                f"Stage '{stage_name}' comes from a pipeline that sets root={state_dir.parent}, "
+                f"Stage '{info['name']}' comes from a pipeline that sets root={state_dir.parent}, "
                 + advice
             )
     refuse_cache_overlaps(pipeline, project_root)

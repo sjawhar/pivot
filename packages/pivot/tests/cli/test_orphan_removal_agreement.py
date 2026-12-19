@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import json
+import os
+import shutil
 from typing import TYPE_CHECKING
 
 import pytest
 import yaml
 
+from pivot.storage import cache
 from tests import helpers
+from tests.cli import map_removal_project
 from tests.cli import test_skip_decision_agreement as agreement
 
 if TYPE_CHECKING:
@@ -246,3 +251,182 @@ def test_a_write_bit_a_removal_sets_lets_a_later_restore_into_that_directory_thr
     assert (ran["p/cut@a"].outcome, ran["p/trace@a"].outcome) == ("restore", "skip")
     assert (plots / "cut@a.yaml").is_file()
     assert not (plots / "cut@x.yaml").exists()
+
+
+# p/score is mapped over p/plan's files and writes two outputs, a table under data/p and a metric
+# under metrics/p. p/look, mapped over the same files and added once they ran
+# (``_LOOK_AT_THE_TABLE``), reads p/score@x's table: the run expands both mapped stages, its
+# removal included, before any instance settles.
+_SCORED = """\
+import pathlib
+from typing import Annotated, TypedDict
+
+from pivot import Pipeline, directory, loaders, metric, stage
+
+
+class Scored(TypedDict):
+    table: Annotated[dict[str, int], loaders.YAML[dict[str, int]]()]
+    score: Annotated[dict[str, int], metric]
+
+
+@stage
+def plan(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
+
+
+@stage
+def score(entry: dict[str, int]) -> Scored:
+    return Scored(table={"value": entry["value"]}, score={"score": entry["value"]})
+
+
+@stage
+def look(entry: dict[str, int], seen: pathlib.Path) -> dict[str, int]:
+    return {"value": entry["value"], "seen": int(seen.exists())}
+
+
+with Pipeline("p") as pipeline:
+    planned = plan(pipeline.input("plan.yaml", t=dict[str, int]))
+    score(pipeline.map(planned))
+"""
+
+_LOOK_AT_THE_TABLE = (
+    "    look(pipeline.map(planned), "
+    + 'pipeline.input("seen", path="data/p/score@x/table.yaml", t=pathlib.Path))\n'
+)
+
+
+def _block_restore_lock(root: pathlib.Path, path: pathlib.Path) -> None:
+    """A directory where the restore lock of ``path`` belongs, so a removal of ``path``, which
+    takes that lock first, fails there."""
+    token = cache._restore_target_token(path)
+    blocked = root / ".pivot" / "locks" / f".pivot_restore_lock_{token}"
+    blocked.unlink(missing_ok=True)
+    blocked.mkdir(parents=True, exist_ok=True)
+
+
+def test_a_removal_that_fails_partway_deletes_the_same_outputs_under_any_hash_seed(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """p/score@x's key left the plan, and a directory stands where the restore lock of its
+    metric belongs: its table's removal succeeds and its metric's fails. The run removes an
+    orphan's outputs in the order of their paths, whatever its string hashing, so the table goes,
+    the run keeps p/score@x with its metric, and p/look's instances find the table they read
+    missing. Every prediction, made under another hash seed than the run's, decides them so, with
+    the run's outcome, run key and stages waited on."""
+    root, _ = helpers.git_project(tmp_path)
+    (root / "pipeline.py").write_text(_SCORED)
+    _write_plan(root, {"a": 1, "b": 2, "x": 3})
+    agreement._seed(root)
+    _write_plan(root, {"a": 1, "b": 2})
+    agreement._seed(root, "p/plan")
+    (root / "pipeline.py").write_text(_SCORED + _LOOK_AT_THE_TABLE)
+    table = root / "data" / "p" / "score@x" / "table.yaml"
+    (metric,) = (root / "metrics" / "p" / "score@x").iterdir()
+    assert table.is_file()
+    _block_restore_lock(root, metric)
+
+    # The hash seeds under which p/score@x's two outputs fall in opposite orders in a set
+    monkeypatch.setenv("PYTHONHASHSEED", "1")
+    predicted = agreement._prediction(root, extra=_KEEP_GOING)
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    ran = agreement._run(root, extra=_KEEP_GOING)
+
+    agreement.assert_agree(predicted, ran)
+    assert {name: ran[name].outcome for name in _LOOKS} == dict.fromkeys(_LOOKS, "cannot_run")
+    assert not table.exists()
+    assert metric.is_file()
+
+
+# p/k writes two files in data/p/k; p/k/s, of the included pipeline p/k, writes a directory there
+# too, and p/k/m is mapped over that directory. p/k comes first in the order.
+_KEPT_AND_TREE = """\
+from typing import Annotated, TypedDict
+
+from pivot import Pipeline, directory, stage
+
+
+class Kept(TypedDict):
+    k1: str
+    k2: str
+
+
+@stage
+def k(text: str) -> Kept:
+    return Kept(k1=text, k2=text + "!")
+
+
+@stage
+def s(keys: str) -> Annotated[dict[str, str], directory]:
+    return {f"{key}.txt": key for key in keys.split()}
+
+
+@stage
+def m(entry: str) -> str:
+    return entry + "!"
+
+
+with Pipeline("p/k") as inner:
+    m(inner.map(s(inner.input("keys.txt", t=str))))
+
+with Pipeline("p") as pipeline:
+    k(pipeline.input("text.txt", t=str))
+
+pipeline.include(inner)
+"""
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes into any directory")
+def test_a_write_bit_a_failed_restore_sets_lets_a_later_stage_restore_in_every_walk(
+    tmp_path: pathlib.Path,
+) -> None:
+    """data/p/k is this user's, with its owner write bit clear. p/k's k1 there was edited by
+    hand, so its restore replaces that entry and makes data/p/k writable; its k2 is missing, and a
+    directory stands where k2's restore lock belongs, so p/k fails after that bit is set. p/k/s,
+    after p/k in the order, lost its directory output there, and p/k/m is mapped over it with
+    p/k/m@x, whose key p/k/s's listing lacks. With one worker and `--keep-going`, `pivot repro`
+    restores k1, fails p/k, restores p/k/s into the directory p/k made writable, expands p/k/m and
+    removes p/k/m@x. Every prediction decides p/k/s and p/k/m's instances so and names p/k/m@x
+    removed. `pivot status p/k` walks p/k alone, then the whole pipeline again for its orphan and
+    lock-file reports, keeping the bit p/k's failed step set: that walk restores p/k/s and expands
+    p/k/m as the run does, so its lock-file report names p/k/m@x's lock, which a run of p/k
+    keeps."""
+    root, _ = helpers.git_project(tmp_path)
+    helpers.ok(agreement._cli(root, "config", "set", "core.max_workers", "1"))
+    (root / "pipeline.py").write_text(_KEPT_AND_TREE)
+    raw = root / "data" / "raw"
+    raw.mkdir(parents=True)
+    (raw / "text.txt").write_text("hello")
+    (raw / "keys.txt").write_text("a b x")
+    agreement._seed(root)
+    (raw / "keys.txt").write_text("a b")
+    agreement._seed(root, "p/k/s")
+    folder = root / "data" / "p" / "k"
+    (folder / "k1.txt").unlink()
+    (folder / "k1.txt").write_text("edited")
+    (folder / "k2.txt").unlink()
+    _block_restore_lock(root, folder / "k2.txt")
+    shutil.rmtree(folder / "s")
+    folder.chmod(0o555)
+
+    targeted = agreement._cli(root, "status", "p/k", "--json")
+    predicted = agreement._prediction(root, extra=_KEEP_GOING)
+    ran = agreement._run(root, extra=_KEEP_GOING)
+
+    agreement.assert_agree(predicted, ran)
+    assert isinstance(predicted, agreement._Predicted)
+    assert (ran["p/k"].outcome, ran["p/k/s"].outcome) == ("restore", "restore")
+    assert (folder / "k1.txt").read_text() == "hello"
+    assert not (folder / "k2.txt").exists()
+    assert (folder / "s" / "a.txt").is_file()
+    assert map_removal_project.instance_files(root, "p/k/m@x") == []
+    untargeted = json.loads(predicted.commands["status"].stdout)
+    orphans = [row["name"] for row in untargeted["stages"] if row["status"] == "orphaned"]
+    assert orphans == ["p/k/m@x"], untargeted
+    assert list(json.loads(predicted.commands["dry_run"].stdout)["would_remove"]) == ["p/k/m@x"]
+    helpers.ok(targeted)
+    document = json.loads(targeted.stdout)
+    assert [row["name"] for row in document["stages"] if row["status"] == "orphaned"] == []
+    lock_reports = [line for line in document.get("suggestions", []) if "lock" in line]
+    assert lock_reports == [map_removal_project.removed_stage_report(1)], document

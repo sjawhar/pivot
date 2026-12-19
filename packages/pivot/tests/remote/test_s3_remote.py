@@ -575,16 +575,92 @@ async def _helper_listing(
             id="deep-archive-restored",
         ),
         pytest.param({"StorageClass": "GLACIER_IR"}, True, 0, id="glacier-instant-retrieval"),
+        pytest.param(
+            {"StorageClass": "INTELLIGENT_TIERING"}, True, 1, id="intelligent-tiering-access"
+        ),
+        pytest.param(
+            {"StorageClass": "INTELLIGENT_TIERING", "Restore": _RESTORED_HEADER},
+            True,
+            1,
+            id="intelligent-tiering-access-restored",
+        ),
+        pytest.param(
+            {"StorageClass": "INTELLIGENT_TIERING", "ArchiveStatus": "ARCHIVE_ACCESS"},
+            batch.Unreadable(
+                "archived in the ARCHIVE_ACCESS tier of INTELLIGENT_TIERING with no completed "
+                + "restore"
+            ),
+            1,
+            id="intelligent-tiering-archive-access",
+        ),
+        pytest.param(
+            {
+                "StorageClass": "INTELLIGENT_TIERING",
+                "ArchiveStatus": "ARCHIVE_ACCESS",
+                "Restore": _RESTORING_HEADER,
+            },
+            batch.Unreadable(
+                "archived in the ARCHIVE_ACCESS tier of INTELLIGENT_TIERING with no completed "
+                + "restore"
+            ),
+            1,
+            id="intelligent-tiering-archive-access-restoring",
+        ),
+        pytest.param(
+            {
+                "StorageClass": "INTELLIGENT_TIERING",
+                "ArchiveStatus": "ARCHIVE_ACCESS",
+                "Restore": _RESTORED_HEADER,
+            },
+            True,
+            1,
+            id="intelligent-tiering-archive-access-restored",
+        ),
+        pytest.param(
+            {"StorageClass": "INTELLIGENT_TIERING", "ArchiveStatus": "DEEP_ARCHIVE_ACCESS"},
+            batch.Unreadable(
+                "archived in the DEEP_ARCHIVE_ACCESS tier of INTELLIGENT_TIERING with no "
+                + "completed restore"
+            ),
+            1,
+            id="intelligent-tiering-deep-archive-access",
+        ),
+        pytest.param(
+            {
+                "StorageClass": "INTELLIGENT_TIERING",
+                "ArchiveStatus": "DEEP_ARCHIVE_ACCESS",
+                "Restore": _RESTORING_HEADER,
+            },
+            batch.Unreadable(
+                "archived in the DEEP_ARCHIVE_ACCESS tier of INTELLIGENT_TIERING with no "
+                + "completed restore"
+            ),
+            1,
+            id="intelligent-tiering-deep-archive-access-restoring",
+        ),
+        pytest.param(
+            {
+                "StorageClass": "INTELLIGENT_TIERING",
+                "ArchiveStatus": "DEEP_ARCHIVE_ACCESS",
+                "Restore": _RESTORED_HEADER,
+            },
+            True,
+            1,
+            id="intelligent-tiering-deep-archive-access-restored",
+        ),
     ],
 )
 async def test_bulk_readable_by_head_and_by_listing_says_whether_a_get_serves_an_object(
     mocker: MockerFixture, head: dict[str, str], expected: batch.Held, heads: int
 ) -> None:
-    """S3 serves no GET of an object archived in GLACIER or DEEP_ARCHIVE until a restore of it
-    completes, and serves one of a STANDARD or GLACIER_IR object at once. ``bulk_readable`` says
-    so of one object from its HEAD (its ``StorageClass``, left out for STANDARD, and its
-    ``Restore`` header), and of the same object among a batch it lists, where the listing shows
-    each object's class and an archived object asked for gets the same HEAD: the same answer by
+    """S3 serves no GET of an object archived in GLACIER or DEEP_ARCHIVE, or in an archive tier of
+    INTELLIGENT_TIERING (ARCHIVE_ACCESS, DEEP_ARCHIVE_ACCESS), until a restore of it completes,
+    and serves one of a STANDARD or GLACIER_IR object, or of an INTELLIGENT_TIERING object in
+    another tier, at once. ``bulk_readable`` says so of one object from its HEAD (its
+    ``StorageClass``, left out for STANDARD, its ``ArchiveStatus`` and its ``Restore`` header),
+    and of the same object among a batch it lists, where the listing shows each object's class
+    and an object asked for whose class only a HEAD can answer for (GLACIER, DEEP_ARCHIVE,
+    INTELLIGENT_TIERING, whose tier no listing shows) gets the same HEAD: the same answer by
     either path, from ``bulk_exists``'s listing request and that one HEAD more. ``bulk_exists``
     says S3 holds it whatever its class, by either path, with no HEAD from its listing."""
     r = remote_mod.S3Remote("s3://bucket/prefix")
@@ -626,14 +702,19 @@ async def test_bulk_readable_by_head_and_by_listing_says_whether_a_get_serves_an
 async def test_bulk_readable_by_listing_heads_no_object_outside_an_archive_class_or_not_asked_for(
     mocker: MockerFixture,
 ) -> None:
-    """A listing whose objects asked for are all outside an archive class (STANDARD, or no class
-    named) answers each from the listing alone, as does one whose archived object is not asked
-    for: ``bulk_readable`` sends ``bulk_exists``'s listing request and no HEAD."""
+    """A listing whose objects asked for are all outside an archive class and Intelligent-Tiering
+    (STANDARD, or no class named) answers each from the listing alone, as does one whose GLACIER
+    and INTELLIGENT_TIERING objects are not asked for: ``bulk_readable`` sends ``bulk_exists``'s
+    listing request and no HEAD."""
     r = remote_mod.S3Remote("s3://bucket/prefix")
     hashes = [f"a{i:015x}" for i in range(batch.BULK_EXISTS_LIST_THRESHOLD)]
     held = hashes[::2]
     contents = [
         {"Key": keys.hash_to_key(r.prefix, "a0ffffffffffffff"), "StorageClass": "GLACIER"},
+        {
+            "Key": keys.hash_to_key(r.prefix, "a0fffffffffffffe"),
+            "StorageClass": "INTELLIGENT_TIERING",
+        },
         {"Key": keys.hash_to_key(r.prefix, held[0])},
         *({"Key": keys.hash_to_key(r.prefix, h), "StorageClass": "STANDARD"} for h in held[1:]),
     ]
@@ -677,6 +758,7 @@ async def _helper_no_restore(client: S3Client, bucket: str, key: str) -> None:
         pytest.param("GLACIER", _helper_restore, True, id="glacier-restored"),
         pytest.param("DEEP_ARCHIVE", _helper_restore, True, id="deep-archive-restored"),
         pytest.param("GLACIER_IR", _helper_no_restore, True, id="glacier-instant-retrieval"),
+        pytest.param("INTELLIGENT_TIERING", _helper_no_restore, True, id="intelligent-tiering"),
     ],
 )
 async def test_bulk_readable_by_head_and_by_listing_agrees_with_whether_moto_serves_a_get(
@@ -687,10 +769,10 @@ async def test_bulk_readable_by_head_and_by_listing_agrees_with_whether_moto_ser
     served: bool,
 ) -> None:
     """moto refuses a GET of an object archived in GLACIER or DEEP_ARCHIVE until a restore of it
-    completes (403 ``InvalidObjectState``), as S3 does. ``bulk_readable``'s answer from the
-    object's HEAD, and from a listing of a batch that asks for it with 49 objects S3 lacks, is True
-    exactly where a GET of it (``read_batch``) brings its bytes, and ``bulk_exists`` says S3 holds
-    it either way."""
+    completes (403 ``InvalidObjectState``), as S3 does, and serves an INTELLIGENT_TIERING object
+    (moto has no archive tier). ``bulk_readable``'s answer from the object's HEAD, and from a
+    listing of a batch that asks for it with 49 objects S3 lacks, is True exactly where a GET of
+    it (``read_batch``) brings its bytes, and ``bulk_exists`` says S3 holds it either way."""
     content = b"archived bytes"
     cache_hash = _helper_hash(content)
     key = keys.hash_to_key(s3_remote.prefix, cache_hash)
@@ -926,7 +1008,7 @@ async def test_read_batch_and_object_sizes_of_no_objects_send_nothing() -> None:
     r = remote_mod.S3Remote("s3://bucket/prefix")
 
     assert await r.read_batch({}) == ([], {})
-    assert await r.object_sizes([]) == {}
+    assert await r.object_sizes([]) == ([], {})
 
 
 async def test_object_sizes_names_each_size_and_none_for_an_object_s3_lacks(
@@ -940,25 +1022,35 @@ async def test_object_sizes_names_each_size_and_none_for_an_object_s3_lacks(
         Body=b"twelve bytes",
     )
 
-    assert await s3_remote.object_sizes([present, missing]) == {present: 12, missing: None}
+    assert await s3_remote.object_sizes([present, missing]) == (
+        [{"hash": present, "success": True}, {"hash": missing, "success": True}],
+        {present: 12, missing: None},
+    )
 
 
 async def test_object_sizes_that_cannot_connect_is_unreachable(
     s3_remote: remote_mod.S3Remote, mocker: MockerFixture
 ) -> None:
-    """A size read that cannot connect to S3 gives the object RemoteUnreachableError, as a
-    download raises it, so a caller knows the remote, not one object, is unusable."""
+    """A size read that cannot connect to S3 gives the object a failed result that says no
+    connection could be made, as a failed download's does, so a caller knows the remote, not one
+    object, is unusable."""
     mock_client = mocker.AsyncMock()
     mock_client.head_object = mocker.AsyncMock(
         side_effect=botocore_exc.EndpointConnectionError(endpoint_url="http://127.0.0.1:9/b/files")
     )
     _helper_patch_s3_client(mocker, s3_remote, mock_client)
 
-    sizes = await s3_remote.object_sizes(["abc123def4567890"])
+    results, sizes = await s3_remote.object_sizes(["abc123def4567890"])
 
-    error = sizes["abc123def4567890"]
-    assert isinstance(error, exceptions.RemoteUnreachableError), sizes
-    assert "Cannot reach S3" in str(error), error
+    (result,) = results
+    assert (result["hash"], result["success"], "connection_failed" in result, sizes) == (
+        "abc123def4567890",
+        False,
+        True,
+        {},
+    ), result
+    assert "error" in result, result
+    assert "Cannot reach S3" in result["error"], result
 
 
 async def _helper_head_refusing(refused: str, **request: str) -> dict[str, int]:
@@ -971,12 +1063,12 @@ async def _helper_head_refusing(refused: str, **request: str) -> dict[str, int]:
     return {"ContentLength": 12}
 
 
-async def test_object_sizes_gives_a_refused_objects_own_error_beside_the_others_size(
+async def test_object_sizes_gives_a_refused_objects_failed_result_beside_the_others_size(
     mocker: MockerFixture,
 ) -> None:
     """S3 refuses one object's HEAD (403) and answers the other's in the same batch: object_sizes
-    gives the answered object its size, and the refused one its own error, which names it and
-    finds no unreachable remote."""
+    gives the answered object its size, and the refused one a failed result, as a failed
+    download's, which names it and finds no unreachable remote."""
     r = remote_mod.S3Remote("s3://bucket/prefix")
     refused, answered = "0123456789abcdef", _helper_hash(b"twelve bytes")
     client = mocker.AsyncMock()
@@ -985,13 +1077,18 @@ async def test_object_sizes_gives_a_refused_objects_own_error_beside_the_others_
     )
     _helper_patch_s3_client(mocker, r, client)
 
-    sizes = await r.object_sizes([refused, answered], concurrency=1)
+    results, sizes = await r.object_sizes([refused, answered], concurrency=1)
 
-    error = sizes[refused]
-    assert sizes[answered] == 12, sizes
-    assert isinstance(error, exceptions.RemoteConnectionError), sizes
-    assert not isinstance(error, exceptions.RemoteUnreachableError), sizes
-    assert refused in str(error), error
+    failed, succeeded = results
+    assert sizes == {answered: 12}
+    assert succeeded == {"hash": answered, "success": True}
+    assert (failed["hash"], failed["success"], "connection_failed" in failed) == (
+        refused,
+        False,
+        False,
+    ), failed
+    assert "error" in failed, failed
+    assert f"S3 HEAD error for {refused}" in failed["error"], failed
 
 
 # -----------------------------------------------------------------------------

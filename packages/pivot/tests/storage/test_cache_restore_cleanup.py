@@ -4,7 +4,9 @@ import errno
 import functools
 import logging
 import os
+import pathlib
 import stat
+import time
 from typing import TYPE_CHECKING
 
 import pytest
@@ -15,7 +17,6 @@ from pivot.types import HashInfo, is_dir_hash
 from tests import helpers
 
 if TYPE_CHECKING:
-    import pathlib
     from collections.abc import Callable
 
     from pivot.types import FileHash
@@ -653,3 +654,173 @@ def test_restore_foresees_no_chmod_of_a_symlinked_directory_the_removal_never_ma
     assert _helper_said(problem) == met == ("PermissionError", errno.EACCES, str(orphan))
     assert foreseen.writable == set()
     assert mode == 0o555
+
+
+def _helper_stage_restore(
+    path: pathlib.Path,
+    record: HashInfo,
+    cache_dir: pathlib.Path,
+    members: listing.DirListing | None,
+    state_dir: pathlib.Path,
+    modes: list[cache.CheckoutMode],
+) -> tuple[str, object, object] | bool | None:
+    """What a stage's restore of ``record`` at ``path`` says (``_helper_said``), as
+    ``store.WorkspaceStore.restore_from_cache`` makes it: its checks before the call
+    (``cache.restore_preflight_problem``), whose error it raises, then ``cache.restore_from_cache``
+    itself."""
+    problem = cache.restore_preflight_problem(path, record, cache_dir, checkout_modes=modes)
+    if problem is not None:
+        return _helper_said(problem)
+    return _helper_ran(
+        functools.partial(
+            cache.restore_from_cache,
+            path,
+            record,
+            cache_dir,
+            checkout_modes=modes,
+            state_dir=state_dir,
+            members=members,
+        )
+    )
+
+
+def _helper_stage_prediction(
+    path: pathlib.Path,
+    record: HashInfo,
+    cache_dir: pathlib.Path,
+    members: listing.DirListing | None,
+    foreseen: cache.ForeseenRestores,
+    modes: list[cache.CheckoutMode],
+) -> tuple[str, object, object] | bool | None:
+    """What the prediction of that restore says, as ``store.WorkspaceStore.restore_problem``
+    makes it: the same checks, through ``foreseen``, then ``cache.restore_problem`` with the bits
+    those checks foresaw the removal of stale temporaries setting."""
+    stale_writable = set[pathlib.Path]()
+    problem = cache.restore_preflight_problem(
+        path, record, cache_dir, foreseen, checkout_modes=modes, stale_writable=stale_writable
+    )
+    if problem is None:
+        problem = cache.restore_problem(
+            path,
+            record,
+            cache_dir,
+            foreseen,
+            members=members,
+            checkout_modes=modes,
+            stale_writable=stale_writable,
+        )
+    return _helper_said(problem)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes in a directory whatever its modes")
+@pytest.mark.usefixtures("set_project_root")
+def test_a_stage_s_checks_foresee_no_chmod_of_a_symlinked_directory_for_a_stale_temporary(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The output's directory, data, is a symlink to a directory this user owns at mode 0o555,
+    and holds a restore temporary older than an hour, a directory holding one file. A stage's
+    restore checks, before it calls ``cache.restore_from_cache``, the bits that the removal of
+    that temporary sets (``cache.restore_preflight_problem``): the removal's handler
+    (``removal._make_writable_and_retry``) decides its chmod of the directory holding the
+    temporary on ``os.lstat``, so it never chmods data, a symlink, and the restore cannot make
+    its entry there. The stage's restore fails with that error, writing nothing, and the
+    prediction, which reads the handler's own ``os.lstat``, foresees the same error and no write
+    bit."""
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "cached.txt").write_text("cached bytes")
+    cache_dir = tmp_path / "cache" / "files"
+    record = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
+    assert is_dir_hash(record)
+    members = listing.read(None, record, cache_dir)
+    real = tmp_path / "real"
+    real.mkdir()
+    data = tmp_path / "data"
+    data.symlink_to(real)
+    path = data / "out"
+    stale = data / ".pivot_restore_stale.d1"
+    stale.mkdir()
+    (stale / "left.txt").write_text("left")
+    old = time.time() - 2 * 3600
+    os.utime(stale, (old, old))
+    foreseen = cache.ForeseenRestores({}, set(), tmp_path / ".pivot")
+    modes = [cache.CheckoutMode.COPY]
+
+    real.chmod(0o555)
+    try:
+        predicted = _helper_stage_prediction(path, record, cache_dir, members, foreseen, modes)
+        ran = _helper_stage_restore(path, record, cache_dir, members, foreseen.state_dir, modes)
+        mode = stat.S_IMODE(real.stat().st_mode)
+    finally:
+        real.chmod(0o755)
+
+    assert predicted == ran == ("UnwritableDirectoryError", errno.EACCES, str(data))
+    assert foreseen.writable == set()
+    assert mode == 0o555
+    assert (stale / "left.txt").read_text() == "left"
+    assert not path.exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes in a directory whatever its modes")
+@pytest.mark.usefixtures("set_project_root")
+@pytest.mark.parametrize(
+    ("restored", "landed"),
+    [
+        pytest.param("plots/P.png", "data/P.png", id="through-a-symlink"),
+        pytest.param("data/sub/P.png", "data/sub/P.png", id="making-a-directory-in-it"),
+        pytest.param(
+            "plots/sub/P.png", "data/sub/P.png", id="making-a-directory-through-a-symlink"
+        ),
+    ],
+)
+def test_a_write_bit_an_earlier_restore_sets_holds_for_a_later_restore_into_that_directory(
+    tmp_path: pathlib.Path, restored: str, landed: str
+) -> None:
+    """data is a directory this user owns at mode 0o555, holding a restore temporary older than an
+    hour, an empty directory, and plots is a symlink to data. Stage S's restore of its directory
+    output data/S first removes that temporary, which sets data's owner write bit; stage P's
+    restore of its file output ``restored`` after it then writes in data: its entry, through
+    plots, since ``os.access`` and ``os.chmod`` reach data through the link, and the directory
+    sub it makes there first, where ``restored`` lies in one. The prediction of both, each as a
+    stage's, through one ``ForeseenRestores``, keeps that bit by the directory it belongs to,
+    whatever path reached it, and reads it where P's restore makes sub, so it foresees P's
+    restore passing too."""
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "cached.txt").write_text("cached bytes")
+    cache_dir = tmp_path / "cache" / "files"
+    directory_record = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
+    assert is_dir_hash(directory_record)
+    file_record: FileHash = {"hash": _helper_saved(tmp_path, "P.png"), "isexec": False}
+    data = tmp_path / "data"
+    data.mkdir()
+    plots = tmp_path / "plots"
+    plots.symlink_to(data)
+    stale = data / ".pivot_restore_stale.d1"
+    stale.mkdir()
+    old = time.time() - 2 * 3600
+    os.utime(stale, (old, old))
+    restores: list[tuple[pathlib.Path, HashInfo, listing.DirListing | None]] = [
+        (data / "S", directory_record, listing.read(None, directory_record, cache_dir)),
+        (tmp_path / restored, file_record, None),
+    ]
+    foreseen = cache.ForeseenRestores({}, set(), tmp_path / ".pivot")
+    modes = [cache.CheckoutMode.COPY]
+
+    data.chmod(0o555)
+    predicted = [
+        _helper_stage_prediction(path, record, cache_dir, members, foreseen, modes)
+        for path, record, members in restores
+    ]
+    ran = [
+        _helper_stage_restore(path, record, cache_dir, members, foreseen.state_dir, modes)
+        for path, record, members in restores
+    ]
+
+    assert predicted == [None, None]
+    assert ran == [True, True]
+    assert foreseen.writable == {data}
+    assert stat.S_IMODE(data.stat().st_mode) == 0o755
+    assert not stale.exists()
+    assert (data / "S" / "cached.txt").read_text() == "cached bytes"
+    assert (tmp_path / landed).read_text() == "P.png"

@@ -172,10 +172,10 @@ def _open_env(lmdb_path: pathlib.Path) -> lmdb.Environment:
         return lmdb.open(str(lmdb_path), map_size=_MAP_SIZE, max_spare_txns=0)
     except lmdb.Error:
         data_path = lmdb_path / "data.mdb"
-        if not data_path.is_file() or os.access(data_path, os.W_OK):
+        if not data_path.is_file() or state_dir_mod.effective_access(data_path, os.W_OK):
             raise
         lock_path = lmdb_path / "lock.mdb"
-        if not os.access(lock_path, os.W_OK):
+        if not state_dir_mod.effective_access(lock_path, os.W_OK):
             raise PermissionError(
                 errno.EACCES, "state database lock file is not writable", str(lock_path)
             ) from None

@@ -378,7 +378,7 @@ def _ran_in_052(state_dir: pathlib.Path) -> bool:
     and fails where it opens it.
     """
     return all(
-        os.path.isdir(state_dir / entry) and os.access(state_dir / entry, os.W_OK | os.X_OK)
+        os.path.isdir(state_dir / entry) and effective_access(state_dir / entry, os.W_OK | os.X_OK)
         for entry in _052_STATE_ENTRIES
     )
 
@@ -554,6 +554,21 @@ def ensure_state_dir_or_default(root: pathlib.Path) -> pathlib.Path:
     return state_dir
 
 
+# Read once, from the real ``os.access``: a stand-in that a test patches in is in no such set
+_EFFECTIVE_IDS = os.access in os.supports_effective_ids
+
+
+def effective_access(path: str | os.PathLike[str], mode: int) -> bool:
+    """``os.access`` of ``path`` for ``mode`` as this process's effective user and groups, the
+    ids its opens and writes use, so the read tells what the open meets also where the real ids
+    differ (a setuid program); with the real ids where the platform offers no ``effective_ids``.
+    On Linux ``effective_ids`` is exact only through ``faccessat2`` (Linux 5.8 and glibc 2.33 or
+    later): for a process whose real and effective ids differ, an older kernel or C library
+    answers from the file's owner, group and mode bits alone, with no access control list,
+    capability other than root's, or read-only mount."""
+    return os.access(path, mode, effective_ids=_EFFECTIVE_IDS)
+
+
 def nearest_entry_problem(path: pathlib.Path) -> tuple[pathlib.Path, str] | None:
     """Why no entry can be made at or below ``path``, or None: the nearest of ``path`` and its
     parents that exists (``os.path.lexists``), where the first directory missing on the way, or
@@ -568,7 +583,7 @@ def nearest_entry_problem(path: pathlib.Path) -> tuple[pathlib.Path, str] | None
             continue
         if not os.path.isdir(candidate):
             return candidate, "must be a directory"
-        if not os.access(candidate, os.W_OK | os.X_OK):
+        if not effective_access(candidate, os.W_OK | os.X_OK):
             return candidate, "is not a writable, searchable directory"
         return None
     return None
@@ -1023,46 +1038,68 @@ def entry_on_read_only(path: pathlib.Path) -> bool:
     return on_read_only(path.parent if path.is_symlink() else path)
 
 
-def creation_errno(directory: pathlib.Path) -> int | None:
+def creation_errno(
+    directory: pathlib.Path, bit_set: Callable[[pathlib.Path], bool] | None = None
+) -> int | None:
     """The error number a new entry in ``directory``, or below it, meets, as a read tells: a
     filesystem mounted read-only, which the kernel answers first (``EROFS``), or a nearest
     existing entry at or above it that is not a directory this user can write in and search
-    (``EACCES``, ``nearest_entry_problem``)."""
+    (``EACCES``, ``nearest_entry_problem``). ``bit_set``, a prediction's, tells whether a chmod
+    the run makes before it reaches this entry set the owner write bit of an existing directory
+    (``storage.removal.bit_kept`` on the walk's ``cache.ForeseenRestores.writable``): a nearest
+    directory with that bit that this user can search takes the new entry."""
     if on_read_only(directory):
         return errno.EROFS
-    if nearest_entry_problem(directory) is not None:
-        return errno.EACCES
-    return None
+    found = nearest_entry_problem(directory)
+    if found is None:
+        return None
+    nearest, _ = found
+    if (
+        bit_set is not None
+        and os.path.isdir(nearest)
+        and bit_set(nearest)
+        and effective_access(nearest, os.X_OK)
+    ):
+        return None
+    return errno.EACCES
 
 
-def make_problem(state_dir: pathlib.Path) -> OSError | None:
+def make_problem(
+    state_dir: pathlib.Path, bit_set: Callable[[pathlib.Path], bool] | None = None
+) -> OSError | None:
     """The error ``make_state_dir`` meets making ``state_dir``, as reads tell, or None: the one
-    ``made_dirs_problem`` gives, but an entry standing at ``state_dir`` or at a directory on the
-    way (``EEXIST``), which ``make_state_dir`` passes over as made."""
-    problem = made_dirs_problem(state_dir)
+    ``made_dirs_problem`` gives, with a prediction's ``bit_set``, but an entry standing at
+    ``state_dir`` or at a directory on the way (``EEXIST``), which ``make_state_dir`` passes over
+    as made."""
+    problem = made_dirs_problem(state_dir, bit_set)
     return None if problem is not None and problem.errno == errno.EEXIST else problem
 
 
-def made_dirs_problem(directory: pathlib.Path) -> OSError | None:
+def made_dirs_problem(
+    directory: pathlib.Path, bit_set: Callable[[pathlib.Path], bool] | None = None
+) -> OSError | None:
     """The error ``directory.mkdir(parents=True, exist_ok=True)`` meets (``config.make_dirs``),
     as reads tell, or None: a NUL byte in the path (``nul_problem``); else the make of each
     missing directory from the nearest one that exists, named by the one it fails at. An entry
     there other than a directory, symlinks followed, is ``EEXIST``; a walk to it that fails (a
     file or a symlink loop on the way, a directory this user cannot search) fails the make
-    alike; a new directory meets ``creation_errno`` of the directory it goes in."""
+    alike; a new directory meets ``creation_errno`` of the directory it goes in, with a
+    prediction's ``bit_set``."""
     if (problem := nul_problem(directory)) is not None:
         return problem
-    return _made_dirs_problem(directory)
+    return _made_dirs_problem(directory, bit_set)
 
 
-def _made_dirs_problem(directory: pathlib.Path) -> OSError | None:
+def _made_dirs_problem(
+    directory: pathlib.Path, bit_set: Callable[[pathlib.Path], bool] | None
+) -> OSError | None:
     try:
         os.lstat(directory)
     except FileNotFoundError:
         parent = directory.parent
         if not os.path.isdir(parent):
-            return _made_dirs_problem(parent)
-        number = creation_errno(parent)
+            return _made_dirs_problem(parent, bit_set)
+        number = creation_errno(parent, bit_set)
         return None if number is None else os_error(number, directory)
     except OSError as error:
         return OSError(error.errno, error.strerror, os.fspath(directory))
@@ -1108,7 +1145,7 @@ def database_write_problem(state_dir: pathlib.Path) -> PermissionError | None:
     if not os.path.lexists(lock_path):
         checks[1] = (lmdb_path, os.W_OK | os.X_OK)
     for path, needs in checks:
-        if not os.access(path, needs):
+        if not effective_access(path, needs):
             return PermissionError(
                 errno.EACCES, "this user cannot open the state database to write", str(path)
             )

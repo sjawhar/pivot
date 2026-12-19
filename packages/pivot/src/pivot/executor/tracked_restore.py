@@ -76,8 +76,9 @@ class RestorableTracked(NamedTuple):
     """Each directory of ``files`` that the restore links as the cache's whole tree, a symlink
     to that tree (``Foresight.linked``)."""
     writable: frozenset[pathlib.Path]
-    """Each directory whose owner write bit the restores of ``files`` set
-    (``cache.ForeseenRestores.writable``): the stages' restores after them start from them."""
+    """Each directory whose owner write bit the restores set (``cache.ForeseenRestores.writable``):
+    those of ``files`` and, under `pivot checkout --force`, those that replace the tracked paths
+    present. The stages' restores after them start from them."""
 
 
 class _Source(NamedTuple):
@@ -267,19 +268,20 @@ def foresee_restore(  # noqa: PLR0913 - the path's record beside where and how i
     foreseen: cache.ForeseenRestores,
     project_root: pathlib.Path,
 ) -> Foresight:
-    """What ``cache.restore_from_cache`` of missing tracked path ``path`` (``record``, a
-    directory listed as ``members``) from the cache object root ``cache_dir`` with
-    ``checkout_modes`` meets, as ``restore_tracked`` and `pivot checkout` call it, from reads
-    alone, in that call's order (``cache.restore_problem``): with ``foreseen``, the caches whose
-    links the run's registration refuses, the restore's lock in its state directory and the
-    directories the restores started before this one make writable; with the swap check of
-    ``project_root`` that each backup a killed restore left meets (``ownership.refuse_swap``);
-    and with only the objects the cache holds now. Then, for a directory, the read of the whole
-    tree the restore links as it is (``_linked_tree``). The call is foreseen on a copy of
-    ``foreseen.writable``, whose bits join ``foreseen.writable`` only where the restore meets
-    nothing: the run's plan (``check_tracked``) and `pivot checkout`'s expansion
-    (``cli.helpers.restorable_tracked_files``) each give the restores they start after it the
-    bits of the ones that come back."""
+    """What ``cache.restore_from_cache`` of tracked path ``path`` (``record``, a directory listed
+    as ``members``), missing, or present where `pivot checkout --force` replaces it, from the
+    cache object root ``cache_dir`` with ``checkout_modes`` meets, as ``restore_tracked`` and
+    `pivot checkout` call it, from reads alone, in that call's order (``cache.restore_problem``):
+    with ``foreseen``, the caches whose links the run's registration refuses, the restore's lock
+    in its state directory and the directories the restores started before this one make
+    writable; with the swap check of ``project_root`` that each backup a killed restore left meets
+    (``ownership.refuse_swap``); and with only the objects the cache holds now. Then, for a
+    directory, the read of the whole tree the restore links as it is (``_linked_tree``). The call
+    is foreseen on a copy of ``foreseen.writable``, whose bits join ``foreseen.writable`` only
+    where the restore meets nothing: the run's plan (``check_tracked``) and `pivot checkout`'s
+    expansion (``cli.helpers.restorable_tracked_files``) each give the restores they start after
+    it the bits of the ones that come back. A present file that already is the checkout of a mode
+    the restore tries is left as it is, setting no bit (``cache.restore_problem``)."""
     target = ownership.ForcedRestore(
         replacement=ownership.tracked_restore(path),
         restored=record,

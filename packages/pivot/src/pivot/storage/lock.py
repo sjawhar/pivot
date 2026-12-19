@@ -56,7 +56,7 @@ from pivot.types import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Iterator, Mapping
+    from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
     from collections.abc import Set as AbstractSet
 
     from pivot.run_history import OutputHashEntry
@@ -1472,22 +1472,26 @@ class StageLock:
         It is not evidence for removing an instance (``expansion.recorded_instance_of``)."""
         return self._read_path != self.path
 
-    def write_problem(self) -> OSError | None:
+    def write_problem(
+        self, bit_set: Callable[[pathlib.Path], bool] | None = None
+    ) -> OSError | None:
         """The error ``write`` meets before it writes anything, as reads tell, or None: a
         filesystem mounted read-only where the lock's replace lands
         (``state_dir.entry_on_read_only``), named by the lock; the error making the lock's
         directory meets (``state_dir.made_dirs_problem``, as ``cache.atomic_write_file``'s
-        ``config.make_dirs`` meets it); a directory there this user
-        cannot write in and search, named by the lock. A write's files are staged under random
-        names, so ``write`` checks this first, and a prediction of the write, which writes
+        ``config.make_dirs`` meets it, with a prediction's ``bit_set``); a directory there this
+        user cannot write in and search, named by the lock. A write's files are staged under
+        random names, so ``write`` checks this first, and a prediction of the write, which writes
         nothing, ends with the same error."""
         if state_dir_mod.entry_on_read_only(self.path):
             return state_dir_mod.os_error(errno.EROFS, self.path)
         directory = self.path.parent
-        problem = state_dir_mod.made_dirs_problem(directory)
+        problem = state_dir_mod.made_dirs_problem(directory, bit_set)
         if problem is not None:
             return problem
-        if os.path.isdir(directory) and not os.access(directory, os.W_OK | os.X_OK):
+        if os.path.isdir(directory) and not state_dir_mod.effective_access(
+            directory, os.W_OK | os.X_OK
+        ):
             return state_dir_mod.os_error(errno.EACCES, self.path)
         return None
 

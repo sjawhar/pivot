@@ -14,6 +14,8 @@ if TYPE_CHECKING:
     import threading
     from collections.abc import Callable, Iterable, Mapping
 
+    from pivot import explain
+
 
 def _record(
     hashed: listing.HashedDirectory, hashed_dirs: dict[str, listing.HashedDirectory] | None
@@ -285,12 +287,13 @@ class WorkspaceStore:
         *,
         foreseen: cache.ForeseenRestores,
         removed: list[pathlib.Path],
+        state_dir: pathlib.Path,
     ) -> OSError | None:
-        """The error ``remove_outputs`` of ``paths`` raises, as reads tell, or None: each path's
-        removal in order, with its check (``cache.remove_output_problem``, in the cache as
-        ``claims`` reads it), each chmod it makes kept in ``foreseen.writable`` and each entry it
-        deletes before it fails in ``removed``. A check's refusal is raised, as ``remove_outputs``
-        raises it."""
+        """The error ``remove_outputs`` of ``paths`` with its locks in ``state_dir``, the stage's
+        state directory, raises, as reads tell, or None: each path's removal in order, with its
+        check (``cache.remove_output_problem``, in the cache as ``claims`` reads it), each chmod
+        it makes kept in ``foreseen.writable`` and each entry it deletes before it fails in
+        ``removed``. A check's refusal is raised, as ``remove_outputs`` raises it."""
         for path in paths:
             target = self._output_target(path, stage, claims, None, claims["published"])
             problem = cache.remove_output_problem(
@@ -298,6 +301,7 @@ class WorkspaceStore:
                 functools.partial(ownership.refuse_swap, self._project_root, target),
                 foreseen,
                 removed,
+                state_dir=state_dir,
             )
             if problem is not None:
                 return problem
@@ -461,6 +465,7 @@ class WorkspaceStore:
         claims: ownership.StageClaims | None = None,
         foreseen: cache.ForeseenRestores | None = None,
         published: cache.Published,
+        removed: explain.RemovedPaths | None = None,
     ) -> None:
         """Raise what ``restore_from_cache`` of ``ref`` meets before it writes anything, as reads
         tell: a prediction, which restores nothing, ends where and as the restore ends, reading
@@ -469,8 +474,10 @@ class WorkspaceStore:
         ``ownership.refuse_output_replacements``), the checks the restore makes before it calls
         ``cache.restore_from_cache`` (``cache.restore_preflight_problem``), then, with the
         prediction's ``foreseen``, what that call meets that a read tells
-        (``cache.restore_problem``)."""
-        self._restore_target(ref, output_hash, members, claims, foreseen, published)
+        (``cache.restore_problem``). Its ownership checks read each path of ``removed`` (a
+        prediction's; the paths the run's removals of instances no plan holds delete first) as
+        gone."""
+        self._restore_target(ref, output_hash, members, claims, foreseen, published, removed)
 
     def _restore_target(
         self,
@@ -480,6 +487,7 @@ class WorkspaceStore:
         claims: ownership.StageClaims | None,
         foreseen: cache.ForeseenRestores | None,
         published: cache.Published,
+        removed: explain.RemovedPaths | None = None,
     ) -> _RestoreTarget | None:
         """The checks a restore of ``ref`` makes before it writes, all reads (``restore_problem``),
         each ``.pvt`` read as the run's downloads leave the cache (``published``): with a
@@ -497,6 +505,8 @@ class WorkspaceStore:
         output_path = self._resolve_output_path(ref)
         target = self._output_target(output_path, ref.identity.producer, claims, None, published)
         target["restored"] = output_hash
+        if removed is not None:
+            target["removed"] = removed
         replacement = target["replacement"]
         if members is not None:
             target["restored_members"] = members
@@ -507,6 +517,7 @@ class WorkspaceStore:
                 path, claims, restored=output_hash, restored_members=members
             ),
             published=published,
+            removed=removed,
         )
 
         stale_writable = set[pathlib.Path]()

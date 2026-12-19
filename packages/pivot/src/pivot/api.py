@@ -151,17 +151,21 @@ def stage_decisions(
 
     ``skip`` means its lock and workspace outputs match; ``restore`` restores outputs from the
     cache under a matching lock; ``run_cache`` restores a matching local or remote row. ``run``
-    executes code, ``cannot_run`` names a refusal, and ``waits`` needs its direct producers first.
+    executes code, ``cannot_run`` names a refusal, and ``waits`` needs other stages first: its
+    direct producers, or a mapped stage that waits whose existing instance holds a path it reads.
     Where ``pivot repro`` refuses before any stage on the project's state directory (no state
     database there and none can be made, as for a ``core.state_dir`` path that cannot be a
     directory), every stage is ``cannot_run`` with that error as its reason. A state database
     there that this user cannot write, such as a read-only replica, is read, and refuses nothing.
     The list includes instances and mapped stages not yet expanded, but no orphaned instance.
     Each row has ``stage``, ``outcome``, ``source``, ``reason``, ``run_key`` and ``waits_on``.
-    A run key is the 64-hex key when inputs are known, otherwise None. ``waits_on`` names only
-    the direct producers that are not current: one whose decision is run, waits or cannot_run,
-    and one whose step failed after its decision returned, which keeps that decision's outcome,
-    run key and source, with the error as its reason. Other outcomes have no waits.
+    A run key is the 64-hex key when inputs are known, otherwise None. ``waits_on`` names the
+    direct producers that are not current: one whose decision is run, waits or cannot_run, and
+    one whose step failed after its decision returned, which keeps that decision's outcome, run
+    key and source, with the error as its reason. One case names a stage that is no direct
+    producer: a stage that reads a path an existing instance of a waiting mapped stage holds, by
+    that instance's lock, waits on that mapped stage, whose expansion may remove the path. Other outcomes
+    have no waits.
 
     Each target names a stage, a mapped stage or an instance (``<mapped stage>@<key>``) as every
     command takes it (``names.resolve_target``): by its whole name, or by the part after a ``/``

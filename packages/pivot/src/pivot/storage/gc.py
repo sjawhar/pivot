@@ -903,7 +903,7 @@ def resolve_scopes(
     for path in extra:
         root = path.resolve()
         marker = root / ".pivot"
-        if not (marker.is_dir() and os.access(marker, os.R_OK | os.X_OK)):
+        if not (marker.is_dir() and state_dir_mod.effective_access(marker, os.R_OK | os.X_OK)):
             raise exceptions.CacheCollectionRefusedError(refusal_not_a_project(cache_dir, root))
         # This project's resolver, not `.pivot`, defines the current state directory. It creates
         # nothing, so a missing or unreadable directory refuses rather than looking empty.

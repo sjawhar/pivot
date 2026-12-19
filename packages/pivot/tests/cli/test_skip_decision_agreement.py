@@ -128,6 +128,23 @@ def _helper_plan(params: _Params) -> Annotated[dict[str, str], compose.directory
     return {f"{name}.txt": name for name in params.value.split()}
 
 
+def _helper_names(params: _Params) -> Annotated[dict[str, str], compose.directory]:
+    return {f"{name}.txt": name for name in params.value.split()}
+
+
+def _helper_pack(raw: str) -> Annotated[dict[str, str], compose.directory]:
+    return {"entry.txt": raw}
+
+
+def _helper_use(raw: str, seen: str) -> str:
+    return raw + seen
+
+
+# The file of test/pack@x that each instance of test/use reads (the ``removable`` pipeline), as
+# an input of its own and no stage's output
+_REMOVABLE = "data/test/pack@x/entry.txt"
+
+
 def _helper_hash_read(pin: str) -> str:
     return pivot.read_by_hash(pin.strip()).read_text()
 
@@ -252,6 +269,30 @@ def _project(
             args={"read": {"raw": "pipeline.map(plan_out)"}},
         )
         _params(root, {"test/plan": {"value": "a b"}})
+    elif pipeline == "removable":
+        # test/pack is mapped over test/plan's files and test/use over test/names'; the run and
+        # every prediction reach test/pack before test/use, and test/use's instances after both
+        helpers.create_pipeline_py(
+            [_helper_plan, _helper_pack, _helper_names, _helper_use],
+            path=root,
+            names={
+                "_helper_plan": "plan",
+                "_helper_pack": "pack",
+                "_helper_names": "names",
+                "_helper_use": "use",
+            },
+            extra_code=params,
+            args={
+                "pack": {"raw": "pipeline.map(plan_out)"},
+                "use": {
+                    "raw": "pipeline.map(names_out)",
+                    "seen": f"pipeline.input('seen', path='{_REMOVABLE}')",
+                },
+            },
+        )
+        _params(root, {"test/plan": {"value": "a b x"}, "test/names": {"value": "k"}})
+        # With more workers a run can settle test/use's instances before test/pack expands
+        helpers.ok(_cli(root, "config", "set", "core.max_workers", "1"))
     elif pipeline == "hash":
         helpers.create_pipeline_py(
             [_helper_hash_read],
@@ -303,12 +344,16 @@ def _seed_project(
 ) -> tuple[pathlib.Path, dict[str, str]]:
     """The project ``name`` names, built under ``base``: ``_commit_project``'s for ``commit``,
     else ``_project``'s pipeline of that name (with ``beside``), run once (``_seed``) where
-    ``seeded``; and the run key of each stage that run reported (none for ``commit``, nor for a
-    project not seeded)."""
+    ``seeded``, ``removable`` after a run in leave-out mode; and the run key of each stage that
+    run reported (none for ``commit``, nor for a project not seeded)."""
     base.mkdir()
     if name == "commit":
         return _commit_project(base), {}
     root = _project(base, name, beside=beside)
+    if seeded and name == "removable":
+        # A run refuses to start without the file of test/pack@x that test/use reads as an
+        # input; one in leave-out mode leaves test/use out and runs test/pack
+        _seed(root, "--all", "--keep-going")
     return root, _seed(root) if seeded else {}
 
 
@@ -1972,6 +2017,31 @@ def test_read_objects_known_on_the_current_remote_are_skip(
         assert requests == []
 
 
+def test_status_remote_decides_on_the_remote_index_it_corrects(
+    tmp_path: pathlib.Path,
+    remote_seeds: _RemoteSeeds,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The fresh clone's cache lacks the object test/read read by hash, and its remote index
+    records that object on its remote, which holds nothing: a decision skips test/read on the
+    index's word. `pivot status --remote` corrects the index to the remote's listing, dropping
+    that entry, before it decides the stages it shows: it runs test/read, as the `pivot repro`
+    after it does, at the same run key."""
+    root, remote = remote_seeds.missing_read(tmp_path, monkeypatch, _helper_index_nothing)
+    lost = helpers.s3_bucket(remote.env["AWS_ENDPOINT_URL"]).remote
+    helpers.ok(_cli(root, "config", "set", "remotes.origin", lost.url))
+    _index_read_object(root, lost.url)
+    assert [(row["stage"], row["outcome"]) for row in _api_rows(root)] == [("test/read", "skip")]
+    shown = _cli(root, "status", "--remote", "--json")
+    helpers.ok(shown)
+    rows = json.loads(shown.stdout)["stages"]
+    ran = _run(root)
+    assert {row["name"]: _seen(row, row["upstream_stale"]) for row in rows} == {
+        "test/read": ran["test/read"]
+    }
+    assert ran["test/read"].outcome == "run"
+
+
 def test_a_chain_below_a_stage_that_runs_waits(tmp_path: pathlib.Path, seeds: _Seeds) -> None:
     root, _ = seeds.copy(tmp_path, "chain")
     _params(root, {"test/a": {"value": "new"}})
@@ -2173,6 +2243,59 @@ def test_a_mapped_stage_whose_producer_is_current_or_restored_from_a_row_is_expa
     assert {row["stage"]: _seen(row, row["waits_on"]) for row in after} == {
         stage: Seen("skip", seen.run_key, []) for stage, seen in expected.items()
     }
+
+
+def test_a_stage_reading_a_path_a_waiting_mapped_stage_may_remove_waits_on_it(
+    tmp_path: pathlib.Path, seeds: _Seeds
+) -> None:
+    """test/plan's params go from keys a, b and x to a and b, so it runs, and its new listing is
+    known only once it has run: test/pack, mapped over its files, waits. test/use, mapped over the
+    files of test/names, which is current, expands into test/use@k, which comes after test/pack
+    in the order and reads, with no producer, the file test/pack@x's lock records
+    (``_REMOVABLE``). With one worker the run runs test/plan, expands test/pack, removing
+    test/pack@x, and fails test/use@k, whose input is gone; with more, test/use@k can settle
+    first and skip. So every surface gives test/use@k `waits` on test/pack, whose expansion can
+    remove that file, and no run key. Once test/pack has run, the decision of test/use@k is the
+    run's (`cannot_run`), and a run of test/use@k alone refuses before any stage, its input
+    gone."""
+    root, _ = seeds.copy(tmp_path, "removable")
+    _params(root, {"test/plan": {"value": "a b"}, "test/names": {"value": "k"}})
+    predicted = _prediction(root)
+    _outcome(
+        predicted,
+        {"test/plan": "run", "test/names": "skip", "test/pack": "waits", "test/use@k": "waits"},
+    )
+    for rows in predicted.values():
+        assert rows["test/pack"] == Seen("waits", None, ["test/plan"])
+        assert rows["test/use@k"] == Seen("waits", None, ["test/pack"])
+    ran = _run(root)
+    assert ran["test/plan"] == predicted["api"]["test/plan"]
+    assert ran["test/use@k"] == Seen("cannot_run", None, [])
+    assert isinstance(predicted, _Predicted)
+    assert predicted.leave_out_ran is not None
+    assert predicted.leave_out_ran["test/use@k"] == ran["test/use@k"]
+    before = predicted.before_run
+    assert before is not None
+    _seed(before, "test/pack")
+    after = {row["stage"]: _seen(row, row["waits_on"]) for row in _api_rows(before, ["test/use@k"])}
+    assert after["test/use@k"] == ran["test/use@k"]
+    refused = _cli(before, "repro", "test/use@k", "--json")
+    assert refused.returncode == 1, refused.stdout + refused.stderr
+    events = helpers.jsonl_events(refused.stdout)
+    assert [event for event in events if event["type"] == "stage_start"] == [], events
+
+
+def test_a_stage_reading_a_path_an_expanded_mapped_stage_keeps_does_not_wait(
+    tmp_path: pathlib.Path, seeds: _Seeds
+) -> None:
+    """The control of the test above: test/plan is current, so test/pack expands over keys a, b
+    and x and keeps test/pack@x. test/use@k, reading the file test/pack@x's lock records, waits
+    on nothing: every surface skips it, as the run does, and every other stage too."""
+    root, _ = seeds.copy(tmp_path, "removable")
+    predicted = _prediction(root)
+    stages = ("test/plan", "test/names", "test/pack@a", "test/pack@b", "test/pack@x", "test/use@k")
+    _outcome(predicted, dict.fromkeys(stages, "skip"))
+    assert_agree(predicted, _run(root))
 
 
 def test_pivot_run_after_an_upstream_output_edited_by_hand_is_run(

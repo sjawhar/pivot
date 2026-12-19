@@ -1003,7 +1003,7 @@ def _stale_cleanup_writable(directory: pathlib.Path, made_writable: set[pathlib.
     (``removal.clear_problem``): that removal passes over every error, so it refuses nothing, but
     the run keeps each bit it sets. A directory this process cannot list is the directory
     restore's own refusal (``restore_problem``)."""
-    if not os.path.isdir(directory) or not os.access(directory, os.R_OK):
+    if not os.path.isdir(directory) or not state_dir_mod.effective_access(directory, os.R_OK):
         return
     for stale in _stale_restore_temps(directory):
         with contextlib.suppress(OSError):
@@ -1441,13 +1441,13 @@ def staging_problem(cache_path: pathlib.Path) -> OSError | None:
             return state_dir_mod.os_error(errno.ENXIO, lock_path)
         if stat.S_ISREG(found.st_mode) and state_dir_mod.on_read_only(lock_path):
             return state_dir_mod.os_error(errno.EROFS, lock_path)
-        if not os.access(lock_path, os.R_OK):
+        if not state_dir_mod.effective_access(lock_path, os.R_OK):
             return state_dir_mod.os_error(errno.EACCES, lock_path)
         swept = found.st_mtime
     if (
         time.time() - swept >= _CACHE_SWEEP_INTERVAL
         and os.path.isdir(prefix_dir)
-        and not os.access(prefix_dir, os.R_OK)
+        and not state_dir_mod.effective_access(prefix_dir, os.R_OK)
     ):
         return state_dir_mod.os_error(errno.EACCES, prefix_dir)
     number = state_dir_mod.creation_errno(prefix_dir)
@@ -1699,6 +1699,27 @@ def _stage_checkout(
         os.chmod(tmp_path, 0o755 if executable else 0o644)
 
 
+def _already_checked_out(
+    path: pathlib.Path, cache_path: pathlib.Path, checkout_mode: CheckoutMode
+) -> os.stat_result | None:
+    """The stat (following a symlink) of the entry at ``path`` where it already is the
+    ``checkout_mode`` checkout of the cache object at ``cache_path``, else None: in SYMLINK mode a
+    symlink that resolves to the object, in HARDLINK mode the object's own inode reached through
+    no symlink (``_is_same_file``); a COPY is never one. ``_checkout_from_cache`` leaves such an
+    entry as it is, staging, chmodding and renaming nothing, and a prediction of the checkout
+    reads the same test (``_checkout_problem``)."""
+    if checkout_mode == CheckoutMode.SYMLINK and path.is_symlink():
+        with contextlib.suppress(OSError):
+            if path.resolve() == cache_path.resolve():
+                return path.stat()
+    elif checkout_mode == CheckoutMode.HARDLINK and path.exists() and not path.is_symlink():
+        with contextlib.suppress(OSError):
+            linked = path.stat()
+            if _is_same_file(linked, cache_path):
+                return linked
+    return None
+
+
 def _checkout_from_cache(
     path: pathlib.Path,
     cache_path: pathlib.Path,
@@ -1709,7 +1730,8 @@ def _checkout_from_cache(
     before_swap: Callable[[pathlib.Path], None] | None = None,
     cache_root: CacheRoot | None = None,
 ) -> os.stat_result:
-    """Create link or copy at path atomically, so readers never see a partial file.
+    """Create link or copy at path atomically, so readers never see a partial file. An entry at
+    path that already is that link (``_already_checked_out``) is left as it is.
 
     Args:
         staging_path: Where to build the link or copy before renaming it over path.
@@ -1723,16 +1745,9 @@ def _checkout_from_cache(
         The stat (following symlinks) of what now stands at path, taken before it was renamed
         there: the rename keeps the inode, so a write after it does not match this stat.
     """
-    # Idempotency: skip if already correctly linked
-    if checkout_mode == CheckoutMode.SYMLINK and path.is_symlink():
-        with contextlib.suppress(OSError):
-            if path.resolve() == cache_path.resolve():
-                return path.stat()
-    elif checkout_mode == CheckoutMode.HARDLINK and path.exists() and not path.is_symlink():
-        with contextlib.suppress(OSError):
-            linked = path.stat()
-            if _is_same_file(linked, cache_path):
-                return linked
+    linked = _already_checked_out(path, cache_path, checkout_mode)
+    if linked is not None:
+        return linked
 
     tmp_path = staging_path or path.parent / f"{_RESTORE_TEMP_PREFIX}{secrets.token_hex(8)}"
     try:
@@ -2960,10 +2975,14 @@ class ForeseenRestores(NamedTuple):
     """Each directory whose owner write bit the run's earlier restores set, in which this user
     can then write: a cleanup's chmod (``removal.clear_problem``) and a file checkout's
     (``_checkout_problem``), each kept from the point the run sets it, whatever that restore
-    meets after. The tracked restores' plans start it (``executor.core.MissingTrackedFiles``)."""
+    meets after, under the name of the directory the chmod reached, so it holds for every path
+    that reaches that directory (``removal.keep_write_bit``). The tracked restores' plans start
+    it (``executor.core.MissingTrackedFiles``)."""
     state_dir: pathlib.Path
-    """The run's project state directory, whose ``locks`` directory holds each restore's lock
-    (``restore_lock``)."""
+    """The run's project state directory, whose ``locks`` directory holds the lock of each
+    restore the run makes (``restore_lock``): a stage output's, a run-cache row's and a tracked
+    path's. A removal of an instance's outputs takes its locks in its stage's state directory
+    (``remove_output_problem``)."""
 
 
 class _Checkout(NamedTuple):
@@ -3030,10 +3049,10 @@ def restore_preflight_problem(
     directories its earlier restores made writable, and ``stale_writable``, which gains them with
     those chmods where every check passes: ``restore_problem`` records it at the point of the
     call that makes the chmods, so a tree lookup that fails first leaves none."""
-    problem = _parent_dirs_problem(path.parent)
+    made = set[pathlib.Path]() if foreseen is None else set(foreseen.writable)
+    problem = _parent_dirs_problem(path.parent, made)
     if problem is not None:
         return problem
-    made = set[pathlib.Path]() if foreseen is None else set(foreseen.writable)
     if "nfiles" in output_hash:
         _stale_cleanup_writable(path.parent, made)
     problem = _write_problem(path, made, replaces="nfiles" not in output_hash)
@@ -3043,7 +3062,7 @@ def restore_preflight_problem(
         cache_path = resolve_cache_object_path(cache_dir, output_hash["hash"])
         if (
             cache_path is not None
-            and not os.access(cache_path, os.R_OK)
+            and not state_dir_mod.effective_access(cache_path, os.R_OK)
             and _opens_object(
                 cache_path,
                 bool(output_hash["isexec"]),
@@ -3066,12 +3085,18 @@ class UnwritableDirectoryError(PermissionError):
         return f"this user cannot write in {self.filename}"
 
 
-def _parent_dirs_problem(directory: pathlib.Path) -> OSError | None:
+def _parent_dirs_problem(
+    directory: pathlib.Path, made_writable: Collection[pathlib.Path]
+) -> OSError | None:
     """The error a restore's make of ``directory``, with each missing directory above it, meets
-    (``state_dir.made_dirs_problem``), as reads tell, or None. Where it cannot make one in the
-    existing directory above it, which this user cannot write in and search, that directory is
-    named (``UnwritableDirectoryError``), as ``_write_problem`` names it."""
-    problem = state_dir_mod.made_dirs_problem(directory)
+    (``state_dir.made_dirs_problem``), as reads tell, or None, an existing directory whose owner
+    write bit a chmod of the run set (``made_writable``, ``removal.bit_kept``) taking a new one.
+    Where it cannot make one in the existing directory above it, which this user cannot write in
+    and search, that directory is named (``UnwritableDirectoryError``), as ``_write_problem``
+    names it."""
+    problem = state_dir_mod.made_dirs_problem(
+        directory, functools.partial(removal.bit_kept, made_writable=made_writable)
+    )
     if problem is None or problem.errno != errno.EACCES or problem.filename is None:
         return problem
     made = pathlib.Path(problem.filename)
@@ -3163,14 +3188,15 @@ def restore_problem(  # noqa: PLR0913 - the output beside how its restore checks
     (``restore_preflight_problem``), and without it (a tracked restore, which makes no such
     checks) the removal is foreseen here; the make of the lock's directory and the open of its
     lock (``restore_lock``). Then the removal of what a killed restore left (``_cleanup_problem``).
-    Then each link or copy it checks out with ``checkout_modes``, in its order
-    (``_checkouts_problem``), then the rename of the entry at ``path`` aside before the staged
-    entry takes its place (``removal.swap_problem``). An object the cache does not hold yet is
-    foreseen as the run's download publishes it, read-only and not executable. Each directory the
-    call makes writable stays writable for the rest of the run, so ``foreseen.writable`` gains it
-    where the call makes it so, whatever the call meets after: in the stale temporaries' removal
-    (``_stale_cleanup_writable``), in its cleanup (``_cleanup_problem``) and at a file's first
-    staged entry (``_checkout_problem``).
+    Then each link or copy it checks out with ``checkout_modes``, in its order, and the rename of
+    the entry at ``path`` aside before the staged entry takes its place (``_checkouts_problem``,
+    ``removal.swap_problem``); a file whose entry at ``path`` already is the checkout of a mode it
+    tries is left as it is, with no staged entry and no rename (``_already_checked_out``). An
+    object the cache does not hold yet is foreseen as the run's download publishes it, read-only
+    and not executable. Each directory the call makes writable stays writable for the rest of the
+    run, so ``foreseen.writable`` gains it where the call makes it so, whatever the call meets
+    after: in the stale temporaries' removal (``_stale_cleanup_writable``), in its cleanup
+    (``_cleanup_problem``) and at a file's first staged entry (``_checkout_problem``).
 
     ``held_only`` says that only the objects the cache holds now are available (a tracked
     restore's, which downloads nothing): an object missing where the call looks it up gives
@@ -3194,10 +3220,14 @@ def restore_problem(  # noqa: PLR0913 - the output beside how its restore checks
             return False
     except OSError as error:
         return error
-    problem = _parent_dirs_problem(directory)
+    problem = _parent_dirs_problem(directory, foreseen.writable)
     if problem is not None:
         return problem
-    if "nfiles" in output_hash and os.path.isdir(directory) and not os.access(directory, os.R_OK):
+    if (
+        "nfiles" in output_hash
+        and os.path.isdir(directory)
+        and not state_dir_mod.effective_access(directory, os.R_OK)
+    ):
         # A directory restore lists the directory for its stale temporaries before it locks
         return state_dir_mod.os_error(errno.EACCES, directory)
     if "nfiles" in output_hash:
@@ -3205,9 +3235,9 @@ def restore_problem(  # noqa: PLR0913 - the output beside how its restore checks
             _stale_cleanup_writable(directory, foreseen.writable)
         else:
             foreseen.writable.update(stale_writable)
-    problem = _restore_lock_problem(path, foreseen.state_dir) or _cleanup_problem(
-        path, output_hash, before_swap, foreseen
-    )
+    problem = _restore_lock_problem(
+        path, foreseen.state_dir, foreseen.writable
+    ) or _cleanup_problem(path, output_hash, before_swap, foreseen)
     if problem is not None:
         return problem
     try:
@@ -3217,7 +3247,7 @@ def restore_problem(  # noqa: PLR0913 - the output beside how its restore checks
     except OSError as error:
         # A read of the whole tree (its lock file, its entries), which the restore raises
         found = error
-    if found is None:
+    if found is None and "nfiles" in output_hash:
         found = removal.swap_problem(path)
     if found is not None:
         return found
@@ -3269,16 +3299,21 @@ def _opens_object(
     return cached_isexec == executable or any(mode is CheckoutMode.COPY for mode in checkout_modes)
 
 
-def _restore_lock_problem(path: pathlib.Path, state_dir: pathlib.Path) -> OSError | None:
+def _restore_lock_problem(
+    path: pathlib.Path, state_dir: pathlib.Path, made_writable: Collection[pathlib.Path]
+) -> OSError | None:
     """The error the restore of ``path`` meets taking its lock in ``state_dir`` (``restore_lock``),
     as reads tell: the make of the ``locks`` directory, then the open of the lock file
-    (``artifact_lock.open_problem``, the same open). A lock another process holds only waits."""
+    (``artifact_lock.open_problem``, the same open), each with the owner write bits the run's
+    chmods before it set (``made_writable``, ``removal.bit_kept``). A lock another process holds
+    only waits."""
     lock_dir = state_dir / "locks"
-    problem = state_dir_mod.made_dirs_problem(lock_dir)
+    bit_set = functools.partial(removal.bit_kept, made_writable=made_writable)
+    problem = state_dir_mod.made_dirs_problem(lock_dir, bit_set)
     if problem is not None:
         return problem
     return artifact_lock.open_problem(
-        lock_dir / f"{_RESTORE_LOCK_PREFIX}{_restore_target_token(path)}"
+        lock_dir / f"{_RESTORE_LOCK_PREFIX}{_restore_target_token(path)}", bit_set
     )
 
 
@@ -3302,9 +3337,11 @@ def _checkouts_problem(  # noqa: PLR0913 - the output beside how its restore che
     file, as ``_restore_directory_from_cache`` falls back: with ``held_only``, a member's object
     missing then gives False, where the restore returns False. A directory restored file by file
     then makes its staging directory beside ``path`` (``tempfile.mkdtemp``); a file's restore
-    makes its staged entry there for each mode (``_write_problem``). Each file is checked out in
-    the restore's order (``_file_checkouts``). Where the restore makes hard links, the place they
-    land is read once (``_link_place``). An ``OSError`` of a read of the tree is raised."""
+    makes its staged entry there for each mode (``_write_problem``) and renames it over ``path``,
+    except where the entry at ``path`` already is that mode's checkout (``_checkout_problem``).
+    Each file is checked out in the restore's order (``_file_checkouts``). Where the restore makes
+    hard links, the place they land is read once (``_link_place``). An ``OSError`` of a read of
+    the tree is raised."""
     if tree is not None:
         assert members is not None, "a directory is restored from its listing"
         if _complete_tree(tree, members, cache_dir, stat_files=True) is not None:
@@ -3318,14 +3355,14 @@ def _checkouts_problem(  # noqa: PLR0913 - the output beside how its restore che
                 return None
         if held_only and _object_missing(output_hash, members, cache_dir, notice=False):
             return False
-    staging = _write_problem(path, foreseen.writable, replaces=not is_dir_hash(output_hash))
-    if staging is not None and is_dir_hash(output_hash):
+    staging = _write_problem(path, foreseen.writable, replaces="nfiles" not in output_hash)
+    if staging is not None and "nfiles" in output_hash:
         return staging
     # A file's checkout chmods a directory it may not write in, at its first staged entry
     rescued = (
         path.parent
         if staging is None
-        and not is_dir_hash(output_hash)
+        and "nfiles" not in output_hash
         and os.path.isdir(path.parent)
         and not removal.writable(path.parent, foreseen.writable)
         else None
@@ -3341,7 +3378,15 @@ def _checkouts_problem(  # noqa: PLR0913 - the output beside how its restore che
             modes = copied
         if place is None and CheckoutMode.HARDLINK in modes:
             place = _link_place(path.parent)
-        problem = _checkout_problem(checkout, modes, place, staging, rescued, foreseen.writable)
+        problem = _checkout_problem(
+            checkout,
+            modes,
+            place,
+            staging,
+            rescued,
+            foreseen.writable,
+            in_place="nfiles" not in output_hash,
+        )
         if problem is not None:
             return problem
     return None
@@ -3354,6 +3399,8 @@ def _checkout_problem(  # noqa: PLR0913 - the checkout beside where its staged e
     staging: OSError | None,
     rescued: pathlib.Path | None,
     writable: set[pathlib.Path],
+    *,
+    in_place: bool,
 ) -> OSError | exceptions.CacheError | None:
     """The refusal ``_checkout_with_fallback`` of ``checkout`` with ``checkout_modes`` meets, as
     reads tell, mode by mode, as it falls back from a mode that fails with ``FALLBACK_ERRNO`` and
@@ -3368,7 +3415,14 @@ def _checkout_problem(  # noqa: PLR0913 - the checkout beside where its staged e
     writable there (``_checkout_from_cache``), and ``writable`` keeps that bit. An object the
     cache does not hold yet is read as the run's download publishes it: read-only, not
     executable, in the cache's own directory. What only the attempt tells (a filesystem that
-    makes no hard link, a full disk) is the run's alone."""
+    makes no hard link, a full disk) is the run's alone.
+
+    ``in_place`` says that the checkout's link is the restored path itself, a single file's,
+    whose staged entry the mode that makes it renames over that path: each mode it tries first
+    reads whether the entry there already is its checkout, which it then leaves as it is, staging
+    nothing and setting no bit (``_already_checked_out``, the run's own test), and the mode that
+    makes its entry meets the rename's swap (``removal.swap_problem``). Without it the link names
+    a directory's member, which the restore stages in a fresh directory of its own."""
     try:
         found = os.stat(checkout.target) if checkout.held else None
     except OSError as error:
@@ -3387,20 +3441,22 @@ def _checkout_problem(  # noqa: PLR0913 - the checkout beside where its staged e
                     executable=checkout.executable,
                 )
             continue
+        if in_place and _already_checked_out(checkout.link, checkout.target, mode) is not None:
+            return None
         problem = (
             _hardlink_problem(checkout, found, place)
             if mode == CheckoutMode.HARDLINK and place is not None
             else None
         ) or staging
         if rescued is not None and (problem is None or problem.errno == errno.EPERM):
-            writable.add(rescued)
+            removal.keep_write_bit(writable, rescued)
         if problem is None and found is not None:
             try:
                 os.close(regular_file.open_regular_file(checkout.target))
             except OSError as error:
                 problem = error
         if problem is None:
-            return None
+            return removal.swap_problem(checkout.link) if in_place else None
         if problem.errno not in FALLBACK_ERRNO or is_last:
             return problem
     raise AssertionError("the last checkout mode returns or raises")
@@ -3450,7 +3506,7 @@ def _hardlink_problem(
         and found.st_uid != os.geteuid()
         and os.geteuid() != 0
         and _protected_hardlinks()
-        and not os.access(checkout.target, os.R_OK | os.W_OK)
+        and not state_dir_mod.effective_access(checkout.target, os.R_OK | os.W_OK)
     ):
         number = errno.EPERM
     else:
@@ -4035,23 +4091,26 @@ def remove_output_problem(
     before_remove: Callable[[pathlib.Path], None],
     foreseen: ForeseenRestores,
     removed: list[pathlib.Path],
+    *,
+    state_dir: pathlib.Path,
 ) -> OSError | None:
-    """The error ``remove_output_checked(path, before_remove, foreseen.state_dir)`` raises, as
-    reads tell, or None, step by step as ``_remove_checked`` takes them: the restore lock
-    (``_restore_lock_problem``); the backup a killed removal left at ``_locked_backup_path``,
-    kept where ``before_remove`` refuses it (``_backup_refusal``), else removed
-    (``removal.clear_problem``); nothing at ``path``, which removes nothing; a file or symlink,
-    checked (``before_remove``) and unlinked (``removal.clear_problem``, the unlink's chmod of its
-    parent included); a directory, renamed aside (``removal.rename_problem``, with that chmod),
-    checked, and removed under its backup name (``removal.clear_problem``), what is left going
-    back to ``path`` where that fails partway (``_put_back_checked``). Each chmod joins
-    ``foreseen.writable`` at the point the run makes it, whatever the removal meets after, and
-    ``removed`` receives each entry the removal deletes before it fails, a directory's named
+    """The error ``remove_output_checked(path, before_remove, state_dir)`` raises, as reads tell,
+    or None, step by step as ``_remove_checked`` takes them: the restore lock in ``state_dir``,
+    the state directory of the stage whose output it removes, which need not be the project's
+    ``foreseen.state_dir`` (``_restore_lock_problem``); the backup a killed removal left at
+    ``_locked_backup_path``, kept where ``before_remove`` refuses it (``_backup_refusal``), else
+    removed (``removal.clear_problem``); nothing at ``path``, which removes nothing; a file or
+    symlink, checked (``before_remove``) and unlinked (``removal.clear_problem``, the unlink's
+    chmod of its parent included); a directory, renamed aside (``removal.rename_problem``, with
+    that chmod), checked, and removed under its backup name (``removal.clear_problem``), what is
+    left going back to ``path`` where that fails partway (``_put_back_checked``). Each chmod
+    joins ``foreseen.writable`` at the point the run makes it, whatever the removal meets after,
+    and ``removed`` receives each entry the removal deletes before it fails, a directory's named
     under ``path``, since its backup holds the same entries in the same directory.
     ``before_remove`` raises its refusal. What reads cannot tell (a filesystem that cannot rename
     the directory, which the run removes in place, a mount point, a security module's refusal, a
     backup that cannot go back) is the run's alone (``removal.clear_problem``)."""
-    problem = _restore_lock_problem(path, foreseen.state_dir)
+    problem = _restore_lock_problem(path, state_dir, foreseen.writable)
     if problem is not None:
         return problem
     backup = _locked_backup_path(path, _restore_target_token(path))

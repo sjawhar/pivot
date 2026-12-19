@@ -1404,7 +1404,7 @@ def _opened_problem(path: pathlib.Path, *, follow: bool, needs: int) -> OSError 
     user. A FIFO opened to read and write does not wait."""
     if not os.path.lexists(path):
         return _creation_problem(path.parent)
-    if not os.access(path.parent, os.X_OK):
+    if not state_dir_mod.effective_access(path.parent, os.X_OK):
         return state_dir_mod.os_error(errno.EACCES, path)
     try:
         mode = os.stat(path).st_mode if follow else os.lstat(path).st_mode
@@ -1418,7 +1418,9 @@ def _opened_problem(path: pathlib.Path, *, follow: bool, needs: int) -> OSError 
         return state_dir_mod.os_error(errno.ENXIO, path)
     if stat.S_ISREG(mode) and state_dir_mod.on_read_only(path):
         return state_dir_mod.os_error(errno.EROFS, path)
-    return None if os.access(path, needs) else state_dir_mod.os_error(errno.EACCES, path)
+    if state_dir_mod.effective_access(path, needs):
+        return None
+    return state_dir_mod.os_error(errno.EACCES, path)
 
 
 def _replaced_problem(path: pathlib.Path) -> OSError | None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
 import pathlib
 from typing import TYPE_CHECKING, NamedTuple
@@ -336,7 +337,8 @@ class RestoredTracked(NamedTuple):
         )
 
 
-class RemovedPaths(NamedTuple):
+@dataclasses.dataclass(slots=True)
+class RemovedPaths:
     """The workspace paths the run's removals of instances no plan holds delete before a stage
     reads its dependencies, as a prediction, which removes nothing, reads its dependencies
     through them (``dependency_hashes``). One for each walk (``settle.Foresight.removed``),
@@ -364,10 +366,6 @@ class RemovedPaths(NamedTuple):
             self.at[path.parts] = path
             self.at[entry.parts] = path
             self.entries[entry.parts] = path
-
-    def __bool__(self) -> bool:
-        """Whether any path is recorded."""
-        return bool(self.entries)
 
     def deletes(self, dependency: pathlib.Path) -> bool:
         """Whether the removals delete ``dependency`` (absolute normalized): it is or lies inside
@@ -450,11 +448,8 @@ def _removed_members(
     delete each entry of ``removed`` that the directory holds: the entry and every member below
     it leave the listing, and a directory that held nothing else stays, empty. None for a
     directory that holds none."""
-    root = path_forms.resolved(store.checkout(ref)).parts
-    if not removed.entries.has_subtrie(root):
-        return None
-    gone = {"/".join(parts[len(root) :]) for parts in removed.entries.keys(prefix=root)}
-    return cache.filter_listing(members, lambda relpath, _is_dir: relpath in gone)["listing"]
+    after = stage_files.after_removals(store.checkout(ref), members, removed)
+    return None if after is None else after["listing"]
 
 
 def _listed_input_hash(
@@ -525,7 +520,7 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
             is not None
         }
     )
-    removals = removed if removed else None
+    removals = removed if removed is not None and removed.entries else None
     deleted = (
         []
         if removals is None

@@ -25,6 +25,8 @@ from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from pytest_mock import MockerFixture
+
 _EMPTY_PIPELINE = (
     "from pivot.compose import Pipeline\n\nwith Pipeline('test') as pipeline:\n    pass\n"
 )
@@ -653,6 +655,70 @@ def test_forced_checkout_expands_over_a_directory_a_tracked_replacement_makes_wr
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root writes into any directory")
+def test_forced_checkout_foresees_no_bit_for_a_tracked_file_its_checkout_leaves_in_place(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, mocker: MockerFixture
+) -> None:
+    """data/p is this user's, with its owner write bit clear. The tracked data/p/raw.csv is a hard
+    link of its cache object, its content unchanged since `pivot track`; p/plan's
+    directory output data/p/plan is gone, its lock matching, and so are the outputs of p/cut's
+    instances. `pivot checkout --force` replaces raw.csv with the default modes, HARDLINK first,
+    whose checkout finds that hard link already in place and leaves it as it is, making nothing
+    writable. The checkout's foresight (``cli_helpers.restorable_tracked_files``) reads the same
+    test, so it foresees no bit and the stage outputs do not wait for the tracked restores. Its
+    expansion (``cli_helpers.expand_mapped_stages``) then finds that p/plan's restore cannot make
+    its directory in data/p, as the run after it finds, and expands p/cut to no instance, as that
+    run does; the checkout fails on that restore."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "pipeline.py").write_text(_MAPPED_PLAN_PIPELINE)
+        folder = root / "data" / "p"
+        folder.mkdir(parents=True)
+        tracked = folder / "raw.csv"
+        tracked.write_text("x,y\n1,2\n")
+        result = runner.invoke(cli.cli, ["track", "data/p/raw.csv"])
+        assert result.exit_code == 0, result.output
+        result = runner.invoke(cli.cli, ["repro"])
+        assert result.exit_code == 0, result.output
+        instances = [folder / f"cut@{key}.txt" for key in ("a", "b")]
+        assert [instance.read_text() for instance in instances] == ["a!", "b!"]
+        record = track.read_pvt_file(track.get_pvt_path(tracked))
+        assert record is not None
+        cache_path = cache.get_cache_path(config.get_cache_dir() / "files", record["hash"])
+        tracked.unlink()
+        os.link(cache_path, tracked)
+        linked = tracked.stat()
+        shutil.rmtree(folder / "plan")
+        for instance in instances:
+            instance.unlink()
+        folder.chmod(0o555)
+        foresight = mocker.spy(cli_helpers, "restorable_tracked_files")
+        expansion = mocker.spy(cli_helpers, "expand_mapped_stages")
+
+        checked_out = runner.invoke(cli.cli, ["checkout", "--force"])
+        calls = (foresight.call_count, expansion.call_count)
+        restorable = foresight.spy_return
+        expanded = expansion.spy_return[0]["expanded"]
+        kept = tracked.stat()
+        mode = stat.S_IMODE(folder.stat().st_mode)
+        shown = runner.invoke(cli.cli, ["status", "--json"])
+        ran = runner.invoke(cli.cli, ["repro", "--jsonl"])
+
+    assert calls == (1, 1), "the checkout foresees its tracked restores and expands once"
+    assert (restorable.files, restorable.writable) == ({}, frozenset())
+    assert (kept.st_dev, kept.st_ino) == (linked.st_dev, linked.st_ino)
+    assert mode == 0o555, "the checkout's restore of raw.csv made nothing writable"
+    assert checked_out.exit_code == 1, checked_out.output
+    assert "Permission denied" in checked_out.output
+    reason = f"Permission denied: {folder}"
+    assert ran.exit_code == 1, ran.output
+    completed = helpers.completed_stages(ran.stdout)
+    assert (completed["p/plan"]["status"], completed["p/plan"]["reason"]) == ("failed", reason)
+    ran_instances = sorted(name for name in completed if name.startswith("p/cut@"))
+    assert expanded.get("p/cut", []) == ran_instances == [], (expanded, ran.stdout)
+    shown_rows = {row["name"]: row for row in json.loads(shown.stdout)["stages"]}
+    assert shown_rows["p/plan"]["reason"] == reason, shown_rows["p/plan"]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes into any directory")
 def test_checkout_foresees_a_tracked_restore_through_the_bit_one_started_before_it_sets(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
@@ -697,6 +763,84 @@ def test_checkout_foresees_a_tracked_restore_through_the_bit_one_started_before_
     assert list(restorable.files) == [str(raw), str(images)]
     assert restorable.linked == frozenset({str(images)})
     assert restorable.writable == frozenset({folder})
+
+
+def test_checkout_without_a_pipeline_restores_tracked_files_without_foreseeing_them(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, mocker: MockerFixture
+) -> None:
+    """A project with no pipeline has no stage output to wait for the tracked restores, so an
+    untargeted `pivot checkout` foresees none of them (``cli_helpers.restorable_tracked_files``),
+    and it still restores the missing tracked file."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        data = root / "data.txt"
+        data.write_text("tracked content")
+        result = runner.invoke(cli.cli, ["track", "data.txt"])
+        assert result.exit_code == 0, result.output
+        data.unlink()
+        foresight = mocker.spy(cli_helpers, "restorable_tracked_files")
+
+        checked_out = runner.invoke(cli.cli, ["checkout"])
+        restored = data.read_text()
+
+    assert checked_out.exit_code == 0, checked_out.output
+    assert restored == "tracked content"
+    assert foresight.call_count == 0
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes into any directory")
+@pytest.mark.parametrize(
+    ("mode", "in_order"),
+    [
+        pytest.param(0o555, True, id="a-tracked-restore-sets-a-bit"),
+        pytest.param(0o755, False, id="no-bit"),
+    ],
+)
+def test_checkout_restores_stage_outputs_after_the_tracked_paths_only_where_they_set_a_bit(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+    mode: int,
+    in_order: bool,
+) -> None:
+    """data/p holds p/make's output data/p/make.txt, committed (`pivot commit`, which runs
+    nothing) and now gone, and the tracked data/p/raw.csv, missing with a dangling symlink in its
+    place. An untargeted `pivot checkout` restores both. Where data/p is this user's with its
+    owner write bit clear, raw.csv's restore replaces that symlink and so makes data/p writable,
+    which make.txt's restore needs: the checkout foresees that bit
+    (``cli_helpers.restorable_tracked_files``) and restores the stage outputs only once the
+    tracked paths are back (``_checkout_restore.restore_groups``' ``in_order``). Where data/p is
+    writable no tracked restore sets a bit, so both groups run at once. Which of two groups run at
+    once reaches data/p first is a matter of timing, so the test reads the order the checkout asks
+    for rather than which restores land."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "pipeline.py").write_text(helpers.MAKE_USE_PIPELINE)
+        for relative, text in (
+            ("data/raw/in.txt", "text"),
+            ("data/p/make.txt", "TEXT"),
+            ("data/p/use.txt", "TEXT!"),
+        ):
+            (root / relative).parent.mkdir(parents=True, exist_ok=True)
+            (root / relative).write_text(text)
+        result = runner.invoke(cli.cli, ["commit"])
+        assert result.exit_code == 0, result.output
+        folder = root / "data" / "p"
+        raw = folder / "raw.csv"
+        raw.write_text("x,y\n1,2\n")
+        result = runner.invoke(cli.cli, ["track", "data/p/raw.csv"])
+        assert result.exit_code == 0, result.output
+        raw.unlink()
+        raw.symlink_to("gone.csv")
+        (folder / "make.txt").unlink()
+        folder.chmod(mode)
+        groups = mocker.spy(_checkout_restore, "restore_groups")
+
+        checked_out = runner.invoke(cli.cli, ["checkout"])
+        restored = [path.is_file() for path in (raw, folder / "make.txt")]
+
+    assert groups.call_count == 1
+    assert groups.call_args.kwargs["in_order"] is in_order
+    assert checked_out.exit_code == 0, checked_out.output
+    assert restored == [True, True]
 
 
 # =============================================================================

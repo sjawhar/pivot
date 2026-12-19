@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import random
 import sys
 from typing import TYPE_CHECKING
@@ -13,6 +14,7 @@ from pivot.engine.types import NodeType, StageExecutionState
 
 if TYPE_CHECKING:
     import types
+    from collections.abc import Callable, Iterator
 
 
 def _helper_init_scheduler(
@@ -723,3 +725,125 @@ def test_initialize_resets_stop_starting_new() -> None:
     assert scheduler.stop_starting_new is False, (
         "initialize() should reset stop_starting_new for watch-mode re-runs"
     )
+
+
+def _helper_stage_graph(order: list[str], edges: list[tuple[str, str]]) -> nx.DiGraph[str]:
+    graph: nx.DiGraph[str] = nx.DiGraph()
+    for name in order:
+        graph.add_node(engine_graph.stage_node(name), type=NodeType.STAGE)
+    for src, dst in edges:
+        artifact = f"artifact:{src}__{dst}"
+        graph.add_node(artifact, type=NodeType.ARTIFACT)
+        graph.add_edge(engine_graph.stage_node(src), artifact)
+        graph.add_edge(artifact, engine_graph.stage_node(dst))
+    return graph
+
+
+def _helper_every_stage_as_added(scheduler: Scheduler) -> Iterator[str]:
+    """Every stage of the schedule in order, then each one the schedule adds while this
+    iterates: a pass that reads every stage, finished or not."""
+    states = scheduler.stage_states
+    names = list(states)
+    position = 0
+    while True:
+        if position == len(names):
+            if len(states) == len(names):
+                return
+            names.extend(itertools.islice(states, len(names), None))
+        yield names[position]
+        position += 1
+
+
+def _helper_pass(
+    scheduler: Scheduler, names: Iterator[str], expand: Callable[[Scheduler], None]
+) -> list[str]:
+    """The stages one ready pass over ``names`` starts, as the engine's pass starts them: none
+    once new starts are stopped; the template ``t`` adds its instances (``expand``), which the
+    pass then reaches; each other stage that can start takes its resources."""
+    started = list[str]()
+    for name in names:
+        if scheduler.stop_starting_new:
+            break
+        if not scheduler.can_start(name):
+            continue
+        if name == "t":
+            expand(scheduler)
+            continue
+        scheduler.acquire_resources(name)
+        scheduler.set_state(name, StageExecutionState.PREPARING)
+        started.append(name)
+    return started
+
+
+@pytest.mark.parametrize("seed", range(24))
+def test_a_pass_from_the_first_unfinished_stage_starts_what_a_pass_over_every_stage_starts(
+    seed: int,
+) -> None:
+    """Two schedulers take the same random run, one pass after another: out-of-order
+    completions, failures, a template ``t`` whose instances join the schedule in the middle of a
+    pass, a completed stage that becomes ready again, a cancel in some runs, then a watch rerun
+    of part of the pipeline. Each pass over ``unfinished_in_order`` starts the stages, in the
+    order, that a pass over every stage of the schedule starts."""
+    rng = random.Random(seed)
+    order = [f"s{i}" for i in range(12)]
+    edges = [
+        (order[i], order[j]) for i in range(12) for j in range(i + 1, 12) if rng.random() < 0.2
+    ]
+    instances = ["t@a", "t@b", "t@c"]
+    graph = _helper_stage_graph(
+        [*order, "t", *instances],
+        [*edges, ("s3", "t"), ("s5", "t@b"), ("t@a", "t@c")],
+    )
+    cpu = 1 + seed % 3
+
+    def expand(scheduler: Scheduler) -> None:
+        scheduler.extend(instances, graph, stage_resources={name: {"cpu": 1} for name in instances})
+        scheduler.set_state("t", StageExecutionState.COMPLETED)
+        scheduler.on_stage_completed("t", failed=False)
+
+    first, every = Scheduler(), Scheduler()
+
+    def run(schedule: list[str]) -> None:
+        for scheduler in (first, every):
+            scheduler.initialize(
+                schedule,
+                graph,
+                stage_resources={name: {"cpu": 1} for name in schedule},
+                resource_capacity={"cpu": cpu},
+            )
+        running = list[str]()
+        reopened = False
+        for step in range(200):
+            started = _helper_pass(first, first.unfinished_in_order(), expand)
+            assert started == _helper_pass(every, _helper_every_stage_as_added(every), expand), (
+                seed,
+                step,
+            )
+            running.extend(started)
+            if seed % 4 == 0 and step == 3:
+                for scheduler in (first, every):
+                    scheduler.apply_cancel()
+                    scheduler.stop_starting_new = True
+            if not running:
+                assert first.stop_starting_new or all(
+                    not first.can_start(name) for name in first.stage_states
+                ), "a run that starts new stages ends only when no stage can start"
+                return
+            done = running.pop(rng.randrange(len(running)))
+            failed = rng.random() < 0.1
+            for scheduler in (first, every):
+                scheduler.release_resources(done)
+                scheduler.set_state(done, StageExecutionState.COMPLETED)
+                scheduler.on_stage_completed(done, failed=failed)
+            if (
+                not reopened
+                and step == 5
+                and first.get_state(schedule[0]) == (StageExecutionState.COMPLETED)
+            ):
+                reopened = True
+                for scheduler in (first, every):
+                    scheduler.set_state(schedule[0], StageExecutionState.READY)
+        raise AssertionError("the run did not end")
+
+    run([*order[:4], "t", *order[4:]])
+    run(order[::2])

@@ -1046,7 +1046,10 @@ async def test_object_sizes_names_each_size_and_none_for_an_object_the_bucket_la
     present, missing = _helper_hash(b"twelve bytes"), "0123456789abcdef"
     await _put(gcs_client, gcs_remote, present, b"twelve bytes")
 
-    assert await gcs_remote.object_sizes([present, missing]) == {present: 12, missing: None}
+    assert await gcs_remote.object_sizes([present, missing]) == (
+        [{"hash": present, "success": True}, {"hash": missing, "success": True}],
+        {present: 12, missing: None},
+    )
 
 
 async def _helper_metadata_refusing(
@@ -1064,12 +1067,13 @@ async def _helper_metadata_refusing(
     return await real(client, bucket, object_name, **request)
 
 
-async def test_object_sizes_gives_a_refused_objects_own_error_beside_the_others_size(
+async def test_object_sizes_gives_a_refused_objects_failed_result_beside_the_others_size(
     gcs_remote: gcs.GCSRemote, gcs_client: gcloud_storage.Storage, mocker: MockerFixture
 ) -> None:
     """Cloud Storage refuses one object's metadata request (403) and answers the other's in the
-    same batch: object_sizes gives the answered object its size, and the refused one its own
-    error, a refusal that names it."""
+    same batch: object_sizes gives the answered object its size, and the refused one a failed
+    result, as a failed download's, which names it with Google's message and finds no
+    unreachable remote."""
     refused, answered = "0123456789abcdef", _helper_hash(b"twelve bytes")
     await _put(gcs_client, gcs_remote, answered, b"twelve bytes")
     refused_key = keys.hash_to_key(gcs_remote.prefix, refused)
@@ -1082,12 +1086,19 @@ async def test_object_sizes_gives_a_refused_objects_own_error_beside_the_others_
         ),
     )
 
-    sizes = await gcs_remote.object_sizes([refused, answered], concurrency=1)
+    results, sizes = await gcs_remote.object_sizes([refused, answered], concurrency=1)
 
-    error = sizes[refused]
-    assert sizes[answered] == 12, sizes
-    assert isinstance(error, exceptions.RemoteAccessDeniedError), sizes
-    assert refused_key in str(error), error
+    failed, succeeded = results
+    assert sizes == {answered: 12}
+    assert succeeded == {"hash": answered, "success": True}
+    assert (failed["hash"], failed["success"], "connection_failed" in failed) == (
+        refused,
+        False,
+        False,
+    ), failed
+    assert "error" in failed, failed
+    assert refused_key in failed["error"], failed
+    assert "storage.objects.get" in failed["error"], failed
 
 
 async def _helper_put_encoded(
@@ -1115,7 +1126,10 @@ async def test_object_sizes_counts_the_decoded_download_of_an_object_stored_enco
     downloaded = tmp_path / "downloaded"
     await gcs_remote.download_file(encoded, downloaded)
 
-    assert await gcs_remote.object_sizes([encoded]) == {encoded: len(body)}
+    assert await gcs_remote.object_sizes([encoded]) == (
+        [{"hash": encoded, "success": True}],
+        {encoded: len(body)},
+    )
     assert downloaded.stat().st_size == len(body)
 
 
@@ -1123,7 +1137,7 @@ async def test_object_sizes_of_an_object_stored_encoded_fails_as_its_read_fails(
     gcs_remote: gcs.GCSRemote, gcs_client: gcloud_storage.Storage, mocker: MockerFixture
 ) -> None:
     """The read that sizes an object stored encoded fails as a failed metadata request does: the
-    object's answer is its error, here a 403, named with Google's message."""
+    object's answer is a failed result, here a 403, named with Google's message."""
     encoded = await _helper_put_encoded(gcs_client, gcs_remote, b"a listing line\n" * 64)
     mocker.patch.object(
         gcloud_storage.Storage,
@@ -1133,11 +1147,12 @@ async def test_object_sizes_of_an_object_stored_encoded_fails_as_its_read_fails(
         ),
     )
 
-    sizes = await gcs_remote.object_sizes([encoded])
+    results, sizes = await gcs_remote.object_sizes([encoded])
 
-    error = sizes[encoded]
-    assert isinstance(error, exceptions.RemoteConnectionError), sizes
-    assert "storage.objects.get" in str(error), error
+    (failed,) = results
+    assert (failed["hash"], failed["success"], sizes) == (encoded, False, {}), failed
+    assert "error" in failed, failed
+    assert "storage.objects.get" in failed["error"], failed
 
 
 def test_the_counting_reading_counts_each_attempts_bytes_and_holds_none() -> None:

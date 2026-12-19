@@ -1,8 +1,10 @@
 import contextlib
+import contextvars
 import logging
 import os
 import threading
 from collections.abc import Iterator
+from typing import override
 
 # The warnings given in this process, by logger name, path and check: the state of the file
 # (``mtime_ns``) they were given for, and their messages. A warning about another state drops
@@ -13,6 +15,9 @@ _given = dict[tuple[str, str, str], tuple[int, set[str]]]()
 _lock = threading.Lock()
 # How many ``held_back`` blocks each thread has open; a warning is held back while any is.
 _held = dict[int, int]()
+# Set in a context inside ``held_back_in_context``, where each ``holdable_logger`` drops its
+# records below ERROR
+_held_in_context = contextvars.ContextVar("held_in_context", default=False)
 
 
 def _reset_after_fork() -> None:
@@ -108,6 +113,40 @@ def held_back() -> Iterator[None]:
                 _held[ident] = depth
             else:
                 del _held[ident]
+
+
+class _HeldInContext(logging.Filter):
+    """Drop each record below ERROR logged in a context inside ``held_back_in_context``."""
+
+    @override
+    def filter(self, record: logging.LogRecord) -> bool:
+        return record.levelno >= logging.ERROR or not _held_in_context.get()
+
+
+_HELD_IN_CONTEXT = _HeldInContext()
+
+
+def holdable_logger(name: str) -> logging.Logger:
+    """The logger ``name``, which drops each record below ERROR logged inside
+    ``held_back_in_context`` in that block's context: one a walk's own warnings go through. Pass
+    it to no ``warn_once``: a record it drops would count as given, and never reach the run
+    beside the walk."""
+    logger = logging.getLogger(name)
+    logger.addFilter(_HELD_IN_CONTEXT)
+    return logger
+
+
+@contextlib.contextmanager
+def held_back_in_context() -> Iterator[None]:
+    """Hold back each record below ERROR that a ``holdable_logger`` logs inside the block, in this
+    context alone: a walk's warnings of a stage it does not show, while a run beside it in the
+    same process, in another thread or task, keeps its own. ``held_back`` holds a read's warning
+    process-wide instead."""
+    token = _held_in_context.set(True)
+    try:
+        yield
+    finally:
+        _held_in_context.reset(token)
 
 
 def reset() -> None:

@@ -564,21 +564,9 @@ class GCSRemote:
     async def bulk_readable(
         self, hashes: list[str], concurrency: int = batch.DEFAULT_CONCURRENCY
     ) -> dict[str, batch.Held]:
-        """``bulk_exists``'s check, from the same requests: Cloud Storage serves a download of an
-        object in every storage class, its archive classes too, so each object the bucket holds
-        is readable (``batch.present``)."""
-        return await batch.bulk_readable(
-            hashes,
-            concurrency,
-            open_client=self._client,
-            readable_one=self._exists,
-            list_readable=lambda client, key_prefix: batch.present(
-                self._iter_keys(client, key_prefix)
-            ),
-            prefix=self._prefix,
-            label="GCS",
-            metric="gcs.bulk_readable",
-        )
+        """``bulk_exists``'s answer: Cloud Storage serves a download of an object in every storage
+        class, its archive classes too, so each object the bucket holds is readable."""
+        return dict[str, batch.Held](await self.bulk_exists(hashes, concurrency))
 
     async def iter_hashes(self) -> AsyncIterator[str]:
         """Iterate over all cache hashes on remote (memory-efficient streaming)."""
@@ -686,17 +674,16 @@ class GCSRemote:
 
     async def object_sizes(
         self, hashes: list[str], concurrency: int = batch.DEFAULT_CONCURRENCY
-    ) -> dict[str, int | exceptions.RemoteError | None]:
-        """The size a download of each cache object of ``hashes`` gives, None for one the bucket
-        lacks, or the error of its request, each object's answer its own: from one metadata
-        request each, and for one stored encoded a download counted as it comes (``_size``,
-        ``batch.object_sizes``)."""
+    ) -> tuple[list[TransferResult], dict[str, int | None]]:
+        """The size a download of each cache object of ``hashes`` gives, from one metadata request
+        each, and for one stored encoded a download counted as it comes (``_size``): each
+        request's result, a failed one as a failed download's, and each size by hash, None for an
+        object the bucket lacks (``batch.object_sizes``)."""
         return await batch.object_sizes(
             hashes,
             concurrency,
             open_client=self._client,
             size_one=self._size,
-            label="GCS",
             metric="gcs.object_sizes",
         )
 

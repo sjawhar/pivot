@@ -14,7 +14,11 @@ loop, a directory whose listing cannot be read. A read-only mount, which this us
 is simulated on a directory (a filesystem is mounted at a directory): ``os.statvfs`` of each path
 at or below it reports ``ST_RDONLY``, ``os.access`` for writing refuses, each write there fails
 with ``EROFS`` and each LMDB open with ``lmdb.Error``, as on such a mount. An open that would wait
-on a FIFO with no writer ends the mode (``_Blocked``) instead of holding the test.
+on a FIFO with no writer ends the mode (``_Blocked``) instead of holding the test. A process whose
+real and effective ids differ, which this user cannot make either, is simulated on a directory:
+``os.access`` without ``effective_ids`` refuses each path at or below it, while with them it
+answers as the filesystem does, as for real ids that own nothing there and effective ids that
+own it all.
 
 For each fault both modes end alike: the same error class and whole message, the stages it names
 among them, or the same plan (``_Outcome``). The prediction writes nothing, and both read the
@@ -287,12 +291,15 @@ class _Recorder:
     """What one mode does on its copy at ``root``, each path relative to ``root``: its reads
     outside ``_REGIONS``, in order (``reads``), every path it reads (``read_paths``), its writes,
     and every path under ``root`` it touches. ``read_only`` holds the directories mounted
-    read-only (simulated), and ``write_faults`` the error number a write meets at each path, by
-    absolute path. Its methods stand in for the I/O entry points (``_recording``)."""
+    read-only (simulated), ``real_ids_refused`` the directories at and below which an access read
+    with the real ids is refused (simulated), and ``write_faults`` the error number a write meets
+    at each path, by absolute path. Its methods stand in for the I/O entry points
+    (``_recording``)."""
 
     root: str
     entries: dict[str, str] = dataclasses.field(default_factory=dict[str, str])
     read_only: tuple[str, ...] = ()
+    real_ids_refused: tuple[str, ...] = ()
     write_faults: dict[str, int] = dataclasses.field(default_factory=dict[str, int])
     reads: list[tuple[str, str]] = dataclasses.field(default_factory=list[tuple[str, str]])
     read_paths: set[str] = dataclasses.field(default_factory=set[str])
@@ -335,9 +342,7 @@ class _Recorder:
         return _helper_unkeyed(os.path.relpath(absolute, self.root), self.entries)
 
     def mounted_read_only(self, absolute: str) -> bool:
-        return any(
-            absolute == mount or absolute.startswith(mount + os.sep) for mount in self.read_only
-        )
+        return _helper_below(absolute, self.read_only)
 
     def read(self, op: str, path: _PathArgument, dir_fd: int | None = None) -> str | None:
         absolute = self.where(path, dir_fd)
@@ -416,8 +421,13 @@ class _Recorder:
 
     def os_access(self, path: Any, mode: int, **kwargs: Any) -> bool:
         absolute = self.read("access", path, kwargs.get("dir_fd"))
-        if mode & os.W_OK and absolute is not None and self.mounted_read_only(absolute):
-            return False
+        if absolute is not None:
+            if mode & os.W_OK and self.mounted_read_only(absolute):
+                return False
+            if not kwargs.get("effective_ids", False) and _helper_below(
+                absolute, self.real_ids_refused
+            ):
+                return False
         return _REAL["access"](path, mode, **kwargs)
 
     def os_statvfs(self, path: Any) -> os.statvfs_result:
@@ -481,6 +491,14 @@ class _Recorder:
     def made_region(self, factory: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         """``factory``'s function, each call of it a ``region``."""
         return functools.partial(self.region, factory(*args, **kwargs))
+
+
+def _helper_below(absolute: str, directories: tuple[str, ...]) -> bool:
+    """Whether ``absolute`` is one of ``directories`` or lies below one."""
+    return any(
+        absolute == directory or absolute.startswith(directory + os.sep)
+        for directory in directories
+    )
 
 
 @contextlib.contextmanager
@@ -581,11 +599,13 @@ def _helper_run(  # noqa: PLR0913 - the case: project, copy, mode, flags, writes
     writes: bool,
     fault: Callable[[pathlib.Path], tuple[str, ...]] | None = None,
     write_faults: dict[str, int] | None = None,
+    real_ids_refused: tuple[str, ...] = (),
 ) -> _Ran:
     """One mode's start on a fresh copy of ``project`` at ``where``, with ``fault`` made there
-    first (it returns the directories it mounts read-only) and ``write_faults`` (by path
-    relative to the root) at its writes. With ``--checkout-missing``, ``_GONE`` is missing,
-    for the restore to bring back."""
+    first (it returns the directories it mounts read-only), ``write_faults`` (by path relative
+    to the root) at its writes, and the access reads with the real ids refused at and below
+    ``real_ids_refused`` (relative to the root). With ``--checkout-missing``, ``_GONE`` is
+    missing, for the restore to bring back."""
     shutil.copytree(project, where, symlinks=True, copy_function=shutil.copy)
     entries = _helper_entries(where)
     if flags.checkout_missing:
@@ -600,6 +620,7 @@ def _helper_run(  # noqa: PLR0913 - the case: project, copy, mode, flags, writes
         str(where),
         entries,
         read_only=tuple(str(where / path) for path in read_only),
+        real_ids_refused=tuple(os.path.normpath(where / path) for path in real_ids_refused),
         write_faults={
             str(where / _helper_keyed(path, entries)): number
             for path, number in (write_faults or {}).items()
@@ -745,17 +766,36 @@ class _Compared(NamedTuple):
     predicted: _Ran
 
 
-def _helper_compare(
+def _helper_compare(  # noqa: PLR0913 - the case: project, copies, mode, flags and its faults
     project: pathlib.Path,
     scratch: pathlib.Path,
     mode: _Mode,
     flags: _Flags,
     fault: Callable[[pathlib.Path], tuple[str, ...]] | None = None,
+    *,
+    real_ids_refused: tuple[str, ...] = (),
 ) -> _Compared:
-    """The run's start and the prediction's on copies of ``project`` under ``fault``: they must
-    end alike and read alike, and the prediction must write nothing."""
-    run = _helper_run(project, scratch / "run", mode, flags, writes=True, fault=fault)
-    predicted = _helper_run(project, scratch / "predicted", mode, flags, writes=False, fault=fault)
+    """The run's start and the prediction's on copies of ``project`` under ``fault`` and
+    ``real_ids_refused`` (``_helper_run``): they must end alike and read alike, and the
+    prediction must write nothing."""
+    run = _helper_run(
+        project,
+        scratch / "run",
+        mode,
+        flags,
+        writes=True,
+        fault=fault,
+        real_ids_refused=real_ids_refused,
+    )
+    predicted = _helper_run(
+        project,
+        scratch / "predicted",
+        mode,
+        flags,
+        writes=False,
+        fault=fault,
+        real_ids_refused=real_ids_refused,
+    )
     _helper_discard(scratch / "run", scratch / "predicted")
     departures = list[str]()
     if predicted.outcome != run.outcome:
@@ -1003,3 +1043,36 @@ def test_a_prediction_makes_no_state_directory(tmp_path: pathlib.Path, built: pa
     assert predicted.recorder.writes == []
     assert (tmp_path / "run" / "elsewhere").is_dir(), "the run makes the state directory"
     assert predicted.outcome == run.outcome
+
+
+def _helper_restored_before(root: pathlib.Path) -> tuple[str, ...]:
+    """The lock file an earlier restore of ``_GONE`` left in the copy at ``root``
+    (``cache.restore_lock``), which a restore of it opens again."""
+    with cache.restore_lock(root / _GONE, root / ".pivot"):
+        pass
+    return ()
+
+
+@pytest.mark.parametrize(
+    "flags", [_FLAGS["base"], _FLAGS["checkout_missing"]], ids=["base", "checkout_missing"]
+)
+@pytest.mark.parametrize("mode", list(_MODES.values()), ids=list(_MODES))
+def test_both_starts_read_access_as_the_effective_ids_their_opens_use(
+    tmp_path: pathlib.Path, built: pathlib.Path, mode: _Mode, flags: _Flags
+) -> None:
+    """A process whose real ids may open nothing in the project and whose effective ids, which
+    its opens and writes use, hold this user's rights there: ``os.access`` without
+    ``effective_ids`` refuses every path in it. With the lock file an earlier restore of
+    ``_GONE`` left in place, the run's start and the prediction's read alike and end as both end
+    without that refusal, since each access read asks with the effective ids."""
+    fault_free = _helper_compare(built, tmp_path, mode, flags, _helper_restored_before)
+    compared = _helper_compare(
+        built, tmp_path, mode, flags, _helper_restored_before, real_ids_refused=(".",)
+    )
+
+    assert fault_free.departures == []
+    assert compared.departures == []
+    assert (compared.run.outcome, compared.predicted.outcome) == (
+        fault_free.run.outcome,
+        fault_free.predicted.outcome,
+    )

@@ -118,11 +118,12 @@ def used_modules(
         return loaders, loaded_source.modules_from_files(files)
     used = set[str]()
     stage_func = inspect.unwrap(func)
+    if loaded_source.coordinator_record(stage_func.__module__) is not None:
+        used.add(stage_func.__module__)
+        return manifest, used
     stage_file = inspect.getsourcefile(stage_func)
-    if (
-        loaded_source.coordinator_record(stage_func.__module__) is not None
-        or isinstance(stage_file, str)
-        and pathlib.Path(stage_file).resolve().is_relative_to(project_root)
+    if isinstance(stage_file, str) and pathlib.Path(stage_file).resolve().is_relative_to(
+        project_root
     ):
         used.add(stage_func.__module__)
     return manifest, used
@@ -279,6 +280,7 @@ def try_skip_via_run_cache(  # noqa: PLR0913 - the row's restore beside how far 
     restore: bool = True,
     published: cache.Published,
     foreseen: cache.ForeseenRestores | None = None,
+    removed: explain.RemovedPaths | None = None,
     stop: threading.Event | None = None,
 ) -> RunCacheSkipResult | None:
     """Restore all cached outputs from the run-cache row ``entry``: the local one
@@ -289,7 +291,9 @@ def try_skip_via_run_cache(  # noqa: PLR0913 - the row's restore beside how far 
     before it writes, as reads tell. ``published`` is what the run's downloads put into the cache
     before it restores (``cache.Published``; the run's is empty): the read objects' check and the
     restore read the cache as they leave it (``reads.unavailable``,
-    ``stage_files.restore_outputs_to_hashes``). Once ``stop`` is set, a wait for an output's
+    ``stage_files.restore_outputs_to_hashes``). A prediction's ``removed`` holds the paths the
+    run's removals of instances no plan holds delete first, which the outputs' check reads as
+    they leave the workspace (the run's is None). Once ``stop`` is set, a wait for an output's
     restore lock ends with ``exceptions.RunStopped``.
 
     No lock records the entry's outputs until one is written (never, under ``--no-commit``), so
@@ -318,6 +322,7 @@ def try_skip_via_run_cache(  # noqa: PLR0913 - the row's restore beside how far 
         recorded_by=listing.RUN_CACHE_ROW_RECORDS,
         published=published,
         foreseen=foreseen,
+        removed=removed,
         stop=stop,
     )
     if not restoration.available:
@@ -428,7 +433,7 @@ class Observer:
         self.unreadable_listings: Mapping[ArtifactIdentity, str] | None = unreadable_listings
         self.restored: explain.RestoredTracked | None = restored
         # The paths the run's removals of instances no plan holds delete before the stage
-        # settles, which a prediction reads its dependencies through; the run's is None
+        # settles, which a prediction reads its dependencies and outputs through; the run's is None
         self.removed: explain.RemovedPaths | None = removed
         self.remote: RemoteRead | None = remote
         self.claims: ownership.StageClaims | None = claims
@@ -519,6 +524,7 @@ class Observer:
             file_hash_entries=self.file_hash_entries,
             recorded_by=listing.LOCK_OR_PVT_RECORDS,
             published=self.published,
+            removed=self.removed,
         )
 
     def unavailable_outputs_reason(self, unavailable: list[types.ArtifactRef]) -> str:
@@ -544,6 +550,7 @@ class Observer:
             claims=self.claims,
             restore=False,
             published=self.published,
+            removed=self.removed,
         )
         if checked is None:
             return skip.LocalRow.UNUSABLE

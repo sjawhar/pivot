@@ -12,21 +12,29 @@ import contextlib
 import errno
 import functools
 import os
+import pathlib
 import threading
 from typing import TYPE_CHECKING, Any, NamedTuple, final, override
 
 import pytest
 
-from pivot import config, decision_inputs, exceptions, run_history, skip
+from pivot import config, decision_inputs, exceptions, loaders, run_history, skip
 from pivot.executor import settle, worker
 from pivot.remote import run_cache
-from pivot.storage import artifact_lock, cache, lock, naming, state
-from pivot.types import ArtifactIdentity, HashInfo, OutputMessage, StageResult, StageStatus
+from pivot.storage import artifact_lock, cache, lock, naming, state, store
+from pivot.types import (
+    ArtifactIdentity,
+    ArtifactRef,
+    ArtifactTag,
+    HashInfo,
+    OutputMessage,
+    StageResult,
+    StageStatus,
+)
 from tests import helpers
 
 if TYPE_CHECKING:
     import multiprocessing as mp
-    import pathlib
     from collections.abc import Callable, Iterator
 
     from pytest_mock import MockerFixture
@@ -791,3 +799,124 @@ def test_settle_names_an_unreachable_remote_once(
         second.decision.miss,
     ) == ("run", None, None, False, None)
     assert row_reads.call_count == 1, "the remote was read again once it was unreachable"
+
+
+def _helper_error(call: Callable[[], object]) -> tuple[str, int | None, str] | None:
+    """What the ``OSError`` ``call`` raises says: its class, its number and the path it names;
+    None where it raises none."""
+    try:
+        call()
+    except OSError as error:
+        return type(error).__name__, error.errno, str(error.filename)
+    return None
+
+
+def _helper_foreseen_restore(
+    path: pathlib.Path, record: HashInfo, cache_dir: pathlib.Path, foreseen: cache.ForeseenRestores
+) -> None:
+    """Raise what a stage's COPY restore of ``record`` at ``path`` meets, as its prediction
+    foresees it through ``foreseen``: the checks before the call
+    (``cache.restore_preflight_problem``), then the call itself (``cache.restore_problem``)."""
+    modes = [cache.CheckoutMode.COPY]
+    stale_writable = set[pathlib.Path]()
+    problem = cache.restore_preflight_problem(
+        path, record, cache_dir, foreseen, checkout_modes=modes, stale_writable=stale_writable
+    )
+    if problem is None:
+        problem = cache.restore_problem(
+            path, record, cache_dir, foreseen, checkout_modes=modes, stale_writable=stale_writable
+        )
+    if problem is not None:
+        raise problem
+
+
+def _helper_lock_and_release(
+    writes: settle.StepWrites, step: decision_inputs.Step, stage: skip.DecisionStage
+) -> None:
+    """Take, then let go of, the artifact locks ``writes`` takes for ``stage``'s step, WRITE on
+    its outputs (``settle.StepWrites.lock``)."""
+    with writes.lock(step, stage, artifact_lock.LockMode.WRITE):
+        pass
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes in a read-only directory")
+@pytest.mark.usefixtures("set_project_root")
+def test_a_step_makes_a_missing_state_directory_where_an_earlier_restore_set_a_write_bit(
+    tmp_path: pathlib.Path,
+) -> None:
+    """sub is this user's at mode 0o555 and holds out.txt, edited since the cache took its
+    recorded bytes. An earlier stage's restore of out.txt replaces it, and so sets sub's owner
+    write bit (``cache._checkout_from_cache``), which the run keeps. Then the step of a stage
+    whose own state directory, sub/.pivot, is missing makes that directory
+    (``settle.StepWrites.make_state_dir``), then takes its artifact locks in sub/.pivot/locks
+    (``settle.StepWrites.lock``). The prediction of the restore and of both writes, through one
+    ``ForeseenRestores``, foresees each passing, as the run's own step passes: the step's foreseen
+    makes read the restore's write bit (``StepWrites``, ``removal.bit_kept``)."""
+    source = tmp_path / "source.txt"
+    source.write_text("recorded bytes")
+    cache_dir = tmp_path / "cache" / "files"
+    record = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    output = sub / "out.txt"
+    output.write_text("edited bytes")
+    project_state_dir = tmp_path / ".pivot"
+    state_dir = sub / ".pivot"
+    step = decision_inputs.Step(
+        "stage",
+        store=store.WorkspaceStore(tmp_path, "pipe", {}),
+        state_dir=state_dir,
+        project_root=tmp_path,
+        force=False,
+    )
+    stage = skip.DecisionStage(
+        name="stage",
+        fingerprint={},
+        params_instance=None,
+        overrides=None,
+        deps={},
+        outs=[
+            ArtifactRef(
+                identity=ArtifactIdentity(producer="stage", key=None),
+                format=loaders.Text(),
+                python_type=str,
+                tag=ArtifactTag.DATA,
+            )
+        ],
+        incremental=False,
+        unsafe_fingerprint=False,
+        instance_of=None,
+    )
+    foreseen = cache.ForeseenRestores({}, set(), project_state_dir)
+    foreseeing = settle.StepWrites(None, cache.Published(cache_dir), foreseen)
+    running = settle.StepWrites(
+        settle.RunWrites(cache_dir.parent, tmp_path, project_state_dir, "run", None, None),
+        cache.Published(cache_dir),
+    )
+    restore = functools.partial(
+        cache.restore_from_cache,
+        output,
+        record,
+        cache_dir,
+        checkout_modes=[cache.CheckoutMode.COPY],
+        state_dir=project_state_dir,
+    )
+
+    sub.chmod(0o555)
+    predicted = [
+        _helper_error(
+            functools.partial(_helper_foreseen_restore, output, record, cache_dir, foreseen)
+        ),
+        _helper_error(functools.partial(foreseeing.make_state_dir, state_dir)),
+        _helper_error(functools.partial(_helper_lock_and_release, foreseeing, step, stage)),
+    ]
+    ran = [
+        _helper_error(restore),
+        _helper_error(functools.partial(running.make_state_dir, state_dir)),
+        _helper_error(functools.partial(_helper_lock_and_release, running, step, stage)),
+    ]
+
+    assert predicted == ran == [None, None, None]
+    assert foreseen.writable == {sub}
+    assert output.read_text() == "recorded bytes"
+    assert (state_dir / "locks").is_dir()

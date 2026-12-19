@@ -751,13 +751,12 @@ async def lookup_row(
     listings' and then the other objects', and the miss is what staging an object there meets,
     or the refusal of the download of an object the remote serves no download of now, as
     ``fetch_row`` names it (``_staged``): the confirm of the other objects asks the remote which
-    of them a download cannot read (``batch.bulk_readable``; on S3, an object archived in GLACIER
-    or DEEP_ARCHIVE with no completed restore). A listing needs no such question: its bytes are
-    read, so its download's refusal is the run's. ``downloaded`` gets each object the run's read
-    downloads into the cache, in ``fetch_row``'s order, a miss's too: each listing read, then,
-    where the row is a hit, each other object it lacks, with ``foresee`` each one whose staging
-    meets no problem and whose download the remote serves. Returns the hit, or the miss, as
-    ``fetch_row`` does."""
+    of them it holds whose bytes a download cannot read now (``RemoteStorage.bulk_readable``). A
+    listing needs no such question: its bytes are read, so its download's refusal is the run's.
+    ``downloaded`` gets each object the run's read downloads into the cache, in ``fetch_row``'s
+    order, a miss's too: each listing read, then, where the row is a hit, each other object it
+    lacks, with ``foresee`` each one whose staging meets no problem and whose download the remote
+    serves. Returns the hit, or the miss, as ``fetch_row`` does."""
     listed = await _listed_row(remote, stage_name, run_key, stage_outs, published, jobs)
     if isinstance(listed, RowMiss):
         return listed

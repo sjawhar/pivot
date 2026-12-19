@@ -187,6 +187,42 @@ def test_a_warnings_record_names_the_reader_that_gave_it(
     )
 
 
+def _helper_warn_through(logger: logging.Logger, message: str) -> None:
+    logger.warning("%s", message)
+
+
+def test_a_hold_in_context_drops_a_holdable_loggers_warnings_in_that_context_alone(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Inside ``held_back_in_context`` a ``holdable_logger`` drops each record below ERROR it
+    logs in the block's context, as a walk holds back the warnings of a stage it does not show,
+    and gives an error; the same logger in another thread, as the run beside the walk, and a
+    logger that is not holdable give theirs, and after the block the holdable one gives its own
+    again."""
+    held = read_warnings.holdable_logger("pivot.test_read_warnings.holdable")
+    other = logging.getLogger("pivot.test_read_warnings.not_holdable")
+    caplog.set_level(logging.WARNING)
+
+    with read_warnings.held_back_in_context():
+        held.warning("a warning of the walk")
+        held.error("an error of the walk")
+        other.warning("a warning of another logger")
+        beside = threading.Thread(target=_helper_warn_through, args=(held, "the run's warning"))
+        beside.start()
+        beside.join()
+    held.warning("after the walk")
+
+    given = [
+        record.getMessage() for record in caplog.records if record.name in (held.name, other.name)
+    ]
+    assert given == [
+        "an error of the walk",
+        "a warning of another logger",
+        "the run's warning",
+        "after the walk",
+    ]
+
+
 def _helper_hold_memo_lock(locked: threading.Event, release: threading.Event) -> None:
     with read_warnings._lock:
         locked.set()

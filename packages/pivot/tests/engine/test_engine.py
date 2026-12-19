@@ -35,6 +35,7 @@ from pivot import (
     api,
     config,
     decision_inputs,
+    discovery,
     exceptions,
     loaders,
     parameters,
@@ -1968,6 +1969,200 @@ async def test_reload_prunes_the_queue_before_its_first_await() -> None:
             await engine._reload_and_rerun()
 
     assert seen == [[]], "the queue should be pruned before the reload's first await"
+
+
+# p/make reads made.txt, p/use used.txt and p/more more.txt; no stage runs here
+_RERUN_HEAD = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def make(text: str) -> str:
+    raise AssertionError("no stage runs here")
+
+
+@stage
+def use(text: str) -> str:
+    raise AssertionError("no stage runs here")
+
+
+@stage
+def more(text: str) -> str:
+    raise AssertionError("no stage runs here")
+
+
+with Pipeline("p") as pipeline:
+"""
+_RERUN_MAKE = '    make(pipeline.input("made", t=str, path="made.txt"))\n'
+_RERUN_USE = '    use(pipeline.input("used", t=str, path="used.txt"))\n'
+_RERUN_MORE = '    more(pipeline.input("more", t=str, path="more.txt"))\n'
+_RERUN_PIPELINE = _RERUN_HEAD + _RERUN_MAKE + _RERUN_USE
+
+
+class _RerunCase(NamedTuple):
+    """A session over ``_RERUN_PIPELINE`` and the reload after it."""
+
+    edited: str
+    """The pipeline.py the reload loads."""
+    present: tuple[str, ...]
+    """The input files on disk."""
+    tracked: tuple[str, ...]
+    """The input files tracked and missing, each with its ``.pvt`` alone."""
+    targets: list[str] | None
+    pipeline_files: tuple[str, ...]
+    """The pipeline.py files the session names as targets, as `pivot repro pipeline.py` does."""
+    all_pipelines: bool
+    on_error: OnError
+    stages: list[str]
+    """What the reload reruns."""
+    gone: list[str]
+    """Each target the reload names gone, where it reruns none."""
+    reran: list[list[str]]
+    """The stages of each run the reload starts."""
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("set_project_root")
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            _RerunCase(
+                _RERUN_PIPELINE + _RERUN_MORE,
+                (),
+                (),
+                ["p/make"],
+                ("pipeline.py",),
+                False,
+                OnError.FAIL,
+                ["p/make", "p/more", "p/use"],
+                [],
+                [["p/make", "p/more", "p/use"]],
+            ),
+            id="a-named-pipeline-file-as-it-holds-its-stages-now",
+        ),
+        pytest.param(
+            _RerunCase(
+                _RERUN_HEAD + _RERUN_MAKE,
+                (),
+                (),
+                ["p/use"],
+                (),
+                False,
+                OnError.FAIL,
+                [],
+                ["p/use"],
+                [],
+            ),
+            id="every-target-gone",
+        ),
+        pytest.param(
+            _RerunCase(
+                _RERUN_PIPELINE,
+                ("made.txt",),
+                (),
+                None,
+                (),
+                True,
+                OnError.KEEP_GOING,
+                ["p/make"],
+                [],
+                [["p/make"]],
+            ),
+            id="leave-out-a-stage-missing-an-input",
+        ),
+        pytest.param(
+            _RerunCase(
+                _RERUN_PIPELINE,
+                (),
+                (),
+                None,
+                (),
+                True,
+                OnError.KEEP_GOING,
+                ["p/make", "p/use"],
+                [],
+                [["p/make", "p/use"]],
+            ),
+            id="leave-out-every-stage-reruns-them-all",
+        ),
+        pytest.param(
+            _RerunCase(
+                _RERUN_PIPELINE,
+                ("made.txt",),
+                ("used.txt",),
+                None,
+                (),
+                True,
+                OnError.KEEP_GOING,
+                ["p/make"],
+                [],
+                [["p/make"]],
+            ),
+            id="leave-out-a-reader-of-a-missing-tracked-file",
+        ),
+        pytest.param(
+            _RerunCase(
+                _RERUN_PIPELINE,
+                ("made.txt",),
+                (),
+                ["p/use"],
+                (),
+                True,
+                OnError.KEEP_GOING,
+                [],
+                ["p/use"],
+                [],
+            ),
+            id="leave-out-every-target",
+        ),
+    ],
+)
+async def test_a_reload_reruns_the_stages_rerun_stages_names_and_explain_predicts_them(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, case: _RerunCase
+) -> None:
+    """A reload of a watch session reruns the stages ``Engine.rerun_stages`` names: every stage,
+    or a targeted session's targets with the stages a named pipeline.py holds after the edit,
+    none where no target is left, and, across every pipeline with keep-going, the stages no
+    missing input breaks, a tracked file's included, or every stage where it breaks each one.
+    The RPC `explain` predicts the run of those stages, as the reload's request names them,
+    outside leave-out mode, as the rerun runs them (``Engine.predicted_run``)."""
+    monkeypatch.chdir(tmp_path)
+    pipeline_file = tmp_path / "pipeline.py"
+    pipeline_file.write_text(_RERUN_PIPELINE)
+    for name in case.present:
+        (tmp_path / name).write_text("text\n")
+    for name in case.tracked:
+        helpers.track_without_data(tmp_path / name)
+    pipeline = discovery.load_pipeline_from_path(pipeline_file, strict=True)
+    assert pipeline is not None
+    reran = list[list[str]]()
+
+    async def record(stages: list[str]) -> None:
+        reran.append(stages)
+
+    async with Engine(
+        pipeline=pipeline,
+        all_pipelines=case.all_pipelines,
+        pipeline_files=[tmp_path / name for name in case.pipeline_files],
+        targets=case.targets,
+        parallel=False,
+        on_error=case.on_error,
+    ) as engine:
+        engine._execute_affected_stages = record
+        pipeline_file.write_text(case.edited)
+        started = await engine._reload_and_rerun()
+        rerun = engine.rerun_stages()
+        predicted = engine.predicted_run()
+
+    assert rerun.stages == case.stages
+    assert [line.partition(": ")[0] for line in rerun.gone] == case.gone, rerun.gone
+    assert (started, reran) == (bool(case.stages), case.reran)
+    assert (predicted.targets, predicted.request["stages"], predicted.leave_out) == (
+        case.stages,
+        case.stages,
+        False,
+    )
 
 
 # =============================================================================

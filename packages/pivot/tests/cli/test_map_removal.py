@@ -22,6 +22,7 @@ last sections).
 from __future__ import annotations
 
 import json
+import os
 from typing import TYPE_CHECKING
 
 import pytest
@@ -650,6 +651,18 @@ def _orphans_restore_lock_blocked(tmp_path: pathlib.Path) -> tuple[pathlib.Path,
     return root, home
 
 
+def _orphans_lock_directory_unwritable(
+    tmp_path: pathlib.Path,
+) -> tuple[pathlib.Path, pathlib.Path]:
+    """Key b left `p/plan`'s listing, and `.pivot/stages/p`, which holds the locks and listings
+    of `p`'s stages, is this user's without its owner write bit: the run's removal of each orphan
+    deletes its outputs, then fails unlinking its listing or lock, which no removal makes
+    writable, so the run keeps both orphans."""
+    root, home = map_removal_project.dropped_by_the_producer_alone(tmp_path)
+    (root / ".pivot" / "stages" / "p").chmod(0o555)
+    return root, home
+
+
 def _decided(root: pathlib.Path) -> dict[str, str]:
     """Each stage's outcome as `pivot.api.stage_decisions` names it, of the pipeline at
     ``root`` loaded in this process as a command loads it."""
@@ -709,6 +722,16 @@ def _decided(root: pathlib.Path) -> dict[str, str]:
             "skip",
             id="removal-fails",
         ),
+        pytest.param(
+            _orphans_lock_directory_unwritable,
+            (),
+            map_removal_project.DROPPED,
+            [],
+            "p/pack@a",
+            "skip",
+            id="lock-unlink-fails",
+            marks=pytest.mark.skipif(os.geteuid() == 0, reason="root unlinks whatever the mode"),
+        ),
     ],
 )
 def test_status_promises_an_orphans_removal_exactly_when_the_run_removes_it(
@@ -720,12 +743,13 @@ def test_status_promises_an_orphans_removal_exactly_when_the_run_removes_it(
     stage: str,
     outcome: str,
 ) -> None:
-    """`pivot status --json` lists an orphaned instance exactly when `pivot repro` of the same
-    state removes it, and names every stage's outcome as `pivot.api.stage_decisions` does. A lock
-    the run cannot read fails that stage alone, test/grow or `p/cut@a`, and the run still removes
-    the orphans of each mapped stage it expands. An orphan whose removal the run refuses, for a
-    user's file, or whose removal fails, at its output's restore lock, stays, and status does not
-    list it.
+    """`pivot status --json` lists an orphaned instance, and `pivot repro --dry-run --json` names
+    it in `would_remove`, exactly when `pivot repro` of the same state removes it, and status
+    names every stage's outcome as `pivot.api.stage_decisions` does. A lock the run cannot read
+    fails that stage alone, test/grow or `p/cut@a`, and the run still removes the orphans of each
+    mapped stage it expands. An orphan whose removal the run refuses, for a user's file, or whose
+    removal fails, at its output's restore lock, or at the unlink of its listing or lock once its
+    outputs are gone, stays, and neither prediction names it.
 
     Status lists the removals of a run that nothing stops early. Under fail-fast, test/grow's
     failure can end the run before test/read expands, as its settle and test/plan's run at once,
@@ -737,6 +761,11 @@ def test_status_promises_an_orphans_removal_exactly_when_the_run_removes_it(
     shown = json.loads(
         map_removal_project.stdout(helpers.run_pivot(root, home, "status", "--json"))
     )
+    dry_run = json.loads(
+        map_removal_project.stdout(
+            helpers.run_pivot(root, home, "repro", "--dry-run", "--json", *run_options)
+        )
+    )
     decided = _decided(root)
     ran = helpers.run_pivot(root, home, "repro", *run_options)
 
@@ -745,6 +774,7 @@ def test_status_promises_an_orphans_removal_exactly_when_the_run_removes_it(
         orphan for orphan in orphans if not map_removal_project.instance_files(root, orphan)
     )
     assert promised == gone, ran.stdout + ran.stderr
+    assert sorted(dry_run.get("would_remove", {})) == gone, dry_run
     assert gone == removed, ran.stdout + ran.stderr
     named = {row["name"]: row["outcome"] for row in shown["stages"] if row["status"] != "orphaned"}
     assert named == decided, shown

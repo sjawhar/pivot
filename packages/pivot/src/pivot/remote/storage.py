@@ -101,13 +101,28 @@ def _is_auth_error(e: ClientError) -> bool:
 # The storage classes whose objects S3 serves no GET of until a restore of the object completes;
 # Glacier Instant Retrieval (GLACIER_IR) serves its objects at once, as STANDARD does
 _ARCHIVE_CLASSES = frozenset({"GLACIER", "DEEP_ARCHIVE"})
+# Intelligent-Tiering, whose objects in its opt-in archive tiers (a HEAD's ArchiveStatus) S3 serves
+# no GET of until a restore completes; in its other tiers, at once. A listing names the class but
+# not the tier
+_TIERED_CLASS = "INTELLIGENT_TIERING"
+_ARCHIVE_TIERS = frozenset({"ARCHIVE_ACCESS", "DEEP_ARCHIVE_ACCESS"})
+# The classes of the objects a listing cannot answer for: only a HEAD gives their tier and
+# restore state
+_HEADED_CLASSES = _ARCHIVE_CLASSES | {_TIERED_CLASS}
 
 
-def _served(storage_class: str | None, restored: bool) -> batch.Held:
+def _served(storage_class: str | None, archive_status: str | None, restored: bool) -> batch.Held:
     """Whether S3 serves a GET of an object it holds in ``storage_class`` (None: STANDARD, which S3
-    leaves out), ``restored`` where a restore of it completed: True, else why not."""
-    if storage_class in _ARCHIVE_CLASSES and not restored:
+    leaves out) and, in Intelligent-Tiering, in the tier ``archive_status`` names (None: one read
+    at once), ``restored`` where a restore of it completed: True, else why not."""
+    if restored:
+        return True
+    if storage_class in _ARCHIVE_CLASSES:
         return batch.Unreadable(f"archived in {storage_class} with no completed restore")
+    if storage_class == _TIERED_CLASS and archive_status in _ARCHIVE_TIERS:
+        return batch.Unreadable(
+            f"archived in the {archive_status} tier of {storage_class} with no completed restore"
+        )
     return True
 
 
@@ -399,16 +414,19 @@ class S3Remote:
 
     async def _head_readable(self, s3: S3Client, hash_: str) -> batch.Held:
         """Whether S3 holds the cache object ``hash_`` and serves a GET of it (``_served``), from
-        one HEAD (``_head``, failing as ``bulk_exists``'s HEAD fails): its ``StorageClass``, and
-        its ``Restore`` header, which says ``ongoing-request="false"`` once a restore completed."""
+        one HEAD (``_head``, failing as ``bulk_exists``'s HEAD fails): its ``StorageClass``, its
+        ``ArchiveStatus`` (an Intelligent-Tiering object's archive tier), and its ``Restore``
+        header, which says ``ongoing-request="false"`` once a restore completed."""
         head = await self._head(s3, hash_, f"HEAD error for {hash_}")
         if head is None:
             return False
-        # The stubs call both required; S3 leaves out a STANDARD object's class, and the header of
-        # an object no restore was asked for
+        # The stubs call these required; S3 leaves out a STANDARD object's class, the tier of an
+        # object outside an archive tier, and the header of an object no restore was asked for
         storage_class = cast("str | None", head.get("StorageClass"))
+        archive_status = cast("str | None", head.get("ArchiveStatus"))
         restore = cast("str | None", head.get("Restore"))
-        return _served(storage_class, restore is not None and 'ongoing-request="false"' in restore)
+        restored = restore is not None and 'ongoing-request="false"' in restore
+        return _served(storage_class, archive_status, restored)
 
     async def _head_size(self, s3: S3Client, hash_: str) -> int | None:
         """The size of the cache object ``hash_`` from a HEAD (``_head``), None when S3 has no
@@ -456,14 +474,14 @@ class S3Remote:
     ) -> AsyncGenerator[tuple[str, batch.Held | None]]:
         """Every key under ``key_prefix``, from the listing (``_objects``, failing as
         ``bulk_exists``'s listing fails), with True for an object S3 serves a GET of whatever its
-        restore state, and None for one in an archive class: only its HEAD gives its restore
-        state, so ``batch.bulk_readable`` asks it of ``_head_readable``."""
+        tier and restore state, and None for one whose class only a HEAD can answer for
+        (``_HEADED_CLASSES``), which ``batch.bulk_readable`` asks of ``_head_readable``."""
         objects = self._objects(s3, key_prefix, "LIST error")
         async with contextlib.aclosing(objects):
             async for obj in objects:
                 key = obj.get("Key")
                 if key is not None:
-                    yield key, None if obj.get("StorageClass") in _ARCHIVE_CLASSES else True
+                    yield key, None if obj.get("StorageClass") in _HEADED_CLASSES else True
 
     async def exists(self, cache_hash: str) -> bool:
         """Check if hash exists on remote via HEAD request."""
@@ -494,10 +512,10 @@ class S3Remote:
         self, hashes: list[str], concurrency: int = batch.DEFAULT_CONCURRENCY
     ) -> dict[str, batch.Held]:
         """``bulk_exists``'s check, with each object S3 serves no GET of now named
-        ``batch.Unreadable`` (``_served``): small batches read each HEAD's storage class and
-        restore state (``_head_readable``); large ones list by 2-char prefix as ``bulk_exists``
-        does, and HEAD each object asked for that the listing shows in an archive class
-        (``_list_readable``), so a bucket holding none sends no request more."""
+        ``batch.Unreadable`` (``_served``): small batches read each HEAD's storage class, archive
+        tier and restore state (``_head_readable``); large ones list by 2-char prefix as
+        ``bulk_exists`` does, and HEAD each object asked for whose listed class only a HEAD can
+        answer for (``_list_readable``), so a bucket holding none sends no request more."""
         return await batch.bulk_readable(
             hashes,
             concurrency,
@@ -511,15 +529,15 @@ class S3Remote:
 
     async def object_sizes(
         self, hashes: list[str], concurrency: int = batch.DEFAULT_CONCURRENCY
-    ) -> dict[str, int | exceptions.RemoteError | None]:
-        """The size of each cache object of ``hashes``, from one HEAD each, None for one S3
-        lacks, or the error of its HEAD, each object's answer its own (``batch.object_sizes``)."""
+    ) -> tuple[list[TransferResult], dict[str, int | None]]:
+        """The size of each cache object of ``hashes``, from one HEAD each: each HEAD's result, a
+        failed one as a failed download's, and each size by hash, None for an object S3 lacks
+        (``batch.object_sizes``)."""
         return await batch.object_sizes(
             hashes,
             concurrency,
             open_client=self._client,
             size_one=self._head_size,
-            label="S3",
             metric="storage.object_sizes",
         )
 

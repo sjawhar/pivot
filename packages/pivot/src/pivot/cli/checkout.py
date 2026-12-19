@@ -482,12 +482,14 @@ def checkout(
     tracked_files = track.discover_pvt_files(project_root, skip=skip, unreadable=unreadable)
 
     # A checkout with no targets restores the tracked files with the stage outputs, so what those
-    # restores bring back and the write bits they set are foreseen for every such checkout
-    # (``cli_helpers.restorable_tracked_files``); where they set a bit, the stage outputs wait for
-    # them (``_checkout_restore.restore_groups``). Each mapped stage is expanded into its
-    # instances when its producer is current, as a run would expand it, a producer that reads a
-    # tracked file the checkout restores explained as if it were there, a directory the restore
-    # links as the cache's whole tree being the symlink it becomes.
+    # restores bring back and the write bits they set are foreseen for every such checkout of a
+    # pipeline (``cli_helpers.restorable_tracked_files``); where they set a bit, the stage outputs
+    # wait for them (``_checkout_restore.restore_groups``). With no pipeline no stage output
+    # waits for them, so nothing is foreseen. Each mapped stage is expanded into its instances
+    # when its producer is current, as a run would expand it, a producer that reads a tracked file
+    # the checkout restores explained as if it were there, a directory the restore links as the
+    # cache's whole tree being the symlink it becomes.
+    pipeline = cli_decorators.get_pipeline_from_context()
     restorable = (
         cli_helpers.restorable_tracked_files(
             cache_dir,
@@ -496,10 +498,9 @@ def checkout(
             force=behavior is _checkout_restore.CheckoutBehavior.FORCE,
             listing_errors=listing_errors,
         )
-        if not targets
+        if not targets and pipeline is not None
         else None
     )
-    pipeline = cli_decorators.get_pipeline_from_context()
     stage_outputs = dict[str, _checkout_restore.Expected]()
     output_state_dirs = dict[str, pathlib.Path]()
     unexpanded = list[_checkout_restore.RestoreOutcome]()

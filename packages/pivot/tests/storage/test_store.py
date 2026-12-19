@@ -1237,6 +1237,93 @@ def test_a_directory_restore_whose_tree_lookup_fails_leaves_no_write_bit_for_a_l
     assert met[1].value.filename == str(data)
 
 
+def _helper_lock_refusal(
+    error: OSError | None, root: pathlib.Path
+) -> tuple[str, int | None, str] | None:
+    """What a refusal at a restore lock says: its class, its number and the directory holding the
+    lock file it names, relative to ``root``; None for no refusal."""
+    if error is None:
+        return None
+    return type(error).__name__, error.errno, os.path.relpath(os.path.dirname(error.filename), root)
+
+
+def _helper_removal_met(
+    workspace_store: store.WorkspaceStore,
+    output: pathlib.Path,
+    claims: ownership.StageClaims,
+    state_dir: pathlib.Path,
+) -> OSError | None:
+    """The error the run's removal of instance ``look@x``'s ``output`` raises
+    (``WorkspaceStore.remove_outputs``), or None where it removes it."""
+    try:
+        workspace_store.remove_outputs("look@x", [output], claims, state_dir=state_dir)
+    except OSError as error:
+        return error
+    return None
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes in any directory")
+@pytest.mark.usefixtures("set_project_root")
+@pytest.mark.parametrize(
+    ("unwritable", "said", "left", "gone"),
+    [
+        pytest.param(
+            "included/.pivot/locks",
+            ("PermissionError", errno.EACCES, "included/.pivot/locks"),
+            True,
+            [],
+            id="stage-lock-directory-unwritable",
+        ),
+        pytest.param(
+            ".pivot/locks", None, False, ["data/look@x.txt"], id="project-lock-directory-unwritable"
+        ),
+    ],
+)
+def test_an_instance_removal_is_foreseen_under_the_restore_lock_its_stage_s_state_directory_holds(
+    tmp_path: pathlib.Path,
+    unwritable: str,
+    said: tuple[str, int, str] | None,
+    left: bool,
+    gone: list[str],
+) -> None:
+    """Instance look@x keeps its state in a state directory of its own (``included/.pivot``, a
+    mapped stage of an included pipeline with its own root), not the project's (``.pivot``). The
+    run's removal of its output takes the output's restore lock in the stage's directory
+    (``WorkspaceStore.remove_outputs``), and so does the prediction
+    (``WorkspaceStore.remove_outputs_problem``, given that directory): where only the stage's
+    lock directory refuses the lock, both refuse and the output stays; where only the project's
+    does, both remove the output."""
+    cache_dir = tmp_path / "cache" / "files"
+    workspace_store = store.WorkspaceStore(tmp_path, "pipe", {}, cache_dir=cache_dir)
+    output = tmp_path / "data" / "look@x.txt"
+    output.parent.mkdir()
+    output.write_text("x")
+    project_state_dir = tmp_path / ".pivot"
+    stage_state_dir = tmp_path / "included" / ".pivot"
+    for state_dir in (project_state_dir, stage_state_dir):
+        (state_dir / "locks").mkdir(parents=True)
+    claims = ownership.StageClaims(
+        locked={},
+        no_commit={},
+        recorder=None,
+        cache_dir=cache_dir,
+        published=cache.Published(cache_dir),
+    )
+    foreseen = cache.ForeseenRestores({}, set(), project_state_dir)
+    removed = list[pathlib.Path]()
+
+    (tmp_path / unwritable).chmod(0o555)
+    predicted = workspace_store.remove_outputs_problem(
+        "look@x", [output], claims, foreseen=foreseen, removed=removed, state_dir=stage_state_dir
+    )
+    met = _helper_removal_met(workspace_store, output, claims, stage_state_dir)
+
+    assert str(predicted) == str(met)
+    assert _helper_lock_refusal(predicted, tmp_path) == said
+    assert output.exists() is left
+    assert [path.relative_to(tmp_path).as_posix() for path in removed] == gone
+
+
 def test_metadata_controls_use_the_layout_captured_for_the_cache_key(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -77,35 +77,43 @@ def lock_path(lock_dir: pathlib.Path, key: str) -> pathlib.Path:
     return lock_dir / hashlib.sha256(key.encode()).hexdigest()
 
 
-def acquire_problem(lock_dir: pathlib.Path, requests: list[LockRequest]) -> OSError | None:
+def acquire_problem(
+    lock_dir: pathlib.Path,
+    requests: list[LockRequest],
+    bit_set: Callable[[pathlib.Path], bool] | None = None,
+) -> OSError | None:
     """The error taking the artifact locks of ``requests`` in ``lock_dir`` meets, as reads tell,
     or None: making ``lock_dir`` (``config.make_dirs``, as ``state_dir.made_dirs_problem``
     foresees it), named by ``lock_dir`` whichever directory on the way fails, then opening each
     lock file in the order it takes them, to read and write, made where none is, symlinks
     followed. The run's ``LocalFlockLockService.acquire_many`` raises it where its make or one of
     its opens fails, and a prediction, which takes no lock, raises it where its run would take
-    them, so both end with the same error from this one check. A FIFO opened to read and write
-    does not wait; what only the attempt tells (a full disk, an I/O error, a change between the
-    read and the open) is the run's alone."""
-    problem = state_dir_mod.made_dirs_problem(lock_dir)
+    them, so both end with the same error from this one check; a prediction's ``bit_set`` gives
+    the owner write bits the run's chmods before it set (``state_dir.creation_errno``). A FIFO
+    opened to read and write does not wait; what only the attempt tells (a full disk, an I/O
+    error, a change between the read and the open) is the run's alone."""
+    problem = state_dir_mod.made_dirs_problem(lock_dir, bit_set)
     if problem is not None:
         return OSError(problem.errno, problem.strerror, os.fspath(lock_dir))
     for key in sorted({request["key"] for request in requests}):
-        problem = open_problem(lock_path(lock_dir, key))
+        problem = open_problem(lock_path(lock_dir, key), bit_set)
         if problem is not None:
             return problem
     return None
 
 
-def open_problem(path: pathlib.Path) -> OSError | None:
+def open_problem(
+    path: pathlib.Path, bit_set: Callable[[pathlib.Path], bool] | None = None
+) -> OSError | None:
     """The error an open of the lock file ``path`` to read and write, made where none is (mode
     0o644, ``LocalFlockLockService.acquire_many``, ``cache.restore_lock``), meets, as reads tell,
     in the kernel's order: the walk to it, then a directory or a socket there, then a read-only
-    filesystem, then this user's access; a new file needs its directory's."""
+    filesystem, then this user's access; a new file needs its directory's, with a prediction's
+    ``bit_set`` (``state_dir.creation_errno``)."""
     try:
         mode = os.stat(path).st_mode
     except FileNotFoundError:
-        number = state_dir_mod.creation_errno(path.parent)
+        number = state_dir_mod.creation_errno(path.parent, bit_set)
         return None if number is None else state_dir_mod.os_error(number, path)
     except OSError as error:
         return error
@@ -120,9 +128,9 @@ def open_problem(path: pathlib.Path) -> OSError | None:
         read_only = False
     if read_only:
         return state_dir_mod.os_error(errno.EROFS, path)
-    return (
-        None if os.access(path, os.R_OK | os.W_OK) else state_dir_mod.os_error(errno.EACCES, path)
-    )
+    if state_dir_mod.effective_access(path, os.R_OK | os.W_OK):
+        return None
+    return state_dir_mod.os_error(errno.EACCES, path)
 
 
 # ---------------------------------------------------------------------------
@@ -181,12 +189,10 @@ class LocalFlockLockService:
         is taken, so a lock file that cannot be opened ends the acquisition before it waits for
         another key's lock. Any exception there closes what was opened; an ``OSError`` is raised
         as ``acquire_problem`` names it, the error the run's predictions foresee, else as it is;
-        the lock directory and the lock files opened before it stay, empty, for later runs. The run
-        refuses where an open fails, so a process whose real and effective user differ can see
-        ``acquire_problem``'s access read and the open disagree. Requests are normalized to the
-        strongest mode per key (WRITE > READ) and acquired in sorted key order to avoid deadlocks.
-        A wait for a lock that is not free ends with ``exceptions.RunStopped`` once ``stop`` is
-        set, every lock taken let go.
+        the lock directory and the lock files opened before it stay, empty, for later runs.
+        Requests are normalized to the strongest mode per key (WRITE > READ) and acquired in
+        sorted key order to avoid deadlocks. A wait for a lock that is not free ends with
+        ``exceptions.RunStopped`` once ``stop`` is set, every lock taken let go.
         """
         key_to_mode = dict[str, LockMode]()
         for req in requests:

@@ -18,23 +18,24 @@ they disagree, is a removed stage's.
 from __future__ import annotations
 
 import contextlib
-import logging
+import errno
 import os
 import pathlib
 from typing import TYPE_CHECKING, NamedTuple
 
 import lmdb
 
-from pivot import exceptions, expansion, path_policy, registry, types
+from pivot import exceptions, expansion, path_policy, read_warnings, registry, types
 from pivot import state_dir as state_dir_mod
 from pivot.storage import artifact_lock, cache, lock, ownership
+from pivot.storage import removal as removal_mod
 from pivot.storage import state as state_mod
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 
 
-_logger = logging.getLogger(__name__)
+_logger = read_warnings.holdable_logger(__name__)
 
 
 def current_keys(
@@ -403,7 +404,9 @@ class OrphanRemoval(NamedTuple):
     """What the removal of one instance no plan holds deletes (``orphan_removal``)."""
 
     paths: list[pathlib.Path]
-    """Each workspace path of its outputs, absolute."""
+    """Each workspace path of its outputs, absolute, sorted: the run removes them in this order,
+    and a prediction foresees them in it, whatever the process's string hashing
+    (``PYTHONHASHSEED``), so a removal that fails partway leaves the same outputs in both."""
     claims: ownership.StageClaims
     """Its claims on the ``*.pvt`` files in those outputs, which the removal's checks take as its
     own (``ownership.stage_members``)."""
@@ -411,6 +414,60 @@ class OrphanRemoval(NamedTuple):
     """Each state directory whose ``nocommit:`` record of it goes."""
     files: list[pathlib.Path]
     """Its locks, listings and restart proofs, every lock last (``instance_files``)."""
+
+
+def records_and_files_problem(
+    removal: OrphanRemoval, made_writable: Collection[pathlib.Path]
+) -> state_mod.StateDBError | OSError | None:
+    """The error the run's removal of ``removal`` meets once its outputs are gone, as reads tell,
+    or None, in the run's order: the clear of the ``nocommit:`` record in each of
+    ``removal.record_dirs`` (``_record_clear_problem``), then the unlink of each of
+    ``removal.files`` (``lock.remove_stage_files``, ``_unlink_problem``). ``made_writable`` holds
+    each directory a chmod of the run made writable before (``cache.ForeseenRestores.writable``).
+    What only the attempt tells (another writer holding the database past the wait, a full
+    database) is the run's alone."""
+    for state_dir in removal.record_dirs:
+        problem = _record_clear_problem(state_dir)
+        if problem is not None:
+            return problem
+    for path in removal.files:
+        problem = _unlink_problem(path, made_writable)
+        if problem is not None:
+            return problem
+    return None
+
+
+def _record_clear_problem(state_dir: pathlib.Path) -> state_mod.StateDBError | OSError | None:
+    """The error the clear of a ``nocommit:`` record in the state database of ``state_dir``,
+    where the record was read, meets, as reads tell, or None: the open to write
+    (``state.StateDB``), which refuses a database whose data file this user cannot write, as
+    its environment then opened read-only; then the write transaction's open of the database's
+    write lock file to read and append, made where none is (``artifact_lock.open_problem``)."""
+    lmdb_path = (state_dir / "state.lmdb").resolve()
+    if not state_dir_mod.effective_access(lmdb_path / "data.mdb", os.W_OK):
+        return state_mod.StateDBError(f"State database {lmdb_path} cannot be written by this user")
+    return artifact_lock.open_problem(lmdb_path / "pivot-write.lock")
+
+
+def _unlink_problem(path: pathlib.Path, made_writable: Collection[pathlib.Path]) -> OSError | None:
+    """The error the unlink of the entry at ``path`` meets, with no chmod, as reads tell, in the
+    kernel's order, or None: a filesystem mounted read-only (``EROFS``), also where nothing is
+    there; nothing there, which ``lock.remove_stage_files`` passes over; a directory holding it
+    that this user cannot write in and search (``EACCES``, ``removal.writable``); in a sticky
+    directory, an entry this user may not remove (``removal.swap_problem``); a directory there
+    (``EISDIR``)."""
+    if state_dir_mod.entry_on_read_only(path):
+        return state_dir_mod.os_error(errno.EROFS, path)
+    if not os.path.lexists(path):
+        return None
+    if not removal_mod.writable(path.parent, made_writable):
+        return state_dir_mod.os_error(errno.EACCES, path)
+    problem = removal_mod.swap_problem(path)
+    if problem is not None:
+        return problem
+    if removal_mod.is_real_dir(path):
+        return state_dir_mod.os_error(errno.EISDIR, path)
+    return None
 
 
 def orphan_removal(  # noqa: PLR0913 - the instance beside the run's locks and writes
@@ -505,7 +562,7 @@ def _removal_of(  # noqa: PLR0913 - what the instance records beside where its f
     """
     lock_data, records = found.lock_data, found.records
     outputs = orphan_outputs(instance, lock_data, records.values())
-    paths = [project_root / path for recorded in outputs.values() for path in recorded]
+    paths = sorted(project_root / path for recorded in outputs.values() for path in recorded)
     committed_paths = dict[types.ArtifactIdentity, pathlib.Path]()
     locked = dict[pathlib.Path, types.HashInfo]()
     if lock_data is not None and "output_paths" in lock_data:

@@ -77,14 +77,16 @@ def stage_info(engine: Engine, pipeline: PipelineLike, stage: str) -> RegistrySt
 
 async def explain(engine: Engine, pipeline: PipelineLike, stage: str) -> StageExplanation:
     """Why ``stage`` would run in the run the serving engine predicts (``Engine.predicted_run``:
-    a one-shot engine's own run, else the session's rerun of its targets), as ``pivot status
-    --explain`` says it with that run's remote, targets and options, decided afresh on a copy of
-    the registry (``_decided_explanation``), as that run decides it from the start.
+    a one-shot engine's own run, else the session's rerun of the stages a reload reruns), as
+    ``pivot status --explain`` says it with that run's remote, targets and options, decided
+    afresh on a copy of the registry (``_decided_explanation``), as that run decides it from the
+    start.
 
     Raises:
         ValueError: ``stage`` names no stage, template or instance; an instance whose key the
-            expansion finds no file for; params.yaml cannot be loaded; or a pipeline that is no
-            ``compose.Pipeline`` cannot copy its registry to decide a pipeline with templates.
+            expansion finds no file for, of a mapped stage that run does not fail; params.yaml
+            cannot be loaded; or a pipeline that is no ``compose.Pipeline`` cannot copy its
+            registry to decide a pipeline with templates.
     """
     from pivot import compose
 
@@ -122,26 +124,32 @@ def _decided_explanation(
     the rows of the remote the run reads: a stage's or an instance's, as decided; an expanded
     template's, by its instances; else the outcome and reason ``status.template_decision``
     gives ``template``. The walk is of the run the engine predicts (``Engine.predicted_run``):
-    its targets, each instance target through its mapped stage, as the run reaches it
-    (``registry.run_target``), its ``--force`` and ``--no-commit``, a run of named stages only
-    (``pivot run``'s, which hashes a dependency outside its targets from the workspace's bytes),
-    and leave-out mode where it leaves out the stages a missing input breaks, since a stage
-    that run settles before ``stage`` can change what ``stage`` reads (a directory its restore
-    makes writable, an instance an expansion removes). A stage outside that run, an instance
-    target whose key its mapped stage's source no longer holds among them, is explained by the
-    walk of its own run with the same options, out of leave-out mode, which refuses such an
-    instance as ``pivot status`` does; so is every stage where that run takes none (a session
-    whose targets a reload removed).
+    its targets as given, an instance target adding that instance alone, as the run adds it
+    (``expansion.mapped_targets``), its ``--force``, ``--no-commit`` and ``--checkout-missing``,
+    whose restore the walk foresees without a write, a run of named stages only (``pivot run``'s,
+    which hashes a dependency outside its targets from the workspace's bytes), and a one-shot
+    run's leave-out mode, where it leaves out the stages a missing input, a missing tracked file
+    included, breaks, since a stage that run settles before ``stage`` can change what ``stage``
+    reads (a directory its restore makes writable, an instance an expansion removes). The
+    options the run's start reads only to refuse (its resources and workers, and
+    ``--allow-uncached-incremental``) go unread, as ``pivot status`` leaves them. An instance
+    target whose key its mapped stage's source no longer holds fails that mapped stage with the
+    run's reason, as the run fails it (``expansion.plan_instances``), and the walk explains the
+    mapped stage and each instance of it so. A stage outside that run, an instance it does not
+    add among them, is explained by the walk of its own run with the same options, out of
+    leave-out mode, which refuses an instance whose key no file has as ``pivot status`` does;
+    so is every stage where that run takes none (a session whose targets a reload removed).
 
     The session's walk gives the warnings logged while it decides ``stage`` and the stages and
     mapped stages its own run takes (``_in_closure``), which a query of ``stage`` gave before
-    it walked the session, and holds back every other stage's. Each walk saves every file hash
-    it read, as ``pivot status`` saves those of every stage it walks: each query walks every
-    stage of the session's run, and its next query and the session's next run read the same
-    files, which a saved hash spares them hashing again. The walk holds ``fingerprinting``
-    (``Engine.fingerprinting``) around each fingerprint: the copy shares each stage's entry
-    with the registry whose stages a run's settles fingerprint. It holds it no longer, so a
-    settle never waits on the walk's hashing or row reads.
+    it walked the session, and holds back, in its own thread, the warnings its steps and
+    removals give of every other stage (``read_warnings.held_back_in_context``). Each walk
+    saves every file hash it read, as ``pivot status`` saves those of every stage it walks: each
+    query walks every stage of the session's run, and its next query and the session's next run
+    read the same files, which a saved hash spares them hashing again. The walk holds
+    ``fingerprinting`` (``Engine.fingerprinting``) around each fingerprint: the copy shares each
+    stage's entry with the registry whose stages a run's settles fingerprint. It holds it no
+    longer, so a settle never waits on the walk's hashing or row reads.
     """
     # The walk's module imports the remote clients, which the engine's own import never needs:
     # a project module that shadows one of their imports fails only the command that reads one
@@ -150,13 +158,6 @@ def _decided_explanation(
     request = predicted.request
     remote = request["remote_run_cache"]
     templates = pipeline.list_templates()
-    reached = (
-        None
-        if predicted.targets is None
-        else list(
-            dict.fromkeys(registry_mod.run_target(name, templates) for name in predicted.targets)
-        )
-    )
     run = functools.partial(
         _walked,
         pipeline,
@@ -165,14 +166,16 @@ def _decided_explanation(
         no_commit=request["no_commit"],
         force=request["force"],
         single_stage=request["single_stage"],
+        checkout_missing=request["checkout_missing"],
     )
     try:
         walked = (
             None
-            if reached == []
+            if predicted.targets == []
             else run(
-                reached,
+                predicted.targets,
                 leave_out=predicted.leave_out,
+                refuses_unknown=False,
                 shown=functools.partial(_in_closure, _closure(pipeline, stage), stage, templates),
             )
         )
@@ -207,12 +210,15 @@ def _walked(  # noqa: PLR0913 - the run's targets beside the walk's options
     no_commit: bool,
     force: bool,
     single_stage: bool,
+    checkout_missing: bool,
     leave_out: bool = False,
+    refuses_unknown: bool = True,
     shown: Callable[[str], bool] | None = None,
 ) -> WalkResult:
     """The walk of a run of ``targets`` (None: every stage), as ``pivot status`` walks it
     (``status.walk_decisions``), which saves the file hashes it read; ``single_stage``,
-    ``no_commit``, ``leave_out`` and ``shown`` are ``walk_decisions``'.
+    ``no_commit``, ``checkout_missing``, ``leave_out``, ``refuses_unknown`` and ``shown`` are
+    ``walk_decisions``'.
 
     Raises:
         StageNotFoundError: As ``status.walk_decisions`` raises it.
@@ -234,6 +240,8 @@ def _walked(  # noqa: PLR0913 - the run's targets beside the walk's options
         fingerprinting=fingerprinting,
         no_commit=no_commit,
         leave_out=leave_out,
+        checkout_missing=checkout_missing,
+        refuses_unknown=refuses_unknown,
         shown=shown,
     )
     return walked

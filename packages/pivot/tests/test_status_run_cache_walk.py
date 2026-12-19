@@ -33,9 +33,10 @@ from botocore import exceptions as botocore_exc
 
 from pivot import api, cli, discovery, exceptions, skip, status, types
 from pivot.engine import graph as engine_graph
-from pivot.remote import keys, run_cache, storage
+from pivot.remote import batch, keys, run_cache, storage
 from pivot.storage import cache, listing, lock, state
 from tests import conftest, helpers, xxh64_forge
+from tests import test_orphan_removal as orphan_removal
 from tests.cli import map_removal_project
 from tests.cli import test_remote_run_cache_options as options
 from tests.cli import test_shared_run_cache as shared
@@ -736,9 +737,11 @@ def test_status_of_a_target_names_an_unreachable_remote_once_and_reads_it_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """C7 with a target: `pivot status --remote-run-cache p/left` walks the target's stages,
-    then the whole pipeline for its orphan reports. The remote refuses every connection: p/left's
-    row is the one row read, and one warning names the remote; the second walk reads no remote
-    and warns about nothing."""
+    then the whole pipeline for its orphan reports, which reads the remote's rows of the stages
+    the first walk never reached through that walk's reads of the remote. The remote refuses every
+    connection: p/left's row is the one row read, and one warning names the remote; the second
+    walk takes on the first's unreachable finding, so it reads no row of p/right and warns about
+    nothing."""
     url = "s3://unreachable-bucket/cache"
     for name, value in {"AWS_ENDPOINT_URL": restores._REFUSED, **restores._AWS_KEYS}.items():
         monkeypatch.setenv(name, value)
@@ -2855,7 +2858,8 @@ def test_status_names_the_orphan_a_run_removes_after_restoring_the_producer_from
     its row (a remote one where the local rows are gone) restores it. The run restores p/plan
     from that row, expands p/cut over a and b and removes p/cut@c. `pivot status` names p/cut@c
     orphaned and reports no lock file of it: the run's plan whose removals it reports reads the
-    command's remote and keeps what the command's walk settled (``cli_helpers.run_removed_instances``)."""
+    command's remote through the command walk's reads of it
+    (``cli_helpers.run_removed_instances``)."""
     url = bucket.remote.url
     plan = pathlib.Path("data/raw/plan.yaml")
     with _clone(runner, tmp_path, url, _TREE_PIPELINE, _TREE_FILES) as root:
@@ -2879,6 +2883,213 @@ def test_status_names_the_orphan_a_run_removes_after_restoring_the_producer_from
     orphaned = [row["name"] for row in document["stages"] if row["status"] == "orphaned"]
     assert orphaned == ["p/cut@c"]
     assert [line for line in document.get("suggestions", []) if "lock" in line] == []
+
+
+def _helper_reports(result: click.testing.Result) -> tuple[list[str], list[str]]:
+    """The orphan rows and the lock-file report of `pivot status --json`'s ``result``."""
+    document = json.loads(result.stdout)
+    return (
+        [row["name"] for row in document["stages"] if row["status"] == "orphaned"],
+        [line for line in document.get("suggestions", []) if "lock" in line],
+    )
+
+
+def test_status_of_a_target_reports_the_expansion_a_producers_remote_row_allows(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    bucket: helpers.S3Bucket,
+    mocker: MockerFixture,
+) -> None:
+    """p/cut is mapped over p/plan's directory, and p/shout reads another input. A run over a and
+    b pushed its rows; a run over a, b and c made p/cut@c; p/plan's input is back to a and b, and
+    only the remote holds p/plan's row. `pivot status p/shout` walks p/shout's closure, then the
+    whole pipeline again for its orphan and lock-file reports (``cli.status``): that walk reads
+    p/plan's remote row, which the first walk never reached, once, restores p/plan from it and
+    expands p/cut as the run does. Its reports then agree with the untargeted ones on p/cut@c:
+    the run of every stage removes it (`pivot status` names it orphaned), and a run of p/shout
+    keeps it (`pivot status p/shout` counts its files among those of removed stages)."""
+    url = bucket.remote.url
+    plan = pathlib.Path("data/raw/plan.yaml")
+    files = {**_TREE_FILES, **_IN_FILES}
+    with _clone(runner, tmp_path, url, _TREE_BESIDE_PIPELINE, files) as root:
+        _helper_config(root, url)
+        _invoke(runner, "repro", "--push")
+        plan.write_text(shared._THREE_MAPPED_FILES["data/raw/plan.yaml"])
+        _invoke(runner, "repro")
+        plan.write_text(_TREE_FILES["data/raw/plan.yaml"])
+        _helper_drop_local_rows(root)
+        old = map_removal_project.instance_files(root, "p/cut@c")
+        calls = _record(mocker, url)
+        targeted = _invoke(runner, "status", "p/shout", "--remote-run-cache", "--json")
+        read = [stage for stage, _ in restores._rows_read(calls)]
+        untargeted = _invoke(runner, "status", "--remote-run-cache", "--json")
+        _invoke(runner, "repro", "p/shout", "--remote-run-cache")
+        kept = map_removal_project.instance_files(root, "p/cut@c")
+
+    assert old != []
+    assert {"targeted": _helper_reports(targeted), "untargeted": _helper_reports(untargeted)} == {
+        "targeted": ([], [map_removal_project.removed_stage_report(len(old))]),
+        "untargeted": (["p/cut@c"], []),
+    }
+    assert read == ["p/plan"]
+    assert kept == old, "a run of p/shout keeps p/cut@c"
+
+
+def _helper_orphaned_cut(runner: click.testing.CliRunner, root: pathlib.Path) -> None:
+    """In a clone of ``_TREE_BESIDE_PIPELINE`` at ``root``: p/plan and p/cut committed over a, b
+    and c (`pivot commit`, which runs nothing), then p/plan committed over a and b alone, so
+    p/cut@c is orphaned; p/shout never ran."""
+    orphan_removal._plan_files(root, ("a", "b", "c"))
+    for key in ("a", "b", "c"):
+        (root / "data" / "p" / f"cut@{key}.yaml").write_text("cut: 2\n")
+    for target in ("p/plan", "p/cut"):
+        _invoke(runner, "commit", target)
+    orphan_removal._plan_files(root, ("a", "b"))
+    _invoke(runner, "commit", "p/plan")
+
+
+def test_status_reads_no_row_of_a_remote_its_walk_found_unreachable_for_its_orphan_report(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """p/cut@c is orphaned and p/shout never ran (``_helper_orphaned_cut``). The remote refuses
+    every connection. `pivot status --remote-run-cache` reads p/shout's row once, which finds
+    the remote unreachable. The run's plan whose removals the orphan report names walks through
+    the command walk's reads of that remote (``cli_helpers.run_removed_instances``), so it sends
+    the remote no request of its own, and it still names p/cut@c orphaned."""
+    url = "s3://unreachable-bucket/cache"
+    for name, value in {"AWS_ENDPOINT_URL": restores._REFUSED, **restores._AWS_KEYS}.items():
+        monkeypatch.setenv(name, value)
+    with _clone(runner, tmp_path, url, _TREE_BESIDE_PIPELINE) as root:
+        _helper_orphaned_cut(runner, root)
+        calls = _record(mocker, url)
+        result = _invoke(runner, "status", "--remote-run-cache", "--json")
+
+    assert [call.method for call in calls] == ["get_run_cache_body", "get_run_cache_entry"], calls
+    assert [stage for stage, _ in restores._rows_read(calls)] == ["p/shout"]
+    warnings = [line for line in result.stderr.splitlines() if "cannot be reached" in line]
+    assert len(warnings) == 1, result.stderr
+    rows = json.loads(result.stdout)["stages"]
+    assert [row["name"] for row in rows if row["status"] == "orphaned"] == ["p/cut@c"], rows
+
+
+def _helper_refused() -> exceptions.RemoteAccessDeniedError:
+    """A row read the remote refuses (403): a miss other than no row, after which the remote is
+    read again."""
+    return exceptions.RemoteAccessDeniedError("Access denied reading the row")
+
+
+def _helper_answer(
+    answers: dict[str, list[bytes | None | exceptions.RemoteError]],
+    _remote: storage.S3Remote,
+    stage_name: str,
+    _run_key: str,
+) -> bytes | None:
+    """A stub of ``S3Remote.get_run_cache_body``: the next of ``answers``' replies to a read of
+    ``stage_name``'s row, raised where it is an error."""
+    answer = answers[stage_name].pop(0)
+    if isinstance(answer, exceptions.RemoteError):
+        raise answer
+    return answer
+
+
+# ``_TREE_BESIDE_PIPELINE`` with p/whisper beside p/shout, reading in.txt too
+_TREE_BESIDE_TWO_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, loaders, stage
+
+
+@stage
+def plan(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
+
+
+@stage
+def cut(entry: dict[str, int]) -> dict[str, int]:
+    return {"cut": entry["value"] * 2}
+
+
+@stage
+def shout(text: str) -> str:
+    return text.upper()
+
+
+@stage
+def whisper(text: str) -> str:
+    return text.lower()
+
+
+with Pipeline("p") as pipeline:
+    cut(pipeline.map(plan(pipeline.input("plan.yaml", t=dict[str, int]))))
+    text = pipeline.input("in.txt", t=str)
+    shout(text)
+    whisper(text)
+"""
+
+
+@pytest.mark.parametrize(
+    ("pipeline", "answers"),
+    [
+        pytest.param(
+            _TREE_BESIDE_PIPELINE,
+            {"p/shout": (None, _helper_refused())},
+            id="only-the-report-walk",
+        ),
+        pytest.param(
+            _TREE_BESIDE_PIPELINE,
+            {"p/shout": (_helper_refused(), _helper_refused())},
+            id="both-walks",
+        ),
+        pytest.param(
+            _TREE_BESIDE_TWO_PIPELINE,
+            {"p/shout": (None, _helper_refused()), "p/whisper": (None, _helper_refused())},
+            id="two-rows-only-the-report-walk",
+        ),
+    ],
+)
+def test_status_names_a_row_miss_of_its_orphan_reports_walk_once(  # noqa: PLR0913 - the fixtures beside the case
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline: str,
+    answers: dict[str, tuple[bytes | None | exceptions.RemoteError, ...]],
+) -> None:
+    """p/cut@c is orphaned, and each stage of ``answers`` never ran (``_helper_orphaned_cut``).
+    `pivot status --remote-run-cache` reads each such stage's row twice: in the command's walk,
+    then in the walk of the run's plan whose removals the orphan report names, which holds back
+    its warnings. The remote answers each stage's two reads with its replies in ``answers``. Each
+    refused read is named once, whichever walk meets it: one that walk alone meets once the
+    report walk ends (``status.give_held_back_failures``), each of two rows' its own line, and
+    one both walks meet by the command's walk alone; and the report still names p/cut@c
+    orphaned."""
+    url = "s3://row-bucket/cache"
+    for name, value in {"AWS_ENDPOINT_URL": restores._REFUSED, **restores._AWS_KEYS}.items():
+        monkeypatch.setenv(name, value)
+    replies = {stage: list(answer) for stage, answer in answers.items()}
+    with _clone(runner, tmp_path, url, pipeline) as root:
+        _helper_orphaned_cut(runner, root)
+        body = mocker.patch.object(
+            storage.S3Remote,
+            "get_run_cache_body",
+            autospec=True,
+            side_effect=functools.partial(_helper_answer, replies),
+        )
+        result = _invoke(runner, "status", "--remote-run-cache", "--json")
+
+    read = [call.args[1] for call in body.call_args_list]
+    assert sorted(read) == sorted(stage for stage, answer in answers.items() for _ in answer)
+    run_keys = {call.args[1]: call.args[2] for call in body.call_args_list}
+    detail = run_cache.request_miss(_helper_refused()).detail
+    named = sorted(_miss_line(url, stage, run_keys[stage], detail) for stage in answers)
+    assert sorted(_miss_lines(result.stderr)) == named, result.stderr
+    rows = json.loads(result.stdout)["stages"]
+    assert [row["name"] for row in rows if row["status"] == "orphaned"] == ["p/cut@c"], rows
 
 
 # p/early reads in.txt alone and never ran; p/use reads p/first's output and the directory tree;
@@ -2985,7 +3196,7 @@ def test_a_size_batch_failure_does_not_blame_the_first_object(
 
     assert sized == {first: None, failed: None}
     assert repeated == {first: None, failed: None, later: None}
-    assert remote.object_sizes.await_args_list == [mocker.call(batch, 1) for batch in batches]
+    assert remote.object_sizes.await_args_list == [mocker.call(asked, 1) for asked in batches]
     assert remote_reads.unreachable.is_set() is unreachable
     warnings = [record.getMessage() for record in caplog.records]
     assert len(warnings) == len(batches), warnings
@@ -3060,17 +3271,20 @@ def test_a_size_batch_that_finds_the_remote_unreachable_names_it_once(
 
 def _helper_sizes_failing(
     error: exceptions.RemoteError, hashes: list[str], concurrency: int
-) -> dict[str, int | exceptions.RemoteError | None]:
+) -> tuple[list[types.TransferResult], dict[str, int | None]]:
     """A backend's size read (``RemoteStorage.object_sizes``) whose request for each object of
-    ``hashes`` fails with ``error``, each object's answer its own."""
+    ``hashes`` raised ``error``: each object's failed result, as the backend reports it
+    (``batch._failed``), and no size."""
     del concurrency
-    return dict[str, int | exceptions.RemoteError | None].fromkeys(hashes, error)
+    return [batch._failed(content_hash, error) for content_hash in hashes], {}
 
 
 # The object the walk's byte read asks for, its bytes, and another object a size read asks for
 _READ_KEY = "1" * 16
 _READ_BYTES = b"path: out\n"
 _SIZED_KEY = "2" * 16
+# A backend's answer to a size read of _SIZED_KEY alone: its request succeeded, 3 bytes
+_SIZED_ANSWER = ([types.TransferResult(hash=_SIZED_KEY, success=True)], {_SIZED_KEY: 3})
 
 
 async def _helper_read_the_object(
@@ -3162,7 +3376,7 @@ def test_the_walks_byte_read_reads_an_object_once_and_names_a_failure_once(
     the size read of another object is still made and answered."""
     remote = mocker.Mock(spec=storage.S3Remote)
     remote.read_batch = mocker.AsyncMock(side_effect=answer)
-    remote.object_sizes = mocker.AsyncMock(return_value={_SIZED_KEY: 3})
+    remote.object_sizes = mocker.AsyncMock(return_value=_SIZED_ANSWER)
     mocker.patch("pivot.remote.protocol.open_remote", return_value=remote)
     remote_reads = status.RemoteReads.of(run_cache.RemoteRef("origin", "s3://bucket/cache"), 1)
 
@@ -3190,7 +3404,7 @@ def test_a_byte_read_that_brings_no_bytes_is_that_objects_failure_alone(
     read of another object is still made and answered."""
     remote = mocker.Mock(spec=storage.S3Remote)
     remote.read_batch = mocker.AsyncMock(return_value=([], dict[str, bytes]()))
-    remote.object_sizes = mocker.AsyncMock(return_value={_SIZED_KEY: 3})
+    remote.object_sizes = mocker.AsyncMock(return_value=_SIZED_ANSWER)
     mocker.patch("pivot.remote.protocol.open_remote", return_value=remote)
     remote_reads = status.RemoteReads.of(run_cache.RemoteRef("origin", "s3://bucket/cache"), 1)
 

@@ -5,7 +5,8 @@ its mode. It sets a directory's owner write bit where that is what refuses it. I
 (``clear_problem``) reads each permission as the restore's own checks read it: whether this user
 can write in and search a directory (``writable``), whether a chmod gives it the write bit
 (``_chmod_sets_bit``, on the stat the chmod's maker reads), and whether a sticky directory lets it
-remove an entry (``swap_problem``).
+remove an entry (``swap_problem``). A bit the run sets belongs to the directory, whatever path
+reached it, and the model keeps it so (``keep_write_bit``).
 """
 
 from __future__ import annotations
@@ -31,19 +32,40 @@ def is_real_dir(path: pathlib.Path) -> bool:
 
 def writable(directory: pathlib.Path, made_writable: Collection[pathlib.Path]) -> bool:
     """Whether this user can write in and search ``directory``: write as ``os.access`` reads it,
-    or where a chmod of the run set its owner write bit (``made_writable``), and search as
-    ``os.access`` reads it."""
-    return (directory in made_writable or os.access(directory, os.W_OK)) and os.access(
-        directory, os.X_OK
-    )
+    or where a chmod of the run set its owner write bit (``made_writable``, ``bit_kept``), and
+    search as ``os.access`` reads it."""
+    return (
+        state_dir_mod.effective_access(directory, os.W_OK) or bit_kept(directory, made_writable)
+    ) and state_dir_mod.effective_access(directory, os.X_OK)
+
+
+def keep_write_bit(made_writable: set[pathlib.Path], directory: pathlib.Path) -> None:
+    """Record in ``made_writable``, a prediction's ``cache.ForeseenRestores.writable``, that a
+    chmod of the run set the owner write bit of ``directory``: under the name of the directory
+    the chmod reached (``_reached``), so the bit holds for every path that reaches it."""
+    made_writable.add(_reached(directory))
+
+
+def bit_kept(directory: pathlib.Path, made_writable: Collection[pathlib.Path]) -> bool:
+    """Whether a chmod of the run set the owner write bit of the directory ``directory`` reaches,
+    through whatever path the chmod reached it (``keep_write_bit``): the one read of the record
+    ``made_writable``, a prediction's ``cache.ForeseenRestores.writable``."""
+    return bool(made_writable) and _reached(directory) in made_writable
+
+
+def _reached(directory: pathlib.Path) -> pathlib.Path:
+    """The directory ``os.access``, ``os.stat`` and ``os.chmod`` of ``directory`` reach, named by
+    its path with every symlink resolved (``os.path.realpath``): the one name its write bit is
+    kept under. A directory a bind mount shows at a second path keeps a second name."""
+    return pathlib.Path(os.path.realpath(directory))
 
 
 def _write_bit_set(
     directory: pathlib.Path, found: os.stat_result, made_writable: Collection[pathlib.Path]
 ) -> bool:
     """Whether the owner write bit of ``directory``, whose stat is ``found``, is set, a chmod of
-    the run (``made_writable``) included."""
-    return bool(found.st_mode & stat.S_IWUSR) or directory in made_writable
+    the run (``made_writable``, ``bit_kept``) included."""
+    return bool(found.st_mode & stat.S_IWUSR) or bit_kept(directory, made_writable)
 
 
 def _chmod_sets_bit(
@@ -205,7 +227,8 @@ class _Removal:
     read_only: bool
     """Whether the filesystem holding the removal is mounted read-only (``EROFS`` first)."""
     writable: set[pathlib.Path]
-    """Each directory whose owner write bit a chmod of the run set, the removal's included."""
+    """Each directory whose owner write bit a chmod of the run set, the removal's included, as
+    ``keep_write_bit`` names it."""
     removed: list[pathlib.Path] | None
     """Where given, each entry the removal has deleted so far (``clear_problem``)."""
     left: dict[str, set[str]] = dataclasses.field(default_factory=dict[str, set[str]])
@@ -218,7 +241,7 @@ class _Removal:
         directory, it passes over."""
         directory = pathlib.Path(path)
         if _chmod_sets_bit(directory, os.lstat(directory), self.writable):
-            self.writable.add(directory)
+            keep_write_bit(self.writable, directory)
 
     def gone(self, path: str | pathlib.Path) -> None:
         """Keep the entry ``path`` the removal deleted (``removed``)."""
@@ -273,7 +296,7 @@ def _unlink_problem(path: pathlib.Path, removal: _Removal) -> OSError | None:
         return state_dir_mod.os_error(number, path)
     if not chmod_makes_writable(directory, removal.writable):
         return state_dir_mod.os_error(errno.EPERM, directory)
-    removal.writable.add(directory)
+    keep_write_bit(removal.writable, directory)
     number = _removal_errno(os.fspath(path), removal)
     if number is not None:
         return state_dir_mod.os_error(number, path)
@@ -307,10 +330,10 @@ def _rmtree_problem(top: pathlib.Path, removal: _Removal) -> OSError | None:
             removal.drop(name)
             removal.gone(path)
             continue
-        if path is not top and not os.access(os.path.dirname(name), os.X_OK):
+        if path is not top and not state_dir_mod.effective_access(os.path.dirname(name), os.X_OK):
             # Its stat fails, and so does the handler's, which then raises that error
             return OSError(errno.EACCES, os.strerror(errno.EACCES), path)
-        if not os.access(name, os.R_OK):
+        if not state_dir_mod.effective_access(name, os.R_OK):
             return _retried_problem("open", path, errno.EACCES, path, removal)
         stack.append((True, path))
         with os.scandir(name) as listed:
@@ -371,7 +394,7 @@ def _retried_problem(
     except OSError:
         return error
     removal.make_writable(parent)
-    if not os.access(parent, os.X_OK):
+    if not state_dir_mod.effective_access(parent, os.X_OK):
         return error
     if stat.S_ISDIR(os.lstat(name).st_mode):
         removal.make_writable(name)
@@ -379,7 +402,7 @@ def _retried_problem(
         case "open":
             return error
         case "scandir":
-            if os.access(name, os.R_OK):
+            if state_dir_mod.effective_access(name, os.R_OK):
                 return None
             return OSError(errno.EACCES, os.strerror(errno.EACCES), name)
         case "rmdir":

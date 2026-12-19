@@ -45,8 +45,7 @@ BULK_EXISTS_LIST_THRESHOLD = 50
 
 
 class Unreadable(NamedTuple):
-    """A cache object the remote holds whose bytes a download cannot read now, and why: S3 serves
-    no GET of an object archived in GLACIER or DEEP_ARCHIVE until a restore of it completes."""
+    """A cache object the remote holds whose bytes a download cannot read now, and why."""
 
     why: str
 
@@ -188,16 +187,31 @@ def _answer[T](result: T | Exception, label: str, operation: str) -> T:
     return result
 
 
-def _own[T](result: T | Exception, label: str, operation: str) -> T | exceptions.RemoteError:
-    """``result``, one request's answer to a question about one of the remote's objects, kept as
-    that object's own: a request that raised a ``RemoteError`` gives it as it is, since its kind
-    (``RemoteUnreachableError``, ``RemoteAccessDeniedError``) is what a caller acts on; any other
-    exception gives ``_failed_request``'s error."""
-    if isinstance(result, exceptions.RemoteError):
-        return result
-    if isinstance(result, Exception):
-        return _failed_request(result, label, operation)
-    return result
+def _failed(hash_: str, error: Exception) -> TransferResult:
+    """The result of a request for the object ``hash_`` that raised ``error``, a transfer's, a
+    read's or a size read's: a ``RemoteUnreachableError`` (no connection to the remote could be
+    made) keeps its message and sets ``connection_failed``; any other error is worded by
+    ``exceptions.describe_error``."""
+    if isinstance(error, exceptions.RemoteUnreachableError):
+        return TransferResult(hash=hash_, success=False, error=str(error), connection_failed=True)
+    return TransferResult(hash=hash_, success=False, error=exceptions.describe_error(error))
+
+
+def _settled[T](
+    hashes: Sequence[str], done: Sequence[T | Exception]
+) -> tuple[list[TransferResult], dict[str, T]]:
+    """What one request for each object of ``hashes`` gave, ``done`` holding its value or what it
+    raised, in their order: each request's result, a failed one as ``_failed`` reports it, so one
+    object's failure never hides another's answer; and each value given, by hash."""
+    results = list[TransferResult]()
+    given = dict[str, T]()
+    for hash_, result in zip(hashes, done, strict=True):
+        if isinstance(result, Exception):
+            results.append(_failed(hash_, result))
+        else:
+            results.append(TransferResult(hash=hash_, success=True))
+            given[hash_] = result
+    return results, given
 
 
 async def bulk_exists[C](
@@ -224,7 +238,7 @@ async def bulk_exists[C](
         False,
         open_client=open_client,
         one=exists_one,
-        listed=lambda client, key_prefix: present(list_names(client, key_prefix)),
+        listed=lambda client, key_prefix: _present(list_names(client, key_prefix)),
         prefix=prefix,
         label=label,
         metric=metric,
@@ -242,10 +256,11 @@ async def bulk_readable[C](
     label: str,
     metric: str,
 ) -> dict[str, Held]:
-    """``bulk_exists``'s check, by the same strategy and failing as it fails, where each answer
-    also says whether a download can read the object (``Held``): ``readable_one`` answers for one
-    hash, ``list_readable`` for each key under a key prefix, None for an object only
-    ``readable_one`` can answer for, which is then asked of it."""
+    """S3's ``bulk_readable`` (``storage.S3Remote``): ``bulk_exists``'s check, by the same
+    strategy and failing as it fails, where each answer also says whether a download can read the
+    object (``Held``): ``readable_one`` answers for one hash, ``list_readable`` for each key under
+    a key prefix, None for an object only ``readable_one`` can answer for, which is then asked of
+    it. A backend whose every stored object a download reads answers ``bulk_exists``'s answer."""
     return await _bulk(
         hashes,
         concurrency,
@@ -259,7 +274,7 @@ async def bulk_readable[C](
     )
 
 
-async def present(names: AsyncGenerator[str]) -> AsyncGenerator[tuple[str, bool]]:
+async def _present(names: AsyncGenerator[str]) -> AsyncGenerator[tuple[str, bool]]:
     """Each of the object ``names`` a listing gives, as one the remote holds and serves
     (``Held``); closing this closes that listing."""
     async with contextlib.aclosing(names):
@@ -347,37 +362,25 @@ async def object_sizes[C](
     *,
     open_client: Callable[[], AbstractAsyncContextManager[C]],
     size_one: Callable[[C, str], Awaitable[int | None]],
-    label: str,
     metric: str,
-) -> dict[str, int | exceptions.RemoteError | None]:
-    """The size in bytes of each object of ``hashes`` on a remote, None for one it lacks, or the
-    error its request raised (``_own``): each object's answer is its own, so one that fails
-    leaves the others' sizes. Asks ``size_one`` for each in parallel, ``concurrency`` at once, on
-    one client (``_batch``), which raises a failure met before any request."""
+) -> tuple[list[TransferResult], dict[str, int | None]]:
+    """The size in bytes of each object of ``hashes`` on a remote, asked of ``size_one`` for each
+    in parallel, ``concurrency`` at once, on one client (``_batch``, which raises a failure met
+    before any request): each request's result, a failed one as a failed transfer's
+    (``_settled``), so one object's failure leaves the others' sizes; and, by hash, the size of
+    each object whose request succeeded, None for one the remote lacks."""
 
-    async def run(client: C) -> dict[str, int | exceptions.RemoteError | None]:
+    async def run(client: C) -> tuple[list[TransferResult], dict[str, int | None]]:
         sizes = await _each(client, hashes, concurrency, size_one)
-        return {
-            hash_: _own(result, label, "object_sizes")
-            for hash_, result in zip(hashes, sizes, strict=True)
-        }
+        return _settled(hashes, sizes)
 
     return await _batch(
         hashes,
-        dict[str, int | exceptions.RemoteError | None](),
+        (list[TransferResult](), dict[str, int | None]()),
         open_client=open_client,
         run=run,
         metric=metric,
     )
-
-
-def _failed(hash_: str, error: Exception) -> TransferResult:
-    """The result of a transfer of ``hash_`` that raised ``error``: a ``RemoteUnreachableError``
-    (no connection to the remote could be made) keeps its message and sets ``connection_failed``;
-    any other error is worded by ``exceptions.describe_error``."""
-    if isinstance(error, exceptions.RemoteUnreachableError):
-        return TransferResult(hash=hash_, success=False, error=str(error), connection_failed=True)
-    return TransferResult(hash=hash_, success=False, error=exceptions.describe_error(error))
 
 
 async def transfer_batch[C, S: Path | bytes](
@@ -434,23 +437,15 @@ async def read_batch[C, T](
 ) -> tuple[list[TransferResult], dict[str, T]]:
     """Run ``read_one`` for every object of ``readings`` in parallel on one client (``_batch``),
     each object's bytes read into memory and given to its reading: each read's result, a failed
-    one as ``transfer_batch`` reports it (``_failed``), and what each read that succeeded gave,
-    by hash."""
+    one as ``transfer_batch`` reports it, and what each read that succeeded gave, by hash
+    (``_settled``)."""
     hashes = list(readings)
 
     async def run(client: C) -> tuple[list[TransferResult], dict[str, T]]:
         done = await _each(
             client, hashes, concurrency, lambda c, hash_: read_one(c, hash_, readings[hash_])
         )
-        results = list[TransferResult]()
-        read = dict[str, T]()
-        for hash_, result in zip(hashes, done, strict=True):
-            if isinstance(result, Exception):
-                results.append(_failed(hash_, result))
-            else:
-                results.append(TransferResult(hash=hash_, success=True))
-                read[hash_] = result
-        return results, read
+        return _settled(hashes, done)
 
     return await _batch(
         hashes,

@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from pivot.expansion import Expansion
     from pivot.registry import PipelineLike, RegistryStageInfo
     from pivot.remote.run_cache import RemoteRef, RowPush
-    from pivot.status import WalkResult
+    from pivot.status import RemoteReads, WalkResult
     from pivot.storage import listing, track
     from pivot.storage.store import WorkspaceStore
     from pivot.types import ArtifactIdentity, OnError
@@ -378,20 +378,24 @@ def refuse_as_the_pool_start(pipeline: PipelineLike, walked: WalkResult) -> None
     worker_pool.refuse_hidden_dependencies(registry.loader_modules(pipeline))
 
 
-def run_removed_instances(targets: list[str] | None, remote: RemoteRef | None) -> dict[str, str]:
+def run_removed_instances(
+    targets: list[str] | None, remote: RemoteRef | None, remote_reads: RemoteReads | None
+) -> dict[str, str]:
     """The instances no plan holds that a ``pivot repro`` of ``targets``, names as ``pivot
     status`` takes them, removes (``status.removed_instances``), each with its mapped stage or
     stage, by the plan that run starts with (``predicted_start``) and that plan's walk
     (``status.walk_plan``), both made silently on a copy of the pipeline, so the instances the
     command's own walk added stay; none where that run refuses before any stage. The walk reads
     the command's run-cache remote ``remote``, as the run reads its rows, so a producer the run
-    restores from a remote row expands its mapped stage here too. A file that cannot be read
-    (``OSError``) counts as such a refusal where the start raises it. The walk's expansion of a
-    mapped stage fails that stage with such an error, as the run's does
-    (``expansion.plan_reached``), so the stage loses no orphan. An instance whose lock cannot be
-    read raises nothing there: the run adds it, fails it alone and still removes the orphans.
-    ``pivot status`` asks only this, so it promises exactly the removals the run makes, and it
-    names each stage's outcome whatever the run refuses."""
+    restores from a remote row expands its mapped stage here too, through the command's own
+    walk's reads of it (``remote_reads``): it reads no object's size or bytes again, and no row
+    of a remote that walk found unreachable. A file that cannot be read (``OSError``) counts as
+    such a refusal where the start raises it. The walk's expansion of a mapped stage fails that
+    stage with such an error, as the run's does (``expansion.plan_reached``), so the stage loses
+    no orphan. An instance whose lock cannot be read raises nothing there: the run adds it, fails
+    it alone and still removes the orphans. ``pivot status`` asks only this, so it promises
+    exactly the removals the run makes, and it names each stage's outcome whatever the run
+    refuses."""
     from pivot import compose
     from pivot import status as status_mod
     from pivot.types import OnError
@@ -423,7 +427,9 @@ def run_removed_instances(targets: list[str] | None, remote: RemoteRef | None) -
         )
     except (exceptions.PivotError, OSError):
         return {}
-    walked = status_mod.walk_plan(copy, started, remote, force=False, writes=False)
+    walked = status_mod.walk_plan(
+        copy, started, remote, force=False, writes=False, remote_reads=remote_reads
+    )
     return status_mod.removed_instances(copy, walked)
 
 

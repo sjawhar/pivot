@@ -11,7 +11,16 @@ from pivot import decision_inputs, exceptions, reads, run_history, skip, stage_i
 from pivot import state_dir as state_dir_mod
 from pivot.executor import worker
 from pivot.remote import protocol, run_cache
-from pivot.storage import artifact_lock, cache, listing, naming, ownership, stage_files, state
+from pivot.storage import (
+    artifact_lock,
+    cache,
+    listing,
+    naming,
+    ownership,
+    removal,
+    stage_files,
+    state,
+)
 from pivot.storage import store as store_mod
 from pivot.types import (
     ArtifactIdentity,
@@ -219,16 +228,16 @@ def foresee_stage(  # noqa: PLR0913 - the walk's sources beside the stage's step
     under its WRITE, though a prediction takes and lets go of no lock. Its dependencies take the
     hashes of ``producers``' decided results, of the ``selected`` producers alone where given, a
     listing of one a row resolves read through ``resolved`` (``open_step``); its decision reads
-    ``state_dbs``, counts tracked files as ``tracked`` does, reads its dependencies as the run's
-    removals so far leave them (``Foresight.removed``), and reads the remote's rows through
-    ``rows``, which downloads nothing. ``no_commit`` is the run's ``--no-commit``, under which no
-    lock is written. Returns the decision, what it read (None where the params refused the
-    stage before any lock, as the run refuses them), and the result the settle applied, with the
-    deferred writes the run's coordinator applies for a stage that succeeds (None for a stage
+    ``state_dbs``, counts tracked files as ``tracked`` does, reads its dependencies and outputs
+    as the run's removals so far leave them (``Foresight.removed``), and reads the remote's rows
+    through ``rows``, which downloads nothing. ``no_commit`` is the run's ``--no-commit``, under
+    which no lock is written. Returns the decision, what it read (None where the params refused
+    the stage before any lock, as the run refuses them), and the result the settle applied, with
+    the deferred writes the run's coordinator applies for a stage that succeeds (None for a stage
     the run sends to a worker)."""
     one = _Settle(
         step=step,
-        writes=StepWrites(None, foresight.published, foresight.restores),
+        writes=StepWrites(None, foresight.published, foresight.restores, foresight.removed),
         prepare=prepare,
         no_commit=no_commit,
         store=store,
@@ -237,7 +246,6 @@ def foresee_stage(  # noqa: PLR0913 - the walk's sources beside the stage's step
         selected=selected,
         resolved=resolved,
         tracked=tracked,
-        removed=foresight.removed,
         rows=rows,
     )
     settled = one.settle()
@@ -257,8 +265,9 @@ class Foresight(NamedTuple):
     removed: explain.RemovedPaths
     """Each workspace path the run's removals of instances no plan holds have deleted before the
     stage the walk reaches: those its start makes, then those of each mapped stage it expanded
-    (``orphans.orphan_removal``), which a decision reads its dependencies through
-    (``explain.dependency_hashes``)."""
+    (``orphans.orphan_removal``), which a decision reads its dependencies and outputs through
+    (``explain.dependency_hashes``, ``stage_files.restore_outputs_to_hashes``) and a foreseen
+    restore's ownership checks read as gone (``ownership.find_output_overlaps``)."""
 
 
 class RunWrites(NamedTuple):
@@ -299,30 +308,45 @@ class StepWrites:
     (``core.max_workers: 1``), since the run settles stages the DAG does not order at once, and a
     walk applies every earlier read. A foreseen restore checks each output as the run's restore
     meets it, as far as the run's restore goes, and reads what the walk's earlier foreseen
-    restores leave (``restores``, ``cache.restore_problem``); the run's step and ``pivot
-    commit``'s, which foresees no restore, have none. A membership record fails no stage, and a
-    record of the ``*.pvt`` members a restore writes fails one only where the write itself
-    fails: the database it writes is the project's, as a run refuses a pipeline whose stages keep
-    state under another root (``discovery.require_project_roots``), and one this user cannot
-    write refuses the run at its start, as it refuses ``pivot commit``
-    (``storage.state.open_state_database``). So neither is foreseen."""
+    restores leave (``restores``, ``cache.restore_problem``) and the workspace as the run's
+    removals of instances no plan holds leave it (``removed``; the run's step reads the disk they
+    left); the run's step and ``pivot commit``'s, which foresees no restore, have none. Every
+    decision of the step reads its dependencies and outputs through ``removed`` too. A
+    membership record fails no stage, and a record of the ``*.pvt`` members a restore writes
+    fails one only where the write itself fails: the database it writes is the project's, as a
+    run refuses a pipeline whose stages keep state under another root
+    (``discovery.require_project_roots``), and one this user cannot write refuses the run at its
+    start, as it refuses ``pivot commit`` (``storage.state.open_state_database``). So neither is
+    foreseen."""
 
     def __init__(
         self,
         run: RunWrites | None,
         published: cache.Published,
         restores: cache.ForeseenRestores | None = None,
+        removed: explain.RemovedPaths | None = None,
     ) -> None:
         self.run: RunWrites | None = run
         self.published: cache.Published = published
         self.restores: cache.ForeseenRestores | None = restores
+        self.removed: explain.RemovedPaths | None = removed
+
+    def _bits(self) -> Callable[[pathlib.Path], bool] | None:
+        """The owner write bits the walk's foreseen restores and removals set so far, as a
+        foreseen make reads them (``state_dir.creation_errno``, ``removal.bit_kept``): a stage's
+        own state directory, missing before its first run, is made in a directory an earlier
+        restore of the run may have made writable. None where nothing is foreseen."""
+        if self.restores is None:
+            return None
+        return functools.partial(removal.bit_kept, made_writable=self.restores.writable)
 
     def make_state_dir(self, state_dir: pathlib.Path) -> None:
         """Make the stage's state directory, where its lock and records go
-        (``state_dir.make_state_dir``; foreseen: ``state_dir.make_problem``)."""
+        (``state_dir.make_state_dir``; foreseen: ``state_dir.make_problem``, with the walk's
+        write bits)."""
         if self.run is not None:
             state_dir_mod.make_state_dir(state_dir)
-        elif (problem := state_dir_mod.make_problem(state_dir)) is not None:
+        elif (problem := state_dir_mod.make_problem(state_dir, self._bits())) is not None:
             raise problem
 
     def lock(
@@ -333,7 +357,8 @@ class StepWrites:
     ) -> artifact_lock.LockHandle:
         """Take READ on ``stage``'s dependencies and ``outs_mode`` on its outputs, in its
         state directory's ``locks`` (``artifact_lock.LocalFlockLockService.acquire_many``;
-        foreseen: ``artifact_lock.acquire_problem``, and a handle that holds nothing)."""
+        foreseen: ``artifact_lock.acquire_problem``, with the walk's write bits, and a handle
+        that holds nothing)."""
         requests = artifact_lock.expand_lock_requests(
             stage.deps, stage.outs, step.project_root, outs_mode=outs_mode
         )
@@ -342,7 +367,7 @@ class StepWrites:
             return artifact_lock.LocalFlockLockService(lock_dir).acquire_many(
                 requests, on_status=self.run.on_lock_status, stop=self.run.stop
             )
-        if (problem := artifact_lock.acquire_problem(lock_dir, requests)) is not None:
+        if (problem := artifact_lock.acquire_problem(lock_dir, requests, self._bits())) is not None:
             raise problem
         return artifact_lock.LockHandle([])
 
@@ -382,7 +407,7 @@ class StepWrites:
         """Restore each of ``outs`` the workspace lacks or holds edited from the cache, the
         project registered in it first (``stage_files.restore_outputs_to_hashes``, ``register``):
         whether every output is available. Foreseen: ``restore_outputs_to_hashes`` with the
-        walk's foreseen restores, on the cache the run's downloads leave."""
+        walk's foreseen restores and removals, on the cache the run's downloads leave."""
         if self.run is None:
             assert self.restores is not None, "a step that foresees a restore has the walk's"
             return stage_files.restore_outputs_to_hashes(
@@ -395,6 +420,7 @@ class StepWrites:
                 claims=claims,
                 published=self.published,
                 foreseen=self.restores,
+                removed=self.removed,
             )
         run = self.run
         return stage_files.restore_outputs_to_hashes(
@@ -439,8 +465,8 @@ class StepWrites:
         claims: ownership.StageClaims,
     ) -> decision_inputs.RunCacheSkipResult | None:
         """Restore ``row``'s outputs (``decision_inputs.try_skip_via_run_cache``), None where it
-        cannot. Foreseen: with the walk's foreseen restores, on the cache the run's downloads
-        leave, a remote row's own download among them."""
+        cannot. Foreseen: with the walk's foreseen restores and removals, on the cache the run's
+        downloads leave, a remote row's own download among them."""
         if self.run is not None:
             return decision_inputs.try_skip_via_run_cache(
                 row.entry,
@@ -462,6 +488,7 @@ class StepWrites:
             restore=False,
             published=self.published,
             foreseen=self.restores,
+            removed=self.removed,
         )
 
     def write_lock(  # noqa: PLR0913 - the row's restore beside the lock it writes
@@ -478,9 +505,9 @@ class StepWrites:
     ) -> DeferredWrites:
         """Write the lock ``row``'s restore records and return its deferred writes
         (``worker.commit_lock_and_build_deferred``). Foreseen: ``lock.StageLock.write_problem``,
-        and no writes."""
+        with the walk's write bits, and no writes."""
         if self.run is None:
-            if (problem := stage_lock.write_problem()) is not None:
+            if (problem := stage_lock.write_problem(self._bits())) is not None:
                 raise problem
             return DeferredWrites()
         return worker.commit_lock_and_build_deferred(
@@ -725,9 +752,6 @@ class _Settle:
     selected: Collection[str] | None = None
     resolved: explain.ResolvedListingLookup | None = None
     tracked: decision_inputs.TrackedFiles = decision_inputs.UNTRACKED
-    # The paths the run's removals so far deleted, which a prediction's decisions read their
-    # dependencies through (``Foresight.removed``); the run's settle reads the disk they left
-    removed: explain.RemovedPaths | None = None
     rows: RowReads | None = None  # where the decision under WRITE reads the remote's rows
     opened: Opened | None = None
     decided: decision_inputs.Decided | None = None
@@ -840,7 +864,8 @@ class _Settle:
         ``open_db`` opens, dependencies taking its producers' hashes (``open_step``), then the
         disk's through the file-hash cache; with ``read_remote``, a key with no local row reads
         the remote's row. Every read of the cache reads it as the run's downloads leave it
-        (``StepWrites.published``)."""
+        (``StepWrites.published``), and its dependencies and outputs as the run's removals of
+        instances no plan holds leave them (``StepWrites.removed``)."""
         assert self.opened is not None, "the settle opens its step first"
         remote = self.rows.row if read_remote and self.rows is not None else None
         self.decided = self.step.decide(
@@ -850,7 +875,7 @@ class _Settle:
             unreadable_listings=self.opened.unreadable,
             tracked=self.tracked,
             remote=remote,
-            removed=self.removed,
+            removed=self.writes.removed,
             published=self.writes.published,
         )
         return self.decided
