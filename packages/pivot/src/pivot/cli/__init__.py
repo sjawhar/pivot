@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import functools
+import gc as gc_mod  # the submodule pivot.cli.gc rebinds the plain name
 import importlib
 import linecache
 import logging
@@ -614,6 +615,10 @@ class PivotGroup(click.Group):
 
         module_path, attr_name, _help = _LAZY_COMMANDS[cmd_name]
         module = importlib.import_module(module_path)
+        if _standalone_invocation.get():
+            # What the command's import made lives until the console process exits, so the
+            # collector need not trace it again in each later full collection.
+            gc_mod.freeze()
         return getattr(module, attr_name)
 
     @override
@@ -779,6 +784,7 @@ def _console_main() -> None:
     through process shutdown."""
     token = _standalone_invocation.set(True)
     console = _console_call.set(True)
+    gc_mod.freeze()
     warnings.formatwarning = _format_warning
     _install_log_hooks()
     try:
