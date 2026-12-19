@@ -76,6 +76,13 @@ class Expansion(TypedDict):
             the reasons it gives: it skips the same producers, reads the keys read here, and plans
             and adds the instances as here. A template mapped over the instances of one of them,
             directly or through other templates, is not in it: the run blocks that template.
+        waits_on: Each template of ``not_expanded`` that is not ``refused``, with the stages and
+            templates it waits on. A prediction walk (``status``) names the producer of each
+            dependency the template declares that is not current, in the order it declares them:
+            a template it is mapped over that is left unexpanded, its source's producer, or the
+            producer of an input its instances share. ``expand_current``, which reads only
+            whether each template's producer is current, names each template it is mapped over
+            that is left unexpanded, else its source's producer (``waited_on``).
     """
 
     expanded: dict[str, list[str]]
@@ -83,11 +90,14 @@ class Expansion(TypedDict):
     not_expanded: dict[str, str]
     listings: dict[str, MissingListing]
     refused: set[str]
+    waits_on: dict[str, list[str]]
 
 
 def empty_expansion() -> Expansion:
     """The expansion of no template."""
-    return Expansion(expanded={}, listed={}, not_expanded={}, listings={}, refused=set[str]())
+    return Expansion(
+        expanded={}, listed={}, not_expanded={}, listings={}, refused=set[str](), waits_on={}
+    )
 
 
 class InstanceChecks(NamedTuple):
@@ -507,10 +517,21 @@ def upstream_reason(template: registry.MapTemplate, expanded: Collection[str]) -
 
 
 def waits_reason(producer: str, why: str) -> str:
-    """Why a template is not expanded while its source's ``producer`` is not current, ``why``
-    saying why that one is not (its reason, ``NOT_RUN`` for one not decided): the second gate of
-    an expansion (``upstream_reason``)."""
+    """Why a template is not expanded while stage ``producer``, whose output it reads, is not
+    current, ``why`` saying why that one is not (its reason, ``NOT_RUN`` for one not decided):
+    the second gate of an expansion (``upstream_reason``). A prediction walk joins one for each
+    such stage the template waits on."""
     return display.compose("waits for '{producer}': {why}", producer=producer, why=why)
+
+
+def waited_on(template: registry.MapTemplate, not_expanded: Collection[str]) -> list[str]:
+    """The stages that ``template``, not expanded while it waits, waits on (``Expansion``'s
+    ``waits_on``): each template it is mapped over that is not expanded either, of
+    ``not_expanded``, else its source's producer."""
+    upstream = [
+        dep for dep in template["mapped_deps"].values() if dep is not None and dep in not_expanded
+    ]
+    return list(dict.fromkeys(upstream or [template["source"].producer]))
 
 
 def expand_current(
@@ -560,6 +581,7 @@ def expand_current(
         why = upstream_reason(template, result["expanded"])
         if why is not None:
             result["not_expanded"][name] = why
+            result["waits_on"][name] = waited_on(template, result["not_expanded"])
             continue
         if unfingerprinted is not None and producer in unfingerprinted:
             result["not_expanded"][name] = unfingerprinted[producer]
@@ -569,6 +591,7 @@ def expand_current(
             result["not_expanded"][name] = waits_reason(
                 producer, waiting[producer] if producer in waiting else NOT_RUN
             )
+            result["waits_on"][name] = waited_on(template, result["not_expanded"])
             continue
         read = read_by_source.get(source)
         if read is None:
@@ -646,6 +669,7 @@ def _in_order(result: Expansion, names: list[str]) -> Expansion:
         },
         listings={name: result["listings"][name] for name in names if name in result["listings"]},
         refused=result["refused"],
+        waits_on={name: result["waits_on"][name] for name in names if name in result["waits_on"]},
     )
 
 

@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING, NamedTuple, TypedDict, cast, final
 
 from pivot import config, display, exceptions, gc_guard
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache
+from pivot.storage import cache, workspace
 from pivot.storage import mounts as mounts_mod
 
 if TYPE_CHECKING:
@@ -1383,7 +1383,7 @@ def register_refuses_links(
 def _creation_problem(directory: pathlib.Path) -> OSError | None:
     """The error a new entry in ``directory``, or below it, meets, as a read tells
     (``state_dir.creation_errno``), naming ``directory``."""
-    number = state_dir_mod.creation_errno(directory)
+    number = state_dir_mod.creation_errno(directory, workspace.DISK)
     return None if number is None else state_dir_mod.os_error(number, directory)
 
 
@@ -1478,7 +1478,7 @@ class _RegistrationWrites:
     def make_cache_dir(self, cache_dir: pathlib.Path) -> None:
         if not self.foresee:
             config.make_dirs(cache_dir)
-        elif (error := state_dir_mod.made_dirs_problem(cache_dir)) is not None:
+        elif (error := state_dir_mod.made_dirs_problem(cache_dir, workspace.DISK)) is not None:
             raise error
 
     def open_lock(self, path: pathlib.Path) -> None:
@@ -1523,7 +1523,11 @@ class _RegistrationWrites:
         if not self.foresee:
             directory.mkdir(parents=parents, exist_ok=True)
             return
-        error = state_dir_mod.made_dirs_problem(directory) if parents else _made_problem(directory)
+        error = (
+            state_dir_mod.made_dirs_problem(directory, workspace.DISK)
+            if parents
+            else _made_problem(directory)
+        )
         if error is not None:
             raise error
 

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
 
 from pivot import exceptions, explain, loaded_source, reads, registry, run_history, skip, types
 from pivot.remote import run_cache
-from pivot.storage import cache, listing, lock, stage_files, state
+from pivot.storage import cache, listing, lock, stage_files, state, workspace
 from pivot.types import (
     ArtifactIdentity,
     FileHashEntry,
@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     import pygtrie
 
     from pivot import parameters
+    from pivot import state_dir as state_dir_mod
     from pivot.storage import ownership, track
     from pivot.storage import store as store_mod
 
@@ -280,7 +281,7 @@ def try_skip_via_run_cache(  # noqa: PLR0913 - the row's restore beside how far 
     restore: bool = True,
     published: cache.Published,
     foreseen: cache.ForeseenRestores | None = None,
-    removed: explain.RemovedPaths | None = None,
+    view: state_dir_mod.View = workspace.DISK,
     stop: threading.Event | None = None,
 ) -> RunCacheSkipResult | None:
     """Restore all cached outputs from the run-cache row ``entry``: the local one
@@ -291,10 +292,10 @@ def try_skip_via_run_cache(  # noqa: PLR0913 - the row's restore beside how far 
     before it writes, as reads tell. ``published`` is what the run's downloads put into the cache
     before it restores (``cache.Published``; the run's is empty): the read objects' check and the
     restore read the cache as they leave it (``reads.unavailable``,
-    ``stage_files.restore_outputs_to_hashes``). A prediction's ``removed`` holds the paths the
-    run's removals of instances no plan holds delete first, which the outputs' check reads as
-    they leave the workspace (the run's is None). Once ``stop`` is set, a wait for an output's
-    restore lock ends with ``exceptions.RunStopped``.
+    ``stage_files.restore_outputs_to_hashes``). The outputs' check reads the workspace through
+    ``view``: a prediction's, as the run's writes before the stage leave it; the disk for the
+    run. Once ``stop`` is set, a wait for an output's restore lock ends with
+    ``exceptions.RunStopped``.
 
     No lock records the entry's outputs until one is written (never, under ``--no-commit``), so
     each restore records the ``*.pvt`` members it writes as the stage's (``claims``) first. An
@@ -322,7 +323,7 @@ def try_skip_via_run_cache(  # noqa: PLR0913 - the row's restore beside how far 
         recorded_by=listing.RUN_CACHE_ROW_RECORDS,
         published=published,
         foreseen=foreseen,
-        removed=removed,
+        view=view,
         stop=stop,
     )
     if not restoration.available:
@@ -412,7 +413,7 @@ class Observer:
         file_hash_entries: list[FileHashEntry] | None = None,
         unreadable_listings: Mapping[ArtifactIdentity, str] | None = None,
         restored: explain.RestoredTracked | None = None,
-        removed: explain.RemovedPaths | None = None,
+        view: state_dir_mod.View = workspace.DISK,
         remote: RemoteRead | None = None,
         claims: ownership.StageClaims | None = None,
         hashed_dirs: dict[str, listing.HashedDirectory] | None = None,
@@ -432,9 +433,9 @@ class Observer:
         self.file_hash_entries: list[FileHashEntry] | None = file_hash_entries
         self.unreadable_listings: Mapping[ArtifactIdentity, str] | None = unreadable_listings
         self.restored: explain.RestoredTracked | None = restored
-        # The paths the run's removals of instances no plan holds delete before the stage
-        # settles, which a prediction reads its dependencies and outputs through; the run's is None
-        self.removed: explain.RemovedPaths | None = removed
+        # How the stage's dependencies and outputs are read: a prediction's view of the
+        # workspace as the run's writes before the stage leave it; the disk for the run
+        self.view: state_dir_mod.View = view
         self.remote: RemoteRead | None = remote
         self.claims: ownership.StageClaims | None = claims
         # Receives each directory dependency hashed from the disk, by hash, with its listing
@@ -469,7 +470,7 @@ class Observer:
             tracked_files=self.tracked_files,
             tracked_trie=self.tracked_trie,
             restored=self.restored,
-            removed=self.removed,
+            view=self.view,
             file_hash_entries=self.file_hash_entries,
             hashed_dirs=self.hashed_dirs,
             published=self.published,
@@ -524,7 +525,7 @@ class Observer:
             file_hash_entries=self.file_hash_entries,
             recorded_by=listing.LOCK_OR_PVT_RECORDS,
             published=self.published,
-            removed=self.removed,
+            view=self.view,
         )
 
     def unavailable_outputs_reason(self, unavailable: list[types.ArtifactRef]) -> str:
@@ -550,7 +551,7 @@ class Observer:
             claims=self.claims,
             restore=False,
             published=self.published,
-            removed=self.removed,
+            view=self.view,
         )
         if checked is None:
             return skip.LocalRow.UNUSABLE
@@ -872,15 +873,15 @@ class Step:
         unreadable_listings: Mapping[ArtifactIdentity, str] | None = None,
         tracked: TrackedFiles = UNTRACKED,
         remote: RemoteRead | None = None,
-        removed: explain.RemovedPaths | None = None,
+        view: state_dir_mod.View = workspace.DISK,
         published: cache.Published,
     ) -> Decided:
         """Open the stage's state database (``open_db``, after the settle's artifact locks, as the
         settle opens it once it holds them), read the stage's lock (``read_lock``), observe the
         workspace through that database, tracked files as ``tracked`` counts them and the cache
-        as ``published`` says the run's downloads leave it (the run's is empty), the paths of
-        ``removed`` as the run's removals of instances no plan holds leave them (a prediction's;
-        the run's is None), and decide the stage on them (``skip.decide``), dependencies taking
+        as ``published`` says the run's downloads leave it (the run's is empty), the workspace
+        through ``view`` (a prediction's, as the run's writes before the stage leave it; the
+        disk for the run), and decide the stage on them (``skip.decide``), dependencies taking
         ``known``'s hashes before the disk's. A stage that waits on producers decides with no
         lock where its lock cannot be read: a run reads that lock when it settles the stage, once
         those producers are current; ``recovering`` names those of them that come up to date
@@ -910,7 +911,7 @@ class Step:
             file_hash_entries=entries,
             unreadable_listings=unreadable_listings,
             restored=tracked.restored,
-            removed=removed,
+            view=view,
             remote=remote,
             hashed_dirs=hashed_dirs,
             published=published,

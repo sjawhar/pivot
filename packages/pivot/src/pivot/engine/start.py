@@ -245,6 +245,30 @@ def plan(  # noqa: PLR0913 - the run's options
     return _with_old_instances(planning)
 
 
+class PredictedRunOptions(NamedTuple):
+    """The options of the run a decision plan and its walk predict beside its targets, ``--force``
+    and a run of named stages alone (``decision_plan``, ``status.walk_decisions``): ``pivot
+    status`` takes none of them (``STATUS_OPTIONS``), and the RPC ``explain`` takes each from the
+    run it predicts (``engine.stage_queries``)."""
+
+    no_commit: bool = False
+    """The run commits nothing (``--no-commit``)."""
+    leave_out: bool = False
+    """The run is in leave-out mode (``engine.graph.is_leave_out_mode``), as a one-shot run
+    across every pipeline that keeps going is; a watch or serve session's run never is."""
+    checkout_missing: bool = False
+    """The run's start restores the missing tracked files it can (``--checkout-missing``); a
+    watch or serve session's restores none."""
+    refuses_unknown: bool = True
+    """An instance target whose key no file of its mapped stage's source has is refused as an
+    unknown name, as ``pivot status`` refuses it; else the walk fails that mapped stage with the
+    run's reason, as the run of those targets fails it (``status.walk_decisions``)."""
+
+
+STATUS_OPTIONS = PredictedRunOptions()
+"""The options ``pivot status`` predicts a run with: none of ``PredictedRunOptions``'."""
+
+
 def decision_plan(
     pipeline: PipelineLike,
     stages: list[str] | None,
@@ -252,20 +276,15 @@ def decision_plan(
     single_stage: bool,
     force: bool,
     allow_missing: bool = False,
-    no_commit: bool = False,
-    leave_out: bool = False,
-    checkout_missing: bool = False,
+    options: PredictedRunOptions = STATUS_OPTIONS,
 ) -> Start:
     """The plan ``pivot status``, ``pivot.api.stage_decisions``, the RPC ``explain`` and
     ``pivot verify`` decide with: the steps of ``plan`` (``STEPS``) with their refusals off
-    (``_Planning.refuses``), with ``--no-commit`` where ``no_commit`` says so, with
-    ``--checkout-missing`` where ``checkout_missing`` says so, and in leave-out mode
-    (``engine.graph.is_leave_out_mode``) where ``leave_out`` says so, as a one-shot run across
-    every pipeline that keeps going is (the RPC ``explain`` passes each as the run it predicts
-    took it; a watch or serve session's run is never in leave-out mode and restores nothing).
-    Of those steps it takes the state-directory check (step 1); the mapped
-    targets (step 3, ``expansion.mapped_targets``); under ``allow_missing``, every ``.pvt``'s
-    data (step 4, ``Start.tracked``); else, in leave-out mode or with ``checkout_missing``, the
+    (``_Planning.refuses``), with the ``options`` of the run it predicts: ``--no-commit``,
+    ``--checkout-missing`` and leave-out mode, each where they say so. Of those steps it takes
+    the state-directory check (step 1); the mapped targets (step 3,
+    ``expansion.mapped_targets``); under ``allow_missing``, every ``.pvt``'s data (step 4,
+    ``Start.tracked``); else, in leave-out mode or with ``--checkout-missing``, the
     pass that finds the missing tracked files and plans their restore, as the run's does,
     keeping going with every missing file (step 4); the graph of the stages and templates (step
     4); in leave-out mode, the stages and targets the run leaves out for a missing input (step
@@ -279,7 +298,7 @@ def decision_plan(
     checked, nothing is written, and nothing is warned about but a tracked path the restore
     cannot bring back, as the restore warns. It gets the instances its stages keep from when
     they were mapped, as ``plan`` does, which the run removes before any stage, none under
-    ``no_commit`` or where it keeps a refusal."""
+    ``--no-commit`` or where it keeps a refusal."""
     planning = _Planning(
         pipeline=pipeline,
         stages=stages,
@@ -289,10 +308,10 @@ def decision_plan(
         refuses=False,
         single_stage=single_stage,
         force=force,
-        on_error=OnError.KEEP_GOING if leave_out else OnError.FAIL,
-        all_pipelines=leave_out,
+        on_error=OnError.KEEP_GOING if options.leave_out else OnError.FAIL,
+        all_pipelines=options.leave_out,
         allow_uncached_incremental=True,
-        checkout_missing=checkout_missing,
+        checkout_missing=options.checkout_missing,
         resource_capacity={},
         cpu_capacity=1,
         writes=False,
@@ -300,7 +319,7 @@ def decision_plan(
         awaiting_inputs=False,
         on_inputs_met=None,
         allow_missing=allow_missing,
-        no_commit=no_commit,
+        no_commit=options.no_commit,
         warn=False,
     )
     _take_steps(planning)
@@ -555,18 +574,19 @@ def _tracked_files(planning: _Planning) -> None:
     reads = planning.allow_missing or planning.leave_out or planning.checkout_missing
     if refuses or (reads and planning.refusal is None):
         state_dir, cache_dir = planning.located()
-        skip = member_skip.own_member_skip(
-            project_root, planning.all_stages, state_dir, cache_dir / "files"
-        )
         if planning.allow_missing:
+            skip = member_skip.own_member_skip(
+                project_root, planning.all_stages, state_dir, cache_dir / "files"
+            )
             planning.tracked = track.discover_pvt_files(project_root, skip=skip)
         else:
             try:
-                planning.found = executor_core.verify_tracked_files(
+                planning.found = _tracked_pass(
                     project_root,
+                    planning.all_stages,
+                    (state_dir, cache_dir),
                     writes=planning.writes,
                     checkout_missing=planning.checkout_missing,
-                    skip=skip,
                     # Without refusals a missing file stops nothing, one over an output included:
                     # step 6 and the walk decide each stage that reads it
                     tolerate_missing=planning.tolerate_missing or not refuses,
@@ -594,6 +614,67 @@ def _tracked_files(planning: _Planning) -> None:
         project_root=project_root,
         pipeline_name=planning.pipeline.name,
         input_bindings=planning.pipeline.input_bindings,
+    )
+
+
+def _tracked_pass(  # noqa: PLR0913 - step 4's options
+    project_root: pathlib.Path,
+    all_stages: Mapping[str, RegistryStageInfo],
+    located: tuple[pathlib.Path, pathlib.Path],
+    *,
+    writes: bool,
+    checkout_missing: bool,
+    tolerate_missing: bool,
+    tolerate_failed_restore: bool,
+    outputs: Mapping[pathlib.Path, str] | None,
+    warn: bool,
+    links_refused: Mapping[str, str],
+) -> executor_core.MissingTrackedFiles:
+    """Step 4's pass of the tracked files (``executor.core.verify_tracked_files``) in the state
+    directory and cache ``located``, a stage's own member of its output, of ``all_stages``, no
+    tracked file (``member_skip.own_member_skip``)."""
+    state_dir, cache_dir = located
+    return executor_core.verify_tracked_files(
+        project_root,
+        writes=writes,
+        checkout_missing=checkout_missing,
+        skip=member_skip.own_member_skip(project_root, all_stages, state_dir, cache_dir / "files"),
+        tolerate_missing=tolerate_missing,
+        outputs=outputs,
+        tolerate_failed_restore=tolerate_failed_restore,
+        warn=warn,
+        links_refused=links_refused,
+    )
+
+
+def leave_out_tracked(
+    all_stages: Mapping[str, RegistryStageInfo], *, checkout_missing: bool
+) -> executor_core.MissingTrackedFiles:
+    """What step 4 of a start in leave-out mode finds of the tracked files, writing and warning
+    nothing (``_tracked_files`` without refusals): each still missing after the restore
+    ``checkout_missing`` foresees, keeping going with every one, and each path that restore
+    brings back. Step 6 leaves out each stage that reads one (``engine.graph.get_runnable_stages``),
+    as a session's reload names the stages its rerun leaves out (``engine.Engine.rerun_stages``).
+    ``all_stages`` are the stages and templates of the run's graph.
+
+    Raises:
+        PivotError, OSError: The pass's refusal, which a decision plan keeps (``Start.refusal``).
+    """
+    project_root = project.get_project_root()
+    located = (config.locate_state_dir(), config.locate_cache_dir())
+    return _tracked_pass(
+        project_root,
+        all_stages,
+        located,
+        writes=False,
+        checkout_missing=checkout_missing,
+        tolerate_missing=True,
+        tolerate_failed_restore=True,
+        outputs={},
+        warn=False,
+        links_refused=naming.register_refuses_links(
+            lambda: located, project_root, config.get_checkout_mode_order()
+        ),
     )
 
 

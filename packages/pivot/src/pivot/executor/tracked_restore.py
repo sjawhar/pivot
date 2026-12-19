@@ -277,7 +277,8 @@ def foresee_restore(  # noqa: PLR0913 - the path's record beside where and how i
     writable; with the swap check of ``project_root`` that each backup a killed restore left meets
     (``ownership.refuse_swap``); and with only the objects the cache holds now. Then, for a
     directory, the read of the whole tree the restore links as it is (``_linked_tree``). The call
-    is foreseen on a copy of ``foreseen.writable``, whose bits join ``foreseen.writable`` only
+    is foreseen on a trial of ``foreseen.workspace`` (``workspace.Foreseen.trial``), whose bits
+    join ``foreseen.workspace`` only
     where the restore meets nothing: the run's plan (``check_tracked``) and `pivot checkout`'s
     expansion (``cli.helpers.restorable_tracked_files``) each give the restores they start after
     it the bits of the ones that come back. A present file that already is the checkout of a mode
@@ -290,7 +291,7 @@ def foresee_restore(  # noqa: PLR0913 - the path's record beside where and how i
     )
     if members is not None:
         target["restored_members"] = members
-    trial = foreseen._replace(writable=set(foreseen.writable))
+    trial = foreseen._replace(workspace=foreseen.workspace.trial())
     try:
         problem = cache.restore_problem(
             path,
@@ -307,7 +308,7 @@ def foresee_restore(  # noqa: PLR0913 - the path's record beside where and how i
         tree = _linked_tree(_Source(record, members), cache_dir, checkout_modes, foreseen.refused)
     except OSError as error:
         return Foresight(error, linked=False)
-    foreseen.writable.update(trial.writable)
+    foreseen.workspace.add_bits(trial.workspace.bits())
     return Foresight(None, linked=tree is not None)
 
 
