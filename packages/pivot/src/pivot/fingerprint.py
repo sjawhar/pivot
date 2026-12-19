@@ -783,7 +783,7 @@ class _AbsenceKind(enum.Enum):
     LOGGER = "logger"  # a `logging.Logger`, of which no state is read
     CODE = "code"  # a user function or class, recorded under its own code key
     # a module: a library module, which a worker imports by the name the absence carries, or a
-    # user module, recorded by the attributes read on it, which carries none
+    # user module, which carries none
     MODULE = "module"
     EXTERNAL = "external"  # a library function or class, recorded under `ext:` by its name
     PARTIAL = "partial"  # a `functools.partial`, recorded under `partial:` by its arguments
@@ -2431,8 +2431,7 @@ def _reach_words(path: tuple[str, ...]) -> str:
 
 def _same_observation(first: _Observation, other: _Observation) -> bool:
     """Whether two objects hold the same under one value entry's key: equal written texts, or
-    absences of one kind that carry the same name, which only a library module's carries, so
-    `math` differs from `cmath` and from a user module; an absence of a literal compares that
+    absences of one kind that carry the same name; an absence of a literal compares that
     literal as `equals_literal` does, so `{1, 9}` equals `{9, 1}` and `(1,)` does not equal
     `(True,)`."""
     if isinstance(first, str) or isinstance(other, str):
@@ -5463,8 +5462,7 @@ def _process_captured_value(
                 _process_class_reads(chain, value, func, stage_name)
         case _ValueKind.MODULE:
             if not is_user_code(value):
-                # Its code is library code, not hashed; a worker imports it by name, which its
-                # absence carries, so two library modules differ as two library callables do.
+                # Its code is library code, not hashed; a worker imports it by name.
                 module_name = value.__name__
                 carried = module_name if isinstance(module_name, str) else None
                 _write_absence(
