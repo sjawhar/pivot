@@ -461,9 +461,12 @@ Fix: give each object a name of its own; give each class one factory makes a
 class statement of its own, such as `class A:` and `class B:` at module level,
 each with its values; apply `functools.wraps` to a wrapper, or reach a wrapper
 that has it through a module-level name instead of a method; or move the value
-into the stage's [StageParams](parameters.md). The error says which fits.
-Where two causes meet in one entry, the error names the fix of one, and once
-that is applied, the next error names the other's.
+into the stage's [StageParams](parameters.md). The error says which fits. It
+gives a fix besides StageParams only where what Pivot recorded of two objects
+whose values differ shows that the fix parts them. Otherwise it says that Pivot
+cannot tell which object to change, and gives only the StageParams fix. Where
+two causes meet in one entry, the error names the fix of one, and once that is
+applied, the next error names the other's.
 
 Making the values equal is no fix, whether you set them equal or bind one
 object to the other. A lock or a run cache that an earlier Pivot wrote holds

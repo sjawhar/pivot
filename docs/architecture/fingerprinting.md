@@ -1471,30 +1471,36 @@ A difference is a downgradable refusal (`_shared_key_message`), reported with th
 refusals. It is built only from what the join recorded (`_Held`). It names the key the writes were
 built from, or each one where they differ, never the key of a node that only reads the value; the
 entry; and each object, sorted by file and line, with its definition (file and first line; a module
-is named by its file, a class made without a class statement has none, and a wrapper with no code
-of its own, such as an `lru_cache` wrapper, takes its function's, or none once it wraps none) and
-the path the stage reached it through. Its fix follows what made the objects share the key, the
-first rule that holds deciding: where the key lies under the key of a class or a function that
-distinct objects share, and two or more of them each hold an object whose write differs (reach it
-through edges whose keys extend their own) while none holds two whose writes differ, as for
-closures that a class defined twice holds, those owners are named and decide, the outermost such
-key first (keys of different names nest, an entry being a name and an item, so their owners lie at
-or above the shortest name); an outer definition that made none of the objects, or that made two
-of them, does not decide; writes built from keys of different names with no owners meet only in
-the entry's text and take a rename; a wrapper that applies `functools.wraps` and is reached through
-a method (its node a bound method whose `wr` edge reaches another of the objects), which keys it
-with the function it wraps, is to be reached through a module-level name; otherwise, where one
-object's node holds another through the closure cells and defaults of its node and of each node
-they reach, there itself, as a partial's function or through an `lru_cache` wrapper, the holder is
-a wrapper and takes `functools.wraps` (an object reached through a global is not held, and a module
-in a cell, which makes no node, wraps nothing); modules take a rename; classes made without a class
-statement take a class statement each; objects of one kind at one real source line take a
-definition of their own; any others, of different kinds or with no source line among them, take a
-rename. Where two causes meet in one entry, the error gives the fix of one, and the error that
-follows that fix gives the other's. Building the error indexes the reached nodes once per
-projection, so each owner's objects are found once. Under `core.unsafe_fingerprinting` the refusal
-is a warning and the manifest keeps the last write inside one node, the first reached at the join.
-Manifests cached under a `_CACHE_SCHEMA_VERSION` below 50 hold no such check and are not read.
+is named by its file, a class made without a class statement has none, and a wrapper with no code of
+its own, such as an `lru_cache` wrapper, takes its function's, or none once it wraps none) and the
+path the stage reached it through. Its fix follows what made the objects share the key. A fix is
+given only where its condition holds on what the join recorded, for two objects whose values differ,
+and the first rule that holds decides. Writes all built from module keys come from modules loaded
+under one name, as a module holds one value of each global and attribute, and take a rename. Where
+the key lies under the key of a class or a function that distinct objects share, and two or more of
+them each hold an object whose write differs (reach it through edges whose keys extend their own)
+while none holds two whose writes differ, as for closures that a class defined twice holds, those
+owners are named and decide by the rules that follow, the outermost such key first (keys of
+different names nest, an entry being a name and an item, so their owners lie at or above the
+shortest name); an outer definition that made none of the objects, or that made two of them, does
+not decide. A function whose writes are built from its own `func:` key wraps another object whose
+value differs under a key of the same name (a class decorator's wrapper takes its class's name):
+where it applies `functools.wraps` and is reached through a method (its node a bound method whose
+`wr` edge reaches the other), which keys it with the function it wraps, it is to be reached through
+a module-level name; otherwise, where its node holds the other through the closure cells and
+defaults of its node and of each node they reach, there itself, as a partial's function or through
+an `lru_cache` wrapper, it takes `functools.wraps` (an object reached through a global is not held,
+and a module in a cell, which makes no node, wraps nothing). Classes made without a class statement
+take a class statement each; objects of one kind at one real source line take a definition of their
+own; two objects whose values differ take a rename where their writes are built from different
+keys, which meet only in the entry's text, or where each is defined at a real source line of its
+own. Where no rule holds, Pivot cannot tell which object to change, and the error says so and gives
+only the StageParams fix. Where two causes meet in one entry, the error gives the fix of one, and
+the error that follows that fix gives the other's.
+Building the error indexes the reached nodes once per projection, so each owner's objects are found
+once. Under `core.unsafe_fingerprinting` the refusal is a warning and the manifest keeps the last
+write inside one node, the first reached at the join. Manifests cached under a
+`_CACHE_SCHEMA_VERSION` below 50 hold no such check and are not read.
 
 ## Comparison with Other Tools
 

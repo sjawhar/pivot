@@ -17,6 +17,7 @@ import importlib.machinery
 import importlib.metadata
 import importlib.util
 import inspect
+import itertools
 import json
 import linecache
 import locale
@@ -2429,8 +2430,8 @@ def _same_observation(first: _Observation, other: _Observation) -> bool:
 
 
 class _SharedKeyAdvice(enum.Enum):
-    """The fix a shared-key refusal gives, by what made its objects take one key
-    (`_shared_key_message`)."""
+    """The fix a shared-key refusal gives besides moving the value into the stage's StageParams,
+    by what made its objects take one key (`_shared_key_message`), or why it gives only that one."""
 
     WRAPPER = "apply functools.wraps to the wrapper, so that it takes a key of its own"
     METHOD_WRAPPER = (
@@ -2441,6 +2442,7 @@ class _SharedKeyAdvice(enum.Enum):
     RENAME = "rename the objects defined under one name, so that each has a name of its own"
     OWN_DEFINITION = "give each object a definition of its own"
     CLASS_STATEMENT = "give each class a class statement under a name of its own"
+    STAGE_PARAMS_ONLY = "Pivot cannot tell which of these objects to change"
 
 
 def _shared_key_message(entry: str, holders: list[_Held], reached: _Reached) -> str:
@@ -2458,7 +2460,7 @@ def _shared_key_message(entry: str, holders: list[_Held], reached: _Reached) -> 
         )
         for held in holders
     )
-    advice, note = _shared_key_fix(holders, {key.partition(":")[2] for key in keys}, reached)
+    advice, note = _shared_key_fix(holders, keys, reached)
     lines = [
         display.compose(
             "- {place}: {what}, reached through {reach}",
@@ -2473,7 +2475,7 @@ def _shared_key_message(entry: str, holders: list[_Held], reached: _Reached) -> 
         + "{objects}\n"
         + "Pivot records one value under a key, so a change to another object's value could "
         + "leave the stage cached with its old output.\n"
-        + "{note}Fix: {advice}, or move the value into the stage's StageParams.\n"
+        + "{note}Fix: {advice}, {joiner} move the value into the stage's StageParams.\n"
         + "Making the values equal is no fix, by setting them or by binding one object to the "
         + "other: a lock or a run cache that an earlier Pivot wrote holds one object's value, "
         + "so an output made with the old values could come back.\n{suppression}",
@@ -2486,6 +2488,7 @@ def _shared_key_message(entry: str, holders: list[_Held], reached: _Reached) -> 
         objects=display.join("\n", lines),
         note=note,
         advice=advice.value,
+        joiner="so" if advice is _SharedKeyAdvice.STAGE_PARAMS_ONLY else "or",
         suppression=_SUPPRESSION,
     )
 
@@ -2495,11 +2498,27 @@ def _quoted(keys: list[str]) -> str:
     return quoted[0] if len(quoted) == 1 else f"{', '.join(quoted[:-1])} and {quoted[-1]}"
 
 
+class _Party(typing.NamedTuple):
+    """One object a shared-key refusal's fix is decided over (`_shared_key_fix`): an object the
+    error lists or an owner of those objects, with its node, the key its writes are built from (an
+    owner's own key) and what it holds in the entry."""
+
+    obj: Any
+    node: _Node
+    key: str
+    observation: _Observation
+
+
 def _shared_key_fix(
-    holders: list[_Held], names: set[str], reached: _Reached
+    holders: list[_Held], keys: list[str], reached: _Reached
 ) -> tuple[_SharedKeyAdvice, str]:
-    """The fix for `holders`, whose writes are built from keys that hold `names`, and the note
-    that explains it (`_shared_key_message`)."""
+    """The fix for `holders`, whose writes are built from `keys`, and the note that explains it
+    (`_shared_key_message`)."""
+    if all(key.startswith("module:") for key in keys):
+        # A module holds one value of each global and attribute, so objects whose writes are all
+        # built from module keys differ only where modules were loaded under one name.
+        return _SharedKeyAdvice.RENAME, ""
+    names = {key.partition(":")[2] for key in keys}
     # An entry's text is a name and an item, so names that differ nest and the shortest is the one
     # the others lie under: its own objects made them. One name's owners lie strictly above it.
     shared = min(sorted(names), key=len).split(".")
@@ -2507,29 +2526,60 @@ def _shared_key_fix(
         shared if len(names) > 1 else shared[:-1], holders, reached
     )
     if owners:
-        objects = [owner for owner, _ in owners]
-        advice = _wrapper_advice(owners) or _definitions_advice(objects)
+        advice = _parties_advice(owners)
+        if advice is _SharedKeyAdvice.STAGE_PARAMS_ONLY:
+            return advice, ""
         return advice, display.compose(
             "They belong to {count} objects under the {noun} {key}, {where}.\n",
-            count=len(objects),
+            count=len(owners),
             noun="key" if len(owner_keys) == 1 else "keys",
             key=_quoted(owner_keys),
-            where=_owners_text(objects, advice),
+            where=_owners_text([owner.obj for owner in owners], advice),
         )
-    if len(names) > 1:
-        # Writes built from keys of different names with no owner meet only in the entry's text.
-        return _SharedKeyAdvice.RENAME, ""
-    if advice := _wrapper_advice([(held.holder, held.node) for held in holders]):
-        return advice, ""
-    objects = [held.holder for held in holders]
-    advice = _definitions_advice(objects)
+    advice = _parties_advice(
+        [_Party(held.holder, held.node, held.key, held.observation) for held in holders]
+    )
     if advice is not _SharedKeyAdvice.OWN_DEFINITION:
         return advice, ""
     return advice, display.compose(
         "The {count} objects claim one definition, {place}.\n",
-        count=len(objects),
-        place=_definition_place(objects[0]),
+        count=len(holders),
+        place=_definition_place(holders[0].holder),
     )
+
+
+def _parties_advice(parties: list[_Party]) -> _SharedKeyAdvice:
+    """The fix for `parties`, by the first condition that holds: a wrapper's fix
+    (`_wrapper_advice`); a class statement each, where all are classes with no class statement; a
+    definition of its own, where all are of one kind at one source line; a rename, where two whose
+    values differ are renamed apart (`_renamed_apart`). Where none holds, Pivot cannot tell which
+    object to change. A fix that parts two of several objects leaves the others refused, and the
+    error that follows gives their fix."""
+    if advice := _wrapper_advice(parties):
+        return advice
+    objects = [party.obj for party in parties]
+    if all(isinstance(obj, type) and _has_no_source(obj) for obj in objects):
+        return _SharedKeyAdvice.CLASS_STATEMENT
+    sites = {_definition_site(obj) for obj in objects}
+    if len(sites) == 1 and None not in sites and len({_object_kind(obj) for obj in objects}) == 1:
+        return _SharedKeyAdvice.OWN_DEFINITION
+    if any(
+        _renamed_apart(first, other)
+        for first, other in itertools.combinations(parties, 2)
+        if not _same_observation(first.observation, other.observation)
+    ):
+        return _SharedKeyAdvice.RENAME
+    return _SharedKeyAdvice.STAGE_PARAMS_ONLY
+
+
+def _renamed_apart(first: _Party, other: _Party) -> bool:
+    """Whether renaming one of `first` and `other` gives each a key of its own: their writes are
+    built from different keys, which meet only in the entry's text, or each is defined at a source
+    line of its own."""
+    if first.key != other.key:
+        return True
+    sites = {_definition_site(first.obj), _definition_site(other.obj)}
+    return len(sites) == 2 and None not in sites
 
 
 def _node_key(node: _Node) -> str:
@@ -2541,28 +2591,27 @@ def _node_key(node: _Node) -> str:
 
 def _shared_key_owners(
     parts: list[str], holders: list[_Held], reached: _Reached
-) -> tuple[list[str], list[tuple[Any, _Node]]]:
-    """The keys and the distinct classes or functions, each with its node, of the outermost name
-    that `parts` begins with, up to all of `parts`, under which two or more reached objects hold
-    the objects of `holders` (`_shared_key_message`) and none holds two whose writes differ: what
-    made those writes differ, so what decides the fix. Renaming one of two definitions parts
-    the objects made under each, but not two that one definition made. Empty where no such name
-    is shared."""
+) -> tuple[list[str], list[_Party]]:
+    """The keys and the distinct classes or functions of the outermost name that `parts` begins
+    with, up to all of `parts`, under which two or more reached objects hold the objects of
+    `holders` (`_shared_key_message`) and none holds two whose values differ: what made those
+    values differ, so what decides the fix. Renaming one of two definitions parts the objects
+    made under each, but not two that one definition made. Empty where no such name is shared."""
     for end in range(1, len(parts) + 1):
-        owner_key = ".".join(parts[:end])
-        holding = list[_Node]()
+        holding = list[tuple[_Node, _Observation]]()
         parted = True
-        for node in reached.by_key.get(owner_key, ()):
+        for node in reached.by_key.get(".".join(parts[:end]), ()):
             under = reached.objects_under(node)
             held = [entry.observation for entry in holders if id(entry.holder) in under]
             if held:
-                holding.append(node)
+                holding.append((node, held[0]))
                 parted &= all(_same_observation(held[0], other) for other in held[1:])
-        owners = dict[int, tuple[Any, _Node]]()
-        for node in holding:
-            owners.setdefault(id(_holder_of(node.obj)), (_holder_of(node.obj), node))
+        owners = dict[int, _Party]()
+        for node, observation in holding:
+            owner = _holder_of(node.obj)
+            owners.setdefault(id(owner), _Party(owner, node, _node_key(node), observation))
         if parted and len(owners) > 1:
-            return sorted({_node_key(node) for node in holding}), list(owners.values())
+            return sorted({_node_key(node) for node, _ in holding}), list(owners.values())
     return [], []
 
 
@@ -2578,21 +2627,6 @@ def _object_kind(obj: Any) -> str:
     return "instance"
 
 
-def _definitions_advice(objects: list[Any]) -> _SharedKeyAdvice:
-    """The fix for objects that take one key, by their definitions: classes with no class
-    statement, one definition, or more. Modules share a key by their name alone; objects of
-    different kinds, or with no source line, share no definition."""
-    if all(isinstance(obj, types.ModuleType) for obj in objects):
-        return _SharedKeyAdvice.RENAME
-    if all(isinstance(obj, type) and _has_no_source(obj) for obj in objects):
-        return _SharedKeyAdvice.CLASS_STATEMENT
-    sites = {_definition_site(obj) for obj in objects}
-    kinds = {_object_kind(obj) for obj in objects}
-    if len(sites) == 1 and None not in sites and len(kinds) == 1:
-        return _SharedKeyAdvice.OWN_DEFINITION
-    return _SharedKeyAdvice.RENAME
-
-
 def _owners_text(owners: list[Any], advice: _SharedKeyAdvice) -> str:
     """Where `owners` are defined, for a refusal whose fix `advice` they decide."""
     if advice is _SharedKeyAdvice.CLASS_STATEMENT:
@@ -2603,52 +2637,59 @@ def _owners_text(owners: list[Any], advice: _SharedKeyAdvice) -> str:
     return f"defined at {', '.join(_definition_place(owner) for _, owner in sites)}"
 
 
-def _wrapper_advice(objects: list[tuple[Any, _Node]]) -> _SharedKeyAdvice | None:
-    """The fix where one of `objects` wraps another, by the edges the walk recorded. A wrapper
-    that applies `functools.wraps` and is reached through a method (its node a bound method with a
-    `wr` edge to another of `objects`, itself or through an `lru_cache` wrapper) keeps that
-    function's key, so it is to be reached through a module-level name. A wrapper made without
-    `functools.wraps` holds what it wraps (`_holds_another`), so it takes `functools.wraps`. None
-    where no object wraps another."""
-    wrapped = {id(obj) for obj, _ in objects}
-    functions = [(obj, node) for obj, node in objects if isinstance(obj, types.FunctionType)]
+def _wrapper_advice(parties: list[_Party]) -> _SharedKeyAdvice | None:
+    """The fix where a function of `parties`, whose writes are built from its own `func:` key,
+    wraps another whose value differs under a key of the same name (a class decorator's wrapper
+    takes its class's name), by the edges the walk recorded. A wrapper that applies
+    `functools.wraps` and is reached through a method (its node a bound method with a `wr` edge to
+    the other, itself or through an `lru_cache` wrapper) keeps that function's key, so it is to be
+    reached through a module-level name. A wrapper made without `functools.wraps` that holds the
+    other (`_holds_another`) takes `functools.wraps`. None where no function wraps another."""
+    wrappers = [
+        (
+            party.node,
+            {
+                id(other.obj)
+                for other in parties
+                if other.key.partition(":")[2] == party.key.partition(":")[2]
+                and not _same_observation(party.observation, other.observation)
+            },
+        )
+        for party in parties
+        if isinstance(party.obj, types.FunctionType) and party.key.startswith("func:")
+    ]
     if any(
         type(node.obj) is types.MethodType
-        and any(
-            inner == ("wr",) and _is_another(below, obj, wrapped) for inner, below in node.children
-        )
-        for obj, node in functions
+        and any(inner == ("wr",) and _is_another(below, others) for inner, below in node.children)
+        for node, others in wrappers
     ):
         return _SharedKeyAdvice.METHOD_WRAPPER
-    if any(_holds_another(obj, node, wrapped) for obj, node in functions):
+    if any(_holds_another(node, others) for node, others in wrappers):
         return _SharedKeyAdvice.WRAPPER
     return None
 
 
-def _is_another(node: _Node, obj: Any, wrapped: set[int]) -> bool:
+def _is_another(node: _Node, others: set[int]) -> bool:
     """Whether `node`'s object, or the function it wraps where it is an `lru_cache` wrapper, is
-    one of `wrapped` other than `obj`."""
+    one of `others`."""
     targets = [node]
     if type(node.obj) is _LRU_CACHE_TYPE:
         targets += [below for inner, below in node.children if inner == ("wr",)]
-    return any(
-        _holder_of(target.obj) is not obj and id(_holder_of(target.obj)) in wrapped
-        for target in targets
-    )
+    return any(id(_holder_of(target.obj)) in others for target in targets)
 
 
-def _holds_another(obj: Any, node: _Node, wrapped: set[int]) -> bool:
-    """Whether `obj`'s node holds another of `wrapped`: through the closure cells and defaults
-    of its node and of each node they reach, there as a partial's function or through an
-    `lru_cache` wrapper. An object reached through a global is not held, and a module in a cell
-    makes no node, so it is held by nothing."""
+def _holds_another(node: _Node, others: set[int]) -> bool:
+    """Whether `node` holds one of `others`: through the closure cells and defaults of `node` and
+    of each node they reach, there as a partial's function or through an `lru_cache` wrapper. An
+    object reached through a global is not held, and a module in a cell makes no node, so it is
+    held by nothing."""
     seen = {id(node)}
     pending = [node]
     while pending:
         for steps, child in pending.pop().children:
             if not steps or not steps[0].startswith(("c:", "d:")) or id(child) in seen:
                 continue
-            if _is_another(child, obj, wrapped):
+            if _is_another(child, others):
                 return True
             seen.add(id(child))
             pending.append(child)
