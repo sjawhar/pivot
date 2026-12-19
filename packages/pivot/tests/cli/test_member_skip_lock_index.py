@@ -9,6 +9,8 @@ lock records (``lock.recorded_directories``), wherever that output was placed.
   whose sidecar the lock of a stage that no longer exists records.
 - ``status --check-imports`` and ``pivot update`` read no import from a stage's own member.
 - A lock file is decoded once per state-directory record, and again when it changes.
+- Where the locks of two stages record one directory, the lock of the stage whose name sorts
+  last decides its members, in every process whatever its string hashing.
 
 The first three tests are the review's of sjawhar/pivot#540 at 4f145295; the track test requires
 the refusal where the review's accepted either outcome. ``_pivot`` keeps ``PYTHONPATH``, so a
@@ -26,9 +28,9 @@ import sys
 import click.testing
 import pytest
 
-from pivot import cli, project
+from pivot import cli, project, types
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, lock, member_skip, track
+from pivot.storage import cache, listing, lock, member_skip, track
 
 _PIVOT = str(pathlib.Path(sys.executable).parent / "pivot")
 
@@ -333,14 +335,14 @@ def test_a_lock_is_decoded_once_per_record_and_again_when_it_changes(
 
     token = state_dir_mod.begin_invocation(report=False)
     try:
-        first = member_skip.own_member_skip(root, {}, state_dir, files_dir)
-        second = member_skip.own_member_skip(root, {}, state_dir, files_dir)
+        first = member_skip.own_member_skip(root, {}, state_dir, files_dir, foresee=None)
+        second = member_skip.own_member_skip(root, {}, state_dir, files_dir, foresee=None)
         claim = member_skip.orphaned_member(root, state_dir, files_dir, ())
         skipped = [first(member, member_data), second(member, member_data)]
         claimed = claim(member.with_suffix(""))
         once = decoded.count(True)
         b_lock.write_text(b_lock.read_text() + "\n")  # a run rewrote the lock
-        third = member_skip.own_member_skip(root, {}, state_dir, files_dir)
+        third = member_skip.own_member_skip(root, {}, state_dir, files_dir, foresee=None)
         skipped.append(third(member, member_data))
     finally:
         state_dir_mod.end_invocation(token)
@@ -360,3 +362,83 @@ def test_a_lock_is_decoded_once_per_record_and_again_when_it_changes(
     assert verify_decodes == 1, decoded
     assert rerun.exit_code == 0, rerun.output
     assert decoded.count(True) == 2, decoded
+
+
+# Run under a set PYTHONHASHSEED in the project at argv[1]: the stage whose lock gives the
+# directory data/shared, and whether discovery skips data/shared/x.pvt as its member, as JSON
+_SHARED_DIRECTORY_MEMBER = """\
+import json
+import pathlib
+import sys
+
+from pivot.storage import lock, member_skip, track
+
+root = pathlib.Path(sys.argv[1])
+state_dir = root / ".pivot"
+pvt = root / "data" / "shared" / "x.pvt"
+skip = member_skip.own_member_skip(
+    root, {}, state_dir, state_dir / "cache" / "files", foresee=None
+)
+recorded = lock.recorded_directories(lock.get_stages_dir(state_dir), ())
+print(json.dumps([recorded["data/shared"].stage_name, skip(pvt, track.read_pvt_file(pvt))]))
+"""
+
+
+def _lock_shared_directory(
+    stages_dir: pathlib.Path, stage_name: str, files: list[types.DirManifestEntry]
+) -> None:
+    """Write the lock of `stage_name`, recording its directory output data/shared as `files`."""
+    members = listing.DirListing(files=files, empty_dirs=list[str]())
+    data = listing.encode(members)
+    record = listing.record_of(members, data)
+    identity = types.ArtifactIdentity(stage_name, None)
+    lock.StageLock(stage_name, stages_dir).write(
+        types.LockData(
+            code_manifest={},
+            params={},
+            dep_hashes={},
+            output_hashes={identity: record},
+            output_paths={identity: "data/shared"},
+        ),
+        hashed_dirs={
+            record["hash"]: listing.HashedDirectory(record=record, listing=members, data=data)
+        },
+    )
+
+
+def test_the_lock_of_the_last_stage_name_decides_a_directory_two_stages_record(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The locks of p/a and p/b, stages no pipeline declares, both record the directory
+    data/shared. p/a's listing holds `x.pvt`, the sidecar of a tracked file `x` whose data is
+    missing, and p/b's does not. In every process p/b's lock, the last by name, decides, so
+    discovery keeps `x.pvt` as a tracked file."""
+    pvt = tmp_path / "data" / "shared" / "x.pvt"
+    pvt.parent.mkdir(parents=True)
+    track.write_pvt_file(pvt, track.PvtData(path="x", hash="0123456789abcdef", size=1))
+    other = types.DirManifestEntry(relpath="y.txt", hash="fedcba9876543210", size=1, isexec=False)
+    member = types.DirManifestEntry(
+        relpath="x.pvt", hash=cache.hash_file(pvt)[0], size=pvt.stat().st_size, isexec=False
+    )
+    stages_dir = tmp_path / ".pivot" / "stages"
+    _lock_shared_directory(stages_dir, "p/a", [member, other])
+    _lock_shared_directory(stages_dir, "p/b", [other])
+    env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
+    # Hash seeds under which a set of p/a and p/b yields them in both orders
+    seeds = ("0", "1", "2")
+
+    decided = {
+        seed: json.loads(
+            subprocess.run(
+                [sys.executable, "-c", _SHARED_DIRECTORY_MEMBER, str(tmp_path)],
+                cwd=tmp_path,
+                env={**env, "PYTHONHASHSEED": seed},
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+        )
+        for seed in seeds
+    }
+
+    assert decided == dict.fromkeys(seeds, ["p/b", False]), decided

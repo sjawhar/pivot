@@ -34,10 +34,11 @@ def read_locks(
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path | None,
     *,
+    view: state_dir_mod.View,
     failed: dict[str, Exception] | None = None,
 ) -> dict[str, LockData | None]:
-    """Read each named stage's lock once; None for a stage that has not run. ``cache_dir``
-    receives the listings a lock an older pivot wrote holds (``StageLock.read``).
+    """Read each named stage's lock once, through ``view``; None for a stage that has not run.
+    ``cache_dir`` receives the listings a lock an older pivot wrote holds (``StageLock.read``).
 
     With ``failed``, a stage whose lock cannot be read is put there with the error, and read as
     having no lock: a run fails that stage alone, since each stage's settle reads its own lock.
@@ -48,10 +49,10 @@ def read_locks(
             stage_name, stages_dir(all_stages[stage_name], default_state_dir)
         )
         if failed is None:
-            locks[stage_name] = stage_lock.read(cache_dir=cache_dir)
+            locks[stage_name] = stage_lock.read(cache_dir=cache_dir, view=view, foresee=None)
             continue
         try:
-            locks[stage_name] = stage_lock.read(cache_dir=cache_dir)
+            locks[stage_name] = stage_lock.read(cache_dir=cache_dir, view=view, foresee=None)
         except Exception as error:  # noqa: BLE001 - the run fails the stage for any error
             failed[stage_name] = error
             locks[stage_name] = None
@@ -102,6 +103,7 @@ def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can com
     resolved: ResolvedListingLookup | None = None,
     read: ReadListings | None = None,
     published: cache.Published,
+    view: state_dir_mod.View,
 ) -> dict[ArtifactIdentity, HashInfo]:
     """The hash of each dependency in ``deps`` on one file of a directory output, by the
     directory's record in ``outputs``, its producer's decided result
@@ -111,12 +113,13 @@ def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can com
     synthesized from a row, from ``resolved`` (``WalkListing``): the walk's listing, else the
     cache's object, as a restore of the row reads it, never the committed listing file of the
     producer's older lock. For any other producer, its committed listing file beside its current
-    lock (``lock.current_stages_dir`` of its configured directory in ``stages_dirs``), else the
-    cache's object. The cache is read as the run's downloads leave it (``published``; the run's
-    is empty): where it lacks the object, the listing a row's read downloaded stands in for it,
-    past a committed file that is missing or refused alike, as in the run (``listing.read``). A
-    listing the walk read is checked against the record as the run's read of the cache object
-    checks it (``listing.read_downloaded``). A listing is read only for a dependency on one of
+    lock (``lock.current_stages_dir`` of its configured directory in ``stages_dirs``), read
+    through ``view``, as are both stages directories, else the cache's object. The cache is read
+    as the run's downloads leave it (``published``; the run's is empty): where it lacks the
+    object, the listing a row's read downloaded stands in for it, past a committed file that is
+    missing or refused alike, as in the run (``listing.read``). A listing the walk read is
+    checked against the record as the run's read of the cache object checks it
+    (``listing.read_downloaded``). A listing is read only for a dependency on one of
     its directory's files, once per directory, so a fresh clone needs no pull; ``read``, when
     given, keeps each listing read, so a caller that asks for many stages reads each one once, as
     the run's record of its producers does (``decision_inputs.Producers``). If the listing is
@@ -140,7 +143,7 @@ def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can com
         recorded_by = listing.RUN_CACHE_ROW_RECORDS
         if walked is None:
             committed = listing.output_listing_path(
-                lock.current_stages_dir(stages_dirs[directory.producer], directory.producer),
+                lock.current_stages_dir(stages_dirs[directory.producer], directory.producer, view),
                 directory,
             )
             recorded_by = listing.LOCK_OR_PVT_RECORDS
@@ -155,7 +158,13 @@ def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can com
                 )
             else:
                 found = _read_listing(
-                    committed, record, cache_dir, read, recorded_by=recorded_by, published=published
+                    committed,
+                    record,
+                    cache_dir,
+                    read,
+                    recorded_by=recorded_by,
+                    published=published,
+                    view=view,
                 )
         except exceptions.CorruptListingError as e:
             found = e
@@ -180,17 +189,21 @@ def _read_listing(  # noqa: PLR0913 - the listing's places beside the reads kept
     *,
     recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
     published: cache.Published,
+    view: state_dir_mod.View,
 ) -> listing.DirListing | exceptions.ListingMissingError | exceptions.CorruptListingError:
-    """The listing or its read error (``listing.read`` with ``published``), reused from
-    ``read`` when present: the first read's answer stands, as the run's record of a listing it
-    read does. Hash, count and size refusals name ``recorded_by``."""
+    """The listing or its read error (``listing.read`` with ``published``, the committed file
+    read through ``view``), reused from ``read`` when present: the first read's answer stands, as
+    the run's record of a listing it read does. Hash, count and size refusals name
+    ``recorded_by``."""
     key = (committed, record["hash"], recorded_by)
     if read is not None and key in read:
         return read[key]
     try:
         members: (
             listing.DirListing | exceptions.ListingMissingError | exceptions.CorruptListingError
-        ) = listing.read(committed, record, cache_dir, recorded_by=recorded_by, published=published)
+        ) = listing.read(
+            committed, record, cache_dir, view=view, recorded_by=recorded_by, published=published
+        )
     except (exceptions.ListingMissingError, exceptions.CorruptListingError) as e:
         members = e
     if read is not None:

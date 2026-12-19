@@ -16,7 +16,7 @@ import yaml
 from pivot import compose, config, executor, expansion, loaders, project, stage_def, status
 from pivot.config import io as config_io
 from pivot.remote import config as remote_config
-from pivot.storage import cache
+from pivot.storage import cache, workspace
 from pivot.types import LockData, NoCommitRecord, Recovery, StageStatus
 
 if TYPE_CHECKING:
@@ -400,7 +400,9 @@ def _plan_record(pipeline: compose.Pipeline) -> DirHash:
     producer = pipeline.get_stage("p/_stage_plan")
     record = expansion.recorded_directory(
         producer["outs"][0].identity,
-        expansion.stage_lock(producer, config.locate_state_dir()).read(),
+        expansion.stage_lock(producer, config.locate_state_dir()).read(
+            view=workspace.DISK, foresee=None
+        ),
     )
     assert record is not None
     return record
@@ -600,9 +602,11 @@ def test_a_pipeline_without_templates_reads_nothing(
     assert expanded == expansion.Expansion(
         expanded={}, listed={}, not_expanded={}, listings={}, refused=set[str](), waits_on={}
     )
-    # The view is a live record with no equality of its own: compare everything before it
-    assert walked[:-1] == status.no_walk()[:-1]
-    assert not walked.workspace.removes_any()
+    # The view is a live record with no equality of its own: compare every other field
+    assert {name: value for name, value in walked._asdict().items() if name != "workspace"} == {
+        name: value for name, value in status.no_walk()._asdict().items() if name != "workspace"
+    }
+    assert (walked.workspace.skipped(root), walked.workspace.bits()) == (None, frozenset())
 
 
 def test_a_producer_counts_as_current_through_pull_only_by_its_recovery() -> None:

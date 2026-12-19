@@ -1,0 +1,407 @@
+from __future__ import annotations
+
+import errno
+import os
+import pathlib
+import shutil
+import time
+from typing import TYPE_CHECKING
+
+import pytest
+import xxhash
+
+from pivot import exceptions, loaders, types
+from pivot.storage import cache, listing, ownership, store, workspace
+from tests import helpers
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from pivot.types import FileHash
+
+
+def _helper_input(name: str) -> types.ArtifactRef:
+    """The pipeline input ``name``, as its binding names it."""
+    return types.ArtifactRef(
+        identity=types.ArtifactIdentity(producer=name, key=None),
+        format=loaders.PathOnly(),
+        python_type=pathlib.Path,
+        tag=types.ArtifactTag.INPUT,
+    )
+
+
+def _helper_stored(root: pathlib.Path, cache_dir: pathlib.Path, text: str) -> FileHash:
+    """The record of a file holding ``text``, stored in the cache at ``cache_dir``, not
+    executable."""
+    source = root / "source.txt"
+    source.write_text(text)
+    source.chmod(0o644)
+    stored = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
+    source.unlink()
+    return {"hash": stored["hash"], "isexec": False}
+
+
+def _helper_kept(directory: pathlib.Path) -> None:
+    """``directory`` made, holding kept.txt."""
+    directory.mkdir(parents=True)
+    (directory / "kept.txt").write_text("kept\n")
+
+
+def _helper_words(error: BaseException | bool | None) -> tuple[str, object, object] | bool | None:
+    """What a restore error says: its class, number and the path it names; a restore that is no
+    error (None, or True for a restore that came back) says that."""
+    if error is None or isinstance(error, bool):
+        return error
+    assert isinstance(error, OSError), error
+    return type(error).__name__, error.errno, str(error.filename)
+
+
+def _helper_met(restore: Callable[[], object]) -> OSError | exceptions.CacheError | bool:
+    """The error ``restore`` raises, else what it returns."""
+    try:
+        returned = restore()
+    except (OSError, exceptions.CacheError) as error:
+        return error
+    assert isinstance(returned, bool), returned
+    return returned
+
+
+# =============================================================================
+# A link in a hashed directory whose resolution meets an entry the run removes
+# =============================================================================
+
+
+_CHECKED_OUT = b"x,y\n"
+
+
+def _helper_object_held(objects: pathlib.Path, key: str) -> cache.Published:
+    """The cache holds the object ``key``: what the prediction's downloads publish, nothing."""
+    del key
+    return cache.Published(objects)
+
+
+def _helper_object_downloaded(objects: pathlib.Path, key: str) -> cache.Published:
+    """The cache lacks the object ``key``, which an earlier row's read downloads: what the
+    prediction's downloads publish, the object, with the size the remote gives."""
+    cache.get_cache_path(objects, key).unlink()
+    published = cache.Published(
+        objects, read_sizes=lambda keys: dict.fromkeys(keys, len(_CHECKED_OUT))
+    )
+    published.add_row({key}, {})
+    return published
+
+
+def _helper_download(objects: pathlib.Path, key: str) -> None:
+    """Publish the object ``key`` in the cache at ``objects`` where it lacks it, read-only, as
+    the run's download does."""
+    held = cache.get_cache_path(objects, key)
+    if not held.exists():
+        held.write_bytes(_CHECKED_OUT)
+        held.chmod(0o444)
+
+
+@pytest.mark.parametrize(
+    "cached",
+    [
+        pytest.param(_helper_object_held, id="object-held"),
+        pytest.param(_helper_object_downloaded, id="object-a-row-downloads"),
+    ],
+)
+def test_a_link_in_a_directory_input_into_an_entry_the_run_removes_is_left_out_of_its_hash(
+    tmp_path: pathlib.Path, cached: Callable[[pathlib.Path, str], cache.Published]
+) -> None:
+    """data/S@x.csv, an output of an old instance the run removes first, is a symlink checkout
+    of its cache object, which the cache holds or an earlier row's read downloads, and the
+    directory input inputs holds kept.txt and the user's link ref to data/S@x.csv. Once the run
+    removed data/S@x.csv, ref dangles and the input's hash leaves it out. The prediction, whose
+    view records that removal, classifies ref through the view, so it hashes inputs as the run
+    does: as a directory holding kept.txt alone."""
+    cache_dir = tmp_path / ".pivot" / "cache" / "files"
+    record = _helper_stored(tmp_path, cache_dir, _CHECKED_OUT.decode())
+    old_output = tmp_path / "data" / "S@x.csv"
+    old_output.parent.mkdir()
+    old_output.symlink_to(os.path.realpath(cache.get_cache_path(cache_dir, record["hash"])))
+    _helper_kept(tmp_path / "inputs")
+    (tmp_path / "inputs" / "ref").symlink_to("../data/S@x.csv")
+    _helper_kept(tmp_path / "clean")
+    workspace_store = helpers.workspace_store(tmp_path, {"inputs": "inputs", "clean": "clean"})
+    published = cached(cache_dir, record["hash"])
+    view = workspace.Foreseen.empty()
+    view.remove([old_output])
+
+    foreseen = workspace_store.hash_artifact(
+        _helper_input("inputs"), published=published, view=view
+    )
+    old_output.unlink()
+    _helper_download(cache_dir, record["hash"])
+    ran = workspace_store.hash_artifact(_helper_input("inputs"), view=workspace.DISK)
+
+    clean = workspace_store.hash_artifact(_helper_input("clean"), view=workspace.DISK)
+    assert foreseen == ran == clean
+
+
+# =============================================================================
+# A sidecar link's bytes past an entry the run removes
+# =============================================================================
+
+
+def test_a_sidecar_link_through_an_entry_the_run_removes_reads_no_downloaded_bytes(
+    tmp_path: pathlib.Path,
+) -> None:
+    """data/s.pvt, the sidecar of stage output data/s, is the user's link to N/sub@x/meta.pvt,
+    the symlink checkout of object K, which the cache lacks and an earlier row's read downloads;
+    K's bytes are a .pvt naming data/meta. The run removes data/N/sub@x, an old instance's
+    output, first: data/s.pvt dangles, so the restore of data/s finds a sidecar it cannot read
+    and refuses. The prediction, whose view records that removal, reads no byte of K through
+    the link and refuses the same."""
+    objects = tmp_path / ".pivot" / "cache" / "files"
+    old = tmp_path / "data" / "N" / "sub@x"
+    old.mkdir(parents=True)
+    tracker = b"path: meta\nhash: 0123456789abcdef\nsize: 1\n"
+    key = xxhash.xxh64(tracker).hexdigest()
+    (old / "meta.pvt").symlink_to(cache.get_cache_path(objects, key))
+    sidecar = tmp_path / "data" / "s.pvt"
+    sidecar.symlink_to("N/sub@x/meta.pvt")
+    read = list[str]()
+
+    def read_object(wanted: str) -> bytes | None:
+        read.append(wanted)
+        return tracker if wanted == key else None
+
+    published = cache.Published(objects, read_object=read_object)
+    published.add_row({key}, {})
+    view = workspace.Foreseen.empty()
+    view.remove([old])
+    replacements = [ownership.stage_output(tmp_path / "data" / "s", "S")]
+
+    foreseen = ownership.find_output_overlaps(
+        tmp_path, replacements, published=published, view=view
+    )
+    shutil.rmtree(old)
+    held = cache.get_cache_path(objects, key)
+    held.parent.mkdir(parents=True)
+    held.write_bytes(tracker)
+    ran = ownership.find_output_overlaps(
+        tmp_path, replacements, published=cache.Published(objects), view=workspace.DISK
+    )
+
+    assert [ownership.overlap_path(overlap) for overlap in foreseen] == [sidecar]
+    assert [ownership.overlap_path(overlap) for overlap in ran] == [sidecar]
+    assert read == []
+
+
+# =============================================================================
+# The checkout a restore leaves in place, where the run removes it first
+# =============================================================================
+
+
+def _helper_hard_link_in_an_old_output(
+    root: pathlib.Path,
+) -> tuple[pathlib.Path, FileHash, pathlib.Path, pathlib.Path, workspace.Foreseen]:
+    """Old instance T@x's directory output data/T@x holds f.csv, a hard link of the cached
+    object stage f's output records, which the run removes first. Returns f.csv, its record,
+    the cache, the object, and a prediction's view that records the removal of data/T@x."""
+    cache_dir = root / "cache" / "files"
+    record = _helper_stored(root, cache_dir, "f\n")
+    target = cache.get_cache_path(cache_dir, record["hash"])
+    old = root / "data" / "T@x"
+    old.mkdir(parents=True)
+    path = old / "f.csv"
+    os.link(target, path)
+    view = workspace.Foreseen.empty()
+    view.remove([old])
+    return path, record, cache_dir, target, view
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root opens a mode-000 file")
+def test_restore_problem_reads_a_hard_link_checkout_the_run_removes_first_as_absent(
+    tmp_path: pathlib.Path,
+) -> None:
+    """f.csv, inside data/T@x, is a hard link of the object stage f's output records, which this
+    user cannot read (mode 000). The run removes data/T@x first; f's HARDLINK restore then
+    links the object anew and fails opening it through the link (EACCES, naming the object). The
+    prediction, whose view records the removal, finds no checkout at f.csv to leave in place
+    (``cache._already_checked_out``) and foresees the same error."""
+    path, record, cache_dir, target, view = _helper_hard_link_in_an_old_output(tmp_path)
+    state_dir = tmp_path / ".pivot"
+    modes = [cache.CheckoutMode.HARDLINK]
+
+    target.chmod(0)
+    try:
+        foreseen = cache.restore_problem(
+            path,
+            record,
+            cache_dir,
+            cache.ForeseenRestores({}, view, state_dir),
+            checkout_modes=modes,
+        )
+        shutil.rmtree(path.parent)
+        ran = _helper_met(
+            lambda: cache.restore_from_cache(
+                path, record, cache_dir, checkout_modes=modes, state_dir=state_dir
+            )
+        )
+    finally:
+        target.chmod(0o444)
+
+    assert _helper_words(foreseen) == _helper_words(ran)
+    assert _helper_words(ran) == ("PermissionError", errno.EACCES, str(target))
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root links any file")
+def test_restore_problem_foresees_protected_hard_links_where_the_run_removes_the_checkout_first(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """f.csv, inside data/T@x, is the hard link another user's checkout made of the object stage
+    f's output records, which that user owns (mode 0444); this user is not root, the kernel
+    protects hard links, and f restores in HARDLINK mode alone. The run removes data/T@x first,
+    so f's restore must link the object anew, and the kernel refuses it (EPERM). The prediction,
+    whose view records the removal, foresees that refusal (``cache._hardlink_problem``), as it
+    does once data/T@x is gone. Another user is this process under another effective user id
+    (``os.geteuid``), with the protection read as on (``cache._protected_hardlinks``)."""
+    path, record, cache_dir, target, view = _helper_hard_link_in_an_old_output(tmp_path)
+    state_dir = tmp_path / ".pivot"
+    modes = [cache.CheckoutMode.HARDLINK]
+    monkeypatch.setattr(cache, "_protected_hardlinks", lambda: True)
+    monkeypatch.setattr(os, "geteuid", lambda: os.getuid() + 1)
+
+    foreseen = cache.restore_problem(
+        path, record, cache_dir, cache.ForeseenRestores({}, view, state_dir), checkout_modes=modes
+    )
+    shutil.rmtree(path.parent)
+    after = cache.restore_problem(
+        path,
+        record,
+        cache_dir,
+        cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir),
+        checkout_modes=modes,
+    )
+
+    assert _helper_words(foreseen) == _helper_words(after)
+    assert _helper_words(after) == ("PermissionError", errno.EPERM, str(target))
+
+
+def test_restore_problem_names_the_restore_lock_by_the_directory_the_run_leaves(
+    tmp_path: pathlib.Path,
+) -> None:
+    """data/T@x, an old instance's output the run removes first, is a symlink to real. A restore
+    names its lock by its target with the target's directory resolved: once the run removed the
+    link, the restore of data/T@x/f.txt makes data/T@x a directory and locks by data/T@x/f.txt,
+    not real/f.txt. A directory stands at the lock name real/f.txt gives, none at the run's: the
+    restore takes its lock and restores. The prediction, whose view records the removal, names
+    the lock the run's way (``View.resolve``) and foresees no refusal."""
+    cache_dir = tmp_path / ".pivot" / "cache" / "files"
+    record = _helper_stored(tmp_path, cache_dir, "f\n")
+    (tmp_path / "real").mkdir()
+    old = tmp_path / "data" / "T@x"
+    old.parent.mkdir()
+    old.symlink_to(tmp_path / "real")
+    path = old / "f.txt"
+    state_dir = tmp_path / ".pivot"
+    through_link = cache._restore_target_token(path)
+    (state_dir / "locks" / f"{cache._RESTORE_LOCK_PREFIX}{through_link}").mkdir(parents=True)
+    view = workspace.Foreseen.empty()
+    view.remove([old])
+    modes = [cache.CheckoutMode.COPY]
+
+    foreseen = cache.restore_problem(
+        path, record, cache_dir, cache.ForeseenRestores({}, view, state_dir), checkout_modes=modes
+    )
+    old.unlink()
+    restored = cache.restore_from_cache(
+        path, record, cache_dir, checkout_modes=modes, state_dir=state_dir
+    )
+
+    assert (foreseen, restored) == (None, True)
+    assert path.read_text() == "f\n"
+
+
+# =============================================================================
+# The deletions a restore makes before it writes, in the view a later hash reads
+# =============================================================================
+
+
+@pytest.mark.usefixtures("set_project_root")
+def test_a_directory_restores_removal_of_a_stale_temporary_is_in_the_view_a_later_hash_reads(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Stage S's directory output data/S is missing, and data holds kept.txt and a restore
+    temporary older than an hour, a directory holding left.txt. S's restore removes that
+    temporary before it writes (``cache._cleanup_stale_restore_temps``), so a stage that hashes
+    data after it reads no temporary. The prediction of S's restore, as a stage's
+    (``store.WorkspaceStore.restore_problem``), records that removal in its view, so its hash of
+    data through the view is that of kept.txt alone, S's files being the restore's to add."""
+    cache_dir = tmp_path / ".pivot" / "cache" / "files"
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "a.txt").write_text("a")
+    record = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
+    assert types.is_dir_hash(record)
+    members = listing.read(None, record, cache_dir, view=workspace.DISK)
+    data = tmp_path / "data"
+    _helper_kept(data)
+    stale = data / ".pivot_restore_stale.d1"
+    stale.mkdir()
+    (stale / "left.txt").write_text("left")
+    old = time.time() - 2 * 3600
+    os.utime(stale, (old, old))
+    _helper_kept(tmp_path / "clean")
+    workspace_store = store.WorkspaceStore(
+        tmp_path,
+        "p",
+        {"data": "data", "clean": "clean"},
+        cache_dir=cache_dir,
+        checkout_modes=[cache.CheckoutMode.COPY],
+    )
+    output = helpers.artifact_ref("S", tag=types.ArtifactTag.DIRECTORY)
+    foreseen = cache.ForeseenRestores({}, workspace.Foreseen.empty(), tmp_path / ".pivot")
+
+    workspace_store.restore_problem(
+        output, record, members=members, foreseen=foreseen, published=cache.Published(cache_dir)
+    )
+    predicted = workspace_store.hash_artifact(_helper_input("data"), view=foreseen.workspace)
+    restored = workspace_store.restore_from_cache(
+        output,
+        record,
+        state_dir=tmp_path / ".pivot",
+        members=members,
+        published=cache.Published(cache_dir),
+    )
+
+    clean = workspace_store.hash_artifact(_helper_input("clean"), view=workspace.DISK)
+    assert (restored, predicted) == (True, clean)
+    assert sorted(os.listdir(data)) == ["S", "kept.txt"]
+
+
+def test_a_file_restores_clear_of_a_killed_restores_leftover_is_in_the_view_a_later_hash_reads(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Tracked file data/t.csv is missing, and data holds kept.txt and the staging entry a
+    killed restore of t.csv left (``cache.restore_staging_path``). The restore clears that entry
+    first, under its lock, so a stage that hashes data after it reads no leftover. The
+    prediction of the restore, as a tracked file's (``cache.restore_problem`` with only the
+    objects the cache holds), records that removal in its view, so its hash of data through the
+    view is that of kept.txt alone, t.csv being the restore's to add."""
+    cache_dir = tmp_path / ".pivot" / "cache" / "files"
+    record = _helper_stored(tmp_path, cache_dir, "t\n")
+    data = tmp_path / "data"
+    _helper_kept(data)
+    path = data / "t.csv"
+    leftover = cache.restore_staging_path(path)
+    leftover.write_text("half a copy")
+    _helper_kept(tmp_path / "clean")
+    workspace_store = helpers.workspace_store(tmp_path, {"data": "data", "clean": "clean"})
+    foreseen = cache.ForeseenRestores({}, workspace.Foreseen.empty(), tmp_path / ".pivot")
+    modes = [cache.CheckoutMode.COPY]
+
+    problem = cache.restore_problem(
+        path, record, cache_dir, foreseen, checkout_modes=modes, held_only=True
+    )
+    predicted = workspace_store.hash_artifact(_helper_input("data"), view=foreseen.workspace)
+    restored = cache.restore_from_cache(
+        path, record, cache_dir, checkout_modes=modes, state_dir=tmp_path / ".pivot"
+    )
+
+    clean = workspace_store.hash_artifact(_helper_input("clean"), view=workspace.DISK)
+    assert (problem, restored, predicted) == (None, True, clean)
+    assert sorted(os.listdir(data)) == ["kept.txt", "t.csv"]

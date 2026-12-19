@@ -4,7 +4,6 @@ import errno
 import functools
 import logging
 import os
-import pathlib
 import stat
 import time
 from typing import TYPE_CHECKING
@@ -17,6 +16,7 @@ from pivot.types import HashInfo, is_dir_hash
 from tests import helpers
 
 if TYPE_CHECKING:
+    import pathlib
     from collections.abc import Callable
 
     from pivot.types import FileHash
@@ -43,7 +43,9 @@ def _helper_cleanup_case(
         (source / "cached.txt").write_text("cached bytes")
     cache_dir = root / "cache" / "files"
     record = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
-    members = listing.read(None, record, cache_dir) if is_dir_hash(record) else None
+    members = (
+        listing.read(None, record, cache_dir, view=workspace.DISK) if is_dir_hash(record) else None
+    )
     path = root / "data" / "out"
     path.parent.mkdir()
     path.parent.chmod(0o1777)
@@ -59,6 +61,7 @@ def _helper_cleanup_case(
         restored=record,
         claims=None,
         published=cache.Published(cache_dir),
+        view=workspace.DISK,
     )
     if members is not None:
         target["restored_members"] = members
@@ -618,7 +621,7 @@ def test_restore_foresees_no_chmod_of_a_symlinked_directory_the_removal_never_ma
     cache_dir = tmp_path / "cache" / "files"
     record = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
     assert is_dir_hash(record)
-    members = listing.read(None, record, cache_dir)
+    members = listing.read(None, record, cache_dir, view=workspace.DISK)
     real = tmp_path / "real"
     real.mkdir()
     data = tmp_path / "data"
@@ -693,11 +696,11 @@ def _helper_stage_prediction(
     modes: list[cache.CheckoutMode],
 ) -> tuple[str, object, object] | bool | None:
     """What the prediction of that restore says, as ``store.WorkspaceStore.restore_problem``
-    makes it: the same checks, through ``foreseen``, then ``cache.restore_problem`` with the bits
-    those checks foresaw the removal of stale temporaries setting."""
-    stale_writable = set[pathlib.Path]()
+    makes it: the same checks, through ``foreseen``, then ``cache.restore_problem`` with the
+    deletions and bits those checks foresaw the removal of stale temporaries making."""
+    stale_cleanup = workspace.Effects.none()
     problem = cache.restore_preflight_problem(
-        path, record, cache_dir, foreseen, checkout_modes=modes, stale_writable=stale_writable
+        path, record, cache_dir, foreseen, checkout_modes=modes, stale_cleanup=stale_cleanup
     )
     if problem is None:
         problem = cache.restore_problem(
@@ -707,7 +710,7 @@ def _helper_stage_prediction(
             foreseen,
             members=members,
             checkout_modes=modes,
-            stale_writable=stale_writable,
+            stale_cleanup=stale_cleanup,
         )
     return _helper_said(problem)
 
@@ -732,7 +735,7 @@ def test_a_stage_s_checks_foresee_no_chmod_of_a_symlinked_directory_for_a_stale_
     cache_dir = tmp_path / "cache" / "files"
     record = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
     assert is_dir_hash(record)
-    members = listing.read(None, record, cache_dir)
+    members = listing.read(None, record, cache_dir, view=workspace.DISK)
     real = tmp_path / "real"
     real.mkdir()
     data = tmp_path / "data"
@@ -801,7 +804,11 @@ def test_a_write_bit_an_earlier_restore_sets_holds_for_a_later_restore_into_that
     old = time.time() - 2 * 3600
     os.utime(stale, (old, old))
     restores: list[tuple[pathlib.Path, HashInfo, listing.DirListing | None]] = [
-        (data / "S", directory_record, listing.read(None, directory_record, cache_dir)),
+        (
+            data / "S",
+            directory_record,
+            listing.read(None, directory_record, cache_dir, view=workspace.DISK),
+        ),
         (tmp_path / restored, file_record, None),
     ]
     foreseen = cache.ForeseenRestores({}, workspace.Foreseen.empty(), tmp_path / ".pivot")

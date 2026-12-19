@@ -19,7 +19,7 @@ from tests.fingerprint import source_races
 from pivot import api, compose, decision_inputs, exceptions, loaded_source, project, skip
 from pivot import registry as pivot_registry
 from pivot.executor import core, worker
-from pivot.storage import cache, state
+from pivot.storage import cache, state, workspace
 from pivot.storage import store as store_mod
 
 if TYPE_CHECKING:
@@ -603,7 +603,7 @@ def _helper_lifetime_worker_info(
     stage_info = pipeline.get_stage("row23/stage")
     info = core.prepare_worker_info(
         stage_info,
-        decision_inputs.stage_code(pipeline, stage_info, root),
+        decision_inputs.stage_code(pipeline, stage_info, root, view=workspace.DISK),
         overrides={},
         run_id="retirement",
         force=False,
@@ -675,6 +675,7 @@ def _helper_lifetime_worker_tiers(
                     project_root=root,
                     remote=reads.read_remote,
                     published=cache.Published(store.cache_dir),
+                    view=workspace.DISK,
                 ),
                 force=False,
             ),

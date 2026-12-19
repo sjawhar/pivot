@@ -95,6 +95,7 @@ def update(targets: tuple[str, ...], rev: str | None, dry_run: bool) -> None:
                 config.locate_state_dir(),
                 config.locate_cache_dir() / "files",
                 refuse_unreadable_lock=True,
+                foresee=None,
             )
 
         def skip(path: pathlib.Path, data: track.PvtData | None) -> bool:

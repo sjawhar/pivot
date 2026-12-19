@@ -7,6 +7,7 @@ import functools
 import logging
 import os
 import pathlib
+import shutil
 from typing import TYPE_CHECKING, NamedTuple
 from unittest import mock
 
@@ -16,7 +17,7 @@ import pytest
 import xxhash
 
 from pivot import exceptions, types
-from pivot.storage import cache, listing, lock
+from pivot.storage import cache, listing, lock, workspace
 from tests import xxh64_forge
 
 if TYPE_CHECKING:
@@ -172,7 +173,7 @@ def test_a_directory_hash_is_the_hash_of_its_listing(tmp_path: pathlib.Path) -> 
     (root / "bin" / "run.sh").write_bytes(b"#!/bin/sh\n")
     (root / "bin" / "run.sh").chmod(0o755)
 
-    hashed = cache.hash_directory(root)
+    hashed = cache.hash_directory(root, view=workspace.DISK)
 
     expected = f"{_A} 1 - a.txt\n{_RUN} 10 x bin/run.sh\n- - - empty/\n".encode()
     assert hashed["data"] == expected
@@ -193,11 +194,13 @@ def test_read_takes_the_committed_file_and_refuses_one_that_does_not_hash_to_the
     committed = tmp_path / "s=k.listing"
     committed.write_bytes(data)
 
-    assert listing.read(committed, record, tmp_path / "cache") == listing.decode(data)
+    assert listing.read(committed, record, tmp_path / "cache", view=workspace.DISK) == (
+        listing.decode(data)
+    )
 
     committed.write_bytes(data.replace(b" 1 - ", b" 2 - "))
     with pytest.raises(exceptions.CorruptListingError, match=r"s=k\.listing") as info:
-        listing.read(committed, record, tmp_path / "cache")
+        listing.read(committed, record, tmp_path / "cache", view=workspace.DISK)
     assert record["hash"] in str(info.value)
 
 
@@ -209,8 +212,9 @@ def test_read_falls_back_to_the_cache_object_at_the_directory_hash(
     cache_dir = tmp_path / "files"
     listing.store_object(cache_dir, record["hash"], data)
 
-    assert listing.read(tmp_path / "absent.listing", record, cache_dir) == listing.decode(data)
-    assert listing.read(None, record, cache_dir) == listing.decode(data)
+    absent = tmp_path / "absent.listing"
+    assert listing.read(absent, record, cache_dir, view=workspace.DISK) == listing.decode(data)
+    assert listing.read(None, record, cache_dir, view=workspace.DISK) == listing.decode(data)
 
 
 def test_a_listing_that_does_not_match_its_record_falls_back_to_the_cache_object_unless_strict(
@@ -229,17 +233,19 @@ def test_a_listing_that_does_not_match_its_record_falls_back_to_the_cache_object
     os.utime(committed, ns=(1_000_000_000, 1_000_000_000))
 
     with pytest.raises(exceptions.CorruptListingError, match=r"data\.listing"):
-        listing.read(committed, record, cache_dir)
+        listing.read(committed, record, cache_dir, view=workspace.DISK)
 
     listing.store_object(cache_dir, record["hash"], old_data)
     with caplog.at_level(logging.WARNING):
-        first = listing.read(committed, record, cache_dir)
-        second = listing.read(committed, record, cache_dir)
+        first = listing.read(committed, record, cache_dir, view=workspace.DISK)
+        second = listing.read(committed, record, cache_dir, view=workspace.DISK)
         once = [r.getMessage() for r in caplog.records if "data.listing" in r.getMessage()]
         os.utime(committed, ns=(2_000_000_000, 2_000_000_000))
-        listing.read(committed, record, cache_dir)
+        listing.read(committed, record, cache_dir, view=workspace.DISK)
     with pytest.raises(exceptions.CorruptListingError, match=r"data\.listing"):
-        listing.read(committed, record, cache_dir, on_stale=listing.OnStale.REFUSE)
+        listing.read(
+            committed, record, cache_dir, view=workspace.DISK, on_stale=listing.OnStale.REFUSE
+        )
 
     assert first == second == listing.decode(old_data)
     assert len(once) == 1, once
@@ -268,7 +274,7 @@ def test_a_committed_listing_that_cannot_be_read_again_after_a_clean_read_is_nam
                 committed.symlink_to(committed.name)
             else:
                 committed.write_bytes(data)
-            read.append(listing.read(committed, record, cache_dir))
+            read.append(listing.read(committed, record, cache_dir, view=workspace.DISK))
 
     assert read == [listing.decode(data)] * 4
     warnings = [r.getMessage() for r in caplog.records if "data.listing" in r.getMessage()]
@@ -311,7 +317,7 @@ def test_read_refuses_forged_listing_bytes_that_collide_with_the_cache(
     monkeypatch.setattr(listing, "digest", forged_digest)
 
     with pytest.raises(exceptions.CorruptListingError, match=r"canonical cache listing"):
-        listing.read(committed, record, cache_dir)
+        listing.read(committed, record, cache_dir, view=workspace.DISK)
 
 
 def test_read_names_both_places_when_neither_holds_the_listing(tmp_path: pathlib.Path) -> None:
@@ -321,7 +327,7 @@ def test_read_names_both_places_when_neither_holds_the_listing(tmp_path: pathlib
         exceptions.ListingMissingError,
         match=rf"neither \S*absent\.listing nor the cache object {record['hash']} exists$",
     ):
-        listing.read(tmp_path / "absent.listing", record, tmp_path / "files")
+        listing.read(tmp_path / "absent.listing", record, tmp_path / "files", view=workspace.DISK)
 
 
 def test_read_without_a_cache_says_the_listing_file_does_not_exist(
@@ -330,7 +336,7 @@ def test_read_without_a_cache_says_the_listing_file_does_not_exist(
     record = _helper_record(b"", size=0, nfiles=0)
 
     with pytest.raises(exceptions.ListingMissingError, match=r"absent\.listing does not exist$"):
-        listing.read(tmp_path / "absent.listing", record, None)
+        listing.read(tmp_path / "absent.listing", record, None, view=workspace.DISK)
 
 
 def test_a_listing_read_with_no_cache_refuses_bytes_that_do_not_hash_as_they_are(
@@ -1045,10 +1051,14 @@ _READ_PARAMS = [
 ]
 
 
-def _helper_read(layout: _Layout, on_stale: listing.OnStale) -> _Outcome:
-    """What ``listing.read`` gives for ``layout`` under ``on_stale``."""
+def _helper_read(
+    layout: _Layout, on_stale: listing.OnStale, view: workspace.Disk | workspace.Foreseen
+) -> _Outcome:
+    """What ``listing.read`` gives for ``layout`` under ``on_stale``, read through ``view``."""
     try:
-        returned = listing.read(layout.committed, _RECORD, layout.cache_dir, on_stale=on_stale)
+        returned = listing.read(
+            layout.committed, _RECORD, layout.cache_dir, view=view, on_stale=on_stale
+        )
     except (exceptions.PivotError, OSError) as e:
         return _Outcome(None, type(e), str(e), type(e.__cause__))
     return _Outcome(returned, None, "", None)
@@ -1088,7 +1098,7 @@ def test_read_names_what_is_at_the_listing_path(
     layout = build(tmp_path, mocker)
     fields = _helper_fields(tmp_path, layout)
 
-    outcome = _helper_read(layout, on_stale)
+    outcome = _helper_read(layout, on_stale, workspace.DISK)
 
     assert outcome == expected.outcome._replace(message=expected.outcome.message.format(**fields))
     warned = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
@@ -1121,13 +1131,140 @@ def test_read_bytes_if_matching_passes_over_an_entry_it_cannot_read(
     layout = build(tmp_path, mocker)
 
     found = listing.read_bytes_if_matching(
-        _helper_listing_path(tmp_path), _RECORD, layout.cache_dir
+        _helper_listing_path(tmp_path), _RECORD, layout.cache_dir, view=workspace.DISK
     )
 
     assert found is None
     assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
         (logging.DEBUG, f"{layout.path}: cannot be read ({reason}); passed over")
     ]
+
+
+def _helper_link_into_gone(tmp_path: pathlib.Path) -> _Layout:
+    """The listing path is a symlink to a copy of the listing inside gone/."""
+    (tmp_path / "gone").mkdir()
+    listing.write(tmp_path / "gone" / "s.listing", _DATA)
+    link = _helper_listing_path(tmp_path)
+    link.symlink_to("gone/s.listing")
+    return _helper_at(tmp_path, link, "gone/s.listing")
+
+
+def _helper_link_through_gone(tmp_path: pathlib.Path) -> _Layout:
+    """The listing path is a symlink to gone/hop, a symlink to kept/s.listing, a copy of the
+    listing outside gone/: what the whole resolution reaches stays, but a link on the way goes
+    with gone/."""
+    (tmp_path / "kept").mkdir()
+    listing.write(tmp_path / "kept" / "s.listing", _DATA)
+    (tmp_path / "gone").mkdir()
+    (tmp_path / "gone" / "hop").symlink_to("../kept/s.listing")
+    link = _helper_listing_path(tmp_path)
+    link.symlink_to("gone/hop")
+    return _helper_at(tmp_path, link, "gone/hop")
+
+
+def _helper_file_in_gone(tmp_path: pathlib.Path) -> _Layout:
+    """The listing file itself lies inside gone/."""
+    (tmp_path / "gone").mkdir()
+    committed = tmp_path / "gone" / "s=k.listing"
+    listing.write(committed, _DATA)
+    return _helper_at(tmp_path, committed)
+
+
+def _helper_link_in_gone(tmp_path: pathlib.Path) -> _Layout:
+    """The listing path, inside gone/, is a symlink to kept/s.listing, a copy of the listing
+    outside gone/: the link goes with gone/, though its target stays."""
+    (tmp_path / "kept").mkdir()
+    listing.write(tmp_path / "kept" / "s.listing", _DATA)
+    (tmp_path / "gone").mkdir()
+    link = tmp_path / "gone" / "s=k.listing"
+    link.symlink_to("../kept/s.listing")
+    return _helper_at(tmp_path, link)
+
+
+def _helper_link_beside_gone(tmp_path: pathlib.Path) -> _Layout:
+    """The listing path is a symlink to kept/s.listing, a copy of the listing beside gone/."""
+    (tmp_path / "kept").mkdir()
+    listing.write(tmp_path / "kept" / "s.listing", _DATA)
+    (tmp_path / "gone").mkdir()
+    link = _helper_listing_path(tmp_path)
+    link.symlink_to("kept/s.listing")
+    return _helper_at(tmp_path, link, "kept/s.listing")
+
+
+@pytest.mark.parametrize(
+    ("build", "cached", "expected", "matching"),
+    [
+        pytest.param(_helper_link_into_gone, True, _RETURNS, None, id="link-into-cached"),
+        pytest.param(
+            _helper_link_into_gone,
+            False,
+            _helper_raises(exceptions.ListingMissingError, _DANGLING),
+            None,
+            id="link-into",
+        ),
+        pytest.param(_helper_link_through_gone, True, _RETURNS, None, id="link-through-cached"),
+        pytest.param(
+            _helper_link_through_gone,
+            False,
+            _helper_raises(exceptions.ListingMissingError, _DANGLING),
+            None,
+            id="link-through",
+        ),
+        pytest.param(_helper_file_in_gone, True, _RETURNS, None, id="file-inside-cached"),
+        pytest.param(
+            _helper_file_in_gone,
+            False,
+            _helper_raises(exceptions.ListingMissingError, _NEITHER),
+            None,
+            id="file-inside",
+        ),
+        pytest.param(
+            _helper_link_in_gone,
+            False,
+            _helper_raises(exceptions.ListingMissingError, _NEITHER),
+            None,
+            id="link-inside",
+        ),
+        pytest.param(_helper_link_beside_gone, False, _RETURNS, _DATA, id="link-beside"),
+    ],
+)
+def test_a_read_through_a_view_that_removes_what_the_listing_path_reaches_reads_as_the_run(
+    tmp_path: pathlib.Path,
+    caplog: pytest.LogCaptureFixture,
+    build: Callable[[pathlib.Path], _Layout],
+    cached: bool,
+    expected: _Outcome,
+    matching: bytes | None,
+) -> None:
+    """A read of a listing path through a prediction's view that records the removal of gone/
+    gives what the run's read of the disk gives once gone/ is removed: a symlink whose target,
+    or a link on whose way, lies in gone/ is one left dangling, named with its target where
+    neither it nor the cache (``cached``) gives the listing, and a listing file or a symlink
+    inside gone/ is none; the cache's copy is taken in their place with no warning, and
+    ``read_bytes_if_matching`` passes each over. A link to a file beside gone/ reads that file."""
+    caplog.set_level(logging.WARNING)
+    if cached:
+        _helper_store(tmp_path)
+    layout = build(tmp_path)
+    assert layout.committed is not None
+    gone = tmp_path / "gone"
+    view = workspace.Foreseen.empty()
+    view.remove([gone])
+
+    predicted = _helper_read(layout, listing.OnStale.WARN, view)
+    predicted_bytes = listing.read_bytes_if_matching(
+        layout.committed, _RECORD, layout.cache_dir, view=view
+    )
+    shutil.rmtree(gone)
+    ran = _helper_read(layout, listing.OnStale.WARN, workspace.DISK)
+    ran_bytes = listing.read_bytes_if_matching(
+        layout.committed, _RECORD, layout.cache_dir, view=workspace.DISK
+    )
+
+    fields = _helper_fields(tmp_path, layout)
+    assert predicted == ran == expected._replace(message=expected.message.format(**fields))
+    assert predicted_bytes == ran_bytes == matching
+    assert [r.getMessage() for r in caplog.records] == []
 
 
 @pytest.mark.parametrize(

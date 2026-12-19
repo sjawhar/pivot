@@ -685,10 +685,11 @@ class StageDecision(TypedDict):
     are not current: those whose outcome is run, waits or cannot_run, and those whose step failed
     after their decision returned, whatever that decision's outcome. In one case it names a stage
     that is no direct producer: a stage that reads a path an existing instance of a waiting mapped
-    stage holds, by that instance's lock, waits on that mapped stage, where the run can still
-    expand it. A mapped stage that waits names the producer of each input it declares that is not
-    current, in the order it declares them: a mapped stage it is mapped over that is not
-    expanded, its producer, or the producer of an input its instances share."""
+    stage holds, by that instance's lock or its ``nocommit:`` records, waits on that mapped
+    stage, where the run can still expand it. A mapped stage that waits names the producer of
+    each input it declares that is not current, in the order it declares them: a mapped stage it
+    is mapped over that is not expanded, its producer, or the producer of an input its instances
+    share."""
 
     stage: str
     outcome: DecisionOutcome

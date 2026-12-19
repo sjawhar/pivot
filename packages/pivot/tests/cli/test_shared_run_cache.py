@@ -53,7 +53,7 @@ from gcloud.aio import storage as gcloud_storage
 
 from pivot import run_history, skip, types
 from pivot.remote import keys
-from pivot.storage import cache, listing, lock, state
+from pivot.storage import cache, listing, lock, state, workspace
 from tests import deep_input_support, helpers
 from tests.cli import keep_going_agreement, map_removal_project
 
@@ -248,7 +248,9 @@ def _outcomes(stdout: str) -> dict[str, tuple[object, object]]:
 
 
 def _lock_data(clone: pathlib.Path, stage: str) -> types.LockData:
-    locked = lock.StageLock(stage, lock.get_stages_dir(clone / ".pivot")).read()
+    locked = lock.StageLock(stage, lock.get_stages_dir(clone / ".pivot")).read(
+        view=workspace.DISK, foresee=None
+    )
     assert locked is not None, f"{stage} has no lock in {clone}"
     return locked
 
@@ -729,12 +731,12 @@ def test_row_restore_after_state_dir_move_expands_and_pushes_current_members(
             "a.yaml",
             "c.yaml",
         ]
-        producer = lock.StageLock("p/plan", stages_dir).read()
+        producer = lock.StageLock("p/plan", stages_dir).read(view=workspace.DISK, foresee=None)
         assert producer is not None
         (directory,) = producer["output_hashes"].values()
         assert _bucket_read(bucket, keys.hash_to_key(_PREFIX, directory["hash"])) == current_listing
     for stage in set(committed_stages).difference({"p/plan"}):
-        locked = lock.StageLock(stage, stages_dir).read()
+        locked = lock.StageLock(stage, stages_dir).read(view=workspace.DISK, foresee=None)
         assert locked is not None
         assert "instance_of" in locked and locked["instance_of"] == stage.split("@")[0]
 
@@ -3523,7 +3525,7 @@ def _listed_files(clone: pathlib.Path, stage: str) -> set[str]:
     in ``clone`` records it, names, read from the cache of ``clone``."""
     (record,) = _lock_data(clone, stage)["output_hashes"].values()
     assert types.is_dir_hash(record), record
-    listed = listing.read(None, record, clone / ".pivot" / "cache" / "files")
+    listed = listing.read(None, record, clone / ".pivot" / "cache" / "files", view=workspace.DISK)
     return {member["hash"] for member in listed["files"]}
 
 
@@ -3712,7 +3714,7 @@ def _shared_unstored_listing(made: _Clones, bucket: helpers.S3Bucket) -> _Existi
     cached.unlink()
     _lose(bucket, (listed,))
     committed = listing.output_listing_path(lock.get_stages_dir(made.a / ".pivot"), identity)
-    assert listing.read(committed, record, files_dir)["files"], (
+    assert listing.read(committed, record, files_dir, view=workspace.DISK)["files"], (
         "the committed listing stays readable"
     )
     assert not cached.exists(), "the listing is absent from the local cache before either push"
@@ -4084,7 +4086,7 @@ def _listing_from_another_stage(
     a_files = made.a / ".pivot" / "cache" / "files"
     written = {
         member["relpath"]: cache.get_cache_path(a_files, member["hash"]).read_bytes().decode()
-        for member in listing.read(None, record, a_files)["files"]
+        for member in listing.read(None, record, a_files, view=workspace.DISK)["files"]
     }
     (made.b / "data" / "raw" / "files.json").write_text(json.dumps(written))
     ran = helpers.run_pivot(made.b, made.home, "repro", "--jsonl", extra_env=bucket.remote.env)
@@ -4101,7 +4103,9 @@ def _listing_from_another_stage(
     cache.get_cache_path(b_files, listed).unlink()
     _lose(bucket, (listed,))
     committed = listing.output_listing_path(lock.get_stages_dir(made.b / ".pivot"), identity)
-    assert listing.read(committed, tree, b_files)["files"], "p/tree's listing stays readable"
+    assert listing.read(committed, tree, b_files, view=workspace.DISK)["files"], (
+        "p/tree's listing stays readable"
+    )
     lost = keys.hash_to_key(_PREFIX, listed)
     assert lost not in _bucket_keys(bucket, _PREFIX), "the remote lacks the listing"
     return listed, b_keys

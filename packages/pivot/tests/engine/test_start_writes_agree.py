@@ -45,9 +45,9 @@ The full grid (``_FULL``) holds each mode, plain, targeted and leave-out, with e
 path. The normal test job runs the fixed cases (``_FIXED``, and ``_WRITE_FIXED`` for the faults
 only the write tells), each mode and each set of flags once, each with a covering set of its
 faults (``_helper_covering``): one at each path, and each fault at least once.
-``PIVOT_DIFFERENTIAL_SEEDS=N`` runs cases 0 to N-1 of the full grid in place of the fixed cases,
-and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1, each making each fault at each path; a range
-that is empty or reaches past the grid fails
+``PIVOT_DIFFERENTIAL_SEEDS=N`` runs, beside the fixed cases, cases 0 to N-1 of the full grid, and
+``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1, each case of the range making each fault at
+each path; a range that is empty or reaches past the grid fails
 ``test_start_writes_fixed_cases_cover_every_path_fault_mode_and_flag``.
 """
 
@@ -900,11 +900,11 @@ def _helper_covering(
 
 
 def _helper_to_make(
-    cases: Iterable[tuple[str, str]], kept: Iterable[tuple[str, str]] = ()
+    cases: Iterable[tuple[str, str]], kept: Iterable[tuple[str, str]] = (), *, whole: bool
 ) -> list[tuple[str, str]]:
-    """Each of ``cases`` where ``PIVOT_DIFFERENTIAL_SEEDS`` is set, else their covering set
-    with ``kept`` (``_helper_covering``)."""
-    if helpers.seeded_range() is not None:
+    """Each of ``cases`` where ``whole``, else their covering set with ``kept``
+    (``_helper_covering``)."""
+    if whole:
         return sorted(cases)
     return _helper_covering(cases, kept)
 
@@ -915,9 +915,11 @@ def _helper_write_cases(written: Iterable[str]) -> list[tuple[str, str]]:
 
 
 def _helper_params(cases: Iterable[_Case]) -> list[ParameterSet]:
-    """Each case of ``cases`` as the parameters ``mode`` and ``flags``."""
+    """Each case of ``cases`` as the parameters ``mode``, ``flags`` and ``whole``: whether it is
+    a case of the range ``PIVOT_DIFFERENTIAL_SEEDS`` names, which makes each fault at each path."""
     return [
-        pytest.param(_MODES[mode], _FLAGS[flags], id=f"{mode}-{flags}") for mode, flags in cases
+        pytest.param(_MODES[mode], _FLAGS[flags], (mode, flags) in _SEEDED, id=f"{mode}-{flags}")
+        for mode, flags in cases
     ]
 
 
@@ -927,20 +929,23 @@ _WRITE_CASES = [
     case for case in helpers.seeded_cases(_FULL, _WRITE_FIXED) if case[1] in _WRITE_FLAG_SETS
 ]
 
+_SEEDED = helpers.seeded_cases(_FULL, [])
+
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
-@pytest.mark.parametrize(("mode", "flags"), _helper_params(_CASES))
+@pytest.mark.parametrize(("mode", "flags", "whole"), _helper_params(_CASES))
 def test_a_prediction_starts_as_the_run_starts_under_each_read_fault(
-    tmp_path: pathlib.Path, mode: _Mode, flags: _Flags
+    tmp_path: pathlib.Path, mode: _Mode, flags: _Flags, whole: bool
 ) -> None:
     """Under each fault a read shows, at each path either mode touches (``_helper_to_make``:
-    in a fixed case, a covering set of them), ``start.plan`` with the run's writes and without
-    them ends alike and reads alike, and without them writes nothing (the module docstring)."""
+    unless the case is ``whole``, a covering set of them), ``start.plan`` with the run's writes
+    and without them ends alike and reads alike, and without them writes nothing (the module
+    docstring)."""
     # A project of its own, not ``built``: these cases run measurably slower on copies of that one
     project = _helper_project(tmp_path / "project")
     fault_free = _helper_compare(project, tmp_path, mode, flags)
     assert fault_free.departures == []
-    cases = _helper_to_make(_helper_cases(project, fault_free, flags))
+    cases = _helper_to_make(_helper_cases(project, fault_free, flags), whole=whole)
     departures = list[str]()
     for name, relative in cases:
         fault = functools.partial(_helper_at, _FAULTS[name], relative)
@@ -966,23 +971,36 @@ def _helper_object_gone(
     return restore(*args, **kwargs)
 
 
+# A write of every start's registration in the cache: its failure ends the run's start,
+# whichever paths the covering set takes
+_PINNED_WRITE = ("ENOSPC", ".pivot/cache/naming.lock")
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
-@pytest.mark.parametrize(("mode", "flags"), _helper_params(_WRITE_CASES))
+@pytest.mark.parametrize(("mode", "flags", "whole"), _helper_params(_WRITE_CASES))
 def test_a_fault_only_the_write_tells_is_the_runs_own(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mode: _Mode, flags: _Flags
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: _Mode,
+    flags: _Flags,
+    whole: bool,
 ) -> None:
-    """``ENOSPC`` and ``EIO`` at each path the run writes (``_helper_to_make``: in a fixed case,
-    a covering set of them) and, with ``--checkout-missing``, the cache object of ``_GONE`` gone
-    between the plan and the restore: each is the run's own failure, recorded in ``own``, and
-    the prediction, which makes no write, ends as it ends without it. A lock file this user
-    cannot open is read-visible, so ``permission`` in ``_FAULTS`` covers it."""
+    """``ENOSPC`` and ``EIO`` at each path the run writes (``_helper_to_make``: unless the case
+    is ``whole``, a covering set of them) and, with ``--checkout-missing``, the cache object of
+    ``_GONE`` gone between the plan and the restore: each is the run's own failure, recorded in
+    ``own``, and the prediction, which makes no write, ends as it ends without it. A lock file
+    this user cannot open is read-visible, so ``permission`` in ``_FAULTS`` covers it.
+    ``_PINNED_WRITE`` is made in every case: the run's start refuses with the cache's naming
+    lock it cannot open."""
     # A project of its own, not ``built``: these cases run measurably slower on copies of that one
     project = _helper_project(tmp_path / "project")
     fault_free = _helper_compare(project, tmp_path, mode, flags)
     assert fault_free.departures == []
     own = dict[tuple[str, str], _Outcome]()
     written = (relative for _, relative in fault_free.run.recorder.writes)
-    for name, relative in _helper_to_make(_helper_write_cases(written)):
+    for name, relative in _helper_to_make(
+        _helper_write_cases(written), [_PINNED_WRITE], whole=whole
+    ):
         faults = {relative: _WRITE_ONLY_BY_NAME[name]}
         run = _helper_run(project, tmp_path / "run", mode, flags, writes=True, write_faults=faults)
         predicted = _helper_run(
@@ -1008,7 +1026,15 @@ def test_a_fault_only_the_write_tells_is_the_runs_own(
         changed = _helper_compare(project, tmp_path, mode, flags)
         own["gone after the plan", _GONE] = changed.run.outcome
         assert changed.predicted.outcome == fault_free.predicted.outcome
-    assert [fault for fault, outcome in own.items() if outcome.kind == "raised"] != [], own
+    refusal = (
+        f"Cannot open <root>/{_PINNED_WRITE[1]} ({os.strerror(errno.ENOSPC)}): this command names"
+        " objects in the cache <root>/.pivot/cache and must hold its naming lock, or a `pivot gc`"
+        " run by another user could remove them meanwhile. Make <root>/.pivot/cache writable for"
+        " this user (the cache root, or the directory that holds the object store its files/ links"
+        " to), or have someone who can write it run any pivot command there once to create the"
+        " lock files."
+    )
+    assert own.get(_PINNED_WRITE) == _Outcome("raised", ("CacheError", refusal)), own
 
 
 # =============================================================================
@@ -1171,11 +1197,12 @@ def test_start_writes_fixed_cases_cover_every_path_fault_mode_and_flag(
     tmp_path: pathlib.Path,
 ) -> None:
     """A set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid. The fixed cases are cases
-    of the full grid. Those of the read faults hold each mode and each set of flags, and their
-    covering sets make each fault of ``_FAULTS``, and one at each path a case of the full grid
-    makes one at. Those of the faults only the write tells hold each mode and each set of
-    ``_WRITE_FLAG_SETS``, and their covering sets make each such fault, and one at each path a
-    case of the full grid with those flags writes."""
+    of the full grid, and the cases this run takes (``_CASES``, ``_WRITE_CASES``) hold them. Those
+    of the read faults hold each mode and each set of flags, and their covering sets make each
+    fault of ``_FAULTS``, and one at each path a case of the full grid makes one at. Those of the
+    faults only the write tells hold each mode and each set of ``_WRITE_FLAG_SETS``, and their
+    covering sets make each such fault, and one at each path a case of the full grid with those
+    flags writes; each case of the full grid with those flags writes ``_PINNED_WRITE``'s path."""
     outside = helpers.seeded_range_outside(_FULL)
     assert outside is None, outside
     project = _helper_project(tmp_path / "project")
@@ -1190,10 +1217,15 @@ def test_start_writes_fixed_cases_cover_every_path_fault_mode_and_flag(
         writes[mode, flags] = _helper_write_cases(written)
     write_full = [case for case in _FULL if case[1] in _WRITE_FLAG_SETS]
     made = [pair for case in _FIXED for pair in _helper_covering(reads[case])]
-    made_writes = [pair for case in _WRITE_FIXED for pair in _helper_covering(writes[case])]
+    made_writes = [
+        pair for case in _WRITE_FIXED for pair in _helper_covering(writes[case], [_PINNED_WRITE])
+    ]
 
     assert sorted(set(_FIXED) - set(_FULL)) == []
     assert sorted(set(_WRITE_FIXED) - set(write_full)) == []
+    assert sorted(set(_FIXED) - set(_CASES)) == []
+    assert sorted(set(_WRITE_FIXED) - set(_WRITE_CASES)) == []
+    assert [case for case in write_full if _PINNED_WRITE not in writes[case]] == []
     assert {mode for mode, _ in _FIXED} == set(_MODES)
     assert {flags for _, flags in _FIXED} == set(_FLAGS)
     assert {mode for mode, _ in _WRITE_FIXED} == set(_MODES)

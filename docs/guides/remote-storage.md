@@ -359,7 +359,8 @@ never read
 - `pivot push --remote-run-cache --dry-run` decides each stage's row as the push does, by the
   same rules, and writes nothing: it sends, replaces or deletes no object or row, and stores
   nothing in the remote index or in the cache (but the inline listings of a lock an older Pivot
-  wrote, which every command that reads such a lock stores). It asks the remote itself for each
+  wrote, which the run and every other command that reads such a lock store, except `pivot
+  status`, `pivot verify` and the predictions of a run). It asks the remote itself for each
   stage's objects, counting a committed listing the cache lacks as one the push sends from
   memory, then reads the row already at the stage's key, its bytes alone, and checks it as the
   push checks it. A directory listing that row names and the cache lacks is taken from such a

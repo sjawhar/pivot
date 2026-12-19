@@ -10,9 +10,9 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import fcntl
 import functools
 import os
-import pathlib
 import threading
 from typing import TYPE_CHECKING, Any, NamedTuple, final, override
 
@@ -35,6 +35,7 @@ from tests import helpers
 
 if TYPE_CHECKING:
     import multiprocessing as mp
+    import pathlib
     from collections.abc import Callable, Iterator
 
     from pytest_mock import MockerFixture
@@ -264,7 +265,9 @@ class _Seen(NamedTuple):
 
 def _helper_seen(root: pathlib.Path) -> _Seen:
     output = helpers.worker_output_path(root)
-    locked = lock.StageLock(helpers.WORKER_STAGE, lock.get_stages_dir(root / ".pivot")).read()
+    locked = lock.StageLock(helpers.WORKER_STAGE, lock.get_stages_dir(root / ".pivot")).read(
+        view=workspace.DISK, foresee=None
+    )
     assert locked is not None, root
     return _Seen(output.read_text() if output.exists() else None, locked["dep_hashes"])
 
@@ -502,6 +505,93 @@ def test_settle_fails_cannot_run_without_a_worker(
     assert _helper_decided(settled.result) == ("cannot_run", None)
     executions.assert_not_called()
     assert _helper_output_free(project), "the settle left an artifact lock held"
+
+
+def _helper_refuse_flock(_fd: int, _operation: int) -> None:
+    """``fcntl.flock`` on a filesystem that refuses it (Lustre without `flock`), for the run's
+    locks and a prediction's probe of them alike."""
+    raise OSError(errno.ENOSYS, os.strerror(errno.ENOSYS))
+
+
+def _helper_failed_step(
+    decision: skip.Decision, error: Exception
+) -> tuple[skip.Decision, decision_inputs.Decided | None, StageResult | None]:
+    """What a prediction's step that its error rule fails gives: the decision naming the error."""
+    del error
+    return decision, None, None
+
+
+def _helper_foreseen(info: worker.WorkerStageInfo) -> skip.Decision:
+    """WORKER_STAGE's decision in a prediction of the run, as the walk decides each stage: the
+    run's settle with each write foreseen (``settle.foresee_stage``), an error failing the step by
+    its rule (``decision_inputs.Step.run``)."""
+    request = helpers.settle_request(info)
+    workspace_store = store.store_from_spec(request.store_spec)
+    step = decision_inputs.Step(
+        helpers.WORKER_STAGE,
+        store=workspace_store,
+        state_dir=request.state_dir,
+        project_root=request.project_root,
+        force=request.force,
+    )
+    dbs = decision_inputs.StateDBs()
+    try:
+        decision, _, _ = step.run(
+            functools.partial(
+                settle.foresee_stage,
+                step,
+                request.prepare,
+                store=workspace_store,
+                producers=decision_inputs.Producers(workspace_store.cache_dir),
+                selected=None,
+                resolved=None,
+                state_dbs=dbs,
+                tracked=decision_inputs.UNTRACKED,
+                rows=None,
+                foresight=settle.Foresight(
+                    cache.Published(workspace_store.cache_dir),
+                    cache.ForeseenRestores({}, workspace.Foreseen.empty(), request.state_dir),
+                ),
+                no_commit=request.no_commit,
+            ),
+            _helper_failed_step,
+        )
+    finally:
+        dbs.close()
+    return decision
+
+
+def test_settle_fails_a_stage_whose_locks_the_filesystem_refuses_as_its_prediction_does(
+    project: pathlib.Path,
+    worker_env: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+) -> None:
+    """The state directory's filesystem refuses ``flock()`` (ENOSYS), so the run's settle cannot
+    take the stage's READ locks: it fails the stage there, before any decision, cannot_run with
+    that refusal as its reason and no run key, with no worker and no lock held. A prediction of
+    the run, which takes no lock, reads the same refusal (``artifact_lock.flock_refused``) and
+    fails the stage the same."""
+    info = _helper_info(project, worker_env)
+    monkeypatch.setattr(fcntl, "flock", _helper_refuse_flock)
+    executions = mocker.spy(worker, "execute_stage")
+    decided = _helper_decisions(mocker)
+
+    predicted = _helper_foreseen(info)
+    settled = _helper_settle(info, worker_env)
+
+    refusal = os.strerror(errno.ENOSYS)
+    assert settled.result is not None, settled
+    assert (
+        settled.decision.outcome,
+        settled.decision.reason,
+        settled.decision.run_key,
+        settled.result["status"],
+        settled.held,
+    ) == ("cannot_run", refusal, None, StageStatus.FAILED, None)
+    assert (predicted.outcome, predicted.reason, predicted.run_key) == ("cannot_run", refusal, None)
+    assert decided == [], "a decision ran before the locks it is taken under"
+    executions.assert_not_called()
 
 
 def _helper_lock_unreadable(lock_path: pathlib.Path, decision: skip.Decision) -> None:
@@ -818,13 +908,13 @@ def _helper_foreseen_restore(
     foresees it through ``foreseen``: the checks before the call
     (``cache.restore_preflight_problem``), then the call itself (``cache.restore_problem``)."""
     modes = [cache.CheckoutMode.COPY]
-    stale_writable = set[pathlib.Path]()
+    stale_cleanup = workspace.Effects.none()
     problem = cache.restore_preflight_problem(
-        path, record, cache_dir, foreseen, checkout_modes=modes, stale_writable=stale_writable
+        path, record, cache_dir, foreseen, checkout_modes=modes, stale_cleanup=stale_cleanup
     )
     if problem is None:
         problem = cache.restore_problem(
-            path, record, cache_dir, foreseen, checkout_modes=modes, stale_writable=stale_writable
+            path, record, cache_dir, foreseen, checkout_modes=modes, stale_cleanup=stale_cleanup
         )
     if problem is not None:
         raise problem

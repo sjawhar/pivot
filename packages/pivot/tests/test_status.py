@@ -15,7 +15,7 @@ from pivot.engine import start
 from pivot.executor import core as executor_core
 from pivot.remote import config as remote_config
 from pivot.remote import sync as transfer
-from pivot.storage import cache, listing, lock, track
+from pivot.storage import cache, listing, lock, track, workspace
 from pivot.storage import state as state_mod
 from pivot.types import (
     OnError,
@@ -63,7 +63,7 @@ def _helper_register_two_stages() -> None:
 def _helper_write_tracked_directory(project_root: pathlib.Path, name: str) -> None:
     """Record a directory as `pivot track` does: its `.pvt` holds the directory's record, and
     the `.pvt.listing` beside it holds the directory's members."""
-    hashed = cache.hash_directory(project_root / name)
+    hashed = cache.hash_directory(project_root / name, view=workspace.DISK)
     record = hashed["record"]
     pvt_path = project_root / f"{name}.pvt"
     listing.write(listing.tracked_listing_path(pvt_path), hashed["data"])
@@ -174,7 +174,7 @@ def test_status_carries_each_stages_recovery_and_marks_one_stale_only_for_its_up
     helpers.register_test_stage(_helper_stage_a, name="alone", deps={"input_file": "input.txt"})
     executor.run(pipeline=mock_discovery)
     stage_lock = lock.StageLock("test/make", lock.get_stages_dir(root / ".pivot"))
-    locked = stage_lock.read()
+    locked = stage_lock.read(view=workspace.DISK, foresee=None)
     assert locked is not None
     helpers.get_output_path("make").unlink()
     for record in locked["output_hashes"].values():
@@ -203,7 +203,7 @@ def test_a_stage_downstream_of_one_that_must_run_has_no_recovery(
     helpers.register_test_stage(_helper_stage_b, name="below", deps={"a_file": made})
     executor.run(pipeline=mock_discovery)
     stage_lock = lock.StageLock("test/fetch", lock.get_stages_dir(root / ".pivot"))
-    locked = stage_lock.read()
+    locked = stage_lock.read(view=workspace.DISK, foresee=None)
     assert locked is not None
     locked["reads"] = ["0123456789abcdef"]
     stage_lock.write(locked)

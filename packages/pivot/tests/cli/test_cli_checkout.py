@@ -19,7 +19,7 @@ from pivot import cli, config, discovery, types
 from pivot.cli import _checkout_restore
 from pivot.cli import checkout as checkout_mod
 from pivot.cli import helpers as cli_helpers
-from pivot.storage import cache, lock, store, track
+from pivot.storage import cache, lock, store, track, workspace
 from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support
 
 if TYPE_CHECKING:
@@ -300,7 +300,10 @@ def test_checkout_tracked_directory_keeps_empty_dirs(
 
         assert result.exit_code == 0, f"Checkout failed: {result.output}"
         assert _helper_dir_set(data_dir) == expected_dirs
-        assert cache.hash_directory(data_dir, cache_dir=cache_dir)["record"] == record
+        assert (
+            cache.hash_directory(data_dir, cache_dir=cache_dir, view=workspace.DISK)["record"]
+            == record
+        )
 
 
 _EMPTY_DIRS_PIPELINE = """\

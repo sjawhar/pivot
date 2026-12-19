@@ -237,8 +237,11 @@ A lock file an earlier Pivot wrote (any `schema_version` below 3; one that
 records a directory lists the directory's files inside it) is read as it is,
 with one warning naming it: each directory it lists stands for its listing, and
 that listing goes into the cache, so nothing reruns or restores differently
-because of how it lists a directory. The next time its stage's lock is written,
-it is written in this format, with its listing files. A lock a newer Pivot wrote
+because of how it lists a directory. `pivot status`, the dry runs, `--explain`,
+`pivot.api.stage_decisions` and the RPC `explain` put nothing into the cache:
+they read that listing where the run's read of the lock puts it. The next time
+its stage's lock is written, it is written in this format, with its listing
+files. A lock a newer Pivot wrote
 is read as missing. A directory `.pvt` an earlier Pivot wrote is read as it is,
 its inline file list standing in for the listing, with one warning; `pivot track
 --force <path>` converts it. A lock or `.pvt` an earlier Pivot wrote may record a single

@@ -31,7 +31,7 @@ import pivot_tui.run
 from pivot import cli, compose, exceptions, project, types, unix_socket
 from pivot.engine import agent_rpc, engine
 from pivot.engine import types as engine_types
-from pivot.storage import cache, lock, naming, state
+from pivot.storage import cache, lock, naming, state, workspace
 from pivot_tui.testing import socket_waits
 from tests import helpers
 from tests.conftest import send_rpc
@@ -2588,9 +2588,9 @@ def _helper_assert_rpc_committed(
 ) -> None:
     output = project_root / "data" / "test" / "record.txt"
     assert output.read_text() == "committed by the real RPC worker\n"
-    materialized = cache.hash_file_record(output)
+    materialized = cache.hash_file_record(output, view=workspace.DISK)
     data = lock.StageLock("test/record", lock.get_stages_dir(project_root / ".pivot")).read(
-        cache_dir=cache_dir / "files"
+        cache_dir=cache_dir / "files", view=workspace.DISK, foresee=None
     )
     assert data is not None, "the real RPC commit wrote no readable StageLock"
     identity = types.ArtifactIdentity("test/record", None)
@@ -2745,7 +2745,7 @@ def test_watch_tui_quit_does_not_wait_for_an_rpc_worker(
                 cache_dir = pathlib.Path((reports / "cache-dir").read_text())
                 output = project_root / "data" / "test" / "record.txt"
                 assert output.read_text() == "committed by the real RPC worker\n"
-                output_hash = cache.hash_file_record(output)
+                output_hash = cache.hash_file_record(output, view=workspace.DISK)
                 with state.StateDB(project_root / ".pivot", readonly=True) as db:
                     record = db.get_no_commit_record("test/record")
                 assert record is not None, "the startup run left no no-commit record"
@@ -2759,7 +2759,7 @@ def test_watch_tui_quit_does_not_wait_for_an_rpc_worker(
                 assert (
                     lock.StageLock(
                         "test/record", lock.get_stages_dir(project_root / ".pivot")
-                    ).read(cache_dir=cache_dir / "files")
+                    ).read(cache_dir=cache_dir / "files", view=workspace.DISK, foresee=None)
                     is None
                 )
                 (reports / "startup-state.json").write_text(

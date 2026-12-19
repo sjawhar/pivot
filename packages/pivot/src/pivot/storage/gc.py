@@ -47,7 +47,17 @@ import yaml
 
 from pivot import display, exceptions, gc_guard, project, run_history, yaml_config
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, listing, lock, member_skip, naming, state, track
+from pivot.storage import (
+    artifact_lock,
+    cache,
+    listing,
+    lock,
+    member_skip,
+    naming,
+    state,
+    track,
+    workspace,
+)
 from pivot.storage import mounts as mounts_mod
 from pivot.types import is_dir_hash
 
@@ -1300,7 +1310,9 @@ def _pvt_keys(
     if not is_dir_hash(record):
         return keys
     try:
-        members = listing.read(listing.tracked_listing_path(path), record, object_root)
+        members = listing.read(
+            listing.tracked_listing_path(path), record, object_root, view=workspace.DISK
+        )
     except OSError as e:
         raise _pvt_listing_refusal(path, record["hash"], e) from e
     except (exceptions.ListingMissingError, exceptions.CorruptListingError) as e:
@@ -1875,7 +1887,12 @@ def collect_roots(
             # Read only when a directory .pvt's listing is missing: the locks it needs are the
             # ones `member_skip` reads for every other command's discovery.
             stage_member = member_skip.own_member_skip(
-                scope["root"], {}, scope["state_dir"], object_root, refuse_unreadable_lock=True
+                scope["root"],
+                {},
+                scope["state_dir"],
+                object_root,
+                refuse_unreadable_lock=True,
+                foresee=None,
             )
             for pvt_path in walked.pvt_paths:
                 if track.data_path_for(pvt_path) == pvt_path:
@@ -1976,7 +1993,7 @@ def collection_lock(snapshot: StoreSnapshot) -> Generator[None]:
                 + "Wait for it to finish. Nothing was removed."
             ) from None
         except OSError as e:
-            if e.errno in cache.NO_FLOCK_ERRNO:
+            if e.errno in artifact_lock.NO_FLOCK_ERRNO:
                 raise exceptions.CacheCollectionRefusedError(
                     f"Refusing to collect {cache_dir}: this filesystem refuses flock(), so "
                     + "the cache's locks exclude nothing here and a collection cannot safely "
@@ -2029,7 +2046,7 @@ def _prefix_locked(prefix_fd: int) -> Generator[None]:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
         except OSError as e:
-            if e.errno not in cache.NO_FLOCK_ERRNO:
+            if e.errno not in artifact_lock.NO_FLOCK_ERRNO:
                 raise
         yield
     finally:

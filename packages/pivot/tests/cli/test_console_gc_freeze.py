@@ -44,7 +44,7 @@ if __name__ == "__main__":
     freeze, unfreeze = gc.freeze, gc.unfreeze
 
     def record(call, **fields):
-        fields.update(call=call, pid=os.getpid(), count=gc.get_freeze_count())
+        fields.update(call=call, pid=os.getpid())
         with open(log_path, "a") as log:
             log.write(json.dumps(fields) + "\n")
 

@@ -56,6 +56,7 @@ from pivot import (
 from pivot import types as pivot_types
 from pivot.executor import core as executor_core
 from pivot.storage import store as store_mod
+from pivot.storage import workspace
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Sequence
@@ -1134,7 +1135,7 @@ def _helper_sent_submodules(
     (`WorkerStageInfo.sent_submodules`, None for nothing) in the engine run whose trial pickles
     `pickle_trials` records, as it sends the stage to a worker (`add_sent_submodules`)."""
     stage_info = pipeline.get_stage("p/use")
-    code = decision_inputs.stage_code(pipeline, stage_info, root)
+    code = decision_inputs.stage_code(pipeline, stage_info, root, view=workspace.DISK)
     info = executor_core.prepare_worker_info(
         stage_info,
         code,

@@ -39,7 +39,7 @@ if TYPE_CHECKING:
     import threading
     from collections.abc import Callable, Collection
 
-    from pivot.engine.engine import Engine, PredictedRun
+    from pivot.engine.engine import Engine, RunPrediction
     from pivot.registry import PipelineLike, RegistryStageInfo
     from pivot.remote.run_cache import RemoteRef
     from pivot.status import WalkResult
@@ -77,12 +77,13 @@ def stage_info(engine: Engine, pipeline: PipelineLike, stage: str) -> RegistrySt
 
 
 async def explain(engine: Engine, pipeline: PipelineLike, stage: str) -> StageExplanation:
-    """Why ``stage`` would run in the run the serving engine predicts (``Engine.predicted_run``:
+    """Why ``stage`` would run in the run the serving engine predicts (``Engine.run_prediction``:
     a one-shot engine's own run, else the session's rerun of the stages a reload reruns), as
     ``pivot status --explain`` says it with that run's remote, targets and options, decided
     afresh on a copy of the registry (``_decided_explanation``), as that run decides it from the
-    start. The engine names that run in the worker thread too, off the event loop: a session's
-    rerun checks its stages' inputs on disk (``Engine.rerun_stages``).
+    start. The engine's state names that run on the event loop, with the copy; the worker
+    thread names a session rerun's stages, which reads their inputs on disk
+    (``RunPrediction.predicted``).
 
     Raises:
         ValueError: ``stage`` names no stage, template or instance; an instance whose key the
@@ -110,7 +111,7 @@ async def explain(engine: Engine, pipeline: PipelineLike, stage: str) -> StageEx
                 copy,
                 stage,
                 template,
-                engine.predicted_run,
+                engine.run_prediction(),
             )
         )
 
@@ -120,25 +121,26 @@ def _decided_explanation(
     pipeline: PipelineLike,
     stage: str,
     template: str | None,
-    predicted_run: Callable[[], PredictedRun],
+    prediction: RunPrediction,
 ) -> StageExplanation:
     """``stage``'s explanation from the walk of ``pipeline``, a copy no other reader sees, with
     the rows of the remote the run reads: a stage's or an instance's, as decided; an expanded
     template's, by its instances; else the outcome and reason ``status.template_decision``
-    gives ``template``. The walk is of the run the engine predicts (``predicted_run``, asked
+    gives ``template``. The walk is of the run the engine predicts (``prediction``, named whole
     here): its targets as given, an instance target adding that instance alone, as the run adds
     it (``expansion.mapped_targets``), its ``--force``, ``--no-commit`` and
-    ``--checkout-missing``, whose restore the walk foresees without a write, a run of named
-    stages only (``pivot run``'s, which hashes a dependency outside its targets from the
-    workspace's bytes), and a one-shot run's leave-out mode, where it leaves out the stages a
-    missing input, a missing tracked file included, breaks, since a stage that run settles
-    before ``stage`` can change what ``stage`` reads (a directory its restore makes writable,
-    an instance an expansion removes). The options the run's start reads only to refuse (its
-    resources and workers, and ``--allow-uncached-incremental``) go unread, as ``pivot status``
+    ``--checkout-missing``, whose restore the walk foresees without a write, its
+    ``--allow-uncached-incremental``, which each mapped stage's expansion reads
+    (``expansion.plan_instances``), a run of named stages only (``pivot run``'s, which hashes a
+    dependency outside its targets from the workspace's bytes), and a one-shot run's leave-out
+    mode, where it leaves out the stages a missing input, a missing tracked file included,
+    breaks, since a stage that run settles before ``stage`` can change what ``stage`` reads (a
+    directory its restore makes writable, an instance an expansion removes). The options the
+    run's start reads only to refuse (its resources and workers) go unread, as ``pivot status``
     leaves them, and so does the cache the request names (``RunRequested.cache_dir``): the walk
-    reads the cache the project's configuration locates. An instance target whose key its
-    mapped stage's source no longer holds fails that mapped stage with the run's reason, as the
-    run fails it (``expansion.plan_instances``), and the walk explains the mapped stage and each
+    reads the cache the project's configuration locates. An instance target whose key its mapped
+    stage's source no longer holds fails that mapped stage with the run's reason, as the run
+    fails it (``expansion.plan_instances``), and the walk explains the mapped stage and each
     instance of it so. A stage outside that run, an instance it does not add among them, is
     explained by the walk of its own run with the same options, out of leave-out mode, which
     refuses an instance whose key no file has as ``pivot status`` does; so is every stage where
@@ -159,12 +161,14 @@ def _decided_explanation(
     # a project module that shadows one of their imports fails only the command that reads one
     from pivot import status as status_mod
 
-    predicted = predicted_run()
+    predicted = prediction.predicted()
     request = predicted.request
     remote = request["remote_run_cache"]
     templates = pipeline.list_templates()
     options = start_mod.PredictedRunOptions(
-        no_commit=request["no_commit"], checkout_missing=request["checkout_missing"]
+        no_commit=request["no_commit"],
+        checkout_missing=request["checkout_missing"],
+        allow_uncached_incremental=request["allow_uncached_incremental"],
     )
     run = functools.partial(
         _walked,

@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 from pivot import executor, loaders, stage_def
 from pivot.storage import cache, lock, state
 from pivot.storage import store as store_mod
+from pivot.storage import workspace as workspace_mod
 from pivot.types import ArtifactIdentity, ArtifactRef, ArtifactTag
 from tests import helpers
 
@@ -148,7 +149,7 @@ def test_run_cache_skip_updates_lock_file(
     _apply_deferred_writes("test_stage", stage_info, result1, state_db_path)
 
     stage_lock = lock.StageLock("test_stage", lock.get_stages_dir(tmp_path / ".pivot"))
-    lock_data_a = stage_lock.read()
+    lock_data_a = stage_lock.read(view=workspace_mod.DISK, foresee=None)
     assert lock_data_a is not None
     hash_a = list(lock_data_a["dep_hashes"].values())[0]["hash"]
 
@@ -167,7 +168,7 @@ def test_run_cache_skip_updates_lock_file(
     assert (tmp_path / "output.txt").read_text() == "processed: state_B"
     _apply_deferred_writes("test_stage", stage_info_run2, result2, state_db_path)
 
-    lock_data_b = stage_lock.read()
+    lock_data_b = stage_lock.read(view=workspace_mod.DISK, foresee=None)
     assert lock_data_b is not None
     hash_b = list(lock_data_b["dep_hashes"].values())[0]["hash"]
     assert hash_a != hash_b, "Hashes should differ for different states"
@@ -186,7 +187,7 @@ def test_run_cache_skip_updates_lock_file(
     assert result3["status"] == "cached"
     assert "run cache" in result3["reason"], f"Expected run cache skip, got: {result3['reason']}"
 
-    lock_data_after = stage_lock.read()
+    lock_data_after = stage_lock.read(view=workspace_mod.DISK, foresee=None)
     assert lock_data_after is not None
     hash_after = list(lock_data_after["dep_hashes"].values())[0]["hash"]
     assert hash_after == hash_a, (
@@ -353,7 +354,7 @@ def test_regular_execution_still_works(
     assert (tmp_path / "output.txt").read_text() == "result"
 
     stage_lock = lock.StageLock("test_stage", lock.get_stages_dir(tmp_path / ".pivot"))
-    lock_data = stage_lock.read()
+    lock_data = stage_lock.read(view=workspace_mod.DISK, foresee=None)
     assert lock_data is not None
     assert "dep_hashes" in lock_data
     assert len(lock_data["dep_hashes"]) == 1
@@ -405,7 +406,7 @@ def test_run_cache_restore_invalidates_downstream(
     assert producer_a["status"] == "ran"
     _apply_deferred_writes("producer", producer_info, producer_a, state_db_path)
     producer_lock = lock.StageLock("producer", lock.get_stages_dir(state_db_path))
-    producer_lock_a = producer_lock.read()
+    producer_lock_a = producer_lock.read(view=workspace_mod.DISK, foresee=None)
     assert producer_lock_a is not None
 
     consumer_a = executor.execute_stage("consumer", consumer_info, worker_env, output_queue)
@@ -457,7 +458,7 @@ def test_run_cache_restore_invalidates_downstream(
     assert "run cache" in restored["reason"]
     _apply_deferred_writes("producer", producer_restore_info, restored, state_db_path)
 
-    producer_lock_after = producer_lock.read()
+    producer_lock_after = producer_lock.read(view=workspace_mod.DISK, foresee=None)
     assert producer_lock_after is not None
     assert producer_lock_after["dep_hashes"] == producer_lock_a["dep_hashes"]
     assert producer_lock_after["output_hashes"] == producer_lock_a["output_hashes"]

@@ -4239,9 +4239,12 @@ def _refuse_control_restores(
     project_root: pathlib.Path, tracked_files: Mapping[str, track.PvtData]
 ) -> None:
     """Refuse ``--checkout-missing`` before it restores anything when a tracked path overlaps a
-    Git or Pivot control path (``ownership.control_path_refusal``)."""
+    Git or Pivot control path (``ownership.control_path_refusal``), read on the disk: the start
+    checks it before the run writes anything."""
     refusal = ownership.control_path_refusal(
-        project_root, (ownership.tracked_restore(pathlib.Path(path)) for path in tracked_files)
+        project_root,
+        (ownership.tracked_restore(pathlib.Path(path)) for path in tracked_files),
+        workspace.DISK,
     )
     if refusal is not None:
         raise refusal
@@ -4474,7 +4477,8 @@ def _tolerated_missing(
             missing.paths, checkout_attempted=missing.checkout_attempted
         )
     assert outputs is not None, "a start that tolerates a missing file passes the outputs"
-    refusal = ownership.tracked_output_refusal(missing, outputs, project_root)
+    # Step 4 runs before the run writes anything, so the disk is what the run's check reads
+    refusal = ownership.tracked_output_refusal(missing, outputs, project_root, view=workspace.DISK)
     if refusal is not None:
         raise refusal
     return missing
@@ -4509,16 +4513,24 @@ class MissingTrackedFiles(NamedTuple):
     """Each path of ``restorable`` whose restore links the cache's whole tree of the directory
     as it is, a symlink to that tree (``tracked_restore.Check.linked``)."""
     writable: frozenset[pathlib.Path] = frozenset()
-    """Each directory the plan's restores make writable (``cache.ForeseenRestores.writable``,
-    shared by every ``tracked_restore.check_tracked`` of the plan), as the run's restores leave
+    """Each directory the plan's restores make writable (the write bits of the plan's one
+    ``cache.ForeseenRestores.workspace``, ``workspace.Foreseen.keep_write_bit``, shared by every
+    ``tracked_restore.check_tracked`` of the plan), as the run's restores leave
     it for the restores after them: a prediction's foreseen restores start from it. Empty in
     the run's own result."""
+    removed: frozenset[pathlib.Path] = frozenset()
+    """Each entry the plan's restores delete (a killed restore's leftover each clears first), in
+    the plan's one ``cache.ForeseenRestores.workspace``, whatever each restore meets after, as
+    the run's restores leave the workspace: a prediction's walk starts from it. Empty in the
+    run's own result."""
 
     @property
     def restorable_tracked(self) -> tracked_restore.RestorableTracked:
-        """``restorable``, ``linked`` and ``writable``: the paths the restore brings back, as a
-        prediction's expansion and walk count them."""
-        return tracked_restore.RestorableTracked(self.restorable, self.linked, self.writable)
+        """``restorable``, ``linked``, ``writable`` and ``removed``: the paths the restore brings
+        back, as a prediction's expansion and walk count them."""
+        return tracked_restore.RestorableTracked(
+            self.restorable, self.linked, self.writable, self.removed
+        )
 
 
 def _planned_restores(
@@ -4556,25 +4568,27 @@ def _planned_restores(
     restored = dict[str, set[tuple[str, ...]]]()
     linked = set[str]()
     foreseen = cache.ForeseenRestores(links_refused, workspace.Foreseen.empty(), state_dir)
-    for path in sorted(found):
-        check = tracked_restore.check_tracked(
-            pathlib.Path(path),
-            tracked_files[path],
-            cache_root,
-            checkout_modes,
-            foreseen=foreseen,
-            project_root=project_root,
-            tolerate_failed=tolerate_failed_restore,
-        )
-        if check.outcome is tracked_restore.Outcome.RESTORED:
-            restorable[path] = tracked_files[path]
-            restored[path] = check.created
-            if check.linked:
-                linked.add(path)
-            continue
-        missing.append(path)
-        if check.outcome is tracked_restore.Outcome.FAILED:
-            failed.add(path)
+    plan = workspace.Effects.none()
+    with foreseen.workspace.recording(plan):
+        for path in sorted(found):
+            check = tracked_restore.check_tracked(
+                pathlib.Path(path),
+                tracked_files[path],
+                cache_root,
+                checkout_modes,
+                foreseen=foreseen,
+                project_root=project_root,
+                tolerate_failed=tolerate_failed_restore,
+            )
+            if check.outcome is tracked_restore.Outcome.RESTORED:
+                restorable[path] = tracked_files[path]
+                restored[path] = check.created
+                if check.linked:
+                    linked.add(path)
+                continue
+            missing.append(path)
+            if check.outcome is tracked_restore.Outcome.FAILED:
+                failed.add(path)
     return MissingTrackedFiles(
         missing=ownership.MissingTracked(
             paths=missing, failed=frozenset(failed), checkout_attempted=True
@@ -4583,4 +4597,5 @@ def _planned_restores(
         restored=restored,
         linked=frozenset(linked),
         writable=foreseen.workspace.bits(),
+        removed=frozenset(plan.removed),
     )

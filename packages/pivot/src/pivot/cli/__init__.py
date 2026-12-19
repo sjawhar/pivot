@@ -621,8 +621,9 @@ class PivotGroup(click.Group):
         if not _freeze_after_command_import.get():
             return getattr(importlib.import_module(module_path), attr_name)
         _freeze_after_command_import.set(False)
-        # What the command's import makes lives until the console process exits, so the
+        # Most of what the command's import makes lives until the console process exits, so the
         # collector need not trace it while the import runs, nor in each later full collection.
+        # The import's own cyclic garbage is frozen with it and is not freed before exit.
         enabled = gc_mod.isenabled()
         gc_mod.disable()
         try:

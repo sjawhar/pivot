@@ -15,7 +15,7 @@ import lmdb
 import pytest
 
 from pivot import run_history
-from pivot.storage import cache, state
+from pivot.storage import cache, state, workspace
 from pivot.types import DeferredWrites, NoCommitRun
 from tests import recursion_gc_support
 
@@ -726,6 +726,81 @@ def test_open_readonly_treats_a_permission_error_before_the_mount_check(
 
     with state.open_readonly(tmp_path, create=False) as state_db:
         assert state_db is None
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes a file whatever its mode")
+@pytest.mark.parametrize(
+    ("read_only", "refusal", "message"),
+    [
+        pytest.param(
+            ("data.mdb",),
+            state.StateDBError,
+            "State database {lmdb} cannot be written by this user",
+            id="data-file",
+        ),
+        pytest.param(
+            ("data.mdb", "lock.mdb"),
+            PermissionError,
+            "[Errno 13] state database lock file is not writable: '{lmdb}/lock.mdb'",
+            id="data-and-lock-files",
+        ),
+        pytest.param(
+            ("lock.mdb",),
+            PermissionError,
+            "[Errno 13] state database lock file is not writable: '{lmdb}/lock.mdb'",
+            id="lock-file",
+        ),
+    ],
+)
+def test_a_write_open_and_its_prediction_refuse_a_database_with_one_error(
+    tmp_path: pathlib.Path,
+    read_only: tuple[str, ...],
+    refusal: type[Exception],
+    message: str,
+) -> None:
+    """The open to write of a database this user cannot write in full (``StateDB``), the run's,
+    and a prediction's check of that write reading the disk (``StateDB.write_problem``) refuse it
+    with one error: ``StateDBError`` where only the data file is not writable, as the
+    environment opens read-only, and the PermissionError naming LMDB's lock file where that file
+    is not writable, whatever the data file allows, as no open is made."""
+    with state.StateDB(tmp_path):
+        pass
+    lmdb_path = (tmp_path / "state.lmdb").resolve()
+    for name in read_only:
+        (lmdb_path / name).chmod(0o444)
+
+    predicted = state.StateDB.write_problem(tmp_path, workspace.DISK)
+    with pytest.raises(refusal) as opened:
+        state.StateDB(tmp_path)
+
+    expected = message.format(lmdb=lmdb_path)
+    assert (type(predicted), str(predicted)) == (refusal, expected)
+    assert str(opened.value) == expected
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes a file whatever its mode")
+def test_a_reader_reads_files_where_the_lock_file_is_not_writable(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A replica whose LMDB lock file this user cannot write, beside a data file it can: LMDB
+    opens it to read only with that file open to write, so a reader gets no database and reads
+    the files instead (``open_readonly``), refusing nothing, with the lock file named as why."""
+    with state.StateDB(tmp_path):
+        pass
+    lmdb_path = (tmp_path / "state.lmdb").resolve()
+    (lmdb_path / "lock.mdb").chmod(0o444)
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="pivot.storage.state"),
+        state.open_readonly(tmp_path, create=False) as state_db,
+    ):
+        served = state_db
+
+    assert served is None
+    assert [record.getMessage() for record in caplog.records] == [
+        f"Reading files without the state database in {tmp_path}: [Errno 13] state database "
+        + f"lock file is not writable: '{lmdb_path}/lock.mdb'"
+    ]
 
 
 def test_readonly_blocks_save(tmp_path: pathlib.Path) -> None:

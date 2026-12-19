@@ -24,7 +24,7 @@ from typing import (
 import yaml
 
 from pivot import config, exceptions, gc_guard, project, read_warnings, types
-from pivot.storage import cache, listing, mounts, regular_file
+from pivot.storage import cache, listing, mounts, regular_file, workspace
 
 logger = logging.getLogger(__name__)
 
@@ -470,11 +470,11 @@ def hash_tracked(
     if kind is None:
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
     if kind == "directory":
-        record = cache.hash_directory(path, state_db, cache_dir=cache_dir, pending=pending)[
-            "record"
-        ]
+        record = cache.hash_directory(
+            path, state_db, cache_dir=cache_dir, pending=pending, view=workspace.DISK
+        )["record"]
     else:
-        record = cache.hash_file_record(path, state_db, pending=pending)
+        record = cache.hash_file_record(path, state_db, pending=pending, view=workspace.DISK)
     return types.hash_and_bit(record)
 
 
@@ -1164,9 +1164,10 @@ def tracked_members(
 ) -> listing.DirListing:
     """A tracked directory's listing: for a .pvt an older pivot wrote, the listing it holds
     inline (a ``<path>.pvt.listing`` beside it is a stale one of this pivot's, and is named in
-    a warning, not read); else its committed ``<path>.pvt.listing``, or the cache's object at
-    its hash as the run's downloads leave it (``listing.read``, which ``on_stale`` and
-    ``published`` pass on). Raises ``CorruptListingError`` or ``ListingMissingError``."""
+    a warning, not read); else its committed ``<path>.pvt.listing``, read on the disk as the
+    ``.pvt`` is (``workspace.DISK``), or the cache's object at its hash as the run's downloads
+    leave it (``listing.read``, which ``on_stale`` and ``published`` pass on). Raises
+    ``CorruptListingError`` or ``ListingMissingError``."""
     from pivot.types import is_dir_hash
 
     record = pvt_to_hash_info(pvt_data)
@@ -1179,6 +1180,7 @@ def tracked_members(
         listing.tracked_listing_path(pvt_path),
         record,
         cache_dir,
+        view=workspace.DISK,
         on_stale=on_stale,
         published=published,
     )

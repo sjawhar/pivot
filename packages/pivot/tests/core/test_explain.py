@@ -32,6 +32,7 @@ from pivot.engine import start
 from pivot.executor import settle
 from pivot.storage import cache, listing, lock, stage_files, state, track
 from pivot.storage import store as store_mod
+from pivot.storage import workspace as workspace_mod
 from pivot.types import (
     ArtifactIdentity,
     ArtifactRef,
@@ -515,7 +516,9 @@ def _settled_with_outputs(
         path = store.resolve_display_path(ref)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("value: 1\n")
-        output_hashes[ref.identity] = stage_files.hash_output(path, published=_NO_DOWNLOADS)[0]
+        output_hashes[ref.identity] = stage_files.hash_output(
+            path, published=_NO_DOWNLOADS, view=workspace_mod.DISK
+        )[0]
     manifest = {"self:summarize": "abc123"}
     lock_data = LockData(
         code_manifest=manifest, params={}, dep_hashes={}, output_hashes=output_hashes
@@ -638,7 +641,7 @@ def test_a_lock_without_bits_whose_outputs_are_unavailable_gives_the_no_bits_rea
     helpers.register_test_stage(_helper_make, name="make")
     executor.run(pipeline=mock_discovery)
     stage_lock = lock.StageLock("test/make", lock.get_stages_dir(mock_discovery.root / ".pivot"))
-    locked = stage_lock.read()
+    locked = stage_lock.read(view=workspace_mod.DISK, foresee=None)
     assert locked is not None
     locked["output_hashes"] = {
         identity: FileHash(hash=record["hash"], isexec=None)
@@ -1359,6 +1362,7 @@ def test_workspace_observer_waits_for_a_producer_without_reading_its_missing_out
         known={dep.identity: FileHash(hash=_A_CSV_HASH, isexec=False)},
         lock_known={dep.identity: known},
         published=cache.Published(tmp_path / ".pivot" / "cache"),
+        view=workspace_mod.DISK,
     )
 
     decision = skip.decide(stage, None, observer, force=False, waits_on=["test/producer"])
@@ -1397,6 +1401,7 @@ def test_workspace_observer_still_refuses_a_missing_external_input_while_waiting
         project_root=tmp_path,
         lock_known={produced.identity: None},
         published=cache.Published(tmp_path / ".pivot" / "cache"),
+        view=workspace_mod.DISK,
     )
 
     decision = skip.decide(stage, None, observer, force=False, waits_on=["test/producer"])
@@ -1417,7 +1422,7 @@ def test_workspace_observer_local_row_keeps_the_restored_lock_and_file_hash_entr
     path = workspace.resolve_display_path(output)
     path.parent.mkdir(parents=True)
     path.write_text("value: 1\n")
-    record = stage_files.hash_output(path, published=_NO_DOWNLOADS)[0]
+    record = stage_files.hash_output(path, published=_NO_DOWNLOADS, view=workspace_mod.DISK)[0]
     stage = skip.DecisionStage(
         name="test/s",
         fingerprint={"self:s": "abc123"},
@@ -1455,6 +1460,7 @@ def test_workspace_observer_local_row_keeps_the_restored_lock_and_file_hash_entr
             project_root=tmp_path,
             file_hash_entries=entries,
             published=cache.Published(workspace.cache_dir),
+            view=workspace_mod.DISK,
         )
 
         decision = skip.decide(stage, None, observer, force=False)

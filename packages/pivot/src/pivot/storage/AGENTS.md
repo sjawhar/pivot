@@ -31,7 +31,9 @@ Test: `uv run pytest packages/pivot/tests/storage -n auto`.
 
 ## Locks, listings and `.pvt` files
 - `StageLock.write` is the one writer of lock, listing and restart-proof files. Pass the cache to
-  every `StageLock.read`: it stores an older lock's inline listings there.
+  every `StageLock.read`: the run's read stores an older lock's inline listings there. A
+  prediction's read passes `foresee` (`lock.ForeseenStores`): it writes nothing and keeps those
+  listings in its walk's model of the cache (`cache.Published`), where its later reads find them.
 - A new lock key that names cache objects joins `lock._LOCK_KEYS` and the roots of
   `lock.recorded_hashes` in the same change: gc refuses a record it cannot fully read.
 - Only `WorkspaceStore.hash_artifact` passes `ignored` to `cache.hash_directory`, for a

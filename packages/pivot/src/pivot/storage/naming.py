@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING, NamedTuple, TypedDict, cast, final
 
 from pivot import config, display, exceptions, gc_guard
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, workspace
+from pivot.storage import artifact_lock, cache, workspace
 from pivot.storage import mounts as mounts_mod
 
 if TYPE_CHECKING:
@@ -1246,7 +1246,7 @@ def naming_unit(
     publish into it, and a first commit into a fresh cache must hold the lock like any other
     (otherwise ``gc --grace-hours 0`` started mid-commit could collect its objects). It is
     created through ``config.make_dirs``, so a cache in the project gets its ignore file. Where
-    ``flock`` is refused (``cache.NO_FLOCK_ERRNO``), the unit runs unlocked, because
+    ``flock`` is refused (``artifact_lock.NO_FLOCK_ERRNO``), the unit runs unlocked, because
     ``pivot gc`` refuses to collect there. Where the lock files cannot be opened (they do not
     exist yet and this user cannot create them), the unit refuses: another user's collection
     could create them and delete while this writer named objects unlocked. The one exception
@@ -1501,7 +1501,7 @@ class _RegistrationWrites:
             cache.take_flock(nm_fd, fcntl.LOCK_SH, self._stop, "the cache's naming lock")
             fcntl.flock(ts_fd, fcntl.LOCK_UN)
         except OSError as e:
-            if e.errno not in cache.NO_FLOCK_ERRNO:
+            if e.errno not in artifact_lock.NO_FLOCK_ERRNO:
                 raise
             # gc refuses outright on a filesystem that refuses flock (collection_lock), so a
             # writer here is never racing a collector. This is a reasoned exemption, not a

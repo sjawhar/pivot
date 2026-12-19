@@ -48,7 +48,7 @@ import pytest
 from pivot import exceptions, loaders, stage_def, stage_io, types
 from pivot import project as pivot_project
 from pivot.executor import worker
-from pivot.storage import artifact_lock, cache, lock, naming, ownership, state, track
+from pivot.storage import artifact_lock, cache, lock, naming, ownership, state, track, workspace
 from pivot.storage import store as store_mod
 from pivot.types import (
     DeferredWrites,
@@ -503,7 +503,9 @@ def test_stage_sees_its_own_project_root_inside_another_project(
 
 def _evict_output(project: pathlib.Path, worker_env: pathlib.Path) -> None:
     """Delete the output from the workspace and from the cache."""
-    lock_data = lock.StageLock(helpers.WORKER_STAGE, lock.get_stages_dir(project / ".pivot")).read()
+    lock_data = lock.StageLock(helpers.WORKER_STAGE, lock.get_stages_dir(project / ".pivot")).read(
+        view=workspace.DISK, foresee=None
+    )
     assert lock_data is not None
     output_hash = lock_data["output_hashes"][
         types.ArtifactIdentity(producer=helpers.WORKER_STAGE, key=None)
@@ -758,7 +760,9 @@ def test_a_ran_result_names_the_hash_of_each_output_it_wrote(
     assert result["output_hashes"] == {
         helpers.WORKER_STAGE: FileHash(hash=cache.hash_file(output)[0], isexec=False)
     }
-    written = lock.StageLock(helpers.WORKER_STAGE, lock.get_stages_dir(info["state_dir"])).read()
+    written = lock.StageLock(helpers.WORKER_STAGE, lock.get_stages_dir(info["state_dir"])).read(
+        view=workspace.DISK, foresee=None
+    )
     assert (written is None) == no_commit
 
 
@@ -2798,6 +2802,7 @@ def test_pvt_files_inside_a_returned_directory_named_like_a_pvt_are_recorded(
             recorder=lambda m: recorded.append(dict(m)),
             cache_dir=None,
             published=cache.Published(None),
+            view=workspace.DISK,
         ),
     )
 
@@ -2842,6 +2847,7 @@ def test_output_write_records_a_pvt_member_before_the_file_exists(tmp_path: path
             recorder=record,
             cache_dir=None,
             published=cache.Published(None),
+            view=workspace.DISK,
         ),
     )
 
@@ -2892,6 +2898,7 @@ def test_output_write_stages_a_pvt_member_beside_the_output_never_in_it(
             recorder=record,
             cache_dir=None,
             published=cache.Published(None),
+            view=workspace.DISK,
         ),
     )
 
@@ -2951,6 +2958,7 @@ def test_output_write_that_cannot_record_a_pvt_member_leaves_no_member(
                 no_commit={},
                 cache_dir=None,
                 published=cache.Published(None),
+                view=workspace.DISK,
                 recorder=functools.partial(
                     ownership.record_members, tmp_path, tmp_path / ".pivot", helpers.WORKER_STAGE
                 ),
@@ -2987,6 +2995,7 @@ def test_member_record_failure_on_a_later_output_leaves_an_earlier_one(
                 no_commit={},
                 cache_dir=None,
                 published=cache.Published(None),
+                view=workspace.DISK,
                 recorder=functools.partial(
                     ownership.record_members, tmp_path, tmp_path / ".pivot", helpers.WORKER_STAGE
                 ),

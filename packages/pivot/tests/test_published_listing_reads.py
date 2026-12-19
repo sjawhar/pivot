@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from pivot import exceptions, explain, loaders, types
-from pivot.storage import cache, listing, lock, stage_files
+from pivot.storage import cache, listing, lock, stage_files, workspace
 from tests import helpers
 from tests import test_status_run_cache_walk as walk
 from tests.cli import test_shared_run_cache as shared
@@ -100,7 +100,9 @@ def test_a_read_past_a_refused_committed_listing_takes_a_downloaded_one_as_the_r
     published.add_row(set[str](), {record["hash"]: _MEMBERS})
 
     with caplog.at_level(logging.WARNING, logger="pivot.storage.listing"):
-        ran = listing.read(run_root / "p=out.listing", record, run_root / "files")
+        ran = listing.read(
+            run_root / "p=out.listing", record, run_root / "files", view=workspace.DISK
+        )
         run_warnings = [r.getMessage().replace(str(run_root), "<root>") for r in caplog.records]
         caplog.clear()
         predicted = [
@@ -108,6 +110,7 @@ def test_a_read_past_a_refused_committed_listing_takes_a_downloaded_one_as_the_r
                 predicted_root / "p=out.listing",
                 record,
                 predicted_root / "files",
+                view=workspace.DISK,
                 published=published,
             )
             for _ in range(2)
@@ -137,7 +140,11 @@ def test_a_read_with_no_committed_listing_takes_a_downloaded_one_without_a_word(
 
     with caplog.at_level(logging.WARNING, logger="pivot.storage.listing"):
         found = listing.read(
-            tmp_path / "p=out.listing", record, tmp_path / "files", published=published
+            tmp_path / "p=out.listing",
+            record,
+            tmp_path / "files",
+            view=workspace.DISK,
+            published=published,
         )
 
     assert found == _MEMBERS
@@ -158,7 +165,9 @@ def test_a_read_past_a_refused_committed_listing_takes_no_listing_downloaded_at_
     published.add_row(set[str](), {other["hash"]: _OTHER_MEMBERS})
 
     with pytest.raises(exceptions.ListingUnavailableError, match=r"p=out\.listing"):
-        listing.read(committed, record, tmp_path / "files", published=published)
+        listing.read(
+            committed, record, tmp_path / "files", view=workspace.DISK, published=published
+        )
 
 
 _RECORD = listing.record_of(_MEMBERS, listing.encode(_MEMBERS))
@@ -201,7 +210,13 @@ def test_a_downloaded_listing_that_does_not_fit_its_record_is_refused_in_the_run
     held.parent.mkdir(parents=True)
     held.write_bytes(listing.encode(downloaded))
     with pytest.raises(exceptions.CorruptListingError) as ran:
-        listing.read(None, record, run_files, recorded_by=listing.RUN_CACHE_ROW_RECORDS)
+        listing.read(
+            None,
+            record,
+            run_files,
+            view=workspace.DISK,
+            recorded_by=listing.RUN_CACHE_ROW_RECORDS,
+        )
     root = tmp_path / "predicted"
     files = root / ".pivot" / "cache" / "files"
     files.mkdir(parents=True)
@@ -228,6 +243,7 @@ def test_a_downloaded_listing_that_does_not_fit_its_record_is_refused_in_the_run
         unreadable,
         resolved=lambda _directory, _hash: explain.WalkListing(downloaded),
         published=cache.Published(files),
+        view=workspace.DISK,
     )
     with caplog.at_level(logging.WARNING, logger="pivot.storage.stage_files"):
         checked = stage_files.restore_outputs_to_hashes(
@@ -239,6 +255,7 @@ def test_a_downloaded_listing_that_does_not_fit_its_record_is_refused_in_the_run
             report_changes=True,
             recorded_by=listing.RUN_CACHE_ROW_RECORDS,
             published=published,
+            view=workspace.DISK,
         )
 
     place = named.format(path=cache.get_cache_path(files, record["hash"]), hash=record["hash"])
@@ -281,10 +298,17 @@ def test_an_empty_file_object_downloaded_at_an_empty_listings_hash_reads_as_no_f
     published = _helper_downloaded_object(files, b"")
 
     foreseen = listing.read(
-        None, record, files, recorded_by=listing.RUN_CACHE_ROW_RECORDS, published=published
+        None,
+        record,
+        files,
+        view=workspace.DISK,
+        recorded_by=listing.RUN_CACHE_ROW_RECORDS,
+        published=published,
     )
     _helper_publish(files, b"")
-    ran = listing.read(None, record, files, recorded_by=listing.RUN_CACHE_ROW_RECORDS)
+    ran = listing.read(
+        None, record, files, view=workspace.DISK, recorded_by=listing.RUN_CACHE_ROW_RECORDS
+    )
 
     assert foreseen == ran == empty
 
@@ -302,11 +326,18 @@ def test_an_undecodable_object_downloaded_at_a_listings_hash_is_refused_in_the_r
 
     with pytest.raises(exceptions.ListingRecordMismatchError) as foreseen:
         listing.read(
-            None, record, files, recorded_by=listing.RUN_CACHE_ROW_RECORDS, published=published
+            None,
+            record,
+            files,
+            view=workspace.DISK,
+            recorded_by=listing.RUN_CACHE_ROW_RECORDS,
+            published=published,
         )
     _helper_publish(files, data)
     with pytest.raises(exceptions.ListingRecordMismatchError) as ran:
-        listing.read(None, record, files, recorded_by=listing.RUN_CACHE_ROW_RECORDS)
+        listing.read(
+            None, record, files, view=workspace.DISK, recorded_by=listing.RUN_CACHE_ROW_RECORDS
+        )
 
     assert str(foreseen.value) == str(ran.value)
     assert str(ran.value).startswith(f"cache object {record['hash']}: "), ran.value

@@ -111,28 +111,33 @@ def stages_rel_path(state_dir: pathlib.Path, root: pathlib.Path) -> str:
     return (state_dir / "stages").resolve().relative_to(root.resolve()).as_posix()
 
 
-def resolve_stage_lock_path(stages_dir: pathlib.Path, stage_name: str) -> pathlib.Path:
-    """Return the stage's current lock in either of the project's state directories.
+def resolve_stage_lock_path(
+    stages_dir: pathlib.Path, stage_name: str, view: state_dir_mod.View
+) -> pathlib.Path:
+    """Return the stage's current lock in either of the project's state directories, each lock
+    read through ``view`` (``_choose_stage_lock``).
 
     A lock in only one directory is current. When both exist, a lock the run under way wrote
     for the stage is current (``record_lock_written``); otherwise run records decide which was
     written last: a fallback run in legacy ``.pivot`` must not be hidden by an older configured
     lock when the configured directory becomes writable again.
     """
-    return _resolve_stage_lock(stages_dir, stage_name)[0]
+    return _resolve_stage_lock(stages_dir, stage_name, view)[0]
 
 
-def current_stages_dir(stages_dir: pathlib.Path, stage_name: str) -> pathlib.Path:
+def current_stages_dir(
+    stages_dir: pathlib.Path, stage_name: str, view: state_dir_mod.View
+) -> pathlib.Path:
     """Return the stages directory that holds the stage's current lock: ``stages_dir`` or the
-    project's other one, the choice ``resolve_stage_lock_path`` makes, saying nothing (the read
-    that took the lock gave the notices).
+    project's other one, the choice ``resolve_stage_lock_path`` makes through ``view``, saying
+    nothing (the read that took the lock gave the notices).
 
     The lock's directory outputs' committed listings and its restart proof are beside it, so a
     reader that holds a lock's data takes their paths from here, not from the stage's configured
     stages directory.
     """
     return _choose_stage_lock(
-        stages_dir, stage_name, state_dir_mod.other_stages_dir_for(stages_dir)
+        stages_dir, stage_name, state_dir_mod.other_stages_dir_for(stages_dir), view
     ).stages_dir
 
 
@@ -154,12 +159,12 @@ def clear_locks_written() -> None:
 
 
 def _resolve_stage_lock(
-    stages_dir: pathlib.Path, stage_name: str
+    stages_dir: pathlib.Path, stage_name: str, view: state_dir_mod.View
 ) -> tuple[pathlib.Path, pathlib.Path, object | None]:
     """Return the current lock path, its directory, and parsed YAML when ordering read it, with
-    the notices that choice calls for (``_choose_stage_lock``)."""
+    the notices that choice calls for (``_choose_stage_lock``, through ``view``)."""
     choice = _choose_stage_lock(
-        stages_dir, stage_name, state_dir_mod.other_stages_dir_for(stages_dir)
+        stages_dir, stage_name, state_dir_mod.other_stages_dir_for(stages_dir), view
     )
     if choice.stale:
         ordering = state_dir_mod.lock_ordering()
@@ -186,18 +191,23 @@ class _LockChoice(NamedTuple):
 
 
 def _choose_stage_lock(
-    stages_dir: pathlib.Path, stage_name: str, other_stages_dir: pathlib.Path | None
+    stages_dir: pathlib.Path,
+    stage_name: str,
+    other_stages_dir: pathlib.Path | None,
+    view: state_dir_mod.View,
 ) -> _LockChoice:
     """Which of a stage's locks is current, in ``stages_dir`` or ``other_stages_dir`` (the
-    project's other stages directory, ``state_dir.other_stages_dir_for``), saying nothing."""
+    project's other stages directory, ``state_dir.other_stages_dir_for``), saying nothing. Each
+    lock is read through ``view`` (``_lock_identity``): one the run's writes before the read
+    leave dangling is none."""
     primary_path = stages_dir / f"{stage_name}{_LOCK_SUFFIX}"
     if other_stages_dir is None:
         return _LockChoice(primary_path, stages_dir, None, legacy=False, stale=False)
     other_path = other_stages_dir / f"{stage_name}{_LOCK_SUFFIX}"
-    other_identity = _lock_identity(other_path)
+    other_identity = _lock_identity(other_path, view)
     if other_identity is None:
         return _LockChoice(primary_path, stages_dir, None, legacy=False, stale=False)
-    primary_identity = _lock_identity(primary_path)
+    primary_identity = _lock_identity(primary_path, view)
     if primary_identity is None:
         return _LockChoice(other_path, other_stages_dir, None, legacy=True, stale=False)
     primary = _LockFile(primary_path, primary_identity)
@@ -213,10 +223,11 @@ def _choose_stage_lock(
 type _LockIdentity = tuple[int, int, int, int]
 
 
-def _lock_identity(path: pathlib.Path) -> _LockIdentity | None:
-    """Return a regular lock's identity, or None when the path is not a regular file."""
+def _lock_identity(path: pathlib.Path, view: state_dir_mod.View) -> _LockIdentity | None:
+    """Return a regular lock's identity, or None when the path, read through ``view``, is not a
+    regular file."""
     try:
-        info = os.stat(path)
+        info = view.stat(path)
     except OSError:
         return None
     if not stat.S_ISREG(info.st_mode):
@@ -582,8 +593,8 @@ def _find_stale_locks(
                     continue
                 primary_path = stages_dir / f"{stage_name}{_LOCK_SUFFIX}"
                 other_path = other_stages_dir / f"{stage_name}{_LOCK_SUFFIX}"
-                primary_identity = _lock_identity(primary_path)
-                other_identity = _lock_identity(other_path)
+                primary_identity = _lock_identity(primary_path, workspace.DISK)
+                other_identity = _lock_identity(other_path, workspace.DISK)
                 if primary_identity is None or other_identity is None:
                     continue
                 primary = _LockFile(primary_path, primary_identity)
@@ -1258,13 +1269,19 @@ def _hashed_directory(
         hashed = hashed_dirs[record["hash"]]
         return hashed["data"], hashed["listing"]
     for path in (source, target) if source != target else (target,):
-        data = listing.read_bytes_if_matching(path, record, cache_dir, recorded_by=recorded_by)
+        data = listing.read_bytes_if_matching(
+            path, record, cache_dir, view=workspace.DISK, recorded_by=recorded_by
+        )
         if data is not None:
             return data, listing.parse(data, record, path, recorded_by=recorded_by)
     try:
-        data = listing.read_bytes(None, record, cache_dir, recorded_by=recorded_by)
+        data = listing.read_bytes(
+            None, record, cache_dir, view=workspace.DISK, recorded_by=recorded_by
+        )
     except exceptions.ListingMissingError:
-        data = listing.read_bytes(target, record, cache_dir, recorded_by=recorded_by)
+        data = listing.read_bytes(
+            target, record, cache_dir, view=workspace.DISK, recorded_by=recorded_by
+        )
     return data, listing.parse(data, record, target, recorded_by=recorded_by)
 
 
@@ -1298,6 +1315,50 @@ class _ListingWrite(NamedTuple):
     dependency: str | None  # the directory dependency's name, for messages
 
 
+class ForeseenStores(NamedTuple):
+    """What a prediction's read of a lock an older pivot wrote keeps in place of the stores the
+    run's read of it makes in the cache (``StageLock.read``), writing nothing."""
+
+    published: cache.Published
+    """The walk's model of the cache, which each listing the run's read stores joins
+    (``cache.Published.add_row``), so every later listing read of the walk finds it there as the
+    run's finds the stored object."""
+    view: workspace.Foreseen
+    """The walk's view, through which the store's staging is read, and which each entry its sweep
+    removes and each write bit it sets join (``cache.staging_problem``), as the run keeps them."""
+
+    @classmethod
+    def apart(cls, cache_dir: pathlib.Path | None) -> ForeseenStores:
+        """For a prediction's read of locks outside its walk (the start's checks and orphan
+        scans, ``pivot status``'s report of orphans): a model of the cache at ``cache_dir`` and a
+        view of its own, as before the run writes anything. The walk reads each such lock again
+        before any read of those listings it foresees (``decision_inputs.Step.read_lock``,
+        ``orphans.orphan_removal``), and keeps them in its own model."""
+        return cls(cache.Published(cache_dir), workspace.Foreseen.empty())
+
+
+def _foresee_store(
+    cache_dir: pathlib.Path,
+    directory_hash: str,
+    data: bytes,
+    members: listing.DirListing,
+    foresee: ForeseenStores,
+) -> None:
+    """What ``listing.store_object`` of ``data``, the bytes of ``members``, at ``directory_hash``
+    leaves, as reads tell, writing nothing: its checks of the objects the cache already holds
+    there (``listing.held_object``), which raise what they raise, and where the configured cache
+    lacks those bytes, the staging of the object (``cache.staging_problem``), whose error is
+    raised, and the published object, which joins ``foresee.published``. What only the write
+    tells (a full disk, an I/O error, an object another process publishes meanwhile) is the
+    run's alone."""
+    if listing.held_object(cache_dir, directory_hash, data):
+        return
+    problem = cache.staging_problem(cache.get_cache_path(cache_dir, directory_hash), foresee.view)
+    if problem is not None:
+        raise problem
+    foresee.published.add_row((), {directory_hash: members})
+
+
 class StageLock:
     """Manages lock file for a single pipeline stage."""
 
@@ -1324,17 +1385,20 @@ class StageLock:
         self._read_path = self.path
         self._source_known = False
 
-    def _load(self, *, warn: bool) -> object | None:
-        """The current lock's parsed YAML, or None when it is absent or unparseable (named with
-        ``warn``)."""
+    def _load(self, *, warn: bool, view: state_dir_mod.View) -> object | None:
+        """The current lock's parsed YAML, read through ``view``, or None when it is absent (or
+        what its path reaches is one the run's writes before the read remove, such as a link
+        into a removed tree) or unparseable (named with ``warn``)."""
         read_path, self._read_stages_dir, ordered = _resolve_stage_lock(
-            self.stages_dir, self.stage_name
+            self.stages_dir, self.stage_name, view
         )
         self._read_path = read_path
         self._source_known = True
         if ordered is not None:
             return ordered
         try:
+            if view.removed(read_path):
+                raise state_dir_mod.os_error(errno.ENOENT, read_path)
             with open(read_path) as f, gc_guard.pause_gc():
                 return yaml.load(f, Loader=yaml_config.Loader)
         except FileNotFoundError:
@@ -1354,7 +1418,9 @@ class StageLock:
     def read(
         self,
         *,
+        view: state_dir_mod.View,
         cache_dir: pathlib.Path | None = None,
+        foresee: ForeseenStores | None,
         warn: bool = True,
         warn_old_format: bool = True,
         warn_newer_format: bool = True,
@@ -1364,18 +1430,23 @@ class StageLock:
         A lock an older pivot wrote is read as it is (``_convert_old``): each directory it
         lists inline becomes the record of its listing, and that listing is put in the cache
         at ``cache_dir`` (``listing.store_object``), where every listing read finds it, since no
-        listing file is committed beside such a lock. Nothing reruns or restores differently
-        because of the format alone; the stage's next lock write writes this format. A lock a
-        newer pivot wrote is read as missing. A read names each lock that does not parse, is
-        nested too deep or names an unsafe path, and, with ``warn_old_format`` and
-        ``warn_newer_format``, one in another pivot's format, once per process while the file
-        is unchanged on disk (``_warn``). Without ``warn`` it names none: a worker reads so,
-        since its coordinator's settle read the lock first and named each. A membership read
-        and ``pivot.output_hash`` read without either format warning, and an untargeted pull's
-        walk over every lock file (``remote.sync._pull_hashes``) without the older one, which
-        names a lock write that walk never makes.
+        listing file is committed beside such a lock. A prediction's read (``foresee``) writes
+        nothing: it foresees that store (``_foresee_store``), and the listing joins the walk's
+        model of the cache (``ForeseenStores.published``), where every later listing read of the
+        walk finds it; the run's read and that of a command that decides no stage pass None and
+        store it. Nothing reruns or restores differently because of the format alone; the stage's
+        next lock write writes this format. A lock a newer pivot wrote is read as missing. A read
+        names each lock that does not parse, is nested too deep or names an unsafe path, and, with
+        ``warn_old_format`` and ``warn_newer_format``, one in another pivot's format, once per
+        process while the file is unchanged on disk (``_warn``). Without ``warn`` it names none: a
+        worker reads so, since its coordinator's settle read the lock first and named each. A
+        membership read and ``pivot.output_hash`` read without either format warning, and an
+        untargeted pull's walk over every lock file (``remote.sync._pull_hashes``) without the
+        older one, which names a lock write that walk never makes. The lock is read through ``view``
+        (the run's, ``workspace.DISK``, or a prediction's walk's): one the run's writes before the
+        read leave dangling, or remove, is missing.
         """
-        data = self._load(warn=warn)
+        data = self._load(warn=warn, view=view)
         if data is None:
             return None
         checked = _check_lock(data)
@@ -1415,7 +1486,16 @@ class StageLock:
             if cache_dir is not None:
                 for directory_hash, listing_data in converted.listing_bytes.items():
                     try:
-                        listing.store_object(cache_dir, directory_hash, listing_data)
+                        if foresee is None:
+                            listing.store_object(cache_dir, directory_hash, listing_data)
+                        else:
+                            _foresee_store(
+                                cache_dir,
+                                directory_hash,
+                                listing_data,
+                                converted.inline[directory_hash],
+                                foresee,
+                            )
                     except OSError as e:
                         logger.debug("Could not cache a listing %s holds: %s", self.path, e)
         result = _convert_from_storage_format(
@@ -1551,7 +1631,7 @@ class StageLock:
             record["hash"] not in hashed_dirs
             for record in (*output_dirs.values(), *input_dirs.values())
         ):
-            source_dir = current_stages_dir(self.stages_dir, self.stage_name)
+            source_dir = current_stages_dir(self.stages_dir, self.stage_name, workspace.DISK)
         to_write = list[_ListingWrite]()
         for identity, hash_info in output_dirs.items():
             target = listing.output_listing_path(self.stages_dir, identity)
@@ -1706,7 +1786,7 @@ class StageLock:
         if other is None:
             return
         path = other / f"{self.stage_name}{_LOCK_SUFFIX}"
-        identity = _lock_identity(path)
+        identity = _lock_identity(path, workspace.DISK)
         if identity is None:
             return
         committed = _LockFile(path, identity).committed()
@@ -1759,9 +1839,10 @@ def _write_serialized(path: pathlib.Path, serialized: str) -> None:
 def committed_listing(lock_data: LockData, path: pathlib.Path) -> pathlib.Path | None:
     """``path``, the committed listing file of a directory ``lock_data`` records, for a reader
     to pass to ``listing.read``; None for a lock an older pivot wrote (``older_format``). Such a
-    lock listed each directory inline, and ``StageLock.read`` put that listing in the cache; a
-    listing file beside it is another lock's (a newer pivot's, before an older one reran the
-    stage), and would be refused or warned about though nothing is wrong."""
+    lock listed each directory inline, and ``StageLock.read`` put that listing in the cache (a
+    prediction's read, in the walk's model of it); a listing file beside it is another lock's (a
+    newer pivot's, before an older one reran the stage), and would be refused or warned about
+    though nothing is wrong."""
     return None if "older_format" in lock_data else path
 
 
@@ -1779,8 +1860,33 @@ def may_hold_restart_proofs(lock_data: LockData | None, outs: Iterable[ArtifactR
     return lock_data is not None and "older_format" in lock_data and keeps_incremental_output(outs)
 
 
+def _is_file(view: state_dir_mod.View, path: pathlib.Path) -> bool:
+    """``Path.is_file`` of ``path`` read through ``view``: a regular file, or a symlink that
+    resolves to one, where nothing the run's writes before the read remove is on the way."""
+    try:
+        return stat.S_ISREG(view.stat(path).st_mode)
+    except (OSError, ValueError):
+        return False
+
+
+def _listed_file(view: state_dir_mod.View, entry: os.DirEntry[str]) -> bool:
+    """``_is_file`` of ``entry``, an entry of a directory listing (``os.scandir``): its type
+    comes from the listing, so only a symlink costs a ``stat``. An entry whose type cannot be
+    read is none."""
+    path = pathlib.Path(entry.path)
+    try:
+        if entry.is_symlink():
+            return _is_file(view, path)
+        return entry.is_file(follow_symlinks=False) and not view.removed(path)
+    except OSError:
+        return False
+
+
 def restart_proofs(
-    stage_lock: StageLock, lock_data: LockData | None, outs: Iterable[ArtifactRef]
+    stage_lock: StageLock,
+    lock_data: LockData | None,
+    outs: Iterable[ArtifactRef],
+    view: state_dir_mod.View,
 ) -> list[pathlib.Path]:
     """The files this pivot wrote that still stand beside ``lock_data``, a lock an older pivot
     rewrote (``older_format``), for a stage with an incremental output; empty for any other
@@ -1791,14 +1897,15 @@ def restart_proofs(
     output, which an older pivot writes for none. A released pivot stops at the stage instead
     of restarting its incremental output from this pivot's lock (``_RECORDS_KEY``), so it
     rewrites that lock only after a person removed it, which starts the output from empty: the
-    lock it leaves is not to be taken as the stage's history (``restarted_reason``).
+    lock it leaves is not to be taken as the stage's history (``restarted_reason``). Each file
+    is read through ``view``.
     """
     refs = list(outs)
     if not may_hold_restart_proofs(lock_data, refs):
         return []
     candidates = [stage_lock.restart_proof_path]
     candidates.extend(stage_lock.output_listing_path(ref.identity) for ref in refs)
-    return [path for path in candidates if path.is_file()]
+    return [path for path in candidates if _is_file(view, path)]
 
 
 def restarted_reason(stage_lock: StageLock, proofs: list[pathlib.Path]) -> str:
@@ -1821,51 +1928,61 @@ def restarted_reason(stage_lock: StageLock, proofs: list[pathlib.Path]) -> str:
 
 
 def current_lock_restart_reason(
-    stages_dir: pathlib.Path, stage_name: str, outs: Iterable[ArtifactRef], lock_data: LockData
+    stages_dir: pathlib.Path,
+    stage_name: str,
+    outs: Iterable[ArtifactRef],
+    lock_data: LockData,
+    view: state_dir_mod.View,
 ) -> str | None:
     """``restarted_reason`` for the restart proofs that stand beside the stage's current lock,
     ``lock_data``, which ``stages_dir`` or the project's other stages directory holds
-    (``current_stages_dir``); None when none does (``restart_proofs``)."""
+    (``current_stages_dir``); None when none does (``restart_proofs``). Both read through
+    ``view``."""
     refs = list(outs)
     if not may_hold_restart_proofs(lock_data, refs):
         return None
-    stage_lock = StageLock(stage_name, current_stages_dir(stages_dir, stage_name))
-    proofs = restart_proofs(stage_lock, lock_data, refs)
+    stage_lock = StageLock(stage_name, current_stages_dir(stages_dir, stage_name, view))
+    proofs = restart_proofs(stage_lock, lock_data, refs, view)
     return restarted_reason(stage_lock, proofs) if proofs else None
 
 
-def stage_lock_files(stages_dir: pathlib.Path) -> dict[str, pathlib.Path]:
+def stage_lock_files(stages_dir: pathlib.Path, view: state_dir_mod.View) -> dict[str, pathlib.Path]:
     """Each lock file under ``stages_dir`` (``<stage name>.lock`, a regular file or a symlink
-    to one) whose name can name a stage, by its stage name; none in a directory that cannot be
-    listed (absent, unreadable, or a configured path no directory can have). Symlinked
-    directories are not entered, and an entry whose type cannot be read (a symlink that loops
-    or dangles into a directory it cannot search) or whose name is invalid is no lock, as
-    ``Path.is_file`` and the stage-name rule read it. Each entry's type comes from the directory
-    listing (``os.scandir``), so only a symlink costs a ``stat``.
+    to one, as ``view`` reads it) whose name can name a stage, by its stage name; none in a
+    directory that cannot be listed (absent, unreadable, a configured path no directory can
+    have, or one the run's writes before the read remove). Symlinked directories are not
+    entered, and an entry whose type cannot be read (a symlink that loops or dangles, also into
+    an entry the run's writes before the read remove, or into a directory it cannot search) or
+    whose name is invalid is no lock, as ``Path.is_file`` and the stage-name rule read it. Each
+    entry's type comes from the directory listing (``_listed_file``), so only a symlink costs a
+    ``stat``.
     """
     found = dict[str, pathlib.Path]()
-    pending = [(os.fspath(stages_dir), "")]
+    pending = [(stages_dir, "")]
     while pending:
         directory, prefix = pending.pop()
+        if not state_dir_mod.is_dir(view, directory):
+            continue
         try:
             entries = list(os.scandir(directory))
         except (OSError, ValueError):  # ValueError: a path holding a NUL byte
             continue
         for entry in entries:
             try:
-                if entry.is_dir(follow_symlinks=False):
-                    pending.append((entry.path, f"{prefix}{entry.name}/"))
-                elif entry.name.endswith(_LOCK_SUFFIX) and entry.is_file():
-                    name = f"{prefix}{entry.name[: -len(_LOCK_SUFFIX)]}"
-                    if stage_name_error(name) is None:
-                        found[name] = pathlib.Path(entry.path)
+                is_dir = entry.is_dir(follow_symlinks=False)
             except OSError:
                 continue
+            if is_dir:
+                pending.append((pathlib.Path(entry.path), f"{prefix}{entry.name}/"))
+            elif entry.name.endswith(_LOCK_SUFFIX) and _listed_file(view, entry):
+                name = f"{prefix}{entry.name[: -len(_LOCK_SUFFIX)]}"
+                if stage_name_error(name) is None:
+                    found[name] = pathlib.Path(entry.path)
     return found
 
 
 def instance_files(
-    stages_dirs: Iterable[pathlib.Path], stages: AbstractSet[str]
+    stages_dirs: Iterable[pathlib.Path], stages: AbstractSet[str], view: state_dir_mod.View
 ) -> dict[str, list[pathlib.Path]]:
     """Each instance of a stage of ``stages`` (a mapped stage, ``Pipeline.map``, or one that was)
     that keeps a file in one of ``stages_dirs``, by instance name: its locks, the listing of each
@@ -1875,8 +1992,10 @@ def instance_files(
     written under any other), so a key holds no ``@`` and names its stage alone, and every such
     file is in the directory of that stage's own lock; an instance of a mapped variant
     (``<stage>@<variant>@<key>``) is that variant's, not ``<stage>``'s. A file that is not a
-    regular one (a symlink counts as its target) is none, and so is every file of a directory
-    that cannot be listed. Each directory is listed once, whatever the number of stages in it."""
+    regular one as ``view`` reads it (a symlink counts as its target, and one the run's writes
+    before the read leave dangling is none, ``_listed_file``) is none, and so is every file of a
+    directory that cannot be listed or that those writes remove. Each directory is listed once,
+    whatever the number of stages in it."""
     bases = dict[str, set[str]]()
     for stage in stages:
         parent, _, base = stage.rpartition("/")
@@ -1884,8 +2003,11 @@ def instance_files(
     found = dict[str, list[pathlib.Path]]()
     for stages_dir in stages_dirs:
         for parent, names in bases.items():
+            directory = stages_dir / parent if parent else stages_dir
+            if not state_dir_mod.is_dir(view, directory):
+                continue
             try:
-                entries = list(os.scandir(stages_dir / parent if parent else stages_dir))
+                entries = list(os.scandir(directory))
             except (OSError, ValueError):  # ValueError: a path holding a NUL byte
                 continue
             for entry in entries:
@@ -1900,14 +2022,11 @@ def instance_files(
                 if not at or base not in names:
                     continue
                 instance = f"{parent}/{stem}" if parent else stem
-                try:
-                    if (
-                        variant_name_error(key) is not None
-                        or stage_name_error(instance) is not None
-                        or not entry.is_file()
-                    ):
-                        continue
-                except OSError:
+                if (
+                    variant_name_error(key) is not None
+                    or stage_name_error(instance) is not None
+                    or not _listed_file(view, entry)
+                ):
                     continue
                 found.setdefault(instance, []).append(pathlib.Path(entry.path))
     for files in found.values():
@@ -1953,14 +2072,15 @@ class RecordedDirectory(NamedTuple):
 
     def read_listing(self, cache_dir: pathlib.Path | None) -> listing.DirListing:
         """The directory's listing: the older lock's inline one, else the one committed beside
-        the lock or the cache's copy, read without a word (``listing.OnStale.QUIET``): the stage
-        is not the command's."""
+        the lock, read on the disk as ``recorded_directories`` reads the lock, or the cache's
+        copy, read without a word (``listing.OnStale.QUIET``): the stage is not the command's."""
         if self.record.inline is not None:
             return self.record.inline
         return listing.read(
             listing.output_listing_path(self.stages_dir, self.record.identity),
             self.record.output_hash,
             cache_dir,
+            view=workspace.DISK,
             on_stale=listing.OnStale.QUIET,
         )
 
@@ -1974,21 +2094,28 @@ def recorded_directories(
 
     This reads what runs left behind, for stages the command does not run, so it says nothing
     and never fails: the stage's current lock is chosen as ``StageLock`` chooses it, without its
-    notices (``_choose_stage_lock``), and decoded as ``parse_committed`` decodes a lock, writing
-    nothing; a lock that cannot be read or decoded (unreadable, damaged, a newer pivot's, a
-    scalar the safe loader cannot build) records nothing here. Within one state-directory record
-    (``state_dir.recorded_locks``) a lock file is decoded again only when it changed, so a
-    ``--watch`` run sees every lock written since the last.
+    notices (``_choose_stage_lock``), reading the disk (``workspace.DISK``), since a run reads
+    this at its start, before it writes anything, and decoded as ``parse_committed`` decodes a
+    lock, writing nothing; a lock that cannot be read or decoded (unreadable, damaged, a newer
+    pivot's, a scalar the safe loader cannot build) records nothing here. Within one
+    state-directory record (``state_dir.recorded_locks``) a lock file is decoded again only when
+    it changed, so a ``--watch`` run sees every lock written since the last.
+
+    Where the locks of several stages record one path, the record of the stage whose name sorts
+    last is the one given, in every process whatever its string hashing, so the run and each
+    prediction decide that directory's ``*.pvt`` members (``member_skip``) by the same lock. The
+    order is the names': such a stage can be one no pipeline declares any more, which the
+    registry cannot place.
     """
     other_dir = state_dir_mod.other_stages_dir_for(stages_dir)
-    listed = [stage_lock_files(stages_dir)]
+    listed = [stage_lock_files(stages_dir, workspace.DISK)]
     if other_dir is not None:
-        listed.append(stage_lock_files(other_dir))
+        listed.append(stage_lock_files(other_dir, workspace.DISK))
     kept = state_dir_mod.recorded_locks()
     found = dict[str, RecordedDirectory]()
-    for stage_name in {name for files in listed for name in files} - set(exclude):
+    for stage_name in sorted({name for files in listed for name in files} - set(exclude)):
         try:
-            choice = _choose_stage_lock(stages_dir, stage_name, other_dir)
+            choice = _choose_stage_lock(stages_dir, stage_name, other_dir, workspace.DISK)
             lock_files = tuple(files[stage_name] for files in listed if stage_name in files)
             records = _directory_records(stage_name, choice, kept)
         except (OSError, UnicodeError, ValueError, exceptions.PivotError):
@@ -2008,7 +2135,9 @@ def _directory_records(
     """The directory outputs the chosen lock file records at a path; decoded again only when
     the file's identity changed since ``kept`` recorded it."""
     lock_file = choice.ordered
-    identity = _lock_identity(choice.path) if lock_file is None else lock_file.identity
+    identity = (
+        _lock_identity(choice.path, workspace.DISK) if lock_file is None else lock_file.identity
+    )
     if identity is None:
         return ()
     key = os.fspath(choice.path)
@@ -2052,8 +2181,10 @@ def find_orphaned_locks(
     registered_listings: Iterable[pathlib.Path] = (),
 ) -> list[str]:
     """Find lock, listing and restart-proof files in stages_dir that belong to no registered
-    stage or input, each as ``view`` reads it (a prediction's: none the run's writes before the
-    report delete, such as a removal's unlinks before one that failed; the run's is the disk).
+    stage or input, each a regular file as ``view`` reads it (a prediction's: none the run's
+    writes before the report delete, such as a removal's unlinks before one that failed, and
+    none whose resolution meets an entry they delete, such as a link into an output a removal
+    deletes; the run's is the disk).
 
     When a pipeline is restructured (stages renamed/removed), old lock files
     persist and old output files remain on disk. Detecting orphaned locks helps
@@ -2066,27 +2197,23 @@ def find_orphaned_locks(
         Sorted list of the stage names that have lock files but aren't registered, and of the
         paths, relative to stages_dir, of the orphaned listing and restart-proof files.
     """
-    if not stages_dir.is_dir():
+    if not state_dir_mod.is_dir(view, stages_dir):
         return []
 
     orphaned = [
-        name
-        for name, path in stage_lock_files(stages_dir).items()
-        if name not in registered_stages and view.lexists(path)
+        name for name in stage_lock_files(stages_dir, view) if name not in registered_stages
     ]
 
     for proof_file in stages_dir.rglob(f"*{_RESTART_PROOF_SUFFIX}"):
         rel = str(proof_file.relative_to(stages_dir))
-        if (
-            proof_file.is_file()
-            and rel[: -len(_RESTART_PROOF_SUFFIX)] not in registered_stages
-            and view.lexists(proof_file)
+        if rel[: -len(_RESTART_PROOF_SUFFIX)] not in registered_stages and _is_file(
+            view, proof_file
         ):
             orphaned.append(rel)
 
     known = set(registered_listings)
     for listing_file in stages_dir.rglob(f"*{listing.SUFFIX}"):
-        if listing_file.is_file() and listing_file not in known and view.lexists(listing_file):
+        if listing_file not in known and _is_file(view, listing_file):
             orphaned.append(str(listing_file.relative_to(stages_dir)))
 
     orphaned.sort()

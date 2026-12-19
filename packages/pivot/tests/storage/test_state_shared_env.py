@@ -81,7 +81,7 @@ import sys
 
 from pivot import decision_inputs, fingerprint, project, skip
 from pivot.config import io
-from pivot.storage import cache, lock, state, store
+from pivot.storage import cache, lock, state, store, workspace
 from pivot.types import LockData
 
 root = pathlib.Path(sys.argv[1])
@@ -115,7 +115,7 @@ with state.StateDB(state_dir, readonly=True) as db:
             unsafe_fingerprint=False,
             instance_of=None,
         ),
-        lock.StageLock('stage', lock.get_stages_dir(state_dir)).read(),
+        lock.StageLock('stage', lock.get_stages_dir(state_dir)).read(view=workspace.DISK, foresee=None),
         decision_inputs.Observer(
             store.WorkspaceStore(
                 project_root=root,
@@ -127,6 +127,7 @@ with state.StateDB(state_dir, readonly=True) as db:
             state_dir=state_dir,
             project_root=root,
             published=cache.Published(state_dir / 'cache'),
+            view=workspace.DISK,
         ),
         force=False,
     ).explanation

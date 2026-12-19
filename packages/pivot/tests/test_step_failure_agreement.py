@@ -13,10 +13,11 @@ one copy of an input's project, and each run takes a copy of its own.
 The normal test job reads every surface and makes every run of the inputs of ``_EVERY_SURFACE``,
 and reads each other input on its part of the surfaces (``_PARTS``). ``PIVOT_DIFFERENTIAL_SEEDS=N``
 runs cases 0 to N-1 of the full grid (``_FULL``: each input on every surface, with every run) in
-place of these, and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1. A value that is neither
-fails the run. Every module a test file imports reads the one variable, so each module takes the
-part of the range inside its own grid, and only the coverage test of the module being run fails
-on a range that is empty or reaches past its grid.
+place of those inputs' fixed cases, and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; each
+other input runs as in the normal test job. A value that is neither fails the run. Every module
+a test file imports reads the one variable, so each module takes the part of the range inside
+its own grid, and only the coverage test of the module being run fails on a range that is empty
+or reaches past its grid.
 """
 
 from __future__ import annotations
@@ -821,13 +822,14 @@ def _pull_surface(asked: _Asked) -> _Shown:
 
 class _Surface(NamedTuple):
     """A surface of the table: how it is read, whether it reads the remote's rows, which stages
-    it names (``"stages"``, ``"mapped"``, ``"instances"``), its counts for an input, and whether
-    it shows a stage's outcome as a dry run's word (``_shown_outcome``)."""
+    it names (``"stages"``, ``"mapped"``, ``"instances"``), its counts for an input where the
+    producer is decided as given, and whether it shows a stage's outcome as a dry run's word
+    (``_shown_outcome``)."""
 
     read: Callable[[_Asked], _Shown]
     rows: bool
     names: tuple[str, ...]
-    counts: Callable[[_Input], dict[str, int]] | None = None
+    counts: Callable[[_Input, _Producer], dict[str, int]] | None = None
     remote_only: bool = False
     words: bool = False
 
@@ -838,32 +840,34 @@ def _plain(case: _Input) -> list[str]:
     return [case.producer, *(name for name in case.waiting if name not in case.mapped)]
 
 
-def _status_counts(case: _Input) -> dict[str, int]:
+def _status_counts(case: _Input, decided: _Producer) -> dict[str, int]:
     """`pivot status`'s counts in ``case``'s project: no stage is current, and the remote run
     cache resolves none."""
     stages = len(_plain(case))
     return {"stages": stages, "cached": 0, "stale": stages, "in the remote run cache": 0}
 
 
-def _summary(case: _Input) -> dict[str, int]:
-    """An explanations' summary in ``case``'s project: every stage will run, and each mapped
-    stage is not yet expanded."""
+def _summary(case: _Input, decided: _Producer) -> dict[str, int]:
+    """An explanations' summary in ``case``'s project, the producer decided ``decided``: every
+    stage will run, and each mapped stage is one the run blocks where the producer's step fails
+    (``cli.status.BLOCKED_ROW``), else not yet expanded."""
     shown = {"will run": len(_plain(case)), "unchanged": 0}
-    return shown | ({"not yet expanded": len(case.mapped)} if case.mapped else {})
+    if not case.mapped:
+        return shown
+    return shown | {("will be blocked" if decided.fails else "not yet expanded"): len(case.mapped)}
 
 
-def _run_summary(case: _Input) -> dict[str, int]:
+def _run_summary(case: _Input, decided: _Producer) -> dict[str, int]:
     """`pivot run --explain`'s summary in ``case``'s project, which names no mapped stage."""
     return {"will run": len(_plain(case)), "unchanged": 0}
 
 
-def _verify_counts(case: _Input) -> dict[str, int]:
+def _verify_counts(case: _Input, decided: _Producer) -> dict[str, int]:
     """`pivot verify` passes no project of the table: none of its stages is current."""
-    del case
     return {"passed": 0}
 
 
-def _pull_counts(case: _Input) -> dict[str, int]:
+def _pull_counts(case: _Input, decided: _Producer) -> dict[str, int]:
     """`pivot pull --remote-run-cache` fetches no row: each stage has no lock and none it can
     fetch."""
     return {"fetched": 0, "without a row": len(_plain(case)), "failed": 0}
@@ -999,11 +1003,14 @@ def _expected(case: _Input, name: str, decided: _Producer, run_key: str) -> tupl
     return _Said("waits", None, None, current=False, waits_on=waits_on), waits_on
 
 
-def _shown_outcome(case: _Input, name: str, outcome: object) -> object:
+def _shown_outcome(case: _Input, name: str, outcome: object, decided: _Producer) -> object:
     """``outcome``, stage ``name``'s, as a dry run's text shows it: a mapped stage not yet
-    expanded is to be expanded, and every other stage takes its outcome's word
+    expanded is one the run blocks where the producer, decided ``decided``, fails its step, else
+    one it expands (``cli.status.DRY_RUN_SHOWN``), and every other stage takes its outcome's word
     (``helpers.DRY_RUN_WORDS``)."""
-    return "would expand" if name in case.mapped else helpers.DRY_RUN_WORDS[str(outcome)]
+    if name not in case.mapped:
+        return helpers.DRY_RUN_WORDS[str(outcome)]
+    return "would be blocked" if decided.fails else "would expand"
 
 
 def _surface_departures(  # noqa: PLR0913 - the surface beside what its run gives
@@ -1023,8 +1030,8 @@ def _surface_departures(  # noqa: PLR0913 - the surface beside what its run give
     found = [f"{label}: {departure}" for departure in shown.departures]
     if sorted(shown.stages) != sorted(names):
         found.append(f"{label} names {sorted(shown.stages)}, not {sorted(names)}")
-    if surface.counts is not None and shown.counts != surface.counts(case):
-        found.append(f"{label} counts {shown.counts}, not {surface.counts(case)}")
+    if surface.counts is not None and shown.counts != surface.counts(case, decided):
+        found.append(f"{label} counts {shown.counts}, not {surface.counts(case, decided)}")
     reason = keep_going_agreement._normal(str(run.made(case.producer).get("reason")), roots)
     for name in names:
         said = shown.stages.get(name)
@@ -1032,7 +1039,8 @@ def _surface_departures(  # noqa: PLR0913 - the surface beside what its run give
             continue
         expected, waited = _expected(case, name, decided, run_key)
         if surface.words:
-            expected = expected._replace(outcome=_shown_outcome(case, name, expected.outcome))
+            shown_outcome = _shown_outcome(case, name, expected.outcome, decided)
+            expected = expected._replace(outcome=shown_outcome)
         for field in _Said._fields:
             value = getattr(said, field)
             if field != "reason" and value is not _UNSHOWN and value != getattr(expected, field):
@@ -1172,10 +1180,14 @@ def _fixed(param: ParameterSet) -> ParameterSet:
     )
 
 
-@pytest.mark.parametrize(
-    ("case", "surfaces", "commands"),
-    helpers.seeded_cases(_FULL, [_fixed(param) for param in _FULL]),
-)
+def _cases() -> list[ParameterSet]:
+    """Each case of the full grid in the range ``PIVOT_DIFFERENTIAL_SEEDS`` names, and each other
+    input as the normal test job runs it (``_fixed``)."""
+    seeded = helpers.seeded_cases(_FULL, [])
+    return [param if param in seeded else _fixed(param) for param in _FULL]
+
+
+@pytest.mark.parametrize(("case", "surfaces", "commands"), _cases())
 def test_a_step_that_fails_after_its_decision_ends_alike_on_every_surface(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
@@ -1234,14 +1246,16 @@ def test_step_failure_fixed_cases_cover_every_input_surface_and_run() -> None:
     there, the keep-going run first and the leave-out dry run among the surfaces, and a run that
     reads no remote row wherever a surface reads none. They read the inputs of ``_EVERY_SURFACE``,
     and only those, on every surface with every run, and hold between them every surface and
-    every run. A set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid."""
+    every run. The cases this run takes (``_cases``) hold each input once, on its fixed case's
+    surfaces with its runs at least. A set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full
+    grid."""
     full = {param.id: cast("_Values", param.values) for param in _FULL}
     fixed = {param.id: cast("_Values", _fixed(param).values) for param in _FULL}
     every = {name for name, values in fixed.items() if values == full[name]}
+    taken = {param.id: cast("_Values", param.values) for param in _cases()}
     outside = helpers.seeded_range_outside(_FULL)
 
     assert every == _EVERY_SURFACE
-    assert set(_PARTS) == set(full) - _EVERY_SURFACE
     for name, (_, surfaces, commands) in fixed.items():
         assert set(surfaces) <= set(_SURFACES), name
         assert set(commands) <= set(_RUNS), name
@@ -1250,4 +1264,8 @@ def test_step_failure_fixed_cases_cover_every_input_surface_and_run() -> None:
         assert all(_SURFACES[label].rows for label in surfaces) or _RUN in commands, name
     assert {label for _, surfaces, _ in fixed.values() for label in surfaces} == set(_SURFACES)
     assert {command for _, _, commands in fixed.values() for command in commands} == set(_RUNS)
+    assert len(_cases()) == len(taken) == len(full)
+    for name, (_, surfaces, commands) in fixed.items():
+        assert set(surfaces) <= set(taken[name][1]), name
+        assert set(commands) <= set(taken[name][2]), name
     assert outside is None, outside

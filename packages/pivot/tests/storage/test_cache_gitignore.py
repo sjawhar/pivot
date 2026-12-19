@@ -19,7 +19,7 @@ import yaml
 
 from pivot import config, project
 from pivot import state_dir as state_dir_mod
-from pivot.storage import listing, lock, naming
+from pivot.storage import listing, lock, naming, workspace
 from pivot.types import DirManifestEntry
 
 if TYPE_CHECKING:
@@ -83,7 +83,7 @@ def _helper_read_older_lock(root: pathlib.Path, cache: pathlib.Path) -> None:
             }
         )
     )
-    assert stage_lock.read(cache_dir=cache / "files") is not None
+    assert stage_lock.read(cache_dir=cache / "files", view=workspace.DISK, foresee=None) is not None
 
 
 def _helper_warnings_of_get_cache_dir(caplog: pytest.LogCaptureFixture) -> list[str]:

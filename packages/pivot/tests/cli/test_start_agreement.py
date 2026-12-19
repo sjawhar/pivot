@@ -38,7 +38,7 @@ refuses, params.yaml, which both read as the run does
 and, for ``stage_decisions`` alone, a state directory moved since the load (its docstring).
 
 The fixed cases run in the normal test job, with the two run as processes.
-``PIVOT_DIFFERENTIAL_SEEDS=N`` runs cases 0 to N-1 of the full grid in place of the fixed cases,
+``PIVOT_DIFFERENTIAL_SEEDS=N`` runs, beside the fixed cases, cases 0 to N-1 of the full grid,
 and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; a range that is empty or reaches past the
 grid fails the run, in its coverage test
 (``test_start_agreement_fixed_cases_cover_every_cause_pair_kind_and_mode``).
@@ -786,13 +786,14 @@ def _shown_disagreements(  # noqa: C901 - one rule for each kind of row
     waiting (``docs/cli/index.md``, "Decision fields and output words") waits, in its reason and
     in its ``waits_on`` where its row carries one, on what ``stage_decisions`` names it waiting
     on, a producer the run runs; it is shown with no instance, and each instance the run decides
-    is decided as ``stage_decisions`` names it once those stages ran. Each mapped stage the run
-    fails as it expands (a failed event with no decision) is shown failing with the run's
-    reason, no run key and no instance. Each other stage the run decides is shown with the run's
-    outcome and run key, and the run's reason where it cannot run; or waiting on a stage
-    upstream of it, as it is run or skipped once that stage has run. Each mapped stage shown
-    failing as it expands is one the run does not expand, and each other stage shown is one the
-    run reports (a ``stage_complete`` event): a stage it leaves out is shown by neither."""
+    is decided as ``stage_decisions`` names it once those stages ran, where ``_once_ran`` can
+    read that. Each mapped stage the run fails as it expands (a failed event with no decision) is
+    shown failing with the run's reason, no run key and no instance. Each other stage the run
+    decides is shown with the run's outcome and run key, and the run's reason where it cannot
+    run; or waiting on a stage upstream of it, as it is run or skipped once that stage has run.
+    Each mapped stage shown failing as it expands is one the run does not expand, and each other
+    stage shown is one the run reports (a ``stage_complete`` event): a stage it leaves out is
+    shown by neither."""
     found = list[str]()
     rows = _rows(surface, result, roots)
     completed = {event["stage"]: event for event in events if event["type"] == "stage_complete"}
@@ -817,8 +818,10 @@ def _shown_disagreements(  # noqa: C901 - one rule for each kind of row
         instances = [stage for stage in rows if stage.startswith(f"{template}@")]
         if instances:
             found.append(f"{name} shows {instances}, of {template}, which it shows waiting")
+        if template not in waiting:
+            continue
         ran = _instances_ran(template, completed)
-        expected = waiting.get(template, {})
+        expected = waiting[template]
         if any(expected.get(stage) != decision for stage, decision in ran.items()):
             found.append(
                 f"the run {name} predicts decides {ran} of {template}; stage_decisions, once "
@@ -994,9 +997,12 @@ def _decision_disagreements(
     (``_decided_as_run``), names the outcome and run key of each stage `pivot repro` decides,
     and the run's reason where it cannot run; a stage it names waiting, the run runs or skips
     once the stages it waits on have run, and each instance of a mapped stage it names waiting
-    the run decides as ``stage_decisions`` names it once they have (``waiting``). It restores no
-    tracked path, so a run with ``--checkout-missing`` is not held to it."""
-    if "checkout-missing" in case.flags:
+    the run decides as ``stage_decisions`` names it once they have, where ``waiting`` reads that
+    (``_once_ran``). It restores no tracked path, so a run with ``--checkout-missing`` is not held
+    to it, nor a run with ``--allow-uncached-incremental``, which keeps an instance's incremental
+    output the cache lacks that ``stage_decisions``, predicting a run without that option,
+    refuses."""
+    if "checkout-missing" in case.flags or "allow-uncached" in case.flags:
         return []
     waits = {
         template
@@ -1012,6 +1018,8 @@ def _decision_disagreements(
         template = stage.partition("@")[0]
         row = decided.get(stage)
         if template in waits:
+            if template not in waiting:
+                continue
             expected = waiting[template].get(stage)
             if expected != decision:
                 found.append(
@@ -1106,7 +1114,7 @@ def _report(
     outputs: Mapping[str, click.testing.Result],
     roots: Sequence[pathlib.Path],
 ) -> str:
-    """What a failure prints: the case, how to run it alone, each disagreement, and each
+    """What a failure prints: the case, how to run it again, each disagreement, and each
     command's output."""
     index = _INDEX[case]
     user = "a user who is not root" if _LOCKED_OUT else "root"
@@ -1116,7 +1124,7 @@ def _report(
         for name, result in outputs.items()
     )
     return (
-        f"case {case}: {len(found)} disagreements; run it alone with "
+        f"case {case}: {len(found)} disagreements; run it again with "
         + f"{helpers.SEEDS_VARIABLE}={index}:{index + 1} as {user}\n"
         + "".join(f"  - {problem}\n" for problem in found)
         + shown
@@ -1172,11 +1180,19 @@ def _once_ran(
     whole pipeline, without ``force``, names each of its instances in a copy of ``base`` under
     ``scratch`` with ``case``'s causes set up, once the stages it waits on have run there with
     the case's flags, in leave-out mode, which runs them where another cause of the case makes
-    `pivot repro` of them refuse; where the case forces, as ``_as_forced`` reads it."""
+    `pivot repro` of them refuse; where the case forces, as ``_as_forced`` reads it. A forced case
+    with a restart proof beside one of a mapped stage's instance locks leaves that mapped stage
+    out: a plan without ``force`` refuses it at its expansion on that proof, so it names no
+    instance to read, and a plan with ``force`` forces its producers again, so it waits."""
     found: _Waiting = {}
     forced = "force" in case.flags
     flags = [arg for arg in case.flag_args() if arg != "--keep-going"]
     for template in start_agreement_cases.INSTANCES:
+        if forced and any(
+            cause.kind == "instance_restart_proof" and cause.subject.partition("@")[0] == template
+            for cause in case.causes
+        ):
+            continue
         if template not in decided or decided[template]["outcome"] != "waits":
             continue
         root = scratch / "producers-ran"

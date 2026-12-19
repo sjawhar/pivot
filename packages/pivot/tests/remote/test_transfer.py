@@ -14,7 +14,7 @@ from pivot.remote import keys
 from pivot.remote import storage as remote_mod
 from pivot.remote import sync as transfer
 from pivot.storage import cache as cache_mod
-from pivot.storage import listing, lock, track
+from pivot.storage import listing, lock, track, workspace
 from pivot.storage import state as state_mod
 from pivot.types import (
     ArtifactIdentity,
@@ -978,7 +978,7 @@ def _helper_lock_exec_file_output(project_root: Path, state_dir: Path) -> HashIn
     stage_lock = _helper_write_lock(
         state_dir, "tools", outs={None: FileHash(hash=_EXEC_HASH, isexec=True)}
     )
-    lock_data = stage_lock.read()
+    lock_data = stage_lock.read(view=workspace.DISK, foresee=None)
     assert lock_data is not None
     return lock_data["output_hashes"][ArtifactIdentity("tools", None)]
 

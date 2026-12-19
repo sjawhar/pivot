@@ -19,7 +19,7 @@ import lmdb
 
 from pivot import exceptions, run_history
 from pivot import state_dir as state_dir_mod
-from pivot.storage import artifact_lock, cache, mounts
+from pivot.storage import artifact_lock, cache, mounts, workspace
 from pivot.types import FileHashEntry
 
 logger = logging.getLogger(__name__)
@@ -169,30 +169,49 @@ _fork_drained = False
 _inherited_env_paths = set[pathlib.Path]()
 
 
+def _write_refusal(
+    lmdb_path: pathlib.Path, view: state_dir_mod.View
+) -> StateDBError | PermissionError | None:
+    """Why the open to write of the database at ``lmdb_path`` is refused, as reads through
+    ``view`` tell, or None. LMDB opens a database, to read it or to write it, only with its lock
+    file open to write, so where this user cannot write that file (another user's database, a
+    read-only filesystem, a lock file left read-only), or where there is none beside a data file
+    this user cannot write, no open is made (PermissionError): a reader that LMDB opened without
+    it would not be protected from a writer, so a reader reads files instead (``open_readonly``).
+    Otherwise a data file this user cannot write opens read-only, which ``StateDB`` refuses to a
+    writer (``_cannot_write``). The one rule of the run's open (``_open_env``) and of a
+    prediction's (``StateDB.write_problem``)."""
+    lock_path = lmdb_path / "lock.mdb"
+    data_writable = view.access(lmdb_path / "data.mdb", os.W_OK)
+    if (view.lexists(lock_path) or not data_writable) and not view.access(lock_path, os.W_OK):
+        return PermissionError(
+            errno.EACCES, "state database lock file is not writable", str(lock_path)
+        )
+    return None if data_writable else _cannot_write(lmdb_path)
+
+
 def _open_env(lmdb_path: pathlib.Path) -> lmdb.Environment:
     """Open the environment shared by readonly and writable StateDBs.
 
-    It is writable when the database's files are. A database whose data file this process
-    cannot write is opened read-only, with LMDB's lock file, so its readers stay registered
-    against any writer; ``StateDB`` refuses it to a writer. A lock file this process cannot
-    write as well (another user's database, a read-only filesystem) raises PermissionError:
-    LMDB would open without it there, and a reader no writer can see is not protected from
-    one, so the caller reads files instead (``open_readonly``). Any other failure raises as
-    LMDB reports it, a damaged database included, except a damaged database whose data and
-    lock files this process can write neither: the lock-file check comes first, so that one
-    raises the PermissionError above.
+    It is writable when the database's files are. Where LMDB refuses the open and the data file
+    is there, the refusal of a write (``_write_refusal``) decides: a lock file this process
+    cannot write raises that PermissionError, so the caller reads files instead
+    (``open_readonly``); a data file this process cannot write is opened read-only, with LMDB's
+    lock file, so its readers stay registered against any writer, and ``StateDB`` refuses it to
+    a writer. Any other failure raises as LMDB reports it, a damaged database included, except a
+    damaged database whose lock file this process cannot write: the files are checked first, so
+    that one raises the PermissionError above.
     """
     try:
         return lmdb.open(str(lmdb_path), map_size=_MAP_SIZE, max_spare_txns=0)
     except lmdb.Error:
-        data_path = lmdb_path / "data.mdb"
-        if not data_path.is_file() or state_dir_mod.effective_access(data_path, os.W_OK):
+        if not (lmdb_path / "data.mdb").is_file():
             raise
-        lock_path = lmdb_path / "lock.mdb"
-        if not state_dir_mod.effective_access(lock_path, os.W_OK):
-            raise PermissionError(
-                errno.EACCES, "state database lock file is not writable", str(lock_path)
-            ) from None
+        refusal = _write_refusal(lmdb_path, workspace.DISK)
+        if refusal is None:
+            raise
+        if isinstance(refusal, PermissionError):
+            raise refusal from None
         return lmdb.open(str(lmdb_path), map_size=_MAP_SIZE, max_spare_txns=0, readonly=True)
 
 
@@ -595,14 +614,16 @@ class StateDB:
         state_dir: pathlib.Path, view: state_dir_mod.View
     ) -> StateDBError | OSError | None:
         """The error a write to the database of ``state_dir``, which holds one, meets before it
-        writes, as reads through ``view`` tell, or None: the open to write, which refuses a
-        database whose data file this user cannot write, as its environment then opens
-        read-only; then the write transaction's open of its write lock file to read and append,
-        made where none is (``artifact_lock.open_problem``). What only the attempt tells (another
-        writer holding the database past the wait, a full database) is the write's alone."""
+        writes, as reads through ``view`` tell, or None: the open to write, refused as the run's
+        open refuses it (``_write_refusal``: LMDB's lock file this user cannot write, or a data
+        file it cannot write); then the write transaction's open of its write lock file to read
+        and append, made where none is (``artifact_lock.open_problem``). What only the attempt
+        tells (another writer holding the database past the wait, a full database) is the
+        write's alone."""
         lmdb_path = _lmdb_path(state_dir)
-        if not view.access(lmdb_path / "data.mdb", os.W_OK):
-            return _cannot_write(lmdb_path)
+        refusal = _write_refusal(lmdb_path, view)
+        if refusal is not None:
+            return refusal
         return artifact_lock.open_problem(lmdb_path / _WRITE_LOCK, view)
 
     @property

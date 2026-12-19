@@ -122,6 +122,7 @@ def own_member_skip(
     *,
     attribute_listing_errors: bool = False,
     refuse_unreadable_lock: bool = False,
+    foresee: lock.ForeseenStores | None,
 ) -> Callable[[pathlib.Path, track.PvtData | None], bool]:
     """Whether a ``*.pvt`` file is a stage's own member of its output
     (``ownership.stage_members``, the rule every write, restore and commit uses): ``skip`` for
@@ -146,13 +147,16 @@ def own_member_skip(
     that lock, as the run, its predictions and ``pivot status`` take it; with
     ``refuse_unreadable_lock`` (checkout, verify, track, update, gc, push, pull and fetch, which
     act on the files) that error raises here, naming the lock (``ownership.members_reader``).
+    Each lock of a stage of ``stages`` is read with ``foresee`` (``ownership.locked_output``): a
+    prediction's (a dry run's start, ``pivot status``) writes nothing; the run's start and the
+    commands that act on the files pass None.
     """
     outputs = ownership.registry_outputs(
         stages, lambda out: project_root / store_mod.relative_output_path(out), default_state_dir
     )
     members_of = ownership.members_reader(
         project_root,
-        lambda path: ownership.locked_output(path, outputs[path], cache_dir),
+        lambda path: ownership.locked_output(path, outputs[path], cache_dir, foresee),
         cache_dir,
         attribute_listing_errors=attribute_listing_errors,
         refuse_unreadable_lock=refuse_unreadable_lock,

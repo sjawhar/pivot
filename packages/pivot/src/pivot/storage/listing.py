@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import contextlib
 import enum
+import errno
 import logging
 import operator
 import os
@@ -34,6 +35,7 @@ from typing import TYPE_CHECKING, NamedTuple, NewType, TypedDict, cast
 import xxhash
 
 from pivot import display, exceptions, read_warnings
+from pivot import state_dir as state_dir_mod
 from pivot.storage import cache
 from pivot.types import ArtifactIdentity, DirHash, DirManifestEntry
 
@@ -587,7 +589,8 @@ def _resolve(
     an XXH64 collision.
 
     ``dangling_target`` is the target ``os.readlink`` gave for a symlink at ``source`` whose
-    target does not exist. Such a link gives no bytes, as when no file is there: it is never a
+    target does not exist, or does not once the run's writes before the read ran
+    (``_read_located``). Such a link gives no bytes, as when no file is there: it is never a
     ``problem``, so under every ``on_stale`` the cache's object is taken in its place with no
     warning. Only the ``ListingMissingError`` raised when no place gives the listing uses it,
     naming the link and its target where it would say ``source`` does not exist.
@@ -665,26 +668,33 @@ def _read_located(
     record: DirHash,
     cache_dir: pathlib.Path | None,
     *,
+    view: state_dir_mod.View,
     on_stale: OnStale = OnStale.WARN,
     recorded_by: str = LOCK_OR_PVT_RECORDS,
     published: cache.Published | None = None,
 ) -> tuple[CheckedBytes, pathlib.Path | str]:
-    """``_resolve`` for the listing file at ``committed`` in the workspace. An entry there that
-    cannot give its bytes (a directory or a symlink to one, a file this user cannot read, a
-    symlink loop) is treated as a file that does not hash to its record, named by
-    ``_unreadable_reason``. A symlink whose target does not exist is read as no entry there;
-    ``_resolve`` names it, with its target, only when no place gives the listing."""
+    """``_resolve`` for the listing file at ``committed`` in the workspace, read through ``view``
+    (the run's, ``workspace.DISK``, or a prediction's walk's). An entry there that cannot give its
+    bytes (a directory or a symlink to one, a file this user cannot read, a symlink loop) is
+    treated as a file that does not hash to its record, named by ``_unreadable_reason``. A
+    symlink whose target does not exist, or whose resolution meets an entry the run's writes
+    before the read remove (``View.removed``), is read as no entry there, as is an entry those
+    writes remove; ``_resolve`` names a link left standing, with its target, only when no place
+    gives the listing."""
     found: bytes | None = None
     problem: exceptions.CorruptListingError | None = None
     dangling_target: str | None = None
     if committed is not None:
         try:
+            if view.removed(committed):
+                raise state_dir_mod.os_error(errno.ENOENT, committed)
             found = committed.read_bytes()
         except FileNotFoundError:
-            # No entry, or a symlink whose target is gone: only the link has a target to name.
-            # One removed, or replaced by a file, since the read leaves the plain message
-            with contextlib.suppress(OSError):
-                dangling_target = os.readlink(committed)
+            # No entry, or a symlink whose target is gone: only a link left standing has a target
+            # to name. One removed, or replaced by a file, since the read leaves the plain message
+            if view.lexists(committed):
+                with contextlib.suppress(OSError):
+                    dangling_target = os.readlink(committed)
         except OSError as e:
             problem = exceptions.CorruptListingError(_unreadable_reason(committed, e))
     return _resolve(
@@ -705,13 +715,15 @@ def read_bytes(
     record: DirHash,
     cache_dir: pathlib.Path | None,
     *,
+    view: state_dir_mod.View,
     on_stale: OnStale = OnStale.WARN,
     recorded_by: str = LOCK_OR_PVT_RECORDS,
 ) -> CheckedBytes:
-    """The listing bytes checked against ``record``'s hash (``_resolve``); a hash refusal names
-    ``recorded_by``, who records the directory."""
+    """The listing bytes checked against ``record``'s hash, the file at ``committed`` read
+    through ``view`` (``_read_located``); a hash refusal names ``recorded_by``, who records the
+    directory."""
     data, _ = _read_located(
-        committed, record, cache_dir, on_stale=on_stale, recorded_by=recorded_by
+        committed, record, cache_dir, view=view, on_stale=on_stale, recorded_by=recorded_by
     )
     return data
 
@@ -721,17 +733,21 @@ def read_bytes_if_matching(
     record: DirHash,
     cache_dir: pathlib.Path | None,
     *,
+    view: state_dir_mod.View,
     recorded_by: str = LOCK_OR_PVT_RECORDS,
 ) -> CheckedBytes | None:
-    """The bytes of the listing file at ``committed`` when they hash to ``record``, else None.
-    A path whose read fails (no entry, a symlink whose target does not exist, a directory, no
-    permission), or whose bytes do not hash, is passed over with one debug record naming it and
-    why, a failed read as ``_unreadable_reason`` names it. Matching bytes still go through
-    ``_resolve``: bytes that differ from the cache's object at the same hash raise
-    ``CorruptListingError`` (an XXH64 collision), a cache object whose bytes do not hash to
-    ``record`` is refused naming ``recorded_by``, and its cache lookup may report the legacy
-    state directory."""
+    """The bytes of the listing file at ``committed``, read through ``view``, when they hash to
+    ``record``, else None. A path whose read fails (no entry, a symlink whose target does not
+    exist, one whose resolution meets an entry the run's writes before the read remove
+    (``View.removed``), a directory, no permission), or whose bytes do not hash, is passed over
+    with one debug record naming it and why, a failed read as ``_unreadable_reason`` names it.
+    Matching bytes still go through ``_resolve``: bytes that differ from the cache's object at
+    the same hash raise ``CorruptListingError`` (an XXH64 collision), a cache object whose bytes
+    do not hash to ``record`` is refused naming ``recorded_by``, and its cache lookup may report
+    the legacy state directory."""
     try:
+        if view.removed(committed):
+            raise state_dir_mod.os_error(errno.ENOENT, committed)
         found = committed.read_bytes()
     except OSError as e:
         # The reason for a directory costs an os.readlink, which only debug output needs
@@ -783,18 +799,22 @@ def read(
     record: DirHash,
     cache_dir: pathlib.Path | None,
     *,
+    view: state_dir_mod.View,
     on_stale: OnStale = OnStale.WARN,
     recorded_by: str = LOCK_OR_PVT_RECORDS,
     published: cache.Published | None = None,
 ) -> DirListing:
-    """The listing ``record`` names, by the workspace file at ``committed`` or the cache as the
-    run's downloads leave it (``published``, ``_resolve``; None answers as an empty one, the
-    run's), parsed. Each refusal of its hash, count or size names ``recorded_by``, who records
-    the directory: ``LOCK_OR_PVT_RECORDS``, or ``RUN_CACHE_ROW_RECORDS`` for a row's."""
+    """The listing ``record`` names, by the workspace file at ``committed`` read through ``view``
+    (``_read_located``: the run's, ``workspace.DISK``, or a prediction's walk's, where what the
+    run's writes before the read remove is absent) or the cache as the run's downloads leave it
+    (``published``, ``_resolve``; None answers as an empty one, the run's), parsed. Each refusal
+    of its hash, count or size names ``recorded_by``, who records the directory:
+    ``LOCK_OR_PVT_RECORDS``, or ``RUN_CACHE_ROW_RECORDS`` for a row's."""
     data, source = _read_located(
         committed,
         record,
         cache_dir,
+        view=view,
         on_stale=on_stale,
         recorded_by=recorded_by,
         published=published,
@@ -880,41 +900,57 @@ def store_object(cache_dir: pathlib.Path, directory_hash: str, data: bytes) -> N
     reader takes for that hash; equal bytes from the legacy cache are still copied into the
     configured cache. An existing object whose bytes hash to another value raises
     ``CachedListingHashError``, and one of other bytes at the same hash
-    ``ListingCollisionError``, each naming the object, so each prints its own remedy.
+    ``ListingCollisionError``, each naming the object, so each prints its own remedy. Those
+    checks come before the staging (``held_object``).
     """
+    if held_object(cache_dir, directory_hash, data):
+        return
+    cache_path = cache.get_cache_path(cache_dir, directory_hash)
+    with cache.staged_cache_file(cache_path) as staged:
+        staged.write_bytes(data)
+        os.chmod(staged, 0o444)
+        if cache.publish_cache_object(staged, cache_path):
+            return
+    _ = _holds(cache_path, directory_hash, data)
+
+
+def held_object(cache_dir: pathlib.Path, directory_hash: str, data: bytes) -> bool:
+    """Whether the configured cache holds ``data`` as the object at ``directory_hash`` already, so
+    ``store_object`` stages nothing: its checks before the staging, which only read. Bytes that
+    do not hash to ``directory_hash`` raise ``ValueError``; the configured cache's object, and,
+    where the configured cache holds none, the legacy cache's, raise what ``_holds`` raises."""
     cache_path = cache.get_cache_path(cache_dir, directory_hash)
     actual = digest(data)
     if actual != directory_hash:
         raise ValueError(
             f"Listing bytes hash to {actual}, not to directory hash {directory_hash}; not cached"
         )
-
-    def matches(existing_path: pathlib.Path) -> bool:
-        try:
-            existing = existing_path.read_bytes()
-        except FileNotFoundError:
-            return False
-        if existing == data:
-            return True
-        existing_hash = digest(existing)
-        if existing_hash != directory_hash:
-            raise exceptions.CachedListingHashError(
-                f"{existing_path}: its bytes hash to {existing_hash}, not to directory hash "
-                + f"{directory_hash}"
-            )
-        raise exceptions.ListingCollisionError(
-            f"{existing_path}: its bytes differ from a listing that also hashes to directory "
-            + f"{directory_hash}; refuse an XXH64 collision"
-        )
-
-    if matches(cache_path):
-        return
+    if _holds(cache_path, directory_hash, data):
+        return True
     legacy_path = cache.resolve_cache_object_path(cache_dir, directory_hash)
     if legacy_path is not None and legacy_path != cache_path:
-        _ = matches(legacy_path)
-    with cache.staged_cache_file(cache_path) as staged:
-        staged.write_bytes(data)
-        os.chmod(staged, 0o444)
-        if cache.publish_cache_object(staged, cache_path):
-            return
-    _ = matches(cache_path)
+        _ = _holds(legacy_path, directory_hash, data)
+    return False
+
+
+def _holds(existing_path: pathlib.Path, directory_hash: str, data: bytes) -> bool:
+    """Whether the object at ``existing_path`` holds ``data``, the bytes of the listing at
+    ``directory_hash``: False where there is none. One whose bytes hash to another value raises
+    ``CachedListingHashError``, and one of other bytes at the same hash ``ListingCollisionError``,
+    each naming the object."""
+    try:
+        existing = existing_path.read_bytes()
+    except FileNotFoundError:
+        return False
+    if existing == data:
+        return True
+    existing_hash = digest(existing)
+    if existing_hash != directory_hash:
+        raise exceptions.CachedListingHashError(
+            f"{existing_path}: its bytes hash to {existing_hash}, not to directory hash "
+            + f"{directory_hash}"
+        )
+    raise exceptions.ListingCollisionError(
+        f"{existing_path}: its bytes differ from a listing that also hashes to directory "
+        + f"{directory_hash}; refuse an XXH64 collision"
+    )

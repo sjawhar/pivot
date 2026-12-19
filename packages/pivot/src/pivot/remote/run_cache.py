@@ -29,14 +29,13 @@ import yaml
 from pivot import display, exceptions, gc_guard, run_history, skip, types, yaml_config
 from pivot.remote import batch, blobs, keys
 from pivot.remote import config as remote_config
-from pivot.storage import cache, listing, lock, state
+from pivot.storage import cache, listing, lock, state, workspace
 
 if TYPE_CHECKING:
     import threading
     from collections.abc import Callable, Collection, Coroutine, Iterable, Mapping
 
     from pivot.remote import protocol
-    from pivot.storage import workspace
 
 # At most this many objects are named in one miss; the rest are counted
 _NAMED_OBJECTS = 10
@@ -217,7 +216,7 @@ def uncached(cache_dir: pathlib.Path, hashes: Iterable[str]) -> list[str]:
 
 
 async def _held(
-    remote: protocol.RemoteStorage,
+    remote: protocol.RowSource,
     hashes: list[str],
     published: cache.Published,
     jobs: int,
@@ -347,7 +346,7 @@ def _row_entry(
 
 
 async def _read_entry(
-    remote: protocol.RemoteStorage,
+    remote: protocol.RowSource,
     stage_name: str,
     run_key: str,
     stage_outs: list[types.ArtifactRef],
@@ -386,6 +385,7 @@ def _members(record: types.DirHash, published: cache.Published) -> listing.DirLi
             None,
             record,
             published.cache_dir,
+            view=workspace.DISK,
             recorded_by=listing.RUN_CACHE_ROW_RECORDS,
             published=published,
         )
@@ -477,7 +477,7 @@ class _ListingReading:
 
 
 async def read_listings(
-    remote: protocol.RemoteStorage,
+    remote: protocol.RowSource,
     records: Mapping[str, Collection[types.DirHash]],
     recorded_by: Mapping[str, str],
     jobs: int,
@@ -506,7 +506,7 @@ class _Listed(NamedTuple):
 
 
 async def _listed_row(
-    remote: protocol.RemoteStorage,
+    remote: protocol.RowSource,
     stage_name: str,
     run_key: str,
     stage_outs: list[types.ArtifactRef],
@@ -530,7 +530,7 @@ async def _listed_row(
 
 
 async def _checked_files(  # noqa: PLR0913 - the row so far, the stores, and its listings read
-    remote: protocol.RemoteStorage,
+    remote: protocol.RowSource,
     run_key: str,
     listed: _Listed,
     published: cache.Published,
@@ -587,7 +587,7 @@ def _by_hash(
 
 
 async def _read_row_listings(
-    remote: protocol.RemoteStorage,
+    remote: protocol.RowSource,
     listed: _Listed,
     cache_dir: pathlib.Path,
     jobs: int,
@@ -728,7 +728,7 @@ async def _fetch_row(
 
 
 async def lookup_row(
-    remote: protocol.RemoteStorage,
+    remote: protocol.RowSource,
     stage_name: str,
     run_key: str,
     stage_outs: list[types.ArtifactRef],
@@ -743,6 +743,8 @@ async def lookup_row(
     """Whether the row of ``stage_name`` at ``run_key`` on ``remote`` could restore the stage: the
     row read and checked as ``fetch_row`` reads it (``_listed_row``, ``_checked_files``, ``jobs``
     requests at once: a pull's limit, else the backends' default), writing nothing to disk.
+    ``remote`` answers each question the read asks (``protocol.RowSource``): the remote itself,
+    or a prediction's record of what its command asked the remote before (``status.RowAnswers``).
 
     The cache it reads is the one at ``cache_dir`` (the object root) as the run's downloads
     before this read leave it (``published``, a model of that cache; the run's own,
@@ -758,7 +760,7 @@ async def lookup_row(
     objects', and the miss is what staging an object there meets,
     or the refusal of the download of an object the remote serves no download of now, as
     ``fetch_row`` names it (``_staged``): the confirm of the other objects asks the remote which
-    of them it holds whose bytes a download cannot read now (``RemoteStorage.bulk_readable``). A
+    of them it holds whose bytes a download cannot read now (``RowSource.bulk_readable``). A
     listing needs no such question: its bytes are read, so its download's refusal is the run's.
     ``downloaded`` gets each object the run's read downloads into the cache, in ``fetch_row``'s
     order, a miss's too: each listing read, then, where the row is a hit, each other object it
@@ -948,9 +950,11 @@ def stage_row(
     None when the stage has no lock: nothing of it is pushed. A ``failed`` push, naming what and
     why, when its lock, a directory listing it records or its local row cannot be read."""
     stage_lock = lock.StageLock(stage_name, lock.get_stages_dir(state_dir))
-    lock_data = stage_lock.read(cache_dir=cache_dir)
+    lock_data = stage_lock.read(cache_dir=cache_dir, view=workspace.DISK, foresee=None)
     if lock_data is None:
-        why = _unreadable_lock(lock.resolve_stage_lock_path(stage_lock.stages_dir, stage_name))
+        why = _unreadable_lock(
+            lock.resolve_stage_lock_path(stage_lock.stages_dir, stage_name, workspace.DISK)
+        )
         return None if why is None else RowPush("failed", 0, why)
     listings = dict[str, bytes]() if unstored is None else unstored
     try:
@@ -976,7 +980,7 @@ def stage_row(
                 outs,
             )
     except RecursionError:
-        lock_path = lock.resolve_stage_lock_path(stage_lock.stages_dir, stage_name)
+        lock_path = lock.resolve_stage_lock_path(stage_lock.stages_dir, stage_name, workspace.DISK)
         return RowPush(
             "failed",
             0,

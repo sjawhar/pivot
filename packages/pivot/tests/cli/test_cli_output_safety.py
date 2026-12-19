@@ -1601,7 +1601,9 @@ def _drive_mapped_text(
 
 
 def _want_row_dry_run_text(shown: str, text: str) -> _Wanted:
-    line = f"  demo/cut: would expand ({_one_line(_not_expanded_row(shown))})\n"
+    """demo/cut's line: the run fails demo/plan, whose explanation raises, and so blocks
+    demo/cut (``cli.status.BLOCKED_ROW``)."""
+    line = f"  demo/cut: would be blocked ({_one_line(_not_expanded_row(shown))})\n"
     return _Wanted(printed=[], inputs=[], lines=[line])
 
 

@@ -23,7 +23,7 @@ from pivot import (
 from pivot import state_dir as state_dir_mod
 from pivot.config import io as config_io
 from pivot.remote import sync
-from pivot.storage import cache, listing, lock
+from pivot.storage import cache, listing, lock, workspace
 
 if TYPE_CHECKING:
     import pathlib
@@ -104,7 +104,9 @@ def test_a_walked_row_names_the_run_cache_row(
     producer = pipeline.get_stage("p/_stage_plan")
     default_state_dir = config.locate_state_dir()
     files_dir = config.locate_cache_dir() / "files"
-    lock_data = expansion.stage_lock(producer, default_state_dir).read(cache_dir=files_dir)
+    lock_data = expansion.stage_lock(producer, default_state_dir).read(
+        cache_dir=files_dir, view=workspace.DISK, foresee=None
+    )
     assert lock_data is not None
     record = expansion.recorded_directory(producer["outs"][0].identity, lock_data)
     assert record is not None
@@ -128,6 +130,7 @@ def test_a_walked_row_names_the_run_cache_row(
         walked,
         resolved=_helper_walked_from_cache,
         published=cache.Published(files_dir),
+        view=workspace.DISK,
     )
     refusals = expansion.expand_current(
         pipeline,
@@ -148,6 +151,7 @@ def test_a_walked_row_names_the_run_cache_row(
         lock_first,
         read=read,
         published=cache.Published(files_dir),
+        view=workspace.DISK,
     )
     walked_after_lock = dict[types.ArtifactIdentity, str]()
     explain.listed_file_hashes(
@@ -160,6 +164,7 @@ def test_a_walked_row_names_the_run_cache_row(
         resolved=_helper_walked_from_cache,
         read=read,
         published=cache.Published(files_dir),
+        view=workspace.DISK,
     )
 
     refusal = (
@@ -316,7 +321,14 @@ def row_commit(
     row_data = _helper_row_lock_data(hashed["record"])
     stage_lock = lock.StageLock("p/plan", set_project_root / ".pivot" / "stages")
     stage_lock.write(row_data, hashed_dirs={hashed["record"]["hash"]: hashed})
-    assert stage_lock.read(cache_dir=set_project_root / ".pivot" / "cache" / "files") == row_data
+    assert (
+        stage_lock.read(
+            cache_dir=set_project_root / ".pivot" / "cache" / "files",
+            view=workspace.DISK,
+            foresee=None,
+        )
+        == row_data
+    )
     return stage_lock, hashed, row_data
 
 
@@ -324,7 +336,10 @@ def _helper_moved_lock(root: pathlib.Path, row_data: types.LockData) -> lock.Sta
     """Read the existing lock after a real core.state_dir change, without moving its listing."""
     config_io.set_config_value("core.state_dir", ".state")
     moved = lock.StageLock("p/plan", root / ".state" / "stages")
-    assert moved.read(cache_dir=root / ".state" / "cache" / "files") == row_data
+    assert (
+        moved.read(cache_dir=root / ".state" / "cache" / "files", view=workspace.DISK, foresee=None)
+        == row_data
+    )
     assert moved.read_path == root / ".pivot" / "stages" / "p" / "plan.lock"
     return moved
 

@@ -11,17 +11,20 @@ it with ``verify`` and a ``before_remove`` check, each given the resolved object
 from __future__ import annotations
 
 import errno
+import functools
 import os
 import pathlib
 import shutil
 import stat
 import subprocess
+import time
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from pivot import exceptions, types
-from pivot.storage import cache, listing, regular_file
+from pivot.executor import tracked_restore
+from pivot.storage import cache, listing, regular_file, workspace
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -233,7 +236,7 @@ def test_row01_a_member_is_a_hard_link_of_its_object(tmp_path: pathlib.Path) -> 
     of the tree is a hard link of its object, and each object keeps its mode and bytes."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     out = _helper_output(tmp_path)
-    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)
     objects = _helper_objects(cache_dir, hashed)
     _helper_store_objects(out, hashed, cache_dir, state_dir)
     before = _helper_states(objects.values())
@@ -260,7 +263,7 @@ def test_row02_two_members_with_one_content_and_two_modes_are_a_link_and_a_copy(
     (out / "a.sh").write_bytes(_RUN)
     (out / "a.sh").chmod(0o755)
     (out / "b.txt").write_bytes(_RUN)
-    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)
     objects = _helper_objects(cache_dir, hashed)
     assert objects["a.sh"] == objects["b.txt"]
     _helper_store_objects(out, hashed, cache_dir, state_dir)
@@ -282,7 +285,7 @@ def test_row03_an_executable_member_of_a_0o444_object_is_a_0o555_copy(
     downloads by its hash is: the member is a 0o555 private copy, and the object stays 0o444."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     out = _helper_output(tmp_path)
-    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)
     objects = _helper_objects(cache_dir, hashed)
     _helper_store_pulled_run(tmp_path, objects["run.sh"])
     _helper_store_objects(out, hashed, cache_dir, state_dir)
@@ -304,7 +307,7 @@ def _helper_assert_a_refused_link_copies(
     keeps its mode and bytes."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     out = _helper_output(tmp_path)
-    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)
     objects = _helper_objects(cache_dir, hashed)
     _helper_store_objects(out, hashed, cache_dir, state_dir)
     before = _helper_states(objects.values())
@@ -342,7 +345,7 @@ def test_row06_an_object_one_link_below_the_limit_is_linked(tmp_path: pathlib.Pa
     is a link of it."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     out = _helper_output(tmp_path)
-    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)
     objects = _helper_objects(cache_dir, hashed)
     _helper_store_objects(out, hashed, cache_dir, state_dir)
     links = tmp_path / "links"
@@ -362,7 +365,7 @@ def test_row07_an_object_at_the_link_limit_is_copied(tmp_path: pathlib.Path) -> 
     copy."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     out = _helper_output(tmp_path)
-    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)
     objects = _helper_objects(cache_dir, hashed)
     _helper_store_objects(out, hashed, cache_dir, state_dir)
     helpers.fill_hard_links(objects["sub/f.txt"], tmp_path / "links")
@@ -384,7 +387,7 @@ def test_row09_an_object_removed_before_its_link_is_copied_from_the_output(
     with ENOENT: the member is a private copy of the output's file."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     out = _helper_output(tmp_path)
-    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)
     objects = _helper_objects(cache_dir, hashed)
     _helper_store_objects(out, hashed, cache_dir, state_dir)
     before = _helper_states(objects.values())
@@ -408,7 +411,7 @@ def test_row09_an_object_removed_before_it_is_read_is_copied_from_the_output(
     file, and the commit completes."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     out = _helper_output(tmp_path)
-    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)
     objects = _helper_objects(cache_dir, hashed)
     _helper_store_objects(out, hashed, cache_dir, state_dir)
     removed = helpers.remove_before(monkeypatch, cache, "hash_file", objects["sub/f.txt"])
@@ -432,7 +435,7 @@ def test_row09_an_object_removed_before_it_is_copied_is_copied_from_the_output(
     output's file, and the commit completes."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     out = _helper_output(tmp_path)
-    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)
     objects = _helper_objects(cache_dir, hashed)
     _helper_store_pulled_run(tmp_path, objects["run.sh"])
     _helper_store_objects(out, hashed, cache_dir, state_dir)
@@ -458,7 +461,7 @@ def test_row09_an_object_removed_at_its_link_and_stored_again_is_copied_from_the
     file, the commit completes, and the object stored again is left as it is."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     out = _helper_output(tmp_path)
-    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)
     objects = _helper_objects(cache_dir, hashed)
     _helper_store_objects(out, hashed, cache_dir, state_dir)
     before = _helper_states(objects.values())
@@ -516,7 +519,7 @@ def test_row10_any_other_link_error_fails_the_commit_and_leaves_no_tree(
     stays as the stage wrote it."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     out = _helper_output(tmp_path)
-    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)
     objects = _helper_objects(cache_dir, hashed)
     _helper_store_objects(out, hashed, cache_dir, state_dir)
     before = _helper_states(objects.values())
@@ -543,14 +546,14 @@ def test_an_object_gone_between_a_repairs_check_and_its_link_fails_the_commit(
     the commit, the tree stays unmarked, and no temporary entry is left in it."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     first = _helper_output(tmp_path, "first")
-    hashed = cache.hash_directory(first, cache_dir=cache_dir)
+    hashed = cache.hash_directory(first, cache_dir=cache_dir, view=workspace.DISK)
     _helper_commit(first, hashed, cache_dir, state_dir)
     tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
     objects = _helper_objects(cache_dir, hashed)
     cache._tree_layout_marker(tree).unlink()
     _helper_remove_member(tree, "sub/f.txt")
     second = _helper_output(tmp_path, "second")
-    second_hashed = cache.hash_directory(second, cache_dir=cache_dir)
+    second_hashed = cache.hash_directory(second, cache_dir=cache_dir, view=workspace.DISK)
     kept = [objects["run.sh"]]
     before = _helper_states(kept)
     helpers.remove_before(monkeypatch, os, "link", objects["sub/f.txt"])
@@ -572,7 +575,7 @@ def test_a_member_copy_that_fails_leaves_no_tree(
     published, and no temporary entry is left beside its name."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     out = _helper_output(tmp_path)
-    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)
     objects = _helper_objects(cache_dir, hashed)
     member = out / "sub" / "f.txt"
     walk = cache._refuse_unstored_special_files
@@ -627,7 +630,7 @@ def test_an_object_that_is_a_fifo_fails_the_publish_and_names_it(
     the commit fails, no tree is published, and the FIFO stays."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     out = _helper_output(tmp_path)
-    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)
     objects = _helper_objects(cache_dir, hashed)
     fifo = objects["sub/f.txt"]
     fifo.parent.mkdir(parents=True)
@@ -657,7 +660,7 @@ def test_an_object_that_is_a_symlink_fails_the_publish_and_links_nothing(
     mode and bytes."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     out = _helper_output(tmp_path)
-    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)
     objects = _helper_objects(cache_dir, hashed)
     outside = tmp_path / "outside.txt"
     outside.write_bytes(_DATA)
@@ -684,7 +687,7 @@ def test_an_object_that_is_a_directory_fails_the_publish(tmp_path: pathlib.Path)
     directory", and no tree is published."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     out = _helper_output(tmp_path)
-    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)
     objects = _helper_objects(cache_dir, hashed)
     objects["sub/f.txt"].mkdir(parents=True)
     _helper_store_objects(out, hashed, cache_dir, state_dir)
@@ -707,7 +710,7 @@ def test_row11_hardlink_first_publishes_no_tree(tmp_path: pathlib.Path) -> None:
     output becomes a hard link of its object."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     out = _helper_output(tmp_path)
-    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)
     objects = _helper_objects(cache_dir, hashed)
 
     _helper_commit(out, hashed, cache_dir, state_dir, modes=None)
@@ -722,7 +725,7 @@ def test_row12_copy_alone_publishes_no_tree(tmp_path: pathlib.Path) -> None:
     """``copy`` alone publishes no tree, and the output stays a directory."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     out = _helper_output(tmp_path)
-    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)
 
     _helper_commit(out, hashed, cache_dir, state_dir, modes=[cache.CheckoutMode.COPY])
 
@@ -735,7 +738,7 @@ def test_row13_an_empty_output_has_an_empty_0o555_tree(tmp_path: pathlib.Path) -
     cache_dir, state_dir = _helper_cache(tmp_path)
     out = tmp_path / "out"
     out.mkdir()
-    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)
 
     _helper_commit(out, hashed, cache_dir, state_dir)
 
@@ -752,7 +755,7 @@ def test_row14_a_tree_holds_the_listings_empty_subdirectories(tmp_path: pathlib.
     (out / "a" / "b" / "c").mkdir(parents=True)
     (out / "d").mkdir()
     (out / "f.txt").write_bytes(_DATA)
-    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)
     assert sorted(hashed["listing"]["empty_dirs"]) == ["a/b/c", "d"]
 
     _helper_commit(out, hashed, cache_dir, state_dir)
@@ -773,7 +776,7 @@ def test_row19_the_tree_root_is_0o555_after_a_publish_and_after_a_repair(
     repairs it."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     first = _helper_output(tmp_path, "first")
-    hashed = cache.hash_directory(first, cache_dir=cache_dir)
+    hashed = cache.hash_directory(first, cache_dir=cache_dir, view=workspace.DISK)
     _helper_commit(first, hashed, cache_dir, state_dir)
     tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
     assert _helper_mode(tree) == 0o555
@@ -781,7 +784,12 @@ def test_row19_the_tree_root_is_0o555_after_a_publish_and_after_a_repair(
     _helper_remove_member(tree, "run.sh")
     second = _helper_output(tmp_path, "second")
 
-    _helper_commit(second, cache.hash_directory(second, cache_dir=cache_dir), cache_dir, state_dir)
+    _helper_commit(
+        second,
+        cache.hash_directory(second, cache_dir=cache_dir, view=workspace.DISK),
+        cache_dir,
+        state_dir,
+    )
 
     assert (tree / "run.sh").read_bytes() == _RUN
     assert cache._tree_layout_marker(tree).exists()
@@ -796,7 +804,7 @@ def test_a_socket_in_a_symlink_output_fails_the_commit_and_stays(tmp_path: pathl
     out = _helper_output(tmp_path)
     sock = out / "sock"
     helpers.occupy(sock, "socket")
-    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)
     assert sorted(_helper_objects(cache_dir, hashed)) == ["run.sh", "sub/f.txt"]
 
     with pytest.raises(exceptions.NotAFileError) as raised:
@@ -815,12 +823,12 @@ def test_a_fifo_in_an_output_whose_tree_exists_fails_the_commit_and_stays(
     and the output stay."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     first = _helper_output(tmp_path, "first")
-    hashed = cache.hash_directory(first, cache_dir=cache_dir)
+    hashed = cache.hash_directory(first, cache_dir=cache_dir, view=workspace.DISK)
     _helper_commit(first, hashed, cache_dir, state_dir)
     second = _helper_output(tmp_path, "second")
     fifo = second / "pipe"
     helpers.occupy(fifo, "fifo")
-    second_hashed = cache.hash_directory(second, cache_dir=cache_dir)
+    second_hashed = cache.hash_directory(second, cache_dir=cache_dir, view=workspace.DISK)
     assert second_hashed["record"] == hashed["record"], "the listing leaves the FIFO out"
 
     with pytest.raises(exceptions.NotAFileError) as raised:
@@ -843,7 +851,7 @@ def test_publish_refuses_a_listing_path_that_leaves_the_tree(tmp_path: pathlib.P
     out = tmp_path / "out"
     out.mkdir()
     (out / "a.txt").write_bytes(_DATA)
-    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)
     (entry,) = hashed["listing"]["files"]
     hashed["listing"]["files"].append(
         types.DirManifestEntry(relpath="../x", hash=entry["hash"], size=entry["size"], isexec=False)
@@ -865,7 +873,7 @@ def test_an_output_gone_before_its_tree_is_built_fails_the_commit(
     left beside its name."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     out = _helper_output(tmp_path)
-    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)
     publish_tree = cache._publish_tree
 
     def _remove_output_then_publish(path: pathlib.Path, *args: Any, **kwargs: Any) -> None:
@@ -896,10 +904,13 @@ def test_an_output_gone_after_its_tree_exists_is_linked_to_the_tree(
     for i in range(earlier_commits):
         earlier = _helper_output(tmp_path, f"earlier{i}")
         _helper_commit(
-            earlier, cache.hash_directory(earlier, cache_dir=cache_dir), cache_dir, state_dir
+            earlier,
+            cache.hash_directory(earlier, cache_dir=cache_dir, view=workspace.DISK),
+            cache_dir,
+            state_dir,
         )
     out = _helper_output(tmp_path)
-    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)
     cache.publish_hashed_output(out, hashed, cache_dir, _SYMLINK, state_dir=state_dir)
     tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
     assert stat.S_ISDIR(os.lstat(tree).st_mode)
@@ -953,7 +964,7 @@ def test_a_file_or_a_link_at_the_output_path_is_replaced_by_the_existing_tree(
     pipe = elsewhere / "pipe"
     helpers.occupy(pipe, "fifo")
     out = _helper_output(tmp_path)
-    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)
     cache.publish_hashed_output(out, hashed, cache_dir, _SYMLINK, state_dir=state_dir)
     tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
     shutil.rmtree(out)
@@ -983,7 +994,7 @@ def test_tree_directories_below_the_root_take_the_outputs_modes(tmp_path: pathli
     (out / "a" / "b" / "f.txt").write_bytes(_DATA)
     (out / "a" / "b").chmod(0o750)
     (out / "a").chmod(0o700)
-    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)
 
     _helper_commit(out, hashed, cache_dir, state_dir)
 
@@ -1004,7 +1015,7 @@ def test_a_tree_directory_the_output_no_longer_has_keeps_the_mkdir_mode(
     cache_dir, state_dir = _helper_cache(tmp_path)
     out = _helper_output(tmp_path)
     (out / "sub").chmod(0o700)
-    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)
     objects = _helper_objects(cache_dir, hashed)
     _helper_store_objects(out, hashed, cache_dir, state_dir)
     shutil.rmtree(out / "sub")
@@ -1030,7 +1041,7 @@ def test_an_output_directory_that_cannot_be_read_fails_the_publish(
     out = tmp_path / "out"
     (out / "a" / "b").mkdir(parents=True)
     (out / "a" / "b" / "f.txt").write_bytes(_DATA)
-    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)
     walk = cache._refuse_unstored_special_files
 
     def _walk_then_lock(path: pathlib.Path) -> None:
@@ -1057,7 +1068,7 @@ def test_directories_a_repair_makes_keep_the_mkdir_mode(tmp_path: pathlib.Path) 
         (output / "empty").chmod(0o700)
         (output / "sub").chmod(0o700)
     first, second = outputs
-    hashed = cache.hash_directory(first, cache_dir=cache_dir)
+    hashed = cache.hash_directory(first, cache_dir=cache_dir, view=workspace.DISK)
     _helper_commit(first, hashed, cache_dir, state_dir)
     tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
     cache._tree_layout_marker(tree).unlink()
@@ -1065,7 +1076,12 @@ def test_directories_a_repair_makes_keep_the_mkdir_mode(tmp_path: pathlib.Path) 
         shutil.rmtree(tree / "sub")
         (tree / "empty").rmdir()
 
-    _helper_commit(second, cache.hash_directory(second, cache_dir=cache_dir), cache_dir, state_dir)
+    _helper_commit(
+        second,
+        cache.hash_directory(second, cache_dir=cache_dir, view=workspace.DISK),
+        cache_dir,
+        state_dir,
+    )
 
     mkdir_mode = _helper_mkdir_mode(tmp_path)
     assert {relpath: _helper_mode(tree / relpath) for relpath in ("", "empty", "sub")} == {
@@ -1095,7 +1111,7 @@ def test_a_tree_directory_where_the_output_holds_a_file_or_a_link_keeps_the_mkdi
     elsewhere.chmod(0o710)
     out = _helper_output(tmp_path)
     (out / "sub").chmod(0o700)
-    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)
     objects = _helper_objects(cache_dir, hashed)
     _helper_store_objects(out, hashed, cache_dir, state_dir)
     shutil.rmtree(out / "sub")
@@ -1121,7 +1137,7 @@ def test_tree_directories_below_an_output_path_that_became_a_file_keep_the_mkdir
     (out / "a" / "b" / "f.txt").write_bytes(_DATA)
     (out / "a" / "b").chmod(0o750)
     (out / "a").chmod(0o700)
-    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)
     objects = _helper_objects(cache_dir, hashed)
     _helper_store_objects(out, hashed, cache_dir, state_dir)
     shutil.rmtree(out / "a")
@@ -1148,7 +1164,7 @@ def test_row15_a_marked_copied_tree_is_restored_whole_and_kept_by_a_commit(
     it whole, a commit keeps it, and each member stays the copy it was."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     first = _helper_output(tmp_path, "first")
-    hashed = cache.hash_directory(first, cache_dir=cache_dir)
+    hashed = cache.hash_directory(first, cache_dir=cache_dir, view=workspace.DISK)
     _helper_commit(first, hashed, cache_dir, state_dir)
     tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
     helpers.copy_tree_members(tree, hashed)
@@ -1162,7 +1178,12 @@ def test_row15_a_marked_copied_tree_is_restored_whole_and_kept_by_a_commit(
         restored, hashed["record"], cache_dir, checkout_modes=_SYMLINK, state_dir=state_dir
     )
     second = _helper_output(tmp_path, "second")
-    _helper_commit(second, cache.hash_directory(second, cache_dir=cache_dir), cache_dir, state_dir)
+    _helper_commit(
+        second,
+        cache.hash_directory(second, cache_dir=cache_dir, view=workspace.DISK),
+        cache_dir,
+        state_dir,
+    )
 
     assert restored.is_symlink()
     assert restored.resolve() == tree.resolve()
@@ -1180,7 +1201,7 @@ def test_row16_a_commit_links_the_member_missing_from_a_copied_tree(
     that member a link of its object, and the others stay the copies they were."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     first = _helper_output(tmp_path, "first")
-    hashed = cache.hash_directory(first, cache_dir=cache_dir)
+    hashed = cache.hash_directory(first, cache_dir=cache_dir, view=workspace.DISK)
     _helper_commit(first, hashed, cache_dir, state_dir)
     tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
     objects = _helper_objects(cache_dir, hashed)
@@ -1191,7 +1212,12 @@ def test_row16_a_commit_links_the_member_missing_from_a_copied_tree(
     before = _helper_states(objects.values())
     second = _helper_output(tmp_path, "second")
 
-    _helper_commit(second, cache.hash_directory(second, cache_dir=cache_dir), cache_dir, state_dir)
+    _helper_commit(
+        second,
+        cache.hash_directory(second, cache_dir=cache_dir, view=workspace.DISK),
+        cache_dir,
+        state_dir,
+    )
 
     assert _helper_inode(tree / "sub" / "f.txt") == _helper_inode(objects["sub/f.txt"])
     assert _helper_inode(tree / "run.sh") == copy
@@ -1209,13 +1235,13 @@ def test_row17_a_missing_member_with_no_object_fails_the_commit(
     ``exceptions.CacheRestoreError``, and the tree stays unmarked."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     first = _helper_output(tmp_path, "first")
-    hashed = cache.hash_directory(first, cache_dir=cache_dir)
+    hashed = cache.hash_directory(first, cache_dir=cache_dir, view=workspace.DISK)
     _helper_commit(first, hashed, cache_dir, state_dir)
     tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
     cache._tree_layout_marker(tree).unlink()
     _helper_remove_member(tree, "sub/f.txt")
     second = _helper_output(tmp_path, "second")
-    second_hashed = cache.hash_directory(second, cache_dir=cache_dir)
+    second_hashed = cache.hash_directory(second, cache_dir=cache_dir, view=workspace.DISK)
     helpers.swap_cache_object_after_lookup(
         monkeypatch, _helper_objects(cache_dir, hashed)["sub/f.txt"], "nothing"
     )
@@ -1234,7 +1260,7 @@ def test_row18_a_linked_member_whose_object_changed_mode_becomes_a_private_copy(
     and the object keeps the mode it was given."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     first = _helper_output(tmp_path, "first")
-    hashed = cache.hash_directory(first, cache_dir=cache_dir)
+    hashed = cache.hash_directory(first, cache_dir=cache_dir, view=workspace.DISK)
     _helper_commit(first, hashed, cache_dir, state_dir)
     tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
     objects = _helper_objects(cache_dir, hashed)
@@ -1244,7 +1270,12 @@ def test_row18_a_linked_member_whose_object_changed_mode_becomes_a_private_copy(
     before = _helper_states(objects.values())
     second = _helper_output(tmp_path, "second")
 
-    _helper_commit(second, cache.hash_directory(second, cache_dir=cache_dir), cache_dir, state_dir)
+    _helper_commit(
+        second,
+        cache.hash_directory(second, cache_dir=cache_dir, view=workspace.DISK),
+        cache_dir,
+        state_dir,
+    )
 
     _helper_assert_copy(tree / "run.sh", objects["run.sh"], executable=True, content=_RUN)
     assert _helper_states(objects.values()) == before
@@ -1261,7 +1292,7 @@ def test_an_object_whose_bytes_changed_outside_pivot_never_leaves_a_symlink_comm
     changed object keeps its bytes and its mode."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     out = _helper_output(tmp_path)
-    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)
     objects = _helper_objects(cache_dir, hashed)
     changed = objects["sub/f.txt"]
     _helper_store_objects(out, hashed, cache_dir, state_dir)
@@ -1289,7 +1320,7 @@ def test_row23_a_repair_over_an_object_whose_bytes_changed_fails_until_the_tree_
     file, and the object still keeps its bytes and its mode."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     first = _helper_output(tmp_path, "first")
-    hashed = cache.hash_directory(first, cache_dir=cache_dir)
+    hashed = cache.hash_directory(first, cache_dir=cache_dir, view=workspace.DISK)
     _helper_commit(first, hashed, cache_dir, state_dir)
     tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
     changed = _helper_objects(cache_dir, hashed)["sub/f.txt"]
@@ -1297,7 +1328,7 @@ def test_row23_a_repair_over_an_object_whose_bytes_changed_fails_until_the_tree_
     _helper_remove_member(tree, "sub/f.txt")
     _helper_change_object(changed)
     second = _helper_output(tmp_path, "second")
-    second_hashed = cache.hash_directory(second, cache_dir=cache_dir)
+    second_hashed = cache.hash_directory(second, cache_dir=cache_dir, view=workspace.DISK)
     written = _helper_written(second)
 
     with pytest.raises(exceptions.CacheRestoreError) as refused:
@@ -1331,12 +1362,12 @@ def test_row25_a_tree_marked_for_another_listing_fails_the_commit_until_tree_and
     and the other listing does not trust it."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     first = _helper_output(tmp_path, "first")
-    hashed = cache.hash_directory(first, cache_dir=cache_dir)
+    hashed = cache.hash_directory(first, cache_dir=cache_dir, view=workspace.DISK)
     _helper_commit(first, hashed, cache_dir, state_dir)
     tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
     other = helpers.mark_for_another_listing(tree)
     second = _helper_output(tmp_path, "second")
-    second_hashed = cache.hash_directory(second, cache_dir=cache_dir)
+    second_hashed = cache.hash_directory(second, cache_dir=cache_dir, view=workspace.DISK)
 
     with pytest.raises(exceptions.CacheRestoreError) as refused:
         _helper_commit(second, second_hashed, cache_dir, state_dir)
@@ -1347,7 +1378,7 @@ def test_row25_a_tree_marked_for_another_listing_fails_the_commit_until_tree_and
 
     assert second.resolve() == tree.resolve()
     assert cache._tree_marker_matches(tree, listing.encode(second_hashed["listing"]))
-    assert not cache._ensure_tree_complete(tree, other, cache_dir, repair=False)
+    assert not cache._ensure_tree_complete(tree, other, cache_dir, repair=False, foresee=None)
 
 
 def test_a_copied_member_with_the_wrong_mode_and_no_object_becomes_a_private_copy(
@@ -1358,7 +1389,7 @@ def test_a_copied_member_with_the_wrong_mode_and_no_object_becomes_a_private_cop
     mode 0o555."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     first = _helper_output(tmp_path, "first")
-    hashed = cache.hash_directory(first, cache_dir=cache_dir)
+    hashed = cache.hash_directory(first, cache_dir=cache_dir, view=workspace.DISK)
     _helper_commit(first, hashed, cache_dir, state_dir)
     tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
     helpers.copy_tree_members(tree, hashed)
@@ -1368,7 +1399,9 @@ def test_a_copied_member_with_the_wrong_mode_and_no_object_becomes_a_private_cop
     _helper_objects(cache_dir, hashed)["run.sh"].unlink()
     wrong = _helper_inode(member)
 
-    assert cache._ensure_tree_complete(tree, hashed["listing"], cache_dir, repair=True)
+    assert cache._ensure_tree_complete(
+        tree, hashed["listing"], cache_dir, repair=True, foresee=None
+    )
 
     found = os.lstat(member)
     assert stat.S_ISREG(found.st_mode)
@@ -1387,7 +1420,7 @@ def test_a_link_error_in_a_repair_fails_the_commit_and_leaves_the_tree_unmarked(
     in the tree."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     first = _helper_output(tmp_path, "first")
-    hashed = cache.hash_directory(first, cache_dir=cache_dir)
+    hashed = cache.hash_directory(first, cache_dir=cache_dir, view=workspace.DISK)
     _helper_commit(first, hashed, cache_dir, state_dir)
     tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
     objects = _helper_objects(cache_dir, hashed)
@@ -1395,7 +1428,7 @@ def test_a_link_error_in_a_repair_fails_the_commit_and_leaves_the_tree_unmarked(
     (tree / "run.sh").chmod(0o444)
     cache._tree_layout_marker(tree).unlink()
     second = _helper_output(tmp_path, "second")
-    second_hashed = cache.hash_directory(second, cache_dir=cache_dir)
+    second_hashed = cache.hash_directory(second, cache_dir=cache_dir, view=workspace.DISK)
     helpers.refuse_links_to(monkeypatch, objects["run.sh"], errno.EIO)
 
     with pytest.raises(OSError) as raised:
@@ -1441,7 +1474,7 @@ def test_a_repair_links_an_object_of_the_legacy_state_directory(
     state_dir = root / "altstate"
     cache_dir = (state_dir / "cache" / "files").resolve()
     first = _helper_output(root, "first")
-    hashed = cache.hash_directory(first, cache_dir=cache_dir)
+    hashed = cache.hash_directory(first, cache_dir=cache_dir, view=workspace.DISK)
     _helper_commit(first, hashed, cache_dir, state_dir)
     tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
     configured = _helper_objects(cache_dir, hashed)["sub/f.txt"]
@@ -1454,7 +1487,9 @@ def test_a_repair_links_an_object_of_the_legacy_state_directory(
     _helper_remove_member(tree, "sub/f.txt")
     links(monkeypatch, legacy)
 
-    assert cache._ensure_tree_complete(tree, hashed["listing"], cache_dir, repair=True)
+    assert cache._ensure_tree_complete(
+        tree, hashed["listing"], cache_dir, repair=True, foresee=None
+    )
 
     member = tree / "sub" / "f.txt"
     assert (_helper_inode(member) == _helper_inode(legacy)) is linked
@@ -1468,7 +1503,7 @@ def test_a_marked_tree_shows_an_object_changed_outside_pivot(tmp_path: pathlib.P
     shows the object's new mode."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     first = _helper_output(tmp_path, "first")
-    hashed = cache.hash_directory(first, cache_dir=cache_dir)
+    hashed = cache.hash_directory(first, cache_dir=cache_dir, view=workspace.DISK)
     _helper_commit(first, hashed, cache_dir, state_dir)
     tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
     _helper_objects(cache_dir, hashed)["run.sh"].chmod(0o444)
@@ -1493,7 +1528,7 @@ def test_row24_a_marked_tree_shows_an_object_whose_bytes_changed_after_the_publi
     object keeps its bytes and its mode, and the tree stays marked."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     out = _helper_output(tmp_path)
-    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)
     _helper_commit(out, hashed, cache_dir, state_dir)
     tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
     changed = _helper_objects(cache_dir, hashed)["sub/f.txt"]
@@ -1510,7 +1545,7 @@ def test_row24_a_marked_tree_shows_an_object_whose_bytes_changed_after_the_publi
     assert (out / "sub" / "f.txt").read_bytes() == _CHANGED
 
     second = _helper_output(tmp_path, "second")
-    second_hashed = cache.hash_directory(second, cache_dir=cache_dir)
+    second_hashed = cache.hash_directory(second, cache_dir=cache_dir, view=workspace.DISK)
     assert second_hashed["record"]["hash"] == hashed["record"]["hash"]
 
     _helper_commit(second, second_hashed, cache_dir, state_dir)
@@ -1522,6 +1557,262 @@ def test_row24_a_marked_tree_shows_an_object_whose_bytes_changed_after_the_publi
     assert cache._tree_layout_marker(tree).exists()
 
 
+# --- A prediction of a restore through an unmarked tree ----------------------------------------
+
+_KILLED_TEMPORARY = ".pivot_tmp_killed0123"
+_OLD_MARKER = ".layout-checked"
+
+
+def _helper_unmark(
+    tree: pathlib.Path, prefix_mode: int, tree_lock: Callable[[pathlib.Path], object]
+) -> None:
+    """Leave the whole tree ``tree`` as pivot 0.3.4's mark leaves it, with an empty
+    ``.layout-checked`` marker and no ``.content-checked`` one, and with ``tree_lock`` applied to
+    the path of the lock beside it, which is removed first. Its prefix directory then holds a
+    killed pivot's temporary and the prefix lock, both untouched for two hours, so the lock
+    records no sweep within the hour, and is this user's at ``prefix_mode``."""
+    cache._tree_layout_marker(tree).unlink()
+    tree.with_name(tree.name + _OLD_MARKER).write_text("")
+    lock = tree.with_name(tree.name + ".lock")
+    lock.unlink()
+    tree_lock(lock)
+    prefix = tree.parent
+    (prefix / _KILLED_TEMPORARY).write_text("")
+    swept = time.time() - 2 * 3600
+    for path in (prefix / cache.PREFIX_LOCK, prefix / _KILLED_TEMPORARY):
+        os.utime(path, (swept, swept))
+    prefix.chmod(prefix_mode)
+
+
+def _helper_unmarked_tree(
+    root: pathlib.Path, prefix_mode: int, tree_lock: Callable[[pathlib.Path], object]
+) -> tuple[pathlib.Path, types.DirHash, listing.DirListing, pathlib.Path]:
+    """A directory committed under a symlink checkout into the cache whose object root is
+    ``root/cache/files``, its output then deleted: the object root, the record, its listing and
+    its whole tree, left as ``_helper_unmark`` leaves one."""
+    cache_dir = root / "cache" / "files"
+    source = root / "source"
+    (source / "sub").mkdir(parents=True)
+    (source / "a.txt").write_bytes(_DATA)
+    (source / "sub" / "b.txt").write_bytes(_RUN)
+    stored = cache.save_to_cache(source, cache_dir, checkout_mode=cache.CheckoutMode.SYMLINK)
+    assert types.is_dir_hash(stored)
+    members = cache.cached_listing(cache_dir, stored)
+    assert members is not None
+    tree = cache.tree_path(cache_dir, stored["hash"])
+    assert source.resolve() == tree.resolve(), "a symlink commit links the whole tree"
+    source.unlink()
+    _helper_unmark(tree, prefix_mode, tree_lock)
+    return cache_dir, stored, members, tree
+
+
+def _helper_cache_entries(
+    cache_root: pathlib.Path,
+) -> dict[str, tuple[str, int, bytes | str | None]]:
+    """Each entry under ``cache_root``, symlinks not followed, by relpath: its type and mode
+    (``stat.filemode``), its mtime, and the bytes of a regular file this user can read or the
+    text of a symlink."""
+    entries = dict[str, tuple[str, int, bytes | str | None]]()
+    for path in sorted(cache_root.rglob("*")):
+        found = os.lstat(path)
+        content: bytes | str | None = None
+        if stat.S_ISREG(found.st_mode) and os.access(path, os.R_OK):
+            content = path.read_bytes()
+        elif stat.S_ISLNK(found.st_mode):
+            content = os.readlink(path)
+        entries[str(path.relative_to(cache_root))] = (
+            stat.filemode(found.st_mode),
+            found.st_mtime_ns,
+            content,
+        )
+    return entries
+
+
+def _helper_foresee_output(
+    out: pathlib.Path,
+    stored: types.DirHash,
+    members: listing.DirListing,
+    cache_dir: pathlib.Path,
+    foreseen: cache.ForeseenRestores,
+) -> object:
+    """A stage output's restore at ``out``, as the walk of a prediction foresees it."""
+    return cache.restore_problem(
+        out, stored, cache_dir, foreseen, members=members, checkout_modes=_SYMLINK
+    )
+
+
+def _helper_foresee_tracked(
+    out: pathlib.Path,
+    stored: types.DirHash,
+    members: listing.DirListing,
+    cache_dir: pathlib.Path,
+    foreseen: cache.ForeseenRestores,
+) -> object:
+    """A missing tracked directory's restore at ``out``, as the dry run's plan foresees it."""
+    return tracked_restore.foresee_restore(
+        out,
+        stored,
+        members,
+        cache_dir,
+        _SYMLINK,
+        foreseen=foreseen,
+        project_root=out.parent,
+    )
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes in a directory whatever its mode")
+@pytest.mark.parametrize(
+    ("prefix_mode", "foreseen_mark", "run_left"),
+    [
+        pytest.param(
+            0o555, (False, True, False), (False, 0o755, True, False, False), id="prefix-0o555"
+        ),
+        pytest.param(
+            0o755, (False, False, False), (False, 0o755, True, False, True), id="prefix-0o755"
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("foresee", "predicted"),
+    [
+        pytest.param(_helper_foresee_output, None, id="stage-output"),
+        pytest.param(
+            _helper_foresee_tracked, tracked_restore.Foresight(None, linked=True), id="tracked"
+        ),
+    ],
+)
+def test_a_prediction_of_a_restore_through_an_unmarked_tree_writes_nothing_in_the_cache(
+    tmp_path: pathlib.Path,
+    foresee: Callable[..., object],
+    predicted: object,
+    prefix_mode: int,
+    foreseen_mark: tuple[bool, bool, bool],
+    run_left: tuple[bool, int, bool, bool, bool],
+) -> None:
+    """A restore through an unmarked tree checks the tree, opens the lock beside it, which it
+    makes where its directory lets it, and marks it; the marker's staging first sweeps the killed
+    pivot's temporary, whose removal in a directory of mode 0o555 sets the directory's owner
+    write bit, and the mark then removes the older pivot's marker. A prediction of that restore,
+    a stage output's or a tracked directory's, leaves every entry of the cache as it was, mode
+    and mtime included, and foresees the restore's outcome and what its mark leaves (the
+    temporary gone, the write bit set where the sweep sets it, the older marker gone) in its
+    view; the run then links the tree and leaves the cache so."""
+    cache_dir, stored, members, tree = _helper_unmarked_tree(
+        tmp_path, prefix_mode, functools.partial(helpers.occupy, kind="nothing")
+    )
+    prefix = tree.parent
+    out = tmp_path / "data" / "out"
+    foreseen = cache.ForeseenRestores({}, workspace.Foreseen.empty(), tmp_path / ".pivot")
+    before = _helper_cache_entries(tmp_path / "cache")
+
+    outcome = foresee(out, stored, members, cache_dir, foreseen)
+
+    assert _helper_cache_entries(tmp_path / "cache") == before, "the prediction wrote the cache"
+    assert outcome == predicted
+    assert (
+        foreseen.workspace.lexists(prefix / _KILLED_TEMPORARY),
+        foreseen.workspace.bit_kept(prefix),
+        foreseen.workspace.lexists(tree.with_name(tree.name + _OLD_MARKER)),
+    ) == foreseen_mark
+    assert cache.restore_from_cache(
+        out,
+        stored,
+        cache_dir,
+        checkout_modes=_SYMLINK,
+        members=members,
+        state_dir=tmp_path / ".pivot",
+    )
+    assert out.resolve() == tree.resolve()
+    assert (
+        os.path.lexists(prefix / _KILLED_TEMPORARY),
+        _helper_mode(prefix),
+        cache._tree_layout_marker(tree).exists(),
+        os.path.lexists(tree.with_name(tree.name + _OLD_MARKER)),
+        os.path.lexists(tree.with_name(tree.name + ".lock")),
+    ) == run_left
+
+
+def _helper_unreadable_lock(lock: pathlib.Path) -> None:
+    helpers.occupy(lock, "regular_file")
+    lock.chmod(0)
+
+
+def _helper_lock_error(kind: str, number: int, lock: pathlib.Path) -> tuple[str, int, str]:
+    """What ``_helper_said`` gives for an ``OSError`` of class ``kind`` and number ``number``
+    naming ``lock``."""
+    return kind, number, str(lock)
+
+
+def _helper_no_error(lock: pathlib.Path) -> None:
+    del lock
+
+
+# Each fault at the tree's lock, and what the restore meets there, given the lock's path
+_TREE_LOCK_FAULTS: dict[str, tuple[Callable[[pathlib.Path], object], Callable[..., object]]] = {
+    "a directory": (
+        functools.partial(helpers.occupy, kind="directory"),
+        functools.partial(_helper_lock_error, "IsADirectoryError", errno.EISDIR),
+    ),
+    "a socket": (
+        functools.partial(helpers.occupy, kind="socket"),
+        functools.partial(_helper_lock_error, "OSError", errno.ENXIO),
+    ),
+    "a symlink to nothing": (
+        functools.partial(helpers.occupy, kind="dangling_symlink"),
+        functools.partial(_helper_lock_error, "FileNotFoundError", errno.ENOENT),
+    ),
+    "a lock this user cannot read": (_helper_unreadable_lock, _helper_no_error),
+}
+
+
+def _helper_said(call: Callable[[], object]) -> tuple[str, int | None, str | None] | None:
+    """What ``call`` gives: None for None or True, the class, number and path of an ``OSError``
+    it returns or raises."""
+    try:
+        given = call()
+    except OSError as error:
+        given = error
+    if isinstance(given, OSError):
+        return type(given).__name__, given.errno, given.filename
+    assert given in (None, True), given
+    return None
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root opens a mode-000 file")
+@pytest.mark.parametrize("fault", list(_TREE_LOCK_FAULTS))
+def test_a_prediction_meets_the_tree_lock_open_the_restore_meets(
+    tmp_path: pathlib.Path, fault: str
+) -> None:
+    """The restore through an unmarked tree opens the lock beside the tree, as the cache's locks
+    open (``cache._open_cache_lock``): a directory, a socket or a symlink to nothing there fails
+    the restore, naming the lock; a lock this user cannot open goes unlocked, as this user cannot
+    write the cache, and the restore links the tree. The prediction meets the same, writing
+    nothing in the cache."""
+    make, meets = _TREE_LOCK_FAULTS[fault]
+    cache_dir, stored, members, tree = _helper_unmarked_tree(tmp_path, 0o755, make)
+    lock = tree.with_name(tree.name + ".lock")
+    out = tmp_path / "data" / "out"
+    foreseen = cache.ForeseenRestores({}, workspace.Foreseen.empty(), tmp_path / ".pivot")
+    before = _helper_cache_entries(tmp_path / "cache")
+
+    predicted = _helper_said(
+        lambda: _helper_foresee_output(out, stored, members, cache_dir, foreseen)
+    )
+
+    assert _helper_cache_entries(tmp_path / "cache") == before, "the prediction wrote the cache"
+    met = _helper_said(
+        lambda: cache.restore_from_cache(
+            out,
+            stored,
+            cache_dir,
+            checkout_modes=_SYMLINK,
+            members=members,
+            state_dir=tmp_path / ".pivot",
+        )
+    )
+    assert [predicted, met] == [meets(lock)] * 2
+
+
 # --- Deleting a project -----------------------------------------------------------------------
 
 
@@ -1531,7 +1822,7 @@ def _helper_project(project: pathlib.Path) -> pathlib.Path:
     project.mkdir()
     cache_dir, state_dir = _helper_cache(project)
     out = _helper_output(project)
-    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir, view=workspace.DISK)
     _helper_commit(out, hashed, cache_dir, state_dir)
     tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
     assert out.resolve() == tree.resolve()

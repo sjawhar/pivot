@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import enum
 import errno
 import fcntl
 import hashlib
 import os
-import pathlib
 import stat
 import time
 from collections.abc import Callable
@@ -19,6 +19,7 @@ from pivot import state_dir as state_dir_mod
 from pivot.storage import workspace
 
 if TYPE_CHECKING:
+    import pathlib
     import threading
 
 
@@ -30,6 +31,10 @@ class LockMode(enum.IntEnum):
 
 
 StatusCallback = Callable[[str, LockMode, float], None]
+
+# flock() fails this way on a filesystem that refuses it: Lustre mounted without `flock`
+# (ENOSYS), NFS when its lock manager does not answer (ENOLCK), some FUSE filesystems.
+NO_FLOCK_ERRNO = frozenset({errno.ENOLCK, errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP})
 
 
 class LockRequest(TypedDict):
@@ -84,16 +89,34 @@ def acquire_problem(
     view: state_dir_mod.View,
 ) -> OSError | None:
     """The error taking the artifact locks of ``requests`` in ``lock_dir`` meets, as reads
+    through ``view`` tell, or None: making ``lock_dir`` and opening each lock file
+    (``_opens_problem``), then the first lock where the filesystem refuses ``flock()``
+    (``flock_refused``, where the open of its lock file lands, resolved through ``view``: a lock
+    file that is a symlink to nothing is made at its target, so that directory's filesystem tells).
+    The run's ``LocalFlockLockService.acquire_many`` raises the first where its make or one of its
+    opens fails (reading the disk, ``workspace.DISK``), and the refusal its first lock meets; a
+    prediction, which takes no lock, raises it where its run would take them, reading the
+    workspace as the run's writes before leave it, so both end with the same error from this one
+    check, the run keeping an orphan with its warning or failing the stage."""
+    problem = _opens_problem(lock_dir, requests, view)
+    if problem is not None or not requests:
+        return problem
+    first = lock_path(lock_dir, min(request["key"] for request in requests))
+    return flock_refused(view.resolve(first))
+
+
+def _opens_problem(
+    lock_dir: pathlib.Path,
+    requests: list[LockRequest],
+    view: state_dir_mod.View,
+) -> OSError | None:
+    """The error making ``lock_dir`` and opening the lock files of ``requests`` meets, as reads
     through ``view`` tell, or None: making ``lock_dir`` (``config.make_dirs``, as
     ``state_dir.made_dirs_problem`` foresees it), named by ``lock_dir`` whichever directory on
     the way fails, then opening each lock file in the order it takes them, to read and write,
-    made where none is, symlinks followed (``open_problem``). The run's
-    ``LocalFlockLockService.acquire_many`` raises it where its make or one of its opens fails
-    (reading the disk, ``workspace.DISK``), and a prediction, which takes no lock, raises it where
-    its run would take them, reading the workspace as the run's writes before leave it, so both
-    end with the same error from this one check. A FIFO opened to read and write does not wait;
-    what only the attempt tells (a full disk, an I/O error, a change between the read and the
-    open) is the run's alone."""
+    made where none is, symlinks followed (``open_problem``). A FIFO opened to read and write does
+    not wait; what only the attempt tells (a full disk, an I/O error, a change between the read
+    and the open) is the run's alone."""
     problem = state_dir_mod.made_dirs_problem(lock_dir, view)
     if problem is not None:
         return OSError(problem.errno, problem.strerror, os.fspath(lock_dir))
@@ -104,40 +127,107 @@ def acquire_problem(
     return None
 
 
+def flock_refused(path: pathlib.Path) -> OSError | None:
+    """The error ``flock()`` meets on ``path``'s filesystem where that filesystem refuses it
+    (``NO_FLOCK_ERRNO``), else None: a shared lock tried without waiting and let go at once, on a
+    file that stands, which this read neither writes nor makes: ``path``, symlinks followed, else
+    the first regular file of the nearest directory above it that stands, else that directory.
+    NFS and FUSE lock a directory on this host alone, so a directory tells only where no file
+    stands. A lock another process holds (``EWOULDBLOCK``) tells the filesystem takes locks;
+    another failure, or no file it can open, tells nothing of a refusal. The run's artifact locks,
+    and the cache's sweep under a prefix lock it makes, take their lock where this finds none
+    refused."""
+    fd: int | None = None
+    with contextlib.suppress(OSError):
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    directory = path.parent
+    while fd is None:
+        try:
+            entries = os.scandir(directory)
+        except (FileNotFoundError, NotADirectoryError):
+            if directory.parent == directory:
+                return None
+            directory = directory.parent
+            continue
+        except OSError:
+            return None
+        with entries:
+            for entry in entries:
+                with contextlib.suppress(OSError):
+                    if entry.is_file(follow_symlinks=False):
+                        fd = os.open(entry.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                        break
+        if fd is None:
+            try:
+                fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            except OSError:
+                return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError as error:
+        return error if error.errno in NO_FLOCK_ERRNO else None
+    else:
+        # A process forked meanwhile shares the descriptor, which a close alone leaves locked
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+    return None
+
+
 def open_problem(path: pathlib.Path, view: state_dir_mod.View) -> OSError | None:
     """The error an open of the lock file ``path`` to read and write, made where none is (mode
     0o644, ``LocalFlockLockService.acquire_many``, ``cache.restore_lock``, the state database's
-    write lock), meets, as reads through ``view`` tell, in the kernel's order: the walk to it,
-    then a directory or a socket there, then a read-only filesystem, then this user's access. A
-    new file needs its directory's (``state_dir.creation_errno``); a symlink to nothing makes its
-    target, so it needs the target's directory, and where that directory is missing the open
-    finds nothing (``ENOENT``)."""
+    write lock), meets, as reads through ``view`` tell, in the kernel's order: the walk to it;
+    the entry at ``path`` (``lstat``), followed where it is a symlink; then a directory or a
+    socket there; then, for a regular file alone, a read-only filesystem (the kernel refuses a
+    write open on one only for a regular file, a directory or a link, so a FIFO or a device
+    there opens); then this user's access. A new file needs its directory's
+    (``state_dir.creation_errno``). A symlink that reaches no entry makes one where its
+    resolution through ``view`` ends (``View.resolve``), so it needs that directory, and the
+    create's own walk can fail first (``View.resolve_problem``: a missing directory or link on
+    the way, one the run's writes before remove included, or a name written as a directory);
+    ``stat`` differs from that walk at the last name (``ENOTDIR`` for a body ``f/`` naming a
+    file, ``ELOOP`` for a link whose body names itself as a directory), so those go to it too."""
     try:
-        mode = view.stat(path).st_mode
+        mode = view.lstat(path).st_mode
     except FileNotFoundError:
-        directory = path.parent
-        if view.lexists(path):
-            directory = pathlib.Path(os.path.realpath(path)).parent
-            if not state_dir_mod.is_dir(view, directory):
-                return state_dir_mod.os_error(errno.ENOENT, path)
-        number = state_dir_mod.creation_errno(directory, view)
-        return None if number is None else state_dir_mod.os_error(number, path)
+        return _creation_problem(path, path.parent, view)
     except OSError as error:
         return error
+    if stat.S_ISLNK(mode):
+        try:
+            mode = view.stat(path).st_mode
+        except OSError as error:
+            if error.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                return error
+            problem = view.resolve_problem(path)
+            if problem is not None:
+                return problem
+            return _creation_problem(path, view.resolve(path).parent, view)
     if stat.S_ISDIR(mode):
         return state_dir_mod.os_error(errno.EISDIR, path)
     if stat.S_ISSOCK(mode):
         return state_dir_mod.os_error(errno.ENXIO, path)
-    try:
-        read_only = state_dir_mod.on_read_only(path)
-    except OSError:
-        # A filesystem that gives no statfs: no read tells a read-only mount there
-        read_only = False
-    if read_only:
-        return state_dir_mod.os_error(errno.EROFS, path)
+    if stat.S_ISREG(mode):
+        try:
+            read_only = state_dir_mod.on_read_only(path)
+        except OSError:
+            # A filesystem that gives no statfs: no read tells a read-only mount there
+            read_only = False
+        if read_only:
+            return state_dir_mod.os_error(errno.EROFS, path)
     if view.access(path, os.R_OK | os.W_OK):
         return None
     return state_dir_mod.os_error(errno.EACCES, path)
+
+
+def _creation_problem(
+    path: pathlib.Path, directory: pathlib.Path, view: state_dir_mod.View
+) -> OSError | None:
+    """The error the open of ``path`` meets making its file in ``directory``
+    (``state_dir.creation_errno``), named by ``path``, or None."""
+    number = state_dir_mod.creation_errno(directory, view)
+    return None if number is None else state_dir_mod.os_error(number, path)
 
 
 # ---------------------------------------------------------------------------
@@ -195,10 +285,12 @@ class LocalFlockLockService:
         The lock directory is made and every lock file opened, made where none is, before any lock
         is taken, so a lock file that cannot be opened ends the acquisition before it waits for
         another key's lock. Any exception there closes what was opened; an ``OSError`` is raised
-        as ``acquire_problem`` names it, the error the run's predictions foresee, else as it is;
-        the lock directory and the lock files opened before it stay, empty, for later runs.
-        Requests are normalized to the strongest mode per key (WRITE > READ) and acquired in
-        sorted key order to avoid deadlocks. A wait for a lock that is not free ends with
+        as ``_opens_problem`` names it, the error the run's predictions foresee
+        (``acquire_problem``), else as it is; the lock directory and the lock files opened before
+        it stay, empty, for later runs. Requests are normalized to the strongest mode per key
+        (WRITE > READ) and acquired in sorted key order to avoid deadlocks. A lock the filesystem
+        refuses raises ``flock()``'s own error, which the predictions foresee for the first lock
+        (``flock_refused``). A wait for a lock that is not free ends with
         ``exceptions.RunStopped`` once ``stop`` is set, every lock taken let go.
         """
         key_to_mode = dict[str, LockMode]()
@@ -218,7 +310,7 @@ class LocalFlockLockService:
             for fd, _key in fds:
                 os.close(fd)
             problem = (
-                acquire_problem(self._lock_dir, requests, workspace.DISK)
+                _opens_problem(self._lock_dir, requests, workspace.DISK)
                 if isinstance(error, OSError)
                 else None
             )

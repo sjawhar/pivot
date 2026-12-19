@@ -75,7 +75,7 @@ from pivot.engine.types import (
 from pivot.executor import core as executor_core
 from pivot.executor import settle, worker
 from pivot.remote import protocol, run_cache
-from pivot.storage import artifact_lock, cache, lock
+from pivot.storage import artifact_lock, cache, lock, workspace
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import (
@@ -134,7 +134,7 @@ class _RunState(Enum):
 
 
 class PredictedRun(NamedTuple):
-    """The run the RPC ``explain`` predicts (``Engine.predicted_run``)."""
+    """The run the RPC ``explain`` predicts (``Engine.predicted_run``, ``RunPrediction``)."""
 
     targets: list[str] | None
     """The stages it takes, resolved: None for every stage, none where a reload left a targeted
@@ -157,6 +157,80 @@ class RerunStages(NamedTuple):
     gone: list[str]
     """Where a targeted session has no target left, each of its targets with why it is gone,
     which the reload logs; else none."""
+
+
+class _RerunScope(NamedTuple):
+    """What names the stages a session's reload reruns (``Engine.rerun_stages``), read from the
+    engine on its event loop (``Engine._rerun_scope``), so that the naming, which reads the disk
+    (``stages``), can run in another thread."""
+
+    all_stages: dict[str, RegistryStageInfo]
+    """Every stage and template of the pipeline, and no instance."""
+    templates: list[str]
+    """The pipeline's templates."""
+    store: Callable[[], store_mod.WorkspaceStore] | None
+    """Makes the store the stages' inputs are checked through, where the rerun leaves out the
+    stages a missing input breaks (across all pipelines with keep-going); else None."""
+    targets: list[str] | None
+    """A targeted session's targets with the stages of each ``pipeline.py`` it names; None for
+    a session of every stage."""
+    current: list[str]
+    """Those of ``targets`` the pipeline still holds (``Engine._current_targets``)."""
+
+    def stages(self) -> RerunStages:
+        """The stages the rerun takes: every one, or the targets the pipeline still holds. With
+        ``store``, the stages a missing dependency breaks are left out, as the disk holds their
+        inputs now (``engine.graph.get_runnable_stages``), unless that leaves none, when every
+        stage stays, and so is each target whose stage is left out."""
+        stages = list(self.all_stages)
+        left_out = dict[str, exceptions.DependencyNotFoundError]()
+        if self.store is not None:
+            runnable = engine_graph.get_runnable_stages(
+                self.all_stages, self.store(), all_pipelines=True, on_error=OnError.KEEP_GOING
+            )
+            left_out = runnable.left_out
+            stages = list(runnable.stages or self.all_stages)
+        if self.targets is None:
+            return RerunStages(stages, [])
+        schedulable = set(stages)
+        kept = [
+            name
+            for name in self.current
+            if registry.run_target(name, self.templates) in schedulable
+        ]
+        if kept:
+            return RerunStages(kept, [])
+        gone = list[str]()
+        for name in self.targets:
+            cause = left_out.get(registry.run_target(name, self.templates))
+            reason = cause.format_user_message() if cause else "no longer in the pipeline"
+            gone.append(display.compose("{name}: {reason}", name=name, reason=reason))
+        return RerunStages([], gone)
+
+
+class RunPrediction(NamedTuple):
+    """The run the RPC ``explain`` predicts, as the engine's state names it on its event loop
+    (``Engine.run_prediction``); ``predicted`` names it whole, reading the disk and no state of
+    the engine, so it can run in the RPC's worker thread."""
+
+    request: RunRequested
+    """Its run options: a one-shot engine's request, or the session's, whose stages ``rerun``
+    names."""
+    leave_out: bool
+    """``PredictedRun.leave_out``."""
+    rerun: _RerunScope | None
+    """What names a session rerun's stages (``_RerunScope.stages``); None for a one-shot
+    engine's run, which ``request`` names."""
+
+    def predicted(self) -> PredictedRun:
+        """The run: a one-shot engine's, as its request took it, else the session's rerun of
+        the stages ``rerun`` names now, as its request names them."""
+        if self.rerun is None:
+            return PredictedRun(self.request["stages"] or None, self.request, self.leave_out)
+        stages = self.rerun.stages().stages
+        request = self.request.copy()
+        request["stages"] = stages
+        return PredictedRun(stages, request, self.leave_out)
 
 
 class _PendingStage(NamedTuple):
@@ -580,7 +654,9 @@ def _read_map_keys(
     default_state_dir = map_run.default_state_dir
     lock_data = decided.locks.get(source.producer)
     if lock_data is None and not map_run.no_commit:
-        lock_data = expansion.stage_lock(producer, default_state_dir).read(cache_dir=files_dir)
+        lock_data = expansion.stage_lock(producer, default_state_dir).read(
+            view=workspace.DISK, cache_dir=files_dir, foresee=None
+        )
     with contextlib.ExitStack() as held:
         if map_run.no_commit:
             output = next(out for out in producer["outs"] if out.identity == source)
@@ -600,6 +676,7 @@ def _read_map_keys(
             published=cache.Published(files_dir),
             resolved=None,
             workspace=map_run.store if map_run.no_commit else None,
+            view=workspace.DISK,
         )
     if isinstance(found.keys, exceptions.PivotError):
         raise found.keys
@@ -667,12 +744,14 @@ def _remove_orphans(
                 producer,
                 default_state_dir=default_state_dir,
                 cache_dir=files_dir,
+                view=workspace.DISK,
             ),
             writes=writes,
             no_commit=map_run.no_commit,
             project_root=map_run.project_root,
             default_state_dir=default_state_dir,
             cache_dir=files_dir,
+            published=cache.Published(files_dir),
         ) as orphaned:
             for instance in orphaned:
                 try:
@@ -863,7 +942,7 @@ class Engine:
     # the run replays its stages too, and a missing input holds it back
     _running_request: RunRequested | None
     # The request of the running or latest run, which the RPC ``explain`` of a one-shot engine
-    # predicts (``predicted_run``)
+    # predicts (``run_prediction``)
     _latest_request: RunRequested | None
     # The request of a run a restart cancelled, merged into the restart only when it replays;
     # an explicit cancel clears it, so that run's own stages stay cancelled
@@ -2047,82 +2126,67 @@ class Engine:
         session's targets, an instance target as given, and the stages of each ``pipeline.py``
         it names, that the pipeline still holds (``_current_targets``). Across all pipelines
         with keep-going, the stages a missing dependency breaks are left out, as the disk holds
-        their inputs now (``engine.graph.get_runnable_stages``), a tracked file the start's own
-        pass finds missing counted as missing wherever a stage reads it, inside a directory it
-        reads too (``start.leave_out_tracked``, which restores nothing, as a session's run
-        restores none), unless that leaves none, when every stage stays, and so is each target
-        whose stage is left out; any other run checks dependencies when it starts. The RPC
-        ``explain`` of a session predicts the run of these (``predicted_run``)."""
+        their inputs now (``engine.graph.get_runnable_stages``), unless that leaves none, when
+        every stage stays, and so is each target whose stage is left out; any other run checks
+        dependencies when it starts. The RPC ``explain`` of a session predicts the run of these
+        (``run_prediction``)."""
+        return self._rerun_scope().stages()
+
+    def _rerun_scope(self) -> _RerunScope:
+        """What names the stages the session's reload reruns (``rerun_stages``), read from the
+        engine: the pipeline's stages and templates, no instance, whether the rerun checks their
+        inputs, and the session's targets."""
         pipeline = self._require_pipeline()
         templates = pipeline.list_templates()
         instances = {name for template in templates for name in pipeline.instances_of(template)}
         all_stages = {
             name: info for name, info in self._get_graph_stages().items() if name not in instances
         }
-        stages = list(all_stages)
-        left_out = dict[str, exceptions.DependencyNotFoundError]()
+        store = None
         if engine_graph.skips_missing_dependencies(
             all_pipelines=self._all_pipelines, on_error=self._session_on_error
         ):
-            store = store_mod.WorkspaceStore(
+            store = functools.partial(
+                store_mod.WorkspaceStore,
                 project_root=project.get_project_root(),
                 pipeline_name=pipeline.name,
                 input_bindings=pipeline.input_bindings,
             )
-            found = start_mod.leave_out_tracked(all_stages, checkout_missing=False)
-            runnable = engine_graph.get_runnable_stages(
-                all_stages,
-                store,
-                all_pipelines=True,
-                on_error=self._session_on_error,
-                missing_tracked=found.missing.paths,
-                restored_tracked=found.restored,
-            )
-            left_out = runnable.left_out
-            stages = list(runnable.stages or all_stages)
         if self._session_targets is None:
-            return RerunStages(stages, [])
-        schedulable = set(stages)
+            return _RerunScope(all_stages, templates, store, None, [])
         targets = list(dict.fromkeys([*self._session_targets, *sorted(self._pipeline_file_stages)]))
-        kept = [
-            name
-            for name in self._current_targets(targets)
-            if registry.run_target(name, templates) in schedulable
-        ]
-        if kept:
-            return RerunStages(kept, [])
-        gone = list[str]()
-        for name in targets:
-            cause = left_out.get(registry.run_target(name, templates))
-            reason = cause.format_user_message() if cause else "no longer in the pipeline"
-            gone.append(display.compose("{name}: {reason}", name=name, reason=reason))
-        return RerunStages([], gone)
+        return _RerunScope(all_stages, templates, store, targets, self._current_targets(targets))
 
-    def predicted_run(self) -> PredictedRun:
-        """The run the RPC ``explain`` predicts (``engine.stage_queries``): in a one-shot engine
-        (``run(exit_on_completion=True)``, as ``pivot repro --tui`` runs one), the run it runs or
-        ran, as it took it (``_latest_request``: that command's targets and options), in
-        leave-out mode where that run's start is (``engine.graph.is_leave_out_mode``); else, and
-        before such an engine takes its run, the session's rerun of the stages a reload reruns
-        (``rerun_stages``), named as its request names them, with the session's run options and
-        error mode."""
+    def run_prediction(self) -> RunPrediction:
+        """The run the RPC ``explain`` predicts (``engine.stage_queries``), as this engine's
+        state names it: in a one-shot engine (``run(exit_on_completion=True)``, as ``pivot repro
+        --tui`` runs one), the run it runs or ran, as it took it (``_latest_request``: that
+        command's targets and options), in leave-out mode where that run's start is
+        (``engine.graph.is_leave_out_mode``); else, and before such an engine takes its run, the
+        session's rerun of the stages a reload reruns (``_rerun_scope``), with the session's run
+        options and error mode. It reads the state the event loop writes, so it runs there;
+        ``RunPrediction.predicted`` names the rerun's stages from the disk, off the loop."""
         latest = self._latest_request
         if self._exit_on_completion and latest is not None:
             on_error = latest["on_error"]
             assert on_error is not None, "_handle_waiting_request gives each request a mode"
-            return PredictedRun(
-                latest["stages"] or None,
+            return RunPrediction(
                 latest,
                 engine_graph.is_leave_out_mode(
                     all_pipelines=self._all_pipelines,
                     on_error=on_error,
                     watching=self._watches_filesystem(),
                 ),
+                None,
             )
-        stages = self.rerun_stages().stages
-        request = self.session_request(stages, force=False, reason="explain")
+        request = self.session_request(None, force=False, reason="explain")
         request["on_error"] = self._session_on_error
-        return PredictedRun(stages, request, False)
+        return RunPrediction(request, False, self._rerun_scope())
+
+    def predicted_run(self) -> PredictedRun:
+        """The run the RPC ``explain`` predicts, named whole (``run_prediction``,
+        ``RunPrediction.predicted``)."""
+        return self.run_prediction().predicted()
 
     def _current_targets(self, names: list[str]) -> list[str]:
         """The names of ``names`` the loaded pipeline still holds, in their order.
@@ -2941,6 +3005,7 @@ class Engine:
                         stage_info,
                         overrides=scope.overrides,
                         project_root=scope.project_root,
+                        view=workspace.DISK,
                         stop=self._settle_stop,
                     ),
                     run_id=scope.run_id,
@@ -3411,6 +3476,8 @@ class Engine:
                     read,
                     keys_by_source=map_run.keys,
                     checks=map_run.checks,
+                    view=workspace.DISK,
+                    foresee=None,
                 )
             )
         except exceptions.RunStopped:
@@ -3656,7 +3723,7 @@ class Engine:
             stage_state_dir = registry.get_stage_state_dir(stage_info, state_dir)
             stages_dir = lock.get_stages_dir(stage_state_dir)
             stage_lock = lock.StageLock(stage_name, stages_dir)
-            lock_data = stage_lock.read()
+            lock_data = stage_lock.read(view=workspace.DISK, foresee=None)
 
             summary = list[OutputChangeSummary]()
             new_hashes = dict[types.ArtifactIdentity, str]()

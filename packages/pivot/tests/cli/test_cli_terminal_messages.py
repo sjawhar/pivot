@@ -246,14 +246,14 @@ def test_nested_mapping_refusal_keeps_layout_and_raw_reason(
     result["not_expanded"]["demo/cut"] = reason
     result["refused"].add("demo/cut")
     row = status.not_expanded_status(result)[0]
-    assert row["reason"] == "Not yet expanded: " + raw
-    assert display.terminal_message(row["reason"]) == "Not yet expanded: " + shown
+    assert row["reason"] == raw
+    assert display.terminal_message(row["reason"]) == shown
     output = io.StringIO()
     console.Console(stream=output, color=False).explain_row(
         console.ExplainRow(status_cli.NOT_EXPANDED_ROW, "demo/cut", row["reason"])
     )
     assert output.getvalue() == (
-        "\nStage: demo/cut\n  Status: NOT YET EXPANDED\n  Reason: Not yet expanded: " + shown + "\n"
+        "\nStage: demo/cut\n  Status: NOT YET EXPANDED\n  Reason: " + shown + "\n"
     )
 
 

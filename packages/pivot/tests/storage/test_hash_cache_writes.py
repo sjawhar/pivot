@@ -11,7 +11,7 @@ import pytest
 import xxhash
 
 from pivot.cli import _checkout_restore
-from pivot.storage import cache, ownership
+from pivot.storage import cache, ownership, workspace
 from pivot.storage import state as state_mod
 from pivot.types import FileHash
 
@@ -36,7 +36,7 @@ def test_hash_directory_commits_one_write_transaction(tmp_path: pathlib.Path) ->
     before = _helper_committed_write_txns(state_dir)
 
     with state_mod.StateDB(state_dir) as state_db:
-        cache.hash_directory(tree, state_db)
+        cache.hash_directory(tree, state_db, view=workspace.DISK)
 
     assert _helper_committed_write_txns(state_dir) - before == 1
     with state_mod.StateDB(state_dir, readonly=True) as state_db:
@@ -216,6 +216,7 @@ def test_a_write_just_after_a_copy_restore_is_not_recorded_as_the_cached_content
             restored=FileHash(hash=file_hash, isexec=False),
             claims=None,
             published=cache.Published(cache_dir),
+            view=workspace.DISK,
         ),
         batch=batch,
     )

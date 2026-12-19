@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from pivot.remote.run_cache import RemoteRef, RowPush
     from pivot.state_dir import View
     from pivot.status import RemoteReads, WalkResult
-    from pivot.storage import listing, track
+    from pivot.storage import listing, lock, track
     from pivot.storage.store import WorkspaceStore
     from pivot.types import ArtifactIdentity, OnError
 
@@ -465,6 +465,7 @@ def own_member_skip(
     *,
     attribute_listing_errors: bool = False,
     refuse_unreadable_lock: bool = False,
+    foresee: lock.ForeseenStores | None,
 ) -> track.PvtSkip:
     """The skip that leaves a stage's own ``*.pvt`` member out of what this command discovers
     (``member_skip.own_member_skip``): the loaded pipeline's stages (none without a pipeline)
@@ -474,7 +475,8 @@ def own_member_skip(
     fails (``ownership.members_reader``). Each ``*.pvt`` in an output of a loaded stage whose
     lock raises ``OSError`` is that stage's, as the run and ``pivot status`` take it;
     ``refuse_unreadable_lock`` (checkout's and verify's, which act on the files) raises that
-    error instead."""
+    error instead. ``foresee`` is how each loaded stage's lock is read
+    (``ownership.locked_output``): ``pivot status``'s writes nothing."""
     from pivot import config
     from pivot.storage import member_skip
 
@@ -486,6 +488,7 @@ def own_member_skip(
         cache_dir,
         attribute_listing_errors=attribute_listing_errors,
         refuse_unreadable_lock=refuse_unreadable_lock,
+        foresee=foresee,
     )
 
 
@@ -500,11 +503,12 @@ def restorable_tracked_files(
     """The paths of ``tracked`` (the checkout's discovered ``.pvt`` files) the workspace lacks
     whose objects the cache at ``cache_dir`` (the cache object root) holds: a file's object, or
     a directory's listing and every file object it names; with each directory that the restore
-    with ``checkout_modes`` links as the cache's whole tree, and each directory the restores make
-    writable. A checkout with no targets restores them before any stage reads them, so its
-    expansion of the mapped stages (``expand_mapped_stages``'s ``restorable``) counts them as
-    present at their recorded hash, a linked one as the symlink it becomes, and starts from those
-    write bits. Checkout starts their restores in the order of ``tracked`` (one task per path,
+    with ``checkout_modes`` links as the cache's whole tree, each directory the restores make
+    writable and each entry they delete. A checkout with no targets restores them before any
+    stage reads them, so its expansion of the mapped stages (``expand_mapped_stages``'s
+    ``restorable``) counts them as present at their recorded hash, a linked one as the symlink it
+    becomes, and starts from those write bits and removals. Checkout starts their restores in the
+    order of ``tracked`` (one task per path,
     ``_checkout_restore``), so each is foreseen after the ones before it, through one
     ``cache.ForeseenRestores`` (``executor.tracked_restore.foresee_restore``), as the run's plan
     foresees its restores in its own order; restores that run at once are foreseen as if each
@@ -534,6 +538,7 @@ def restorable_tracked_files(
     files = dict[str, track_mod.PvtData]()
     linked = set[str]()
     foreseen: cache_mod.ForeseenRestores | None = None
+    effects = workspace.Effects.none()
     for path, data in tracked.items():
         present = pathlib.Path(path).exists()
         if present and not force:
@@ -562,22 +567,25 @@ def restorable_tracked_files(
             foreseen = cache_mod.ForeseenRestores(
                 links_refused, workspace.Foreseen.empty(), state_dir()
             )
-        foresight = tracked_restore.foresee_restore(
-            pathlib.Path(path),
-            record,
-            members,
-            cache_dir,
-            checkout_modes,
-            foreseen=foreseen,
-            project_root=project_root,
-        )
+        with foreseen.workspace.recording(effects):
+            foresight = tracked_restore.foresee_restore(
+                pathlib.Path(path),
+                record,
+                members,
+                cache_dir,
+                checkout_modes,
+                foreseen=foreseen,
+                project_root=project_root,
+            )
         if present:
             continue
         files[path] = data
         if foresight.linked:
             linked.add(path)
     writable = frozenset[pathlib.Path]() if foreseen is None else foreseen.workspace.bits()
-    return tracked_restore.RestorableTracked(files, frozenset(linked), writable)
+    return tracked_restore.RestorableTracked(
+        files, frozenset(linked), writable, frozenset(effects.removed)
+    )
 
 
 def _json_default(obj: Any) -> Any:  # noqa: ANN401 - json.dumps default requires Any

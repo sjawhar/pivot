@@ -40,7 +40,7 @@ from pivot.executor import core as executor_core
 from pivot.executor import worker
 from pivot.executor.worker import _reconstruct_list_kwargs
 from pivot.registry import RegistryStageInfo, compute_fingerprint
-from pivot.storage import cache, listing, lock
+from pivot.storage import cache, listing, lock, workspace
 from pivot.storage import store as store_mod
 from tests import deep_input_support, helpers
 from tests import recursion_gc_support as recursion_support
@@ -2211,7 +2211,7 @@ def _helper_execute_compose_stage(
     registered = pipeline.get_stage(stage_name)
     stage_info = executor_core.prepare_worker_info(
         registered,
-        decision_inputs.stage_code(pipeline, registered, tmp_path),
+        decision_inputs.stage_code(pipeline, registered, tmp_path, view=workspace.DISK),
         overrides={},
         run_id="test_run",
         force=False,
@@ -2251,11 +2251,13 @@ def test_stage_returning_path_takes_ownership_of_file_and_directory(
     stage_lock = lock.StageLock(
         "pathret/_helper_path_write_dir", lock.get_stages_dir(tmp_path / ".pivot")
     )
-    dir_lock = stage_lock.read()
+    dir_lock = stage_lock.read(view=workspace.DISK, foresee=None)
     assert dir_lock is not None, "Directory-returning stage should write a lock file"
     dir_identity, dir_hash = next(iter(dir_lock["output_hashes"].items()))
     assert types.is_dir_hash(dir_hash), "Directory output should be recorded as a listing record"
-    members = listing.read(stage_lock.output_listing_path(dir_identity), dir_hash, None)
+    members = listing.read(
+        stage_lock.output_listing_path(dir_identity), dir_hash, None, view=workspace.DISK
+    )
     assert sorted(entry["relpath"] for entry in members["files"]) == ["a.txt", "sub/b.txt"]
 
     read_result = _helper_execute_compose_stage(

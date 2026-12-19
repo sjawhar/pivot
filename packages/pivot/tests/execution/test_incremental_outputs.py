@@ -9,7 +9,7 @@ import yaml
 
 from pivot import loaders, types
 from pivot.executor import worker
-from pivot.storage import cache, listing, lock
+from pivot.storage import cache, listing, lock, workspace
 from tests import helpers
 
 
@@ -222,7 +222,7 @@ def test_incremental_missing_cache_reports_recovery_steps(
     assert initial["status"] is types.StageStatus.RAN
 
     stage_lock = lock.StageLock("incremental/missing", lock.get_stages_dir(tmp_path / ".pivot"))
-    lock_data = stage_lock.read()
+    lock_data = stage_lock.read(view=workspace.DISK, foresee=None)
     assert lock_data is not None
     output_hash = lock_data["output_hashes"][output.identity]
     cache.remove_output(cache.get_cache_path(worker_env, output_hash["hash"]))
@@ -312,7 +312,7 @@ def test_incremental_directory_restores_a_writable_copy_without_mutating_the_cac
     assert output_path.joinpath("nested", "existing.txt").read_text() == "nested seed updated"
     assert output_path.joinpath("nested", "next.txt").read_text() == "next"
     assert types.is_dir_hash(output_hash)
-    members = listing.read(None, output_hash, worker_env)
+    members = listing.read(None, output_hash, worker_env, view=workspace.DISK)
     cache_files = {
         entry["relpath"]: cache.get_cache_path(worker_env, entry["hash"])
         for entry in members["files"]

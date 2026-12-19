@@ -80,6 +80,10 @@ class StageClaims(TypedDict):
     read from the cache alone."""
     published: cache.Published
     """The cache view at these ownership reads; downloads are recorded only by the row reader."""
+    view: state_dir_mod.View
+    """How the claims read the workspace: a prediction's walk's view, as the run's writes before
+    each read leave it; the disk (``workspace.DISK``) for the run and every command outside a
+    decision."""
 
 
 class ReplacementKind(enum.StrEnum):
@@ -147,7 +151,7 @@ class ForcedRestore(TypedDict):
     decision's for a stage output a prediction restores; for every other restore, which no
     download precedes, the cache at its object root as it stands. A sidecar read takes it here,
     never through ``claims``."""
-    view: NotRequired[state_dir_mod.View]
+    view: state_dir_mod.View
     """How the restore's checks read the workspace: a prediction's restore's, as the run's
     writes before it leave it; the disk (``workspace.DISK``) for every other restore."""
     written: NotRequired[StageMembers]
@@ -196,7 +200,7 @@ def _cached_listing(
     and each is refused as the user's."""
     try:
         files_dir = cache_dir if cache_dir is not None else config.locate_cache_dir() / "files"
-        return listing.read(None, output_hash, files_dir, published=published)
+        return listing.read(None, output_hash, files_dir, view=workspace.DISK, published=published)
     except (
         exceptions.ListingMissingError,
         exceptions.CorruptListingError,
@@ -251,13 +255,18 @@ def _hash_members(
     return {path: frozenset(recorded) for path, recorded in found.items()}
 
 
-def _current_hash(path: pathlib.Path, published: cache.Published) -> str | None:
+def _current_hash(
+    path: pathlib.Path, published: cache.Published, view: state_dir_mod.View
+) -> str | None:
     """The content hash of the file at ``path`` as the run's downloads leave it
     (``cache.hash_file_record``, which reads a symlink to an object a download publishes as that
-    object), or None where no file is there: nothing, a directory, a FIFO, a socket or a device.
-    A regular file there that cannot be read raises."""
+    object), or None where no file is there: nothing, a directory, a FIFO, a socket or a device,
+    and, read through ``view``, an entry the run's writes before the read remove or a link whose
+    resolution meets one (``View.removed``). A regular file there that cannot be read raises."""
+    if view.removed(path):
+        return None
     try:
-        return cache.hash_file_record(path, published=published)["hash"]
+        return cache.hash_file_record(path, published=published, view=view)["hash"]
     except OSError:
         if path.is_file():
             raise
@@ -301,7 +310,11 @@ def stage_members(
     for path, recorded in _hash_members(output_path, hashes, cache_dir, published).items():
         found[path] = set(recorded)
         located = path if moved_to is None else moved_to / path.relative_to(root)
-        content = None if cache_dir is None else _current_hash(located, published)
+        content = (
+            None
+            if claims is None or cache_dir is None
+            else _current_hash(located, published, claims["view"])
+        )
         if content is not None and content not in recorded and published.holds(content):
             found[path].add(content)
     sources = list[StageMembers]()
@@ -389,9 +402,10 @@ def _no_commit_members(
     project_root: pathlib.Path,
     record: types.NoCommitRecord | None,
     published: cache.Published,
+    view: state_dir_mod.View,
 ) -> StageMembers:
     """The ``*.pvt`` members the stage's ``nocommit:`` record lists that still hold what Pivot
-    wrote there, each with that content hash.
+    wrote there, each with that content hash, read through ``view`` (``_current_hash``).
 
     A record outlives a write the lock's outputs later replace, so a member counts only while
     its content is the recorded one: a user's file put at that path later stays the user's.
@@ -402,7 +416,7 @@ def _no_commit_members(
     members = dict[pathlib.Path, frozenset[str]]()
     for relpath, content_hash in record["pvt_members"].items():
         path = root / relpath
-        if _current_hash(path, published) == content_hash:
+        if _current_hash(path, published, view) == content_hash:
             members[path] = frozenset([content_hash])
     return members
 
@@ -416,12 +430,14 @@ def stage_claims(
     recorder: MemberRecorder | None = None,
     listing_readers: Mapping[pathlib.Path, Callable[[], listing.DirListing]] | None = None,
     published: cache.Published,
+    view: state_dir_mod.View,
 ) -> StageClaims:
     """A stage's claims: ``locked`` maps each output path to the hash the stage's lock records
     for it, and ``no_commit_record`` is the stage's ``nocommit:`` record, both read in the cache
-    as the run's downloads leave it (``published``). ``listing_readers`` maps a directory
-    output's path to a reader of the listing committed beside the lock (``listing.read``); each
-    is called at most once, when an output holds a ``*.pvt``."""
+    as the run's downloads leave it (``published``) and the workspace through ``view``.
+    ``listing_readers`` maps a directory output's path to a reader of the listing committed
+    beside the lock (``listing.read``); each is called at most once, when an output holds a
+    ``*.pvt``."""
     readers = {normalized(path): reader for path, reader in (listing_readers or {}).items()}
 
     @functools.cache
@@ -438,11 +454,12 @@ def stage_claims(
 
     return StageClaims(
         locked={normalized(path): output_hash for path, output_hash in locked.items()},
-        no_commit=_no_commit_members(project_root, no_commit_record, published),
+        no_commit=_no_commit_members(project_root, no_commit_record, published, view),
         recorder=recorder,
         cache_dir=cache_dir,
         locked_members=locked_members,
         published=published,
+        view=view,
     )
 
 
@@ -458,7 +475,7 @@ def read_stage_claims(
 ) -> StageClaims:
     """``stage_claims``, reading the stage's ``nocommit:`` record from the StateDB in
     ``state_dir`` (opened read-only, never created; ``state.open_readonly``), in the cache as it
-    stands: no caller reads them inside a decision.
+    stands and the workspace on the disk: no caller reads them inside a decision.
 
     A record that cannot be read (a damaged or unwritable database) is taken as absent: a
     ``*.pvt`` only it lists is then the user's, which every restore refuses, and the members the
@@ -479,6 +496,7 @@ def read_stage_claims(
         recorder=recorder,
         listing_readers=listing_readers,
         published=cache.Published(cache_dir),
+        view=workspace.DISK,
     )
 
 
@@ -489,12 +507,14 @@ def lock_listing_readers(
     cache_dir: pathlib.Path | None,
     *,
     published: cache.Published,
+    view: state_dir_mod.View,
 ) -> dict[pathlib.Path, Callable[[], listing.DirListing]]:
     """For each directory output ``lock_data`` records at one of ``paths``, a reader of its
-    listing: the file committed beside the lock (``StageLock.output_listing_path``), byte-checked,
-    else the cache's copy as the run's downloads leave it (``listing.read`` with ``published``).
-    A lock an older pivot wrote listed each directory inline, and ``StageLock.read`` put that
-    listing in the cache, so only the cache is read (``lock.committed_listing``)."""
+    listing: the file committed beside the lock (``StageLock.output_listing_path``), read through
+    ``view`` and byte-checked, else the cache's copy as the run's downloads leave it
+    (``listing.read`` with ``published``). A lock an older pivot wrote listed each directory
+    inline, and ``StageLock.read`` put that listing in the cache, so only the cache is read
+    (``lock.committed_listing``)."""
     readers: dict[pathlib.Path, Callable[[], listing.DirListing]] = {}
     if lock_data is None:
         return readers
@@ -504,7 +524,7 @@ def lock_listing_readers(
             continue
         committed = lock.committed_listing(lock_data, stage_lock.output_listing_path(identity))
         readers[path] = functools.partial(
-            listing.read, committed, output_hash, cache_dir, published=published
+            listing.read, committed, output_hash, cache_dir, view=view, published=published
         )
     return readers
 
@@ -560,23 +580,25 @@ def is_stage_member(
     cache_dir: pathlib.Path,
 ) -> bool:
     """Whether the ``*.pvt`` at ``pvt_path``, whose bytes are at ``located``, is a member, read in
-    the cache at ``cache_dir`` (the object root) as it stands (``_is_member``)."""
-    return _is_member(pvt_path, data, members, located, cache.Published(cache_dir))
+    the cache at ``cache_dir`` (the object root) and on the disk as they stand (``_is_member``):
+    the start's member check, before the run writes anything."""
+    return _is_member(pvt_path, data, members, located, cache.Published(cache_dir), workspace.DISK)
 
 
-def _is_member(
+def _is_member(  # noqa: PLR0913 - the sidecar beside where its content is read
     pvt_path: pathlib.Path,
     data: track.PvtData | None,
     members: StageMembers,
     located: pathlib.Path,
     published: cache.Published,
+    view: state_dir_mod.View,
 ) -> bool:
     """Whether the ``*.pvt`` at ``pvt_path``, whose bytes are at ``located`` and parse to
     ``data``, is a member: listed, and either unparsed or holding a recorded content as the
-    run's downloads leave it (``published``, ``_current_hash``)."""
+    run's downloads leave it (``published``) and as read through ``view`` (``_current_hash``)."""
     if pvt_path not in members:
         return False
-    return data is None or _current_hash(located, published) in members[pvt_path]
+    return data is None or _current_hash(located, published, view) in members[pvt_path]
 
 
 def _read_sidecar(
@@ -584,14 +606,16 @@ def _read_sidecar(
 ) -> track.PvtData | None:
     """The ``.pvt`` at ``path`` as the run reads it once its downloads and its writes before the
     read ran (``track.read_pvt_file``): a symlink whose resolution the writes remove reads
-    nothing, as the run's read of a link left dangling (``View.removed``); a symlink to an object
-    a download publishes, which the cache lacks now, reads that object's bytes
-    (``cache.Published.linked_bytes``, ``track.read_pvt_bytes``); None where those bytes are not
-    read either."""
-    data = None if view.removed(path) else track.read_pvt_file(path)
+    nothing, as the run's read of a link left dangling (``View.removed``), whatever its target
+    is; a symlink to an object a download publishes, which the cache lacks now, reads that
+    object's bytes (``cache.Published.linked_bytes``, ``track.read_pvt_bytes``); None where
+    those bytes are not read either."""
+    if view.removed(path):
+        return None
+    data = track.read_pvt_file(path)
     if data is not None or not path.is_symlink():
         return data
-    linked = published.linked_bytes(path)
+    linked = published.linked_bytes(path, view)
     return None if linked is None else track.read_pvt_bytes(linked, path)
 
 
@@ -640,7 +664,9 @@ def _find_in_tree(  # noqa: PLR0913 - the walk's place beside what it reads
     """Add to ``found`` each ``*.pvt`` under ``output_path`` that is not one of its members, read
     as the run's downloads leave it (``published``, ``_read_sidecar``, ``_is_member``), and each
     directory there Pivot cannot read, each read through ``view``: a prediction's leaves out,
-    unread, each entry the run's writes before it remove (``View.skipped``).
+    unread, each entry the run's writes before it remove (``View.skipped``), and takes a link
+    whose resolution meets one (``View.removed``), which ``os.walk`` lists as a directory, for
+    the file name the run's walk lists once that link dangles.
 
     ``moved_to`` is where the entry at ``output_path`` is now, when a restore has renamed it
     aside to swap the restored one in: the walk reads it there, and still names each file at its
@@ -662,6 +688,10 @@ def _find_in_tree(  # noqa: PLR0913 - the walk's place beside what it reads
             relative = os.path.relpath(dirpath, walked)
             dirnames[:] = [name for name in dirnames if not skipped(_member(relative, name), True)]
             names = [name for name in filenames if not skipped(_member(relative, name), False)]
+        dangling = [name for name in dirnames if view.removed(pathlib.Path(dirpath) / name)]
+        if dangling:
+            dirnames[:] = [name for name in dirnames if name not in dangling]
+            names = [*names, *dangling]
         for name in names:
             if not name.endswith(".pvt"):
                 continue
@@ -670,7 +700,7 @@ def _find_in_tree(  # noqa: PLR0913 - the walk's place beside what it reads
             data = _read_sidecar(located, published, view)
             if members is None:
                 members = members_of(output_path) if members_of is not None else {}
-            if _is_member(pvt_path, data, members, located, published):
+            if _is_member(pvt_path, data, members, located, published, view):
                 continue
             found[pvt_path] = SidecarOverlap(
                 tracked_path=None if data is None else pvt_path.parent / data["path"],
@@ -695,7 +725,7 @@ def find_output_overlaps(
     members_of: Callable[[pathlib.Path], StageMembers] | None = None,
     *,
     published: cache.Published,
-    view: state_dir_mod.View = workspace.DISK,
+    view: state_dir_mod.View,
 ) -> list[OutputOverlap]:
     """Find what replacing each path would remove or orphan: a user ``.pvt`` sidecar, or a
     directory Pivot cannot read, each ``.pvt`` read as the run's downloads leave the cache
@@ -786,7 +816,7 @@ def refuse_output_replacements(
     members_of: Callable[[pathlib.Path], StageMembers] | None = None,
     *,
     published: cache.Published,
-    view: state_dir_mod.View = workspace.DISK,
+    view: state_dir_mod.View,
 ) -> None:
     """Fail, naming each one, before replacing these paths would remove a user's sidecar, read
     as the run's downloads leave the cache (``published``) and through ``view``
@@ -888,7 +918,7 @@ def _restore_overlaps(
     for its swap. In the latter case, ``moved_to`` makes each reported path read as where it was
     beneath the target, not the temporary backup name.
     """
-    view = target["view"] if "view" in target else workspace.DISK
+    view = target["view"]
     if not view.lexists(entry):
         return []
     replacement = target["replacement"]
@@ -927,6 +957,21 @@ def _replaced_control_directory(
     return path if not path.is_symlink() and path.is_dir() else None
 
 
+class _Protected(NamedTuple):
+    """A location no replacement may reach (``_metadata_controls``, ``control_path_refusal``)."""
+
+    control: pathlib.Path
+    """The control path a refusal names."""
+    value: str
+    """The location, a normalized absolute path, as a string."""
+    prefix: str
+    """``value`` with a separator after it, so a prefix test keeps component boundaries."""
+    inside: bool
+    """Whether a replacement inside the location is refused too: for a control path and where
+    one resolves; not for an entry a control path's resolution only walks through, whose other
+    contents are no control path's."""
+
+
 @functools.lru_cache(maxsize=64)
 def _metadata_controls(
     root: pathlib.Path,
@@ -934,38 +979,67 @@ def _metadata_controls(
     state_root: pathlib.Path,
     cache_root: pathlib.Path,
     layout: naming.StoreLayout,
-) -> tuple[tuple[pathlib.Path, str, str], ...]:
-    """Resolve controls once per logical/physical root, state/cache location and store layout.
+) -> tuple[_Protected, ...]:
+    """Resolve controls once per logical/physical root, state/cache location and store layout:
+    each control path and where it resolves, then each other entry its resolution walks through
+    on the disk (``workspace.walked_entries``), named by the first control path whose walk meets
+    it. Replacing such an entry, or a directory holding it, cuts the control path off as
+    replacing the control path does: a symlink on the way, or a directory the walk leaves again
+    by ``..``. The refusal keeps every write of the run from removing one of them, so the disk
+    shows them as the run and every prediction alike find them.
 
     The physical root and layout are cache-key inputs: repointing a root or linked object store
     must not reuse the controls resolved through its previous binding.
     """
     marker_is_state = state_root.resolve() == (root / ".pivot").resolve()
-    controls = (
-        *(base / ".git" for base in {root, physical_root}),
-        *(base / ".pivot" for base in {root, physical_root} if marker_is_state),
-        *config_io.control_paths(root),
-        *state_dir_mod.control_paths(state_root),
-        lock.get_stages_dir(state_root),
-        *naming.control_paths(cache_root, layout),
+    controls = sorted(
+        {
+            *(base / ".git" for base in {root, physical_root}),
+            *(base / ".pivot" for base in {root, physical_root} if marker_is_state),
+            *config_io.control_paths(root),
+            *state_dir_mod.control_paths(state_root),
+            lock.get_stages_dir(state_root),
+            *naming.control_paths(cache_root, layout),
+        }
     )
-    paths = sorted({location for control in controls for location in (control, control.resolve())})
-    return tuple((path, os.fspath(path), os.path.join(path, "")) for path in paths)
+    resolved = sorted(
+        {location for control in controls for location in (control, control.resolve())}
+    )
+    walked = dict[pathlib.Path, pathlib.Path]()
+    for control in controls:
+        for entry in workspace.walked_entries(control):
+            walked.setdefault(entry, control)
+    kept = set(resolved)
+    return (
+        *(_Protected(path, os.fspath(path), os.path.join(path, ""), True) for path in resolved),
+        *(
+            _Protected(control, os.fspath(entry), os.path.join(entry, ""), False)
+            for entry, control in sorted(walked.items())
+            if entry not in kept
+        ),
+    )
 
 
 def control_path_refusal(
-    project_root: pathlib.Path, replacements: Iterable[Replacement]
+    project_root: pathlib.Path, replacements: Iterable[Replacement], view: state_dir_mod.View
 ) -> exceptions.OutputOwnershipError | None:
     """Refuse actual project controls and replacement of unowned control-named directories.
 
     A tracked file beneath a nested .git/.pivot is data, unless it is in an actual control path.
-    Stage-owned members stay data. Leaf symlinks are replaced, not followed.
+    Stage-owned members stay data. Leaf symlinks are replaced, not followed. A replaced path's
+    directory is resolved through ``view`` (``View.resolve``): a prediction's, so a link the
+    run's writes before the restore remove leads nowhere, as it does for the run; the disk for
+    the run and every command. A replacement that is or holds an entry a control path's
+    resolution walks through is refused as overlapping the way to that control path
+    (``_metadata_controls``).
     """
     root = normalized(project_root)
-    physical_root = root.resolve()
+    physical_root = view.resolve(root)
     state_root = state_dir_mod.locate_state_dir(root)
     cache_root = (
-        config.locate_cache_dir(root) if (root / ".pivot").is_dir() else state_root / "cache"
+        config.locate_cache_dir(root)
+        if state_dir_mod.is_dir(view, root / ".pivot")
+        else state_root / "cache"
     )
     protected = _metadata_controls(
         root, physical_root, state_root, cache_root, naming.store_layout(cache_root)
@@ -974,7 +1048,7 @@ def control_path_refusal(
     for replacement in replacements:
         value = replacement["path"]
         path = normalized(value if value.is_absolute() else root / value)
-        locations = (path, path.parent.resolve() / path.name)
+        locations = (path, view.resolve(path.parent) / path.name)
         control = (
             None
             if replacement["kind"] == ReplacementKind.STAGE_OUTPUT
@@ -983,21 +1057,26 @@ def control_path_refusal(
                 or _replaced_control_directory(locations[1], physical_root)
             )
         )
+        way = False
         if control is None:
             # Like _find_sidecars, compare normalized absolute strings at separator boundaries.
             # Python 3.13's is_relative_to allocates a Path for every ancestor.
             located = [(os.fspath(entry), os.path.join(entry, "")) for entry in locations]
-            control = next(
+            reached = next(
                 (
                     item
-                    for item, value, prefix in protected
+                    for item in protected
                     if any(
-                        entry == value or entry.startswith(prefix) or value.startswith(parent)
+                        entry == item.value
+                        or (item.inside and entry.startswith(item.prefix))
+                        or item.value.startswith(parent)
                         for entry, parent in located
                     )
                 ),
                 None,
             )
+            if reached is not None:
+                control, way = reached.control, not reached.inside
         if (
             control is None
             and replacement["kind"] != ReplacementKind.STAGE_OUTPUT
@@ -1017,8 +1096,9 @@ def control_path_refusal(
                     + f"Git or Pivot control paths: {error}"
                 )
         if control is not None:
+            overlaps = "overlaps the way to control path" if way else "overlaps control path"
             refused.append(
-                f"  - '{display_path(path, root)}' overlaps control path '{display_path(control, root)}'"
+                f"  - '{display_path(path, root)}' {overlaps} '{display_path(control, root)}'"
             )
     if not refused:
         return None
@@ -1063,7 +1143,10 @@ def forced_restore_refusal(
     targets = tuple(targets)
     unchecked = [target for target in targets if not _metadata_preflighted(root, target)]
     if unchecked:
-        refusal = control_path_refusal(root, (target["replacement"] for target in unchecked))
+        # A command's targets read one workspace: its own restores' view
+        view = unchecked[0]["view"]
+        assert all(target["view"] is view for target in unchecked), "the targets share one view"
+        refusal = control_path_refusal(root, (target["replacement"] for target in unchecked), view)
         if refusal is not None:
             return refusal
         for target in unchecked:
@@ -1110,6 +1193,7 @@ def swap_refusal(
                 replacement,
                 Replacement(path=entry, stage=replacement["stage"], kind=replacement["kind"]),
             ),
+            target["view"],
         )
         if refusal is not None:
             return refusal
@@ -1197,7 +1281,11 @@ class MissingTracked(NamedTuple):
 
 
 def tracked_output_refusal(
-    missing: MissingTracked, outputs: Mapping[pathlib.Path, str], project_root: pathlib.Path
+    missing: MissingTracked,
+    outputs: Mapping[pathlib.Path, str],
+    project_root: pathlib.Path,
+    *,
+    view: state_dir_mod.View,
 ) -> exceptions.TrackedFileMissingError | None:
     """The refusal of the stages whose outputs ``outputs`` holds, or None: a path of
     ``missing`` is, lies inside or contains one of those outputs, so that stage's write would
@@ -1209,10 +1297,12 @@ def tracked_output_refusal(
     (``executor.core.verify_tracked_files``), the run's check of a mapped stage's planned
     instances (``Engine._expand_template``) and the dry run's check of both
     (``pivot repro --dry-run``), so all of them agree. With no missing path it reads nothing.
+    Each path is resolved through ``view`` (``_tracked_output_overlaps``): a prediction's, as
+    the run's writes before the check leave the workspace; the disk for the run.
     """
     if not missing.paths:
         return None
-    overlaps = _tracked_output_overlaps(missing.paths, outputs, project_root)
+    overlaps = _tracked_output_overlaps(missing.paths, outputs, project_root, view)
     if not overlaps:
         return None
     return exceptions.TrackedFileMissingError(
@@ -1224,7 +1314,10 @@ def tracked_output_refusal(
 
 
 def _tracked_output_overlaps(
-    missing: Iterable[str], outputs: Mapping[pathlib.Path, str], project_root: pathlib.Path
+    missing: Iterable[str],
+    outputs: Mapping[pathlib.Path, str],
+    project_root: pathlib.Path,
+    view: state_dir_mod.View,
 ) -> dict[str, str]:
     """Say how each missing tracked path overlaps an output, for each one that overlaps one.
 
@@ -1236,9 +1329,10 @@ def _tracked_output_overlaps(
     holds the path, else the first output inside the path (``path_forms.overlapping``). The
     normalized paths are asked first, and the resolved ones only when they overlap no output,
     each form against the outputs' same form: so a description says what both resolve to only
-    where the normalized paths overlap no output.
+    where the normalized paths overlap no output. Each resolved path is ``view``'s
+    (``View.resolve``): a link the run's writes before the check remove leads nowhere.
     """
-    real_outputs = {output: path_forms.resolved(output) for output in outputs}
+    real_outputs = {output: view.resolve(output) for output in outputs}
     lexical = path_forms.parts_trie((output, output) for output in real_outputs)
     resolved = path_forms.parts_trie((real, output) for output, real in real_outputs.items())
     overlaps = dict[str, str]()
@@ -1249,7 +1343,7 @@ def _tracked_output_overlaps(
             relation = _relation(path, output)
             resolves = None
         else:
-            real_path = path_forms.resolved(path)
+            real_path = view.resolve(path)
             output = path_forms.overlapping(resolved, real_path)
             if output is None:
                 continue
@@ -1407,13 +1501,19 @@ def registry_outputs(
 
 
 def locked_output(
-    output_path: pathlib.Path, output: RegistryOutput, cache_dir: pathlib.Path
+    output_path: pathlib.Path,
+    output: RegistryOutput,
+    cache_dir: pathlib.Path,
+    foresee: lock.ForeseenStores | None,
 ) -> LockedOutput:
     """What the stage's lock (``StageLock.read``) records for a registered output: nothing, with
-    the error, when reading that lock raises ``OSError`` (``LockedOutput.unreadable``)."""
+    the error, when reading that lock raises ``OSError`` (``LockedOutput.unreadable``). The lock
+    is read with ``foresee``: a prediction's keeps the listings an older pivot's lock holds
+    inline in its model of the cache, which the output's listing reader reads, writing nothing;
+    None stores them in the cache."""
     stage_lock = lock.StageLock(output.stage_name, lock.get_stages_dir(output.state_dir))
     try:
-        lock_data = stage_lock.read(cache_dir=cache_dir)
+        lock_data = stage_lock.read(cache_dir=cache_dir, view=workspace.DISK, foresee=foresee)
     except OSError as error:
         return LockedOutput(output.stage_name, output.state_dir, None, None, unreadable=error)
     output_hash = (
@@ -1426,7 +1526,8 @@ def locked_output(
         lock_data,
         {output.identity: output_path},
         cache_dir,
-        published=cache.Published(cache_dir),
+        published=cache.Published(cache_dir) if foresee is None else foresee.published,
+        view=workspace.DISK,
     )
     return LockedOutput(output.stage_name, output.state_dir, output_hash, readers.get(output_path))
 
@@ -1434,9 +1535,10 @@ def locked_output(
 def saved_input_warnings(
     project_root: pathlib.Path,
     stages: Mapping[str, RegistryStageInfo],
-    workspace: WorkspaceStore,
+    store: WorkspaceStore,
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path,
+    foresee: lock.ForeseenStores | None,
 ) -> list[str]:
     """One warning per user sidecar already inside or beside an output these stages write.
 
@@ -1444,16 +1546,23 @@ def saved_input_warnings(
     root) draw no warning. The stage's claims are read only for an output that holds a
     ``*.pvt``, so a project with none pays one walk per directory output. Only a run's start, its
     predictions and ``pivot status`` warn, so a stage whose lock raises ``OSError`` claims each
-    ``*.pvt`` in its outputs (``members_reader``).
+    ``*.pvt`` in its outputs (``members_reader``). Each lock is read with ``foresee``
+    (``locked_output``), the cache read as it leaves it.
     """
-    outputs = registry_outputs(stages, workspace.resolve_display_path, default_state_dir)
+    outputs = registry_outputs(stages, store.resolve_display_path, default_state_dir)
     members_of = members_reader(
-        project_root, lambda path: locked_output(path, outputs[path], cache_dir), cache_dir
+        project_root,
+        lambda path: locked_output(path, outputs[path], cache_dir, foresee),
+        cache_dir,
     )
     replacements = [stage_output(path, output.stage_name) for path, output in outputs.items()]
     return [
         _warning(overlap, project_root)
         for overlap in find_output_overlaps(
-            project_root, replacements, members_of, published=cache.Published(cache_dir)
+            project_root,
+            replacements,
+            members_of,
+            published=cache.Published(cache_dir) if foresee is None else foresee.published,
+            view=workspace.DISK,
         )
     ]

@@ -1,20 +1,23 @@
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import stat
+import sys
 from typing import TYPE_CHECKING, Any
 
 import pytest
 import yaml
 
-from pivot.storage import removal
+from pivot import decision_inputs
+from pivot.storage import cache, listing, removal, workspace
 from tests import helpers
 from tests.cli import test_skip_decision_agreement as agreement
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Callable
+    from collections.abc import Callable, Collection
 
 # A stage that fails leaves the others to be decided: under fail-fast the run may stop before it
 # reaches them, while every prediction decides them
@@ -88,14 +91,33 @@ _CUT_READ = (
     + "pipeline.include(inner)\n"
 )
 
+# demo/m writes the metric metrics/demo/m.<ext>
+_CUT_METRIC = (
+    _HEADER
+    + "from pivot import metric\n\n\n"
+    + _CUT_PLAIN
+    + "@stage\n"
+    + "def m(entries: dict[str, int]) -> Annotated[dict[str, int], metric]:\n"
+    + '    return {"m": len(entries)}\n\n\n'
+    + 'with Pipeline("demo/p") as inner:\n'
+    + '    cut(inner.input("plan.yaml", t=dict[str, int]))\n\n'
+    + 'with Pipeline("demo") as pipeline:\n'
+    + '    m(pipeline.input("plan.yaml", t=dict[str, int]))\n\n'
+    + "pipeline.include(inner)\n"
+)
+
+# demo/s writes data/demo/s.yaml, which demo/u reads
 _S = (
     "@stage\n"
     + "def s(entries: dict[str, int]) -> dict[str, int]:\n"
     + '    return {"s": len(entries)}\n\n\n'
+    + "@stage\n"
+    + "def u(counted: dict[str, int]) -> dict[str, int]:\n"
+    + '    return {"u": counted["s"]}\n\n\n'
 )
 _S_PIPELINE = (
     'with Pipeline("demo") as pipeline:\n'
-    + '    s(pipeline.input("plan.yaml", t=dict[str, int]))\n\n'
+    + '    u(s(pipeline.input("plan.yaml", t=dict[str, int])))\n\n'
     + "pipeline.include(inner)\n"
 )
 
@@ -103,7 +125,8 @@ _S_PIPELINE = (
 _META_PVT = "path: meta.txt\nhash: 0123456789abcdef\nsize: 2\n"
 
 # demo/n/sub mapped over plan's files: demo/n/sub@x writes the directory data/demo/n/sub@x,
-# holding meta.txt and its own member meta.txt.pvt; demo/s writes data/demo/s.yaml
+# holding meta.txt and its own member meta.txt.pvt; demo/s writes data/demo/s.yaml, which demo/u
+# reads
 _SUB_PVT_MAPPED = (
     _HEADER
     + "@stage\n"
@@ -141,8 +164,8 @@ _T_OUTER = (
     + "    t(pipeline.map(planned))\n"
 )
 _T_ALONE = _HEADER + _T + _T_OUTER
-# A pipeline named p/t@k maps u over its own plan, so u@j writes data/p/t@k/u@j, inside the
-# output of p/t@k, holding meta.pvt
+# A pipeline named p/t@k maps u over its own plan, so the instance of each key writes
+# data/p/t@k/u@<key>, inside the output of p/t@k, holding meta.pvt
 _T_NESTED = (
     _HEADER
     + _T
@@ -184,7 +207,7 @@ _Q_MAPPED = (
     + '    T(pipeline.map(plan(pipeline.input("plan.yaml", t=dict[str, int]))))\n'
 )
 # q/T no longer mapped (a plot); stage f of a pipeline named q/T@x writes data/q/T@x/f/a.txt
-# and b.txt, inside the output of q/T@x
+# and b.txt, inside the output of q/T@x, and stage g of that pipeline reads a.txt
 _Q_NESTED = (
     _HEADER
     + "class Pair(TypedDict):\n"
@@ -196,12 +219,47 @@ _Q_NESTED = (
     + "@stage\n"
     + "def f(entries: dict[str, int]) -> Pair:\n"
     + '    return {"a": "a\\n", "b": "b\\n"}\n\n\n'
+    + "@stage\n"
+    + "def g(a: str) -> str:\n"
+    + "    return a.upper()\n\n\n"
     + 'with Pipeline("q/T@x") as inner:\n'
-    + '    f(inner.input("plan.yaml", t=dict[str, int]))\n\n'
+    + '    g(f(inner.input("plan.yaml", t=dict[str, int])).a)\n\n'
     + 'with Pipeline("q") as pipeline:\n'
     + '    T(pipeline.input("plan.yaml", t=dict[str, int]))\n\n'
     + "pipeline.include(inner)\n"
 )
+# q/T registered again under the same name with no ``pipeline.map``, writing a plot
+_Q_PLAIN = (
+    _HEADER
+    + "@stage\n"
+    + f"def T(entries: dict[str, int]) -> {_PLOT}:\n"
+    + '    return {"t": len(entries)}\n\n\n'
+    + 'with Pipeline("q") as pipeline:\n'
+    + '    T(pipeline.input("plan.yaml", t=dict[str, int]))\n'
+)
+# q/T registered again with no ``pipeline.map``, writing a plot, and q/M mapped over plan's files
+_Q_PLAIN_MAPS_M = (
+    _HEADER
+    + "@stage\n"
+    + f"def T(entries: dict[str, int]) -> {_PLOT}:\n"
+    + '    return {"t": len(entries)}\n\n\n'
+    + "@stage\n"
+    + "def M(entry: dict[str, int]) -> dict[str, int]:\n"
+    + '    return {"m": entry["value"]}\n\n\n'
+    + 'with Pipeline("q") as pipeline:\n'
+    + '    raw = pipeline.input("plan.yaml", t=dict[str, int])\n'
+    + "    T(raw)\n"
+    + "    M(pipeline.map(plan(raw)))\n"
+)
+
+# The warning of a run, and of each prediction, that keeps q/T@x: its output data/q/T@x is on the
+# way to the state directory .pivot
+_KEPT_ON_THE_WAY = [
+    "Cannot remove 'q/T@x', an instance of 'q/T', which is no longer mapped: Refusing to "
+    + "restore Git or Pivot control paths, even with --force:",
+    "  - 'data/q/T@x' overlaps the way to control path '.pivot'",
+    "Choose a data path outside metadata; correct its .pvt sidecar or stage output declaration.",
+]
 
 # The surfaces of ``agreement._prediction`` that give each stage the words of its decision
 _WORDED = {"api", "status", "status_explain", "rpc", "dry_run", "leave_out"}
@@ -233,14 +291,26 @@ def _placed(directory: pathlib.Path, make: Callable[[], object]) -> None:
         directory.chmod(mode)
 
 
-def _agreed(root: pathlib.Path) -> tuple[agreement._Predicted, agreement._Ran]:
-    """Every surface's prediction of `pivot repro --keep-going`, then that run: each surface
-    names each stage's outcome, run key and stages waited on as the run does."""
-    predicted = agreement._prediction(root, extra=_KEEP_GOING)
-    ran = agreement._run(root, extra=_KEEP_GOING)
-    agreement.assert_agree(predicted, ran)
+def _predicted_and_ran(
+    root: pathlib.Path, refused: Collection[str] = ()
+) -> tuple[agreement._Predicted, agreement._Ran]:
+    """Every surface's prediction of `pivot repro --keep-going`, then that run, which refuses the
+    expansion of each mapped stage of ``refused``."""
+    predicted = agreement._prediction(root, extra=_KEEP_GOING, refused_expansions=refused)
+    ran = agreement._run(root, extra=_KEEP_GOING, refused_expansions=refused)
     assert isinstance(predicted, agreement._Predicted)
     assert isinstance(ran, agreement._Ran)
+    return predicted, ran
+
+
+def _agreed(
+    root: pathlib.Path, refused: Collection[str] = ()
+) -> tuple[agreement._Predicted, agreement._Ran]:
+    """Every surface's prediction of `pivot repro --keep-going`, then that run, which refuses the
+    expansion of each mapped stage of ``refused``: each surface names each stage's outcome, run
+    key and stages waited on as the run does."""
+    predicted, ran = _predicted_and_ran(root, refused)
+    agreement.assert_agree(predicted, ran)
     return predicted, ran
 
 
@@ -251,6 +321,15 @@ def _completed(ran: agreement._Ran, stage: str) -> dict[str, Any]:
         if event["type"] == "stage_complete" and event["stage"] == stage
     ]
     return event
+
+
+def _blocked(ran: agreement._Ran) -> list[str]:
+    """Each stage the run blocks behind a stage it fails, which it never decides."""
+    return sorted(
+        event["stage"]
+        for event in ran.events
+        if event["type"] == "stage_complete" and event["status"] == "blocked"
+    )
 
 
 def _assert_worded_as_the_run(
@@ -287,6 +366,17 @@ def _foreseen_removals(predicted: agreement._Predicted) -> dict[str, list[str]]:
         "dry_run": sorted(document["would_remove"] if "would_remove" in document else {}),
         "status": sorted(row["name"] for row in status["stages"] if row["status"] == "orphaned"),
     }
+
+
+def _removal_refusals(stderr: str) -> list[list[str]]:
+    """Each warning in ``stderr`` that keeps an instance from its removal, by its first line and
+    the two after it, which a control-path refusal fills."""
+    lines = stderr.splitlines()
+    return [
+        lines[index : index + 3]
+        for index, line in enumerate(lines)
+        if line.startswith("Cannot remove '")
+    ]
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-000 file")
@@ -343,6 +433,110 @@ def test_a_directory_dependency_holding_an_unreadable_file_the_start_removes_is_
     assert sorted(os.listdir(out)) == ["f.csv"]
 
 
+def test_a_metric_output_linked_into_an_instance_the_start_removes_is_missing(
+    tmp_path: pathlib.Path,
+) -> None:
+    """demo/p/cut was mapped over key x, so demo/p/cut@x wrote data/demo/p/cut@x.yaml; demo/p/cut
+    is now plain. demo/m's metric output, under its matching lock, is a symlink to that file. The
+    run's start removes demo/p/cut@x, so the link dangles and the run reruns demo/m because its
+    metric output is missing: every prediction reads the link as that removal leaves it, and
+    gives demo/m that reason, with the run's outcome and run key."""
+    root = _project(tmp_path, _CUT_MAPPED, {"x": 1})
+    (root / "pipeline.py").write_text(_CUT_METRIC)
+    agreement._seed(root, "demo/m")
+    (output,) = (root / "metrics" / "demo").glob("m.*")
+    held = root / "data" / "demo" / "p" / "cut@x.yaml"
+    output.unlink()
+    output.symlink_to(os.path.relpath(held, output.parent))
+    assert output.read_bytes() == held.read_bytes()
+
+    predicted, ran = _agreed(root)
+
+    event = _assert_worded_as_the_run(predicted, ran, "demo/m")
+    assert (event["outcome"], event["reason"]) == ("run", "Metric output missing: demo/m"), event
+    assert "demo/p/cut@x" in _removed(ran)
+    assert not os.path.lexists(held)
+
+
+def test_a_committed_listing_linked_into_an_instance_the_start_removes_is_missing(
+    tmp_path: pathlib.Path,
+) -> None:
+    """q/T was mapped over q/plan's files, so q/T@x wrote data/q/T@x; q/T is now plain, and q/M
+    is mapped over q/plan's files. The listing committed beside q/plan's lock is a symlink to a
+    copy of it inside data/q/T@x, and the cache lacks its object. The run's start removes q/T@x,
+    so the link dangles, no place gives the listing, and the run refuses q/M's expansion: every
+    prediction reads the link as that removal leaves it and names q/M `cannot_run` in the run's
+    words, not the instance q/M@x that the link's bytes plan before the removal."""
+    root = _project(tmp_path, _Q_MAPPED, {"x": 1})
+    (committed,) = (root / ".pivot" / "stages" / "q").glob("plan=*.listing")
+    data = committed.read_bytes()
+    copy = root / "data" / "q" / "T@x" / "plan.listing"
+    _placed(copy.parent, lambda: copy.write_bytes(data))
+    target = os.path.relpath(copy, committed.parent)
+    committed.unlink()
+    committed.symlink_to(target)
+    directory_hash = listing.digest(data)
+    cached = cache.get_cache_path(root / ".pivot" / "cache" / "files", directory_hash)
+    _placed(cached.parent, cached.unlink)
+    (root / "pipeline.py").write_text(_Q_PLAIN_MAPS_M)
+
+    predicted, ran = _agreed(root, refused=("q/M",))
+
+    assert ran == {
+        "q/plan": agreement.Seen("skip", ran["q/plan"].run_key, []),
+        "q/T": agreement.Seen("run", ran["q/T"].run_key, []),
+        "q/M": agreement.Seen("cannot_run", None, []),
+    }
+    event = _assert_worded_as_the_run(predicted, ran, "q/M")
+    assert event["reason"] == (
+        f"the listing of 'q/plan' is missing (No listing for directory {directory_hash}: "
+        + f"{committed} is a symlink whose target {target} does not exist, and the cache object "
+        + f"{directory_hash} does not exist): `pivot pull` fetches it from a remote that holds "
+        + "it, and `pivot repro --force q/plan` writes it again"
+    ), event
+    assert _removed(ran) == ["q/T@x"]
+    assert committed.is_symlink() and not committed.exists()
+
+
+def test_a_stage_module_linked_through_an_instance_the_start_removes_is_the_projects(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stage's module lies under a/, a symlink to data/T@x, an old instance's output that is a
+    symlink to a directory outside the project. Its file resolves there, so the source check
+    takes the module for none of the project's (``decision_inputs.used_modules``). Once the
+    run's start removes data/T@x, the file resolves inside the project, and the check takes the
+    module for the project's: a prediction reads that through the view that records the removal
+    (``View.resolve``), as the run reads it on the disk after it."""
+    root = tmp_path.resolve() / "project"
+    outside = tmp_path.resolve() / "outside"
+    outside.mkdir()
+    (outside / "linked_stage_module.py").write_text("def work() -> int:\n    return 1\n")
+    instance = root / "data" / "T@x"
+    instance.parent.mkdir(parents=True)
+    instance.symlink_to(outside)
+    (root / "a").symlink_to(os.path.join("data", "T@x"))
+    spec = importlib.util.spec_from_file_location(
+        "linked_stage_module", root / "a" / "linked_stage_module.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setitem(sys.modules, "linked_stage_module", module)
+    foreseen = workspace.Foreseen.empty()
+    foreseen.remove([instance])
+
+    on_disk = decision_inputs.used_modules(module.work, False, (), {}, root, workspace.DISK)
+    predicted = decision_inputs.used_modules(module.work, False, (), {}, root, foreseen)
+    instance.unlink()
+    ran = decision_inputs.used_modules(module.work, False, (), {}, root, workspace.DISK)
+
+    assert (on_disk[1], predicted[1], ran[1]) == (
+        set(),
+        {"linked_stage_module"},
+        {"linked_stage_module"},
+    )
+
+
 def _helper_into_the_instance(demo: pathlib.Path) -> str:
     """The sidecar's link names demo/n/sub@x's own meta.txt.pvt."""
     del demo
@@ -375,7 +569,9 @@ def test_a_sidecar_linked_through_an_instance_the_start_removes_refuses_the_rest
     a symlink whose resolution goes through demo/n/sub@x (``link``), to a ``.pvt`` naming
     meta.txt. The run's start removes demo/n/sub@x, so the sidecar dangles, may track demo/s's
     output, and the restore refuses (``OutputOwnershipError``): every prediction reads the
-    sidecar as that removal leaves it and foresees the refusal in the run's words."""
+    sidecar as that removal leaves it and foresees the refusal in the run's words. The run then
+    blocks demo/u, which reads that output, so every surface gives demo/u `waits` on demo/s, and
+    each other stage the run's outcome, run key and stages waited on."""
     root = _project(tmp_path, _SUB_PVT_MAPPED, {"x": 1})
     demo = root / "data" / "demo"
     (output,) = [path for path in demo.glob("s.*") if path.suffix != ".pvt"]
@@ -386,8 +582,12 @@ def test_a_sidecar_linked_through_an_instance_the_start_removes_refuses_the_rest
     assert sidecar.read_text() == _META_PVT
     (root / "pipeline.py").write_text(_SUB_PVT_PLAIN)
 
-    predicted, ran = _agreed(root)
+    predicted, ran = _predicted_and_ran(root)
 
+    assert _blocked(ran) == ["demo/u"]
+    waiting = agreement.Seen("waits", None, ["demo/s"])
+    for surface, rows in predicted.items():
+        assert rows == {**ran, "demo/u": waiting}, surface
     event = _assert_worded_as_the_run(predicted, ran, "demo/s")
     assert (event["outcome"], event["status"]) == ("restore", "failed"), event
     assert "demo/n/sub@x" in _removed(ran)
@@ -399,27 +599,30 @@ def test_an_orphan_holding_an_orphan_the_start_removes_goes_at_its_expansion(
     tmp_path: pathlib.Path,
 ) -> None:
     """p/t is mapped over p/plan, whose plan held key k and now holds m: p/t@k is left, its
-    output data/p/t@k holding own.yaml. u, mapped in a pipeline named p/t@k, wrote
-    data/p/t@k/u@j, inside it, holding u@j's member meta.pvt; u is now plain. p/look, mapped
-    over p/plan, reads data/p/t@k/own.yaml. The run's start removes p/t@k/u@j, so the removal
-    of p/t@k at p/t's expansion finds no ``.pvt`` that is not its own, removes it, and p/look@m
-    cannot run. Every prediction checks that removal on the workspace the first one leaves, so
-    it decides p/look@m as the run does and names both removals."""
+    output data/p/t@k holding own.yaml. u, mapped in a pipeline named p/t@k over key j.pvt,
+    wrote the directory data/p/t@k/u@j.pvt, inside it, holding u@j.pvt's member meta.pvt; u is
+    now plain. p/look, mapped over p/plan, reads data/p/t@k/own.yaml. The run's start removes
+    p/t@k/u@j.pvt, so the removal of p/t@k at p/t's expansion finds no ``.pvt`` that is not its
+    own, removes it, and p/look@m cannot run. Every prediction checks that removal on the
+    workspace the first one leaves, so it decides p/look@m as the run does and names both
+    removals. The key ends in ``.pvt`` so that the check of p/t@k must leave the removed
+    directory out of its walk unread, not take its name for a sidecar the removal left
+    dangling."""
     root = _project(tmp_path, _T_ALONE, {"k": 1})
     _plan(root, {"m": 1})
     agreement._seed(root, "p/plan")
-    _plan(root, {"j": 1}, "inner.yaml")
+    _plan(root, {"j.pvt": 1}, "inner.yaml")
     (root / "pipeline.py").write_text(_T_NESTED)
     agreement._seed(root, "p/t@k/u")
     outer = root / "data" / "p" / "t@k"
     assert (outer / "own.yaml").is_file()
-    assert (outer / "u@j" / "meta.pvt").is_file()
+    assert (outer / "u@j.pvt" / "meta.pvt").is_file()
     (root / "pipeline.py").write_text(_T_LOOKS)
 
     predicted, ran = _agreed(root)
 
     assert ran["p/look@m"].outcome == "cannot_run"
-    assert _removed(ran) == ["p/t@k", "p/t@k/u@j"]
+    assert _removed(ran) == ["p/t@k", "p/t@k/u@j.pvt"]
     assert _foreseen_removals(predicted) == dict.fromkeys(("dry_run", "status"), _removed(ran))
     assert not os.path.lexists(outer)
 
@@ -456,19 +659,59 @@ def test_an_output_inside_an_orphan_the_start_removes_restores_past_what_the_orp
     under its matching lock, and what stands at data/q/T@x/f blocks their restore (``block``).
     The run's start removes data/q/T@x whole, that entry with it, so f's restore makes its
     directory again and passes: every prediction checks the restore on the workspace the
-    removal leaves and foresees no failure, in the run's words."""
+    removal leaves and foresees no failure, in the run's words. Stage g, which reads a.txt and
+    whose output the removal takes too, is then restored, on every surface as in the run, never
+    left waiting on f."""
     root = _project(tmp_path, _Q_MAPPED, {"x": 1})
     (root / "pipeline.py").write_text(_Q_NESTED)
-    agreement._seed(root, "q/T@x/f")
+    agreement._seed(root, "q/T@x/g")
     directory = root / "data" / "q" / "T@x" / "f"
     for name in ("a.txt", "b.txt"):
         (directory / name).unlink()
     block(directory)
 
-    predicted, ran = _agreed(root)
+    predicted, ran = _predicted_and_ran(root)
 
+    assert ran["q/T@x/g"].outcome == "restore"
+    decided = {surface: rows["q/T@x/g"] for surface, rows in predicted.items()}
+    assert decided == dict.fromkeys(predicted, ran["q/T@x/g"]), decided
+    agreement.assert_agree(predicted, ran)
     event = _assert_worded_as_the_run(predicted, ran, "q/T@x/f")
     assert (event["outcome"], event["status"] != "failed") == ("restore", True), event
     assert "q/T@x" in _removed(ran)
     assert [(directory / name).read_text() for name in ("a.txt", "b.txt")] == ["a\n", "b\n"]
     assert not (root / "data" / "q" / "T@x" / "own.txt").exists()
+
+
+def test_an_instance_on_the_way_to_the_state_directory_is_kept_with_the_refusal(
+    tmp_path: pathlib.Path,
+) -> None:
+    """q/T was mapped over key x, and q/T@x wrote data/q/T@x; q/T is now plain. data/q/T@x is
+    now a symlink to keep, which holds the state directory as keep/state, and .pivot is a symlink
+    to data/q/T@x/state: every control path in .pivot resolves through q/T@x's output. The run's
+    start refuses to remove that output, as it refuses to remove .pivot, and keeps q/T@x with
+    the refusal's warning, so .pivot still resolves and q/T runs. Every prediction gives that
+    warning in the run's words, removes nothing, and decides each stage as the run does."""
+    root = _project(tmp_path, _Q_MAPPED, {"x": 1})
+    instance = root / "data" / "q" / "T@x"
+    state = root / "keep" / "state"
+    state.parent.mkdir()
+    (root / ".pivot").rename(state)
+    removal.clear_path(instance)
+    instance.symlink_to("../../keep", target_is_directory=True)
+    (root / ".pivot").symlink_to("data/q/T@x/state", target_is_directory=True)
+    (root / "pipeline.py").write_text(_Q_PLAIN)
+
+    predicted, ran = _agreed(root)
+
+    assert ran["q/T"].outcome == "run"
+    assert _removed(ran) == []
+    assert _foreseen_removals(predicted) == dict.fromkeys(("dry_run", "status"), list[str]())
+    assert predicted.leave_out_ran is not None
+    warned = {surface: proc.stderr for surface, proc in predicted.commands.items()}
+    warned["leave_out_ran"] = predicted.leave_out_ran.stderr
+    warned["ran"] = ran.stderr
+    refusals = {surface: _removal_refusals(stderr) for surface, stderr in warned.items()}
+    assert refusals == dict.fromkeys(warned, [_KEPT_ON_THE_WAY]), warned
+    assert (instance.is_symlink(), (root / ".pivot").resolve()) == (True, state.resolve())
+    assert (state / "stages" / "q" / "T@x.lock").is_file()

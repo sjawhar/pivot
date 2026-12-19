@@ -26,7 +26,7 @@ from pivot import (
     source_types,
 )
 from pivot.executor import core, worker
-from pivot.storage import cache
+from pivot.storage import cache, workspace
 from pivot.storage import store as store_mod
 
 if TYPE_CHECKING:
@@ -485,7 +485,7 @@ def _helper_worker_info(root: pathlib.Path, pipeline: compose.Pipeline) -> worke
     stage_info = pipeline.get_stage("row23/stage")
     info = core.prepare_worker_info(
         stage_info,
-        decision_inputs.stage_code(pipeline, stage_info, root),
+        decision_inputs.stage_code(pipeline, stage_info, root, view=workspace.DISK),
         overrides={},
         run_id="untrusted-owner",
         force=False,
@@ -582,6 +582,7 @@ def test_file_hash_keeps_unreadable_for_live_wrapped_untrusted_loader_after_prun
             worker_info["declared_code_files"],
             clean_manifest,
             root,
+            workspace.DISK,
         )
         assert source_races.native_unreadable(checked_manifest) == {helper.name}, checked_manifest
         effective = worker.effective_source_fingerprint(worker_info, clean_manifest)

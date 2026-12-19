@@ -9,6 +9,7 @@ import errno
 import functools
 import os
 import pathlib
+import stat
 from typing import TYPE_CHECKING, NamedTuple, final
 
 from pivot import state_dir as state_dir_mod
@@ -19,8 +20,8 @@ if TYPE_CHECKING:
 
     import pygtrie
 
-# The links one resolution follows before the kernel refuses it (Linux's ``MAXSYMLINKS``); past
-# it the disk's own read gives that refusal
+# The links one resolution follows before the kernel refuses it with ``ELOOP`` (Linux's
+# ``MAXSYMLINKS``)
 _MAX_LINKS = 40
 
 
@@ -57,6 +58,12 @@ class Disk:
         del directory
         return None
 
+    def resolve(self, path: pathlib.Path) -> pathlib.Path:
+        return pathlib.Path(os.path.realpath(path))
+
+    def resolve_problem(self, path: pathlib.Path) -> OSError | None:
+        return _resolution(path, None, whole=False).made
+
 
 DISK = Disk()
 """The disk, as the run reads it."""
@@ -92,9 +99,10 @@ class Foreseen:
     in the run's order, and none it makes after. An entry the run removes is absent, by its path
     and by where it stands, and so is all below it; a read that resolves a symlink on the way to
     a removed entry, or whose target lies in one, reaches nothing, as the run's read of a link
-    left dangling does. A directory's owner write bit a chmod of the run set counts as set, under
-    the name of the directory the chmod reached (``keep_write_bit``). With nothing recorded,
-    each read is the disk's own call, with no path resolved."""
+    left dangling does, and a path resolves (``resolve``) as realpath resolves it once the entry
+    is gone. A directory's owner write bit a chmod of the run set counts as set, under the name
+    of the directory the chmod reached (``keep_write_bit``). With nothing recorded, each read is
+    ``DISK``'s, and resolves no path that ``DISK``'s does not."""
 
     __slots__ = ("_at", "_bits", "_entries", "_recording")
 
@@ -134,10 +142,6 @@ class Foreseen:
         adding them here: for a write whose bits the run keeps only where it meets nothing
         (``add_bits`` of its ``bits`` then)."""
         return Foreseen(self._at, self._entries, set(self._bits))
-
-    def removes_any(self) -> bool:
-        """Whether the record removes any path."""
-        return bool(self._entries)
 
     def bits(self) -> frozenset[pathlib.Path]:
         """Each directory whose owner write bit the record holds set."""
@@ -182,15 +186,22 @@ class Foreseen:
         try:
             yield
         finally:
-            self._recording.remove(effects)
+            # By identity: effects compare by value, and an outer recording can hold equal sets
+            index = len(self._recording) - 1
+            while self._recording[index] is not effects:
+                index -= 1
+            del self._recording[index]
 
     def deletes_entry(self, path: pathlib.Path) -> bool:
         """Whether the record removes the entry at ``path``: it is, or lies inside, a removed path,
-        by its path or where its entry stands. The entry, not what a symlink there names, as
+        by its path or where its entry stands, or the kernel's resolution of its directory meets a
+        removed entry (``_reaches_removed``), a link on the way included, which the disk's own
+        resolution of that directory still passes. The entry, not what a symlink there names, as
         ``lstat`` reads it."""
         return bool(self._entries) and (
             path_forms.enclosing(self._at, path, path_forms.resolved(path.parent) / path.name)
             is not None
+            or self._reaches_removed(path.parent)
         )
 
     def removed(self, path: pathlib.Path) -> bool:
@@ -224,6 +235,16 @@ class Foreseen:
         gone = frozenset("/".join(parts[len(root) :]) for parts in self._entries.keys(prefix=root))
         return functools.partial(_named, gone)
 
+    def resolve(self, path: pathlib.Path) -> pathlib.Path:
+        if not self._entries:
+            return DISK.resolve(path)
+        return _resolution(path, self._entries, whole=True).path
+
+    def resolve_problem(self, path: pathlib.Path) -> OSError | None:
+        if not self._entries:
+            return DISK.resolve_problem(path)
+        return _resolution(path, self._entries, whole=False).made
+
     def _add_bit(self, bit: pathlib.Path) -> None:
         """Record the write bit of the directory named ``bit``, and in each recording where it is
         new."""
@@ -235,38 +256,14 @@ class Foreseen:
 
     def _reaches_removed(self, path: pathlib.Path) -> bool:
         """Whether resolving ``path`` as the kernel does, component by component, each symlink
-        read on the way (``os.readlink``), meets a removed entry: the entry itself, a directory
-        on the way, a link on the way or any part of the link's target. A component the disk
-        cannot read leaves the rest to the disk's own read."""
-        if path_forms.enclosing(self._at, path) is not None:
-            return True
-        if not path.is_absolute():
-            path = pathlib.Path.cwd() / path
-        current = pathlib.Path(path.anchor)
-        pending = list(reversed(path.parts[1:]))
-        links = 0
-        while pending:
-            name = pending.pop()
-            if name == "..":
-                current = current.parent
-                continue
-            candidate = current / name
-            if path_forms.enclosing(self._entries, candidate) is not None:
-                return True
-            try:
-                target = pathlib.PurePath(os.readlink(candidate))
-            except OSError:
-                current = candidate
-                continue
-            links += 1
-            if links > _MAX_LINKS:
-                return False
-            if target.is_absolute():
-                current = pathlib.Path(target.anchor)
-                pending.extend(reversed(target.parts[1:]))
-            else:
-                pending.extend(reversed(target.parts))
-        return False
+        read on the way, meets a removed entry before anything else stops it (``_resolution``):
+        the entry itself, a directory on the way, a link on the way or any part of the link's
+        target. Where the disk stops it first (a missing component, a file on the way, a loop),
+        the disk's own read answers."""
+        return (
+            path_forms.enclosing(self._at, path) is not None
+            or _resolution(path, self._entries, whole=False).removed
+        )
 
 
 def _reached(directory: pathlib.Path) -> pathlib.Path:
@@ -274,3 +271,148 @@ def _reached(directory: pathlib.Path) -> pathlib.Path:
     its path with every symlink resolved (``os.path.realpath``): the one name its write bit is
     kept under. A directory a bind mount shows at a second path keeps a second name."""
     return pathlib.Path(os.path.realpath(directory))
+
+
+class _Link(NamedTuple):
+    """A symlink the walk (``_resolution``) follows, held on its stack below the parts of its
+    target, so the walk knows where that target is resolved: the link, and the count of links
+    followed before it."""
+
+    path: pathlib.Path
+    links: int
+
+
+class _Resolution(NamedTuple):
+    """What resolving a path meets (``_resolution``)."""
+
+    path: pathlib.Path
+    """The path ``os.path.realpath`` gives (``View.resolve``)."""
+    removed: bool
+    """Whether a removed entry stops the kernel's lookup of the path (``os.stat``) before
+    anything on the disk does."""
+    made: OSError | None
+    """The error an open that makes the path's entry meets on its way there
+    (``View.resolve_problem``)."""
+
+
+def walked_entries(path: pathlib.Path) -> tuple[pathlib.Path, ...]:
+    """Each entry the disk's resolution of ``path`` looks up and finds standing, once each, in
+    the order the walk first meets it (``_resolution``, which resolves ``path`` as
+    ``os.path.realpath`` does): each directory and each symlink on the way, ``path``'s own entry
+    included, each named where it stands (its directory resolved, then its name). The kernel's
+    resolution of ``path`` that reaches its end passes each of them where it stands, also a
+    directory the walk leaves again by ``..``."""
+    walked = list[pathlib.Path]()
+    _resolution(path, None, whole=True, walked=walked)
+    return tuple(dict.fromkeys(walked))
+
+
+def _resolution(
+    path: pathlib.Path,
+    entries: pygtrie.Trie[pathlib.Path] | None,
+    *,
+    whole: bool,
+    walked: list[pathlib.Path] | None = None,
+) -> _Resolution:
+    """Resolve ``path`` as Python 3.13's ``os.path.realpath`` does, step for step, where each
+    entry ``entries`` holds (``Foreseen._entries``) is absent with all below it: realpath goes on
+    past an absent component by name. On the way, note where the kernel's resolution stops
+    instead, both for a lookup (``os.stat``) and for an open that makes the entry (``O_CREAT``):
+    a missing or removed component (for the open, one with more after it), one that is no
+    directory with more after it, a directory this user cannot search (``os.lstat``'s error, or
+    ``effective_access`` before ``.`` or ``..``), a loop or more than ``_MAX_LINKS`` links; and,
+    for the open, a last name written as a directory, which it refuses before looking it up.
+    Each resolution stops at the first; unless ``whole``, the walk stops once both have. Each
+    component the walk finds standing joins ``walked``, where given, each time the walk meets
+    it."""
+    text = os.fspath(path)
+    current = pathlib.Path("/" if text.startswith("/") else os.getcwd())
+    rest = list[str | _Link](reversed(text.split("/")))
+    parts = len(rest)
+    names = parts - rest.count("")
+    seen = dict[pathlib.Path, pathlib.Path | None]()
+    inside = dict[pathlib.Path, int]()
+    links = 0
+    looked: int | None = None
+    removed = False
+    made: int | None = None
+    while parts and (whole or looked is None or made is None):
+        part = rest.pop()
+        if isinstance(part, _Link):
+            seen[part.path] = current
+            inside[part.path] = links - part.links
+            continue
+        parts -= 1
+        if not part:
+            continue
+        names -= 1
+        last = not names
+        if part in (".", ".."):
+            if not (looked and made) and not state_dir_mod.effective_access(current, os.X_OK):
+                looked, made = looked or errno.EACCES, made or errno.EACCES
+            elif last:
+                made = made or errno.EISDIR
+            if part == "..":
+                current = current.parent
+            continue
+        candidate = current / part
+        gone = entries is not None and path_forms.enclosing(entries, candidate) is not None
+        try:
+            mode = None if gone else os.lstat(candidate).st_mode
+        except FileNotFoundError:
+            mode = None
+        except OSError as error:
+            looked, made = looked or error.errno, made or error.errno
+            current = candidate
+            continue
+        # Only empty parts after the last name: a trailing slash writes it as a directory
+        as_dir = last and parts > 0
+        if as_dir:
+            made = made or errno.EISDIR
+        if walked is not None and mode is not None:
+            walked.append(candidate)
+        if mode is None:
+            if looked is None:
+                looked, removed = errno.ENOENT, gone
+            if not last:
+                made = made or errno.ENOENT
+            current = candidate
+        elif not stat.S_ISLNK(mode):
+            if not stat.S_ISDIR(mode):
+                if not last or as_dir:
+                    looked = looked or errno.ENOTDIR
+                if not last:
+                    made = made or errno.ENOTDIR
+            current = candidate
+        elif candidate in seen:
+            # realpath takes what the link resolved to, or the link itself inside its own
+            # resolution, where the kernel follows it again and never ends
+            resolved = seen[candidate]
+            if resolved is None:
+                looked, made = looked or errno.ELOOP, made or errno.ELOOP
+                current = candidate
+            else:
+                links += inside[candidate]
+                if links > _MAX_LINKS:
+                    looked, made = looked or errno.ELOOP, made or errno.ELOOP
+                current = resolved
+        else:
+            links += 1
+            if links > _MAX_LINKS:
+                looked, made = looked or errno.ELOOP, made or errno.ELOOP
+            try:
+                target = os.readlink(candidate)
+            except OSError as error:
+                looked, made = looked or error.errno, made or error.errno
+                current = candidate
+                continue
+            if target.startswith("/"):
+                current = pathlib.Path("/")
+            seen[candidate] = None
+            rest.append(_Link(candidate, links - 1))
+            body = target.split("/")
+            rest.extend(reversed(body))
+            parts += len(body)
+            names += len(body) - body.count("")
+    problem = None if made is None else state_dir_mod.os_error(made, path)
+    return _Resolution(current, removed, problem)

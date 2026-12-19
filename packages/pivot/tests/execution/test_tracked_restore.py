@@ -329,7 +329,9 @@ def test_a_failed_restore_over_an_output_is_named_as_failed_not_as_absent_from_t
             _restored(pipeline_dir, outputs)
     finally:
         locked.chmod(0o755)
-    dry_run_refusal = ownership.tracked_output_refusal(found.missing, outputs, pipeline_dir)
+    dry_run_refusal = ownership.tracked_output_refusal(
+        found.missing, outputs, pipeline_dir, view=workspace.DISK
+    )
 
     overlap = "it is inside output 'locked' of stage 'test/locked'"
     if beside_an_absent_file:
@@ -540,7 +542,7 @@ def test_a_tracked_directory_restore_writes_where_its_stale_temporaries_removal_
     """``data`` is this user's, mode 0555, and holds a restore temporary older than an hour, an
     empty directory. Tracked directory ``data/images`` is missing. Its restore first removes that
     temporary, which sets ``data``'s owner write bit, then stages the directory there and restores
-    it. The plan, which foresees that removal's chmods (``cache._stale_cleanup_writable``),
+    it. The plan, which foresees that removal's chmods (``cache._stale_cleanup_foreseen``),
     agrees, and so does each prediction."""
     data = pipeline_dir / "data"
     images = data / "images"
@@ -1145,3 +1147,27 @@ def test_a_tree_the_restore_does_not_link_leaves_a_directory_lacking_a_member_ab
     assert found.missing == missing
     assert list(found.restorable) == []
     assert not os.path.lexists(images)
+
+
+def test_the_leftover_a_planned_restore_clears_first_is_gone_for_the_stages_after_it(
+    pipeline_dir: pathlib.Path, runner: click.testing.CliRunner
+) -> None:
+    """A killed restore of the missing tracked file `data.csv` left its staging entry beside it.
+    The run's --checkout-missing restore clears that entry under the restore lock before it
+    checks the file out, so no stage after it finds the entry in the directory. The plan each
+    prediction makes hands that removal on with the paths it brings back, for the walk's view."""
+    path = pipeline_dir / "data.csv"
+    path.write_text("a,b\n")
+    helpers.track_then_remove(runner, pipeline_dir, "data.csv")
+    leftover = cache.restore_staging_path(path)
+    leftover.write_text("partial")
+
+    found = _predicted(pipeline_dir)
+    assert os.path.lexists(leftover), "the plan clears nothing"
+    _restored(pipeline_dir)
+
+    assert (list(found.restorable), found.restorable_tracked.removed) == (
+        [str(path)],
+        frozenset({leftover}),
+    )
+    assert (os.path.lexists(leftover), path.read_text()) == (False, "a,b\n")

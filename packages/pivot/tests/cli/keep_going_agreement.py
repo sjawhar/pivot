@@ -33,9 +33,10 @@ class _Row(NamedTuple):
 
     kind: _RowKind
     """By its outcome: "decided" (skip, restore, run_cache or run: the run decides the same,
-    with the same run key); "would fail" (cannot_run); and of a row that waits, "not expanded"
-    (a mapped stage's row standing for the instances the run adds), "blocked" (a mapped stage
-    behind one that would fail) or "after upstream" (would run only because a stage upstream
+    with the same run key); "would fail" (cannot_run); and of a row that waits, "blocked" (a
+    mapped stage the run blocks behind a stage or mapped stage it fails or blocks, the one row
+    that names what it waits on), "not expanded" (a mapped stage's row standing for the
+    instances the run adds) or "after upstream" (would run only because a stage upstream
     would)."""
     reason: str
     outcome: str
@@ -44,8 +45,6 @@ class _Row(NamedTuple):
     """Its ``waits_on``, where the row carries the field."""
 
 
-_BLOCKED = re.compile(r"upstream '[^']+' would fail")
-
 _DECISION_FIELDS = ("outcome", "run_key")
 
 
@@ -53,10 +52,10 @@ def _row(entry: dict[str, Any]) -> _Row:
     reason: str = entry["reason"]
     outcome: str = entry["outcome"]
     if outcome == "waits":
-        if reason.startswith(status.NOT_EXPANDED_REASON_PREFIX):
-            kind: _RowKind = "not expanded"
-        elif _BLOCKED.fullmatch(reason):
-            kind = "blocked"
+        if "waits_on" in entry:
+            kind: _RowKind = "blocked"
+        elif reason.startswith(status.NOT_EXPANDED_REASON_PREFIX):
+            kind = "not expanded"
         else:
             kind = "after upstream"
     elif outcome in ("skip", "restore", "run_cache", "run"):
@@ -299,9 +298,9 @@ def _mapped_agrees(
     run's events of it and of the instances it added): `waits` not yet expanded, with no run key
     and no `waits_on`, when the run adds instances and runs or skips each, or fails or blocks it
     (``_UNEXPANDED``); `cannot_run` with no run key or `waits_on` and the run's reason when the
-    run fails it as it expands it, as `stage_decisions` names it; and `waits` behind one that
-    would fail, with no run key, on stages the run fails or blocks (``unproduced``), when the
-    run blocks it."""
+    run fails it as it expands it, as `stage_decisions` names it; and `waits` behind a stage or
+    mapped stage the run fails or blocks, with no run key, on stages the run fails or blocks
+    (``unproduced``), when the run blocks it."""
     own = [outcome for outcome in outcomes if outcome.stage == name]
     added = [outcome for outcome in outcomes if outcome.stage != name]
     waiting = (row.kind, row.outcome, row.run_key, row.waits_on) == (

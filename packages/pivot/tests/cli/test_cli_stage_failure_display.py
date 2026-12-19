@@ -26,6 +26,7 @@ from pivot.cli import errors as cli_errors
 from pivot.cli import verify as verify_mod
 from pivot.remote import config as remote_config
 from pivot.remote import sync as transfer
+from pivot.storage import lock as lock_mod
 from pivot.types import PipelineStatus, PipelineStatusInfo
 
 _PIVOT = str(pathlib.Path(sys.executable).parent / "pivot")
@@ -214,6 +215,7 @@ def test_the_remote_existence_check_keeps_the_text_of_its_cause(
         allow_missing: bool,
         project_root: pathlib.Path,
         tracked_files: object,
+        stores: object,
     ) -> dict[str, list[str]]:
         return {"a000000000000001": ["data/p/big"]}
 
@@ -223,7 +225,13 @@ def test_the_remote_existence_check_keeps_the_text_of_its_cause(
     )
 
     with pytest.raises(exceptions.RemoteError) as raised:
-        verify_mod._verify_stages([cached], tmp_path, True, verify_mod._project_tracked_files(None))
+        verify_mod._verify_stages(
+            [cached],
+            tmp_path,
+            True,
+            verify_mod._project_tracked_files(None),
+            lock_mod.ForeseenStores.apart(None),
+        )
 
     assert str(raised.value) == "Failed to check remote existence: connection reset by peer"
 

@@ -80,12 +80,20 @@ def commit_command(ctx: click.Context, stages: tuple[str, ...]) -> None:
     try:
         if (mapped is None or mapped) and pipeline.list_templates():
             from pivot import status
+            from pivot.engine import start
 
             # The producers are committed now: expand as a run would, through the walk of the
             # plan that refuses nothing, then commit the instances (every stale one, or those
-            # the targets name)
+            # the targets name). Commit removes no instance, so the walk removes none either,
+            # or it would decide a producer on a file still on disk as one already gone
             _, walked = status.walk_decisions(
-                pipeline, mapped, mapped, None, single_stage=False, force=False
+                pipeline,
+                mapped,
+                mapped,
+                None,
+                single_stage=False,
+                force=False,
+                options=start.PredictedRunOptions(removes=False),
             )
             result = walked.mapped
             instances = (

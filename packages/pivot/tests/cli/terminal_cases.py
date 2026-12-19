@@ -487,11 +487,11 @@ _STORAGE_LAYOUT_CASES: tuple[LayoutCase, ...] = (
     ),
     _layout(
         "storage.ownership.control_path_refusal",
-        "from pivot.storage import ownership\n"
+        "from pivot.storage import ownership, workspace\n"
         + "root = pathlib.Path.cwd()\n"
         + "pathlib.Path(field, '.git').mkdir(parents=True)\n"
         + "replacement = ownership.destination(root / field)\n",
-        "ownership.control_path_refusal(root, [replacement]).args[0]",
+        "ownership.control_path_refusal(root, [replacement], workspace.DISK).args[0]",
         "Refusing to restore Git or Pivot control paths, even with --force:\n"
         + "  - '{field}' overlaps control path '{field}/.git'\n"
         + "Choose a data path outside metadata; correct its .pvt sidecar or stage output declaration.",
@@ -509,6 +509,7 @@ _STORAGE_LAYOUT_CASES: tuple[LayoutCase, ...] = (
         "incremental_checks.incremental_refusal",
         "import pivot\nfrom typing import Annotated, TypedDict\n"
         + "from pivot import incremental_checks\nfrom pivot.storage import store\n"
+        + "from pivot.storage import workspace as workspace_mod\n"
         + "Outputs = TypedDict('Outputs', {field: Annotated[str, pivot.incremental]})\n"
         + "@pivot.stage\n"
         + "def grow() -> Outputs:\n    return {}\n"
@@ -517,7 +518,7 @@ _STORAGE_LAYOUT_CASES: tuple[LayoutCase, ...] = (
         + "workspace = store.WorkspaceStore(pathlib.Path.cwd(), 'p', {})\n"
         + "output = workspace.resolve_display_path(info['outs'][0])\n"
         + "output.parent.mkdir(parents=True, exist_ok=True)\noutput.write_text('keep')\n",
-        "incremental_checks.incremental_refusal(['p/grow'], {'p/grow': info}, allow_uncached_incremental=False, force=False).args[0]",
+        "incremental_checks.incremental_refusal(['p/grow'], {'p/grow': info}, allow_uncached_incremental=False, force=False, view=workspace_mod.DISK, foresee=None).args[0]",
         "The following incremental output files exist but are not in cache:\n"
         + "  - p/grow: {{ROOT}}/data/p/grow/{field}.txt\n\n"
         + "Running the pipeline will DELETE these files and they cannot be restored.\n"
@@ -536,10 +537,11 @@ _EXTRA_LAYOUT_CASES: tuple[LayoutCase, ...] = (
         "skip.decide",
         _VALIDATOR_SETUP
         + "from pivot import decision_inputs, skip, types\nfrom pivot.storage import cache, store\n"
+        + "from pivot.storage import workspace as workspace_mod\n"
         + "instance = Model.model_construct(x='old', y='old')\n"
         + "workspace = store.WorkspaceStore(pathlib.Path.cwd(), 'p', {})\n"
         + "record = types.LockData(code_manifest={}, params={}, dep_hashes={}, output_hashes={})\n",
-        "skip.decide(skip.DecisionStage(name='p/s', fingerprint={}, deps={}, outs=[], params_instance=instance, overrides=parameters.ParamsOverrides({'p/s': {'x': 'value', 'y': 'value'}}), incremental=False, unsafe_fingerprint=False, instance_of=None), record, decision_inputs.Observer(workspace, None, state_dir=pathlib.Path('.pivot'), project_root=pathlib.Path.cwd(), published=cache.Published(workspace.cache_dir)), force=False).explanation['reason']",
+        "skip.decide(skip.DecisionStage(name='p/s', fingerprint={}, deps={}, outs=[], params_instance=instance, overrides=parameters.ParamsOverrides({'p/s': {'x': 'value', 'y': 'value'}}), incremental=False, unsafe_fingerprint=False, instance_of=None), record, decision_inputs.Observer(workspace, None, state_dir=pathlib.Path('.pivot'), project_root=pathlib.Path.cwd(), published=cache.Published(workspace.cache_dir), view=workspace_mod.DISK), force=False).explanation['reason']",
         "Invalid params.yaml:\n" + _VALIDATION_LINES,
     ),
     _layout(

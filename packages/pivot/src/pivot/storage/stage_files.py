@@ -6,7 +6,7 @@ import pathlib
 from typing import TYPE_CHECKING, Literal, NamedTuple, overload
 
 from pivot import exceptions, metrics, read_warnings, types
-from pivot.storage import cache, listing, ownership, track, workspace
+from pivot.storage import cache, listing, ownership, track
 from pivot.types import FileHashEntry, HashInfo, LockData, is_dir_hash
 
 if TYPE_CHECKING:
@@ -77,11 +77,13 @@ def stage_claims(
     *,
     stage_lock: lock.StageLock,
     published: cache.Published,
+    view: state_dir_mod.View,
 ) -> ownership.StageClaims:
     """The stage's claims on the ``*.pvt`` files in its workspace outputs
     (``ownership.StageClaims``), from its lock (``stage_lock``, which read ``lock_data``; a
     directory's members from the listing committed beside it) and its ``nocommit:`` record, read
-    in the cache as the run's downloads leave it (``published``; the run's is empty)."""
+    in the cache as the run's downloads leave it (``published``; the run's is empty) and the
+    workspace through ``view`` (a prediction's walk's; the disk for the run)."""
     locked = lock_data["output_hashes"] if lock_data is not None else {}
     paths = {out.identity: store.resolve_display_path(out) for out in outs}
     return ownership.stage_claims(
@@ -91,23 +93,24 @@ def stage_claims(
         cache_dir=store.cache_dir,
         recorder=recorder,
         published=published,
+        view=view,
         listing_readers=ownership.lock_listing_readers(
-            stage_lock, lock_data, paths, store.cache_dir, published=published
+            stage_lock, lock_data, paths, store.cache_dir, published=published, view=view
         ),
     )
 
 
 class _ListingOnce:
     """The listing of directory output ``ref`` at ``record`` as the run reads it once its
-    downloads ran, read at most once: its committed file beside ``listing_lock``, else the
-    cache's object as those downloads leave it, also past a committed file the read refuses
-    (``listing.read`` with ``published``). Hash, count and size refusals name a lock's words with
-    a ``listing_lock``, else ``recorded_by``. An output check's hash reads it for the size of an
-    object a link names (``read``), its restore for its members (``members``), which names a
-    listing that cannot be restored from (the stage runs, which rewrites it) once while the file
-    the read took first is unchanged on disk (``read_warnings.warn_once``). A read that takes
-    the file shows that problem gone, so it is named again if it comes back
-    (``_LISTING_CHECK``)."""
+    downloads ran, read at most once: its committed file beside ``listing_lock``, read through
+    ``view``, else the cache's object as those downloads leave it, also past a committed file the
+    read refuses (``listing.read`` with ``published``). Hash, count and size refusals name a
+    lock's words with a ``listing_lock``, else ``recorded_by``. An output check's hash reads it
+    for the size of an object a link names (``read``), its restore for its members
+    (``members``), which names a listing that cannot be restored from (the stage runs, which
+    rewrites it) once while the file the read took first is unchanged on disk
+    (``read_warnings.warn_once``). A read that takes the file shows that problem gone, so it is
+    named again if it comes back (``_LISTING_CHECK``)."""
 
     def __init__(  # noqa: PLR0913 - the output and its record beside where the run reads it
         self,
@@ -117,6 +120,7 @@ class _ListingOnce:
         record: types.DirHash,
         recorded_by: str,
         published: cache.Published,
+        view: state_dir_mod.View,
     ) -> None:
         self._store: store_mod.WorkspaceStore = store
         self._committed: pathlib.Path | None = (
@@ -127,6 +131,7 @@ class _ListingOnce:
             recorded_by if listing_lock is None else listing.LOCK_OR_PVT_RECORDS
         )
         self._published: cache.Published = published
+        self._view: state_dir_mod.View = view
         self._found: tuple[listing.DirListing | None, exceptions.CorruptListingError | None] | None
         self._found = None
 
@@ -142,6 +147,7 @@ class _ListingOnce:
                 self._committed,
                 self._record,
                 self._store.cache_dir,
+                view=self._view,
                 recorded_by=self._recorded_by,
                 published=self._published,
             )
@@ -210,6 +216,7 @@ def _checked_hash(  # noqa: PLR0913 - the output beside where its check reads it
             published=published,
             listed=listed,
             skipped=view.skipped(output_path),
+            view=view,
         )
     except OSError:
         # An output the check cannot read differs from its lock. A symlink it cannot classify
@@ -238,7 +245,7 @@ def restore_outputs_to_hashes(
     recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
     published: cache.Published,
     foreseen: cache.ForeseenRestores | None = None,
-    view: state_dir_mod.View = workspace.DISK,
+    view: state_dir_mod.View,
     stop: threading.Event | None = None,
 ) -> bool: ...
 
@@ -260,7 +267,7 @@ def restore_outputs_to_hashes(
     recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
     published: cache.Published,
     foreseen: cache.ForeseenRestores | None = None,
-    view: state_dir_mod.View = workspace.DISK,
+    view: state_dir_mod.View,
     stop: threading.Event | None = None,
 ) -> OutputRestoreResult: ...
 
@@ -281,7 +288,7 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
     recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
     published: cache.Published,
     foreseen: cache.ForeseenRestores | None = None,
-    view: state_dir_mod.View = workspace.DISK,
+    view: state_dir_mod.View,
     stop: threading.Event | None = None,
 ) -> bool | OutputRestoreResult:
     """Verify outputs match their recorded records and restore cacheable mismatches. A single
@@ -306,9 +313,10 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
     (``store.WorkspaceStore.restore_problem``), and stops where the restore stops, at the first
     output it cannot get or that holds empty directories its listing does not record: a
     prediction of the restore ends as it ends. A prediction's ``view`` reads the workspace as the
-    run's writes before the stage leave it (the run's is the disk, ``workspace.DISK``): the check
-    hashes an output as they leave it (``_checked_hash``) and the restore's checks read through
-    it.
+    run's writes before the stage leave it, with ``foreseen`` its ``workspace`` (the run's is the
+    disk, ``workspace.DISK``): the check hashes an output as they leave it (``_checked_hash``),
+    the listing committed beside ``listing_lock`` is read through it (``_ListingOnce``), and the
+    restore's checks read through it.
     ``published`` is what the run's downloads put into the cache before it reads
     (``cache.Published``; the run's is empty): the check hashes an output as they leave it, with
     the listing it compares with read first for the size of an object a link names, asks the
@@ -327,7 +335,7 @@ def restore_outputs_to_hashes(  # noqa: PLR0913 - the outputs' records beside ho
         if expected_hash is not None:
             output_path = store.resolve_display_path(ref)
             listed = (
-                _ListingOnce(store, listing_lock, ref, expected_hash, recorded_by, published)
+                _ListingOnce(store, listing_lock, ref, expected_hash, recorded_by, published, view)
                 if is_dir_hash(expected_hash)
                 else None
             )
@@ -409,6 +417,7 @@ def hash_output(
     published: cache.Published,
     listed: Callable[[], listing.DirListing | None] | None = None,
     skipped: ignore.MemberFilter | None = None,
+    view: state_dir_mod.View,
 ) -> tuple[HashInfo, listing.DirListing | None]:
     """Compute output hash without saving to cache, with a directory's listing (None for a
     file).
@@ -419,7 +428,8 @@ def hash_output(
     directory with the listing ``listed`` reads for the size of an object a link names
     (``cache.hash_directory``, ``cache.hash_file_record``), leaving out unread each member
     ``skipped`` names, a prediction's, the members the run removes before the check
-    (``state_dir.View.skipped``).
+    (``state_dir.View.skipped``). Each link is read through ``view``: one whose resolution meets
+    an entry the run removes first dangles, as the run reads it once that removal ran.
     """
     if path.is_dir():
         hashed = cache.hash_directory(
@@ -430,9 +440,12 @@ def hash_output(
             published=published,
             listed=listed,
             ignored=skipped,
+            view=view,
         )
         return hashed["record"], hashed["listing"]
-    return cache.hash_file_record(path, state_db, pending=pending, published=published), None
+    return cache.hash_file_record(
+        path, state_db, pending=pending, published=published, view=view
+    ), None
 
 
 def unreadable_dependency(key: str, error: OSError | exceptions.UnreadableLinkError) -> str:
@@ -473,7 +486,7 @@ def hash_dependencies(
     *,
     hashed_dirs: dict[str, listing.HashedDirectory] | None = None,
     published: cache.Published | None = None,
-    view: state_dir_mod.View = workspace.DISK,
+    view: state_dir_mod.View,
 ) -> tuple[dict[str, HashInfo], list[str], list[str], list[FileHashEntry]]:
     """Hash all dependencies and collect file-hash cache write-backs.
 

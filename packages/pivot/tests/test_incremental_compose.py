@@ -5,6 +5,7 @@ import pytest
 
 import pivot
 from pivot import compose, exceptions, incremental_checks, loaders, project, types
+from pivot.storage import workspace
 
 
 def _incremental_tag() -> object:
@@ -55,7 +56,7 @@ def test_uncached_incremental_output_is_detected_from_artifact_refs(
     monkeypatch.setattr(project, "get_project_root", lambda: tmp_path)
 
     assert incremental_checks.check_uncached_incremental_outputs(
-        [stage_name], {stage_name: pipeline.get_stage(stage_name)}
+        [stage_name], {stage_name: pipeline.get_stage(stage_name)}, workspace.DISK, None
     ) == [(stage_name, str(output_path))]
 
 

@@ -4,13 +4,12 @@
 refusals the start makes in place of the command, and a project file that hides a module the
 run's workers or resource trackers import.
 
-The fixed cases (``_fixed``) run in the normal test job. ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs
-cases 0 to N-1 of the full grid (``_FULL``) in place of the fixed cases, and
-``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; a range that is empty or reaches past the grid
-fails the run, in its coverage test
-(``test_command_start_path_fixed_cases_cover_every_row_surface_mode_and_prediction``). Each
-read-fault case makes every fault at every path its commands read where the variable is set,
-and a covering set of them (``read_faults._helper_covering``) where it is not.
+The fixed cases (``_fixed``) run in the normal test job. ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs,
+beside them, cases 0 to N-1 of the full grid (``_FULL``), and ``PIVOT_DIFFERENTIAL_SEEDS=A:B``
+cases A to B-1; a range that is empty or reaches past the grid fails the run, in its coverage
+test (``test_command_start_path_fixed_cases_cover_every_row_surface_mode_and_prediction``). A
+read-fault case of the range makes every fault at every path its commands read, and each other
+read-fault case a covering set of them (``read_faults._helper_covering``).
 """
 
 from __future__ import annotations
@@ -869,10 +868,13 @@ def _fixed() -> list[_GridCase]:
         _GridCase("tui", "a-stage-to-run", "run test/value --tui --dry-run"),
         _GridCase("tui", "a-stage-to-run", "run test/value --tui --explain"),
     ]
-    return sorted(found, key=_FULL.index)
+    return found
 
 
 _SELECTED = helpers.seeded_cases(_FULL, _fixed())
+
+# The cases of the range alone: a read-fault case of it makes every fault at every path
+_SEEDED = helpers.seeded_cases(_FULL, [])
 
 
 def _selected(test: str) -> list[_GridCase]:
@@ -1120,11 +1122,14 @@ def _fault_cases(
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the modes")
 @pytest.mark.parametrize(
-    "command",
-    [pytest.param(_FAULT_COMMANDS[case.row], id=case.row) for case in _selected("read-faults")],
+    ("command", "whole"),
+    [
+        pytest.param(_FAULT_COMMANDS[case.row], case in _SEEDED, id=case.row)
+        for case in _selected("read-faults")
+    ],
 )
 def test_each_prediction_ends_as_its_run_under_each_read_fault_on_the_way_to_the_start(
-    runner: CliRunner, tmp_path: pathlib.Path, command: tuple[str, ...]
+    runner: CliRunner, tmp_path: pathlib.Path, command: tuple[str, ...], whole: bool
 ) -> None:
     """Under each fault a read shows (`read_faults._FAULTS`, as `test_start_writes_agree` makes
     them at the start's reads), at each path that `pivot repro` or `pivot run`, or a prediction
@@ -1134,9 +1139,10 @@ def test_each_prediction_ends_as_its_run_under_each_read_fault_on_the_way_to_the
     the run does, and refuses as the run does where it does not. So a read that refuses with no
     `raise` of its own (an `OSError` of an open or a stat, an error of the state database's
     open), which the trace counts no step for, refuses alike in each. Each command runs in text
-    mode on the chain project as it was before the first of them, with the fault made anew. In
-    the normal test job the faults made are a covering set of them (`read_faults._helper_to_make`):
-    each path once, and each fault at least once."""
+    mode on the chain project as it was before the first of them, with the fault made anew.
+    Unless the case is ``whole``, one of the range ``PIVOT_DIFFERENTIAL_SEEDS`` names, the
+    faults made are a covering set of them (`read_faults._helper_to_make`): each path once, and
+    each fault at least once."""
     with isolated_pivot_dir(runner, tmp_path) as root:
         _write_project(root, _CHAIN_PIPELINE, {})
         runner.invoke(cli.cli, [*command, "--dry-run"])
@@ -1146,7 +1152,8 @@ def test_each_prediction_ends_as_its_run_under_each_read_fault_on_the_way_to_the
         cases = read_faults._helper_to_make(
             _fault_cases(
                 pristine, [_outcome_under(runner, argv, root, pristine)[1] for argv in argvs]
-            )
+            ),
+            whole=whole,
         )
 
         departures = list[str]()
@@ -1458,11 +1465,13 @@ def test_each_tui_prediction_refuses_a_hidden_dependency_before_its_start(
 def test_command_start_path_fixed_cases_cover_every_row_surface_mode_and_prediction() -> None:
     """The fixed cases (``_fixed``) are cases of the full grid and hold between them each row of
     each test, each surface of the step guard in each mode, and each prediction of
-    ``_PREDICTED_RUNS`` and ``_TUI_PREDICTED_RUNS`` (``_covered``) that the full grid holds; and
-    a set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid, at least one."""
+    ``_PREDICTED_RUNS`` and ``_TUI_PREDICTED_RUNS`` (``_covered``) that the full grid holds; the
+    cases this run takes (``_SELECTED``) hold each of them; and a set
+    ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid, at least one."""
     fixed = _fixed()
     outside = helpers.seeded_range_outside(_FULL)
 
     assert [str(case) for case in fixed if case not in _FULL] == []
     assert sorted(_covered(_FULL) - _covered(fixed)) == []
+    assert [str(case) for case in fixed if case not in _SELECTED] == []
     assert outside is None, outside

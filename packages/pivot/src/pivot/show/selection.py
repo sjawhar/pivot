@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, TypedDict
 from pivot import config, exceptions, git, loaders, project, registry, types
 from pivot.show import common
 from pivot.show import data as data_module
-from pivot.storage import cache, listing, lock, state
+from pivot.storage import cache, listing, lock, state, workspace
 from pivot.types import DataFileFormat
 
 if TYPE_CHECKING:
@@ -342,7 +342,9 @@ def _workspace_members(
     files = list[tuple[str, os.DirEntry[str]]]()
     left_out = list[pathlib.Path]()
     cache_root = cache.resolve_cache_root(cache_dir)
-    cache.walk_artifact_members(os.fspath(location), "", cache_root, files, [], left_out)
+    cache.walk_artifact_members(
+        os.fspath(location), "", cache_root, files, [], left_out, view=workspace.DISK
+    )
     members = list[tuple[str, pathlib.Path, os.stat_result]]()
     for relpath, entry in files:
         file_path = pathlib.Path(entry.path)
@@ -360,7 +362,9 @@ def _workspace_members(
         file_hash = cached.get(file_path)
         if file_hash is None:
             file_hash, _ = cache.hash_file(file_path, pending=pending)
-        if not cache.is_artifact_member_content(file_path, file_hash, cache_root):
+        if not cache.is_artifact_member_content(
+            file_path, file_hash, cache_root, view=workspace.DISK
+        ):
             left_out.append(file_path)
             continue
         result[f"{output['path']}/{relpath}"] = (file_hash, file_path)

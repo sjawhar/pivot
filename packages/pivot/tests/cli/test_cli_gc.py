@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import errno
 import fcntl
-import functools
 import json
 import os
 import shutil
@@ -20,12 +19,12 @@ import yaml
 
 from pivot import display, exceptions, project, run_history, types, yaml_config
 from pivot.storage import cache, gc, lock, naming, state, track
-from tests import deep_input_support, recursion_gc_cases, recursion_gc_support
+from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support
 from tests.cli import gc_project
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Callable, Iterator
+    from collections.abc import Iterator
 
     import click.testing
 
@@ -745,27 +744,6 @@ def test_gc_keeps_what_a_second_projects_locks_name(
     assert "in 2 projects" in result.output, result.output
 
 
-def _helper_access_of_a_setuid_process(
-    marker: pathlib.Path,
-    effective_reads: bool,
-    access: Callable[..., bool],
-    path: str | os.PathLike[str],
-    mode: int,
-    *,
-    dir_fd: int | None = None,
-    effective_ids: bool = False,
-    follow_symlinks: bool = True,
-) -> bool:
-    """``os.access`` in a setuid program whose effective user, the one its opens take, may read
-    and search ``marker`` when ``effective_reads`` holds, and whose real user may when it does
-    not; every other answer is the disk's. Only root can give a test process two such users."""
-    if os.path.realpath(path) == os.path.realpath(marker) and mode & (os.R_OK | os.X_OK):
-        return effective_reads == effective_ids
-    return access(
-        path, mode, dir_fd=dir_fd, effective_ids=effective_ids, follow_symlinks=follow_symlinks
-    )
-
-
 @pytest.mark.parametrize(
     ("effective_reads", "status", "refused", "kept"),
     [
@@ -797,12 +775,8 @@ def test_gc_asks_the_effective_user_whether_a_named_project_is_readable(
         stage_name="other/build",
         outs={None: types.FileHash(hash=published["theirs"], isexec=False)},
     )
-    monkeypatch.setattr(
-        os,
-        "access",
-        functools.partial(
-            _helper_access_of_a_setuid_process, other_root / ".pivot", effective_reads, os.access
-        ),
+    helpers.access_as_a_setuid_process(
+        monkeypatch, other_root / ".pivot", os.R_OK | os.X_OK, effective_may=effective_reads
     )
 
     result = gc_project.run(runner, "--yes", "--grace-hours", "0", "--projects", str(other_root))

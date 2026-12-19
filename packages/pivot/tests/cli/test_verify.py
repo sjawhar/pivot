@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from pivot import cli, compose, exceptions, executor, project
-from pivot.storage import cache, listing, lock, track
+from pivot.storage import cache, listing, lock, track, workspace
 from tests import helpers
 from tests.cli import map_removal_project
 
@@ -88,7 +88,7 @@ def _run_process(pipeline: compose.Pipeline) -> None:
 
 
 def _delete_output_and_cache_entry(pipeline: compose.Pipeline) -> None:
-    lock_data = _process_lock(pipeline).read()
+    lock_data = _process_lock(pipeline).read(view=workspace.DISK, foresee=None)
     assert lock_data is not None
     output_hash = next(iter(lock_data["output_hashes"].values()))
     (pipeline.root / _OUTPUT_REL).unlink()
@@ -158,7 +158,7 @@ def test_verify_stale_code_exits_1(
 
     # Modify the lock file to simulate code change
     stage_lock = _process_lock(mock_discovery)
-    lock_data = stage_lock.read()
+    lock_data = stage_lock.read(view=workspace.DISK, foresee=None)
     assert lock_data is not None
     lock_data["code_manifest"]["process"] = "changed_hash"
     stage_lock.write(lock_data)
@@ -178,7 +178,7 @@ def test_verify_stale_params_exits_1(
 
     # Modify the lock file to simulate params change
     stage_lock = _process_lock(mock_discovery)
-    lock_data = stage_lock.read()
+    lock_data = stage_lock.read(view=workspace.DISK, foresee=None)
     assert lock_data is not None
     lock_data["params"]["new_param"] = "value"
     stage_lock.write(lock_data)
@@ -374,7 +374,7 @@ def test_verify_allow_missing_code_changed_still_fails(
 
     # Modify the lock file to simulate code change
     stage_lock = _process_lock(mock_discovery)
-    lock_data = stage_lock.read()
+    lock_data = stage_lock.read(view=workspace.DISK, foresee=None)
     assert lock_data is not None
     lock_data["code_manifest"]["process"] = "changed_hash"
     stage_lock.write(lock_data)
@@ -604,7 +604,7 @@ def test_verify_allow_missing_uses_pvt_hash_for_nested_dep(
     assert run_result.exit_code == 0, f"Run failed: {run_result.output}"
 
     # Track the directory with a compact record and committed member listing.
-    hashed = cache.hash_directory(data_dir)
+    hashed = cache.hash_directory(data_dir, view=workspace.DISK)
     record = hashed["record"]
     pvt_path = data_dir.parent / "raw.pvt"
     pvt_data = track.PvtData(
