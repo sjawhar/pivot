@@ -1481,19 +1481,20 @@ closures that a class defined twice holds, those owners are named and decide, th
 key first (keys of different names nest, an entry being a name and an item, so their owners lie at
 or above the shortest name); an outer definition that made none of the objects, or that made two
 of them, does not decide; writes built from keys of different names with no owners meet only in
-the entry's text and take a rename; where one object's node holds another in a closure cell or a
-default, itself or as the function of a partial or an `lru_cache` wrapper there, the holder is a
-wrapper and takes `functools.wraps`, unless it applies `functools.wraps` already and is reached
-through a method, which keys it with the function it wraps, so it is to be reached through a
-module-level name (an object reached through a global is not held, and a module in a cell, which
-makes no node, wraps nothing); modules take a rename; classes made without a class statement take a
-class statement each; objects of one kind at one real source line take a definition of their own;
-any others, of different kinds or with no source line among them, take a rename. Where two causes
-meet in one entry, the error gives the fix of one, and the error that follows that fix gives the
-other's. Building the error indexes the reached nodes once per projection, so each owner's objects
-are found once. Under `core.unsafe_fingerprinting` the refusal is a warning and the manifest keeps
-the last write inside one node, the first reached at the join. Manifests cached under a
-`_CACHE_SCHEMA_VERSION` below 50 hold no such check and are not read.
+the entry's text and take a rename; a wrapper that applies `functools.wraps` and is reached through
+a method (its node a bound method whose `wr` edge reaches another of the objects), which keys it
+with the function it wraps, is to be reached through a module-level name; otherwise, where one
+object's node holds another through the closure cells and defaults of its node and of each node
+they reach, there itself, as a partial's function or through an `lru_cache` wrapper, the holder is
+a wrapper and takes `functools.wraps` (an object reached through a global is not held, and a module
+in a cell, which makes no node, wraps nothing); modules take a rename; classes made without a class
+statement take a class statement each; objects of one kind at one real source line take a
+definition of their own; any others, of different kinds or with no source line among them, take a
+rename. Where two causes meet in one entry, the error gives the fix of one, and the error that
+follows that fix gives the other's. Building the error indexes the reached nodes once per
+projection, so each owner's objects are found once. Under `core.unsafe_fingerprinting` the refusal
+is a warning and the manifest keeps the last write inside one node, the first reached at the join.
+Manifests cached under a `_CACHE_SCHEMA_VERSION` below 50 hold no such check and are not read.
 
 ## Comparison with Other Tools
 

@@ -778,14 +778,26 @@ def test_a_preloaded_files_function_and_other_text_given_a_definition_of_its_own
     """The fix the refusal above gives fits it: with the other text's function given a definition
     of its own in the file, under a name of its own, the stage that reaches both functions is
     fingerprinted, and each has a key of its own."""
-    path = tmp_path / "preloaded.py"
+    refused = tmp_path / "refused"
+    refused.mkdir()
+    _, refused_stage = _stage_reaching_both_texts(refused, monkeypatch, text, other_text)
+    with pytest.raises(exceptions.StageDefinitionError) as raised:
+        source_races.fingerprint_stage(refused_stage)
+    own_definition = (
+        "\nFix: give each object a definition of its own, or move the value into the stage's "
+        + "StageParams.\n"
+    )
+    assert own_definition in str(raised.value)
+    fixed = tmp_path / "fixed"
+    fixed.mkdir()
+    path = fixed / "preloaded.py"
     path.write_bytes((text + "\n\n" + other_text.replace("def value(", "def value2(")).encode())
     module = helpers.import_before_recorder(path, monkeypatch)
     _started_now(monkeypatch)
     loaded_source.record_unseen_modules()
     vars(source_races.bridge(monkeypatch)).update(FILES=module.value, OTHER=module.value2)
     stage = source_races.load_stage(
-        tmp_path,
+        fixed,
         monkeypatch,
         b"from reload_bridge import FILES, OTHER\n\n\ndef stage():\n    return FILES(), OTHER()\n",
     )

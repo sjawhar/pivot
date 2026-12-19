@@ -2201,7 +2201,8 @@ class _Held(typing.NamedTuple):
 class _Reached:
     """The nodes a projection reached (`_project`), indexed the first time a shared-key refusal
     looks for their owners (`_shared_key_owners`): the class and function nodes of each key, the
-    edges into each node, and the objects under each owner, found once per projection."""
+    edges into each node, each node's children by the leading steps of their edges, and the
+    objects under each owner, each found once per projection."""
 
     def __init__(self, nodes: list[_Node]) -> None:
         self.nodes = nodes
@@ -2213,6 +2214,7 @@ class _Reached:
             for steps, child in node.children:
                 self.into.setdefault(id(child), []).append((steps, node))
         self._under = dict[int, frozenset[int]]()
+        self._extending = dict[int, dict[tuple[str, ...], list[_Node]]]()
 
     def objects_under(self, owner: _Node) -> frozenset[int]:
         """The objects of `owner`'s node and of each node under it: reached by an edge whose
@@ -2239,12 +2241,22 @@ class _Reached:
             for _, child in node.children:
                 admit(child)
             for steps, parent in self.into.get(id(node), ()):
-                for longer, child in parent.children:
-                    if len(steps) < len(longer) and longer[: len(steps)] == steps:
-                        admit(child)
+                for child in self._children_extending(parent).get(steps, ()):
+                    admit(child)
         found = self._under[id(owner)] = frozenset(
             id(_holder_of(node.obj)) for node in inside.values()
         )
+        return found
+
+    def _children_extending(self, parent: _Node) -> dict[tuple[str, ...], list[_Node]]:
+        """`parent`'s children by each leading part, shorter than the whole, of their edges'
+        steps: the children an edge reaches along a path through the node another edge reaches."""
+        found = self._extending.get(id(parent))
+        if found is None:
+            found = self._extending[id(parent)] = {}
+            for steps, child in parent.children:
+                for end in range(1, len(steps)):
+                    found.setdefault(steps[:end], []).append(child)
         return found
 
 
@@ -2592,34 +2604,57 @@ def _owners_text(owners: list[Any], advice: _SharedKeyAdvice) -> str:
 
 
 def _wrapper_advice(objects: list[tuple[Any, _Node]]) -> _SharedKeyAdvice | None:
-    """The fix where one of `objects` holds another in a closure cell or a default of its node,
-    itself or as the function of a partial or an `lru_cache` wrapper there, by the edges the walk
-    recorded: a wrapper made without `functools.wraps` holds what it wraps, so it takes
-    `functools.wraps`. A wrapper that applies it already and is reached through a method (its node
-    a bound method with a `wr` edge to what it wraps) keeps its function's key, so it is to be
-    reached through a module-level name. A module in a cell makes no node, so it is wrapped by
-    nothing; an object reached through a global is not held. None where no object holds
-    another."""
+    """The fix where one of `objects` wraps another, by the edges the walk recorded. A wrapper
+    that applies `functools.wraps` and is reached through a method (its node a bound method with a
+    `wr` edge to another of `objects`, itself or through an `lru_cache` wrapper) keeps that
+    function's key, so it is to be reached through a module-level name. A wrapper made without
+    `functools.wraps` holds what it wraps (`_holds_another`), so it takes `functools.wraps`. None
+    where no object wraps another."""
     wrapped = {id(obj) for obj, _ in objects}
-    for obj, node in objects:
-        if not isinstance(obj, types.FunctionType):
-            continue
-        for steps, child in node.children:
-            if not steps[0].startswith(("c:", "d:")):
-                continue
-            targets = [child]
-            if type(child.obj) is _LRU_CACHE_TYPE:
-                targets += [below for inner, below in child.children if inner == ("wr",)]
-            if any(
-                _holder_of(target.obj) is not obj and id(_holder_of(target.obj)) in wrapped
-                for target in targets
-            ):
-                if type(node.obj) is types.MethodType and any(
-                    inner == ("wr",) and below is child for inner, below in node.children
-                ):
-                    return _SharedKeyAdvice.METHOD_WRAPPER
-                return _SharedKeyAdvice.WRAPPER
+    functions = [(obj, node) for obj, node in objects if isinstance(obj, types.FunctionType)]
+    if any(
+        type(node.obj) is types.MethodType
+        and any(
+            inner == ("wr",) and _is_another(below, obj, wrapped) for inner, below in node.children
+        )
+        for obj, node in functions
+    ):
+        return _SharedKeyAdvice.METHOD_WRAPPER
+    if any(_holds_another(obj, node, wrapped) for obj, node in functions):
+        return _SharedKeyAdvice.WRAPPER
     return None
+
+
+def _is_another(node: _Node, obj: Any, wrapped: set[int]) -> bool:
+    """Whether `node`'s object, or the function it wraps where it is an `lru_cache` wrapper, is
+    one of `wrapped` other than `obj`."""
+    targets = [node]
+    if type(node.obj) is _LRU_CACHE_TYPE:
+        targets += [below for inner, below in node.children if inner == ("wr",)]
+    return any(
+        _holder_of(target.obj) is not obj and id(_holder_of(target.obj)) in wrapped
+        for target in targets
+    )
+
+
+def _holds_another(obj: Any, node: _Node, wrapped: set[int]) -> bool:
+    """Whether `obj`'s node holds another of `wrapped`: through the closure cells and defaults
+    of its node and of each node they reach, there as a partial's function or through an
+    `lru_cache` wrapper. An object reached through a global is not held, and a module in a cell
+    makes no node, so it is held by nothing."""
+    seen = {id(node)}
+    pending = [node]
+    while pending:
+        for steps, child in pending.pop().children:
+            if not steps or not steps[0].startswith(("c:", "d:")) or id(child) in seen:
+                continue
+            if _is_another(child, obj, wrapped):
+                return True
+            seen.add(id(child))
+            pending.append(child)
+            if type(child.obj) is _LRU_CACHE_TYPE:
+                pending.extend(below for inner, below in child.children if inner == ("wr",))
+    return False
 
 
 def _definition_site(obj: Any) -> tuple[str, int] | None:

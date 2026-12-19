@@ -2566,6 +2566,129 @@ _TABLE_CASES = {
         None,
         _WRAPS,
     ),
+    "a-wraps-wrapper-reached-through-a-method-that-calls-its-wrapped-attribute": _Case(
+        _helper_source(
+            "str(M())",
+            """
+            import functools
+            import types
+
+            def deco(f):
+                @functools.wraps(f)
+                def wrapper(self, x=3):
+                    return wrapper.__wrapped__(self) + x
+
+                return wrapper
+
+            @deco
+            def c(self, x=1):
+                return x
+
+            M = types.MethodType(c, 0)
+            """,
+        ),
+        ("func:pipeline.c",),
+        ("pipeline.py:7", "pipeline.py:13"),
+        None,
+        _METHOD_WRAPPER,
+    ),
+    "a-module-level-wraps-wrapper-reached-through-a-method-that-reads-a-global": _Case(
+        _helper_source(
+            "str(M())",
+            """
+            import functools
+            import types
+
+            def _impl(self, x=1):
+                return x
+
+            @functools.wraps(_impl)
+            def _wrapper(self, x=3):
+                return _impl(self) + x
+
+            M = types.MethodType(_wrapper, 0)
+            """,
+        ),
+        ("func:pipeline._impl",),
+        ("pipeline.py:6", "pipeline.py:9"),
+        None,
+        _METHOD_WRAPPER,
+    ),
+    "a-wrapper-without-wraps-holding-an-lru-cache-of-a-closure-that-holds-its-function": _Case(
+        _helper_source(
+            "str(c())",
+            """
+            import functools
+
+            def deco(f):
+                def g(y=5):
+                    return f() + y
+
+                cached = functools.lru_cache(maxsize=2)(g)
+
+                def wrapper(x=2):
+                    return cached() + x
+
+                return wrapper
+
+            @deco
+            def c(x=1):
+                return x
+            """,
+        ),
+        ("func:pipeline.c",),
+        ("pipeline.py:11", "pipeline.py:16"),
+        None,
+        _WRAPS,
+    ),
+    "a-wrapper-without-wraps-calling-its-function-through-an-inner-closure": _Case(
+        _helper_source(
+            "str(c())",
+            """
+            import functools
+
+            def deco(f):
+                def call():
+                    return f()
+
+                def wrapper(x=2):
+                    return call() + x
+
+                return wrapper
+
+            @deco
+            def c(x=1):
+                return x
+            """,
+        ),
+        ("func:pipeline.c",),
+        ("pipeline.py:9", "pipeline.py:14"),
+        None,
+        _WRAPS,
+    ),
+    "a-wrapper-without-wraps-bound-as-a-method-under-its-functions-name": _Case(
+        _helper_source(
+            "str(c())",
+            """
+            import types
+
+            def deco(f):
+                def wrapper(self, x=3):
+                    return f(self) + x
+
+                return wrapper
+
+            def c(self, x=1):
+                return x
+
+            c = types.MethodType(deco(c), 0)
+            """,
+        ),
+        ("func:pipeline.c",),
+        ("pipeline.py:6", "pipeline.py:11"),
+        None,
+        _WRAPS,
+    ),
 }
 
 
@@ -3166,6 +3289,56 @@ _FIXED = {
         ),
         ("default:pipeline._helper.x", "default:pipeline._helper.<wrapper>.x"),
     ),
+    "a-wraps-wrapper-reached-through-a-method-that-calls-its-wrapped-attribute": _Fixed(
+        _METHOD_WRAPPER,
+        (("M = types.MethodType(c, 0)\n", ""), ("str(M())", "str(c(0))")),
+        ("default:pipeline.c.x", "default:pipeline.c.<wrapper>.x"),
+    ),
+    "a-module-level-wraps-wrapper-reached-through-a-method-that-reads-a-global": _Fixed(
+        _METHOD_WRAPPER,
+        (("M = types.MethodType(_wrapper, 0)\n", ""), ("str(M())", "str(_wrapper(0))")),
+        ("default:pipeline._impl.x", "default:pipeline._wrapper.<wrapper>.x"),
+    ),
+    "a-wrapper-without-wraps-holding-an-lru-cache-of-a-closure-that-holds-its-function": _Fixed(
+        _WRAPS,
+        (("    def wrapper(x=2):", "    @functools.wraps(f)\n    def wrapper(x=2):"),),
+        ("default:pipeline.c.x", "default:pipeline.c.<wrapper>.x"),
+    ),
+    "a-wrapper-without-wraps-calling-its-function-through-an-inner-closure": _Fixed(
+        _WRAPS,
+        (("    def wrapper(x=2):", "    @functools.wraps(f)\n    def wrapper(x=2):"),),
+        ("default:pipeline.c.x", "default:pipeline.c.<wrapper>.x"),
+    ),
+    "a-wrapper-without-wraps-bound-as-a-method-under-its-functions-name": _Fixed(
+        _WRAPS,
+        _wrapped("f"),
+        then=_Fixed(
+            _METHOD_WRAPPER,
+            (("c = types.MethodType(deco(c), 0)", "c = deco(c)"), ("str(c())", "str(c(0))")),
+            ("default:pipeline.c.x", "default:pipeline.c.<wrapper>.x"),
+        ),
+    ),
+    "row10-factory-class-methods-reached-in-another-order": _Fixed(
+        _OWN_DEFINITION,
+        (
+            _factory_copy(_ROW10_FACTORY, "Y = _make(2)", "_make_b"),
+            _factory_copy(_ROW10_FACTORY, "C = _make(3)", "_make_c"),
+        ),
+        (
+            "default:pipeline._make.<locals>.C.method.x",
+            "default:pipeline._make_b.<locals>.C.method.x",
+            "default:pipeline._make_c.<locals>.C.method.x",
+        ),
+    ),
+    "a-closure-and-a-class-of-classes-defined-twice-reached-in-another-order": _Fixed(
+        _RENAME,
+        (
+            ("class Config:\n    class OP:", "class Config2:\n    class OP:"),
+            ("A_SECOND = Config.OP", "A_SECOND = Config2.OP"),
+            ("str(Config)", "str(Config2)"),
+        ),
+        ("const:pipeline.Config.OP.value", "const:pipeline.Config2.OP.value"),
+    ),
     "row1-defaults-assigned": _Fixed(
         _RENAME,
         (
@@ -3327,7 +3500,7 @@ _FIXED = {
 }
 
 
-@pytest.mark.parametrize("name", list(dict.fromkeys([*_TABLE_CASES, *_REFUSED])))
+@pytest.mark.parametrize("name", list(dict.fromkeys([*_CASES, *_REFUSED])))
 def test_each_case_with_the_fix_its_error_gives_is_fingerprinted(
     same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
@@ -3335,7 +3508,7 @@ def test_each_case_with_the_fix_its_error_gives_is_fingerprinted(
     objects the error names, and nothing else changed, is refused nothing, and its manifest holds
     each object's value under a key of its own. A row of two causes is refused again after its
     first fix, by an error whose header or fix differs, and that error's fix completes it."""
-    case = _TABLE_CASES.get(name)
+    case = _CASES.get(name)
     steps = [_FIXED[name]]
     while (then := steps[-1].then) is not None:
         steps.append(then)
