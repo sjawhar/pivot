@@ -369,6 +369,18 @@ def _file_identity(path: pathlib.Path) -> tuple[int, int, int] | None:
     return (info.st_ino, info.st_mtime_ns, info.st_size)
 
 
+def _run_environment_held() -> contextlib.AbstractContextManager[None]:
+    """The default state directory's LMDB environment held open for a run
+    (``state.environment_held``), so the start's, the settles' and the run history's StateDBs
+    share one open of it. A state directory that does not resolve holds nothing: the run's start
+    refuses it with its own error."""
+    try:
+        directory = config.locate_state_dir()
+    except (exceptions.PivotError, OSError):
+        return contextlib.nullcontext()
+    return state_mod.environment_held(directory)
+
+
 def _same_options(first: RunRequested, second: RunRequested) -> bool:
     """Whether two requests run their stages the same way, so that one run can serve both: every
     field but what to run (the stages, ``force``, ``single_stage``) and ``reason`` is equal."""
@@ -1888,7 +1900,10 @@ class Engine:
             pipeline_state_dirs = (
                 None if self._pipeline is None else self._pipeline.resolved_state_dirs
             )
-            with state_dir_mod.entry_invocation(pipeline_state_dirs):
+            with (
+                state_dir_mod.entry_invocation(pipeline_state_dirs),
+                _run_environment_held(),
+            ):
                 self._require_pipeline()
 
                 await self._orchestrate_execution(

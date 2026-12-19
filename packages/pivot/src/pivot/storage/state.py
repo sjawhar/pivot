@@ -1449,6 +1449,25 @@ def has_database(state_dir: pathlib.Path) -> bool:
     return os.path.exists(state_dir / "state.lmdb")
 
 
+@contextlib.contextmanager
+def environment_held(state_dir: pathlib.Path) -> Generator[None]:
+    """Keep ``state_dir``'s LMDB environment open while the block runs, where its database is
+    there and opens to read: each StateDB of the block shares that one environment, which this
+    process otherwise opens again each time its last StateDB there closes (a run's start, its
+    settles and its history each open and close theirs). A database that is not there, or that
+    does not open, is held by nothing, and each StateDB of the block meets it as it would."""
+    if not has_database(state_dir):
+        yield
+        return
+    try:
+        held = StateDB(state_dir, readonly=True)
+    except (OSError, lmdb.Error, StateDBError):
+        yield
+        return
+    with held:
+        yield
+
+
 def save_best_effort(
     state_dir: pathlib.Path,
     write: Callable[[StateDB], None],
