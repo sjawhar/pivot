@@ -22,7 +22,7 @@ from pivot.config import io as config_io
 from pivot.engine import start
 from pivot.executor import core as executor_core
 from pivot.executor import tracked_restore
-from pivot.storage import cache, ownership, track
+from pivot.storage import cache, ownership, track, workspace
 from pivot.types import OnError
 from tests import helpers
 
@@ -783,7 +783,7 @@ def test_a_predicted_restore_refuses_a_link_where_the_run_refuses_it(
             record,
             cache_root,
             [config.CheckoutMode.HARDLINK],
-            foreseen=cache.ForeseenRestores(roots, set(), state_dir),
+            foreseen=cache.ForeseenRestores(roots, workspace.Foreseen.empty(), state_dir),
             project_root=pipeline_dir,
             tolerate_failed=False,
         )
@@ -987,7 +987,7 @@ def test_a_missing_file_object_is_absent_before_the_restore_lock(
             record,
             state_dir / "cache",
             config.get_checkout_mode_order(),
-            foreseen=cache.ForeseenRestores({}, set(), state_dir),
+            foreseen=cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir),
             project_root=pipeline_dir,
             tolerate_failed=False,
         )
@@ -1042,7 +1042,7 @@ def test_a_tree_link_a_read_only_directory_refuses_falls_back_to_an_absent_membe
                 record,
                 state_dir / "cache",
                 config.get_checkout_mode_order(),
-                foreseen=cache.ForeseenRestores({}, set(), state_dir),
+                foreseen=cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir),
                 project_root=pipeline_dir,
                 tolerate_failed=False,
             )

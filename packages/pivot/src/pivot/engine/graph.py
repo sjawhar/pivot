@@ -945,7 +945,11 @@ def get_execution_order(
     stages: list[str] | None = None,
     single_stage: bool = False,
 ) -> list[str]:
-    """Get execution order using DFS postorder traversal.
+    """Get execution order using DFS postorder traversal, started from each stage in the graph's
+    own order (the order its stages were added), over every stage, or over ``stages`` and the
+    stages they depend on alone. So the order of targets follows neither the process's string
+    hashing nor the other stages the DAG holds: a DAG rebuilt without some of those, as a
+    leave-out run rebuilds it, gives the same order.
 
     Args:
         graph: Stage-only DAG (from get_stage_dag)
@@ -960,8 +964,15 @@ def get_execution_order(
     if stages:
         if single_stage:
             return _targets_in_graph_order(graph, stages)
-        subgraph = _get_subgraph(graph, stages)
-        return list(nx.dfs_postorder_nodes(subgraph))
+        closure = _get_closure(graph, stages)
+        # graph.subgraph(closure) iterates a closure under half the graph in the order of its
+        # set, which follows the string hashing; a graph built from it in the graph's order
+        # iterates in that order
+        nodes = [node for node in graph.nodes if node in closure]
+        ordered: nx.DiGraph[str] = nx.DiGraph()
+        ordered.add_nodes_from(nodes)
+        ordered.add_edges_from((node, dep) for node in nodes for dep in graph.successors(node))
+        return list(nx.dfs_postorder_nodes(ordered))
 
     return list(nx.dfs_postorder_nodes(graph))
 
@@ -982,8 +993,8 @@ def _targets_in_graph_order(graph: nx.DiGraph[str], stages: list[str]) -> list[s
     return placed
 
 
-def _get_subgraph(graph: nx.DiGraph[str], source_stages: list[str]) -> nx.DiGraph[str]:
-    """Get subgraph containing sources and all their dependencies.
+def _get_closure(graph: nx.DiGraph[str], source_stages: list[str]) -> set[str]:
+    """Get the sources and all their dependencies.
 
     Raises:
         StageNotFoundError: If any source stage is not in the graph.
@@ -999,4 +1010,4 @@ def _get_subgraph(graph: nx.DiGraph[str], source_stages: list[str]) -> nx.DiGrap
     nodes = set[str]()
     for stage in source_stages:
         nodes.update(nx.dfs_postorder_nodes(graph, stage))
-    return graph.subgraph(nodes)
+    return nodes

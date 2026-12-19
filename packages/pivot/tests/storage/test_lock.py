@@ -14,7 +14,7 @@ import yaml
 
 from pivot import exceptions, project, yaml_config
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, listing, lock
+from pivot.storage import cache, listing, lock, workspace
 from pivot.types import (
     ArtifactIdentity,
     DepEntry,
@@ -1389,11 +1389,11 @@ def test_entry_hash_info_uses_file_count_to_identify_a_directory(
 def test_find_orphaned_locks_empty_dir(tmp_path: Path) -> None:
     stages_dir = tmp_path / "stages"
     stages_dir.mkdir()
-    assert lock.find_orphaned_locks(stages_dir, {"train", "test"}) == []
+    assert lock.find_orphaned_locks(stages_dir, {"train", "test"}, workspace.DISK) == []
 
 
 def test_find_orphaned_locks_nonexistent_dir(tmp_path: Path) -> None:
-    assert lock.find_orphaned_locks(tmp_path / "nope", {"train"}) == []
+    assert lock.find_orphaned_locks(tmp_path / "nope", {"train"}, workspace.DISK) == []
 
 
 def test_find_orphaned_locks_all_registered(tmp_path: Path) -> None:
@@ -1401,7 +1401,7 @@ def test_find_orphaned_locks_all_registered(tmp_path: Path) -> None:
     stages_dir.mkdir()
     (stages_dir / "train.lock").touch()
     (stages_dir / "test.lock").touch()
-    assert lock.find_orphaned_locks(stages_dir, {"train", "test"}) == []
+    assert lock.find_orphaned_locks(stages_dir, {"train", "test"}, workspace.DISK) == []
 
 
 def test_find_orphaned_locks_detects_orphans(tmp_path: Path) -> None:
@@ -1411,7 +1411,7 @@ def test_find_orphaned_locks_detects_orphans(tmp_path: Path) -> None:
     (stages_dir / "old_stage.lock").touch()
     (stages_dir / "renamed@legacy.lock").touch()
 
-    orphans = lock.find_orphaned_locks(stages_dir, {"train"})
+    orphans = lock.find_orphaned_locks(stages_dir, {"train"}, workspace.DISK)
     assert orphans == ["old_stage", "renamed@legacy"]
 
 
@@ -1422,7 +1422,9 @@ def test_find_orphaned_locks_nested_directories(tmp_path: Path) -> None:
     (stages_dir / "base" / "base_test.lock").touch()
     (stages_dir / "old_root_stage.lock").touch()
 
-    orphans = lock.find_orphaned_locks(stages_dir, {"base/base_train", "base/base_test"})
+    orphans = lock.find_orphaned_locks(
+        stages_dir, {"base/base_train", "base/base_test"}, workspace.DISK
+    )
     assert orphans == ["old_root_stage"]
 
 
@@ -1909,7 +1911,7 @@ def test_write_problem_foresees_a_symlink_to_nothing_on_the_way_as_the_write_mee
     (state_dir / dangling).symlink_to(tmp_path / "nowhere")
     stage_lock = lock.StageLock("p/stage", state_dir / "stages")
 
-    foreseen = stage_lock.write_problem()
+    foreseen = stage_lock.write_problem(workspace.DISK)
     with pytest.raises(OSError) as met:
         stage_lock.write(LockData(code_manifest={}, params={}, dep_hashes={}, output_hashes={}))
 
@@ -1937,7 +1939,7 @@ def test_write_problem_checks_a_symlinked_lock_where_its_replace_lands(
     stage_lock.path.symlink_to(target)
     helpers.mount_read_only(monkeypatch, mounted)
 
-    foreseen = stage_lock.write_problem()
+    foreseen = stage_lock.write_problem(workspace.DISK)
     stage_lock.write(LockData(code_manifest={}, params={}, dep_hashes={}, output_hashes={}))
 
     assert foreseen is None

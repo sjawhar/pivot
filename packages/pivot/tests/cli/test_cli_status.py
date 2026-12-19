@@ -37,6 +37,7 @@ from pivot import (
 from pivot import status as status_mod
 from pivot.cli import console
 from pivot.cli import status as cli_status
+from pivot.remote import run_cache
 from pivot.storage import cache, lock, state, track
 from pivot.types import RemoteSyncInfo
 from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support
@@ -2953,21 +2954,35 @@ def test_the_second_walk_holds_back_a_child_logger_with_its_own_level(
 ) -> None:
     """The block `pivot status <targets>` walks the whole pipeline in holds back every warning of
     a `pivot` logger, a child logger whose level an embedder set to WARNING included, a read's
-    warning through it too, and gives that logger its own level back after it."""
+    warning through it too, and gives that logger its own level back after it. As it ends, it
+    gives each failed remote read the block added to the command's reads once, and none the
+    command gave before it."""
     child = logging.getLogger("pivot.test_cli_status.embedder_child")
     child.setLevel(logging.WARNING)
+    reads = status_mod.RemoteReads.of(run_cache.RemoteRef("origin", "s3://bucket/cache"), 1)
+    reads.failures.append("a failure the command gave")
     try:
         with caplog.at_level(logging.WARNING, logger="pivot"):
-            with cli_status._warnings_held_back():
+            with cli_status._warnings_held_back(reads):
                 child.warning("a warning of the second walk")
                 read_warnings.warn_once(child, tmp_path / "record", 1, "record is stale")
-            held = [record.getMessage() for record in caplog.records]
+                reads.failures.extend(
+                    [
+                        "a failure of the second walk",
+                        "a failure the command gave",
+                        "a failure of the second walk",
+                    ]
+                )
+                held = [record.getMessage() for record in caplog.records]
+            given = [record.getMessage() for record in caplog.records]
             child.warning("after the walk")
             read_warnings.warn_once(child, tmp_path / "record", 1, "record is stale")
 
         assert held == []
+        assert given == ["a failure of the second walk"]
         assert child.level == logging.WARNING
         assert [record.getMessage() for record in caplog.records] == [
+            "a failure of the second walk",
             "after the walk",
             "record is stale",
         ]

@@ -6,7 +6,7 @@ import pathlib
 
 import pytest
 
-from pivot.storage import removal
+from pivot.storage import removal, workspace
 from tests import helpers
 
 _ROOT_SEARCHES = pytest.mark.skipif(
@@ -100,7 +100,7 @@ def test_removal_reads_read_and_search_as_the_kernel_grants_them_not_the_mode_bi
 
     with monkeypatch.context() as other_owner:
         helpers.stat_names_another_owner(other_owner, top / faked)
-        problem = removal.clear_problem(top, set(), removed)
+        problem = removal.clear_problem(top, workspace.Foreseen.empty(), removed)
     met = _helper_cleared(top)
 
     assert _helper_said(problem, top) == _helper_said(met, top) == said

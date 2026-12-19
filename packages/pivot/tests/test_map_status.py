@@ -16,7 +16,7 @@ from typing import Annotated
 import pytest
 
 from pivot import compose, expansion, loaders, status
-from pivot.storage import lock
+from pivot.storage import lock, workspace
 from pivot.types import ArtifactIdentity, LockData
 
 
@@ -66,7 +66,7 @@ def test_an_unexpanded_instances_files_are_not_orphans(set_project_root: pathlib
     all_stages = {name: pipeline.get_stage(name) for name in pipeline.list_stages()}
 
     orphaned = status.find_orphaned_lock_files(
-        all_stages, pipeline, {}, expansion.empty_expansion()
+        all_stages, pipeline, {}, expansion.empty_expansion(), workspace.DISK
     )
 
     assert orphaned == ["p/_helper_cut@c", "p/gone"], orphaned
@@ -102,7 +102,7 @@ def test_an_unexpanded_instances_unreadable_lock_is_no_orphan(
 
     try:
         orphaned = status.find_orphaned_lock_files(
-            all_stages, pipeline, {}, expansion.empty_expansion()
+            all_stages, pipeline, {}, expansion.empty_expansion(), workspace.DISK
         )
     finally:
         stage_lock.path.chmod(0o644)

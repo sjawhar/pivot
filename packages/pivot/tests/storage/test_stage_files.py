@@ -3,19 +3,20 @@ from __future__ import annotations
 import errno
 import logging
 import os
-import pathlib
 import shutil
 from typing import TYPE_CHECKING
 
 import pytest
 
-from pivot import config, decision_inputs, exceptions, explain, run_history, types
-from pivot.storage import cache, listing, lock, stage_files
+from pivot import config, decision_inputs, exceptions, run_history, types
+from pivot import state_dir as state_dir_mod
+from pivot.storage import cache, listing, lock, stage_files, workspace
 from pivot.storage import store as store_mod
 from pivot.types import FileHash, LockData
 from tests import helpers
 
 if TYPE_CHECKING:
+    import pathlib
     from collections.abc import Callable
 
 
@@ -153,7 +154,7 @@ def test_a_foreseen_restore_of_downloaded_objects_meets_a_read_only_output_as_th
         restore=False,
         report_changes=True,
         published=cache.Published(store.cache_dir),
-        foreseen=cache.ForeseenRestores({}, set(), tmp_path / ".pivot"),
+        foreseen=cache.ForeseenRestores({}, workspace.Foreseen.empty(), tmp_path / ".pivot"),
     )
     with pytest.raises(OSError, match="Read-only") as raised:
         stage_files.restore_outputs_to_hashes(
@@ -164,7 +165,7 @@ def test_a_foreseen_restore_of_downloaded_objects_meets_a_read_only_output_as_th
             restore=False,
             report_changes=True,
             published=_helper_published(store, "0123456789abcdef"),
-            foreseen=cache.ForeseenRestores({}, set(), tmp_path / ".pivot"),
+            foreseen=cache.ForeseenRestores({}, workspace.Foreseen.empty(), tmp_path / ".pivot"),
         )
 
     assert checked.unavailable == [ref]
@@ -194,7 +195,7 @@ def test_a_foreseen_restore_takes_a_downloaded_listing_and_refuses_unrecorded_em
             restore=False,
             report_changes=True,
             published=published,
-            foreseen=cache.ForeseenRestores({}, set(), tmp_path / ".pivot"),
+            foreseen=cache.ForeseenRestores({}, workspace.Foreseen.empty(), tmp_path / ".pivot"),
         )
         for published in (
             cache.Published(store.cache_dir),
@@ -233,7 +234,7 @@ def test_a_foreseen_row_restore_checks_a_downloaded_listing_against_the_row_that
             report_changes=True,
             recorded_by=listing.RUN_CACHE_ROW_RECORDS,
             published=_helper_published(store, listings={record["hash"]: members}),
-            foreseen=cache.ForeseenRestores({}, set(), tmp_path / ".pivot"),
+            foreseen=cache.ForeseenRestores({}, workspace.Foreseen.empty(), tmp_path / ".pivot"),
         )
         listing.store_object(
             tmp_path / ".pivot" / "cache" / "files", record["hash"], listing.encode(members)
@@ -282,7 +283,7 @@ def test_a_foreseen_restore_counts_a_downloaded_object_only_where_nothing_stands
             restore=False,
             report_changes=True,
             published=_helper_published(store, record["hash"]),
-            foreseen=cache.ForeseenRestores({}, set(), tmp_path / ".pivot"),
+            foreseen=cache.ForeseenRestores({}, workspace.Foreseen.empty(), tmp_path / ".pivot"),
         )
 
     free = check()
@@ -327,7 +328,7 @@ def test_foreseen_restores_keep_the_directory_an_earlier_restore_makes_writable(
             restore=False,
             report_changes=True,
             published=cache.Published(store.cache_dir),
-            foreseen=cache.ForeseenRestores({}, set(), tmp_path / ".pivot"),
+            foreseen=cache.ForeseenRestores({}, workspace.Foreseen.empty(), tmp_path / ".pivot"),
         )
 
     kept = foreseen([replaced, added])
@@ -366,7 +367,7 @@ def test_a_foreseen_restore_stops_at_the_output_the_restore_stops_at(
     else:
         file_path.write_text("edited")
         file_path.parent.chmod(0o555)
-    writable = set[pathlib.Path]()
+    writable = workspace.Foreseen.empty()
 
     checked = stage_files.restore_outputs_to_hashes(
         store,
@@ -390,7 +391,7 @@ def test_a_foreseen_restore_stops_at_the_output_the_restore_stops_at(
         [directory_ref] if stop == "unrecorded empty directory" else [],
         [] if stop == "unrecorded empty directory" else [directory_ref],
     )
-    assert writable == set()
+    assert writable.bits() == set()
 
 
 @pytest.mark.parametrize("kind", ["fifo", "directory", "dangling_symlink"])
@@ -424,7 +425,9 @@ def test_a_foreseen_row_restore_refuses_a_read_object_the_download_cannot_publis
             None,
             restore=False,
             published=_helper_published(store, read, "0123456789abcdef"),
-            foreseen=cache.ForeseenRestores({}, set(), set_project_root / ".pivot"),
+            foreseen=cache.ForeseenRestores(
+                {}, workspace.Foreseen.empty(), set_project_root / ".pivot"
+            ),
         )
 
     free = foreseen()
@@ -458,7 +461,7 @@ def test_a_replace_in_a_directory_this_user_cannot_make_writable_meets_eacces(
     output.unlink()
     output.write_text("edited")
     helpers.owned_by_another_user(monkeypatch, output.parent, mode)
-    writable = set[pathlib.Path]()
+    writable = workspace.Foreseen.empty()
 
     with pytest.raises(PermissionError) as foreseen:
         stage_files.restore_outputs_to_hashes(
@@ -478,7 +481,7 @@ def test_a_replace_in_a_directory_this_user_cannot_make_writable_meets_eacces(
     assert [(error.value.errno, error.value.filename) for error in (foreseen, restored)] == [
         (errno.EACCES, str(output.parent))
     ] * 2
-    assert writable == set()
+    assert writable.bits() == set()
     assert output.read_text() == "edited"
 
 
@@ -525,7 +528,9 @@ def test_a_foreseen_restore_meets_the_link_refusal_the_run_meets(
             restore=False,
             published=cache.Published(store.cache_dir),
             foreseen=cache.ForeseenRestores(
-                cache.unregistered_roots(cache_root, (cache_root,)), set(), tmp_path / ".pivot"
+                cache.unregistered_roots(cache_root, (cache_root,)),
+                workspace.Foreseen.empty(),
+                tmp_path / ".pivot",
             ),
         )
     monkeypatch.setattr(cache, "_UNREGISTERED_ROOTS", dict[str, str]())
@@ -582,10 +587,10 @@ def _helper_removals_check(
     store: store_mod.WorkspaceStore,
     ref: types.ArtifactRef,
     hashes: dict[types.ArtifactIdentity, types.HashInfo],
-    removed: explain.RemovedPaths | None,
+    view: state_dir_mod.View,
 ) -> stage_files.OutputRestoreResult:
-    """The check a decision makes of ``ref`` against ``hashes``, its lock's, with a prediction's
-    ``removed`` (the run's is None)."""
+    """The check a decision makes of ``ref`` against ``hashes``, its lock's, through ``view``
+    (a prediction's; the run's is the disk)."""
     return stage_files.restore_outputs_to_hashes(
         store,
         [ref],
@@ -594,7 +599,7 @@ def _helper_removals_check(
         restore=False,
         report_changes=True,
         published=cache.Published(store.cache_dir),
-        removed=removed,
+        view=view,
     )
 
 
@@ -613,23 +618,23 @@ def test_a_check_reads_an_output_as_the_removals_before_it_leave_it(
     removal: Callable[[pathlib.Path], pathlib.Path],
 ) -> None:
     """The run's removals of instances no plan holds delete a path before a stage settles: a
-    file output, the directory holding it, a directory output, or a file inside one. Given that
-    path (``explain.RemovedPaths``), a prediction's check of the output finds it to restore from
-    the cache, as the run's check finds it once the path is deleted, where a check that reads the
-    workspace before the removal finds it matching its record."""
+    file output, the directory holding it, a directory output, or a file inside one. Through a
+    view that records that path (``workspace.Foreseen``), a prediction's check of the output finds
+    it to restore from the cache, as the run's check finds it once the path is deleted, where a
+    check that reads the disk before the removal finds it matching its record."""
     (tmp_path / ".pivot" / "cache" / "files").mkdir(parents=True)
     store = helpers.workspace_store(tmp_path, {})
     assert store.cache_dir is not None
     ref, output = written(store)
     hashes = {ref.identity: cache.save_to_cache(output, store.cache_dir)}
     gone = removal(output)
-    removed = explain.RemovedPaths.empty()
-    removed.add([gone])
+    removed = workspace.Foreseen.empty()
+    removed.remove([gone])
 
-    before = _helper_removals_check(store, ref, hashes, None)
+    before = _helper_removals_check(store, ref, hashes, workspace.DISK)
     foreseen = _helper_removals_check(store, ref, hashes, removed)
     _helper_delete(gone)
-    ran = _helper_removals_check(store, ref, hashes, None)
+    ran = _helper_removals_check(store, ref, hashes, workspace.DISK)
 
     assert before.to_restore == []
     assert foreseen == ran

@@ -16,6 +16,7 @@ from typing import Any, Protocol, cast
 import pytest
 
 from pivot import exceptions, loaders, types
+from pivot.storage import workspace
 
 
 class _LockMode(enum.IntEnum):
@@ -428,7 +429,7 @@ def test_flock_meets_the_check_its_predictions_make_before_any_lock(tmp_path: pa
         raised = exc
     finally:
         holder.release()
-    predicted = _flock_mod.acquire_problem(lock_dir, requests)
+    predicted = _flock_mod.acquire_problem(lock_dir, requests, workspace.DISK)
 
     assert isinstance(predicted, IsADirectoryError), predicted
     assert (type(raised), str(raised)) == (type(predicted), str(predicted)), raised
@@ -450,7 +451,7 @@ def test_flock_names_a_lock_directory_it_cannot_make_as_its_predictions_do(
     try:
         with pytest.raises(OSError) as raised:
             _FlockLockService(lock_dir).acquire_many(requests)
-        predicted = _flock_mod.acquire_problem(lock_dir, requests)
+        predicted = _flock_mod.acquire_problem(lock_dir, requests, workspace.DISK)
     finally:
         locked.chmod(0o755)
 
@@ -539,7 +540,7 @@ def test_flock_takes_a_lock_whose_filesystem_gives_no_statfs(
     )
 
     try:
-        predicted = _flock_mod.acquire_problem(lock_dir, requests)
+        predicted = _flock_mod.acquire_problem(lock_dir, requests, workspace.DISK)
     except OSError as raised:
         predicted = raised
     assert predicted is None, f"the prediction refused: {predicted}"
@@ -571,7 +572,7 @@ def test_flock_takes_its_locks_when_another_settle_makes_their_directory_meanwhi
         functools.partial(_helper_lexists_after_mkdir, os.path.lexists, lock_dir),
     )
 
-    assert _flock_mod.acquire_problem(lock_dir, requests) is None
+    assert _flock_mod.acquire_problem(lock_dir, requests, workspace.DISK) is None
     with _FlockLockService(lock_dir).acquire_many(requests):
         assert not _helper_free_at_once(lock_dir, "first"), "the run took no lock"
 

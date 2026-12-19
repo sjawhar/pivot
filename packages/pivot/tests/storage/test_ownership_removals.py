@@ -5,8 +5,9 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from pivot import exceptions, explain
-from pivot.storage import cache, ownership
+from pivot import exceptions
+from pivot import state_dir as state_dir_mod
+from pivot.storage import cache, ownership, workspace
 
 if TYPE_CHECKING:
     import pathlib
@@ -50,23 +51,21 @@ def _helper_unreadable_in_a_removed_directory(output: pathlib.Path) -> pathlib.P
 
 
 def _helper_target(
-    root: pathlib.Path, output: pathlib.Path, removed: explain.RemovedPaths | None
+    root: pathlib.Path, output: pathlib.Path, view: state_dir_mod.View
 ) -> ownership.ForcedRestore:
-    """The restore of stage demo/n's ``output``, with no members, before the removals of
-    ``removed`` where given (a prediction's)."""
-    target = ownership.ForcedRestore(
+    """The restore of stage demo/n's ``output``, with no members, reading the workspace through
+    ``view``."""
+    return ownership.ForcedRestore(
         replacement=ownership.stage_output(output, "demo/n"),
         restored=None,
         claims=None,
         published=cache.Published(root / ".pivot" / "cache" / "files"),
+        view=view,
     )
-    if removed is not None:
-        target["removed"] = removed
-    return target
 
 
 def _helper_replacement_check(
-    root: pathlib.Path, output: pathlib.Path, removed: explain.RemovedPaths | None
+    root: pathlib.Path, output: pathlib.Path, view: state_dir_mod.View
 ) -> exceptions.OutputOwnershipError | None:
     """The check a stage's write or restore makes before it removes anything
     (``ownership.refuse_output_replacements``)."""
@@ -76,7 +75,7 @@ def _helper_replacement_check(
             [ownership.stage_output(output, "demo/n")],
             lambda _path: {},
             published=cache.Published(root / ".pivot" / "cache" / "files"),
-            removed=removed,
+            view=view,
         )
     except exceptions.OutputOwnershipError as refusal:
         return refusal
@@ -84,17 +83,17 @@ def _helper_replacement_check(
 
 
 def _helper_restore_check(
-    root: pathlib.Path, output: pathlib.Path, removed: explain.RemovedPaths | None
+    root: pathlib.Path, output: pathlib.Path, view: state_dir_mod.View
 ) -> exceptions.OutputOwnershipError | None:
     """The check a restore makes before it writes anything (``ownership.forced_restore_refusal``)."""
-    return ownership.forced_restore_refusal(root, [_helper_target(root, output, removed)])
+    return ownership.forced_restore_refusal(root, [_helper_target(root, output, view)])
 
 
 def _helper_swap_check(
-    root: pathlib.Path, output: pathlib.Path, removed: explain.RemovedPaths | None
+    root: pathlib.Path, output: pathlib.Path, view: state_dir_mod.View
 ) -> exceptions.OutputOwnershipError | None:
     """The check of the entry a restore's swap removes (``ownership.swap_refusal``)."""
-    return ownership.swap_refusal(root, _helper_target(root, output, removed), output)
+    return ownership.swap_refusal(root, _helper_target(root, output, view), output)
 
 
 _UNREADABLE = pytest.mark.skipif(
@@ -128,28 +127,28 @@ _UNREADABLE = pytest.mark.skipif(
 def test_a_prediction_checks_an_output_as_the_removals_before_it_leave_it(
     tmp_path: pathlib.Path,
     check: Callable[
-        [pathlib.Path, pathlib.Path, explain.RemovedPaths | None],
+        [pathlib.Path, pathlib.Path, state_dir_mod.View],
         exceptions.OutputOwnershipError | None,
     ],
     left: Callable[[pathlib.Path], pathlib.Path],
 ) -> None:
     """The run's removals of instances no plan holds delete a path before a stage's restore
     checks the output data/n: a ``*.pvt`` in it or a directory holding one, its sidecar, the
-    output itself, or a directory holding one this user cannot read. Given that path
-    (``explain.RemovedPaths``), each check a prediction makes passes, as the run's passes once the
-    path is gone, where a check of the workspace before the removal refuses."""
+    output itself, or a directory holding one this user cannot read. Through a view that records
+    that path (``workspace.Foreseen``), each check a prediction makes passes, as the run's passes
+    once the path is gone, where a check of the disk before the removal refuses."""
     output = tmp_path / "data" / "n"
     output.mkdir(parents=True)
     (output / "f.yaml").write_text("value: 1\n")
     gone = left(output)
-    removed = explain.RemovedPaths.empty()
-    removed.add([gone])
+    removed = workspace.Foreseen.empty()
+    removed.remove([gone])
 
-    before = check(tmp_path, output, None)
+    before = check(tmp_path, output, workspace.DISK)
     foreseen = check(tmp_path, output, removed)
     # Moved out of every path the checks read, as the removal deletes it
     gone.rename(tmp_path / "removed")
-    ran = check(tmp_path, output, None)
+    ran = check(tmp_path, output, workspace.DISK)
 
     assert before is not None, "the check refuses what the removal deletes"
     assert foreseen is None, foreseen

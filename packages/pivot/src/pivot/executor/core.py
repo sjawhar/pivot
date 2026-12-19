@@ -73,7 +73,7 @@ from pivot import (
 )
 from pivot import state_dir as state_dir_mod
 from pivot.executor import admission, tracked_restore, worker
-from pivot.storage import cache, naming, ownership, track
+from pivot.storage import cache, naming, ownership, track, workspace
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import OnError, OutputMessage, StageResult, StageStatus
@@ -4555,7 +4555,7 @@ def _planned_restores(
     restorable = dict[str, track.PvtData]()
     restored = dict[str, set[tuple[str, ...]]]()
     linked = set[str]()
-    foreseen = cache.ForeseenRestores(links_refused, set[pathlib.Path](), state_dir)
+    foreseen = cache.ForeseenRestores(links_refused, workspace.Foreseen.empty(), state_dir)
     for path in sorted(found):
         check = tracked_restore.check_tracked(
             pathlib.Path(path),
@@ -4582,5 +4582,5 @@ def _planned_restores(
         restorable=restorable,
         restored=restored,
         linked=frozenset(linked),
-        writable=frozenset(foreseen.writable),
+        writable=foreseen.workspace.bits(),
     )

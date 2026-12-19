@@ -21,7 +21,7 @@ import pytest
 from pivot import config, decision_inputs, exceptions, loaders, run_history, skip
 from pivot.executor import settle, worker
 from pivot.remote import run_cache
-from pivot.storage import artifact_lock, cache, lock, naming, state, store
+from pivot.storage import artifact_lock, cache, lock, naming, state, store, workspace
 from pivot.types import (
     ArtifactIdentity,
     ArtifactRef,
@@ -851,7 +851,7 @@ def test_a_step_makes_a_missing_state_directory_where_an_earlier_restore_set_a_w
     (``settle.StepWrites.make_state_dir``), then takes its artifact locks in sub/.pivot/locks
     (``settle.StepWrites.lock``). The prediction of the restore and of both writes, through one
     ``ForeseenRestores``, foresees each passing, as the run's own step passes: the step's foreseen
-    makes read the restore's write bit (``StepWrites``, ``removal.bit_kept``)."""
+    makes read the restore's write bit (``StepWrites``, ``state_dir.writable``)."""
     source = tmp_path / "source.txt"
     source.write_text("recorded bytes")
     cache_dir = tmp_path / "cache" / "files"
@@ -887,7 +887,7 @@ def test_a_step_makes_a_missing_state_directory_where_an_earlier_restore_set_a_w
         unsafe_fingerprint=False,
         instance_of=None,
     )
-    foreseen = cache.ForeseenRestores({}, set(), project_state_dir)
+    foreseen = cache.ForeseenRestores({}, workspace.Foreseen.empty(), project_state_dir)
     foreseeing = settle.StepWrites(None, cache.Published(cache_dir), foreseen)
     running = settle.StepWrites(
         settle.RunWrites(cache_dir.parent, tmp_path, project_state_dir, "run", None, None),
@@ -917,6 +917,6 @@ def test_a_step_makes_a_missing_state_directory_where_an_earlier_restore_set_a_w
     ]
 
     assert predicted == ran == [None, None, None]
-    assert foreseen.writable == {sub}
+    assert foreseen.workspace.bits() == {sub}
     assert output.read_text() == "recorded bytes"
     assert (state_dir / "locks").is_dir()

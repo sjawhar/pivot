@@ -3,8 +3,11 @@
 
 from __future__ import annotations
 
+import json
 import pickle
 import random
+import subprocess
+import sys
 from typing import TYPE_CHECKING
 
 import networkx as nx
@@ -1274,6 +1277,66 @@ def test_get_execution_order_with_stages_returns_subgraph_order(tmp_path: Path) 
     # C must come after A and B
     assert order.index("stage_c") > order.index("stage_a")
     assert order.index("stage_c") > order.index("stage_b")
+
+
+# Run under a set PYTHONHASHSEED: the execution order of each stage DAG pickled at argv[1] for
+# the targets pickled with them, as JSON
+_ORDERS = """\
+import json
+import pathlib
+import pickle
+import sys
+
+from pivot.engine import graph
+
+dags, targets = pickle.loads(pathlib.Path(sys.argv[1]).read_bytes())
+print(json.dumps([graph.get_execution_order(dag, targets) for dag in dags]))
+"""
+
+
+def test_get_execution_order_of_targets_is_one_order_in_every_process(tmp_path: Path) -> None:
+    """The targets tb and ta, whose stages hold under half of the stage DAG, take the order a
+    search gives that starts from each of their stages in the graph's own order: a, b, ta, tb.
+    Every process gives it, whatever its string hashing, on the whole DAG and on the DAG rebuilt
+    without z, as a leave-out run rebuilds it. z, registered first, reads b's output alone, so
+    the order of every stage of the whole DAG takes b before a."""
+    source = ArtifactIdentity("source", "input.csv")
+    unrelated = [f"u{index}" for index in range(6)]
+    outs = {name: ArtifactIdentity(name, f"{name}.csv") for name in ("z", "a", "b", "ta", "tb")}
+    stages = {
+        "z": _create_stage("z", [outs["b"]], [outs["z"]]),
+        "a": _create_stage("a", [source], [outs["a"]]),
+        "b": _create_stage("b", [source], [outs["b"]]),
+        **{
+            name: _create_stage(name, [source], [ArtifactIdentity(name, f"{name}.csv")])
+            for name in unrelated
+        },
+        "ta": _create_stage("ta", [outs["a"]], [outs["ta"]]),
+        "tb": _create_stage("tb", [outs["b"]], [outs["tb"]]),
+    }
+    whole = graph.get_stage_dag(graph.build_graph(stages))
+    rebuilt = graph.get_stage_dag(
+        graph.build_graph({name: info for name, info in stages.items() if name != "z"})
+    )
+    dags = tmp_path / "dags.pickle"
+    dags.write_bytes(pickle.dumps(([whole, rebuilt], ["tb", "ta"])))
+    # Hash seeds under which a set of a, b, ta and tb yields them in three different orders
+    seeds = ("0", "7", "8")
+
+    orders = {
+        seed: json.loads(
+            subprocess.run(
+                [sys.executable, "-c", _ORDERS, str(dags)],
+                env={**helpers.clean_env(), "PYTHONHASHSEED": seed},
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+        )
+        for seed in seeds
+    }
+
+    assert orders == dict.fromkeys(seeds, [["a", "b", "ta", "tb"]] * 2), orders
 
 
 # --- extract_graph_view tests ---

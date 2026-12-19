@@ -22,7 +22,17 @@ import pytest
 import xxhash
 
 from pivot import exceptions, project
-from pivot.storage import cache, listing, mounts, ownership, regular_file, removal, state, track
+from pivot.storage import (
+    cache,
+    listing,
+    mounts,
+    ownership,
+    regular_file,
+    removal,
+    state,
+    track,
+    workspace,
+)
 from pivot.types import DirHash, DirManifestEntry, FileHash, HashInfo, is_dir_hash
 from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support
 
@@ -5194,6 +5204,21 @@ def _helper_unreadable_prefix(path: pathlib.Path) -> None:
     path.parent.chmod(0o300)
 
 
+def _helper_killed_temporary(path: pathlib.Path) -> None:
+    """``path``'s prefix directory, this user's at mode 0o555, holding its lock, which records no
+    sweep within the hour, and a temporary a killed pivot left; both untouched for two hours."""
+    prefix = path.parent
+    prefix.mkdir()
+    lock = prefix / cache.PREFIX_LOCK
+    lock.write_text("")
+    temporary = prefix / ".pivot_tmp_killed0123"
+    temporary.write_text("")
+    killed = time.time() - 2 * 3600
+    for entry in (lock, temporary):
+        os.utime(entry, (killed, killed))
+    prefix.chmod(0o555)
+
+
 _STAGING_FAULTS: dict[str, Callable[[pathlib.Path], object]] = {
     "nothing": lambda _: None,
     "a file at the prefix": lambda path: helpers.occupy(path.parent, "regular_file"),
@@ -5210,7 +5235,13 @@ _STAGING_FAULTS: dict[str, Callable[[pathlib.Path], object]] = {
     ),
     "a lock this user cannot read": _helper_unreadable_lock,
     "a prefix this user cannot read": _helper_unreadable_prefix,
+    "a killed pivot's temporary in a prefix this user cannot write": _helper_killed_temporary,
 }
+# The faults the staging passes: the sweep of a killed pivot's temporary sets the owner write
+# bit of a prefix directory this user owns
+_STAGING_PASSES = frozenset(
+    {"nothing", "a killed pivot's temporary in a prefix this user cannot write"}
+)
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes whatever the faults deny")
@@ -5220,11 +5251,14 @@ def test_staging_problem_is_the_error_staging_the_object_meets(
 ) -> None:
     """A download into the cache stages each object it brings (``staged_cache_file``), and a
     prediction, which downloads nothing, foresees what that staging meets (``staging_problem``):
-    the same error, naming the same path, and none where the staging succeeds."""
+    the same error, naming the same path, and none where the staging succeeds. Where the prefix
+    directory's lock records no sweep within the hour, the staging first sweeps the temporaries
+    killed pivots left there, and removing one sets the directory's owner write bit, so the
+    prediction reads that bit (``workspace.Foreseen``) as the staging finds it."""
     path = _helper_object_path(tmp_path)
     _STAGING_FAULTS[fault](path)
 
-    foreseen = cache.staging_problem(path)
+    foreseen = cache.staging_problem(path, workspace.Foreseen.empty())
     met: OSError | None = None
     try:
         with cache.staged_cache_file(path):
@@ -5235,7 +5269,7 @@ def test_staging_problem_is_the_error_staging_the_object_meets(
     assert [
         None if error is None else (error.errno, str(error.filename)) for error in (foreseen, met)
     ] == [None if met is None else (met.errno, str(met.filename))] * 2
-    assert (met is None) == (fault == "nothing"), met
+    assert (met is None) == (fault in _STAGING_PASSES), met
 
 
 def test_staging_problem_on_a_read_only_mount_names_the_lock(
@@ -5249,9 +5283,9 @@ def test_staging_problem_on_a_read_only_mount_names_the_lock(
     helpers.mount_read_only(monkeypatch, path.parent.parent)
     lock_path = path.parent / cache.PREFIX_LOCK
 
-    absent = cache.staging_problem(path)
+    absent = cache.staging_problem(path, workspace.Foreseen.empty())
     lock_path.write_text("")
-    present = cache.staging_problem(path)
+    present = cache.staging_problem(path, workspace.Foreseen.empty())
 
     assert [
         None if problem is None else (problem.errno, problem.filename)
@@ -5339,7 +5373,7 @@ def test_restore_problem_foresees_a_link_to_an_object_of_another_executable_bit(
         path,
         recorded,
         cache_dir,
-        cache.ForeseenRestores({}, set(), tmp_path / ".pivot"),
+        cache.ForeseenRestores({}, workspace.Foreseen.empty(), tmp_path / ".pivot"),
         checkout_modes=modes,
     )
     if not held:
@@ -5389,7 +5423,7 @@ def test_restore_problem_foresees_an_unreadable_member_of_a_directory_restored_f
         path,
         stored,
         cache_dir,
-        cache.ForeseenRestores({}, set(), tmp_path / ".pivot"),
+        cache.ForeseenRestores({}, workspace.Foreseen.empty(), tmp_path / ".pivot"),
         members=members,
         checkout_modes=modes,
     )
@@ -5434,7 +5468,7 @@ def test_restore_problem_foresees_a_link_refusal_only_where_the_object_lies_in_t
         path,
         stored,
         cache_dir,
-        cache.ForeseenRestores(refused, set(), tmp_path / ".pivot"),
+        cache.ForeseenRestores(refused, workspace.Foreseen.empty(), tmp_path / ".pivot"),
         checkout_modes=modes,
     )
     cache.refuse_links_from(refused_root, [refused_root])
@@ -5484,7 +5518,7 @@ def test_restore_problem_takes_each_member_on_its_side_of_the_refused_cache(
         path,
         stored,
         cache_dir,
-        cache.ForeseenRestores(refused, set(), tmp_path / ".pivot"),
+        cache.ForeseenRestores(refused, workspace.Foreseen.empty(), tmp_path / ".pivot"),
         members=members,
         checkout_modes=modes,
     )
@@ -5536,7 +5570,7 @@ def test_restore_problem_foresees_a_hard_link_across_mount_points_of_one_filesys
         path,
         stored,
         cache_dir,
-        cache.ForeseenRestores({}, set(), tmp_path / ".pivot"),
+        cache.ForeseenRestores({}, workspace.Foreseen.empty(), tmp_path / ".pivot"),
         checkout_modes=[cache.CheckoutMode.HARDLINK],
     )
 
@@ -5596,7 +5630,7 @@ def test_restore_problem_foresees_a_sticky_directory_refusing_the_swap(
             path,
             stored,
             cache_dir,
-            cache.ForeseenRestores({}, set(), tmp_path / ".pivot"),
+            cache.ForeseenRestores({}, workspace.Foreseen.empty(), tmp_path / ".pivot"),
             members=members,
             checkout_modes=modes,
         )
@@ -5633,7 +5667,7 @@ def test_restore_replaces_a_symlink_output_into_a_read_only_cache_as_foreseen(
     helpers.mount_read_only(monkeypatch, tmp_path / "cache")
     modes = [cache.CheckoutMode.COPY]
     state_dir = tmp_path / ".pivot"
-    foreseen = cache.ForeseenRestores({}, set(), state_dir)
+    foreseen = cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir)
 
     preflight = cache.restore_preflight_problem(
         path, stored, cache_dir, foreseen, checkout_modes=modes
@@ -5667,7 +5701,7 @@ def test_restore_removes_a_killed_symlink_restore_s_link_into_a_read_only_cache_
         path,
         stored,
         cache_dir,
-        cache.ForeseenRestores({}, set(), state_dir),
+        cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir),
         checkout_modes=modes,
     )
     restored = cache.restore_from_cache(
@@ -5715,7 +5749,7 @@ def test_restore_problem_foresees_a_hard_link_across_devices(
         path,
         record,
         cache_dir,
-        cache.ForeseenRestores({}, set(), tmp_path / ".pivot"),
+        cache.ForeseenRestores({}, workspace.Foreseen.empty(), tmp_path / ".pivot"),
         checkout_modes=modes,
     )
     if cache.CheckoutMode.COPY in modes:
@@ -5740,21 +5774,21 @@ def _helper_restores_beside_a_refused_rename(
     cache_dir: pathlib.Path,
     modes: list[cache.CheckoutMode],
     state_dir: pathlib.Path,
-) -> tuple[OSError | exceptions.CacheError | bool | None, bool, set[pathlib.Path]]:
+) -> tuple[OSError | exceptions.CacheError | bool | None, bool, frozenset[pathlib.Path]]:
     """With ``path``'s directory made sticky, the prediction of a restore of ``record`` at
     ``path`` with ``modes``, reading another user as the owner of that directory and of ``path``
     (``os.stat``, ``os.lstat``), where a rename of ``path`` meets EPERM; then the restore itself,
     and the bits the prediction foresees. Without root no test makes another user own an entry,
     so only what the prediction reads is another user's."""
     path.parent.chmod(0o1777)
-    foreseen = cache.ForeseenRestores({}, set(), state_dir)
+    foreseen = cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir)
     with monkeypatch.context() as other_user:
         helpers.stat_names_another_owner(other_user, path.parent, path)
         predicted = cache.restore_problem(path, record, cache_dir, foreseen, checkout_modes=modes)
     restored = cache.restore_from_cache(
         path, record, cache_dir, checkout_modes=modes, state_dir=state_dir
     )
-    return predicted, restored, foreseen.writable
+    return predicted, restored, foreseen.workspace.bits()
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root renames any entry of a sticky directory")
@@ -5855,7 +5889,7 @@ def test_restore_problem_foresees_what_a_directory_restore_meets_before_its_chec
             path,
             stored,
             cache_dir,
-            cache.ForeseenRestores({}, set(), state_dir),
+            cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir),
             members=members,
             checkout_modes=modes,
         )
@@ -5887,7 +5921,7 @@ def test_restore_problem_foresees_a_directory_restore_into_a_directory_it_cannot
             path,
             stored,
             cache_dir,
-            cache.ForeseenRestores({}, set(), tmp_path / ".pivot"),
+            cache.ForeseenRestores({}, workspace.Foreseen.empty(), tmp_path / ".pivot"),
             members=members,
             checkout_modes=modes,
         )

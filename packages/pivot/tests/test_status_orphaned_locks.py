@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from pivot import config, expansion, loaders, status
 from pivot.registry import RegistryStageInfo
-from pivot.storage import cache, lock
+from pivot.storage import cache, lock, workspace
 from pivot.types import ArtifactIdentity, ArtifactRef, ArtifactTag, LockData
 
 if TYPE_CHECKING:
@@ -128,7 +128,7 @@ def test_find_orphaned_lock_files_scans_each_stage_state_dir(
     )
 
     assert status.find_orphaned_lock_files(
-        all_stages, test_pipeline, {}, expansion.empty_expansion()
+        all_stages, test_pipeline, {}, expansion.empty_expansion(), workspace.DISK
     ) == [
         "=inputs/data%2Fraw%2Fold_corpus.listing",
         "sub/renamed_away",
@@ -155,7 +155,7 @@ def test_find_orphaned_lock_files_includes_default_dir_with_only_custom_stages(
     _write_lock(default_state_dir, "deleted/train", hashed, output_keys=("images",))
 
     assert status.find_orphaned_lock_files(
-        all_stages, test_pipeline, {}, expansion.empty_expansion()
+        all_stages, test_pipeline, {}, expansion.empty_expansion(), workspace.DISK
     ) == [
         "deleted/train",
         "deleted/train=images.listing",
@@ -179,7 +179,7 @@ def test_find_orphaned_lock_files_detects_a_stage_moved_to_another_state_dir(
     _write_lock(default_state_dir, "train", hashed, output_keys=("images",))
 
     assert status.find_orphaned_lock_files(
-        all_stages, test_pipeline, {}, expansion.empty_expansion()
+        all_stages, test_pipeline, {}, expansion.empty_expansion(), workspace.DISK
     ) == [
         "train",
         "train=images.listing",
@@ -203,7 +203,9 @@ def test_find_orphaned_lock_files_scans_default_dir_without_stages(
         input_names=("corpus",),
     )
 
-    assert status.find_orphaned_lock_files({}, test_pipeline, {}, expansion.empty_expansion()) == [
+    assert status.find_orphaned_lock_files(
+        {}, test_pipeline, {}, expansion.empty_expansion(), workspace.DISK
+    ) == [
         "=inputs/data%2Fraw%2Fcorpus.listing",
         "deleted/train",
         "deleted/train=images.listing",

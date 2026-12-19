@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, cast
 import pytest
 
 from pivot import config, exceptions, loaders, types
-from pivot.storage import cache, naming, ownership, store, track
+from pivot.storage import cache, naming, ownership, store, track, workspace
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -1066,7 +1066,7 @@ def test_a_stage_restore_meets_the_tree_lookup_where_its_prediction_meets_it(
             workspace_store.restore_problem(
                 ref,
                 output_hash,
-                foreseen=cache.ForeseenRestores({}, set(), state_dir),
+                foreseen=cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir),
                 published=cache.Published(workspace_store.cache_dir),
             )
         with pytest.raises(OSError) as met:
@@ -1107,7 +1107,9 @@ def test_a_stage_restore_into_a_directory_it_cannot_write_names_that_directory(
             workspace_store.restore_problem(
                 ref,
                 output_hash,
-                foreseen=cache.ForeseenRestores({}, set(), tmp_path / ".pivot"),
+                foreseen=cache.ForeseenRestores(
+                    {}, workspace.Foreseen.empty(), tmp_path / ".pivot"
+                ),
                 published=cache.Published(workspace_store.cache_dir),
             )
         with pytest.raises(PermissionError) as met:
@@ -1157,7 +1159,7 @@ def test_a_stage_directory_restore_writes_where_its_stale_temporaries_removal_ma
         workspace_store.restore_problem(
             ref,
             output_hash,
-            foreseen=cache.ForeseenRestores({}, set(), state_dir),
+            foreseen=cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir),
             published=published,
         )
         restored = workspace_store.restore_from_cache(
@@ -1204,7 +1206,7 @@ def test_a_directory_restore_whose_tree_lookup_fails_leaves_no_write_bit_for_a_l
     os.utime(stale, (old, old))
     state_dir = tmp_path / ".pivot"
     published = cache.Published(workspace_store.cache_dir)
-    foreseen = cache.ForeseenRestores({}, set(), state_dir)
+    foreseen = cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir)
     restores = [(directory_ref, directory_hash), (file_ref, file_hash)]
     predicted = list[pytest.ExceptionInfo[OSError]]()
     met = list[pytest.ExceptionInfo[OSError]]()
@@ -1309,7 +1311,7 @@ def test_an_instance_removal_is_foreseen_under_the_restore_lock_its_stage_s_stat
         cache_dir=cache_dir,
         published=cache.Published(cache_dir),
     )
-    foreseen = cache.ForeseenRestores({}, set(), project_state_dir)
+    foreseen = cache.ForeseenRestores({}, workspace.Foreseen.empty(), project_state_dir)
     removed = list[pathlib.Path]()
 
     (tmp_path / unwritable).chmod(0o555)

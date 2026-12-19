@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import functools
 import json
@@ -55,6 +56,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
     import click.testing
+    from pytest_mock import MockerFixture
 
     from pivot.registry import PipelineLike
 
@@ -1710,9 +1712,11 @@ def test_explain_in_a_session_whose_rerun_leaves_out_a_reader_of_a_missing_track
 ) -> None:
     """A session across every pipeline that keeps going, where `tracked.yaml` is tracked and
     missing: a reload's rerun leaves out `p/_helper_read`, which reads it, and reruns the other
-    stages (``Engine.rerun_stages``). `explain` of each of those gives what `stage_decisions` of
-    the rerun's stages gives, and `explain` of `p/_helper_read`, which that run does not take,
-    what `stage_decisions` of it alone gives."""
+    two stages (``Engine.rerun_stages``). `explain` of each of those gives what
+    `stage_decisions` of those two gives, and `explain` of `p/_helper_read`, which that run does
+    not take, what `stage_decisions` of it alone gives. This pins behaviour the session's
+    prediction already had when it walked every stage in leave-out mode, which left out the same
+    stage."""
     monkeypatch.chdir(set_project_root)
     raw = set_project_root / "data" / "raw"
     raw.mkdir(parents=True)
@@ -1720,26 +1724,124 @@ def test_explain_in_a_session_whose_rerun_leaves_out_a_reader_of_a_missing_track
     helpers.track_without_data(raw / "tracked.yaml")
     stages = ["p/_helper_first", "p/_helper_second", "p/_helper_read"]
 
-    async def _explain() -> tuple[list[str], list[QueryResult]]:
+    async def _explain() -> list[QueryResult]:
         async with Engine(
             pipeline=_helper_tracked_pipeline(set_project_root),
             all_pipelines=True,
             on_error=OnError.KEEP_GOING,
         ) as eng:
             handler = AgentRpcHandler(engine=eng)
-            answers = [await handler.handle_query("explain", {"stage": name}) for name in stages]
-            return eng.rerun_stages().stages, answers
+            return [await handler.handle_query("explain", {"stage": name}) for name in stages]
 
-    rerun, (first, second, read) = anyio.run(_explain)
-    taken = _helper_decisions(set_project_root, _helper_tracked_pipeline(set_project_root), rerun)
-    alone = _helper_decisions(
-        set_project_root, _helper_tracked_pipeline(set_project_root), ["p/_helper_read"]
-    )
+    first, second, read = anyio.run(_explain)
+    pipeline = _helper_tracked_pipeline(set_project_root)
+    taken = _helper_decisions(set_project_root, pipeline, ["p/_helper_first", "p/_helper_second"])
+    alone = _helper_decisions(set_project_root, pipeline, ["p/_helper_read"])
 
-    assert rerun == ["p/_helper_first", "p/_helper_second"]
     _decided_as(first, taken["p/_helper_first"])
     _decided_as(second, taken["p/_helper_second"])
     _decided_as(read, alone["p/_helper_read"])
+
+
+def test_explain_in_a_session_whose_rerun_leaves_out_a_reader_of_a_directory_missing_a_file(
+    runner: click.testing.CliRunner, tmp_path: Path
+) -> None:
+    """A session across every pipeline that keeps going. p/count is no longer mapped, and the
+    directory data/raw/tree it reads holds the tracked file m.csv, missing; p/look reads what
+    p/count@a wrote, which p/count keeps from when it was mapped. The start's own pass finds
+    m.csv missing, so a reload's rerun leaves p/count out (``Engine.rerun_stages``,
+    ``start.leave_out_tracked``), as a one-shot leave-out start leaves it out: it removes no
+    instance of p/count, and p/look, which it takes, skips. `explain` of p/look gives what
+    `stage_decisions` of that rerun gives, not the `cannot_run` of a run that keeps p/count and
+    removes p/count@a's output first, and `explain` of p/count, which that run does not take,
+    what `stage_decisions` of it alone gives, as for a stage a one-shot leave-out run leaves
+    out."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "pipeline.py").write_text(orphan_removal._COUNTED)
+        orphan_removal._plan_files(root, ("a",))
+        seen = root / "data" / "p" / "count@a.yaml"
+        seen.write_text("count: 1\n")
+        for target in ("p/plan", "p/count"):
+            committed = runner.invoke(cli.cli, ["commit", target])
+            assert committed.exit_code == 0, committed.output
+        (root / "pipeline.py").write_text(_UNMAPPED_OVER_A_TREE)
+        helpers.track_without_data(root / "data" / "raw" / "tree" / "m.csv")
+        (root / "data" / "p" / "look.yaml").write_text("seen: 1\n")
+        committed = runner.invoke(cli.cli, ["commit", "p/look"])
+        assert committed.exit_code == 0, committed.output
+        pipeline = discovery.discover_pipeline(project_root=root)
+        assert pipeline is not None, "the project defines a pipeline"
+
+        async def _explain() -> tuple[list[str], list[QueryResult]]:
+            async with Engine(
+                pipeline=pipeline, all_pipelines=True, on_error=OnError.KEEP_GOING
+            ) as eng:
+                handler = AgentRpcHandler(engine=eng)
+                answers = [
+                    await handler.handle_query("explain", {"stage": name})
+                    for name in ("p/look", "p/count")
+                ]
+                return eng.rerun_stages().stages, answers
+
+        rerun, (look, count) = anyio.run(_explain)
+        taken = _helper_decisions(root, pipeline, ["p/look"])
+        alone = _helper_decisions(root, pipeline, ["p/count"])
+        kept = seen.is_file()
+
+    assert taken["p/look"][0] == "skip", taken
+    _decided_as(look, taken["p/look"])
+    _decided_as(count, alone["p/count"])
+    assert rerun == ["p/look"]
+    assert kept, "the query removed p/count@a's output"
+
+
+def _helper_asked_off_the_loop(
+    real: Callable[[Engine], PredictedRun], on_loop: list[bool], engine: Engine
+) -> PredictedRun:
+    """``Engine.predicted_run`` (``real``), noting in ``on_loop`` whether its thread runs an
+    event loop."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        on_loop.append(False)
+    else:
+        on_loop.append(True)
+    return real(engine)
+
+
+def test_explain_asks_the_engine_for_the_run_it_predicts_off_the_event_loop(
+    set_project_root: Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
+) -> None:
+    """A session across every pipeline that keeps going checks its stages' inputs on disk when
+    it names its rerun (``Engine.rerun_stages``). `explain` asks the engine for the run it
+    predicts (``Engine.predicted_run``) once, in its worker thread, so those reads do not block
+    the event loop, and answers as `stage_decisions` of that rerun."""
+    monkeypatch.chdir(set_project_root)
+    raw = set_project_root / "data" / "raw"
+    raw.mkdir(parents=True)
+    (raw / "first.yaml").write_text("a: 1\n")
+    on_loop = list[bool]()
+    mocker.patch.object(
+        Engine,
+        "predicted_run",
+        autospec=True,
+        side_effect=functools.partial(_helper_asked_off_the_loop, Engine.predicted_run, on_loop),
+    )
+
+    async def _explain() -> QueryResult:
+        async with Engine(
+            pipeline=_helper_chain_pipeline(set_project_root),
+            all_pipelines=True,
+            on_error=OnError.KEEP_GOING,
+        ) as eng:
+            handler = AgentRpcHandler(engine=eng)
+            return await handler.handle_query("explain", {"stage": "p/_helper_first"})
+
+    explanation = anyio.run(_explain)
+    decided = _helper_decisions(set_project_root, _helper_chain_pipeline(set_project_root), None)
+
+    assert on_loop == [False]
+    _decided_as(explanation, decided["p/_helper_first"])
 
 
 # ``test_orphan_removal._COUNTED`` with p/count registered again under the same name with no
@@ -1814,6 +1916,41 @@ def test_explain_in_a_session_whose_rerun_leaves_out_every_stage_predicts_the_re
     assert rerun == ["p/plan", "p/count", "p/look"]
     assert every["p/look"] != alone["p/look"], (every, alone)
     _decided_as(explanation, every["p/look"])
+
+
+def test_explain_in_a_session_with_no_target_left_explains_a_stage_by_its_own_run(
+    runner: click.testing.CliRunner, tmp_path: Path
+) -> None:
+    """A session started on p/count@a while p/count was mapped, which a reload then left with
+    p/count no longer mapped: no target of the session is left, so its rerun runs nothing
+    (``Engine.rerun_stages``), and `explain` of p/look, which reads what p/count@a wrote, gives
+    what a run of p/look alone gives. That run keeps p/count@a's output and runs p/look; a run of
+    every stage removes that output before any stage, as an instance p/count keeps from when it
+    was mapped, and p/look cannot run."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "pipeline.py").write_text(orphan_removal._COUNTED)
+        orphan_removal._plan_files(root, ("a", "b"))
+        for key in ("a", "b"):
+            (root / "data" / "p" / f"count@{key}.yaml").write_text("count: 1\n")
+        for target in ("p/plan", "p/count"):
+            committed = runner.invoke(cli.cli, ["commit", target])
+            assert committed.exit_code == 0, committed.output
+        (root / "pipeline.py").write_text(_UNMAPPED_LOOKING)
+        (root / "extra.txt").write_text("extra\n")
+        pipeline = discovery.discover_pipeline(project_root=root)
+        assert isinstance(pipeline, Pipeline), "the project defines a pipeline"
+
+        (explanation,) = _helper_session_answers(
+            functools.partial(Engine, pipeline=pipeline, targets=["p/count@a"]), ["p/look"]
+        )
+        every = _helper_decisions(root, pipeline, None)
+        ran = _helper_ran(pipeline, ["p/look"])
+        kept = (root / "data" / "p" / "count@a.yaml").is_file()
+
+    assert every["p/look"][0] == "cannot_run", every
+    assert ran["p/look"]["outcome"] == "run", ran
+    assert kept, "the run of p/look alone kept p/count@a's output"
+    _ran_as(explanation, ran)
 
 
 def test_explain_after_a_one_shot_run_of_named_stages_decides_on_the_workspace(
@@ -2077,7 +2214,7 @@ def test_a_run_waits_for_an_rpc_explain_reading_the_stages(
         walking: PipelineLike,
         stage: str,
         template: str | None,
-        predicted: PredictedRun,
+        predicted: Callable[[], PredictedRun],
     ) -> StageExplanation:
         reading.set()
         release.wait(timeout=30)

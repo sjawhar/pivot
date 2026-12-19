@@ -644,7 +644,7 @@ def verify(
         cli_helpers.own_member_skip(cache_dir / "files", refuse_unreadable_lock=True)
     )
     passed, results = _verify_stages(pipeline_status, cache_dir, allow_missing, tracked_files)
-    not_expanded = status_mod.not_expanded_status(pipeline, walked.mapped)
+    not_expanded = status_mod.not_expanded_status(walked.mapped)
     results.extend(
         StageVerifyInfo(name=row["name"], status="failed", reason=row["reason"], missing_files=[])
         for row in not_expanded

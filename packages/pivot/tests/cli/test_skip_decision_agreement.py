@@ -25,7 +25,7 @@ import pivot
 from pivot import api, compose, discovery, parameters, run_history, skip, stage_def, types
 from pivot.engine import agent_rpc, engine, sinks, sources
 from pivot.remote import keys
-from pivot.storage import cache, lock, state
+from pivot.storage import cache, listing, lock, state
 from tests import helpers
 from tests.cli import keep_going_agreement
 from tests.cli import test_cli_params as params_tests
@@ -52,7 +52,9 @@ class _Ran(dict[str, Seen]):
         events = helpers.jsonl_events(proc.stdout)
         super().__init__(
             {
-                event["stage"]: _seen(event, [])
+                # A mapped stage whose expansion the run refuses fails with no outcome or run
+                # key of its own: it cannot run
+                event["stage"]: _seen({"outcome": "cannot_run", "run_key": None, **event}, [])
                 for event in events
                 # A stage the run blocks behind a failure is never decided: it has no outcome
                 if event["type"] == "stage_complete" and event["status"] != "blocked"
@@ -140,9 +142,35 @@ def _helper_use(raw: str, seen: str) -> str:
     return raw + seen
 
 
-# The file of test/pack@x that each instance of test/use reads (the ``removable`` pipeline), as
-# an input of its own and no stage's output
+def _helper_mid(raw: dict[str, str]) -> Annotated[dict[str, str], compose.directory]:
+    return dict(raw)
+
+
+def _helper_wrap(raw: dict[str, str]) -> Annotated[dict[str, str], compose.directory]:
+    return dict(raw)
+
+
+def _helper_pack_shared(raw: str, shared: str) -> Annotated[dict[str, str], compose.directory]:
+    return {"entry.txt": raw + shared}
+
+
+def _helper_collect(raw: str, parts: list[dict[str, str]]) -> str:
+    return raw + "".join(text for part in parts for text in part.values())
+
+
+# The file of test/pack@x that each instance of test/use reads, as an input of its own and no
+# stage's output
 _REMOVABLE = "data/test/pack@x/entry.txt"
+
+# Each pipeline like ``removable`` (``_project``), with the file each instance of test/use reads
+# in it: that of test/pack@x, or in ``removable_wrap`` that of test/wrap@x
+_REMOVABLE_READS = {
+    "removable": _REMOVABLE,
+    "removable_mid": _REMOVABLE,
+    "removable_wrap": "data/test/wrap@x/entry.txt",
+    "removable_shared": _REMOVABLE,
+    "removable_collect": _REMOVABLE,
+}
 
 
 def _helper_hash_read(pin: str) -> str:
@@ -269,24 +297,46 @@ def _project(
             args={"read": {"raw": "pipeline.map(plan_out)"}},
         )
         _params(root, {"test/plan": {"value": "a b"}})
-    elif pipeline == "removable":
+    elif pipeline in _REMOVABLE_READS:
         # test/pack is mapped over test/plan's files and test/use over test/names'; the run and
-        # every prediction reach test/pack before test/use, and test/use's instances after both
+        # every prediction reach test/pack before test/use, and test/use's instances after both.
+        # ``removable_mid`` maps test/pack over the files of test/mid, a stage that copies
+        # test/plan's; ``removable_wrap`` maps test/wrap over the instances of test/pack;
+        # ``removable_shared`` gives each instance of test/pack the output of test/xs too;
+        # ``removable_collect`` maps test/collect over test/plan's files, each instance reading
+        # its file and test/pack's instance of its key
+        mid = [_helper_mid] if pipeline == "removable_mid" else []
+        wrap = [_helper_wrap] if pipeline == "removable_wrap" else []
+        collect = [_helper_collect] if pipeline == "removable_collect" else []
+        shared_input = pipeline == "removable_shared"
+        pack = _helper_pack_shared if shared_input else _helper_pack
+        xs = [_helper_value] if shared_input else []
         helpers.create_pipeline_py(
-            [_helper_plan, _helper_pack, _helper_names, _helper_use],
+            [_helper_plan, *mid, *xs, pack, *wrap, *collect, _helper_names, _helper_use],
             path=root,
             names={
                 "_helper_plan": "plan",
+                "_helper_mid": "mid",
+                "_helper_value": "xs",
                 "_helper_pack": "pack",
+                "_helper_pack_shared": "pack",
+                "_helper_wrap": "wrap",
+                "_helper_collect": "collect",
                 "_helper_names": "names",
                 "_helper_use": "use",
             },
             extra_code=params,
             args={
-                "pack": {"raw": "pipeline.map(plan_out)"},
+                "mid": {"raw": "plan_out"},
+                "pack": {
+                    "raw": "pipeline.map(mid_out)" if mid else "pipeline.map(plan_out)",
+                    "shared": "xs_out",
+                },
+                "wrap": {"raw": "pack_out"},
+                "collect": {"raw": "pipeline.map(plan_out)", "parts": "[pack_out]"},
                 "use": {
                     "raw": "pipeline.map(names_out)",
-                    "seen": f"pipeline.input('seen', path='{_REMOVABLE}')",
+                    "seen": f"pipeline.input('seen', path='{_REMOVABLE_READS[pipeline]}')",
                 },
             },
         )
@@ -344,15 +394,15 @@ def _seed_project(
 ) -> tuple[pathlib.Path, dict[str, str]]:
     """The project ``name`` names, built under ``base``: ``_commit_project``'s for ``commit``,
     else ``_project``'s pipeline of that name (with ``beside``), run once (``_seed``) where
-    ``seeded``, ``removable`` after a run in leave-out mode; and the run key of each stage that
-    run reported (none for ``commit``, nor for a project not seeded)."""
+    ``seeded``, each pipeline like ``removable`` after a run in leave-out mode; and the run key of
+    each stage that run reported (none for ``commit``, nor for a project not seeded)."""
     base.mkdir()
     if name == "commit":
         return _commit_project(base), {}
     root = _project(base, name, beside=beside)
-    if seeded and name == "removable":
-        # A run refuses to start without the file of test/pack@x that test/use reads as an
-        # input; one in leave-out mode leaves test/use out and runs test/pack
+    if seeded and name in _REMOVABLE_READS:
+        # A run refuses to start without the file of an instance that test/use reads as an
+        # input; one in leave-out mode leaves test/use out and runs the mapped stages
         _seed(root, "--all", "--keep-going")
     return root, _seed(root) if seeded else {}
 
@@ -415,8 +465,10 @@ def _waits(reason: str) -> list[str]:
     ordinary = re.fullmatch(r"Upstream stale \(([^)]+)\)", reason)
     if ordinary is not None:
         return ordinary[1].split(", ")
-    mapped = re.match(r"Not yet expanded: waits for '([^']+)'", reason)
-    return [mapped[1]] if mapped is not None else []
+    # A mapped stage that waits names each stage and mapped stage it waits on
+    return re.findall(
+        r"(?:^Not yet expanded: |; )(?:waits for|mapped over the instances of) '([^']+)'", reason
+    )
 
 
 def _seen(row: dict[str, Any], waits_on: list[str] | None = None) -> Seen:
@@ -468,7 +520,11 @@ async def _rpc_rows(pipeline: api.PipelineLike, api_stages: list[str]) -> dict[s
                 rows[name] = row
                 continue
             assert name in templates, row
-            instances = [stage for stage in api_stages if stage.startswith(f"{name}@")]
+            instances = [
+                stage
+                for stage in api_stages
+                if stage.startswith(f"{name}@") and "/" not in stage[len(name) + 1 :]
+            ]
             assert re.match(rf"Expanded into {len(instances)} stages?;", row["reason"]), (
                 row,
                 instances,
@@ -685,14 +741,17 @@ def _prediction(
         }
         shown = dict(
             re.findall(
-                r"^  ([^:]+): (would skip|would restore|would run|would fail|would wait|would expand) \(",
+                r"^  ([^:\n]+): (would skip|would restore|would run|would fail|would wait|would expand) \(",
                 text.stdout,
                 re.MULTILINE,
             )
         )
         for name, seen in reference.items():
+            # A mapped stage that waits shows as one the run would expand; one whose expansion
+            # its steps refuse shows as one that would fail
             mapped = (
-                "status" in predicted.rows
+                seen.outcome == "waits"
+                and "status" in predicted.rows
                 and name in predicted.rows["status"]
                 and predicted.rows["status"][name]["status"] == "not_expanded"
             )
@@ -700,7 +759,7 @@ def _prediction(
     if any(seen.outcome == "waits" for seen in reference.values()):
         scratch = pathlib.Path(tempfile.mkdtemp(dir=root.parent))
         predicted.before_run = scratch / "project"
-        shutil.copytree(root, predicted.before_run, symlinks=True)
+        shutil.copytree(root, predicted.before_run, symlinks=True, copy_function=_copy_file)
     return predicted
 
 
@@ -2296,6 +2355,366 @@ def test_a_stage_reading_a_path_an_expanded_mapped_stage_keeps_does_not_wait(
     stages = ("test/plan", "test/names", "test/pack@a", "test/pack@b", "test/pack@x", "test/use@k")
     _outcome(predicted, dict.fromkeys(stages, "skip"))
     assert_agree(predicted, _run(root))
+
+
+def _reader_changed(root: pathlib.Path) -> None:
+    """Change test/use's code, so no run of test/use@k matches it: a run sends it to a worker."""
+    path = root / "pipeline.py"
+    code = path.read_text()
+    assert "return raw + seen" in code
+    path.write_text(code.replace("return raw + seen", "return seen + raw"))
+
+
+def _helper_plan_invalid(root: pathlib.Path) -> None:
+    _params(root, {"test/plan": {"value": {}}, "test/names": {"value": "k"}})
+
+
+def _helper_plan_current(root: pathlib.Path) -> None:
+    del root
+
+
+def _helper_plan_restore_fails(root: pathlib.Path) -> None:
+    """test/plan's lock matches and its directory output is gone from the workspace. The cache
+    holds its listing, readable, and the object of its file x.txt, which this user cannot read.
+    A restore copies each file (``cache.checkout_mode: [copy]``), so test/plan is decided
+    `restore`, and its restore fails after the decision."""
+    files = root / ".pivot/cache/files"
+    (record,) = shared._lock_data(root, "test/plan")["output_hashes"].values()
+    assert types.is_dir_hash(record)
+    (entry,) = [
+        entry for entry in listing.read(None, record, files)["files"] if entry["relpath"] == "x.txt"
+    ]
+    cache.get_cache_path(files, entry["hash"]).chmod(0)
+    with _loaded(root) as pipeline:
+        shutil.rmtree(helpers.get_output_path("test/plan", pipeline=pipeline))
+    config = root / ".pivot/config.yaml"
+    settings = yaml.safe_load(config.read_text())
+    settings["cache"] = {"checkout_mode": ["copy"]}
+    config.write_text(yaml.safe_dump(settings))
+
+
+_PLAN_FAILS = {"test/plan": "cannot_run", "test/names": "skip", "test/use@k": "run"}
+
+
+@pytest.mark.parametrize(
+    ("pipeline", "arrange", "waiting", "decided"),
+    [
+        pytest.param(
+            "removable",
+            _helper_plan_invalid,
+            {"test/pack": Seen("waits", None, ["test/plan"])},
+            _PLAN_FAILS,
+            id="producer_cannot_run",
+        ),
+        pytest.param(
+            "removable_mid",
+            _helper_plan_invalid,
+            {
+                "test/mid": Seen("waits", None, ["test/plan"]),
+                "test/pack": Seen("waits", None, ["test/mid"]),
+            },
+            _PLAN_FAILS,
+            id="through_a_stage_that_waits",
+        ),
+        pytest.param(
+            "removable_wrap",
+            _helper_plan_invalid,
+            {
+                "test/pack": Seen("waits", None, ["test/plan"]),
+                "test/wrap": Seen("waits", None, ["test/pack"]),
+            },
+            _PLAN_FAILS,
+            id="through_a_mapped_stage_that_waits",
+        ),
+        pytest.param(
+            "removable",
+            _helper_plan_restore_fails,
+            {"test/pack": Seen("waits", None, ["test/plan"])},
+            {"test/plan": "restore", "test/names": "skip", "test/use@k": "run"},
+            id="producer_step_fails",
+            marks=pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-0 file"),
+        ),
+        pytest.param(
+            "removable",
+            _helper_plan_current,
+            {},
+            {
+                "test/plan": "skip",
+                "test/pack@a": "skip",
+                "test/pack@b": "skip",
+                "test/pack@x": "skip",
+                "test/names": "skip",
+                "test/use@k": "run",
+            },
+            id="producer_current",
+        ),
+    ],
+)
+def test_a_stage_reading_a_path_of_a_mapped_stage_the_run_never_expands_is_decided_as_it_runs(
+    tmp_path: pathlib.Path,
+    seeds: _Seeds,
+    pipeline: str,
+    arrange: Callable[[pathlib.Path], None],
+    waiting: dict[str, Seen],
+    decided: dict[str, str],
+) -> None:
+    """test/plan cannot run (its params do not validate), or its restore fails after its
+    decision. With `--keep-going` the run fails it and blocks each stage and mapped stage that
+    waits on it, directly or through others that wait: test/mid, a stage between it and
+    test/pack, or test/pack under test/wrap, which is mapped over test/pack's instances. So the
+    run never expands test/pack or test/wrap, nor removes an instance of either. test/use@k reads
+    the file that instance x of the last of them holds from an earlier run, and its code changed,
+    so the run runs it. Every surface shows each stage and mapped stage that waits as `waits`,
+    with no run key, and test/use@k as the run decides it, at the run's key: no `waits` on a
+    mapped stage the run never expands. In the control test/plan is current, so test/pack expands
+    and keeps test/pack@x, and every surface agrees with the run."""
+    root, _ = seeds.copy(tmp_path, pipeline)
+    arrange(root)
+    _reader_changed(root)
+    predicted = _prediction(root, extra=("--keep-going",))
+    ran = _run(root, extra=("--keep-going",))
+    assert isinstance(ran, _Ran)
+    assert {name: seen.outcome for name, seen in ran.items()} == decided
+    assert ran["test/use@k"].run_key is not None
+    blocked = {
+        event["stage"]
+        for event in ran.events
+        if event["type"] == "stage_complete" and event["status"] == "blocked"
+    }
+    assert blocked == set(waiting)
+    for surface, rows in predicted.items():
+        assert rows == {**ran, **waiting}, surface
+
+
+def test_a_prediction_refuses_a_hidden_module_where_its_run_sends_that_reader_to_a_worker(
+    tmp_path: pathlib.Path, seeds: _Seeds
+) -> None:
+    """The first case of the test above, with a project file that hides a module Pivot's
+    workers import (`json.py`). With `--keep-going` the run fails test/plan and blocks test/pack.
+    It then sends test/use@k to a worker, and the pool start refuses that file before test/use@k
+    starts. Each prediction of that run decides test/use@k `run` and refuses with the run's exit
+    code and error; the leave-out dry run and its run do the same. Each run starts from a copy
+    of its own."""
+    root, _ = seeds.copy(tmp_path, "removable")
+    _helper_plan_invalid(root)
+    _reader_changed(root)
+    (root / "json.py").write_text("")
+    predictions = {
+        ("repro", "--keep-going", "--json"): [
+            ("repro", "--keep-going", "--dry-run", "--json"),
+            ("repro", "--keep-going", "--dry-run"),
+            ("repro", "--keep-going", "--explain"),
+        ],
+        ("repro", "--all", "--keep-going", "--json"): [
+            ("repro", "--all", "--keep-going", "--dry-run", "--json"),
+        ],
+    }
+    for run, predicted in predictions.items():
+        copied = pathlib.Path(tempfile.mkdtemp(dir=root.parent)) / "project"
+        shutil.copytree(root, copied, symlinks=True)
+        ran = _Ran(_cli(copied, *run))
+        refusal = keep_going_agreement._error(ran.stderr, (root, copied))
+        assert ran.returncode == 1, ran.stderr
+        assert "json.py" in refusal, ran.stderr
+        started = [event["stage"] for event in ran.events if event["type"] == "stage_start"]
+        assert "test/use@k" not in started, ran.events
+        for args in predicted:
+            proc = _cli(root, *args)
+            shown = (proc.returncode, keep_going_agreement._error(proc.stderr, (root, copied)))
+            assert shown == (1, refusal), (args, proc.stdout + proc.stderr)
+
+
+def _helper_shared_cannot_run(root: pathlib.Path) -> None:
+    _params(
+        root,
+        {"test/plan": {"value": "a b"}, "test/xs": {"value": {}}, "test/names": {"value": "k"}},
+    )
+
+
+def _helper_shared_current(root: pathlib.Path) -> None:
+    del root
+
+
+@pytest.mark.parametrize(
+    ("arrange", "waiting", "decided", "removed"),
+    [
+        pytest.param(
+            _helper_shared_cannot_run,
+            {"test/pack": Seen("waits", None, ["test/xs"])},
+            {
+                "test/plan": "skip",
+                "test/xs": "cannot_run",
+                "test/names": "skip",
+                "test/use@k": "run",
+            },
+            False,
+            id="shared_input_cannot_run",
+        ),
+        pytest.param(
+            _helper_shared_current,
+            {},
+            {
+                "test/plan": "skip",
+                "test/xs": "skip",
+                "test/pack@a": "skip",
+                "test/pack@b": "skip",
+                "test/names": "skip",
+                "test/use@k": "cannot_run",
+            },
+            True,
+            id="shared_input_current",
+        ),
+    ],
+)
+def test_a_mapped_stage_reading_a_stage_that_cannot_run_waits_and_removes_nothing(
+    tmp_path: pathlib.Path,
+    seeds: _Seeds,
+    arrange: Callable[[pathlib.Path], None],
+    waiting: dict[str, Seen],
+    decided: dict[str, str],
+    removed: bool,
+) -> None:
+    """test/pack is mapped over test/plan's files and reads test/xs's output, an input each of
+    its instances shares. A run of test/plan alone over keys a and b expanded nothing, so
+    test/pack@x keeps its lock and its file, which test/use@k reads; test/use's code changed.
+    Where test/xs's params do not validate, test/plan is current but test/xs cannot run: with
+    `--keep-going` the run fails test/xs, blocks test/pack, and so neither expands it nor removes
+    test/pack@x, and runs test/use@k. Every surface shows test/pack as `waits` on test/xs, with
+    no instance (`pivot status --json`: status `not_expanded`), foresees no removal, and decides
+    test/use@k as the run does. In the control test/xs is current: test/pack expands over a and
+    b and removes test/pack@x, and test/use@k cannot run, its input gone, on every surface and in
+    the run."""
+    root, _ = seeds.copy(tmp_path, "removable_shared")
+    _params(root, {"test/plan": {"value": "a b"}, "test/names": {"value": "k"}})
+    _seed(root, "test/plan")
+    assert (root / _REMOVABLE).is_file()
+    arrange(root)
+    _reader_changed(root)
+    predicted = _prediction(root, extra=("--keep-going",))
+    assert isinstance(predicted, _Predicted)
+    would_remove = json.loads(predicted.commands["dry_run"].stdout).get("would_remove", {})
+    orphaned = [
+        row["name"]
+        for row in json.loads(predicted.commands["status"].stdout)["stages"]
+        if row["status"] == "orphaned"
+    ]
+    ran = _run(root, extra=("--keep-going",))
+    assert isinstance(ran, _Ran)
+    assert {name: seen.outcome for name, seen in ran.items()} == decided
+    blocked = {
+        event["stage"]
+        for event in ran.events
+        if event["type"] == "stage_complete" and event["status"] == "blocked"
+    }
+    assert blocked == set(waiting)
+    for surface, rows in predicted.items():
+        assert rows == {**ran, **waiting}, surface
+        assert rows["test/use@k"] == ran["test/use@k"], surface
+    statuses = {name: predicted.rows["status"][name]["status"] for name in waiting}
+    assert statuses == dict.fromkeys(waiting, "not_expanded")
+    assert ("test/pack@x" in would_remove) is removed, would_remove
+    assert ("test/pack@x" in orphaned) is removed, orphaned
+    assert (root / _REMOVABLE).exists() is not removed
+
+
+@pytest.mark.parametrize(
+    ("pipeline", "params", "waiting"),
+    [
+        pytest.param(
+            "removable_shared",
+            {
+                "test/plan": {"value": "a b x c"},
+                "test/xs": {"value": "b"},
+                "test/names": {"value": "k"},
+            },
+            {"test/pack": Seen("waits", None, ["test/plan", "test/xs"])},
+            id="producer_and_shared_input_not_current",
+        ),
+        pytest.param(
+            "removable_wrap",
+            {"test/plan": {"value": "a b x c"}, "test/names": {"value": "k"}},
+            {
+                "test/pack": Seen("waits", None, ["test/plan"]),
+                "test/wrap": Seen("waits", None, ["test/pack"]),
+            },
+            id="mapped_over_a_mapped_stage_that_waits",
+        ),
+        pytest.param(
+            "removable_collect",
+            {"test/plan": {"value": "a b x c"}, "test/names": {"value": "k"}},
+            {
+                "test/pack": Seen("waits", None, ["test/plan"]),
+                "test/collect": Seen("waits", None, ["test/plan", "test/pack"]),
+            },
+            id="mapped_over_a_mapped_stage_and_its_producer",
+        ),
+    ],
+)
+def test_a_mapped_stage_that_waits_names_each_producer_of_its_inputs_not_current(
+    tmp_path: pathlib.Path,
+    seeds: _Seeds,
+    pipeline: str,
+    params: dict[str, dict[str, object]],
+    waiting: dict[str, Seen],
+) -> None:
+    """test/plan's params change, so it runs. A mapped stage that waits names the producer of
+    each input it declares that is not current, in the order it declares them, on every surface,
+    `stage_decisions` among them. test/pack, mapped over test/plan's files, also reads test/xs's
+    output, an input each of its instances shares, and test/xs's params change too: test/pack
+    waits on both. test/wrap, mapped over test/pack's instances alone, waits on test/pack.
+    test/collect, mapped over test/plan's files, reads its file and test/pack's instance of its
+    key: it waits on test/plan, then test/pack. The run runs each producer that is not current,
+    then expands each mapped stage that waits on it."""
+    root, _ = seeds.copy(tmp_path, pipeline)
+    _params(root, params)
+    predicted = _prediction(root)
+    for surface, rows in predicted.items():
+        assert {name: rows[name] for name in waiting} == waiting, surface
+    assert isinstance(predicted, _Predicted)
+    decided = {
+        row["stage"]: row["waits_on"] for row in predicted.api_rows if row["stage"] in waiting
+    }
+    assert decided == {name: seen.waits_on for name, seen in waiting.items()}
+    ran = _run(root)
+    producers = {read for seen in waiting.values() for read in seen.waits_on} - set(waiting)
+    assert {name: ran[name].outcome for name in producers} == dict.fromkeys(producers, "run")
+    assert set(waiting) <= {stage.rpartition("@")[0] for stage in ran if "@" in stage}
+
+
+def test_a_mapped_stage_whose_expansion_its_steps_refuse_cannot_run(
+    tmp_path: pathlib.Path, seeds: _Seeds
+) -> None:
+    """test/plan, run alone after the seed, is current, and one of its files, c@d.txt, has a key
+    that cannot name a stage. With `--keep-going` the run refuses test/pack's expansion and fails
+    it, with the refusal as its reason, adding and removing no instance. test/use@k reads the
+    file test/pack@x holds from the seed, and its code changed, so the run runs it. Every surface
+    names test/pack `cannot_run`, with no run key and that reason, and decides test/use@k as the
+    run does; `pivot status --json` keeps test/pack's status `not_expanded`."""
+    root, _ = seeds.copy(tmp_path, "removable")
+    _params(root, {"test/plan": {"value": "a b x c@d"}, "test/names": {"value": "k"}})
+    _seed(root, "test/plan")
+    _reader_changed(root)
+    predicted = _prediction(root, extra=("--keep-going",))
+    ran = _run(root, extra=("--keep-going",))
+    assert isinstance(ran, _Ran)
+    assert {name: seen.outcome for name, seen in ran.items()} == {
+        "test/plan": "skip",
+        "test/names": "skip",
+        "test/pack": "cannot_run",
+        "test/use@k": "run",
+    }
+    assert ran["test/pack"] == Seen("cannot_run", None, [])
+    for surface, rows in predicted.items():
+        assert rows == ran, surface
+        assert rows["test/use@k"] == ran["test/use@k"], surface
+    completed = {event["stage"]: event for event in ran.events if event["type"] == "stage_complete"}
+    assert completed["test/pack"]["status"] == "failed"
+    assert isinstance(predicted, _Predicted)
+    assert predicted.rows["status"]["test/pack"]["status"] == "not_expanded"
+    (decision,) = [row for row in predicted.api_rows if row["stage"] == "test/pack"]
+    assert decision["reason"] == completed["test/pack"]["reason"]
+    assert "cannot name a stage" in decision["reason"]
+    assert (root / _REMOVABLE).is_file()
 
 
 def test_pivot_run_after_an_upstream_output_edited_by_hand_is_run(

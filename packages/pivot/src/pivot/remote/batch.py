@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 from collections import defaultdict
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -239,6 +240,7 @@ async def bulk_exists[C](
         open_client=open_client,
         one=exists_one,
         listed=lambda client, key_prefix: _present(list_names(client, key_prefix)),
+        listed_one=exists_one,
         prefix=prefix,
         label=label,
         metric=metric,
@@ -260,7 +262,10 @@ async def bulk_readable[C](
     strategy and failing as it fails, where each answer also says whether a download can read the
     object (``Held``): ``readable_one`` answers for one hash, ``list_readable`` for each key under
     a key prefix, None for an object only ``readable_one`` can answer for, which is then asked of
-    it. A backend whose every stored object a download reads answers ``bulk_exists``'s answer."""
+    it. That question is the prediction's alone: ``bulk_exists``' listing counts every key it
+    holds, and a run downloads each object on its own, so one such object's failed answer is that
+    object's (``_listed_readable``). A backend whose every stored object a download reads answers
+    ``bulk_exists``'s answer."""
     return await _bulk(
         hashes,
         concurrency,
@@ -268,10 +273,25 @@ async def bulk_readable[C](
         open_client=open_client,
         one=readable_one,
         listed=list_readable,
+        listed_one=functools.partial(_listed_readable, readable_one),
         prefix=prefix,
         label=label,
         metric=metric,
     )
+
+
+async def _listed_readable[C](
+    readable_one: Callable[[C, str], Awaitable[Held]], client: C, hash_: str
+) -> Held:
+    """``readable_one``'s answer for the object ``hash_``, which a listing holds; a failure other
+    than an unreachable remote is that object's: a download cannot read it now, with the failure
+    as why, as the run's download of it fails alone."""
+    try:
+        return await readable_one(client, hash_)
+    except exceptions.RemoteUnreachableError:
+        raise
+    except exceptions.RemoteError as error:
+        return Unreadable(exceptions.describe_error(error))
 
 
 async def _present(names: AsyncGenerator[str]) -> AsyncGenerator[tuple[str, bool]]:
@@ -290,6 +310,7 @@ async def _bulk[C, A](
     open_client: Callable[[], AbstractAsyncContextManager[C]],
     one: Callable[[C, str], Awaitable[A]],
     listed: Callable[[C, str], AsyncGenerator[tuple[str, A | None]]],
+    listed_one: Callable[[C, str], Awaitable[A]],
     prefix: str,
     label: str,
     metric: str,
@@ -297,13 +318,13 @@ async def _bulk[C, A](
     """The answer for each of ``hashes`` on a remote whose cache objects live under ``prefix``,
     on one client (``_batch``): below BULK_EXISTS_LIST_THRESHOLD hashes, ``one``'s for each,
     asked in parallel; from the threshold up, ``listed``'s for its key, each 2-char key prefix
-    listed once (``_exists_via_list``), ``missing`` for a key no listing holds, and ``one``'s
-    for a listed key whose listed answer is None."""
+    listed once (``_exists_via_list``), ``missing`` for a key no listing holds, and
+    ``listed_one``'s for a listed key whose listed answer is None."""
 
     async def run(client: C) -> dict[str, A]:
         if len(hashes) >= BULK_EXISTS_LIST_THRESHOLD:
             return await _exists_via_list(
-                client, hashes, concurrency, listed, one, missing, prefix, label
+                client, hashes, concurrency, listed, listed_one, missing, prefix, label
             )
         found = await _each(client, hashes, concurrency, one)
         return {
@@ -319,15 +340,15 @@ async def _exists_via_list[C, A](
     hashes: list[str],
     concurrency: int,
     listed: Callable[[C, str], AsyncGenerator[tuple[str, A | None]]],
-    one: Callable[[C, str], Awaitable[A]],
+    listed_one: Callable[[C, str], Awaitable[A]],
     missing: A,
     prefix: str,
     label: str,
 ) -> dict[str, A]:
     """List each 2-char key prefix once: P requests for N hashes spread over P prefixes. Each
     hash gets ``listed``'s answer for its key, ``missing`` where no listing holds the key, and
-    ``one``'s where the listing holds it and answers None, asked once the listings are read, in
-    ``hashes``' order, failing as the requests below the threshold fail."""
+    ``listed_one``'s where the listing holds it and answers None, asked once the listings are
+    read, in ``hashes``' order; a request that raises fails the batch, as below the threshold."""
     by_prefix = defaultdict[str, set[str]](set)
     for h in hashes:
         by_prefix[h[:2]].add(h)
@@ -350,7 +371,7 @@ async def _exists_via_list[C, A](
         listed_answers.update(_answer(result, label, "bulk_exists LIST"))
     output = {h: answer for h, answer in listed_answers.items() if answer is not None}
     unanswered = [h for h in dict.fromkeys(hashes) if listed_answers[h] is None]
-    asked = await _each(client, unanswered, concurrency, one)
+    asked = await _each(client, unanswered, concurrency, listed_one)
     for hash_, result in zip(unanswered, asked, strict=True):
         output[hash_] = _answer(result, label, "bulk_exists")
     return output

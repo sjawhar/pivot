@@ -133,7 +133,7 @@ def _check_cache_directory(project_root: pathlib.Path | None) -> DoctorCheckEven
     if project_root is None:
         return _skipped_check("cache_directory")
 
-    from pivot import config
+    from pivot import config, state_dir
 
     cache_dir = config.locate_cache_dir()
     path_str = _relative_path(cache_dir, project_root)
@@ -147,8 +147,8 @@ def _check_cache_directory(project_root: pathlib.Path | None) -> DoctorCheckEven
             {"exists": False, "writable": True, "note": "will be created on first run"},
         )
 
-    # Check if writable using os.access (no file creation needed)
-    writable = os.access(cache_dir, os.W_OK)
+    # Asked of the ids the cache's writes use, without making a file there
+    writable = state_dir.effective_access(cache_dir, os.W_OK)
     status = CheckStatus.OK if writable else CheckStatus.ERROR
     return _check_event("cache_directory", status, path_str, {"exists": True, "writable": writable})
 

@@ -34,7 +34,7 @@ import yaml
 
 from pivot import display, exceptions, gc_guard, path_policy, read_warnings, yaml_config
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, listing
+from pivot.storage import cache, listing, workspace
 from pivot.types import (
     ArtifactIdentity,
     ArtifactRef,
@@ -56,7 +56,7 @@ from pivot.types import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+    from collections.abc import Collection, Iterable, Iterator, Mapping
     from collections.abc import Set as AbstractSet
 
     from pivot.run_history import OutputHashEntry
@@ -1472,26 +1472,23 @@ class StageLock:
         It is not evidence for removing an instance (``expansion.recorded_instance_of``)."""
         return self._read_path != self.path
 
-    def write_problem(
-        self, bit_set: Callable[[pathlib.Path], bool] | None = None
-    ) -> OSError | None:
-        """The error ``write`` meets before it writes anything, as reads tell, or None: a
-        filesystem mounted read-only where the lock's replace lands
+    def write_problem(self, view: state_dir_mod.View) -> OSError | None:
+        """The error ``write`` meets before it writes anything, as reads through ``view`` tell,
+        or None: a filesystem mounted read-only where the lock's replace lands
         (``state_dir.entry_on_read_only``), named by the lock; the error making the lock's
         directory meets (``state_dir.made_dirs_problem``, as ``cache.atomic_write_file``'s
-        ``config.make_dirs`` meets it, with a prediction's ``bit_set``); a directory there this
-        user cannot write in and search, named by the lock. A write's files are staged under
-        random names, so ``write`` checks this first, and a prediction of the write, which writes
-        nothing, ends with the same error."""
+        ``config.make_dirs`` meets it); a directory there this user cannot write in and search
+        (``View.writable``), named by the lock. A write's files are staged under random names,
+        so ``write`` checks this first, reading the disk (``workspace.DISK``), and a prediction
+        of the write, which writes nothing, ends with the same error, reading the workspace as
+        the run's writes before it leave it."""
         if state_dir_mod.entry_on_read_only(self.path):
             return state_dir_mod.os_error(errno.EROFS, self.path)
         directory = self.path.parent
-        problem = state_dir_mod.made_dirs_problem(directory, bit_set)
+        problem = state_dir_mod.made_dirs_problem(directory, view)
         if problem is not None:
             return problem
-        if os.path.isdir(directory) and not state_dir_mod.effective_access(
-            directory, os.W_OK | os.X_OK
-        ):
+        if state_dir_mod.is_dir(view, directory) and not view.writable(directory):
             return state_dir_mod.os_error(errno.EACCES, self.path)
         return None
 
@@ -1653,7 +1650,7 @@ class StageLock:
             _to_document(storage_data), Dumper=yaml_config.Dumper, sort_keys=False
         )
 
-        problem = self.write_problem()
+        problem = self.write_problem(workspace.DISK)
         if problem is not None:
             raise problem
         written = list[pathlib.Path]()
@@ -2051,10 +2048,12 @@ def _decoded_directories(
 def find_orphaned_locks(
     stages_dir: pathlib.Path,
     registered_stages: set[str],
+    view: state_dir_mod.View,
     registered_listings: Iterable[pathlib.Path] = (),
 ) -> list[str]:
     """Find lock, listing and restart-proof files in stages_dir that belong to no registered
-    stage or input.
+    stage or input, each as ``view`` reads it (a prediction's: none the run's writes before the
+    report delete, such as a removal's unlinks before one that failed; the run's is the disk).
 
     When a pipeline is restructured (stages renamed/removed), old lock files
     persist and old output files remain on disk. Detecting orphaned locks helps
@@ -2070,16 +2069,24 @@ def find_orphaned_locks(
     if not stages_dir.is_dir():
         return []
 
-    orphaned = [name for name in stage_lock_files(stages_dir) if name not in registered_stages]
+    orphaned = [
+        name
+        for name, path in stage_lock_files(stages_dir).items()
+        if name not in registered_stages and view.lexists(path)
+    ]
 
     for proof_file in stages_dir.rglob(f"*{_RESTART_PROOF_SUFFIX}"):
         rel = str(proof_file.relative_to(stages_dir))
-        if proof_file.is_file() and rel[: -len(_RESTART_PROOF_SUFFIX)] not in registered_stages:
+        if (
+            proof_file.is_file()
+            and rel[: -len(_RESTART_PROOF_SUFFIX)] not in registered_stages
+            and view.lexists(proof_file)
+        ):
             orphaned.append(rel)
 
     known = set(registered_listings)
     for listing_file in stages_dir.rglob(f"*{listing.SUFFIX}"):
-        if listing_file.is_file() and listing_file not in known:
+        if listing_file.is_file() and listing_file not in known and view.lexists(listing_file):
             orphaned.append(str(listing_file.relative_to(stages_dir)))
 
     orphaned.sort()

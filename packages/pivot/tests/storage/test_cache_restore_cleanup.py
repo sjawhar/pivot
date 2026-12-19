@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from pivot import exceptions
-from pivot.storage import cache, listing, ownership, track
+from pivot.storage import cache, listing, ownership, track, workspace
 from pivot.types import HashInfo, is_dir_hash
 from tests import helpers
 
@@ -88,7 +88,7 @@ def _helper_restores(
         path,
         record,
         cache_dir,
-        cache.ForeseenRestores({}, set(), state_dir),
+        cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir),
         members=members,
         checkout_modes=modes,
         before_swap=check,
@@ -241,7 +241,7 @@ def test_restore_foresees_a_backup_another_user_left_in_a_group_shared_directory
             path,
             record,
             cache_dir,
-            cache.ForeseenRestores({}, set(), state_dir),
+            cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir),
             members=members,
             checkout_modes=[cache.CheckoutMode.COPY],
             before_swap=check,
@@ -327,7 +327,7 @@ def test_a_cleanup_s_chmod_stays_for_a_later_restore_after_its_own_restore_is_re
     res.chmod(0o555)
     modes = [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.SYMLINK]
     state_dir = tmp_path / ".pivot"
-    foreseen = cache.ForeseenRestores({}, set(), state_dir)
+    foreseen = cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir)
 
     predicted = [
         _helper_said(
@@ -390,7 +390,7 @@ def test_restore_predicts_sticky_cleanup_before_checkout(
             path,
             record,
             cache_dir,
-            cache.ForeseenRestores({}, set(), state_dir),
+            cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir),
             members=members,
             checkout_modes=modes,
             before_swap=check,
@@ -399,7 +399,7 @@ def test_restore_predicts_sticky_cleanup_before_checkout(
         path,
         record,
         cache_dir,
-        cache.ForeseenRestores({}, set(), state_dir),
+        cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir),
         members=members,
         checkout_modes=modes,
         before_swap=check,
@@ -445,7 +445,7 @@ def test_restore_checks_its_lock_before_sticky_cleanup(
             path,
             record,
             cache_dir,
-            cache.ForeseenRestores({}, set(), state_dir),
+            cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir),
             members=members,
             checkout_modes=[cache.CheckoutMode.COPY],
             before_swap=check,
@@ -494,7 +494,7 @@ def test_restore_keeps_user_backup_before_predicting_its_sticky_removal(
                 path,
                 record,
                 cache_dir,
-                cache.ForeseenRestores({}, set(), state_dir),
+                cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir),
                 members=members,
                 checkout_modes=modes,
                 before_swap=check,
@@ -532,14 +532,14 @@ def test_restore_reads_the_write_permission_the_kernel_grants_not_the_mode_bits(
     name another owner, and neither the group's bits nor the others' give write (0o755). A killed
     restore's staging file is still there: the restore unlinks it and restores, and the
     prediction, the stage's preflight then the predictor, reads each permission as the restore's
-    own checks read it (``removal.writable``) and foresees nothing. Without root no test makes
+    own checks read it (``state_dir.writable``) and foresees nothing. Without root no test makes
     another user own an entry, so only the owner the prediction reads is another user's."""
     path, record, members, cache_dir, orphan, check = _helper_cleanup_case(tmp_path, "single-file")
     orphan.write_text("interrupted bytes")
     path.parent.chmod(0o755)
     state_dir = tmp_path / ".pivot"
     modes = [cache.CheckoutMode.COPY]
-    foreseen = cache.ForeseenRestores({}, set(), state_dir)
+    foreseen = cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir)
 
     with monkeypatch.context() as other_owner:
         helpers.stat_names_another_owner(other_owner, path.parent)
@@ -587,7 +587,7 @@ def test_restore_foresees_a_sticky_refusal_of_a_directory_another_user_left(
             path,
             record,
             cache_dir,
-            cache.ForeseenRestores({}, set(), state_dir),
+            cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir),
             members=members,
             checkout_modes=[cache.CheckoutMode.COPY],
             before_swap=check,
@@ -628,7 +628,7 @@ def test_restore_foresees_no_chmod_of_a_symlinked_directory_the_removal_never_ma
     orphan.mkdir()
     (orphan / "left.txt").write_text("left")
     state_dir = tmp_path / ".pivot"
-    foreseen = cache.ForeseenRestores({}, set(), state_dir)
+    foreseen = cache.ForeseenRestores({}, workspace.Foreseen.empty(), state_dir)
     modes = [cache.CheckoutMode.COPY]
 
     real.chmod(0o555)
@@ -652,7 +652,7 @@ def test_restore_foresees_no_chmod_of_a_symlinked_directory_the_removal_never_ma
         real.chmod(0o755)
 
     assert _helper_said(problem) == met == ("PermissionError", errno.EACCES, str(orphan))
-    assert foreseen.writable == set()
+    assert foreseen.workspace.bits() == set()
     assert mode == 0o555
 
 
@@ -743,7 +743,7 @@ def test_a_stage_s_checks_foresee_no_chmod_of_a_symlinked_directory_for_a_stale_
     (stale / "left.txt").write_text("left")
     old = time.time() - 2 * 3600
     os.utime(stale, (old, old))
-    foreseen = cache.ForeseenRestores({}, set(), tmp_path / ".pivot")
+    foreseen = cache.ForeseenRestores({}, workspace.Foreseen.empty(), tmp_path / ".pivot")
     modes = [cache.CheckoutMode.COPY]
 
     real.chmod(0o555)
@@ -755,7 +755,7 @@ def test_a_stage_s_checks_foresee_no_chmod_of_a_symlinked_directory_for_a_stale_
         real.chmod(0o755)
 
     assert predicted == ran == ("UnwritableDirectoryError", errno.EACCES, str(data))
-    assert foreseen.writable == set()
+    assert foreseen.workspace.bits() == set()
     assert mode == 0o555
     assert (stale / "left.txt").read_text() == "left"
     assert not path.exists()
@@ -804,7 +804,7 @@ def test_a_write_bit_an_earlier_restore_sets_holds_for_a_later_restore_into_that
         (data / "S", directory_record, listing.read(None, directory_record, cache_dir)),
         (tmp_path / restored, file_record, None),
     ]
-    foreseen = cache.ForeseenRestores({}, set(), tmp_path / ".pivot")
+    foreseen = cache.ForeseenRestores({}, workspace.Foreseen.empty(), tmp_path / ".pivot")
     modes = [cache.CheckoutMode.COPY]
 
     data.chmod(0o555)
@@ -819,7 +819,7 @@ def test_a_write_bit_an_earlier_restore_sets_holds_for_a_later_restore_into_that
 
     assert predicted == [None, None]
     assert ran == [True, True]
-    assert foreseen.writable == {data}
+    assert foreseen.workspace.bits() == {data}
     assert stat.S_IMODE(data.stat().st_mode) == 0o755
     assert not stale.exists()
     assert (data / "S" / "cached.txt").read_text() == "cached bytes"

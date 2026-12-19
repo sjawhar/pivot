@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import functools
 import logging
 import os
@@ -12,8 +13,8 @@ import pytest
 
 from conftest import isolated_pivot_dir
 from pivot import cli, discovery, orphans, status, types
-from pivot.engine import engine as engine_mod
-from pivot.storage import artifact_lock, cache, lock, state
+from pivot.storage import artifact_lock, cache, lock, state, workspace
+from pivot.storage import store as store_mod
 from tests.cli import map_removal_project
 
 if TYPE_CHECKING:
@@ -144,23 +145,36 @@ def _producer_keys(root: pathlib.Path, pipeline: registry.PipelineLike) -> list[
     )
 
 
+def _foreseen(root: pathlib.Path, pipeline: registry.PipelineLike) -> orphans.RemovalWrites:
+    """A prediction's writes of a removal: each foreseen, with no write bit set before."""
+    return orphans.RemovalWrites(
+        status._make_workspace_store(pipeline),
+        foreseen=cache.ForeseenRestores({}, workspace.Foreseen.empty(), root / ".pivot"),
+    )
+
+
+def _made(pipeline: registry.PipelineLike) -> orphans.RemovalWrites:
+    """The run's writes of a removal: each made."""
+    return orphans.RemovalWrites(status._make_workspace_store(pipeline))
+
+
 def _to_remove(
     root: pathlib.Path,
     pipeline: registry.PipelineLike,
     planned: Collection[str],
     *,
     no_commit: bool = False,
-    hold: orphans.Hold = orphans.foreseen_hold,
+    writes: orphans.RemovalWrites | None = None,
 ) -> list[str]:
     """The instances of p/pack an expansion over ``planned`` removes (``orphans_to_remove``),
-    p/plan's READ held by ``hold``, a prediction's by default."""
+    p/plan's READ held through ``writes``, a prediction's (``_foreseen``) by default."""
     state_dir = root / ".pivot"
     with orphans.orphans_to_remove(
         pipeline.get_template("p/pack"),
         pipeline.get_stage("p/plan"),
         planned,
         functools.partial(_producer_keys, root, pipeline),
-        hold=hold,
+        writes=_foreseen(root, pipeline) if writes is None else writes,
         no_commit=no_commit,
         project_root=root,
         default_state_dir=state_dir,
@@ -169,33 +183,38 @@ def _to_remove(
         return orphaned
 
 
-def _taken(
-    lock_dir: pathlib.Path, requests: list[artifact_lock.LockRequest]
-) -> artifact_lock.LockHandle:
-    """The run's hold: the artifact locks of ``requests`` in ``lock_dir``, taken."""
-    return artifact_lock.LocalFlockLockService(lock_dir).acquire_many(requests)
-
-
 def _removal(
     root: pathlib.Path,
     pipeline: registry.PipelineLike,
-    applied: list[orphans.OrphanRemoval],
+    writes: orphans.RemovalWrites,
 ) -> orphans.OrphanRemoval | None:
-    """The removal of p/pack@x as the shared decision gives it, its locks foreseen, and each
-    removal it decides handed to ``applied``."""
+    """The removal of p/pack@x as the shared decision gives it, its writes made or foreseen
+    through ``writes``."""
     state_dir = root / ".pivot"
     files = state_dir / "cache" / "files"
     return orphans.orphan_removal(
         pipeline.get_template("p/pack")["info"],
         "p/pack@x",
         orphans.KEY_LEFT_THE_PLAN,
-        hold=orphans.foreseen_hold,
-        apply=applied.append,
+        writes=writes,
         project_root=root,
         cache_dir=files,
         default_state_dir=state_dir,
         published=cache.Published(files),
     )
+
+
+def _warned_removal(
+    root: pathlib.Path,
+    pipeline: registry.PipelineLike,
+    writes: orphans.RemovalWrites,
+    caplog: pytest.LogCaptureFixture,
+) -> tuple[orphans.OrphanRemoval | None, list[str]]:
+    """``_removal`` through ``writes``, and each warning it gave."""
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="pivot.orphans"):
+        removal = _removal(root, pipeline, writes)
+    return removal, _warnings(caplog)
 
 
 def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
@@ -211,27 +230,30 @@ def test_an_orphan_goes_with_its_outputs_and_files(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Key x left p/plan's listing: the expansion over a and b removes p/pack@x, its output and
-    the lock and listing beside it, and the decision itself writes nothing."""
+    the lock and listing beside it. The prediction's removal foresees its output's file, the
+    output, then the listing and the lock, lock last, deleted, and writes nothing."""
     with isolated_pivot_dir(runner, tmp_path) as root:
         pipeline = _committed(runner, root)
-        applied = list[orphans.OrphanRemoval]()
+        writes = _foreseen(root, pipeline)
 
         with caplog.at_level(logging.WARNING, logger="pivot.orphans"):
             orphaned = _to_remove(root, pipeline, _KEPT)
-            removal = _removal(root, pipeline, applied)
+            removal = _removal(root, pipeline, writes)
 
+        output = root / "data" / "p" / "pack@x"
+        files = [
+            lock.get_stages_dir(root / ".pivot") / "p" / name
+            for name in ("pack@x=.listing", "pack@x.lock")
+        ]
         assert orphaned == ["p/pack@x"]
         assert removal is not None, _warnings(caplog)
-        assert applied == [removal]
-        assert removal.paths == [root / "data" / "p" / "pack@x"]
-        stages = lock.get_stages_dir(root / ".pivot")
-        assert sorted(str(path.relative_to(stages)) for path in removal.files) == [
-            "p/pack@x.lock",
-            "p/pack@x=.listing",
-        ]
+        assert writes.removed == [output / "entry.yaml", output, *files]
+        assert removal.paths == [output]
+        assert removal.state_dir == root / ".pivot"
+        assert removal.files == files
         assert removal.record_dirs == []
         assert _warnings(caplog) == []
-        assert (root / "data" / "p" / "pack@x" / "entry.yaml").is_file()
+        assert (output / "entry.yaml").is_file()
         assert map_removal_project.instance_files(root, "p/pack@x") != []
 
 
@@ -253,21 +275,22 @@ def test_an_output_holding_a_users_file_keeps_the_orphan_whole(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A file tracked inside p/pack@x's output is the user's: the removal is refused before it
-    removes anything, with a warning naming the instance and that file, and nothing is applied."""
+    removes anything, with a warning naming the instance and that file, and no write is
+    foreseen."""
     with isolated_pivot_dir(runner, tmp_path) as root:
         pipeline = _committed(runner, root)
         (root / "data" / "p" / "pack@x" / "notes.txt").write_text("mine\n")
         tracked = runner.invoke(cli.cli, ["track", "data/p/pack@x/notes.txt"])
         assert tracked.exit_code == 0, tracked.output
-        applied = list[orphans.OrphanRemoval]()
+        writes = _foreseen(root, pipeline)
 
         with caplog.at_level(logging.WARNING, logger="pivot.orphans"):
             orphaned = _to_remove(root, pipeline, _KEPT)
-            removal = _removal(root, pipeline, applied)
+            removal = _removal(root, pipeline, writes)
 
         assert orphaned == ["p/pack@x"]
         assert removal is None
-        assert applied == []
+        assert writes.removed == []
         (warning,) = _warnings(caplog)
         assert "p/pack@x" in warning, warning
         assert "notes.txt" in warning, warning
@@ -338,7 +361,7 @@ def test_a_producer_lock_the_removal_cannot_take_removes_nothing_in_the_run_or_a
     runner: click.testing.CliRunner, tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A directory stands where the artifact lock of p/plan's directory belongs, so READ on it
-    cannot be taken. The run's hold, which takes it, and a prediction's, which foresees it, each
+    cannot be taken. The run's writes, which take it, and a prediction's, which foresee it, each
     remove no orphan and give back control, with one warning each, the same, naming p/plan."""
     with isolated_pivot_dir(runner, tmp_path) as root:
         pipeline = _committed(runner, root)
@@ -349,10 +372,10 @@ def test_a_producer_lock_the_removal_cannot_take_removes_nothing_in_the_run_or_a
         removed = dict[str, list[str]]()
         warned = dict[str, list[str]]()
 
-        for name, hold in (("run", _taken), ("prediction", orphans.foreseen_hold)):
+        for name, writes in (("run", _made(pipeline)), ("prediction", _foreseen(root, pipeline))):
             caplog.clear()
             with caplog.at_level(logging.WARNING, logger="pivot.orphans"):
-                removed[name] = _to_remove(root, pipeline, _KEPT, hold=hold)
+                removed[name] = _to_remove(root, pipeline, _KEPT, writes=writes)
             warned[name] = _warnings(caplog)
 
     assert removed == {"run": [], "prediction": []}
@@ -371,6 +394,15 @@ def _database_write_lock_read_only(root: pathlib.Path) -> None:
     (root / ".pivot" / "state.lmdb" / "pivot-write.lock").chmod(0o444)
 
 
+def _database_write_lock_dangling(root: pathlib.Path) -> None:
+    """The state database's write lock file a symlink into a directory that does not exist, as a
+    `core.state_dir` move can leave the other state directory's: the open that would make the
+    symlink's target finds nothing."""
+    write_lock = root / ".pivot" / "state.lmdb" / "pivot-write.lock"
+    write_lock.unlink()
+    write_lock.symlink_to(root / "missing" / "pivot-write.lock")
+
+
 def _lock_directory_read_only(root: pathlib.Path) -> None:
     """`.pivot/stages/p`, which holds p/pack@x's listing and lock, without its write bits."""
     (root / ".pivot" / "stages" / "p").chmod(0o555)
@@ -378,41 +410,198 @@ def _lock_directory_read_only(root: pathlib.Path) -> None:
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root writes a file or directory whatever its mode")
 @pytest.mark.parametrize(
-    "spoil",
+    ("spoil", "named"),
     [
-        pytest.param(_database_data_file_read_only, id="database-data-file-read-only"),
-        pytest.param(_database_write_lock_read_only, id="database-write-lock-read-only"),
-        pytest.param(_lock_directory_read_only, id="lock-directory-read-only"),
+        pytest.param(
+            _database_data_file_read_only,
+            "cannot be written by this user",
+            id="database-data-file-read-only",
+        ),
+        pytest.param(
+            _database_write_lock_read_only, "pivot-write.lock", id="database-write-lock-read-only"
+        ),
+        pytest.param(
+            _database_write_lock_dangling,
+            "No such file or directory",
+            id="database-write-lock-dangling",
+        ),
+        pytest.param(_lock_directory_read_only, "pack@x=.listing", id="lock-directory-read-only"),
     ],
 )
 def test_each_write_after_an_orphans_outputs_is_foreseen_with_the_runs_error(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
+    caplog: pytest.LogCaptureFixture,
     spoil: Callable[[pathlib.Path], None],
+    named: str,
 ) -> None:
     """p/pack@x keeps a `nocommit:` record beside its listing and lock. Once its outputs are
-    gone, the run's removal clears that record, then unlinks its listing and lock; where the
-    database or the directory of the lock refuses that write, the run fails there and keeps the
-    instance. The foreseen removal meets the same error."""
+    gone, the removal clears that record, then unlinks its listing and lock; where the database
+    or the directory of the lock refuses that write, the run fails there and keeps the instance,
+    with a warning naming what refused. The prediction, the same removal with each write
+    foreseen, foresees the outputs deleted and keeps the instance with the same warning, writing
+    nothing."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        pipeline = _committed(runner, root)
+        map_removal_project.rewrite_no_commit_record(
+            root / ".pivot", "p/pack@x", {"instance_of": "p/pack"}
+        )
+        spoil(root)
+        output = root / "data" / "p" / "pack@x"
+        writes = _foreseen(root, pipeline)
+
+        foreseen = _warned_removal(root, pipeline, writes, caplog)
+        untouched = (output / "entry.yaml").is_file()
+        ran = _warned_removal(root, pipeline, _made(pipeline), caplog)
+
+        assert untouched, "the prediction deleted the output"
+        assert writes.removed == [output / "entry.yaml", output]
+        assert not output.exists(), "the run deleted the output before the write that fails"
+        assert map_removal_project.instance_files(root, "p/pack@x") != []
+    assert foreseen == ran
+    removal, warned = ran
+    assert removal is None
+    (warning,) = warned
+    assert named in warning, warning
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root unlinks in a directory whatever its mode")
+def test_unlinks_before_a_refused_one_leave_the_lock_file_report_as_the_run_leaves_it(
+    tmp_path: pathlib.Path,
+) -> None:
+    """During a `core.state_dir` move, p/cut@x's listing and lock are in state/stages and a copy
+    of its lock is in the old .pivot/stages, whose p directory is this user's at mode 0555. The
+    run's removal unlinks the listing and the lock in state, then meets EACCES on the copy and
+    keeps the instance. The foreseen removal meets the same error after it records both unlinks
+    in the walk's view, so the lock-file report read through that view names none of them, as the
+    report of the disk after the run names none."""
+    stages = tmp_path / "state" / "stages"
+    old = tmp_path / ".pivot" / "stages"
+    files = [stages / "p" / "cut@x=.listing", stages / "p" / "cut@x.lock", old / "p" / "cut@x.lock"]
+    for path in files:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}\n")
+    (old / "p").chmod(0o555)
+    store = store_mod.WorkspaceStore(tmp_path, "pipe", {})
+    restores = cache.ForeseenRestores({}, workspace.Foreseen.empty(), tmp_path / "state")
+    writes = orphans.RemovalWrites(store, foreseen=restores)
+
+    before = lock.find_orphaned_locks(stages, set[str](), workspace.DISK)
+    with pytest.raises(PermissionError) as foreseen:
+        writes.remove_files(files)
+    reported = lock.find_orphaned_locks(stages, set[str](), restores.workspace)
+    with pytest.raises(PermissionError) as ran:
+        orphans.RemovalWrites(store).remove_files(files)
+    after = lock.find_orphaned_locks(stages, set[str](), workspace.DISK)
+
+    assert before == ["p/cut@x", "p/cut@x=.listing"]
+    assert reported == after == []
+    assert writes.removed == files[:2]
+    assert [(error.value.errno, str(error.value.filename)) for error in (foreseen, ran)] == [
+        (errno.EACCES, str(files[2]))
+    ] * 2
+
+
+def _record_alone(root: pathlib.Path) -> None:
+    """p/cut@x's lock deleted and its outputs kept in its `nocommit:` record alone, at the path
+    the lock recorded, as a `--no-commit` run of a never committed instance leaves them."""
+    _recorded(root, ".yaml")
+    (lock.get_stages_dir(root / ".pivot") / "p" / "cut@x.lock").unlink()
+
+
+def _record_after_the_lock(root: pathlib.Path) -> None:
+    """p/cut@x's lock kept, recording plots/p/cut@x.yaml, and a later `nocommit:` record of the
+    same output at plots/p/cut@x.json, as a `--no-commit` run after p/cut wrote JSON leaves it."""
+    _recorded(root, ".json")
+
+
+def _recorded(root: pathlib.Path, suffix: str) -> None:
+    """p/cut@x's `nocommit:` record of the outputs its lock records, each at plots/p/cut@x with
+    ``suffix``."""
+    lock_data = lock.StageLock("p/cut@x", lock.get_stages_dir(root / ".pivot")).read()
+    assert lock_data is not None
+    hashes = {
+        types.identity_key(identity): record["hash"]
+        for identity, record in lock_data["output_hashes"].items()
+    }
+    map_removal_project.rewrite_no_commit_record(
+        root / ".pivot",
+        "p/cut@x",
+        {
+            "output_hashes": hashes,
+            "output_paths": dict.fromkeys(hashes, f"plots/p/cut@x{suffix}"),
+            "instance_of": "p/cut",
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("form", "held"),
+    [
+        pytest.param(_record_alone, ["cut@a.yaml", "cut@b.yaml", "cut@x.yaml"], id="record-alone"),
+        pytest.param(
+            _record_after_the_lock,
+            ["cut@a.yaml", "cut@b.yaml", "cut@x.json", "cut@x.yaml"],
+            id="record-after-the-lock",
+        ),
+    ],
+)
+def test_a_waiting_instance_holds_the_paths_its_removal_takes(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    form: Callable[[pathlib.Path], None],
+    held: list[str],
+) -> None:
+    """A stage that reads a path an existing instance of p/cut holds waits on p/cut, whose
+    expansion may remove that instance (``orphans.instance_paths``). The paths it holds are the
+    ones its removal deletes: those its lock records and those its `nocommit:` records record,
+    so an instance that only a record names holds its path, and a record of a later path adds
+    that path to the lock's."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        pipeline = _committed(runner, root)
+        form(root)
+        state_dir = root / ".pivot"
+        paths = orphans.instance_paths(
+            pipeline.get_template("p/cut"),
+            project_root=root,
+            default_state_dir=state_dir,
+            cache_dir=state_dir / "cache" / "files",
+        )
+
+        assert sorted({pathlib.Path(path).name for path in paths.values()}) == held
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes in a directory whatever its mode")
+def test_a_write_bit_set_before_the_removal_lets_its_record_clear_through(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """p/pack@x keeps a `nocommit:` record, and the state database's directory, which holds no
+    write lock file, is this user's at mode 0555, so the record's clear cannot make that file
+    there. A chmod the run made before the removal (a restore's into that directory) set the
+    directory's owner write bit: the run's removal then clears the record and removes the
+    instance, and so does the prediction's, whose check of the write lock file reads that bit
+    among the walk's view (``cache.ForeseenRestores.workspace``)."""
     with isolated_pivot_dir(runner, tmp_path) as root:
         pipeline = _committed(runner, root)
         state_dir = root / ".pivot"
         map_removal_project.rewrite_no_commit_record(
             state_dir, "p/pack@x", {"instance_of": "p/pack"}
         )
-        spoil(root)
-        removal = _removal(root, pipeline, [])
-        assert removal is not None
-        assert removal.record_dirs == [state_dir]
+        database = state_dir / "state.lmdb"
+        (database / "pivot-write.lock").unlink()
+        database.chmod(0o555)
+        restores = cache.ForeseenRestores({}, workspace.Foreseen.with_bits([database]), state_dir)
+        writes = orphans.RemovalWrites(status._make_workspace_store(pipeline), foreseen=restores)
 
-        foreseen = orphans.records_and_files_problem(removal, set[pathlib.Path]())
-        with pytest.raises((state.StateDBError, OSError)) as raised:
-            engine_mod._apply_removal(
-                status._make_workspace_store(pipeline), "p/pack@x", state_dir, removal
-            )
+        foreseen = _warned_removal(root, pipeline, writes, caplog)
+        database.chmod(0o755)
+        ran = _warned_removal(root, pipeline, _made(pipeline), caplog)
 
-    assert foreseen is not None
-    assert (type(foreseen), str(foreseen)) == (type(raised.value), str(raised.value))
+        assert map_removal_project.instance_files(root, "p/pack@x") == []
+        with state.StateDB(state_dir, readonly=True) as state_db:
+            assert state_db.get_no_commit_record("p/pack@x") is None
+    assert (foreseen[0] is not None, foreseen[1]) == (True, [])
+    assert (ran[0] is not None, ran[1]) == (True, [])
 
 
 def _outcome(walked: status.WalkResult, stage: str) -> str:
@@ -422,13 +611,14 @@ def _outcome(walked: status.WalkResult, stage: str) -> str:
     return explanation["outcome"]
 
 
-def test_a_later_walk_of_the_command_applies_the_removal_an_earlier_walk_found(
+def test_a_later_walk_of_the_command_decides_the_removal_again(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
-    """`pivot status p/pack p/look@a` walks its targets, then every stage, keeping what the first
-    walk settled. The first walk finds that p/pack's expansion removes p/pack@x, so p/look@a finds
-    the file it reads missing; the second applies that removal where it expands p/pack, so
-    p/look@b, which it alone decides, finds the file missing too. Neither walk removes it."""
+    """`pivot status p/pack p/look@a` walks its targets, then every stage again under the whole
+    plan, taking only the first walk's reads of the remote (``cli.status``). The first walk finds
+    that p/pack's expansion removes p/pack@x, so p/look@a finds the file it reads missing; the
+    second decides that removal again where it expands p/pack, so p/look@b, which it alone
+    decides, finds the file missing too. Neither walk removes it."""
     with isolated_pivot_dir(runner, tmp_path) as root:
         pipeline = _committed(runner, root)
         targets = ["p/pack", "p/look@a"]
@@ -438,7 +628,13 @@ def test_a_later_walk_of_the_command_applies_the_removal_an_earlier_walk_found(
             pipeline, targets, resolved, None, single_stage=False, force=False
         )
         _, everything = status.walk_decisions(
-            pipeline, None, None, None, single_stage=False, force=False, known=walked.settled()
+            pipeline,
+            None,
+            None,
+            None,
+            single_stage=False,
+            force=False,
+            remote_reads=walked.remote_reads,
         )
 
         assert "p/look@b" not in walked.explanations
@@ -596,7 +792,7 @@ def test_a_removal_that_sets_a_write_bit_lets_a_later_restore_into_that_director
 
         assert "p/cut@a" not in walked.errors, walked.errors
         assert _outcome(walked, "p/cut@a") == "restore"
-        assert plots in walked.effects["p/cut"].writable
+        assert plots in walked.effects["p/cut"].workspace.writable
         assert stat.S_IMODE(plots.stat().st_mode) == 0o555
         assert (plots / "cut@x.yaml").is_file()
 
@@ -617,7 +813,7 @@ def test_a_removal_that_fails_partway_counts_only_what_it_deleted(tmp_path: path
     problem = cache.remove_output_problem(
         output,
         _checks_nothing,
-        cache.ForeseenRestores({}, set[pathlib.Path](), tmp_path / ".pivot"),
+        cache.ForeseenRestores({}, workspace.Foreseen.empty(), tmp_path / ".pivot"),
         removed,
         state_dir=tmp_path / ".pivot",
     )

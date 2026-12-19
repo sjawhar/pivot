@@ -663,6 +663,14 @@ def _orphans_lock_directory_unwritable(
     return root, home
 
 
+def _lock_file_report(root: pathlib.Path, kept: list[str]) -> list[str]:
+    """What `pivot status` suggests of the lock and listing files of ``kept``, orphans the run
+    keeps, the only files of removed stages in these projects: their count, or nothing for
+    none."""
+    files = sum(len(map_removal_project.instance_files(root, orphan)) for orphan in kept)
+    return [map_removal_project.removed_stage_report(files)] if files else []
+
+
 def _decided(root: pathlib.Path) -> dict[str, str]:
     """Each stage's outcome as `pivot.api.stage_decisions` names it, of the pipeline at
     ``root`` loaded in this process as a command loads it."""
@@ -749,7 +757,8 @@ def test_status_promises_an_orphans_removal_exactly_when_the_run_removes_it(
     fails that stage alone, test/grow or `p/cut@a`, and the run still removes the orphans of each
     mapped stage it expands. An orphan whose removal the run refuses, for a user's file, or whose
     removal fails, at its output's restore lock, or at the unlink of its listing or lock once its
-    outputs are gone, stays, and neither prediction names it.
+    outputs are gone, stays, and neither prediction names it: status counts its lock and listing
+    files among those of removed stages instead.
 
     Status lists the removals of a run that nothing stops early. Under fail-fast, test/grow's
     failure can end the run before test/read expands, as its settle and test/plan's run at once,
@@ -761,6 +770,7 @@ def test_status_promises_an_orphans_removal_exactly_when_the_run_removes_it(
     shown = json.loads(
         map_removal_project.stdout(helpers.run_pivot(root, home, "status", "--json"))
     )
+    reported = _lock_file_report(root, [orphan for orphan in orphans if orphan not in removed])
     dry_run = json.loads(
         map_removal_project.stdout(
             helpers.run_pivot(root, home, "repro", "--dry-run", "--json", *run_options)
@@ -779,6 +789,8 @@ def test_status_promises_an_orphans_removal_exactly_when_the_run_removes_it(
     named = {row["name"]: row["outcome"] for row in shown["stages"] if row["status"] != "orphaned"}
     assert named == decided, shown
     assert named[stage] == outcome, shown
+    locks = [line for line in shown.get("suggestions", []) if "lock" in line]
+    assert locks == reported, shown
 
 
 def test_a_no_commit_record_in_the_old_state_directory_is_removed_from_it(

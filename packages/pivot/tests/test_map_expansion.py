@@ -171,6 +171,7 @@ def test_a_current_producer_expands_every_template(
         not_expanded={},
         listings={},
         refused=set[str](),
+        waits_on={},
     )
     assert sorted(pipeline.list_stages()) == sorted(["p/_stage_plan", *_CUTS, *_BUILDS])
     assert list(known.explanations) == ["p/_stage_plan"], "the walk's decisions, for reuse"
@@ -334,7 +335,7 @@ def test_a_stale_producer_leaves_its_templates_not_expanded_naming_why(
     _write_plan(root, {"a": 1, "b": 3})
 
     result, _ = status.expand_current(pipeline)
-    rows = status.not_expanded_status(pipeline, result)
+    rows = status.not_expanded_status(result)
 
     assert result["expanded"] == {}
     assert result["not_expanded"]["p/_stage_cut"].startswith("waits for 'p/_stage_plan': ")
@@ -595,12 +596,13 @@ def test_a_pipeline_without_templates_reads_nothing(
 
     monkeypatch.setattr(status, "walk_run_cache", _no_walk)
 
-    assert status.expand_current(pipeline) == (
-        expansion.Expansion(
-            expanded={}, listed={}, not_expanded={}, listings={}, refused=set[str]()
-        ),
-        status.no_walk(),
+    expanded, walked = status.expand_current(pipeline)
+    assert expanded == expansion.Expansion(
+        expanded={}, listed={}, not_expanded={}, listings={}, refused=set[str](), waits_on={}
     )
+    # The view is a live record with no equality of its own: compare everything before it
+    assert walked[:-1] == status.no_walk()[:-1]
+    assert not walked.workspace.removes_any()
 
 
 def test_a_producer_counts_as_current_through_pull_only_by_its_recovery() -> None:

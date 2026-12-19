@@ -65,7 +65,7 @@ from pivot.engine import sources
 from pivot.engine.types import EngineState
 from pivot.executor import settle, worker
 from pivot.remote import batch, blobs, gcs, keys, protocol, run_cache, storage
-from pivot.storage import artifact_lock, cache, listing, lock, naming, state
+from pivot.storage import artifact_lock, cache, listing, lock, naming, state, workspace
 from tests import conftest, helpers, test_reads
 from tests.cli import test_shared_run_cache as shared
 from tests.remote import test_gcs_remote
@@ -1044,14 +1044,14 @@ def test_a_lookup_reads_a_directory_listing_the_cache_holds_from_the_cache(
     assert _downloaded(calls) == []
 
 
-@pytest.mark.parametrize("foresee", [False, True], ids=["walk", "prediction"])
+@pytest.mark.parametrize("foresee", [None, workspace.Foreseen.empty()], ids=["walk", "prediction"])
 def test_a_lookup_without_a_usable_temporary_directory_reads_its_listing_into_memory(
     remote: _Remote,
     clone_a: _Clone,
     clone_b: _Clone,
     output_queue: mp.Queue[types.OutputMessage],
     monkeypatch: pytest.MonkeyPatch,
-    foresee: bool,
+    foresee: workspace.Foreseen | None,
 ) -> None:
     """Where no temporary directory can be made (``tempfile``'s directory is a file, as a full or
     unusable TMPDIR leaves it), a lookup (``lookup_row``) of a row whose directory listing the
@@ -1218,7 +1218,7 @@ def test_a_lookup_that_misses_gives_each_listing_the_fetch_brings_into_the_cache
             clone_b.files,
             published=cache.Published(clone_b.files),
             listings=listings,
-            foresee=True,
+            foresee=workspace.Foreseen.empty(),
             downloaded=foreseen,
         )
     )
@@ -1631,7 +1631,7 @@ def test_a_foreseen_lookup_ends_as_the_fetch_under_each_cache_fault(
             outs,
             clone_b.files,
             published=cache.Published(clone_b.files),
-            foresee=True,
+            foresee=workspace.Foreseen.empty(),
             downloaded=foreseen_downloads,
         )
     )
@@ -1692,7 +1692,7 @@ def test_a_row_whose_object_is_archived_misses_alike_in_a_prediction_and_the_run
             outs,
             clone_b.files,
             published=cache.Published(clone_b.files),
-            foresee=True,
+            foresee=workspace.Foreseen.empty(),
             downloaded=foreseen_downloads,
         )
     )
@@ -4671,7 +4671,7 @@ def test_a_prediction_reads_a_listing_an_earlier_row_read_brings_in_as_the_run_d
             clone_b.files,
             published=published,
             listings=first_listings,
-            foresee=True,
+            foresee=workspace.Foreseen.empty(),
             downloaded=first_landed,
         )
     )
@@ -4687,7 +4687,7 @@ def test_a_prediction_reads_a_listing_an_earlier_row_read_brings_in_as_the_run_d
             twin_outs,
             clone_b.files,
             published=published,
-            foresee=True,
+            foresee=workspace.Foreseen.empty(),
             downloaded=landed,
         )
     )
