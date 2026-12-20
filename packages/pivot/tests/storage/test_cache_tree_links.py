@@ -24,7 +24,7 @@ import pytest
 
 from pivot import exceptions, types
 from pivot.executor import tracked_restore
-from pivot.storage import cache, listing, regular_file, workspace
+from pivot.storage import cache, listing, regular_file, restore_record, workspace
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -1712,7 +1712,7 @@ def test_a_prediction_of_a_restore_through_an_unmarked_tree_writes_nothing_in_th
     outcome = foresee(out, stored, members, cache_dir, foreseen)
 
     assert _helper_cache_entries(tmp_path / "cache") == before, "the prediction wrote the cache"
-    assert isinstance(outcome, workspace.Restored), outcome
+    assert isinstance(outcome, restore_record.Restored), outcome
     assert tuple(outcome.links()) == (("", tree.resolve()),)
     assert (
         foreseen.workspace.lexists(prefix / _KILLED_TEMPORARY),
@@ -1735,6 +1735,41 @@ def test_a_prediction_of_a_restore_through_an_unmarked_tree_writes_nothing_in_th
         os.path.lexists(tree.with_name(tree.name + _OLD_MARKER)),
         os.path.lexists(tree.with_name(tree.name + ".lock")),
     ) == run_left
+
+
+def test_a_restore_through_an_unmarked_tree_whose_prefix_lock_the_sweep_removes_is_foreseen(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The prefix lock beside an unmarked whole tree links to .pivot_tmp_y, a pivot temporary
+    there two hours old. The run's mark of the tree stages its marker: it opens the lock, sweeps
+    the temporary away, sets the time through the descriptor it opened, and the restore links
+    the tree. The prediction of the tracked directory's restore foresees that restore too."""
+    cache_dir, stored, members, tree = _helper_unmarked_tree(
+        tmp_path, 0o755, functools.partial(helpers.occupy, kind="nothing")
+    )
+    prefix = tree.parent
+    held = prefix / ".pivot_tmp_y"
+    held.write_text("lock\n")
+    old = time.time() - 2 * 3600
+    os.utime(held, (old, old))
+    (prefix / cache.PREFIX_LOCK).unlink()
+    (prefix / cache.PREFIX_LOCK).symlink_to(held.name)
+    out = tmp_path / "data" / "out"
+    foreseen = cache.ForeseenRestores({}, workspace.Foreseen.empty(), tmp_path / ".pivot")
+
+    outcome = _helper_foresee_tracked(out, stored, members, cache_dir, foreseen)
+
+    assert isinstance(outcome, restore_record.Restored), outcome
+    assert foreseen.workspace.removed(held) is True
+    assert cache.restore_from_cache(
+        out,
+        stored,
+        cache_dir,
+        checkout_modes=_SYMLINK,
+        members=members,
+        state_dir=tmp_path / ".pivot",
+    )
+    assert (out.resolve(), os.path.lexists(held)) == (tree.resolve(), False)
 
 
 def _helper_unreadable_lock(lock: pathlib.Path) -> None:
@@ -1779,7 +1814,7 @@ def _helper_said(call: Callable[[], object]) -> tuple[str, int | None, str | Non
         given = error
     if isinstance(given, OSError):
         return type(given).__name__, given.errno, given.filename
-    assert given is True or isinstance(given, workspace.Restored), given
+    assert given is True or isinstance(given, restore_record.Restored), given
     return None
 
 

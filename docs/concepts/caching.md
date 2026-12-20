@@ -472,7 +472,8 @@ before the run, by Pivot's own checks of that state (a prediction's own reads of
 a state the run meets in a step of its own included), and by the effects of work
 the DAG orders earlier, the run's own fixed actions included, such as the
 removal of the instances no plan holds. An import finder that checks the disk in
-its own code is the one exception (below).
+its own code, other than setuptools' editable finder, is outside both, as are
+the other cases below.
 
 One foresight follows the prediction from its start into its stage walk. Its workspace view
 records restored entries, removals and write bits in the run's order. A restored entry keeps its
@@ -577,6 +578,10 @@ case of either class is in that class:
      prediction's reads of that remote, as the run reads no row after its own
      such failure; any other failure, such as a digest that does not match, is
      that object's alone, and the remote stays readable.
+   - The number of hard links a filesystem allows to one file is read by no
+     reliable check (`pathconf` answers a fixed guess on many filesystems). A
+     prediction foresees each hard-link restore as a hard link; where the run's
+     link meets the limit (`EMLINK`), it copies the object instead.
 
 A command-line usage error is outside this rule. A process whose real and
 effective user or group differ is not: every access read Pivot makes uses the
@@ -587,13 +592,19 @@ under gVisor, `access(2)` refuses a write on a read-only mount for a FIFO or a
 device, which Linux allows as the open does, so a prediction there refuses a
 lock the run opens.
 
-An import finder on `sys.meta_path` that is not Python's own and checks the disk
-in its own code, such as setuptools' editable finder, is outside it too. A
-prediction asks such a finder as the disk stands before the run. Where a stage's
-body imports a module that only that finder maps, and a restore before the stage
-brings the module back, a prediction gives the outcome it would give with the
-module absent (`run`, or `skip`, `restore` or `run_cache` where a lock or a row
-recorded it absent), while the run refuses the stage.
+A prediction looks up a module a stage imports in its body as the run does, with
+Python's own finder reading through its view. Where that finder does not find
+the module's top-level name there, the prediction asks the other finders on
+`sys.meta_path`. It reads setuptools' editable finders' tables and resolves the
+files they would try through its view, and it asks the `editables` finder, which
+answers from its own table and checks no file, as the run does. Any other finder
+that checks the disk in its own code, and setuptools' finder where the table is
+not in a form the prediction reads, is outside this rule too: the prediction asks
+it as the disk stands before the run. Where the run restores or removes, before
+the stage, a file such a finder would try, the prediction decides with that file
+as it stood: for a module the restore brings back, it gives the outcome it would
+give with the module absent (`run`, or `skip`, `restore` or `run_cache` where a
+lock or a row recorded it absent), while the run refuses the stage.
 
 The first stage a run sends to a worker starts its worker pool, which first
 refuses a project file that would hide a module its workers import. A prediction

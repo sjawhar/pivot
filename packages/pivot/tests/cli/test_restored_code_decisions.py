@@ -376,7 +376,6 @@ _PARTS: dict[str, tuple[str, ...]] = {
     f"{_CODE_FILE}[edited-output]": ("keep_going:explain",),
     f"{_CODE_FILE}[local-row]": ("repro:rpc", "repro:status_explain"),
     f"{_CODE_FILE}[outside-code-file]": ("repro:explain", "repro:api"),
-    f"{_REMOVAL}[removed-input]": ("leave_out:dry_run",),
     f"{_REMOVAL}[removed-code-file]": ("keep_going:dry_run",),
     f"{_REMOVAL}[outside-tracked-input]": ("leave_out:explain",),
     f"{_REMOVAL}[outside-tracked-code-file]": ("repro:dry_run",),
@@ -389,6 +388,7 @@ _PARTS: dict[str, tuple[str, ...]] = {
     f"{_TWIN}[tracked-twin]": _every(_CHECKOUT_COMMANDS),
     f"{_DIRECTORY}[restored-linked-tree]": _every(_with_single("p/c")),
     f"{_OLD_INSTANCE}[older-instance-lock]": _every(_ORDINARY_COMMANDS),
+    f"{_REMOVAL}[removed-input]": _every(_with_single("demo/r")),
 }
 
 # The full grid: each test case, on every prediction of its runs
@@ -936,6 +936,7 @@ def test_restored_code_decision_parts_cover_every_prediction() -> None:
         f"{_TWIN}[tracked-twin]",
         f"{_DIRECTORY}[restored-linked-tree]",
         f"{_OLD_INSTANCE}[older-instance-lock]",
+        f"{_REMOVAL}[removed-input]",
     ):
         assert _PARTS[case] == runs[case.partition("[")[0]], case
     for case in _REMOVED_ROWS:

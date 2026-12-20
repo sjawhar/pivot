@@ -502,7 +502,7 @@ def restorable_tracked_files(
     holds: a file's object, or a directory's listing and every file object it names, read on the
     disk as checkout finds it. A checkout with no targets restores them before any stage reads
     them, so its expansion of the mapped stages (``expand_mapped_stages``'s ``restorable``)
-    starts from what they leave: each entry they write (``workspace.Restored``, a symlink with
+    starts from what they leave: each entry they write (``restore_record.Restored``, a symlink with
     the real path it names included), each entry they delete and each directory they make
     writable. Checkout starts their restores in the order of ``tracked`` (one task per path,
     ``_checkout_restore``), so each is foreseen after the ones before it, through one

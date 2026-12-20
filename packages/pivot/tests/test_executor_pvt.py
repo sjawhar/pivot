@@ -13,7 +13,7 @@ import xxhash
 
 from pivot import cli, config, exceptions, executor, project
 from pivot.executor import core as executor_core
-from pivot.storage import cache, ownership, track, workspace
+from pivot.storage import cache, ownership, restore_record, track, workspace
 from tests import helpers
 from tests.execution import test_tracked_restore as tracked_restore_tests
 
@@ -406,16 +406,18 @@ def _left_missing(
     )
 
 
-def _helper_checkout_on_disk(link: pathlib.Path, target: pathlib.Path) -> workspace.Checkout:
+def _helper_checkout_on_disk(link: pathlib.Path, target: pathlib.Path) -> restore_record.Checkout:
     """How the file at ``link`` stands on the disk against its cache object ``target``: a
     symlink naming a real path, a name of the object's own inode, or a copy keeping its own
-    modification time (``workspace.Checkout``)."""
+    modification time (``restore_record.Checkout``)."""
     if link.is_symlink():
-        return workspace.Checkout(cache.CheckoutMode.SYMLINK, pathlib.Path(os.path.realpath(link)))
+        return restore_record.Checkout(
+            cache.CheckoutMode.SYMLINK, pathlib.Path(os.path.realpath(link))
+        )
     found, held = link.stat(), target.stat()
     if (found.st_dev, found.st_ino) == (held.st_dev, held.st_ino):
-        return workspace.Checkout(cache.CheckoutMode.HARDLINK, target)
-    return workspace.Checkout(cache.CheckoutMode.COPY, target, found.st_mtime)
+        return restore_record.Checkout(cache.CheckoutMode.HARDLINK, target)
+    return restore_record.Checkout(cache.CheckoutMode.COPY, target, found.st_mtime)
 
 
 @pytest.mark.parametrize(
@@ -799,7 +801,7 @@ def test_the_predicted_pre_flight_says_what_the_cache_restores_and_restores_noth
     checkouts = {
         write.path: write.entry.checkouts
         for write in found.effects.writes
-        if isinstance(write.entry, workspace.Restored)
+        if isinstance(write.entry, restore_record.Restored)
     }
     assert found == executor_core.MissingTrackedFiles(
         missing=_left_missing(broken_dir, uncached_file, checkout_attempted=True),
@@ -812,18 +814,18 @@ def test_the_predicted_pre_flight_says_what_the_cache_restores_and_restores_noth
                 workspace.Write(
                     cached_file,
                     landed / cached_file.name,
-                    workspace.Restored(
-                        file_record, None, size=11, checkouts=checkouts.get(cached_file)
+                    restore_record.Restored(
+                        file_record, None, size=11, checkouts=checkouts[cached_file]
                     ),
                     landed / cached_file.name,
                 ),
                 workspace.Write(
                     cached_dir,
                     landed / cached_dir.name,
-                    workspace.Restored(
+                    restore_record.Restored(
                         track.pvt_to_hash_info(restorable[str(cached_dir)]),
                         cached_members,
-                        checkouts=checkouts.get(cached_dir),
+                        checkouts=checkouts[cached_dir],
                     ),
                     landed / cached_dir.name,
                 ),

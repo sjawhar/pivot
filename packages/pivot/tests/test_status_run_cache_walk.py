@@ -2708,13 +2708,13 @@ def _helper_assert_every_agrees(
 
 
 # The checks of a test of a target's status: of the targeted command, of the untargeted one, and
-# of the run
+# of the run, each on its own (none compares with another's output)
 _TARGET_CHECKS = ("targeted", "untargeted", "run")
 
 # What each test that reads several predictions, or makes several checks of a target's status,
 # can read, by test: the predictions of ``_helper_every_outcome``, and the rows of `status
-# --remote-run-cache --json` (``status_json``); or the checks of ``_TARGET_CHECKS``, and of the
-# walks called in this process (``walks``)
+# --remote-run-cache --json` (``status_json``), each compared with the test's own run, which
+# always runs; or the checks of ``_TARGET_CHECKS``
 _EVERY: dict[str, tuple[str, ...]] = {
     "test_a_missed_row_publishes_each_object_whose_own_transfer_lands": _PREDICTIONS,
     "test_a_missed_row_publishes_a_non_listing_object_at_a_listing_hash": _PREDICTIONS,
@@ -2727,11 +2727,6 @@ _EVERY: dict[str, tuple[str, ...]] = {
     "test_a_damaged_object_an_earlier_row_names_leaves_a_later_row_readable": (
         *_PREDICTIONS,
         "status_json",
-    ),
-    "test_a_later_walk_publishes_a_kept_stages_downloads_where_it_reaches_that_stage": (
-        "walks",
-        "targeted",
-        "run",
     ),
     "test_status_of_a_target_reports_the_expansion_a_producers_remote_row_allows": _TARGET_CHECKS,
     "test_status_of_targets_reports_the_removal_a_rows_own_downloads_allow_its_report_walk": (
@@ -2765,10 +2760,6 @@ _PARTS: dict[str, tuple[str, ...]] = {
     "test_a_damaged_object_an_earlier_row_names_leaves_a_later_row_readable": (
         "status_json",
         "dry_run",
-    ),
-    "test_a_later_walk_publishes_a_kept_stages_downloads_where_it_reaches_that_stage": (
-        "walks",
-        "targeted",
     ),
     "test_status_of_a_target_reports_the_expansion_a_producers_remote_row_allows": (
         "targeted",
@@ -3615,7 +3606,6 @@ def test_a_later_walk_publishes_a_kept_stages_downloads_where_it_reaches_that_st
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
     bucket: helpers.S3Bucket,
-    request: pytest.FixtureRequest,
 ) -> None:
     """p/z has a remote row naming its directory's listing X, which the cache, the committed
     files and the workspace lost; p/b writes the same directory, comes earlier in the order and
@@ -3629,10 +3619,7 @@ def test_a_later_walk_publishes_a_kept_stages_downloads_where_it_reaches_that_st
     of p/cut@c. The run, which expands p/cut once p/b ran, refuses to remove p/cut@c, whose lock
     names p/cut@a's output, and so does the next run; a status after it names no orphan row of
     p/cut@c and counts its lock in the lock-file report instead. (`pivot status p/z` shows no
-    orphan row of p/cut whatever the walk decides: a run of p/z does not reach p/cut.)
-
-    The test checks the part of the walks called in this process, `pivot status p/z` and the
-    runs that its case holds (``_PARTS``)."""
+    orphan row of p/cut whatever the walk decides: a run of p/z does not reach p/cut.)"""
     url = bucket.remote.url
     with _clone(runner, tmp_path, url, _KEPT_LATER_PIPELINE, _TREE_FILES) as root:
         _helper_config(root, url)
@@ -3654,45 +3641,46 @@ def test_a_later_walk_publishes_a_kept_stages_downloads_where_it_reaches_that_st
         shutil.rmtree(root / ".pivot" / "state.lmdb")
         for stage in ("b", "z"):
             shutil.rmtree(root / "data" / "p" / stage)
-        checks = _surfaces(request)
-        if "walks" in checks:
-            pipeline, all_stages = _loaded(root)
-            resolved = status.decision_targets(pipeline, ["p/z"], single_stage=False)
-            _, walked = status.walk_decisions(
-                pipeline, ["p/z"], resolved, _ref(url), single_stage=False, force=False
-            )
-            _, everything = status.walk_decisions(
-                pipeline,
-                None,
-                None,
-                _ref(url),
-                single_stage=False,
-                force=False,
-                remote_reads=walked.remote_reads,
-            )
-            reported = status.find_orphaned_lock_files(
-                all_stages, pipeline, {}, everything.mapped, workspace.DISK
-            )
-            assert _helper_outcome(walked.explanations["p/z"]) == "run_cache"
-            assert _helper_outcome(everything.explanations["p/b"]) == "run", "as the run decides"
-            assert "p/cut" not in everything.mapped["expanded"]
-            assert not [path for path in reported if "cut@c" in path], reported
-        if "targeted" in checks:
-            shown = _invoke(runner, "status", "p/z", "--remote-run-cache", "--json")
-            assert _helper_reports(shown)[1] == []
-        if "run" in checks:
-            ran = runner.invoke(cli.cli, ["repro", "--remote-run-cache", "--jsonl", "--keep-going"])
-            completed = helpers.completed_stages(ran.stdout)
-            kept = old.exists()
-            after = _invoke(runner, "status", "--json")
-            again = runner.invoke(cli.cli, ["repro", "--remote-run-cache", "--keep-going"])
-            assert completed["p/b"]["outcome"] == "run"
-            assert kept, "the run that expands p/cut refuses to remove its orphaned instance"
-            assert again.exit_code == 0, again.output
-            assert old.exists(), "the next run refuses it too"
-            after_rows = json.loads(after.stdout)["stages"]
-            assert "p/cut@c" not in {row["name"] for row in after_rows}, after_rows
-            assert _helper_reports(after)[1] == [map_removal_project.removed_stage_report(1)]
+        pipeline, all_stages = _loaded(root)
+        resolved = status.decision_targets(pipeline, ["p/z"], single_stage=False)
+        _, walked = status.walk_decisions(
+            pipeline, ["p/z"], resolved, _ref(url), single_stage=False, force=False
+        )
+        _, everything = status.walk_decisions(
+            pipeline,
+            None,
+            None,
+            _ref(url),
+            single_stage=False,
+            force=False,
+            remote_reads=walked.remote_reads,
+        )
+        reported = status.find_orphaned_lock_files(
+            all_stages, pipeline, {}, everything.mapped, workspace.DISK
+        )
+        shown = _invoke(runner, "status", "p/z", "--remote-run-cache", "--json")
+        ran = runner.invoke(cli.cli, ["repro", "--remote-run-cache", "--jsonl", "--keep-going"])
+        completed = helpers.completed_stages(ran.stdout)
+        kept = old.exists()
+        after = _invoke(runner, "status", "--json")
+        again = runner.invoke(cli.cli, ["repro", "--remote-run-cache", "--keep-going"])
+        kept_again = old.exists()
+
+    assert _helper_outcome(walked.explanations["p/z"]) == "run_cache"
+    assert completed["p/b"]["outcome"] == "run"
+    assert _helper_outcome(everything.explanations["p/b"]) == completed["p/b"]["outcome"]
+    assert "p/cut" not in everything.mapped["expanded"]
+    assert not [path for path in reported if "cut@c" in path], reported
+    assert kept, "the run that expands p/cut refuses to remove its orphaned instance"
+    assert again.exit_code == 0, again.output
+    assert kept_again, "the next run refuses it too"
+    after_statuses = {row["name"]: row["status"] for row in json.loads(after.stdout)["stages"]}
+    assert "p/cut@c" not in after_statuses, after_statuses
+    lock_reports = [
+        [line for line in json.loads(result.stdout).get("suggestions", []) if "lock" in line]
+        for result in (shown, after)
+    ]
+    assert lock_reports == [[], [map_removal_project.removed_stage_report(1)]], lock_reports
 
 
 def _helper_drop_local_rows(root: pathlib.Path) -> None:

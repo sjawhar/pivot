@@ -6,7 +6,17 @@ import pathlib
 from typing import TYPE_CHECKING, NamedTuple
 
 from pivot import exceptions, project, registry, types
-from pivot.storage import cache, listing, lock, path_forms, stage_files, state, track, workspace
+from pivot.storage import (
+    cache,
+    listing,
+    lock,
+    path_forms,
+    restore_record,
+    stage_files,
+    state,
+    track,
+    workspace,
+)
 from pivot.storage import store as store_mod
 from pivot.types import ArtifactIdentity, FileHashEntry, HashInfo, LockData, identity_from_key
 
@@ -303,7 +313,7 @@ def _listed_hash(members: listing.DirListing, relpath: str) -> HashInfo | None:
     for entry in members["files"]:
         if entry["relpath"] == relpath:
             return types.FileHash(hash=entry["hash"], isexec=entry["isexec"])
-    directory = workspace.sub_listing(members, relpath)
+    directory = restore_record.sub_listing(members, relpath)
     if directory is None:
         return None
     return listing.record_of(directory, listing.encode(directory))
@@ -329,7 +339,7 @@ def tracked_directory_listing(
     )
     if dep == tracked_path:
         return members
-    directory = workspace.sub_listing(members, dep.relative_to(tracked_path).as_posix())
+    directory = restore_record.sub_listing(members, dep.relative_to(tracked_path).as_posix())
     assert directory is not None, "find_tracked_hash found the directory in the listing"
     return directory
 

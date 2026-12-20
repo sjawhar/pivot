@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from pivot.storage import cache, workspace
+from pivot.storage import cache, restore_record, workspace
 from tests import helpers
 from tests.storage import test_cache as cache_tests
 
@@ -70,7 +70,7 @@ def test_a_swap_refused_in_a_sticky_directory_falls_back_to_the_next_checkout_mo
         path, record, cache_dir, checkout_modes=modes, state_dir=state_dir
     )
 
-    assert isinstance(predicted, workspace.Restored), predicted
+    assert isinstance(predicted, restore_record.Restored), predicted
     assert (restored, foreseen.workspace.bits()) == (True, frozenset())
     assert (os.readlink(path), os.lstat(path).st_ino) == (str(target), linked.st_ino)
     assert [entry.name for entry in path.parent.iterdir()] == [path.name]

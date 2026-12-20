@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 import pytest
 
 from pivot import exceptions, loaders, types
-from pivot.storage import workspace
+from pivot.storage import restore_record, workspace
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -609,7 +609,9 @@ def test_a_flock_probe_never_opens_a_fallback_file_the_view_replaces(
     if effect == "removed":
         view.remove([stale])
     else:
-        view.restore(stale, workspace.Restored(types.FileHash(hash="0" * 16, isexec=False), None))
+        view.restore(
+            stale, restore_record.Restored(types.FileHash(hash="0" * 16, isexec=False), None)
+        )
     calls = list[tuple[int, int]]()
     monkeypatch.setattr(
         fcntl, "flock", functools.partial(_helper_recorded_flock, fcntl.flock, calls)

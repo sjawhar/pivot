@@ -36,7 +36,17 @@ import lmdb
 from pivot import config, display, exceptions, project, types
 from pivot import state_dir as state_dir_mod
 from pivot.config import io as config_io
-from pivot.storage import cache, listing, lock, naming, path_forms, state, track, workspace
+from pivot.storage import (
+    cache,
+    listing,
+    lock,
+    naming,
+    path_forms,
+    restore_record,
+    state,
+    track,
+    workspace,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -834,13 +844,13 @@ def _restored_entries(directory: pathlib.Path, view: state_dir_mod.View) -> list
     restores leave inside ``directory``, still standing after any later removal, in listing
     order: the listing a restore that writes ``directory`` or a directory holding it leaves there
     (``View.restored``), as each restore inside it then writes over it
-    (``workspace.restored_listing``, ``View.restored_in``)."""
+    (``restore_record.restored_listing``, ``View.restored_in``)."""
     entries = view.restored_in(directory)
     enclosing = view.restored(directory)
     base = None if enclosing is None else enclosing.directory()
     if base is None and not entries:
         return []
-    members = workspace.restored_listing(
+    members = restore_record.restored_listing(
         listing.DirListing(files=[], empty_dirs=[]) if base is None else base, entries
     )
     found = [(entry["relpath"], False) for entry in members["files"]]

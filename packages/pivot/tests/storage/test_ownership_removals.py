@@ -7,7 +7,7 @@ import pytest
 
 from pivot import compose, exceptions
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, listing, lock, ownership, workspace
+from pivot.storage import cache, listing, lock, ownership, restore_record, workspace
 from pivot.storage import store as store_mod
 from pivot.types import DirHash, DirManifestEntry, FileHash, is_dir_hash
 
@@ -475,7 +475,7 @@ def _helper_git_restored_inside(root: pathlib.Path) -> workspace.Foreseen:
     view = workspace.Foreseen.empty()
     view.restore(
         root / "data" / "inner",
-        workspace.Restored(
+        restore_record.Restored(
             DirHash(hash="0123456789abcdef", size=1, nfiles=1),
             listing.DirListing(
                 files=[
@@ -496,7 +496,7 @@ def _helper_git_restored_then_overwritten(root: pathlib.Path) -> state_dir_mod.V
     view = _helper_git_restored_inside(root)
     view.restore(
         root / "data" / "inner" / ".git",
-        workspace.Restored(FileHash(hash="0011223344556677", isexec=False), None, size=1),
+        restore_record.Restored(FileHash(hash="0011223344556677", isexec=False), None, size=1),
     )
     return view
 
@@ -547,7 +547,7 @@ def _helper_link_to_a_restored_directory(root: pathlib.Path) -> state_dir_mod.Vi
     view = workspace.Foreseen.empty()
     view.restore(
         root / "data" / "d",
-        workspace.Restored(
+        restore_record.Restored(
             DirHash(hash="0123456789abcdef", size=1, nfiles=1),
             listing.DirListing(
                 files=[

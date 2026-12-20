@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 
     import pydantic_core
 
-    from pivot.storage import workspace
+    from pivot.storage import restore_record
 
 logger = logging.getLogger(__name__)
 
@@ -180,7 +180,9 @@ def load_params_yaml(
 
 
 def _params_file(
-    path: pathlib.Path, restored: workspace.RestoredAt | None, foresee: lock.ForeseenStores | None
+    path: pathlib.Path,
+    restored: restore_record.RestoredAt | None,
+    foresee: lock.ForeseenStores | None,
 ) -> typing.IO[str]:
     """The params file at ``path``, open for reading as the run's step 11 opens it: the disk's,
     or, where a restore of the run's start writes it (``restored``), that restore's file, read

@@ -21,8 +21,8 @@ from pivot import config_files, exceptions, project, read_warnings
 
 if typing.TYPE_CHECKING:
     from pivot.storage.lock import DirectoryRecord
+    from pivot.storage.restore_record import Restored, RestoredAt
     from pivot.storage.state import StateDB
-    from pivot.storage.workspace import Restored, RestoredAt
     from pivot.types import HashAndBit
 
 logger = logging.getLogger(__name__)
@@ -634,7 +634,7 @@ class View(typing.Protocol):
     def restored(self, path: pathlib.Path) -> "RestoredAt | None":
         """What a restore of the run's earlier writes leaves at ``path``: the restored entry that
         is or holds what a read of ``path`` reaches, by ``path`` as given or resolved through the
-        view, with ``path``'s relpath inside it (``storage.workspace.RestoredAt``). None where
+        view, with ``path``'s relpath inside it (``storage.restore_record.RestoredAt``). None where
         no such restore writes it, or a later removal of the writes deleted what it wrote: the
         read takes the disk through the view. The disk answers None: it holds what the run
         restored."""

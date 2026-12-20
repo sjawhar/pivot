@@ -17,7 +17,7 @@ from pivot import config, exceptions, loaders
 from pivot.engine import graph, types
 from pivot.executor import core as executor_core
 from pivot.registry import RegistryStageInfo
-from pivot.storage import cache, listing, workspace
+from pivot.storage import cache, listing, restore_record, workspace
 from pivot.storage import store as store_mod
 from pivot.types import (
     ArtifactIdentity,
@@ -576,18 +576,18 @@ def _helper_runnable(
     )
 
 
-def _helper_restored_file() -> workspace.Restored:
+def _helper_restored_file() -> restore_record.Restored:
     """A tracked file as its restore writes it."""
-    return workspace.Restored(FileHash(hash="0123456789abcdef", isexec=False), None, size=1)
+    return restore_record.Restored(FileHash(hash="0123456789abcdef", isexec=False), None, size=1)
 
 
-def _helper_restored_directory(*relpaths: str) -> workspace.Restored:
+def _helper_restored_directory(*relpaths: str) -> restore_record.Restored:
     """A tracked directory as its restore writes it, listing the files ``relpaths``."""
     files = [
         DirManifestEntry(relpath=relpath, hash="aaaaaaaaaaaaaaaa", size=1, isexec=False)
         for relpath in relpaths
     ]
-    return workspace.Restored(
+    return restore_record.Restored(
         DirHash(hash="fedcba9876543210", size=len(files), nfiles=len(files)),
         listing.DirListing(files=files, empty_dirs=[]),
     )

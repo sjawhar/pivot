@@ -1035,7 +1035,9 @@ def _run_oneshot_mode(
     + "it or read its cache objects, a socket, a FIFO or a device, or a symlink to one, stands "
     + "in its place, or it lies in a tracked directory whose committed listing is stale, empty "
     + "or unreadable with no cached copy; with --all --keep-going, and neither --watch nor "
-    + "--fail-fast, the run warns for each such file and leaves out the stages that read it.",
+    + "--fail-fast, the run warns for each such file and leaves out the stages that read it. "
+    + "For a module Python's own finder does not find, --dry-run and --explain ask any other "
+    + "import finder but setuptools' editable finder as the disk stands before the restore.",
 )
 @click.option(
     "--allow-missing",

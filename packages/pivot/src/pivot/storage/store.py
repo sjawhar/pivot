@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, NamedTuple, TypedDict
 
 from pivot import config, ignore, loaders, types
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, listing, ownership, workspace
+from pivot.storage import cache, listing, ownership, restore_record, workspace
 from pivot.storage import state as state_mod
 
 if TYPE_CHECKING:
@@ -526,7 +526,7 @@ class WorkspaceStore:
             ),
             stale_cleanup=stale_cleanup,
         )
-        if not isinstance(found, workspace.Restored):
+        if not isinstance(found, restore_record.Restored):
             raise found
         foreseen.workspace.restore(checked.path, found)
 

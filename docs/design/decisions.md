@@ -28,10 +28,12 @@ only by the maintainer's decision, and the pull request that changes a rule says
   and the same available bytes, each names the same outcome for each stage and input key. It
   checks the lock file, then the run cache
   ([The skip decision](../concepts/caching.md#the-skip-decision)). Pivot does not follow this in
-  two cases: a prediction does not check a remote non-listing object's bytes against its hash,
-  so only `pivot repro` detects that corruption; and an import finder that checks the disk in
-  its own code, such as setuptools' editable finder, answers a prediction as the disk stands
-  before the run, so a module only it maps and a restore brings back is absent there.
+  one case yet: a prediction does not check a remote non-listing object's bytes against its
+  hash, so only `pivot repro` detects that corruption. An import finder on `sys.meta_path` that
+  is not Python's own, does not belong to setuptools' editable installs, and checks the disk in
+  its own code is an accepted exception: for a module Python's own finder does not find through
+  the prediction's view, a prediction asks that finder as the disk stands before the run
+  ([The skip decision](../concepts/caching.md#the-skip-decision)).
 - An output edited by hand is restored: the next `pivot repro` replaces it with the version its
   lock file records, from the cache. A metric output, which Pivot does not cache, or an output
   the cache has lost, is rebuilt by running the stage.

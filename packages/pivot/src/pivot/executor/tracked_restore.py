@@ -20,7 +20,7 @@ import logging
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from pivot import config, exceptions, types, view_finder
-from pivot.storage import cache, ownership, track, workspace
+from pivot.storage import cache, ownership, restore_record, track, workspace
 
 if TYPE_CHECKING:
     import os
@@ -53,7 +53,7 @@ class Check(NamedTuple):
     """What the restore of a missing tracked path would do (``check_tracked``)."""
 
     outcome: Outcome
-    restored: workspace.Restored | None = None
+    restored: restore_record.Restored | None = None
     """With ``Outcome.RESTORED``, the entry its restore writes; None for any other outcome."""
 
 
@@ -258,7 +258,7 @@ def foresee_restore(  # noqa: PLR0913 - the path's record beside where and how i
     foreseen: cache.ForeseenRestores,
     published: cache.Published,
     project_root: pathlib.Path,
-) -> workspace.Restored | OSError | exceptions.CacheError | Literal[False]:
+) -> restore_record.Restored | OSError | exceptions.CacheError | Literal[False]:
     """What ``cache.restore_from_cache`` of tracked path ``path`` (``record``, a directory listed
     as ``members``), missing, or present where `pivot checkout --force` replaces it, from the
     cache object root ``cache_dir`` with ``checkout_modes`` meets, as ``restore_tracked`` and
@@ -269,7 +269,7 @@ def foresee_restore(  # noqa: PLR0913 - the path's record beside where and how i
     (``ownership.refuse_swap``), each ``.pvt`` read as the run's reads before it leave the cache
     (``published``); and with only the objects the cache holds or those reads put there. It
     returns the error the call raises, False where it returns False, else the entry it writes,
-    with each symlink its checkout makes (``workspace.Restored``). The call is foreseen on a
+    with each symlink its checkout makes (``restore_record.Restored``). The call is foreseen on a
     trial of ``foreseen.workspace`` (``workspace.Foreseen.trial``), whose bits join
     ``foreseen.workspace`` only where the restore meets nothing, as does the entry it writes
     (``workspace.Foreseen.restore``): the run's plan (``check_tracked``) and `pivot checkout`'s
@@ -302,7 +302,7 @@ def foresee_restore(  # noqa: PLR0913 - the path's record beside where and how i
         )
     except OSError as error:
         return error
-    if not isinstance(restored, workspace.Restored):
+    if not isinstance(restored, restore_record.Restored):
         return restored
     foreseen.workspace.add_bits(trial.workspace.bits())
     foreseen.workspace.restore(path, restored)

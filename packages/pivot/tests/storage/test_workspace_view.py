@@ -19,6 +19,7 @@ from pivot.storage import (
     listing,
     ownership,
     removal,
+    restore_record,
     stage_files,
     track,
     workspace,
@@ -863,14 +864,16 @@ def test_a_removal_in_a_trial_joins_the_recordings_of_the_view_it_was_made_from(
 # =============================================================================
 
 
-_FILE = workspace.Restored(types.FileHash(hash="0123456789abcdef", isexec=False), None)
+_FILE = restore_record.Restored(types.FileHash(hash="0123456789abcdef", isexec=False), None)
 _LISTING = listing.DirListing(
     files=[
         types.DirManifestEntry(relpath="sub/a.txt", hash="aaaaaaaaaaaaaaaa", size=1, isexec=True)
     ],
     empty_dirs=["empty"],
 )
-_DIRECTORY = workspace.Restored(types.DirHash(hash="fedcba9876543210", size=1, nfiles=1), _LISTING)
+_DIRECTORY = restore_record.Restored(
+    types.DirHash(hash="fedcba9876543210", size=1, nfiles=1), _LISTING
+)
 
 
 def test_a_restore_the_run_removes_after_reads_as_removed(tmp_path: pathlib.Path) -> None:
@@ -915,8 +918,8 @@ def test_a_restore_over_a_path_the_run_removed_before_reads_as_restored(
 
     view.restore(tmp_path / "out", _DIRECTORY)
 
-    assert view.restored(tmp_path / "out") == workspace.RestoredAt(_DIRECTORY, "")
-    assert view.restored(tmp_path / "out" / "sub" / "a.txt") == workspace.RestoredAt(
+    assert view.restored(tmp_path / "out") == restore_record.RestoredAt(_DIRECTORY, "")
+    assert view.restored(tmp_path / "out" / "sub" / "a.txt") == restore_record.RestoredAt(
         _DIRECTORY, "sub/a.txt"
     )
     assert view.removed(tmp_path / "out") is False
@@ -957,7 +960,7 @@ def test_a_restore_reads_through_a_link_on_the_way_and_a_removal_through_one_del
     view = workspace.Foreseen.empty()
     view.restore(tmp_path / "real" / "u.txt", _FILE)
 
-    assert view.restored(tmp_path / "link" / "u.txt") == workspace.RestoredAt(_FILE, "")
+    assert view.restored(tmp_path / "link" / "u.txt") == restore_record.RestoredAt(_FILE, "")
 
     view.remove([tmp_path / "link" / "u.txt"])
 
@@ -984,8 +987,14 @@ def test_a_trial_records_its_restores_in_the_view_and_the_stage_it_was_made_from
     later.apply(stage)
 
     assert [write.path for write in stage.writes if write.entry is None] == [gone]
-    assert (view.restored(kept), view.restored(gone)) == (workspace.RestoredAt(_FILE, ""), None)
-    assert (later.restored(kept), later.restored(gone)) == (workspace.RestoredAt(_FILE, ""), None)
+    assert (view.restored(kept), view.restored(gone)) == (
+        restore_record.RestoredAt(_FILE, ""),
+        None,
+    )
+    assert (later.restored(kept), later.restored(gone)) == (
+        restore_record.RestoredAt(_FILE, ""),
+        None,
+    )
 
 
 def test_the_disk_answers_no_restore() -> None:
@@ -1026,11 +1035,11 @@ def test_a_linked_restored_directory_reads_as_a_symlink_to_a_directory(
 ) -> None:
     """A whole-tree symlink restore reads as a symlink on lstat and as the tree it names on stat,
     carries its link in restored_in, and stays isolated across Foreseen.copy."""
-    linked = workspace.Restored(
+    linked = restore_record.Restored(
         _DIRECTORY.record,
         _DIRECTORY.members,
         checkouts={
-            "": workspace.Checkout(config.CheckoutMode.SYMLINK, tmp_path / "cache" / "tree")
+            "": restore_record.Checkout(config.CheckoutMode.SYMLINK, tmp_path / "cache" / "tree")
         },
     )
     start = workspace.Foreseen.empty()
@@ -1063,7 +1072,7 @@ def test_replaying_a_directory_restore_keeps_a_later_member_removal(
 
     assert (view.restored(member), view.lexists(member)) == (None, False)
     assert (replayed.restored(member), replayed.lexists(member)) == (None, False)
-    assert replayed.restored(tree) == workspace.RestoredAt(_DIRECTORY, "")
+    assert replayed.restored(tree) == restore_record.RestoredAt(_DIRECTORY, "")
     assert state_dir.is_dir(replayed, tree / "empty") is True
 
 
@@ -1124,7 +1133,7 @@ def test_successful_tracked_plans_keep_cross_path_write_order(
     assert list(planned.restorable) == sorted(paths)
     assert views[-1].lexists(member) is (later == "0")
     assert replayed.lexists(member) is (later == "0")
-    assert replayed.restored(tmp_path / later) == workspace.RestoredAt(_FILE, "")
+    assert replayed.restored(tmp_path / later) == restore_record.RestoredAt(_FILE, "")
 
 
 @pytest.mark.parametrize("form", ["tree", "file", "filewise"])
@@ -1162,7 +1171,7 @@ def test_a_restored_symlink_resolves_like_the_checkout_it_foresees(
         published=cache.Published(cache_dir),
         project_root=tmp_path,
     )
-    assert isinstance(predicted, workspace.Restored)
+    assert isinstance(predicted, restore_record.Restored)
     link = path / "member" if form == "filewise" else path
     predicted_path = view.resolve(link)
     predicted_parent = view.resolve(path / ".." / "beside") if form == "tree" else None
@@ -1191,7 +1200,7 @@ def test_a_restored_child_gives_its_missing_parent_directory_content(
 ) -> None:
     parent = tmp_path / "missing"
     view = workspace.Foreseen.empty()
-    view.restore(parent / "child", workspace.Restored(_FILE.record, None, size=1))
+    view.restore(parent / "child", restore_record.Restored(_FILE.record, None, size=1))
 
     with pytest.raises(IsADirectoryError) as refused:
         cache.hash_file_record(parent, view=view)
@@ -1229,7 +1238,7 @@ def test_an_inline_listing_published_before_a_tracked_file_is_its_cache_object(
         project_root=tmp_path,
     )
 
-    assert isinstance(predicted, workspace.Restored)
+    assert isinstance(predicted, restore_record.Restored)
     assert published.file_bytes("ef46db3751d8e999") == b""
     assert cache.hash_file_record(path, view=view) == {
         "hash": "ef46db3751d8e999",
@@ -1258,7 +1267,7 @@ def test_a_replayed_restore_lands_where_it_landed_when_recorded(tmp_path: pathli
     assert (
         replayed.restored(tmp_path / "real" / "x"),
         replayed.restored(tmp_path / "other" / "x"),
-    ) == (workspace.RestoredAt(_FILE, ""), None)
+    ) == (restore_record.RestoredAt(_FILE, ""), None)
 
 
 def test_a_replay_into_a_fresh_view_reads_nothing_on_disk(
@@ -1293,7 +1302,7 @@ def test_a_replay_into_a_fresh_view_reads_nothing_on_disk(
         replayed.apply(stage)
 
     assert reads == []
-    assert replayed.restored(tmp_path / "real" / "x") == workspace.RestoredAt(_FILE, "")
+    assert replayed.restored(tmp_path / "real" / "x") == restore_record.RestoredAt(_FILE, "")
     assert replayed.removed(tmp_path / "real" / "old") is True
 
 
@@ -1368,11 +1377,11 @@ def test_two_links_to_one_object_keep_it_reachable_when_one_is_removed(
     obj = tmp_path / "cache" / "ob"
     obj.parent.mkdir()
     obj.write_text("m\n")
-    linked = workspace.Restored(
+    linked = restore_record.Restored(
         _FILE.record,
         None,
         size=2,
-        checkouts={"": workspace.Checkout(config.CheckoutMode.SYMLINK, obj)},
+        checkouts={"": restore_record.Checkout(config.CheckoutMode.SYMLINK, obj)},
     )
     survivor = tmp_path / "data" / "aaa" / "meta.txt"
     instance = tmp_path / "data" / "demo" / "sub@x"
@@ -1382,7 +1391,7 @@ def test_two_links_to_one_object_keep_it_reachable_when_one_is_removed(
 
     view.remove([instance])
 
-    assert view.restored(survivor) == workspace.RestoredAt(linked, "")
+    assert view.restored(survivor) == restore_record.RestoredAt(linked, "")
     assert view.restored(instance / "meta.txt") is None
     assert cache.hash_file_record(survivor, view=view) == {
         "hash": "0123456789abcdef",
@@ -1425,7 +1434,7 @@ def test_a_restored_file_reads_with_the_status_its_checkout_leaves(
         published=cache.Published(cache_dir),
         project_root=tmp_path,
     )
-    assert isinstance(restored, workspace.Restored), restored
+    assert isinstance(restored, restore_record.Restored), restored
     projected = view.stat(owner)
     predicted = artifact_lock.open_problem(lock, view)
 
@@ -1487,7 +1496,7 @@ def test_a_restored_file_reads_with_the_size_its_checkout_leaves(
         published=cache.Published(cache_dir),
         project_root=tmp_path,
     )
-    assert isinstance(restored, workspace.Restored), restored
+    assert isinstance(restored, restore_record.Restored), restored
     statuses = (view.stat(read), view.lstat(read))
     predicted = [(stat.S_IFMT(s.st_mode), s.st_size) for s in statuses]
     assert all(abs(s.st_mtime_ns / 1e9 - s.st_mtime) < 1e-6 for s in statuses)
@@ -1578,7 +1587,7 @@ def _helper_unreadable_before(directory: pathlib.Path) -> None:
 
 def _helper_unreadable_after(
     directory: pathlib.Path, tmp_path: pathlib.Path
-) -> list[tuple[str, workspace.Restored]]:
+) -> list[tuple[str, restore_record.Restored]]:
     """The restore of the directory d/sub, holding n.txt, over the unreadable one."""
     del tmp_path
     sub = directory / "sub"
@@ -1588,7 +1597,7 @@ def _helper_unreadable_after(
     member = _helper_written(sub / "n.txt", b"n\n")
     members = listing.DirListing(files=[member], empty_dirs=[])
     record = types.DirHash(hash="fedcba9876543210", size=2, nfiles=1)
-    return [("sub", workspace.Restored(record, members))]
+    return [("sub", restore_record.Restored(record, members))]
 
 
 def _helper_empty_before(directory: pathlib.Path) -> None:
@@ -1599,12 +1608,12 @@ def _helper_empty_before(directory: pathlib.Path) -> None:
 
 def _helper_empty_after(
     directory: pathlib.Path, tmp_path: pathlib.Path
-) -> list[tuple[str, workspace.Restored]]:
+) -> list[tuple[str, restore_record.Restored]]:
     """The restore of the file d/e/f inside the empty directory."""
     del tmp_path
     member = _helper_written(directory / "e" / "f", b"f\n")
     record = types.FileHash(hash=member["hash"], isexec=False)
-    return [("e/f", workspace.Restored(record, None, size=member["size"]))]
+    return [("e/f", restore_record.Restored(record, None, size=member["size"]))]
 
 
 def _helper_tree_before(directory: pathlib.Path) -> None:
@@ -1615,7 +1624,7 @@ def _helper_tree_before(directory: pathlib.Path) -> None:
 
 def _helper_tree_after(
     directory: pathlib.Path, tmp_path: pathlib.Path
-) -> list[tuple[str, workspace.Restored]]:
+) -> list[tuple[str, restore_record.Restored]]:
     """The restore of d/a/b as a symlink to a whole tree, which a directory hash leaves out."""
     tree = tmp_path / "tree"
     tree.mkdir(exist_ok=True)
@@ -1624,8 +1633,8 @@ def _helper_tree_after(
     (directory / "a" / "b").symlink_to(tree, target_is_directory=True)
     members = listing.DirListing(files=[member], empty_dirs=[])
     record = types.DirHash(hash="fedcba9876543210", size=2, nfiles=1)
-    restored = workspace.Restored(
-        record, members, checkouts={"": workspace.Checkout(config.CheckoutMode.SYMLINK, tree)}
+    restored = restore_record.Restored(
+        record, members, checkouts={"": restore_record.Checkout(config.CheckoutMode.SYMLINK, tree)}
     )
     return [("a/b", restored)]
 
@@ -1642,7 +1651,7 @@ def _helper_tree_after(
 def test_a_directory_hash_lists_the_restores_inside_it_as_the_run_finds_them(
     tmp_path: pathlib.Path,
     before: Callable[[pathlib.Path], None],
-    after: Callable[[pathlib.Path, pathlib.Path], list[tuple[str, workspace.Restored]]],
+    after: Callable[[pathlib.Path, pathlib.Path], list[tuple[str, restore_record.Restored]]],
 ) -> None:
     """A directory d holds entries a restore of the run replaces or writes into. The run hashes d
     once its restores ran; the prediction hashes d before, reading none of what they replace,
@@ -1695,7 +1704,7 @@ def test_a_directory_linked_as_the_whole_tree_reads_with_the_trees_mode(
         published=cache.Published(cache_dir),
         project_root=tmp_path,
     )
-    assert isinstance(restored, workspace.Restored), restored
+    assert isinstance(restored, restore_record.Restored), restored
     predicted_mode = stat.S_IMODE(view.stat(directory).st_mode)
     predicted = artifact_lock.open_problem(lock, view)
 
@@ -1721,7 +1730,7 @@ def test_removing_one_of_two_restores_that_link_the_same_objects_takes_time_line
 ) -> None:
     """Two directories of 2,000 files, each restored file by file as symlinks to the same
     objects; a removal of the later one keeps each object keyed to the earlier one's link
-    (``Foreseen._links``) in time linear in the links, well within a second."""
+    (``restore_record.Restores.forget``) in time linear in the links, well within a second."""
     cache_dir = tmp_path / ".pivot" / "cache" / "files"
     source = tmp_path / "source"
     source.mkdir()
@@ -1743,7 +1752,7 @@ def test_removing_one_of_two_restores_that_link_the_same_objects_takes_time_line
             published=cache.Published(cache_dir),
             project_root=tmp_path,
         )
-        assert isinstance(restored, workspace.Restored), restored
+        assert isinstance(restored, restore_record.Restored), restored
 
     with helpers.collector_paused():
         start = time.perf_counter()

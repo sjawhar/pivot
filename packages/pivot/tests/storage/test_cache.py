@@ -29,6 +29,7 @@ from pivot.storage import (
     ownership,
     regular_file,
     removal,
+    restore_record,
     state,
     track,
     workspace,
@@ -5562,11 +5563,11 @@ def _helper_met(restore: Callable[[], object]) -> OSError | exceptions.CacheErro
 
 
 def _helper_words(
-    error: BaseException | bool | None | workspace.Restored,
-) -> tuple[str, object, object] | bool | None | workspace.Restored:
+    error: BaseException | bool | None | restore_record.Restored,
+) -> tuple[str, object, object] | bool | None | restore_record.Restored:
     """What a restore error says: its class and, for an ``OSError``, its number and the path it
     names, else its message; a return value stays unchanged."""
-    if error is None or isinstance(error, (bool, workspace.Restored)):
+    if error is None or isinstance(error, (bool, restore_record.Restored)):
         return error
     if isinstance(error, OSError):
         return type(error).__name__, error.errno, str(error.filename)
@@ -5724,7 +5725,7 @@ def test_restore_problem_foresees_a_link_refusal_only_where_the_object_lies_in_t
     )
     cache.refuse_links_from(refused_root, [refused_root])
     if not inside:
-        assert isinstance(foreseen, workspace.Restored), foreseen
+        assert isinstance(foreseen, restore_record.Restored), foreseen
         assert cache.restore_from_cache(path, stored, cache_dir, checkout_modes=modes)
         return
     met = _helper_met(
@@ -5776,7 +5777,7 @@ def test_restore_problem_takes_each_member_on_its_side_of_the_refused_cache(
     )
     cache.refuse_links_from(refused_root, [refused_root])
     if cache.CheckoutMode.COPY in modes:
-        assert isinstance(foreseen, workspace.Restored), foreseen
+        assert isinstance(foreseen, restore_record.Restored), foreseen
         assert cache.restore_from_cache(
             path, stored, cache_dir, checkout_modes=modes, members=members
         )
@@ -5836,7 +5837,7 @@ def test_restore_problem_foresees_a_hard_link_across_mount_points_of_one_filesys
             str(path),
         )
     else:
-        assert isinstance(foreseen, workspace.Restored), foreseen
+        assert isinstance(foreseen, restore_record.Restored), foreseen
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root renames any entry of a sticky directory")
@@ -5938,7 +5939,7 @@ def test_restore_replaces_a_symlink_output_into_a_read_only_cache_as_foreseen(
         path, stored, cache_dir, checkout_modes=modes, state_dir=state_dir
     )
 
-    assert isinstance(predicted, workspace.Restored), predicted
+    assert isinstance(predicted, restore_record.Restored), predicted
     assert (preflight, restored) == (None, True)
     assert not path.is_symlink()
     assert path.read_text() == "content"
@@ -5971,7 +5972,7 @@ def test_restore_removes_a_killed_symlink_restore_s_link_into_a_read_only_cache_
         path, stored, cache_dir, checkout_modes=modes, state_dir=state_dir
     )
 
-    assert isinstance(predicted, workspace.Restored), predicted
+    assert isinstance(predicted, restore_record.Restored), predicted
     assert restored is True
     assert not os.path.lexists(staging)
     assert path.read_text() == "content"
@@ -6018,7 +6019,7 @@ def test_restore_problem_foresees_a_hard_link_across_devices(
         checkout_modes=modes,
     )
     if cache.CheckoutMode.COPY in modes:
-        assert isinstance(foreseen, workspace.Restored), foreseen
+        assert isinstance(foreseen, restore_record.Restored), foreseen
         assert cache.restore_from_cache(path, record, cache_dir, checkout_modes=modes)
         return
     met = _helper_met(
@@ -6069,7 +6070,7 @@ def test_restore_problem_takes_where_links_land_from_the_directory_the_run_leave
         path, record, cache_dir, checkout_modes=modes, state_dir=state_dir
     )
 
-    assert isinstance(foreseen, workspace.Restored), foreseen
+    assert isinstance(foreseen, restore_record.Restored), foreseen
     assert restored is True
     assert os.path.samefile(path, cache.get_cache_path(cache_dir, record["hash"]))
 
@@ -6082,7 +6083,7 @@ def _helper_restores_beside_a_refused_rename(
     modes: list[cache.CheckoutMode],
     state_dir: pathlib.Path,
 ) -> tuple[
-    workspace.Restored | OSError | exceptions.CacheError | bool, bool, frozenset[pathlib.Path]
+    restore_record.Restored | OSError | exceptions.CacheError | bool, bool, frozenset[pathlib.Path]
 ]:
     """With ``path``'s directory made sticky, the prediction of a restore of ``record`` at
     ``path`` with ``modes``, reading another user as the owner of that directory and of ``path``
@@ -6125,7 +6126,7 @@ def test_restore_problem_foresees_no_rename_of_a_hard_link_the_restore_leaves_in
         monkeypatch, path, record, cache_dir, modes, tmp_path / ".pivot"
     )
 
-    assert isinstance(predicted, workspace.Restored), predicted
+    assert isinstance(predicted, restore_record.Restored), predicted
     assert (restored, bits) == (True, set())
     assert os.path.samefile(path, target)
     assert [entry.name for entry in path.parent.iterdir()] == [path.name]
@@ -6157,7 +6158,7 @@ def test_restore_problem_foresees_a_symlink_left_in_place_after_a_hard_link_acro
         monkeypatch, path, record, cache_dir, modes, tmp_path / ".pivot"
     )
 
-    assert isinstance(predicted, workspace.Restored), predicted
+    assert isinstance(predicted, restore_record.Restored), predicted
     assert (restored, bits) == (True, set())
     assert (os.readlink(path), os.lstat(path).st_ino) == (str(target), linked.st_ino)
     assert [entry.name for entry in path.parent.iterdir()] == [path.name]

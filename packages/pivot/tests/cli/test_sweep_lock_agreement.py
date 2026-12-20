@@ -76,13 +76,22 @@ _REMOTE_SURFACES = {
         ("repro", "--keep-going", "--explain"), _KEEP_GOING_RUN, text=True
     ),
 }
-_ARTIFACT_SURFACES = {
-    **_REMOTE_SURFACES,
-    "run_dry_run": checkout._surfaces("p/s")["run_dry_run"],
-    "run_explain": checkout._Surface(
-        ("run", "p/s", "--explain"), ("run", "p/s", "--json"), text=True
-    ),
-}
+
+
+def _helper_with_single(stage: str) -> dict[str, checkout._Surface]:
+    """``_REMOTE_SURFACES`` and the predictions of `pivot run <stage>`, which reads no remote
+    row, for a family whose runs read none."""
+    return {
+        **_REMOTE_SURFACES,
+        "run_dry_run": checkout._surfaces(stage)["run_dry_run"],
+        "run_explain": checkout._Surface(
+            ("run", stage, "--explain"), ("run", stage, "--json"), text=True
+        ),
+    }
+
+
+_ARTIFACT_SURFACES = _helper_with_single("p/s")
+_TREE_SURFACES = _helper_with_single("p/n")
 # Each checkout mode under test, by the order that puts it first
 _ORDERS = {"copy": ["copy"], "symlink": ["symlink", "copy"], "hardlink": ["hardlink", "copy"]}
 # A sweep removes every entry so named, whatever its age; nothing else removes it
@@ -215,16 +224,32 @@ def _helper_form(root: pathlib.Path, relpath: str, object_hash: str) -> str:
     return "hardlink" if path.stat().st_ino == cache_object.stat().st_ino else "copy"
 
 
+# The last line of a traceback that ends in an OSError of a path
+_REFUSAL = re.compile(r"\w+Error: \[Errno \d+\] (?P<why>[^:]+): '(?P<path>.+)'")
+
+
+def _helper_refusal(failure: str) -> str:
+    """The refusal a stage's failure in a run ends with, as ``<strerror>: <path>``, the form in
+    which a prediction names an OSError (``exceptions.describe_error``), read from the
+    traceback's last line; that line itself where it is no OSError of a path."""
+    lines = failure.strip().splitlines()
+    last = lines[-1] if lines else ""
+    found = _REFUSAL.fullmatch(last)
+    return last if found is None else f"{found['why']}: {found['path']}"
+
+
 def _helper_ran(proc: subprocess.CompletedProcess[str]) -> dict[str, tuple[object, object, object]]:
     """Each stage a run decides, by its outcome, run key and reason: one it blocks behind a
-    failure waits; one that runs and fails carries its failure, not its decision's reason, so
-    by its outcome and run key; one fail-fast cancels, never decided, is left out."""
+    failure waits; one it starts and then fails, whose reason is its failure's traceback, by the
+    refusal that failure ends with (``_helper_refusal``); one fail-fast cancels, never decided,
+    is left out."""
     found = dict[str, tuple[object, object, object]]()
     for stage, event in helpers.completed_stages(proc.stdout).items():
         if event["status"] == "blocked":
             found[stage] = ("waits", None, None)
         elif event["status"] == "failed" and event.get("outcome") == "run":
-            found[stage] = ("run", event.get("run_key"), None)
+            refusal = _helper_refusal(str(event.get("reason", "")))
+            found[stage] = ("run", event.get("run_key"), refusal)
         elif event["status"] != "cancelled":
             found[stage] = (event.get("outcome"), event.get("run_key"), event.get("reason"))
     return found
@@ -283,24 +308,31 @@ def _helper_disagreements(
     surfaces: Mapping[str, checkout._Surface],
 ) -> list[str]:
     """Each prediction that decides otherwise than the run it predicts (``_helper_seen``), with
-    what each gives and the prediction's output; a stage the run cancels is no stage of either,
-    and one it runs and fails is held by its outcome and run key (``_helper_ran``)."""
+    what each gives and the prediction's output. A stage the run cancels is no stage of either.
+    The state before the run fixes the refusal a stage the run starts and then fails on, so the
+    prediction's reason for it must name that refusal (``_helper_ran``), as its miss of the
+    stage's row names the refusal the row's download meets."""
     found = list[str]()
     for name, surface in surfaces.items():
         proc, done = measured.predicted[name], measured.ran[surface.run]
+        events = helpers.completed_stages(done.stdout)
         decided = _helper_ran(done)
-        cancelled = set(helpers.completed_stages(done.stdout)) - set(decided)
-        failed = {
-            (stage, outcome)
-            for stage, (outcome, _, why) in decided.items()
-            if (outcome, why) == ("run", None)
+        failing = {
+            stage
+            for stage, event in events.items()
+            if event["status"] == "failed" and event.get("outcome") == "run"
         }
+        cancelled = set(events) - set(decided)
         roots = (predicting, runs[surface.run])
-        stages = {
-            stage: (outcome, run_key, None if (stage, outcome) in failed else reason)
-            for stage, (outcome, run_key, reason) in _helper_predicted(surface, proc).items()
-            if stage not in cancelled
-        }
+        stages = dict[str, tuple[object, object, object]]()
+        for stage, (outcome, run_key, reason) in _helper_predicted(surface, proc).items():
+            if stage in cancelled:
+                continue
+            refusal = decided[stage][2] if stage in failing else None
+            named = refusal is not None and keep_going_agreement._normal(
+                str(refusal), roots
+            ) in keep_going_agreement._normal(str(reason), roots)
+            stages[stage] = (outcome, run_key, refusal if named else reason)
         seen = _helper_seen(proc, stages, roots)
         expected = _helper_seen(done, decided, roots)
         if seen != expected:
@@ -413,30 +445,88 @@ class _ArtifactCase(NamedTuple):
     """Whether the run's open of the lock to read and write is refused, failing p/s."""
     checked: str
     """The tracked path whose form the run leaves (``form``)."""
+    checked_bytes: bytes
+    """The bytes of ``checked``, a file, whose object its form and links are read against."""
     form: str
     """How ``checked`` stands after the run (``_helper_form``)."""
+    links: int = 0
+    """The link count ``checked``'s object is raised to before the commands, by hard links beside
+    the project; 0 leaves it as tracked."""
+    restored: int = 0
+    """The hard links of that object the run's restore makes, which its link count gains."""
 
 
 _OWN = "data/raw/own.txt"
 _OWN_BYTES = b"lock owner\n"
-_OWN_HASH = xxhash.xxh64(_OWN_BYTES).hexdigest()
 _OWN_LINK = "{root}/" + _OWN
+_LINKED = "data/b"
+_LINKED_BYTES = b"pivot hard-link limit owner\n"
+# 130 and 10 empty files: one object, which each member's restore links again
+_MANY = {f"data/e/f{index:03d}": b"" for index in range(130)}
+_FEW = {f"data/e10/f{index:03d}": b"" for index in range(10)}
+# glibc answers PC_LINK_MAX with 127 on a filesystem it does not know (tmpfs among them), whose
+# kernel makes more links: these rows' objects reach and pass that count
+_LINK_MAX = 127
 _ARTIFACT_ROWS = {
-    "artifact-copy-restored": _ArtifactCase(_ORDERS["copy"], _OWN_LINK, _OWN, False, _OWN, "copy"),
+    "artifact-copy-restored": _ArtifactCase(
+        _ORDERS["copy"], _OWN_LINK, _OWN, False, _OWN, _OWN_BYTES, "copy"
+    ),
     "artifact-hardlink-restored": _ArtifactCase(
-        _ORDERS["hardlink"], _OWN_LINK, _OWN, True, _OWN, "hardlink"
+        _ORDERS["hardlink"], _OWN_LINK, _OWN, True, _OWN, _OWN_BYTES, "hardlink", restored=1
     ),
     "artifact-owner-present-control": _ArtifactCase(
-        _ORDERS["copy"], _OWN_LINK, "", False, _OWN, "copy"
+        _ORDERS["copy"], _OWN_LINK, "", False, _OWN, _OWN_BYTES, "copy"
     ),
     "artifact-tree-lock-restored": _ArtifactCase(
-        _ORDERS["symlink"], "../../data/d/x.lock", "data/d", True, "data/d", "tree"
+        _ORDERS["symlink"], "../../data/d/x.lock", "data/d", True, "data/d", b"", "tree"
     ),
     "artifact-tree-member-restored": _ArtifactCase(
-        _ORDERS["symlink"], "../../data/d/f.txt", "data/d", True, "data/d", "tree"
+        _ORDERS["symlink"], "../../data/d/f.txt", "data/d", True, "data/d", b"", "tree"
     ),
     "artifact-tree-present-control": _ArtifactCase(
-        _ORDERS["symlink"], "../../data/d/x.lock", "", False, "data/d", "directory"
+        _ORDERS["symlink"], "../../data/d/x.lock", "", False, "data/d", b"", "directory"
+    ),
+    "artifact-link-limit-restored": _ArtifactCase(
+        ["hardlink"],
+        "{root}/" + _LINKED,
+        _LINKED,
+        True,
+        _LINKED,
+        _LINKED_BYTES,
+        "hardlink",
+        links=_LINK_MAX,
+        restored=1,
+    ),
+    "artifact-link-limit-control": _ArtifactCase(
+        ["hardlink"],
+        "{root}/" + _LINKED,
+        _LINKED,
+        True,
+        _LINKED,
+        _LINKED_BYTES,
+        "hardlink",
+        links=1,
+        restored=1,
+    ),
+    "artifact-link-limit-members-restored": _ArtifactCase(
+        ["hardlink"],
+        "{root}/data/e/f129",
+        "data/e",
+        True,
+        "data/e/f129",
+        b"",
+        "hardlink",
+        restored=len(_MANY),
+    ),
+    "artifact-link-limit-members-control": _ArtifactCase(
+        ["hardlink"],
+        "{root}/data/e10/f009",
+        "data/e10",
+        True,
+        "data/e10/f009",
+        b"",
+        "hardlink",
+        restored=len(_FEW),
     ),
 }
 
@@ -459,12 +549,61 @@ _PREFIX_DIR_ROWS = {
     "prefix-dir-present-control": _PrefixDirCase(_ORDERS["copy"], False, False, "directory", True),
 }
 
+
+class _TempLockCase(NamedTuple):
+    shape: str
+    """What the lock links to: the file .pivot_tmp_y (``file``) or the file lock in the
+    directory .pivot_tmp_d (``directory``), both pivot temporaries in the lock's prefix."""
+    aged: bool
+    """Whether the temporary is two hours old, so that the lock is due a sweep, which removes it."""
+
+
+_TEMP_LOCK_ROWS = {
+    "temp-lock-file-aged": _TempLockCase("file", True),
+    "temp-lock-directory-aged": _TempLockCase("directory", True),
+    "temp-lock-fresh-control": _TempLockCase("file", False),
+}
+
+
+class _OutputLockCase(NamedTuple):
+    held: bool
+    """Whether p/first's output object is in the cache before the commands, not only on the
+    remote."""
+
+
+_OUTPUT_LOCK_ROWS = {
+    "output-lock-object-downloaded": _OutputLockCase(False),
+    "output-lock-object-held-control": _OutputLockCase(True),
+}
+
+
+class _TreeCase(NamedTuple):
+    options: tuple[str, ...]
+    marked: bool
+    """Whether p/d's whole tree keeps its completion marker, so the run links it unchecked."""
+    aged: bool
+    """Whether the tree's prefix lock reaches a temporary two hours old, due a sweep."""
+
+
+_TREE_ROWS = {
+    f"tree-{row}{suffix}": _TreeCase(options, marked, aged)
+    for suffix, options in (("", ()), ("-checkout-missing", _CHECKOUT))
+    for row, marked, aged in (
+        ("unmarked-aged", False, True),
+        ("marked-control", True, True),
+        ("fresh-control", False, False),
+    )
+}
+
 # Each family's rows, with the predictions it takes
 _FAMILIES: tuple[tuple[Mapping[str, object], Mapping[str, checkout._Surface]], ...] = (
     (_SWEEP_ROWS, _REMOTE_SURFACES),
     (_INODE_ROWS, _REMOTE_SURFACES),
     (_ARTIFACT_ROWS, _ARTIFACT_SURFACES),
     (_PREFIX_DIR_ROWS, _REMOTE_SURFACES),
+    (_TEMP_LOCK_ROWS, _REMOTE_SURFACES),
+    (_OUTPUT_LOCK_ROWS, _REMOTE_SURFACES),
+    (_TREE_ROWS, _TREE_SURFACES),
 )
 # The rows a defect was shown on, each on every prediction its family takes
 _REGRESSIONS = frozenset(
@@ -482,8 +621,15 @@ _REGRESSIONS = frozenset(
         "artifact-hardlink-restored",
         "artifact-tree-lock-restored",
         "artifact-tree-member-restored",
+        "artifact-link-limit-restored",
+        "artifact-link-limit-members-restored",
         "prefix-dir-copy-restored",
         "prefix-dir-tree-restored",
+        "temp-lock-file-aged",
+        "temp-lock-directory-aged",
+        "output-lock-object-downloaded",
+        "tree-unmarked-aged",
+        "tree-unmarked-aged-checkout-missing",
     }
 )
 # The rows whose form needs a user the filesystem refuses: an unlistable prefix, a read-only
@@ -899,7 +1045,8 @@ def _helper_assert_linked(
     """The run in ``root`` left the tracked directory as ``case.form`` says. Where
     ``case.staged``, it restored every stage from its row, staging p/first's object in that
     directory; elsewhere the directory refuses the staging of p/first's object, so p/first runs,
-    then fails on the staging of its own output there, blocking the later stages."""
+    then fails on the open of the prefix lock to stage its own output there, blocking the later
+    stages."""
     first = pushed.outputs["p/first"][:2]
     assert _helper_form(root, f"data/{first}", "") == case.form
     if case.staged:
@@ -907,10 +1054,15 @@ def _helper_assert_linked(
         target = cache.get_cache_path(_helper_files(root), pushed.outputs["p/first"])
         assert stat.S_ISREG(os.lstat(target).st_mode), "the run staged p/first's object"
     else:
+        refused = f"Permission denied: {_helper_prefix(root, pushed) / cache.PREFIX_LOCK}"
         waits = ("waits", None, None)
         assert (ran.returncode, _helper_ran(ran)) == (
             1,
-            {"p/first": ("run", pushed.keys["p/first"], None), "p/second": waits, "p/third": waits},
+            {
+                "p/first": ("run", pushed.keys["p/first"], refused),
+                "p/second": waits,
+                "p/third": waits,
+            },
         ), ran.stdout + ran.stderr
 
 
@@ -931,6 +1083,117 @@ def test_predictions_agree_where_a_cache_prefix_is_a_link_to_a_directory_the_run
 
     for root, ran in _helper_formed(runs, measured):
         _helper_assert_linked(pushed, case, root, ran)
+    disagreements = _helper_disagreements(predicting, runs, measured, surfaces)
+    assert disagreements == [], "\n\n".join(disagreements)
+
+
+# =============================================================================
+# A cache prefix lock that reaches a temporary the run's sweep removes
+# =============================================================================
+
+# These rows restore no tracked path: the run reads the remote's rows alone
+_ROWS_ONLY = ("--remote-run-cache",)
+
+
+def _helper_stale_lock(prefix: pathlib.Path, shape: str, aged: bool) -> pathlib.Path:
+    """Make the lock of ``prefix`` a relative link to a temporary of pivot's own name in it (the
+    file .pivot_tmp_y, or the file lock in the directory .pivot_tmp_d, as ``shape`` says), two
+    hours old where ``aged``; return the temporary, which a sweep removes."""
+    lock = prefix / cache.PREFIX_LOCK
+    lock.unlink(missing_ok=True)
+    temporary = prefix / f"{cache._CACHE_TEMP_PREFIX}{'y' if shape == 'file' else 'd'}"
+    target = temporary
+    if shape == "directory":
+        temporary.mkdir()
+        target = temporary / "lock"
+    target.write_text("stale\n")
+    lock.symlink_to(target.relative_to(prefix))
+    if aged:
+        then = time.time() - _AGED
+        for path in (target, temporary):
+            os.utime(path, (then, then))
+    return temporary
+
+
+@pytest.mark.parametrize(("row", "chosen"), _params(_TEMP_LOCK_ROWS))
+def test_predictions_agree_where_a_prefix_lock_reaches_a_temporary_its_sweep_removes(
+    tmp_path: pathlib.Path, pushed: _Pushed, row: str, chosen: tuple[str, ...]
+) -> None:
+    """p/first's object's prefix lock links to a temporary in that prefix. Two hours old, the
+    run's download sweeps the prefix, removing the temporary the lock reaches, and sets the
+    sweep's time through the lock it holds open; fresh, it sweeps nothing. It restores every
+    stage from its row. Each prediction writes nothing and decides each stage as its run does."""
+    case = _TEMP_LOCK_ROWS[row]
+    surfaces = {name: _REMOTE_SURFACES[name] for name in chosen}
+    predicting, home = _helper_pushed_project(pushed, tmp_path)
+    prefix = _helper_prefix(predicting, pushed)
+    prefix.mkdir()
+    temporary = _helper_stale_lock(prefix, case.shape, case.aged).relative_to(predicting)
+    runs = _helper_copies(predicting, tmp_path, surfaces)
+
+    measured = _helper_measure(predicting, runs, home, _ROWS_ONLY, pushed.remote.env, surfaces)
+
+    for root, ran in _helper_formed(runs, measured):
+        _helper_assert_restored(pushed, ran)
+        assert os.path.lexists(root / temporary) != case.aged, "the run sweeps where it is due"
+        target = cache.get_cache_path(_helper_files(root), pushed.outputs["p/first"])
+        assert stat.S_ISREG(os.lstat(target).st_mode), "the run downloaded p/first's object"
+    disagreements = _helper_disagreements(predicting, runs, measured, surfaces)
+    assert disagreements == [], "\n\n".join(disagreements)
+
+
+# =============================================================================
+# A cache prefix lock that reaches a hard link of an object the run downloads
+# =============================================================================
+
+_FIRST_OUTPUT = "data/p/first.txt"
+
+
+def _helper_output_lock_project(
+    pushed: _Pushed, case: _OutputLockCase, tmp_path: pathlib.Path
+) -> tuple[pathlib.Path, pathlib.Path]:
+    """A copy of clone B and its home (``_helper_pushed_project``), hard links first among its
+    checkout modes, whose p/second object's prefix holds a lock linked to p/first's output, and
+    whose cache holds p/first's object where ``case.held``."""
+    root, home = _helper_pushed_project(pushed, tmp_path)
+    agreement._configure(root, {"cache.checkout_mode": _ORDERS["hardlink"]})
+    first, second = pushed.outputs["p/first"], pushed.outputs["p/second"]
+    assert first[:2] != second[:2]
+    prefix = _helper_files(root) / second[:2]
+    prefix.mkdir()
+    (prefix / cache.PREFIX_LOCK).symlink_to(root / _FIRST_OUTPUT)
+    if case.held:
+        first_object = cache.get_cache_path(_helper_files(root), first)
+        first_object.parent.mkdir()
+        first_object.write_bytes(pushed.produced["p/first"])
+        first_object.chmod(0o444)
+    return root, home
+
+
+@pytest.mark.parametrize(("row", "chosen"), _params(_OUTPUT_LOCK_ROWS))
+def test_predictions_agree_where_a_prefix_lock_reaches_an_output_linked_to_a_downloaded_object(
+    tmp_path: pathlib.Path, pushed: _Pushed, row: str, chosen: tuple[str, ...]
+) -> None:
+    """With hard links first among the checkout modes, the run downloads p/first's object from
+    its row and restores p/first's output as a hard link of it; p/second's download then stages
+    in its own object's prefix, whose lock links to that output. Each prediction, made before
+    the object is in the cache (or, in the control, with it there), writes nothing and decides
+    each stage as its run does."""
+    case = _OUTPUT_LOCK_ROWS[row]
+    surfaces = {name: _REMOTE_SURFACES[name] for name in chosen}
+    predicting, home = _helper_output_lock_project(pushed, case, tmp_path)
+    first, second = pushed.outputs["p/first"], pushed.outputs["p/second"]
+    runs = _helper_copies(predicting, tmp_path, surfaces)
+
+    measured = _helper_measure(predicting, runs, home, _ROWS_ONLY, pushed.remote.env, surfaces)
+
+    for root, ran in _helper_formed(runs, measured):
+        _helper_assert_restored(pushed, ran)
+        assert _helper_form(root, _FIRST_OUTPUT, first) == "hardlink"
+        target = cache.get_cache_path(_helper_files(root), second)
+        assert stat.S_ISREG(os.lstat(target).st_mode), "the run downloaded p/second's object"
+        lock = _helper_files(root) / second[:2] / cache.PREFIX_LOCK
+        assert os.readlink(lock) == str(root / _FIRST_OUTPUT)
     disagreements = _helper_disagreements(predicting, runs, measured, surfaces)
     assert disagreements == [], "\n\n".join(disagreements)
 
@@ -964,9 +1227,10 @@ class _Owned(NamedTuple):
 
 def _helper_owned_seed(base: pathlib.Path) -> dict[str, Any]:
     """The project of ``_ARTIFACT_CODE`` under ``base`` after its run, tracking (copied)
-    data/raw/own.txt and the directory data/d (f.txt, g.txt), whose whole tree the cache holds
-    (``_helper_whole_tree``), committed. Recorded as p/s's run key and its artifact lock's name, the one file
-    of .pivot/locks a sha256 names."""
+    data/raw/own.txt, data/b, the directory data/d (f.txt, g.txt), whose whole tree the cache
+    holds (``_helper_whole_tree``), and the directories data/e and data/e10 of empty files,
+    committed. Recorded as p/s's run key and its artifact lock's name, the one file of
+    .pivot/locks a sha256 names."""
     base.mkdir()
     root, home = helpers.git_project(base)
     (root / "pipeline.py").write_text(_ARTIFACT_CODE)
@@ -977,12 +1241,16 @@ def _helper_owned_seed(base: pathlib.Path) -> dict[str, Any]:
     agreement._configure(root, {"cache.checkout_mode": ["copy"]})
     for relpath, body in (
         (_OWN, _OWN_BYTES),
+        (_LINKED, _LINKED_BYTES),
         ("data/d/f.txt", b"member f\n"),
         ("data/d/g.txt", b"member g\n"),
+        *_MANY.items(),
+        *_FEW.items(),
     ):
         (root / relpath).parent.mkdir(parents=True, exist_ok=True)
         (root / relpath).write_bytes(body)
-    helpers.ok(helpers.run_pivot(root, home, "track", _OWN, "data/d"))
+    tracked = (_OWN, _LINKED, "data/d", "data/e", "data/e10")
+    helpers.ok(helpers.run_pivot(root, home, "track", *tracked))
     _helper_whole_tree(root, root / "data" / "d")
     for args in (("git", "add", "-A"), ("git", "commit", "-qm", "tracked lock owners")):
         helpers.ok(helpers.run_cli(root, home, *args))
@@ -998,9 +1266,10 @@ def owned(tmp_path_factory: pytest.TempPathFactory) -> _Owned:
 
 def _helper_artifact_project(
     owned: _Owned, case: _ArtifactCase, tmp_path: pathlib.Path
-) -> tuple[pathlib.Path, pathlib.Path]:
+) -> tuple[pathlib.Path, pathlib.Path, int]:
     """A copy of the project and its home under ``tmp_path``, checked out in ``case.order``,
-    whose artifact lock of p/s is linked as ``case.target`` says."""
+    whose artifact lock of p/s is linked as ``case.target`` says, and whose ``case.checked``
+    object has ``case.links`` links; its root, its home and that object's link count."""
     (tmp_path / "predicting").mkdir()
     helpers.copy_tree(owned.base / "project", tmp_path / "predicting" / "project")
     helpers.copy_tree(owned.base / "home", tmp_path / "home")
@@ -1011,15 +1280,26 @@ def _helper_artifact_project(
     lock.symlink_to(case.target.format(root=root))
     if case.removed:
         removal.clear_path(root / case.removed)
-    return root, tmp_path / "home"
+    cache_object = _helper_object(root, case.checked_bytes)
+    links = tmp_path / "predicting" / "links"
+    links.mkdir()
+    for index in range(case.links - cache_object.stat().st_nlink):
+        os.link(cache_object, links / f"l{index:03d}")
+    found = cache_object.stat().st_nlink
+    assert case.links in (0, found), found
+    return root, tmp_path / "home", found
 
 
 def _helper_assert_settled(
-    owned: _Owned, case: _ArtifactCase, root: pathlib.Path, ran: subprocess.CompletedProcess[str]
+    owned: _Owned,
+    case: _ArtifactCase,
+    root: pathlib.Path,
+    links: int,
+    ran: subprocess.CompletedProcess[str],
 ) -> None:
     """The run in ``root`` restored the tracked path, leaving ``case.checked`` as ``case.form``
-    says, then skipped p/s, or failed it where its open of the lock is refused; the lock is left
-    as it was."""
+    says and its object, which had ``links`` links, with ``case.restored`` more, then skipped
+    p/s, or failed it where its open of the lock is refused; the lock is left as it was."""
     lock = root / ".pivot" / "locks" / owned.lock
     decided = (
         ("cannot_run", None, f"Permission denied: {lock}")
@@ -1029,7 +1309,10 @@ def _helper_assert_settled(
     shown = ran.stdout + ran.stderr
     assert (ran.returncode, _helper_ran(ran)["p/s"]) == (1 if case.refused else 0, decided), shown
     assert (root / _OWN).read_bytes() == _OWN_BYTES
-    assert _helper_form(root, case.checked, _OWN_HASH) == case.form
+    object_hash = xxhash.xxh64(case.checked_bytes).hexdigest()
+    assert _helper_form(root, case.checked, object_hash) == case.form
+    cache_object = _helper_object(root, case.checked_bytes)
+    assert cache_object.stat().st_nlink == links + case.restored
     assert os.readlink(lock) == case.target.format(root=root)
 
 
@@ -1039,19 +1322,142 @@ def test_predictions_agree_where_an_artifact_lock_reaches_a_path_the_run_restore
 ) -> None:
     """The run restores the tracked path before any stage; p/s's settle then opens its artifact
     lock to read and write through it. A restored copy keeps the owner write bit, so p/s skips; a
-    restored hard link shares its object's read-only mode, and a directory restored as a link to
-    the cache's read-only whole tree neither takes a new file nor opens a member to write, so the
-    open is refused and p/s fails. Each prediction writes nothing and decides p/s as its run does,
-    with the same outcome, run key and reason and the same error."""
+    restored hard link shares its object's read-only mode, whatever that object's link count, and
+    a directory restored as a link to the cache's read-only whole tree neither takes a new file
+    nor opens a member to write, so the open is refused and p/s fails. Each prediction writes
+    nothing and decides p/s as its run does, with the same outcome, run key and reason and the
+    same error."""
     case = _ARTIFACT_ROWS[row]
     surfaces = {name: _ARTIFACT_SURFACES[name] for name in chosen}
-    predicting, home = _helper_artifact_project(owned, case, tmp_path)
+    predicting, home, links = _helper_artifact_project(owned, case, tmp_path)
     runs = _helper_copies(predicting, tmp_path, surfaces)
 
     measured = _helper_measure(predicting, runs, home, _CHECKOUT, {}, surfaces)
 
     for root, ran in _helper_formed(runs, measured):
-        _helper_assert_settled(owned, case, root, ran)
+        _helper_assert_settled(owned, case, root, links, ran)
+    disagreements = _helper_disagreements(predicting, runs, measured, surfaces)
+    assert disagreements == [], "\n\n".join(disagreements)
+
+
+# =============================================================================
+# A whole tree whose check stages in a prefix whose lock reaches a temporary
+# =============================================================================
+
+# p/n's fingerprint reads a file of p/d's output, which the run restores before deciding p/n
+_TREE_CODE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, no_fingerprint, stage
+
+
+@stage
+def d(raw: str) -> Annotated[dict[str, str], directory]:
+    return {'member.txt': raw + 'd\\n'}
+
+
+@stage
+@no_fingerprint(code_deps=['data/p/d/member.txt'])
+def n(raw: object) -> str:
+    return 'consumer\\n'
+
+
+with Pipeline('p') as pipeline:
+    n(d(pipeline.input('seed.txt')))
+"""
+
+
+class _Trees(NamedTuple):
+    """The project of ``_TREE_CODE`` after its run (``_helper_trees_seed``): the directory
+    holding it and its home, each stage's run key and the hash of p/d's output, whose whole tree
+    the cache holds, marked."""
+
+    base: pathlib.Path
+    keys: dict[str, str]
+    tree: str
+
+
+def _helper_trees_seed(base: pathlib.Path) -> dict[str, Any]:
+    """The project of ``_TREE_CODE`` under ``base``, run with SYMLINK first among its checkout
+    modes, so the cache holds p/d's whole tree, marked complete, and data/p/d links to it.
+    Recorded as each stage's run key and p/d's output hash."""
+    base.mkdir()
+    root, _ = helpers.git_project(base)
+    (root / "pipeline.py").write_text(_TREE_CODE)
+    (root / "data" / "raw").mkdir(parents=True)
+    (root / "data" / "raw" / "seed.txt").write_text("seed\n")
+    agreement._configure(root, {"cache.checkout_mode": ["symlink", "hardlink", "copy"]})
+    keys = agreement._seed(root)
+    (tree,) = shared._output_hashes(root, "p/d")
+    path = cache.tree_path(_helper_files(root), tree)
+    assert path.is_dir() and cache._tree_layout_marker(path).is_file(), path
+    return {"keys": keys, "tree": tree}
+
+
+@pytest.fixture(scope="module")
+def trees(tmp_path_factory: pytest.TempPathFactory) -> _Trees:
+    base = helpers.shared_directory(tmp_path_factory, _SEEDS) / "trees"
+    record = helpers.built_once(base, _helper_trees_seed)
+    return _Trees(base, record["keys"], record["tree"])
+
+
+def _helper_tree_project(
+    trees: _Trees, case: _TreeCase, tmp_path: pathlib.Path
+) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+    """A copy of the project and its home under ``tmp_path`` without data/p/d, its tree's marker
+    removed unless ``case.marked``, and the tree's prefix lock a link to a temporary
+    (``_helper_stale_lock``); its root, its home and the temporary, relative to the root."""
+    (tmp_path / "predicting").mkdir()
+    helpers.copy_tree(trees.base / "project", tmp_path / "predicting" / "project")
+    helpers.copy_tree(trees.base / "home", tmp_path / "home")
+    root = tmp_path / "predicting" / "project"
+    removal.clear_path(root / "data" / "p" / "d")
+    tree = cache.tree_path(_helper_files(root), trees.tree)
+    if not case.marked:
+        cache._tree_layout_marker(tree).unlink()
+    temporary = _helper_stale_lock(tree.parent, "file", case.aged)
+    return root, tmp_path / "home", temporary.relative_to(root)
+
+
+def _helper_assert_marked(
+    trees: _Trees,
+    case: _TreeCase,
+    root: pathlib.Path,
+    temporary: pathlib.Path,
+    ran: subprocess.CompletedProcess[str],
+) -> None:
+    """The run in ``root`` restored p/d as a link to its whole tree, which it left marked, and
+    skipped p/n; it swept the tree's prefix only where it checked and marked an unmarked tree
+    under a lock due a sweep."""
+    decided = {stage: seen[:2] for stage, seen in _helper_ran(ran).items()}
+    assert (ran.returncode, decided) == (
+        0,
+        {"p/d": ("restore", trees.keys["p/d"]), "p/n": ("skip", trees.keys["p/n"])},
+    ), ran.stdout + ran.stderr
+    assert _helper_form(root, "data/p/d", "") == "tree"
+    tree = cache.tree_path(_helper_files(root), trees.tree)
+    assert cache._tree_layout_marker(tree).is_file(), "the run leaves the tree marked"
+    swept = case.aged and not case.marked
+    assert os.path.lexists(root / temporary) != swept, "the run sweeps where it marks and is due"
+
+
+@pytest.mark.parametrize(("row", "chosen"), _params(_TREE_ROWS))
+def test_predictions_agree_where_a_restored_tree_is_marked_in_a_prefix_its_sweep_reaches(
+    tmp_path: pathlib.Path, trees: _Trees, row: str, chosen: tuple[str, ...]
+) -> None:
+    """The run restores p/d as a link to its whole tree; an unmarked tree it checks and marks,
+    staging the marker in the tree's prefix, whose lock links to a temporary there: two hours
+    old, the sweep removes it. p/n, whose fingerprint reads a file of p/d's output, then skips.
+    Each prediction writes nothing and decides each stage as its run does."""
+    case = _TREE_ROWS[row]
+    surfaces = {name: _TREE_SURFACES[name] for name in chosen}
+    predicting, home, temporary = _helper_tree_project(trees, case, tmp_path)
+    runs = _helper_copies(predicting, tmp_path, surfaces)
+
+    measured = _helper_measure(predicting, runs, home, case.options, {}, surfaces)
+
+    for root, ran in _helper_formed(runs, measured):
+        _helper_assert_marked(trees, case, root, temporary, ran)
     disagreements = _helper_disagreements(predicting, runs, measured, surfaces)
     assert disagreements == [], "\n\n".join(disagreements)
 

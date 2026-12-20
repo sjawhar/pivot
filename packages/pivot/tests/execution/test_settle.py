@@ -21,7 +21,16 @@ import pytest
 from pivot import config, decision_inputs, exceptions, explain, loaders, run_history, skip
 from pivot.executor import settle, worker
 from pivot.remote import run_cache
-from pivot.storage import artifact_lock, cache, lock, naming, state, store, workspace
+from pivot.storage import (
+    artifact_lock,
+    cache,
+    lock,
+    naming,
+    restore_record,
+    state,
+    store,
+    workspace,
+)
 from pivot.types import (
     ArtifactIdentity,
     ArtifactRef,
@@ -993,7 +1002,7 @@ def _helper_foreseen_restore(
         checkout_modes=modes,
         stale_cleanup=stale_cleanup,
     )
-    if not isinstance(restored, workspace.Restored):
+    if not isinstance(restored, restore_record.Restored):
         raise restored
 
 

@@ -19,7 +19,7 @@ from pivot import cli, config, discovery, types
 from pivot.cli import _checkout_restore
 from pivot.cli import checkout as checkout_mod
 from pivot.cli import helpers as cli_helpers
-from pivot.storage import cache, lock, store, track, workspace
+from pivot.storage import cache, lock, restore_record, store, track, workspace
 from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support
 
 if TYPE_CHECKING:
@@ -772,7 +772,7 @@ def test_checkout_foresees_a_tracked_restore_through_the_bit_one_started_before_
     restored = [
         (write.path, write.entry)
         for write in restorable.writes
-        if isinstance(write.entry, workspace.Restored)
+        if isinstance(write.entry, restore_record.Restored)
     ]
     assert [(path, tuple(entry.links())) for path, entry in restored] == [
         (raw, (("", raw_object),)),
