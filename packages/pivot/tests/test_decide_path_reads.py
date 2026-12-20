@@ -1168,7 +1168,7 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
     "fingerprint.py": {
         "<module>": {"pathlib.Path(__file__).resolve()": LIBRARY_CODE},
         "SourceEvidence.reusable": {"self.holds_through(None)": DISK_FINGERPRINT},
-        "_answer": {"view_finder.overlay(foresee).read_bytes(argument)": OVERLAY},
+        "_ask": {"view_finder.overlay(foresee).read_bytes(argument)": OVERLAY},
         "_cached_stage_manifest": {"workspace.DISK": DISK_IDENTITY},
         "_get_func_source_info": {"inspect.getsourcefile(func)": CODE_FILE_NAME},
         "_held_module": {"import_origin.of_module(module)": LIBRARY_CODE},
@@ -1176,7 +1176,6 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         "_is_library_spec": {"pathlib.Path(location).resolve()": LIBRARY_CODE},
         "_is_user_code_impl": {"pathlib.Path(entry).resolve()": LIBRARY_CODE},
         "_is_user_module_name": {"foresee=None": DISK_DEFAULT},
-        "is_user_code": {"workspace.DISK": DISK_IDENTITY},
         "_module_spec_without_import": {"foresee=None": DISK_DEFAULT},
         "_normalize_changed_paths": {"candidate.resolve()": NOT_PREDICTED},
         "_pivot_tui_dirs": {
@@ -1186,7 +1185,6 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
         },
         "_project_module_files": {"pathlib.Path(file).resolve()": MANIFEST_ROW},
         "_view_digest": {"open(file, 'rb')": PAST_VIEW},
-        "hash_function_ast": {"workspace.DISK": DISK_IDENTITY},
         "is_library_file": {"pathlib.Path(filename).resolve()": LIBRARY_CODE},
         "scope_foresee": {"return None if scope is None else scope['foresee']": FINGERPRINT_SCOPE},
         "stage_fingerprint_scope": {"foresee=None": DISK_DEFAULT},
