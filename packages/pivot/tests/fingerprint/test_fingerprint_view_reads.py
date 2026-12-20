@@ -799,6 +799,77 @@ def test_a_zip_archive_a_restore_leaves_is_read_from_its_object_through_the_view
 
 
 @pytest.mark.parametrize(
+    ("on_disk", "through_view"),
+    [
+        pytest.param("zip", True, id="ZK1-zip-restored-as-directory"),
+        pytest.param("directory", True, id="ZK2-directory-restored-as-zip"),
+        pytest.param("zip", False, id="ZK0-zip-on-the-disk"),
+    ],
+)
+def test_a_search_path_entry_a_restore_turns_into_the_other_kind_is_read_as_that_kind(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, on_disk: str, through_view: bool
+) -> None:
+    """A search path entry that is a zip archive on the disk, which the run's start replaces with a
+    restored directory, is searched as that directory through the view, and one that is a
+    directory replaced with a restored zip archive is read as that archive, as a new worker's
+    path hooks take the entry once the restore ran. On the disk the zip archive is read."""
+    entry = tmp_path.resolve() / "search" / "lib"
+    entry.parent.mkdir()
+    cache_root = tmp_path.resolve() / "cache"
+    zip_hash, module_hash = "abcdef0123456789", "1111222233334444"
+    archive = cache.get_cache_path(cache_root, zip_hash)
+    size = len(_helper_archive(archive))
+    module = cache.get_cache_path(cache_root, module_hash)
+    module.parent.mkdir(parents=True, exist_ok=True)
+    module.write_text("VALUE = 3\n")
+    view = workspace.Foreseen.empty()
+    if on_disk == "zip":
+        shutil.copyfile(archive, entry)
+        view.restore(
+            entry,
+            restore_record.Restored(
+                types.DirHash(hash="fedcba9876543210", size=10, nfiles=1),
+                listing.DirListing(
+                    files=[
+                        types.DirManifestEntry(
+                            relpath="vr_dmod.py", hash=module_hash, size=10, isexec=False
+                        )
+                    ],
+                    empty_dirs=[],
+                ),
+            ),
+        )
+        found, absent = "vr_dmod", "vr_zmod"
+    else:
+        entry.mkdir()
+        (entry / "vr_dmod.py").write_text("VALUE = 3\n")
+        view.restore(
+            entry,
+            restore_record.Restored(
+                types.FileHash(hash=zip_hash, isexec=False),
+                None,
+                size=size,
+                checkouts={"": restore_record.Checkout(config.CheckoutMode.COPY, archive)},
+            ),
+        )
+        found, absent = "vr_zmod", "vr_dmod"
+    if not through_view:
+        found, absent = "vr_zmod", "vr_dmod"
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    held = dict(vars(zipimport)["_zip_directory_cache"])
+    lookup = functools.partial(
+        view_finder.path_spec,
+        foresee=lock.ForeseenStores.apart(cache_root, view=view) if through_view else None,
+    )
+
+    spec = import_origin.find_spec(found, [str(entry)], path_finder=lookup)
+
+    assert spec is not None and spec.origin == str(entry / f"{found}.py")
+    assert import_origin.find_spec(absent, [str(entry)], path_finder=lookup) is None
+    assert dict(vars(zipimport)["_zip_directory_cache"]) == held
+
+
+@pytest.mark.parametrize(
     "removed", [pytest.param(True, id="ZM1-removed"), pytest.param(False, id="ZM0-kept")]
 )
 def test_a_zip_archive_a_removal_deletes_has_no_finder_through_the_view(

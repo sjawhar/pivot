@@ -671,7 +671,7 @@ class Overlay:
                             raise
                         self._archive_directory(finder, files)
                     return finder.find_spec(name, target)
-                return self._archive(entry, name)
+                return self._changed_entry(entry, name)
             return finder.find_spec(name, target)
         directory = (
             (entry if entry.startswith("/") else _join(_external._os.getcwd(), entry))
@@ -679,7 +679,20 @@ class Overlay:
             else finder.path
         )
         if not self.is_dir(directory):
-            return self._archive(entry, name) if finder is None else None
+            return self._archive(entry, name)
+        return self._directory_spec(directory, name, loaders)
+
+    def _changed_entry(self, entry: str, name: str) -> "importlib.machinery.ModuleSpec | None":
+        # A new worker's path hooks take the entry as the writes leave it: a directory they leave
+        # in place of an archive is searched by the default filesystem finder.
+        directory = entry if entry.startswith("/") else _join(_external._os.getcwd(), entry)
+        if self.is_dir(directory):
+            return self._directory_spec(directory, name, default_loaders())
+        return self._archive(entry, name)
+
+    def _directory_spec(
+        self, directory: str, name: str, loaders: "Any"
+    ) -> "importlib.machinery.ModuleSpec | None":
         try:
             names = set(self.listdir(directory))
         except (FileNotFoundError, PermissionError, NotADirectoryError):
