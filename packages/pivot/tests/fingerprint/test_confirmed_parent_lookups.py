@@ -19,20 +19,41 @@ reached through a search path entry spelled with a `.` component (``CPD``, ``CPD
 
 A kept confirmation is reused only while the zip archive reads its child made through
 zipimport's own loader, the archive's table and the member bytes read through a recorded table
-entry, replay to the same answers."""
+entry, replay to the same answers.
 
+The confirming child takes the path hook a worker's startup installs: a stage is allowed where
+that hook's `.custom`-only finder finds the held module (``CPH1``) and refused with the default
+finder (``CPH0``). A restored extension module and a restored source file (``FX1``, ``FX0``)
+each take one confirming interpreter: its reads and the parent's give one answer."""
+
+import contextlib
 import importlib
+import importlib.machinery
+import importlib.util
+import io
 import os
 import pathlib
+import pkgutil
 import subprocess
 import sys
 import zipfile
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
 import xxhash
 
-from pivot import exceptions, fingerprint, loaded_source, restored_load, types
+from pivot import (
+    exceptions,
+    fingerprint,
+    import_origin,
+    loaded_source,
+    path_walk,
+    restored_archive,
+    restored_load,
+    restored_records,
+    types,
+    view_finder,
+)
 from pivot.storage import cache, listing, lock, restore_record, run_writes, workspace
 
 if TYPE_CHECKING:
@@ -380,34 +401,14 @@ def test_a_confirmed_imports_actual_reads_invalidate_fingerprint_reuse(
     assert (before, evidence.reusable()) == (write == "untouched", write == "untouched")
 
 
-@pytest.mark.parametrize("finder", ["custom-suffix", "other-finder", "default"])
-def test_a_confirming_child_uses_the_path_hook_installed_at_its_startup(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, finder: str
-) -> None:
-    """Only the child installs the hook. Its custom finder ignores a restored `.py` initializer;
-    the default finder runs it and follows its path to the other child module."""
-    root = tmp_path.resolve()
-    entry = root / "a"
-    package = entry / "cps"
-    _layout(
-        root,
-        {
-            "a/cps/__init__.custom": _PLAIN,
-            "a/cps/child.custom": _PLAIN,
-            "b/cps/child.py": _PLAIN,
-        },
-    )
-    startup = root / "startup"
-    startup.mkdir()
-    (startup / "sitecustomize.py").write_text(
-        f"""\
+_STARTUP_HOOK = """\
 import importlib.machinery
 import importlib.util
 import sys
 
-entry = {str(entry)!r}
-package = {str(package)!r}
-kind = {finder!r}
+entry = {entry!r}
+package = {package!r}
+kind = {kind!r}
 
 class Finder:
     def find_spec(self, fullname, target=None):
@@ -435,18 +436,58 @@ if kind != "default":
     sys.path_importer_cache.pop(entry, None)
     sys.path_importer_cache.pop(package, None)
 """
+
+
+def _helper_startup_hook(
+    monkeypatch: pytest.MonkeyPatch, root: pathlib.Path, finder: str
+) -> pathlib.Path:
+    """`a/cps` with plain `__init__.custom` and `child.custom` under ``root``, and `b/cps/child.py`;
+    a `sitecustomize` every interpreter this test starts runs, which, but for the ``default``
+    `finder`, puts first in `sys.path_hooks` a hook for ``a`` and ``a/cps`` making Python's own
+    `FileFinder` loading only `.custom` files (``custom-suffix``) or a finder of its own
+    (``other-finder``); ``a`` first on this process's `sys.path`. The package directory."""
+    entry = root / "a"
+    package = entry / "cps"
+    _layout(
+        root,
+        {"a/cps/__init__.custom": _PLAIN, "a/cps/child.custom": _PLAIN, "b/cps/child.py": _PLAIN},
+    )
+    startup = root / "startup"
+    startup.mkdir()
+    (startup / "sitecustomize.py").write_text(
+        _STARTUP_HOOK.format(entry=str(entry), package=str(package), kind=finder)
     )
     monkeypatch.setenv(
         "PYTHONPATH", os.pathsep.join(filter(None, (str(startup), os.environ.get("PYTHONPATH"))))
     )
     monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
     monkeypatch.setattr(sys, "path", [str(entry), *sys.path])
+    return package
+
+
+def _helper_init(root: pathlib.Path) -> str:
+    """An `__init__` that sets its package's path to `b/cps` under ``root``."""
+    return f"__path__ = [{str(root / 'b' / 'cps')!r}]\n"
+
+
+@pytest.mark.parametrize("finder", ["custom-suffix", "other-finder", "default"])
+def test_a_confirming_child_uses_the_path_hook_installed_at_its_startup(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, finder: str
+) -> None:
+    """Only the child installs the hook. Its custom finder ignores a restored `.py` initializer;
+    the default finder runs it and follows its path to the other child module."""
+    root = tmp_path.resolve()
+    package = _helper_startup_hook(monkeypatch, root, finder)
     monkeypatch.setattr(loaded_source, "_confirmed", type(loaded_source._confirmed)())
-    init = f"__path__ = [{str(root / 'b' / 'cps')!r}]\n".encode()
+    init = _helper_init(root).encode()
 
     reported, failure = loaded_source._confirm(
         ["cps.child", "cps.missing"],
-        {str(package / "__init__.py"): restored_load.payload(init)},
+        {
+            str(package / "__init__.py"): restored_records.record(
+                0o100444, restored_records.bytes_payload(xxhash.xxh64(init).hexdigest(), init)
+            )
+        },
         (),
     )
 
@@ -456,6 +497,43 @@ if kind != "default":
         "cps.child": (("file", str(child)), False),
         "cps.missing": (None, False),
     }
+
+
+@pytest.mark.parametrize(
+    ("finder", "refused"),
+    [
+        pytest.param("custom-suffix", False, id="CPH1-custom-suffix-finder-at-startup"),
+        pytest.param("default", True, id="CPH0-default-finder"),
+    ],
+)
+def test_a_stage_is_refused_as_the_path_hook_installed_at_a_workers_startup_finds_its_module(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, finder: str, refused: bool
+) -> None:
+    """The program holds `cps.child` from `a/cps/child.custom`; `a/cps/child.py` stands beside
+    it, so the prediction in this process, which has no startup hook, places a worker's module
+    elsewhere and confirms it. The run restores `a/cps/__init__.py`, setting the package's path
+    to `b/cps`. A worker whose startup hook makes a `.custom`-only finder for `a` never runs that
+    file and imports the held module: the stage is allowed. With the default finder the worker
+    runs it and imports `b/cps/child.py`: the stage is refused."""
+    root = tmp_path.resolve()
+    package = _helper_startup_hook(monkeypatch, root, finder)
+    (package / "child.py").write_text(_PLAIN)
+    held = importlib.util.spec_from_file_location(
+        "cps.child",
+        package / "child.custom",
+        loader=importlib.machinery.SourceFileLoader("cps.child", str(package / "child.custom")),
+    )
+    assert held is not None and held.loader is not None
+    module = importlib.util.module_from_spec(held)
+    held.loader.exec_module(module)
+    monkeypatch.setitem(sys.modules, "cps.child", module)
+    monkeypatch.setattr(loaded_source, "_held", {"cps.child": module})
+    monkeypatch.setattr(loaded_source, "_confirmed", type(loaded_source._confirmed)())
+    monkeypatch.setattr(loaded_source, "_confirmed_held", type(loaded_source._confirmed_held)())
+    writes = _Writes(root)
+    writes.file("a/cps/__init__.py", _helper_init(root))
+
+    assert _refused("cps.child", writes.foresee()) is refused
 
 
 def _helper_zip(archive: pathlib.Path, members: dict[str, str]) -> None:
@@ -516,3 +594,68 @@ def test_a_kept_confirmation_replays_the_native_archive_reads_its_child_made(
     assert failure is None
     assert again == first
     assert started.call_count == (1 if change is None else 2)
+
+
+def _helper_report_here(args: list[str], **_options: object) -> subprocess.CompletedProcess[bytes]:
+    """`subprocess.run` of the confirming interpreter, made in this process: the reporter it
+    runs (`import_origin.report_worker_origins`), given its stdin and report descriptor."""
+    stdin = cast("bytes", _options["input"])
+    held_path, held_stdin = list(sys.path), sys.stdin
+    sys.stdin = io.TextIOWrapper(io.BytesIO(stdin))
+    try:
+        import_origin.report_worker_origins(
+            os.dup(int(args[4])), restored_load, restored_records, path_walk, restored_archive
+        )
+    finally:
+        sys.path = held_path
+        sys.stdin = held_stdin
+    return subprocess.CompletedProcess(args, 0, b"", b"")
+
+
+def _helper_confirm_fastmod() -> (
+    "tuple[dict[str, tuple[import_origin.Origin | None, bool]], str | None]"
+):
+    """A worker's place of `vr_fastmod`, predicted where the stage reads the workspace, then
+    confirmed by an interpreter given the records of that view."""
+    with contextlib.ExitStack() as scratch:
+        records = view_finder.overlay_records(fingerprint.scope_foresee(), scratch)
+        loaded_source.worker_origin("vr_fastmod")
+        return loaded_source._confirm(["vr_fastmod"], records.records, records.fds)
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        pytest.param(importlib.machinery.EXTENSION_SUFFIXES[0], id="FX1-restored-extension"),
+        pytest.param(".py", id="FX0-restored-source"),
+    ],
+)
+def test_a_restored_module_file_takes_one_confirming_interpreter(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture", suffix: str
+) -> None:
+    """A restore leaves `vr_fastmod` as an extension module, or as a source file, which a
+    worker would import and the confirming interpreter locates. The parent's lookup through the
+    view and the interpreter's read one answer for its bytes, its object's digest, so the
+    fingerprint is computed once and one interpreter confirms it."""
+    root = tmp_path.resolve()
+    project = root / "proj"
+    project.mkdir()
+    writes = _Writes(root)
+    writes.file(f"proj/vr_fastmod{suffix}", "\x7fELF not a real extension, never loaded\n")
+    monkeypatch.setattr(sys, "path", [str(project), *sys.path])
+    monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
+    monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+    path_finder = importlib.machinery.PathFinder
+    monkeypatch.setattr(
+        path_finder, "_path_importer_cache", vars(path_finder)["_path_importer_cache"]
+    )
+    monkeypatch.setattr(pkgutil, "extend_path", pkgutil.extend_path)
+    monkeypatch.setattr(loaded_source, "_confirmed", type(loaded_source._confirmed)())
+    started = mocker.patch.object(subprocess, "run", autospec=True, side_effect=_helper_report_here)
+
+    with fingerprint.stage_fingerprint_scope("p/s", writes.foresee()):
+        (reported, failure), _evidence = fingerprint.until_current(_helper_confirm_fastmod)
+
+    assert failure is None
+    assert reported == {"vr_fastmod": (("file", str(project / f"vr_fastmod{suffix}")), False)}
+    assert started.call_count == 1

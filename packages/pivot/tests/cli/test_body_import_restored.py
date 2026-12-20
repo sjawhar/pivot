@@ -2494,38 +2494,67 @@ _REMOTE_ZIP_ROWS = [
 ]
 
 
+class _RemoteZip(NamedTuple):
+    """A bucket holding the run-cache row of p/gen that clone A of the remote-zip project ran
+    and pushed, and clone B, in which no command ran."""
+
+    remote: helpers.Remote
+    b: pathlib.Path
+
+
+@pytest.fixture(scope="module")
+def remote_zip(
+    tmp_path_factory: pytest.TempPathFactory, moto_services: dict[str, str]
+) -> _RemoteZip:
+    """`_RemoteZip`, made once for the module: no case writes to the bucket, whose rows a run
+    only reads, nor to clone B, which a case copies for each run it predicts."""
+    remote = helpers.s3_bucket(moto_services["s3"]).remote
+    made = shared._clones(
+        tmp_path_factory.mktemp("remote-zip"),
+        remote,
+        _REMOTE_ZIP_CODE,
+        {"data/raw/seed.txt": "VALUE = 1\n"},
+    )
+    env_a: dict[str, str | None] = {**remote.env, "PYTHONPATH": str(made.a / _REMOTE_ZIP)}
+    helpers.ok(helpers.run_pivot(made.a, made.home, "repro", "p/gen", extra_env=env_a))
+    helpers.ok(helpers.run_pivot(made.a, made.home, "push", "--remote-run-cache", extra_env=env_a))
+    agreement._configure(made.b, {"remote.run_cache": True})
+    return _RemoteZip(remote, made.b)
+
+
 @pytest.mark.parametrize("remote_only", _REMOTE_ZIP_ROWS)
 def test_a_module_in_a_zip_a_remote_row_restores_is_found_in_the_downloaded_bytes(
-    tmp_path: pathlib.Path, request: pytest.FixtureRequest, remote_only: bool
+    tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
+    remote_zip: _RemoteZip,
+    remote_only: bool,
 ) -> None:
     """p/gen writes ``lib.zip``, holding module ``zrmod``, into its directory output; p/use
     imports ``zrmod`` in its body with that archive on ``PYTHONPATH``. Clone A ran p/gen and
-    pushed its run-cache row; in clone B, with the remote run cache on, the run restores p/gen's
-    output from that row before p/use, downloading the archive's object, finds ``zrmod`` in the
-    restored archive and refuses the body import. Each prediction reads that object, which the
-    cache lacks, from the remote and answers the lookup from its bytes in memory, so it refuses
-    as the run does. The control's clone B restored p/gen's output before the predictions."""
-    remote = shared._remote_for(request, "s3")
+    pushed its run-cache row (``remote_zip``); in a copy of clone B, with the remote run cache
+    on, the run restores p/gen's output from that row before p/use, downloading the archive's
+    object, finds ``zrmod`` in the restored archive and refuses the body import. Each prediction
+    reads that object, which the cache lacks, from the remote and answers the lookup from its
+    bytes in memory, so it refuses as the run does. The control's copy restored p/gen's output
+    before the predictions."""
     for chosen in _helper_chosen(request, tmp_path, _HELD_EVERY):
-        made = shared._clones(
-            chosen.directory, remote, _REMOTE_ZIP_CODE, {"data/raw/seed.txt": "VALUE = 1\n"}
-        )
-        env_a: dict[str, str | None] = {**remote.env, "PYTHONPATH": str(made.a / _REMOTE_ZIP)}
-        helpers.ok(helpers.run_pivot(made.a, made.home, "repro", "p/gen", extra_env=env_a))
-        helpers.ok(
-            helpers.run_pivot(made.a, made.home, "push", "--remote-run-cache", extra_env=env_a)
-        )
-        agreement._configure(made.b, {"remote.run_cache": True})
-        env: dict[str, str | None] = {**remote.env, "PYTHONPATH": str(made.b / _REMOTE_ZIP)}
+        root = chosen.directory / "project"
+        helpers.copy_tree(remote_zip.b, root)
+        env: dict[str, str | None] = {
+            **remote_zip.remote.env,
+            "PYTHONPATH": str(root / _REMOTE_ZIP),
+        }
         if not remote_only:
-            helpers.ok(helpers.run_pivot(made.b, made.home, "repro", "p/gen", extra_env=env))
-        assert (made.b / _REMOTE_ZIP).exists() != remote_only
-        predictions = _helper_predictions(made.b, chosen, env)
-        assert (made.b / _REMOTE_ZIP).exists() != remote_only, "a prediction wrote"
+            helpers.ok(
+                helpers.run_pivot(root, agreement._home(root), "repro", "p/gen", extra_env=env)
+            )
+        assert (root / _REMOTE_ZIP).exists() != remote_only
+        predictions = _helper_predictions(root, chosen, env)
+        assert (root / _REMOTE_ZIP).exists() != remote_only, "a prediction wrote"
 
-        ran = _helper_run(made.b, chosen.command, env)
+        ran = _helper_run(root, chosen.command, env)
 
-        assert (made.b / _REMOTE_ZIP).is_file()
+        assert (root / _REMOTE_ZIP).is_file()
         assert ran[_USE].outcome == "cannot_run", ran.events
         refusal = f"imports user module '{_REMOTE_ZIP_MODULE}' in its body"
         assert refusal in _helper_reason(ran, _USE), ran.events

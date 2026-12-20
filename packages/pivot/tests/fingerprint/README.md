@@ -112,22 +112,30 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   portions the run computes after its write, and a held one is compared by them in the
   worker-import check where a removal touches a portion, with a control where none does; a
   dotted name under namespace packages this process never imported is found in its portions,
-  and one inside a zip archive by zipimport's portion, on the disk and through a view.
-  setuptools' editable finder is read from its table through the view (a restored module or
-  package, a removed module), one whose table is not recognised is asked as it is, and its
-  namespace finder's relative placeholder entry is kept as `sys.path` holds it, so the worker
-  lookup finds a module under a nested namespace. A manifest-cache row whose recorded
-  user-module lookup answers otherwise when reused misses. Only Python's filesystem finder reads
-  a directory through a view, with its own suffixes (a `.nbpy` hook; a suffix added after
-  import), while a third-party hook's finder and a subclass with its own `find_spec` are asked
-  as they are; a zip archive a restore leaves is read from its cache object, one a removal
-  deletes has no finder, each with a control. Code-file reads used by function classification,
+  and one inside a zip archive by zipimport's portion, on the disk and through a view; a held
+  namespace package whose portions the writes all remove keeps those it holds, as the run's
+  `_NamespacePath` keeps them, with no read of the disk. setuptools' editable finder is read from
+  its table through the view (a restored module or package, a removed module), one whose table
+  is not recognised is asked as it is, two recognised ones are asked in `sys.meta_path` order by
+  the parent's lookup, the first one's None falling through to the second, and its namespace
+  finder's relative placeholder entry is kept as `sys.path` holds it, so the worker lookup finds
+  a module under a nested namespace. A manifest-cache row whose recorded user-module lookup
+  answers otherwise when reused misses. Only Python's filesystem finder reads a directory
+  through a view, with its own suffixes (a `.nbpy` hook; a suffix added after import), while a
+  third-party hook's finder and a subclass with its own `find_spec` are asked as they are; a zip
+  archive a restore leaves is read from its cache object, one a removal deletes has no finder,
+  and a search path entry a restore turns into the other kind (zip archive and directory) is read
+  as that kind by the parent (`ZK1`, `ZK2`, control `ZK0`) and by a child's installed overlay
+  (`ZK1C`, `ZK2C`), each with a control. Code-file reads used by function classification,
   sourceless-function hashing and fingerprint reuse stay inside their view: a view computation
   and a disk computation give their own hash and user-code verdict in either order, and the
   registry recomputes after the run restores the file. A user-module lookup is memoized once per
   fingerprint pass and asked again after a run write; evidence reused inside that pass takes the
   pass's answer until then. A path-entry spec without a loader follows Python's rule: no search
-  locations raises `ImportError`, while an empty location list lets the search continue.
+  locations raises `ImportError`, while an empty location list lets the search continue. A
+  relative search path entry is looked up through a view by a finder made in the current working
+  directory, as a new worker makes it, not by the one `sys.path_importer_cache` holds from
+  another directory.
   Nested held namespace packages recompute their portions over the parent's path (`VN2`); a
   regular parent that extends its `__path__` uses that path rather than its spec's directories
   (`VN3`). Restored or removed parent initializers, and directories `pkgutil.extend_path` scans,
@@ -147,9 +155,12 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   or absolute search entries containing `.` components. Plain-initializer and ordinary-path
   controls keep each refusal tied to the parent's import result. A confirming child whose
   sitecustomize installs a `.custom`-only `FileFinder` or a non-`FileFinder` hook keeps that
-  finder's answer (default-finder control). A kept confirmation whose child imported from an
-  untouched zip archive is reused only while the archive's table and the member bytes read
-  through the recorded table entry replay the same; an added member changes the table alone.
+  finder's answer (default-finder control), and the stage is allowed where that finder finds the
+  held module and refused with the default finder (`CPH1`, `CPH0`). A kept confirmation whose
+  child imported from an untouched zip archive is reused only while the archive's table and the
+  member bytes read through the recorded table entry replay the same; an added member changes
+  the table alone. A restored extension module and a restored source file (`FX1`, `FX0`) each
+  take one confirming interpreter, its reads and the parent's giving one answer.
 - **`test_memory_zip_lookup.py`** - A zip archive only a download of the run publishes is looked
   up in memory and answers as CPython's `zipimport` answers for the same bytes in a file: stored,
   deflated and bytecode controls; a member whose CRC is wrong (found); a bzip2 or lzma member,
@@ -163,8 +174,37 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   lzma, invalid source, short bytecode and bad-magic failures. Source inspection reads
   zipimport's sibling source when bytecode runs, while `get_code` and execution keep the selected
   bytecode. Loading the child helper imports only `sys`.
+- **`../test_restored_load.py`** - The shared import lookup of predictions
+  (`restored_load.Overlay`) over a child's records (`restored_records`) and the parent's view
+  (`view_finder`): restored source runs and inspects itself as the same file's import does, an
+  invalid one fails alike; a package link, a changed directory and a removal through the
+  records; a restored file's record carries its bytes only where an import reads them (a module,
+  a `.pkg` file or an archive at or above a search path entry that only a download publishes),
+  else its cache file or its digest alone; a restored module file, an extension included, is
+  recorded alike by the parent and the child; a directory the writes make is searched with the
+  loader table of the first path hook a new worker asks (a `.custom`-only hook, default-hooks
+  control); each fact a lookup records, through the view or a child's records, is asked again
+  with the answer it recorded (`Overlay.fact`); a path on a restore's way past an unsearchable
+  directory reads alike in the child and the parent; a package's own resource read is no import
+  fact; a program's own `pkgutil`, with or without `extend_path`, is imported as the run imports
+  it; the expected answer of each checkout mode (copy, hard link, symlink, a whole-tree link),
+  child and parent alike; records `record` did not write are refused; a platform limit is named
+  once on stderr, reported each time, carried in the confirming interpreter's report and parsed
+  by one parser (`restored_load.named_limit`), a broken extension being no limit; native
+  zipimport's tables and members observed and asked again; and the observers' monitoring tool.
+- **`../test_editable_probe_order.py`** - The children's overlay asks setuptools' editable
+  finders in `sys.meta_path` order, each keeping its own answer: an unrecognised finder first, a
+  first one's removed file falling through to the second, a second one's restored file.
+- **`../cli/test_confirmed_origin_after_restore.py`** - The run keeps no worker-origin
+  confirmation past a run write that changes a file its confirming interpreter read at import:
+  a restore and a publication that change the file a held package's `__init__` reads (`CFR1`,
+  `CFR1S`, `CFR1N`, `CFR1P`; controls that leave its bytes, `CFR0*`), and a removal of an
+  orphaned instance's file (`CFRR1`; control `CFRR0`).
 - **`../storage/test_run_writes.py`** - Notes of the run's writes from many threads at once each
-  start a generation and never drop the import caches at the same time.
+  start a generation and never drop the import caches at the same time; a note whose cache drop
+  raises still starts a generation; a block noted with `run_writes.noting()` is noted once
+  whatever it raises, keeping its own error, and the note's failure is raised only after a
+  block that completed.
 - **`../cli/test_body_import_restored.py`** - Every prediction of `pivot repro --checkout-missing`
   refuses a stage whose body imports a tracked module the start restores (a file, a package, a
   file under a lock whose manifest-cache row named it by name, whose re-check through the view

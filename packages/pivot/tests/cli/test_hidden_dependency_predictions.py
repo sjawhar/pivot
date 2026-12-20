@@ -26,6 +26,16 @@ wins that import as the run restores or keeps it, a restored package's submodule
 file whose bytes a restore changes at the same path
 (``test_each_prediction_probes_what_its_run_probes_beside_a_mapped_module``).
 
+Where a worker's library imports a module reached through a link to a generated file a cached
+stage restores, each prediction's probe runs the restored bytes, as the run's probe does
+(``test_each_prediction_probes_generated_modules_on_the_workers_search_path``): the link in a
+regular package at the root, in a package setuptools' finder maps, in a namespace package at the
+root or in the working directory, or in a search path entry that ``PYTHONPATH`` or a static
+``.pth`` file adds; each restored, beside a control that keeps it. A failure to prepare the
+private copy of a restored extension module, a copy the run never makes, is raised from the
+prediction's check rather than passing it
+(``test_an_extension_preparation_error_is_not_a_successful_prediction``).
+
 The normal test job runs each case on a part of the predictions (``_PARTS``): between them the
 parts hold each prediction that makes the check. The c-tests rows (``_C_TEST_ROWS``) read each
 listed prediction instead. ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs cases 0 to N-1 of the full grid
@@ -918,40 +928,69 @@ def test_each_prediction_probes_what_its_run_probes_beside_a_mapped_module(
     _agreed(_copies(projects, case, tmp_path, surfaces), case, surfaces)
 
 
+class _RemoteMapped(NamedTuple):
+    """A bucket holding the run-cache row of p/gen that clone A of the generated-module project
+    ran and pushed with setuptools' editable finder of ``finder`` installed in each interpreter;
+    and clone B, holding a root random.py, in which no command ran."""
+
+    remote: helpers.Remote
+    finder: pathlib.Path
+    b: pathlib.Path
+
+
+@pytest.fixture(scope="module")
+def remote_mapped(
+    tmp_path_factory: pytest.TempPathFactory, moto_services: dict[str, str]
+) -> _RemoteMapped:
+    """`_RemoteMapped`, made once for the module: no case writes to the bucket, whose rows a run
+    only reads, nor to clone B, which a case copies; each case's commands run with the same
+    finder, so p/gen's run key there is the one clone A pushed."""
+    remote = helpers.s3_bucket(moto_services["s3"]).remote
+    base = tmp_path_factory.mktemp("remote-mapped")
+    with pytest.MonkeyPatch.context() as patch:
+        for variable, value in remote.env.items():
+            patch.setenv(variable, value)
+        _install_mapped_finder(patch, base, _GENERATED_MODULE)
+        clones = base / "clones"
+        clones.mkdir()
+        made = shared._clones(clones, remote, _GENERATED, {"data/raw/seed.txt": "seed\n"})
+        helpers.ok(helpers.run_pivot(made.a, made.home, "repro", "p/gen", "--jsonl"))
+        helpers.ok(helpers.run_pivot(made.a, made.home, "push", "--remote-run-cache"))
+    agreement._configure(made.b, {"remote.run_cache": True})
+    (made.b / "random.py").write_text("")
+    return _RemoteMapped(remote, base, made.b)
+
+
 @pytest.mark.parametrize("name", list(_REMOTE_FORMS))
 def test_each_prediction_reads_a_mapped_module_a_remote_row_restores(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     request: pytest.FixtureRequest,
+    remote_mapped: _RemoteMapped,
     name: str,
 ) -> None:
     """setuptools' editable finder maps ``gen_mod`` to data/p/gen/gen_mod.py, an output of p/gen,
-    which clone A ran and pushed with its run-cache row; p/use, which reads it, writes with a
-    writer whose first save imports gen_ext, which imports ``gen_mod``. In clone B, with the
-    remote run cache on, the run restores p/gen's output from the remote's row before p/use
-    goes to a worker, so the run's probe of a worker runs gen_mod.py, whose object only the
-    remote holds; each prediction's probe gets its bytes read from the remote. The root's
-    random.py is a suspect, so a probe runs, and each run refuses it. The control's clone B
-    restored p/gen's output before the predictions."""
-    remote = shared._remote_for(request, "s3")
-    for variable, value in remote.env.items():
+    which clone A ran and pushed with its run-cache row (``remote_mapped``); p/use, which reads
+    it, writes with a writer whose first save imports gen_ext, which imports ``gen_mod``. In a
+    copy of clone B, with the remote run cache on, the run restores p/gen's output from the
+    remote's row before p/use goes to a worker, so the run's probe of a worker runs gen_mod.py,
+    whose object only the remote holds; each prediction's probe gets its bytes read from the
+    remote. The root's random.py is a suspect, so a probe runs, and each run refuses it. The
+    control's copy restored p/gen's output before the predictions."""
+    for variable, value in remote_mapped.remote.env.items():
         monkeypatch.setenv(variable, value)
-    _install_mapped_finder(monkeypatch, tmp_path, _GENERATED_MODULE)
-    clones = tmp_path / "clones"
-    clones.mkdir()
-    made = shared._clones(clones, remote, _GENERATED, {"data/raw/seed.txt": "seed\n"})
-    helpers.ok(helpers.run_pivot(made.a, made.home, "repro", "p/gen", "--jsonl"))
-    helpers.ok(helpers.run_pivot(made.a, made.home, "push", "--remote-run-cache"))
-    agreement._configure(made.b, {"remote.run_cache": True})
-    (made.b / "random.py").write_text("")
+    _install_mapped_finder(monkeypatch, remote_mapped.finder, _GENERATED_MODULE)
+    project = tmp_path / "clone" / "project"
+    project.parent.mkdir()
+    helpers.copy_tree(remote_mapped.b, project)
     for args in _REMOTE_FORMS[name]:
-        helpers.ok(helpers.run_pivot(made.b, made.home, *args))
+        helpers.ok(helpers.run_pivot(project, agreement._home(project), *args))
     case = _Case("", _made_in_the_test, (), "p/use", refused=_AT_THE_ROOT)
     surfaces = _surfaces(request, _REMOTE_SURFACES)
     roots = dict[str, pathlib.Path]()
     for run in sorted({"repro", *(_PREDICTS[surface] for surface in surfaces)}):
         roots[run] = tmp_path / run / "project"
-        shutil.copytree(made.b, roots[run], symlinks=True)
+        shutil.copytree(project, roots[run], symlinks=True)
     assert os.path.lexists(roots["repro"] / _GENERATED_MODULE) == bool(_REMOTE_FORMS[name])
     _agreed(roots, case, surfaces)
 
@@ -1031,8 +1070,13 @@ def test_each_prediction_probes_generated_modules_on_the_workers_search_path(
     request: pytest.FixtureRequest,
     name: str,
 ) -> None:
-    """Only the generated module imports colorsys, so the refusal depends on the bytes the
-    cached stage restores, not on the probe's ordinary startup imports."""
+    """The generated module, which a cached stage restores, is reached through a link in one of
+    six search path entry kinds: a regular package at the root (``regular-link``), a package
+    setuptools' finder maps (``mapped-link``), a namespace package at the root
+    (``namespace-root``) or in the working directory (``namespace-cwd``), a ``PYTHONPATH`` entry
+    (``pythonpath``), and a directory a static ``.pth`` file adds (``static-pth``). Only the
+    generated module imports colorsys, so the refusal depends on the bytes the cached stage
+    restores, not on the probe's ordinary startup imports."""
     kind, edited = _SEARCH_CASES[name]
     _search_startup(monkeypatch, tmp_path, kind)
     case = _Case(

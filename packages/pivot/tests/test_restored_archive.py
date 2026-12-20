@@ -14,8 +14,9 @@ import zlib
 from typing import TYPE_CHECKING, cast
 
 import pytest
+import xxhash
 
-from pivot import restored_archive, restored_load
+from pivot import path_walk, restored_archive, restored_load, restored_records
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -70,11 +71,13 @@ def _helper_import(
     if form == "disk":
         archive.write_bytes(data)
     else:
+        payload = restored_records.bytes_payload(xxhash.xxh64(data).hexdigest(), data)
         overlay = restored_load.Overlay(
-            restored_load.RecordsBackend(
-                {str(archive): restored_load.record(0o100444, restored_load.payload(data))}
+            restored_records.RecordsBackend(
+                {str(archive): restored_records.record(0o100444, payload)}
             ),
-            archive_spec=restored_archive.spec,
+            path_walk.resolve_path,
+            restored_archive,
         )
     try:
         if overlay is not None:

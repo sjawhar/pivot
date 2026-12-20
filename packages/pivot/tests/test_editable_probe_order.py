@@ -8,7 +8,7 @@ from typing import cast
 
 import pytest
 
-from pivot import restored_load, types, view_finder
+from pivot import path_walk, restored_archive, restored_load, restored_records, types, view_finder
 from pivot.storage import cache, lock, restore_record, workspace
 from tests import editable_finders
 
@@ -65,7 +65,11 @@ def test_each_editable_finder_keeps_its_own_answer_in_meta_path_order(
         changes = view_finder.overlay_records(
             lock.ForeseenStores(cache.Published(files), view), scratch
         )
-        overlay = restored_load.Overlay(restored_load.RecordsBackend(changes.records))
+        overlay = restored_load.Overlay(
+            restored_records.RecordsBackend(changes.records),
+            path_walk.resolve_path,
+            restored_archive,
+        )
         try:
             overlay.install(path_finder)
             monkeypatch.setitem(sys.modules, "probe_order_mod", None)
