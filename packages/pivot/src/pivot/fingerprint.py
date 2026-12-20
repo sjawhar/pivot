@@ -1189,7 +1189,7 @@ def _memo_hit(
     if cached is None or (current is not None and not current(cached)):
         return None
     written = run_writes.disk_writes()
-    if cached.written != written:
+    if cached.reads and cached.written != written:
         if not located_hold(cached.reads, scope_foresee()):
             return None
         cached = memo[key] = cached._replace(written=written)
@@ -1641,7 +1641,9 @@ def _cached_reads_hold(capture: _Capture) -> bool:
     gives the cached value and the attempt's other reads one answer: a cache that answered from
     the generation alone would keep the old one beside a fresh read, and every retry of the
     attempt would see the change (`until_current`)."""
-    return all(located(read) == answer for read, answer in capture.reads.items())
+    return not capture.reads or all(
+        located(read) == answer for read, answer in capture.reads.items()
+    )
 
 
 def _get_func_source_info(
@@ -9438,7 +9440,7 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
             return _compute_function_hash(func)
         # Through a prediction's view a hash is computed and kept nowhere: neither cache below
         # may hold a value read through the view, which the run takes by function.
-        if scope_view() is not workspace.DISK:
+        if scope_foresee() is not None:
             return _compute_function_hash(func)
         try:
             if (
@@ -10310,7 +10312,7 @@ def is_user_code(obj: Any) -> bool:
             return not (_marks_made and fingerprinted_by_name(obj)) and _is_user_class(obj)
 
         # Through a prediction's view a verdict is made and kept nowhere (`_is_user_code_cache`).
-        if scope_view() is not workspace.DISK:
+        if scope_foresee() is not None:
             return _is_user_code_impl(obj)
 
         # Check cache (TypeError if obj not weakly referenceable)
