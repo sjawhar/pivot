@@ -971,8 +971,15 @@ three by-name modules per
 stage, `pivot status` took 3.0% longer (95% interval 2.5% to 3.6%) and an all-cached `pivot repro`
 1.7% longer than on main; on `fan-1000` (1,000 stages, each reading one library module, `zlib`),
 `pivot status` took 2.3% longer (95% interval 1.6% to 2.7%; 10 paired runs against main
-64c5db6c). An interpreter start costs about 80 ms, only when a held module is suspect: once per
-session in a prediction, and once per stage check that follows a write in a run.
+64c5db6c). An interpreter start, only when a held module is suspect, comes once per session in a
+prediction and once per stage check that follows a write in a run. In the worst case, 20 stages
+that each cover such a module and restore their output, a run started 9 to 18 interpreters
+instead of 2 and took 4.34 s instead of 2.50 s (median of nine runs in a gVisor Job); a program
+that holds no suspect module starts none. The count varies with the schedule: stages with no order
+between them settle on several threads at once, each checking its stage before it restores, so
+how many checks come after another stage's restore ended differs from run to run. A stage's
+settle starts only once the stages whose outputs it reads have settled, their restores ended, so
+a confirmation it reuses was started after those writes in every schedule.
 
 The manifest cache records where each of those modules resolved when the walk ran (`o`, the
 prediction above), and whether each name the walk looked for as a user module located one (`u`,
