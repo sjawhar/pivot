@@ -29,6 +29,7 @@ _BELOW = frozenset(
         "pivot.read_warnings",
         "pivot.registry",
         "pivot.remote.protocol",
+        "pivot.restored_load",
         "pivot.run_history",
         "pivot.state_dir",
         "pivot.types",
