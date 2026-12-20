@@ -55,6 +55,7 @@ _RERUN_MARK_REASONS = {
         "Current fingerprint uses modules whose source pivot cannot read",
     ),
 }
+_RERUN_MARK_PREFIXES = tuple(_RERUN_MARK_REASONS)
 
 # The reason a lock gives that records a single file with no executable bit, when nothing else
 # makes its stage changed (``records_no_executable_bits``)
@@ -598,10 +599,6 @@ def _waiting_recovery(
     return None
 
 
-def _is_rerun_mark(key: str) -> bool:
-    return key.startswith(tuple(_RERUN_MARK_REASONS))
-
-
 def unreadable_source_modules(manifest: Mapping[str, str]) -> set[str]:
     """Read every module in the native unreadable-source marks."""
     return _marked_modules(manifest, UNREADABLE_SOURCE_KEY_PREFIX)
@@ -644,7 +641,7 @@ def _mark_source(manifest: dict[str, str], prefix: str, modules: Iterable[str]) 
 def rerun_mark_reason(manifest: dict[str, str], *, current: bool = False) -> str | None:
     """The first trust-veto reason in `manifest`, worded for the current fingerprint when
     `current` is True and for a previous run's lock otherwise, or None."""
-    return _mark_reason(manifest, tuple(_RERUN_MARK_REASONS), current=current)
+    return _mark_reason(manifest, _RERUN_MARK_PREFIXES, current=current)
 
 
 def unseen_code_mark_reason(manifest: dict[str, str]) -> str | None:
@@ -667,7 +664,9 @@ def _mark_reason(
 
 def strip_rerun_marks(manifest: dict[str, str]) -> dict[str, str]:
     """`manifest` without its rerun marks: the static fingerprint a run-cache input hash uses."""
-    return {key: value for key, value in manifest.items() if not _is_rerun_mark(key)}
+    return {
+        key: value for key, value in manifest.items() if not key.startswith(_RERUN_MARK_PREFIXES)
+    }
 
 
 def carry_rerun_marks(previous: dict[str, str] | None, manifest: dict[str, str]) -> dict[str, str]:
@@ -677,7 +676,9 @@ def carry_rerun_marks(previous: dict[str, str] | None, manifest: dict[str, str])
     """
     if previous is None:
         return manifest
-    markers = {key: value for key, value in previous.items() if _is_rerun_mark(key)}
+    markers = {
+        key: value for key, value in previous.items() if key.startswith(_RERUN_MARK_PREFIXES)
+    }
     if not markers:
         return manifest
     if strip_rerun_marks(previous) != strip_rerun_marks(manifest):

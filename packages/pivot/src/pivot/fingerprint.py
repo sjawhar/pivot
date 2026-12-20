@@ -256,9 +256,6 @@ _is_user_code_cache: "weakref.WeakKeyDictionary[object, tuple[bool, _Capture]]" 
     weakref.WeakKeyDictionary()
 )
 
-# suppress keeps no per-entry state, so sharing one instance is reentrant.
-_SUPPRESS_TYPE_ERROR = contextlib.suppress(TypeError)
-
 # Cache for get_type_hints results. Called ~10x per stage during fingerprinting.
 _get_type_hints_cache: weakref.WeakKeyDictionary[Callable[..., Any], dict[str, Any]] = (
     weakref.WeakKeyDictionary()
@@ -541,8 +538,12 @@ _failed_located: contextvars.ContextVar[dict[_Read, object] | None] = contextvar
 _pinned_reads: contextvars.ContextVar[Mapping[_Read, object] | None] = contextvars.ContextVar(
     "fingerprint_pinned_reads", default=None
 )
-# The workspace reads each memo entry being computed (`_capturing`) makes, innermost last, so an
-# attempt that later takes the entry records them as its own (`_record_read_answer`).
+# The workspace reads each memo entry being computed makes, innermost last, so an attempt that
+# later takes the entry records them as its own (`_record_read_answers`). A computation whose
+# value is kept with its reads adds a dict of its own for its duration, once it has read the
+# generation of the run's writes (`_Capture`). It sets and resets this variable itself: every
+# workspace read of a stage takes that path, where a context manager's own calls would cost more
+# than the record.
 _located_captures: contextvars.ContextVar[tuple[dict[_Read, object], ...]] = contextvars.ContextVar(
     "fingerprint_located_captures", default=()
 )
@@ -598,45 +599,40 @@ def _record_file(evidence: SourceEvidence, path: str, digest: str | None) -> Non
         evidence.invalid = True
 
 
-def _record_located(evidence: SourceEvidence, read: _Read, answer: object) -> None:
-    if read not in evidence.located:
-        evidence.located[read] = answer
-    elif evidence.located[read] != answer:
-        evidence.invalid = True
-        evidence.changed.add(read)
+def _record_located(evidence: SourceEvidence, reads: Mapping[_Read, object]) -> None:
+    """Add each workspace read of `reads`, with its answer, to the attempt `evidence`
+    (`SourceEvidence.located`); a read it holds with another answer invalidates the attempt."""
+    located = evidence.located
+    for read, answer in reads.items():
+        if read not in located:
+            located[read] = answer
+        elif located[read] != answer:
+            evidence.invalid = True
+            evidence.changed.add(read)
 
 
-def _record_read_answer(read: _Read, answer: object) -> None:
-    """Record the workspace read `read` and its answer in the active attempt, with where the
+def _record_read_answers(reads: Mapping[_Read, object]) -> None:
+    """Record each workspace read of `reads` and its answer in the active attempt, with where the
     attempt reads the workspace (`SourceEvidence.read_through`), and in each memo entry being
     computed (`_located_captures`)."""
-    if (evidence := _active_evidence.get()) is not None:
+    if reads and (evidence := _active_evidence.get()) is not None:
         if not evidence.located:
             evidence.read_through = scope_foresee()
-        _record_located(evidence, read, answer)
+        _record_located(evidence, reads)
     for captured in _located_captures.get():
-        captured.setdefault(read, answer)
+        for read, answer in reads.items():
+            captured.setdefault(read, answer)
 
 
 class _Capture(typing.NamedTuple):
-    """The workspace reads made inside `_capturing`, with their answers, and the generation of
-    the run's writes (`run_writes.disk_writes`) read before any of them: the generation a memo
-    entry of what was computed there is made at. Read after, it could stamp an answer read before
-    a write with that write's generation, which `_memo_hit` then takes without asking again."""
+    """The workspace reads a computation made (`_located_captures`), with their answers, and the
+    generation of the run's writes (`run_writes.disk_writes`) read before any of them: the
+    generation a memo entry of what was computed there is made at (`_MemoEntry`). Read after, it
+    could stamp an answer read before a write with that write's generation, which `_memo_hit`
+    then takes without asking again."""
 
     reads: dict[_Read, object]
     written: int
-
-
-@contextlib.contextmanager
-def _capturing() -> Iterator[_Capture]:
-    """Collect the workspace reads made inside the block (`_record_read_answer`)."""
-    capture = _Capture(dict[_Read, object](), run_writes.disk_writes())
-    token = _located_captures.set((*_located_captures.get(), capture.reads))
-    try:
-        yield capture
-    finally:
-        _located_captures.reset(token)
 
 
 def _expect_default(
@@ -808,8 +804,7 @@ def _merge_evidence(evidence: SourceEvidence, *, prefix: str = "") -> None:
             _record_file(outer, path, digest)
         if not outer.located:
             outer.read_through = evidence.read_through
-        for read, answer in evidence.located.items():
-            _record_located(outer, read, answer)
+        _record_located(outer, evidence.located)
         outer.changed |= evidence.changed
         if evidence.unwitnessed_defaults:
             outer.unwitnessed_defaults = True
@@ -1163,28 +1158,24 @@ def fingerprint_pass() -> Generator[None]:
 
 
 def _memo_hit(
-    memo: dict[tuple[str, int | str], _MemoEntry],
-    key: tuple[str, int | str],
-    current: Callable[[_MemoEntry], bool] | None = None,
+    memo: dict[tuple[str, int | str], _MemoEntry], key: tuple[str, int | str], cached: _MemoEntry
 ) -> _MemoEntry | None:
-    """The entry of the pass memo at `key` that `current`, when given, accepts and whose
-    workspace reads answer as they did: made at the generation of the run's writes standing now
-    (`run_writes.disk_writes`), or each read asked again now where the stage reads the workspace
-    (`located_hold`), the entry then kept as made at it. A run that wrote since an entry was made
-    so reads that write, as each prediction reads it through its view, and an attempt never
-    takes an entry's old answer beside a read that gives the new one, which would make it and
-    each retry of it unusable (`until_current`). Its reads are recorded for the active attempt
-    (`_record_read_answer`); None where there is no such entry."""
-    cached = memo.get(key)
-    if cached is None or (current is not None and not current(cached)):
-        return None
-    written = run_writes.disk_writes()
-    if cached.reads and cached.written != written:
-        if not located_hold(cached.reads, scope_foresee()):
-            return None
-        cached = memo[key] = cached._replace(written=written)
-    for read, answer in cached.reads.items():
-        _record_read_answer(read, answer)
+    """`cached`, the entry of the pass memo at `key`, where its workspace reads answer as they
+    did: made at the generation of the run's writes standing now (`run_writes.disk_writes`), or
+    each read asked again now where the stage reads the workspace (`located_hold`), the entry
+    then kept as made at it. A run that wrote since an entry was made so reads that write, as
+    each prediction reads it through its view, and an attempt never takes an entry's old answer
+    beside a read that gives the new one, which would make it and each retry of it unusable
+    (`until_current`). Its reads are recorded for the active attempt (`_record_read_answers`);
+    None where they do not answer as they did. Each caller looks the entry up itself, so a miss
+    costs no call."""
+    if cached.reads:
+        written = run_writes.disk_writes()
+        if cached.written != written:
+            if not located_hold(cached.reads, scope_foresee()):
+                return None
+            cached = memo[key] = _MemoEntry(cached.owner, cached.entry, cached.reads, written)
+        _record_read_answers(cached.reads)
     return cached
 
 
@@ -1195,20 +1186,28 @@ def _memoized[T](
     workspace reads it made answer as they did (`_memo_hit`). A value `keep` rejects is not
     reused: a refusal that depends on the stack depth it was met at. The workspace reads the
     computation made are kept with the value and recorded again for each attempt that reuses it
-    (`_record_read_answer`), so a memo of that attempt checks them too."""
+    (`_record_read_answers`), so a memo of that attempt checks them too."""
     memo = _pass_memo.get()
     if memo is None:
         return compute()
     key = (kind, id(obj))
-    cached = _memo_hit(memo, key, lambda hit: loaded_source.entry_current(hit.entry, obj))
-    if cached is not None:
+    if (
+        (cached := memo.get(key)) is not None
+        and loaded_source.entry_current(cached.entry, obj)
+        and (cached := _memo_hit(memo, key, cached)) is not None
+    ):
         return cast("T", cached.entry.value)
     revision = loaded_source.source_revision()
-    with _capturing() as capture:
+    reads = dict[_Read, object]()
+    written = run_writes.disk_writes()
+    token = _located_captures.set((*_located_captures.get(), reads))
+    try:
         value = compute()
+    finally:
+        _located_captures.reset(token)
     if keep is None or keep(value):
         entry = loaded_source.cache_entry(obj, value, revision=revision)
-        memo[key] = _MemoEntry(obj, entry, capture.reads, capture.written)
+        memo[key] = _MemoEntry(obj, entry, reads, written)
     return value
 
 
@@ -1407,16 +1406,31 @@ def _project_relative(filename: str) -> str:
     return _portable_path(filename, root)
 
 
+def relative_text(path: str, root: str) -> str | None:
+    """`str(pathlib.Path(path).relative_to(root))`, computed on the texts alone, for ``path`` and
+    ``root`` each the `str` of a `pathlib.Path`: ``path`` past ``root``, ``.`` where they are one
+    path, None where ``root`` is neither ``path`` nor one of its parents (where `relative_to`
+    raises `ValueError`). Such a text has no empty or ``.`` component and no trailing slash but
+    its anchor's, so each parent is a prefix of it that ends at a separator."""
+    if path == root:
+        return "."
+    if root == ".":
+        return None if path.startswith("/") else path
+    if root.endswith("/"):
+        # An anchor alone ("/" or "//") is a parent of each path with that anchor, not the other.
+        inside = path.startswith(root) and not path.startswith("/", len(root))
+        return path[len(root) :] if inside else None
+    return path[len(root) + 1 :] if path.startswith(root + "/") else None
+
+
 def _portable_path(filename: str, root: pathlib.Path | None) -> str:
     """Return `filename` relative to `root` when, resolved where the stage reads the workspace
     (`_resolved_text`), it lies inside it, else unchanged."""
     resolved = located(("path", filename))
-    if resolved is None:
+    if resolved is None or root is None:
         return filename
-    path = pathlib.Path(resolved)
-    if root is not None and path.is_relative_to(root):
-        return str(path.relative_to(root))
-    return filename
+    relative = relative_text(resolved, str(root))
+    return filename if relative is None else relative
 
 
 def _resolved_text(filename: str, view: state_dir_mod.View) -> str | None:
@@ -1485,7 +1499,7 @@ def located(read: tuple[typing.Literal["worker"], str]) -> "loaded_source.Worker
 def located(read: tuple[_ImportFact, str]) -> object: ...
 def located(read: _Read) -> object:
     """The answer to the workspace read `read` where the stage being fingerprinted reads the
-    workspace (`_answer` through `scope_view`), recorded with it (`_record_read_answer`), so a
+    workspace (`_answer` through `scope_view`), recorded with it (`_record_read_answers`), so a
     memo of the fingerprint asks it again (`located_hold`). Each is made once per
     `fingerprint_pass()`, and again after a write of the run (`_memo_hit`), in a memo a
     prediction's view has of its own (`stage_fingerprint_scope`). While an attempt's checks are
@@ -1495,13 +1509,22 @@ def located(read: _Read) -> object:
         return pinned[read]
     memo = _pass_memo.get()
     key = (f"located:{read[0]}", read[1])
-    if memo is not None and (cached := _memo_hit(memo, key)) is not None:
+    if (
+        memo is not None
+        and (cached := memo.get(key)) is not None
+        and (cached := _memo_hit(memo, key, cached)) is not None
+    ):
         return cached.entry
-    with _capturing() as capture:
+    reads = dict[_Read, object]()
+    written = run_writes.disk_writes()
+    token = _located_captures.set((*_located_captures.get(), reads))
+    try:
         answer = _answer(read, scope_foresee(), observe=record_import_answer)
-        _record_read_answer(read, answer)
+        _record_read_answers({read: answer})
+    finally:
+        _located_captures.reset(token)
     if memo is not None:
-        memo[key] = _MemoEntry(None, answer, capture.reads, capture.written)
+        memo[key] = _MemoEntry(None, answer, reads, written)
     return answer
 
 
@@ -1525,7 +1548,7 @@ def record_import_answer(op: str, path: str, answer: object) -> None:
     Conflicting observations invalidate the attempt; these facts do not authorize loaded source."""
     read = _import_fact(op, path)
     found = import_answer(op, answer)
-    _record_read_answer(read, found)
+    _record_read_answers({read: found})
 
 
 def import_read(op: str, path: str) -> object:
@@ -1591,21 +1614,20 @@ def _ask(
 ) -> object:
     """The workspace read's answer through `foresee`, made now: an import fact asked again by
     the overlay step that records it (`restored_load.Overlay.fact`)."""
-    view = lock.view_of(foresee)
     kind, argument = read
     match kind:
         case "path":
-            return _resolved_text(argument, view)
+            return _resolved_text(argument, lock.view_of(foresee))
         case "user":
             return _is_user_module_name(argument, foresee, observe=observe)
         case "worker":
             return loaded_source.find_worker_spec(argument, foresee, observe=observe)
         case "digest":
-            return _view_digest(argument, view)
+            return _view_digest(argument, lock.view_of(foresee))
         case "file":
-            return state_dir_mod.is_file(view, pathlib.Path(argument))
+            return state_dir_mod.is_file(lock.view_of(foresee), _path_of(argument))
         case "stands":
-            return _stands(argument, view)
+            return _stands(argument, lock.view_of(foresee))
         case (
             "entry"
             | "link"
@@ -1618,11 +1640,20 @@ def _ask(
             return import_answer(kind, view_finder.overlay(foresee).fact(kind, argument))
 
 
+@functools.lru_cache(maxsize=4096)
+def _path_of(file: str) -> pathlib.Path:
+    """`pathlib.Path(file)`, one object for each `file`: a path is immutable, and the one made
+    first keeps the parts and the text it parsed, which each later read of `file` through a view
+    (`_ask`: its `os.stat`, a prediction's walk) would otherwise parse again after every write of
+    the run. It keeps no read's answer, only the path the read is made through."""
+    return pathlib.Path(file)
+
+
 def _stands(file: str, view: state_dir_mod.View) -> bool:
     """Whether `os.stat` of `file` finds an entry where `view` reads the workspace. An error other
     than a missing entry counts as one standing: it does not say that nothing is there."""
     try:
-        view.stat(pathlib.Path(file))
+        view.stat(_path_of(file))
     except (FileNotFoundError, NotADirectoryError):
         return False
     except (OSError, ValueError):
@@ -1673,12 +1704,12 @@ def _get_func_source_info(
         resolved = located(("path", file))
         if resolved is None:
             return None
-        rel_path = str(pathlib.Path(resolved).relative_to(project.get_project_root()))
-        return rel_path, digest
+        rel_path = relative_text(resolved, str(project.get_project_root()))
+        return None if rel_path is None else (rel_path, digest)
     except (TypeError, OSError, ValueError):
         # TypeError: builtins, exec'd
         # OSError: file unreadable
-        # ValueError: path outside project root
+        # ValueError: a file name no path can hold, such as one with a NUL byte
         return None
 
 
@@ -7533,7 +7564,7 @@ class _FormBuilder:
         holds what holds `func` is a cycle. A function being named already is named without its
         code. Nothing in it is reported: the function's node walks its cells and defaults."""
         file = _project_file(func)
-        if file is not None and pathlib.PurePath(file).is_absolute():
+        if file is not None and file.startswith("/"):
             file = None
         identity = FunctionIdentity(
             module=getattr(func, "__module__", None) or "<unknown>",
@@ -8961,8 +8992,10 @@ def _class_identity(cls: type[Any]) -> str:
         return f"^{len(active) - index}"
     known = scope.free.get(key)
     if known is None and (memo := _pass_memo.get()) is not None:
-        remembered = _memo_hit(memo, ("free-class-identity", key))
-        if remembered is not None:
+        free_key = ("free-class-identity", key)
+        if (remembered := memo.get(free_key)) is not None and (
+            remembered := _memo_hit(memo, free_key, remembered)
+        ) is not None:
             return cast("str", remembered.entry)
     if known is not None:
         return known[1]
@@ -8979,7 +9012,10 @@ def _computed_class_identity(cls: type[Any]) -> str:
     active = _identity_active.get()
     depth = len(active)
     token = _enter_identity(cls)
-    with _capturing() as capture:
+    reads = dict[_Read, object]()
+    written = run_writes.disk_writes()
+    captured = _located_captures.set((*_located_captures.get(), reads))
+    try:
         try:
             namespace = _class_namespace(cls)
             pydantic = "__pydantic_fields__" in namespace
@@ -9006,20 +9042,18 @@ def _computed_class_identity(cls: type[Any]) -> str:
             parts = [_definition_ref(cls), hash_function_ast(cls), bases, entries]
         finally:
             low = _leave_identity(token)
+    finally:
+        _located_captures.reset(captured)
     identity = xxhash.xxh64(json.dumps(parts).encode()).hexdigest()
     scope = cast("_IdentityScope", _identity_scope.get())
     scope.contextual[(id(cls), active)] = (cls, identity, low)
     if low > depth:
         scope.free[id(cls)] = (cls, identity)
         if (memo := _pass_memo.get()) is not None:
-            memo[("free-class-identity", id(cls))] = _MemoEntry(
-                cls, identity, capture.reads, capture.written
-            )
+            memo[("free-class-identity", id(cls))] = _MemoEntry(cls, identity, reads, written)
             memo.setdefault(
                 ("class-identity", id(cls)),
-                _MemoEntry(
-                    cls, loaded_source.cache_entry(cls, identity), capture.reads, capture.written
-                ),
+                _MemoEntry(cls, loaded_source.cache_entry(cls, identity), reads, written),
             )
     return identity
 
@@ -9486,8 +9520,13 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
         # (`_DeepInputRefusal`), which escapes before either cache below stores anything; a class
         # with no source that holds a value no form reads is refused by its node's `ns:` edges
         # (`_process_sourceless_namespace`).
-        with _capturing() as capture:
+        reads = dict[_Read, object]()
+        written = run_writes.disk_writes()
+        token = _located_captures.set((*_located_captures.get(), reads))
+        try:
             result = _compute_function_hash(func)
+        finally:
+            _located_captures.reset(token)
         current = (
             not _active_evidence_invalid()
             and loaded_source.source_revision() is revision
@@ -9498,7 +9537,7 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
         if current:
             _hash_function_ast_cache[func] = (
                 loaded_source.cache_entry(func, result, admission, revision=revision),
-                capture,
+                _Capture(reads, written),
             )
 
         # 5. Queue persistent write under this run's state directory (if source info
@@ -10315,18 +10354,30 @@ def is_user_code(obj: Any) -> bool:
         if (scope := _stage_scope.get()) is not None and scope["foresee"] is not None:
             return _is_user_code_impl(obj)
 
-        # Check cache (TypeError if obj not weakly referenceable)
-        with _SUPPRESS_TYPE_ERROR:
+        # A TypeError (`obj` is not weakly referenceable) is passed over alone or as every
+        # exception of a group, as `contextlib.suppress(TypeError)` passes over it, with no call
+        # made on each lookup.
+        try:
             if (cached := _is_user_code_cache.get(obj)) is not None and (
                 not cached[1].reads or _cached_reads_hold(cached[1])
             ):
                 return cached[0]
+        except* TypeError:
+            pass
 
-        with _capturing() as capture:
+        reads = dict[_Read, object]()
+        written = run_writes.disk_writes()
+        token = _located_captures.set((*_located_captures.get(), reads))
+        try:
             result = _is_user_code_impl(obj)
+        finally:
+            _located_captures.reset(token)
 
-        with _SUPPRESS_TYPE_ERROR:
+        capture = _Capture(reads, written)
+        try:  # noqa: SIM105 - as the lookup above, with no context manager's calls
             _is_user_code_cache[obj] = (result, capture)
+        except* TypeError:
+            pass
 
         return result
     finally:

@@ -200,8 +200,12 @@ def used_modules(
         used.add(stage_func.__module__)
         return manifest, used
     stage_file = inspect.getsourcefile(stage_func)
-    if isinstance(stage_file, str) and view.resolve(pathlib.Path(stage_file)).is_relative_to(
-        project_root
+    if (
+        isinstance(stage_file, str)
+        and fingerprint.relative_text(
+            str(view.resolve(pathlib.Path(stage_file))), str(project_root)
+        )
+        is not None
     ):
         used.add(stage_func.__module__)
     return manifest, used

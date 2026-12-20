@@ -894,13 +894,33 @@ quit does) stops its workers first, so no worker writes after its locks go.
 `Engine._start_ready_stages` reserves resources and starts one settle task per
 ready stage in the run's task group. Each task calls the synchronous settle on
 a coordinator thread, so one stage waiting for an artifact lock or a remote
-download does not block an independent stage. Settling stages plus running
-futures stay within the configured worker count.
+download does not block an independent stage. Stages settling in their turn
+plus running futures stay within the configured worker count.
+
+While every worker is busy, a pass also settles ready stages ahead of their
+start (`Engine._settle_ahead`): at most one for each running stage, whose
+resources must hold the waiting stage's own, so at most the worker count. Until
+it starts, a stage settled ahead is a ready stage to the scheduler, to its
+events and to the run's records: it holds no resource, shows no state change,
+and keeps none of the file hashes its settle read. A cached or failed result
+needs no worker, so its stage starts and completes at once. A stage settled to
+run waits, holding its artifact locks, until the result of the running stage it
+follows has taken its path; it then takes that stage's worker and resources
+before any other stage starts, and goes to the pool. A stage that holds
+artifact locks thus waits only for a running stage, which waits for no lock,
+never for a place or a resource a settle holds. With one worker no stage
+settles ahead: each settles once the stage before it has ended, as the run's
+predictions assume.
 
 Ready-stage passes are serialized. A settle failure fails its own stage through
 the normal result path, without cancelling sibling settles. Fail-fast still
 applies: settles already in flight finish, cached results can apply, and a
-result that would start a worker after scheduling stops releases its locks.
+result that would start a worker after scheduling stops releases its locks. A
+stage settled ahead and not started ends as the ready stage it is: fail-fast
+blocks it and a cancel cancels it, and the run ends only once its settle has
+ended. A settle that decided to run lets its locks go and saves none of the
+hashes it read; one still under way keeps what its own steps write (a restore,
+the hashes a failure or a stop saves), as any settle under way does.
 The worker pool starts only when a decision needs execution, under a pool-start
 lock so concurrent settles start one pool. Its check of the workers' imports and
 its output-queue manager's spawn run on worker threads, so the event loop goes
@@ -915,6 +935,13 @@ it has announced a stage it dispatched and once it ends. The pass then reads
 the current futures, so a stage dispatched during the wait is collected
 without waiting for an older stage or for the timeout. With none in flight,
 the pass waits on the event loop for a settle task's notification.
+
+A completion reads the stage's lock for the output summary its event carries
+on a task of its own, once its StateDB writes and the record of the lock it
+wrote are in place, since those order a stage's locks in two state
+directories. The read runs from the completion's first await, the emit of its
+state change, and the completion event waits for it where it is emitted, so the
+events and their order are unchanged.
 
 The settle tells the engine each decision as soon as it makes it, and the run
 keeps the stage's latest decision until the stage completes. A stage that

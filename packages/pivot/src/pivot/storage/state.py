@@ -115,19 +115,22 @@ class _ForkGate:
         self._transactions = 0
         self._forking = False
 
-    @contextlib.contextmanager
-    def transaction(self) -> Generator[None]:
+    def enter(self) -> None:
+        """Begin a transaction, waiting while a fork drains them; ``leave`` ends it. Plain calls,
+        not a context manager: every LMDB transaction passes here, and a generator context
+        manager costs five Python calls a use. A caller leaves the gate it entered, held in a
+        local: a fork's child replaces the module's gate (``_after_fork_child``)."""
         with self._condition:
             while self._forking:
                 self._condition.wait()
             self._transactions += 1
-        try:
-            yield
-        finally:
-            with self._condition:
-                self._transactions -= 1
-                if self._transactions == 0:
-                    self._condition.notify_all()
+
+    def leave(self) -> None:
+        """End a transaction ``enter`` began."""
+        with self._condition:
+            self._transactions -= 1
+            if self._transactions == 0:
+                self._condition.notify_all()
 
     def before_fork(self) -> bool:
         """Block new transactions and return whether existing ones drained."""
@@ -594,12 +597,16 @@ class StateDB:
         state_dir_mod.make_state_dir(state_dir)
         lmdb_path = _lmdb_path(state_dir)
 
-        with _fork_gate.transaction():
+        gate = _fork_gate
+        gate.enter()
+        try:
             self._shared = _acquire_shared_env(lmdb_path)
             env = self._shared["env"]
             if not readonly and env is not None and env.flags()["readonly"]:
                 _release_shared_env(lmdb_path, self._shared)
                 raise _cannot_write(lmdb_path)
+        finally:
+            gate.leave()
         self._lmdb_path = lmdb_path
         self._owner_pid = os.getpid()
         self._closed = False
@@ -666,10 +673,14 @@ class StateDB:
     @contextlib.contextmanager
     def _read_transaction(self) -> Generator[lmdb.Transaction]:
         """Begin a short read transaction while excluding fork teardown."""
-        with _fork_gate.transaction():
+        gate = _fork_gate
+        gate.enter()
+        try:
             self._check_closed()
             with self._env.begin() as txn:
                 yield txn
+        finally:
+            gate.leave()
 
     @contextlib.contextmanager
     def _write_transaction(self, timeout: float = 30.0) -> Generator[lmdb.Transaction]:
@@ -695,10 +706,14 @@ class StateDB:
                         ) from None
                     time.sleep(0.01)
             try:
-                with _fork_gate.transaction():
+                gate = _fork_gate
+                gate.enter()
+                try:
                     self._check_closed()
                     with self._env.begin(write=True) as txn:
                         yield txn
+                finally:
+                    gate.leave()
             finally:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
@@ -1457,12 +1472,16 @@ class StateDB:
 
     def close(self) -> None:
         """Release this StateDB's lease on the shared environment."""
-        with _fork_gate.transaction():
+        gate = _fork_gate
+        gate.enter()
+        try:
             if self._closed:
                 return
             self._closed = True
             if self._owner_pid == os.getpid():
                 _release_shared_env(self._lmdb_path, self._shared)
+        finally:
+            gate.leave()
 
     def _check_capacity_warning(self) -> None:
         """Warn if database is approaching capacity limit (80% utilization)."""
@@ -1482,9 +1501,13 @@ class StateDB:
             )
 
     def __enter__(self) -> Self:
-        with _fork_gate.transaction():
+        gate = _fork_gate
+        gate.enter()
+        try:
             self._check_closed()
             self._check_capacity_warning()
+        finally:
+            gate.leave()
         return self
 
     def __exit__(self, *_: object) -> None:
@@ -1503,7 +1526,7 @@ def has_database(state_dir: pathlib.Path) -> bool:
     """Whether ``state_dir`` holds a state database: the one a save without ``create`` writes.
     False where this user cannot search the way to it, as no save or cache read can reach it
     there (``Path.exists`` raises for that on Python 3.13; ``os.path.exists`` does not)."""
-    return os.path.exists(state_dir / "state.lmdb")
+    return os.path.exists(os.path.join(state_dir, "state.lmdb"))
 
 
 def save_best_effort(

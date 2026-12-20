@@ -576,9 +576,13 @@ def _lstat_mode(path: str | pathlib.Path, view: state_dir_mod.View) -> int | Non
     ``_find_sidecars`` reads on past a 0: it asks ``state_dir.is_file`` and
     ``state_dir.is_symlink`` through ``view`` whether a sidecar stands there, and the last raises
     each error but no file and a path it cannot encode. ``_find_in_tree`` walks only a path this
-    reads as a directory.
+    reads as a directory. Through the disk (``workspace.DISK``, the run's view) it is
+    ``os.lstat`` of ``path`` itself, as ``Disk.lstat`` reads: a string ``_find_sidecars`` gives is
+    normalized and ends in ``.pvt``, so a path object made of it names the same entry.
     """
     try:
+        if view is workspace.DISK:
+            return os.lstat(path).st_mode
         return view.lstat(pathlib.Path(path)).st_mode
     except FileNotFoundError:
         return None

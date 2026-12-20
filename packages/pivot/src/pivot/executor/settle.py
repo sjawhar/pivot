@@ -5,6 +5,7 @@ import contextlib
 import dataclasses
 import functools
 import logging
+import os
 from typing import TYPE_CHECKING, Any, NamedTuple, final, override
 
 from pivot import (
@@ -379,11 +380,12 @@ class StepWrites:
         requests = artifact_lock.expand_lock_requests(
             stage.deps, stage.outs, step.project_root, outs_mode=outs_mode
         )
-        lock_dir = step.state_dir / "locks"
         if self.run is not None:
-            return artifact_lock.LocalFlockLockService(lock_dir).acquire_many(
-                requests, on_status=self.run.on_lock_status, stop=self.run.stop
-            )
+            # By name: the acquire opens each lock file by name, so no path object is made here
+            return artifact_lock.LocalFlockLockService(
+                os.path.join(step.state_dir, "locks")
+            ).acquire_many(requests, on_status=self.run.on_lock_status, stop=self.run.stop)
+        lock_dir = step.state_dir / "locks"
         if (problem := artifact_lock.acquire_problem(lock_dir, requests, self.view)) is not None:
             raise problem
         return artifact_lock.LockHandle([])

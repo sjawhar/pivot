@@ -1214,9 +1214,9 @@ def _missing_cache_root(
     return missing
 
 
-def make_dirs(path: pathlib.Path) -> None:
-    """``path.mkdir(parents=True, exist_ok=True)`` for every directory Pivot creates for state or
-    for the cache.
+def make_dirs(path: str | os.PathLike[str]) -> None:
+    """``pathlib.Path(path).mkdir(parents=True, exist_ok=True)`` for every directory Pivot creates
+    for state or for the cache, made by name (``_mkdir``).
 
     When the current project's effective cache root is missing and ``path`` is it or lies inside
     it, the cache root is created first, by itself (``_create_cache_root``): a cache in the
@@ -1239,11 +1239,12 @@ def make_dirs(path: pathlib.Path) -> None:
     project, or a path through a symbolic link to the project. Outside a project this only
     creates ``path``; a directory that exists skips every lookup.
     """
-    if not path.is_dir():
+    name = os.fspath(path)
+    if not _is_dir(name):
         try:
             root = project.get_project_root()
             state_dir = state_dir_mod.state_dir_or_default(root)
-            resolved = pathlib.Path(os.path.realpath(path))
+            resolved = pathlib.Path(os.path.realpath(name))
         except (exceptions.ProjectNotInitializedError, OSError):
             pass
         else:
@@ -1252,7 +1253,37 @@ def make_dirs(path: pathlib.Path) -> None:
                 state_dir_mod.ensure_state_dir(root)
             if cache_dir is not None:
                 _create_cache_root(root, state_dir, cache_dir)
-    path.mkdir(parents=True, exist_ok=True)
+    _mkdir(name)
+
+
+def _is_dir(name: str) -> bool:
+    """``pathlib.Path(name).is_dir()`` on Python 3.13: False where ``stat`` meets no file
+    (``state_dir.NO_FILE_ERRNO``) or the path cannot be encoded, any other error raised."""
+    try:
+        return stat.S_ISDIR(os.stat(name).st_mode)
+    except OSError as error:
+        if error.errno not in state_dir_mod.NO_FILE_ERRNO:
+            raise
+        return False
+    except ValueError:
+        return False
+
+
+def _mkdir(name: str) -> None:
+    """``pathlib.Path(name).mkdir(parents=True, exist_ok=True)``, its calls made in its order: a
+    directory that exists, each lock and state write's case, costs no path object."""
+    try:
+        os.mkdir(name)
+    except FileNotFoundError:
+        directory = pathlib.Path(name)
+        if directory.parent == directory:
+            raise
+        directory.parent.mkdir(parents=True, exist_ok=True)
+        directory.mkdir(exist_ok=True)
+    except OSError:
+        # As Path.mkdir: EEXIST is not relied on, an OS can give EACCES or EROFS first
+        if not _is_dir(name):
+            raise
 
 
 def refuse_workspace_paths_in_cache(

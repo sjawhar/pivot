@@ -8,6 +8,7 @@ import errno
 import fcntl
 import hashlib
 import os
+import pathlib
 import stat
 import time
 from collections.abc import Callable
@@ -19,7 +20,6 @@ from pivot import state_dir as state_dir_mod
 from pivot.storage import workspace
 
 if TYPE_CHECKING:
-    import pathlib
     import threading
 
 
@@ -80,7 +80,12 @@ def _lock_key(ref: types.ArtifactRef) -> str:
 
 def lock_path(lock_dir: pathlib.Path, key: str) -> pathlib.Path:
     """The file that holds the artifact lock of ``key`` in ``lock_dir``."""
-    return lock_dir / hashlib.sha256(key.encode()).hexdigest()
+    return lock_dir / _lock_name(key)
+
+
+def _lock_name(key: str) -> str:
+    """The name of the file that holds the artifact lock of ``key`` in its lock directory."""
+    return hashlib.sha256(key.encode()).hexdigest()
 
 
 def acquire_problem(
@@ -303,7 +308,7 @@ class LocalFlockLockService:
 
     __slots__ = ("_lock_dir",)
 
-    def __init__(self, lock_dir: pathlib.Path) -> None:
+    def __init__(self, lock_dir: str | os.PathLike[str]) -> None:
         self._lock_dir = lock_dir
 
     def acquire_many(
@@ -334,16 +339,18 @@ class LocalFlockLockService:
                 key_to_mode[key] = mode
 
         fds = list[tuple[int, str]]()
+        # Each lock file by the name lock_path gives it: no path object per lock
+        prefix = os.path.join(self._lock_dir, "")
         try:
             config.make_dirs(self._lock_dir)
             for key in sorted(key_to_mode):
-                fd = os.open(lock_path(self._lock_dir, key), os.O_CREAT | os.O_RDWR, 0o644)
+                fd = os.open(prefix + _lock_name(key), os.O_CREAT | os.O_RDWR, 0o644)
                 fds.append((fd, key))
         except BaseException as error:
             for fd, _key in fds:
                 os.close(fd)
             problem = (
-                _opens_problem(self._lock_dir, requests, workspace.DISK)
+                _opens_problem(pathlib.Path(self._lock_dir), requests, workspace.DISK)
                 if isinstance(error, OSError)
                 else None
             )

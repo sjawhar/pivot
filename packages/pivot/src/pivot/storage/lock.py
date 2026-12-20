@@ -240,8 +240,16 @@ def _read_text(
 ) -> io.TextIOWrapper:
     """The text of the file ``path`` once the run's earlier writes ran, as reads through ``view``
     with ``published`` give its bytes (``workspace.read_bytes``), decoded as a text-mode ``open``
-    decodes them."""
-    return io.TextIOWrapper(io.BytesIO(workspace.read_bytes(view, path, published)))
+    decodes them. The disk (``workspace.DISK``, the run's view) restores and removes nothing, so
+    there the bytes are the file's own, read with one open."""
+    if view is workspace.DISK:
+        with open(path, "rb") as file:
+            data = file.read()
+    else:
+        data = workspace.read_bytes(view, path, published)
+    # Not a text-mode open of the file: YAML's error marks would name the file in place of
+    # "<file>", so a parse warning would differ from one a read through a view gives
+    return io.TextIOWrapper(io.BytesIO(data))
 
 
 # A lock file's device, inode, size and change time.
