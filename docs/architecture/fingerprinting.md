@@ -1015,14 +1015,19 @@ recorded read answers again on the disk (`SourceEvidence.reusable`), so a sessio
 own writes does not take a fingerprint its prediction computed before them; a prediction takes
 the memo only where each read answers the same through its view, and computes the fingerprint
 through the view otherwise (`registry.fingerprint_through`). A value computed through a
-prediction's view never reaches the run or another computation: such a stage scope has a pass
-memo of its own, the manifest cache queues no row from it, the function-hash cache neither reads
-nor queues an AST-hash row, the memory caches of function hashes and of user-code verdicts
+prediction's view never reaches the run or another stage's computation: such a stage scope has a
+pass memo of its own, the manifest cache queues no row from it, the function-hash cache neither
+reads nor queues an AST-hash row, the memory caches of function hashes and of user-code verdicts
 (`_hash_function_ast_cache`, `_is_user_code_cache`) neither keep nor give a value there (on
 the disk each entry keeps the reads it rests on, which a hit asks as the attempt asks its own
 reads: once per fingerprint pass and again after a write of the run), and the registry keeps
-the disk's fingerprint. The checks an attempt makes again of live code take the workspace
-answers the attempt got (`SourceEvidence.current`), so a fingerprint computed through a view
+the disk's fingerprint. Only the answers of the workspace reads themselves outlive a stage
+scope: the view keeps each one (`workspace.Foreseen.answers`) for later reads through that same
+view, with the import facts its ask observed, while the view, the run's writes and the walk's
+model of the cache stay as they were, since an answer rests on nothing else. Every change of the
+view drops them, a trial's included, as a trial's writes are the view's own. The checks an
+attempt makes again of live code take the workspace answers the attempt got
+(`SourceEvidence.current`), so a fingerprint computed through a view
 is current outside the stage scope too. A fingerprint computed with no pass open is a pass of
 its own, which makes each read once, and once it ends each read is made again with no memo, so
 a write no run notes during it makes it compute again (`until_current`); inside an open pass
