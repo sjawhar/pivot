@@ -4,6 +4,7 @@ import importlib.machinery
 import pathlib
 import pkgutil
 import sys
+from typing import cast
 
 import pytest
 
@@ -59,7 +60,7 @@ def test_each_editable_finder_keeps_its_own_answer_in_meta_path_order(
     )
     monkeypatch.setattr(pkgutil, "extend_path", pkgutil.extend_path)
     for finder in (first._EditableFinder, second._EditableFinder):
-        monkeypatch.setattr(finder, "find_spec", vars(finder)["find_spec"])
+        monkeypatch.setattr(finder, "find_spec", cast("object", vars(finder)["find_spec"]))
     with contextlib.ExitStack() as scratch:
         changes = view_finder.overlay_records(
             lock.ForeseenStores(cache.Published(files), view), scratch
@@ -73,7 +74,8 @@ def test_each_editable_finder_keeps_its_own_answer_in_meta_path_order(
         finally:
             overlay.close()
 
+    value: object = found.VALUE
     assert found.__file__ == str(first_file if form == "unrecognised-first" else second_file)
-    assert found.VALUE == (2 if form == "first-absent-second-restored" else 1)
+    assert value == (2 if form == "first-absent-second-restored" else 1)
     if form == "first-absent-second-restored":
         assert str(second_file) in changes.records
