@@ -1237,6 +1237,7 @@ _DESIGN_ROWS = frozenset(
         "test_a_mapped_stage_whose_producer_is_current_or_restored_from_a_row_is_expanded",
         "test_a_module_setuptools_editable_finder_maps_is_found_as_its_run_finds_it",
         "test_a_held_module_setuptools_editable_finder_maps_is_placed_for_a_worker_as_its_run_does",
+        "test_a_root_file_hiding_a_module_setuptools_editable_finder_maps_is_refused_as_its_run_does",
         "test_a_module_the_editables_finder_maps_is_found_as_its_run_finds_it",
         "test_a_setuptools_finder_table_pivot_does_not_read_is_asked_as_the_disk_stands",
         "test_pivot_run_after_an_upstream_output_edited_by_hand_is_run",
@@ -3317,6 +3318,31 @@ with Pipeline("p") as pipeline:
     made = u(pipeline.input("seed.txt"))
     s(made.note)
 """
+# p/use writes its output with a writer whose first save imports gen_ext, so each worker does
+_FINDER_WRITER = """\
+import dataclasses
+import pathlib
+from typing import Annotated, ClassVar
+
+from pivot import Pipeline, loaders, stage
+
+
+@dataclasses.dataclass(frozen=True)
+class Noted(loaders.Writer[str]):
+    imports_on_save: ClassVar[frozenset[str]] = frozenset({"gen_ext"})
+
+    def save(self, data: str, path: pathlib.Path) -> None:
+        path.write_text(data)
+
+
+@stage
+def use(raw: str) -> Annotated[str, Noted()]:
+    return raw.upper()
+
+
+with Pipeline("p") as pipeline:
+    use(pipeline.input("seed.txt"))
+"""
 _FINDER_MAPPED_CUT = """\
 from typing import Annotated
 
@@ -3682,6 +3708,66 @@ def test_a_held_module_setuptools_editable_finder_maps_is_placed_for_a_worker_as
     install = functools.partial(_helper_setuptools_finder, monkeypatch, tmp_path, held=True)
     project = _helper_by_stage(tmp_path, install, changed, code=_FINDER_NAMED)
     _assert_finder_row(project, decided, refusal=_WORKER_REFUSAL)
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [pytest.param(True, id="restored_at_start"), pytest.param(False, id="present_at_start")],
+)
+def test_a_root_file_hiding_a_module_setuptools_editable_finder_maps_is_refused_as_its_run_does(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, changed: bool
+) -> None:
+    """The project file ``gen_mod.py`` at the root is named like ``gen_mod``, which setuptools'
+    editable finder alone maps, to src/gen_mod.py, a tracked file. p/use writes with a writer
+    whose first save imports ``gen_ext``, a library module that imports ``gen_mod``, so a worker,
+    which starts with the project root first on its path, would import the root's file in its
+    place. Where ``changed``, src/gen_mod.py is deleted, so the start of
+    `pivot repro --checkout-missing` restores it before the run's pool starts: the pool's check
+    then finds ``gen_mod`` through the finder and refuses to start. Each prediction makes that
+    check asking the finder through its view of the restore, and refuses with its run's exit code
+    and error: the dry run, its text and `--explain` as `pivot repro` does, and the leave-out dry
+    run as the leave-out run does. Each run starts from a copy of its own. The control keeps
+    src/gen_mod.py on the disk."""
+    module = "src/gen_mod.py"
+    _helper_setuptools_finder(monkeypatch, tmp_path, module)
+    (tmp_path / "startup" / "site-packages" / "gen_ext.py").write_text("import gen_mod\n")
+    root, _ = helpers.git_project(tmp_path)
+    (root / "data/raw").mkdir(parents=True)
+    (root / "data/raw/seed.txt").write_text("seed\n")
+    (root / "pipeline.py").write_text(_FINDER_WRITER)
+    (root / "gen_mod.py").write_text(_FINDER_BODY)
+    (root / "src").mkdir()
+    (root / module).write_text(_FINDER_BODY)
+    helpers.ok(_cli(root, "track", module))
+    _committed(root, "tracked")
+    if changed:
+        (root / module).unlink()
+    restore = ("--checkout-missing",)
+    predictions = {
+        ("repro", *restore, "--json"): (
+            ("repro", *restore, "--dry-run", "--json"),
+            ("repro", *restore, "--dry-run"),
+            ("repro", *restore, "--explain"),
+        ),
+        ("repro", "--all", "--keep-going", *restore, "--json"): (
+            ("repro", "--all", "--keep-going", *restore, "--dry-run", "--json"),
+        ),
+    }
+    for run, predicted in predictions.items():
+        copied = pathlib.Path(tempfile.mkdtemp(dir=root.parent)) / "project"
+        shutil.copytree(root, copied, symlinks=True)
+        ran = _Ran(_cli(copied, *run))
+        refusal = keep_going_agreement._error(ran.stderr, (root, copied))
+        assert ran.returncode == 1, ran.stderr
+        assert "gen_mod.py would replace module 'gen_mod'" in " ".join(refusal.split()), refusal
+        assert (copied / module).is_file(), ran.stderr
+        started = [event["stage"] for event in ran.events if event["type"] == "stage_start"]
+        assert "p/use" not in started, ran.events
+        for args in predicted:
+            proc = _cli(root, *args)
+            shown = (proc.returncode, keep_going_agreement._error(proc.stderr, (root, copied)))
+            assert shown == (1, refusal), (args, proc.stdout + proc.stderr)
+    assert os.path.lexists(root / module) != changed, "a prediction wrote"
 
 
 @pytest.mark.parametrize(
