@@ -1036,8 +1036,10 @@ def _run_oneshot_mode(
     + "in its place, or it lies in a tracked directory whose committed listing is stale, empty "
     + "or unreadable with no cached copy; with --all --keep-going, and neither --watch nor "
     + "--fail-fast, the run warns for each such file and leaves out the stages that read it. "
-    + "For a module Python's own finder does not find, --dry-run and --explain ask any other "
-    + "import finder but setuptools' editable finder as the disk stands before the restore.",
+    + "Wherever they look a module up, --dry-run and --explain ask as the disk stands each "
+    + "import finder that looks for files on the disk and whose lookup they do not model: any "
+    + "finder that is neither Python's nor Pivot's own other than setuptools' editable finder, "
+    + "and that finder where they do not recognise its table.",
 )
 @click.option(
     "--allow-missing",

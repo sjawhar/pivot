@@ -29,10 +29,13 @@ only by the maintainer's decision, and the pull request that changes a rule says
   checks the lock file, then the run cache
   ([The skip decision](../concepts/caching.md#the-skip-decision)). Pivot does not follow this in
   one case yet: a prediction does not check a remote non-listing object's bytes against its
-  hash, so only `pivot repro` detects that corruption. An import finder on `sys.meta_path` that
-  is not Python's own, does not belong to setuptools' editable installs, and checks the disk in
-  its own code is an accepted exception: for a module Python's own finder does not find through
-  the prediction's view, a prediction asks that finder as the disk stands before the run
+  hash, so only `pivot repro` detects that corruption. An import finder that is neither
+  Python's nor Pivot's own, and that looks for a module's file on the disk in its own code or
+  through Python's own finder that it calls, is an accepted exception where Pivot does not model
+  its lookup: a finder on `sys.meta_path` other than setuptools' editable finder, setuptools'
+  editable finder where Pivot does not recognise its table, and a path-entry finder that a
+  third-party hook makes whose `find_spec` is not `FileFinder`'s. A prediction asks such a finder
+  as the disk stands before the run
   ([The skip decision](../concepts/caching.md#the-skip-decision)).
 - An output edited by hand is restored: the next `pivot repro` replaces it with the version its
   lock file records, from the cache. A metric output, which Pivot does not cache, or an output

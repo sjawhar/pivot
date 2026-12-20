@@ -471,9 +471,11 @@ run's outcome wherever that outcome is fixed before the run starts: by the state
 before the run, by Pivot's own checks of that state (a prediction's own reads of
 a state the run meets in a step of its own included), and by the effects of work
 the DAG orders earlier, the run's own fixed actions included, such as the
-removal of the instances no plan holds. An import finder that checks the disk in
-its own code, other than setuptools' editable finder, is outside both, as are
-the other cases below.
+removal of the instances no plan holds. An import finder that is neither Python's
+nor Pivot's own, that looks for a module's file on the disk in its own code or
+through Python's own finder that it calls, and whose lookup Pivot does not model
+(any such finder but setuptools' editable finder, and that finder where Pivot
+does not recognise its table) is outside both, as are the other cases below.
 
 One foresight follows the prediction from its start into its stage walk. Its workspace view
 records restored entries, removals and write bits in the run's order. A restored entry keeps its
@@ -617,8 +619,11 @@ refuses a project file that would hide a module its workers import. A prediction
 of a one-shot run makes the same check when a stage it decides would go to a
 worker, on the workspace as its view holds it at that point: after the start's
 writes and the settles of the stages before that one. Its probe interpreters take
-the prediction's answer for each lookup the view changes. It refuses with the
-run's error. A watch session's run fails each such stage instead, so its
+the prediction's answer for each module of the project folder and the working
+directory, and each name setuptools' editable finder maps, whose lookup the view
+changes; every other import a probe interpreter makes reads the disk as it stands
+before the run, which is outside the rule above. It refuses with the run's
+error. A watch session's run fails each such stage instead, so its
 prediction does not refuse. A watch session fingerprints every stage before its
 first run and waits, with its pipeline invalid, where one fails; its prediction
 refuses with the errors the session shows.
