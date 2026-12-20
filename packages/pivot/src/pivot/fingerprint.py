@@ -3590,17 +3590,21 @@ def _finder_touched(
     found: importlib.machinery.ModuleSpec | None,
 ) -> bool:
     """Whether the run's earlier writes `view` records touch an entry the filesystem finder reads
-    for module `name` in search path entry `entry`: a restore that writes the directory itself or
-    an entry in it under the module's name, with a module suffix or as a package, or a removal or
-    restore of the file or directories of `found`, what the finder finds there on the disk. A
-    removal of the directory needs no look of its own: it removes what the finder found there,
-    and where it found nothing, there is nothing through the view either."""
+    for module `name` in search path entry `entry`: a restore that is, holds, or is reached
+    through a link by a path the finder tries there (the package directory, each `__init__` file
+    in it, each module file, `View.restored`), so a dangling link the run's restore makes whole
+    counts; or a removal of the file or directories of `found`, what the finder finds there on
+    the disk. A removal can only take away what the finder found: where it found nothing, there
+    is nothing through the view either."""
     directory = _search_directory(entry)
-    if view.restored(directory) is not None:
-        return True
     tail = name.rpartition(".")[2]
-    names = {tail, *(tail + suffix for suffix, _loader in _FINDER_LOADERS)}
-    if any(relpath.partition("/")[0] in names for relpath, _entry in view.restored_in(directory)):
+    package = directory / tail
+    tried = (
+        package,
+        *(package / f"__init__{suffix}" for suffix, _loader in _FINDER_LOADERS),
+        *(directory / f"{tail}{suffix}" for suffix, _loader in _FINDER_LOADERS),
+    )
+    if any(view.restored(path) is not None for path in tried):
         return True
     if found is None:
         return False
@@ -3608,10 +3612,7 @@ def _finder_touched(
         reached = [found.origin]
     else:
         reached = list(found.submodule_search_locations or ())
-    return any(
-        view.removed(pathlib.Path(place)) or view.restored(pathlib.Path(place)) is not None
-        for place in reached
-    )
+    return any(view.removed(pathlib.Path(place)) for place in reached)
 
 
 def _directory_spec(

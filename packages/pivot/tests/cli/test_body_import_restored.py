@@ -6,9 +6,10 @@ A body import: stage p/use imports ``gen_mod`` in its body, which ``pipeline.py`
 before p/use's turn. A user module discovery did not load is refused (``fingerprint.
 _process_body_imports``); the run finds the restored module and refuses p/use, and so must each
 prediction, made before any restore. The module is a file (``GM``), a package directory (``GP``),
-or a file where p/use already has a lock and a manifest-cache row, made by ``pivot commit`` while
-no ``gen_mod`` existed (``GL``), whose by-name re-check the prediction takes. Each control keeps
-the module on the disk.
+a file where p/use already has a lock and a manifest-cache row, made by ``pivot commit`` while no
+``gen_mod`` existed (``GL``), whose by-name re-check the prediction takes, or a link
+``gen_mod.py`` committed in git to the tracked ``lib/gen_mod.py``, which dangles on the disk until
+the restore (``GD``). Each control keeps the module on the disk.
 
 A function's file: ``pipeline.py`` loads ``helpers`` through a link, and binds
 ``functools.partial(apply_fn, helpers.double)``, which stage p/s calls; the link lies inside the
@@ -16,8 +17,9 @@ output of an old instance, p/t@x, which the run's start removes before p/s's tur
 the run names ``double`` by the link's own path, not ``lib/helpers.py``, and runs p/s; the
 control's link lies outside every output (``FI0``).
 
-The rows are the tester's probes ``gmd2.py`` (GM, GP, GL) and ``fil2.py`` (FI). A session that
-predicts and then runs in one process decides each stage as a new process's run does
+The rows are the tester's probes ``gmd2.py`` (GM, GP, GL) and ``fil2.py`` (FI), and the dangling
+link the review named (GD). A session that predicts and then runs in one process decides each
+stage as a new process's run does
 (``test_a_session_runs_after_its_prediction_as_a_new_process_runs``).
 """
 
@@ -143,21 +145,26 @@ with Pipeline("p") as pipeline:
 
 
 class _Form(NamedTuple):
-    """How ``gen_mod`` lies at the project root: a file or a package directory, and whether p/use
-    has a lock and a manifest-cache row from before ``gen_mod`` existed."""
+    """How ``gen_mod`` lies at the project root: a file or a package directory, or a link
+    ``gen_mod.py`` to the tracked file ``lib/gen_mod.py`` (``linked``), and whether p/use has a
+    lock and a manifest-cache row from before ``gen_mod`` existed."""
 
     name: str
     package: bool
     locked: bool
+    linked: bool = False
 
     @property
     def tracked(self) -> str:
+        if self.linked:
+            return f"lib/{_MODULE}.py"
         return _MODULE if self.package else f"{_MODULE}.py"
 
 
 _GM = _Form("gm", package=False, locked=False)
 _GP = _Form("gp", package=True, locked=False)
 _GL = _Form("gl", package=False, locked=True)
+_GD = _Form("gd", package=False, locked=False, linked=True)
 
 # The runs each body-import row predicts, by family, each with `--checkout-missing`
 _FAMILIES = {
@@ -190,8 +197,9 @@ def _helper_pivot(
 
 
 def _helper_module_seed(form: _Form, directory: pathlib.Path) -> None:
-    """p/use and ``gen_mod``, tracked and committed; for a locked form, p/use first committed by
-    hand, with no ``gen_mod`` anywhere, so its lock and manifest-cache row name it by name."""
+    """p/use and ``gen_mod``, tracked and committed; for a linked form, the link ``gen_mod.py`` to
+    the tracked file committed in git; for a locked form, p/use first committed by hand, with no
+    ``gen_mod`` anywhere, so its lock and manifest-cache row name it by name."""
     root, _ = helpers.git_project(directory)
     (root / "pipeline.py").write_text(_USE_CODE)
     if form.locked:
@@ -207,7 +215,10 @@ def _helper_module_seed(form: _Form, directory: pathlib.Path) -> None:
         (root / _MODULE).mkdir()
         (root / _MODULE / "__init__.py").write_text(_BODY)
     else:
+        (root / form.tracked).parent.mkdir(exist_ok=True)
         (root / form.tracked).write_text(_BODY)
+    if form.linked:
+        (root / f"{_MODULE}.py").symlink_to(form.tracked)
     helpers.ok(_helper_pivot(root, "track", form.tracked))
     assert (root / f"{form.tracked}.pvt").is_file()
     helpers.ok(helpers.run_cli(root, agreement._home(root), "git", "add", "-A"))
@@ -343,6 +354,8 @@ def _helper_assert_predictions(
         pytest.param(_GP, False, id="GP0-package-present"),
         pytest.param(_GL, True, id="GL1-locked-restored-file"),
         pytest.param(_GL, False, id="GL0-locked-file-present"),
+        pytest.param(_GD, True, id="GD1-dangling-link-restored"),
+        pytest.param(_GD, False, id="GD0-link-target-present"),
     ],
 )
 def test_predictions_find_a_body_imported_module_the_start_restores(
@@ -354,7 +367,8 @@ def test_predictions_find_a_body_imported_module_the_start_restores(
 ) -> None:
     """Every prediction refuses p/use as the run does once its start restored ``gen_mod``: a
     prediction made before the restore finds the module the restore leaves, a package's
-    ``__init__.py`` included, and does not reuse a cached manifest that named it by name."""
+    ``__init__.py`` included, and a link to the restored file that dangles on the disk, and does
+    not reuse a cached manifest that named it by name."""
     root = _helper_module_project(projects, tmp_path, form, missing=missing)
     command = _FAMILIES[family]
     extra_env = _helper_metrics_env(form)

@@ -113,6 +113,31 @@ def test_a_module_the_run_removes_is_not_located_through_the_view(
     assert loaded_source.find_worker_spec(_MODULE, view) == loaded_source.WorkerSpec(None, None)
 
 
+def test_a_dangling_link_a_restore_makes_whole_is_located_through_the_view(
+    search: pathlib.Path,
+) -> None:
+    """A module file that is a link to a file the run's restore writes, dangling on the disk, is
+    the user module the finder locates through the view, by the link, for the walk and for a
+    worker, whose origin is the restored target; the disk locates none."""
+    target = search.parent / "data" / f"{_MODULE}.py"
+    (search / f"{_MODULE}.py").symlink_to(f"../data/{_MODULE}.py")
+    importlib.invalidate_caches()
+    view = workspace.Foreseen.empty()
+    view.restore(target, _FILE)
+
+    spec = fingerprint.path_spec(_MODULE, [str(search)], view)
+
+    assert spec is not None and spec.origin == str(search / f"{_MODULE}.py"), spec
+    assert fingerprint._is_user_module_name(_MODULE, view)
+    assert not fingerprint._is_user_module_name(_MODULE)
+    assert loaded_source.find_worker_spec(_MODULE, view) == loaded_source.WorkerSpec(
+        ("file", str(target)), str(search / f"{_MODULE}.py")
+    )
+    assert loaded_source.find_worker_spec(_MODULE, workspace.DISK) == loaded_source.WorkerSpec(
+        None, None
+    )
+
+
 def test_a_view_that_touches_no_entry_of_the_module_answers_as_the_disk(
     search: pathlib.Path,
 ) -> None:
