@@ -135,6 +135,20 @@ _CASES = {
         },
         args=("repro",),
     ),
+    "name-defined-twice": _Case(
+        doc="`<n> objects under the manifest key '<key>' differ in entry '<entry>'`",
+        observed="2 objects under the manifest key 'func:pipeline.scale' differ in entry "
+        + "'default:pipeline.scale.factor'",
+        files={
+            "pipeline.py": _HEAD
+            + "def scale(x, factor=2):\n    return x * factor\n\n\ndouble = scale\n\n\n"
+            + "def scale(x, factor=3):\n    return x * factor\n\n\n"
+            + "@stage\ndef s(raw: pd.DataFrame) -> pd.DataFrame:\n"
+            + "    return scale(double(raw))\n\n\n"
+            + 'with Pipeline("demo") as pipeline:\n    s(pipeline.input("t.csv"))\n'
+        },
+        args=("repro",),
+    ),
     "missing-input": _Case(
         doc="`depends on input '<name>' (path data/raw/<name>), which does not exist`",
         observed="depends on input 'left.csv' (path data/raw/left.csv), which does not exist",

@@ -71,6 +71,15 @@ only by the maintainer's decision, and the pull request that changes a rule says
 - A soundness risk (a change could go undetected) is an error; a noise risk (only spurious
   reruns) is a warning. Collect every fingerprinting error before reporting; each message names
   the captured variable or type and suggests `StageParams`.
+- A stage is refused when two or more distinct objects it reaches take one manifest key (a name
+  defined twice in one module, classes that one factory makes) and their values under one entry
+  of that key differ: a manifest holds one value per entry, so a change to another object's
+  value could go undetected. An object that holds the item but records no entry for it, such as
+  a default equal to its literal, counts as an explicit absence, which differs from a recorded
+  value. Objects whose values are all equal, and `@overload` functions, pass. The check compares
+  only the values the walk already records. This rule is the maintainer's decision (his answer,
+  "Refuse duplicates (except @overload)":
+  `dispatch://BET-36/ask/8542adbc-500c-4244-9ff1-2e9a3acf83fb#b-b5`).
 - Unsafe fingerprinting is opt-in through one config flag, `core.unsafe_fingerprinting` (or
   `PIVOT_UNSAFE_FINGERPRINTING=1`); the default is strict. The only other ways out of AST
   fingerprinting are two decorators: `@no_fingerprint` on a stage, and `@fingerprint_by_name`

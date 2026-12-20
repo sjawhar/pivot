@@ -6167,20 +6167,20 @@ def test_function_hash_lookup_reads_the_current_projects_state_db(
     for root in (first, second):
         (root / ".pivot").mkdir(parents=True)
         (root / "moved_stage.py").write_text(source)
-    planted: fingerprint.AstHashEntry = (
-        "moved_stage.py",
-        xxhash.xxh64(source.encode()).hexdigest(),
-        "build",
-        fingerprint._PYTHON_VERSION,
-        fingerprint._CACHE_SCHEMA_VERSION,
-        "5ec0d5ec0d5ec0d0",
-    )
-    with state_mod.StateDB(second / ".pivot") as db:
-        db.save_ast_hash_many([planted])
     try:
         monkeypatch.setattr(project, "_project_root_cache", first)
         built = _helper_import_fresh("moved_stage", first / "moved_stage.py").build
         fingerprint.hash_function_ast(built)
+        planted: fingerprint.AstHashEntry = (
+            "moved_stage.py",
+            xxhash.xxh64(source.encode()).hexdigest(),
+            fingerprint._ast_cache_name(built),
+            fingerprint._PYTHON_VERSION,
+            fingerprint._CACHE_SCHEMA_VERSION,
+            "5ec0d5ec0d5ec0d0",
+        )
+        with state_mod.StateDB(second / ".pivot") as db:
+            db.save_ast_hash_many([planted])
 
         monkeypatch.setattr(project, "_project_root_cache", second)
         moved = _helper_import_fresh("moved_stage", second / "moved_stage.py").build

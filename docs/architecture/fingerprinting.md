@@ -544,8 +544,9 @@ file name gives a function the same code as the file's:
 - The bounds and constraints of such a function's type parameters are read from the file's text,
   not from the function.
 - Such a function and the file's own function of the same qualified name take the same manifest
-  key. When one stage reaches both, the manifest keeps the entries of the one it reaches first,
-  so a later change to a default of the other changes no manifest.
+  key. When one stage reaches both and their values under one entry differ, the stage is refused,
+  and the error says that both claim the file's definition
+  ([Objects That Share a Manifest Key](#objects-that-share-a-manifest-key)).
 
 An ordinary edit of an annotation or a bound changes the file's bytes, so the stages that use the
 file rerun. Even for such a function, other annotations, bounds or constraints change behavior
@@ -1535,6 +1536,11 @@ Fingerprinting uses several `WeakKeyDictionary` caches to avoid repeated expensi
 
 These caches use weak references, so entries are automatically cleaned up when functions are garbage collected. They have no lock. Stages are fingerprinted in the `pivot` process, never in a worker (each worker process has its own memory), on the thread that asks: `pivot status` and `pivot commit` on their main thread, the engine's skip check and watched startup snapshot in anyio worker threads (`anyio.to_thread.run_sync`), a stage that the skip check did not fingerprint (under `--force`, or with no lock yet) on the engine's event loop when it is sent to a worker (`executor.core.prepare_worker_info`), a watch reload in a daemon thread; each of these asks for one stage at a time. An engine that serves RPC (`pivot repro --tui`, `pivot repro --watch --serve`, `pivot run --tui`) is the exception: it fingerprints for an `explain` request on its event loop (`engine.stage_queries.explain`) and for a `commit` request in a worker thread, waiting only for the startup snapshot and a reload (`Engine.wait_for_fingerprints`), so either can fingerprint while a run's skip check, or the other request, fingerprints on another thread, and the two share these caches.
 
+The persistent AST-hash cache (`fp:`) keys each function's or class's hash by its file, the digest
+of the file's content, its qualified name with its definition's first line (`_ast_cache_name`),
+the Python version and `_CACHE_SCHEMA_VERSION`. Two definitions of one qualified name in one file
+keep their own hashes; the objects one definition makes share its hash, as they share its code.
+
 Persistent `fp:` and `sm:` cache writes queue immutable rows per producing state directory.
 Rows stay visible until a write commits, so exit can persist a batch an abandonable reload
 has not written. A lazy iterable snapshots row references only inside StateDB writer exclusion;
@@ -1571,6 +1577,79 @@ The fingerprint manifest uses prefixed keys to distinguish different types of tr
 | `owner:` | `owner:[<module or null>,<ordinary key>]`: lossless code-hash coverage when a reached callable's source module differs from its ordinary key label or multiple distinct code hashes collide on one ordinary key. `null` records a source-free callable's code hash without claiming module ownership. `api.manifest_value` raises `ValueError` for `owner:` keys. | `owner:["helpers","dep:data:func:loaders.read.<wrapper>"]` |
 | `schema:` | Pydantic model JSON schema | `schema:myproject.params.TrainParams` |
 | `builtin:` | Built-in types (for deterministic hashing) | `builtin:list` |
+
+## Objects That Share a Manifest Key
+
+A node's key names its object by module and qualified name, or by the binding a stage reaches it
+through, so distinct objects can take one key: a name defined twice in one module, the classes one
+factory makes and their methods, classes made without a class statement, the functions that objects
+under one key hold, a wrapper made without `functools.wraps` that shares its function's key, a
+function compiled from other text under a preloaded module's file name beside the file's own, and
+two modules loaded from two files under one name. A manifest keeps one value per entry, so a stage
+whose objects under one key hold different values is refused, a rule of [Design
+Decisions](../design/decisions.md).
+
+Each value entry is written through `_write_value`, which records an observation beside it: the
+object that holds the value (the node's object, or the class or the module whose attribute a
+function reads, `_value_holder`; a bound method's writes are its function's), the key its producer
+built the entry from (that class's or module's, the module's for a function's globals,
+`_globals_module`, else the node's), the walk path of the write, and the text written. An item an
+object holds but writes no entry for goes through `_write_absence` as an `_Absence`: a default
+equal to the literal its `def` writes, which carries that literal; a default of artifact handles,
+whose paths the registry records; a `logging.Logger`; a user function or class, which its own
+code key records; a library module, which a worker imports by the name the absence carries, and a
+user module; and a library callable or a
+`functools.partial`, which `ext:` or `partial:` entries record. Each is written under the
+binding's own key, `default:` where its producer writes the binding's values there (a default
+argument, a dataclass field's default factory, a wrapper's `__wrapped__`), else `const:`, so it
+meets what another object holds there, except a scalar that a dataclass field's default factory or
+a wrapper's `__wrapped__` holds, which is written under `const:`. Objects meet under one key in
+two places: inside one node, where a key comes from the caller's binding (`const:`, `ext:`,
+`partial:`) and a function reads one attribute of two classes or two modules, and at the join,
+where `_project` unions the nodes it reaches. `_project` gathers the observations of every reached
+node by key and compares those of distinct objects (`_same_observation`): written texts by
+equality, absences by kind and by the name a library module's carries,
+and the literals of two literal absences as `equals_literal`
+compares them, so `{1, 9}` equals `{9, 1}` and `(1,)` differs from `(True,)`. A written value
+never equals an absence. The walk reaches only the final definition of an `@overload` function,
+so its stubs never meet it. The check reads only what the walk records and traverses no value.
+
+A difference is a downgradable refusal (`_shared_key_message`), reported with the stage's other
+refusals. It is built only from what the join recorded (`_Held`). It names the key the writes were
+built from, or each one where they differ, never the key of a node that only reads the value; the
+entry; and each object, sorted by file and line, with its definition (file and first line; a module
+is named by its file, a class made without a class statement has none, and a wrapper with no code of
+its own, such as an `lru_cache` wrapper, takes its function's, or none once it wraps none) and the
+path the stage reached it through. Its fix follows what made the objects share the key. A fix is
+given only where its condition holds on what the join recorded, for two objects whose values differ,
+and the first rule that holds decides. Writes all built from module keys come from modules loaded
+under one name, as a module holds one value of each global and attribute, so each module takes a
+name of its own. Where the key lies under the key of a class or a function that distinct objects
+share, and two or more of them each hold an object whose write differs (reach it through edges
+whose keys extend their own) while none holds two whose writes differ, as for closures that a class
+defined twice holds, those owners are named and decide by the rules that follow, the outermost such
+key first (keys of different names nest, an entry being a name and an item, so their owners lie at
+or above the shortest name); an outer definition that made none of the objects, or that made two
+of them, does not decide. A function whose writes are built from its own `func:` key wraps another
+object whose value differs: reached through a method, also where it is reached another way too, it
+keeps the key of the function it wraps whether or not it applies `functools.wraps`, so where it
+applies it (its node a bound method whose `wr` edge reaches the other) it is to be reached through a
+module-level name; reached only otherwise, where its node holds the other through the closure cells
+and defaults of its node and of each node they reach, there itself, as a partial's function or
+through an `lru_cache` wrapper, it takes `functools.wraps` (an object reached through a global is
+not held, and a module in a cell, which makes no node, wraps nothing). Classes made without a class
+statement take a class statement each; objects of one kind at one real source line take a
+definition of their own; two objects whose values differ take a rename where their writes are
+built from different keys, which meet only in the entry's text, or where they are definitions of
+one name at different places, each a real source line or a class made without a class statement
+(a wrapper that wraps no function has a place Pivot cannot see). Where no rule holds, Pivot cannot
+tell which object to change, and the error says so and gives only the StageParams fix. Where two
+causes meet in one entry, the error gives the fix of one, and the error that follows that fix gives
+the other's.
+Building the error indexes the reached nodes once per projection, so each owner's objects are found
+once. Under `core.unsafe_fingerprinting` the refusal is a warning and the manifest keeps the last
+write inside one node, the first reached at the join. Manifests cached under a
+`_CACHE_SCHEMA_VERSION` below 50 hold no such check and are not read.
 
 ## Comparison with Other Tools
 
