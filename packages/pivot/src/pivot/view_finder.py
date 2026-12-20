@@ -83,8 +83,19 @@ class ViewBackend:
 def overlay(
     foresee: lock.ForeseenStores | None, observe: Observer | None = None
 ) -> restored_load.Overlay:
-    """The same entry lookup used by both children, backed by the parent's view."""
-    return restored_load.Overlay(ViewBackend(foresee), observe, archive_spec=restored_archive.spec)
+    """The same entry lookup used by both children, backed by the parent's view. Each search
+    path entry's finder is the one a new worker would ask (`import_origin.entry_finder`): a
+    relative entry's finder this process holds searches the directory it was made in."""
+    return restored_load.Overlay(
+        ViewBackend(foresee),
+        observe,
+        archive_spec=restored_archive.spec,
+        importer=_worker_entry_finder,
+    )
+
+
+def _worker_entry_finder(entry: str) -> object:
+    return import_origin.entry_finder(entry)[0]
 
 
 def entry_answer(path: str, foresee: lock.ForeseenStores | None) -> object:

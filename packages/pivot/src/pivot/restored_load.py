@@ -478,20 +478,25 @@ class RecordsBackend:
 
 class Overlay:
     """The one filesystem and editable lookup path used by a parent view and both children.
-    The backend supplies component facts and bytes; `observe` receives each fact actually read."""
+    The backend supplies component facts and bytes; `observe` receives each fact actually read.
+    `importer` gives the finder of a search path entry; the interpreter's own
+    (`PathFinder._path_importer_cache`) where none is given, as a child's imports ask it."""
 
     def __init__(
         self,
         backend: "Any",
         observe: "Callable[[str, str, object], None] | None" = None,
         archive_spec: "Callable[[bytes, str, str, str], importlib.machinery.ModuleSpec | None] | None" = None,
+        importer: "Callable[[str], Any] | None" = None,
     ) -> None:
         self.backend: Any = backend
         self.observe: Callable[[str, str, object], None] | None = observe
         self.archive_spec: (
             Callable[[bytes, str, str, str], importlib.machinery.ModuleSpec | None] | None
         ) = archive_spec
-        self._importer: Callable[[str], Any] = _external.PathFinder._path_importer_cache
+        self._importer: Callable[[str], Any] = (
+            _external.PathFinder._path_importer_cache if importer is None else importer
+        )
         self._tool: int | None = None
         self._owns_tool: bool = False
         self._started: Callable[..., None] | None = None
