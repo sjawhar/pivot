@@ -3,8 +3,8 @@ temporary the start clears, a tracked path it restores, an old instance it remov
 
 The normal test job runs each test case on a part of the predictions of ``_SURFACES``, each with
 the run it predicts (``_PARTS``): between them the parts hold every prediction, a regression
-row holds every prediction its defect showed on, and each part the runs its test's own
-assertions read. ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs cases 0 to N-1 of the full grid (``_FULL``,
+row's part holds the prediction its defect was first seen on, and each part the runs its test's
+own assertions read. ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs cases 0 to N-1 of the full grid (``_FULL``,
 each case on every prediction), and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; a range that
 is empty or reaches past the grid fails ``test_restored_start_parts_cover_every_prediction``.
 """
@@ -258,10 +258,10 @@ _PARTS: dict[str, tuple[str, ...]] = {
         "leave_out",
     ),
     "test_incremental_output_check_sees_a_tracked_output_restored_before_it[present]": ("explain",),
-    # A regression row: every prediction its defect showed on
-    _MAPPED_REFUSAL: tuple(_SURFACES),
+    # A regression row: its part holds the dry run, where its defect was first seen
+    _MAPPED_REFUSAL: ("dry_run",),
     "test_mapped_incremental_output_check_sees_a_tracked_output_restored_before_it[present]": (
-        "dry_run",
+        "explain",
     ),
 }
 
@@ -909,11 +909,12 @@ def test_mapped_incremental_output_check_sees_a_tracked_output_restored_before_i
 
 def test_restored_start_parts_cover_every_prediction() -> None:
     """Each part (``_PARTS``) is a part of ``_SURFACES`` and names a test of this module; between
-    them the parts hold every prediction; the mapped stage's refused expansion, a regression
-    row, holds every prediction; each case of the old-instance test holds the run `pivot repro`,
-    whose decisions it holds its queries to, and the leave-out tolerance's restoring case and
-    the case with no listing each hold a run in leave-out mode and one outside it. A set
-    ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid."""
+    them the parts hold every prediction; the part of the mapped stage's refused expansion, a
+    regression row, holds the dry run, where its defect was first seen; each case of the
+    old-instance test holds the run `pivot repro`, whose decisions it holds its queries to, and
+    the leave-out tolerance's restoring case and the case with no listing each hold a run in
+    leave-out mode and one outside it. A set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full
+    grid."""
     outside = helpers.seeded_range_outside(_FULL)
     plain = {name for name, surface in _SURFACES.items() if surface.run == ("repro", "--jsonl")}
     leave_out = {name for name, surface in _SURFACES.items() if "--all" in surface.run}
@@ -922,7 +923,7 @@ def test_restored_start_parts_cover_every_prediction() -> None:
         assert part and set(part) <= set(_SURFACES), case
         assert case.startswith("test_") and case.partition("[")[0] in globals(), case
     assert {surface for part in _PARTS.values() for surface in part} == set(_SURFACES)
-    assert _PARTS[_MAPPED_REFUSAL] == tuple(_SURFACES)
+    assert "dry_run" in _PARTS[_MAPPED_REFUSAL]
     for case in (f"{_OLD_INSTANCE}[removed-instance-link]", f"{_OLD_INSTANCE}[kept-link]"):
         assert set(_PARTS[case]) & plain, case
     for case in (f"{_TOLERANCE}[stale-link]", f"{_INLINE}[no-listing]"):

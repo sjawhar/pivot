@@ -25,6 +25,36 @@ if TYPE_CHECKING:
 bucket = walk.bucket
 
 type _Evidence = Literal["lock-listing", "current-content", "no-commit-link"]
+_EVIDENCE: tuple[_Evidence, ...] = ("lock-listing", "current-content", "no-commit-link")
+
+# The predictions (``walk._PREDICTIONS``) each case of the tests that compare them with the run
+# reads in the normal test job, by its node name; between them the parts read each one
+_PARTS: dict[str, tuple[str, ...]] = {
+    "test_downloaded_ownership_evidence_matches_repro[lock-listing]": ("status",),
+    "test_downloaded_ownership_evidence_matches_repro[current-content]": ("dry_run",),
+    "test_downloaded_ownership_evidence_matches_repro[no-commit-link]": ("leave_out",),
+    "test_downloaded_ownership_evidence_does_not_claim_an_unlisted_user_sidecar": ("api",),
+    "test_a_sidecar_linked_to_an_object_an_earlier_row_downloads_is_read_as_repro_reads_it"
+    + "[names-the-output]": ("dry_run",),
+    "test_a_sidecar_linked_to_an_object_an_earlier_row_downloads_is_read_as_repro_reads_it"
+    + "[names-another-path]": ("status",),
+    "test_a_sidecar_linked_to_an_object_an_earlier_row_downloads_is_read_as_repro_reads_it"
+    + "[not-a-pvt]": ("leave_out",),
+}
+
+# The full grid: each of those cases, reading every prediction
+_FULL = list(_PARTS)
+
+# The cases of the range PIVOT_DIFFERENTIAL_SEEDS names, which read every prediction
+_SEEDED = helpers.seeded_cases(_FULL, [])
+
+
+def _surfaces(request: pytest.FixtureRequest) -> tuple[str, ...]:
+    """The predictions the case of ``request`` reads: every one (``walk._PREDICTIONS``) where the
+    range ``PIVOT_DIFFERENTIAL_SEEDS`` names takes it, else its part (``_PARTS``)."""
+    case = request.node.name
+    return walk._PREDICTIONS if case in _SEEDED else _PARTS[case]
+
 
 _PIPELINE = """\
 from typing import Annotated
@@ -106,14 +136,16 @@ def _helper_pending_ownership(
     return output
 
 
-@pytest.mark.parametrize("evidence", ["lock-listing", "current-content", "no-commit-link"])
+@pytest.mark.parametrize("evidence", _EVIDENCE)
 def test_downloaded_ownership_evidence_matches_repro(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
     bucket: helpers.S3Bucket,
     evidence: _Evidence,
+    request: pytest.FixtureRequest,
 ) -> None:
-    """An earlier row downloads the ownership evidence a later directory restore reads."""
+    """An earlier row downloads the ownership evidence a later directory restore reads. Each
+    prediction the case reads (``_PARTS``) agrees with the run."""
     old = yaml.safe_dump(_helper_tree("old\n"))
     with walk._clone(
         runner,
@@ -127,7 +159,7 @@ def test_downloaded_ownership_evidence_matches_repro(
         dry_run = walk._invoke(runner, "repro", "--dry-run", "--json", "--remote-run-cache")
         foreseen = json.loads(dry_run.stdout)["stages"]["p/b"]
         assert "value.txt" not in foreseen["reason"], foreseen
-        predicted, ran = walk._helper_every_outcome(runner, root, surfaces=walk._PREDICTIONS)
+        predicted, ran = walk._helper_every_outcome(runner, root, surfaces=_surfaces(request))
 
         assert {stage: outcome for stage, (outcome, _) in ran.items()} == {
             "p/a": "run_cache",
@@ -139,13 +171,17 @@ def test_downloaded_ownership_evidence_matches_repro(
 
 
 def test_downloaded_ownership_evidence_does_not_claim_an_unlisted_user_sidecar(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path, bucket: helpers.S3Bucket
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    bucket: helpers.S3Bucket,
+    request: pytest.FixtureRequest,
 ) -> None:
     """A user's tracked file and its sidecar sit in p/b's output, recorded by no lock, row or
     record of p/b. The decision still takes p/b's remote row, and the restore refuses at its
     ownership check, a failure of the step that keeps the decided outcome (``run_cache``) on
-    every surface; the user's files and the old output stay. A prediction that claimed the
-    user's sidecar from what an earlier row downloads would foresee the restore instead."""
+    each prediction the case reads (``_PARTS``); the user's files and the old output stay. A
+    prediction that claimed the user's sidecar from what an earlier row downloads would foresee
+    the restore instead, as the dry run's reason for p/b shows."""
     old = yaml.safe_dump(_helper_tree("old\n"))
     with walk._clone(
         runner,
@@ -162,7 +198,7 @@ def test_downloaded_ownership_evidence_does_not_claim_an_unlisted_user_sidecar(
         (output / "user.txt.pvt").write_text(user_sidecar)
         dry_run = walk._invoke(runner, "repro", "--dry-run", "--json", "--remote-run-cache")
         foreseen = json.loads(dry_run.stdout)["stages"]["p/b"]
-        predicted, ran = walk._helper_every_outcome(runner, root, surfaces=walk._PREDICTIONS)
+        predicted, ran = walk._helper_every_outcome(runner, root, surfaces=_surfaces(request))
 
         assert ran["p/a"][0] == "run_cache"
         assert ran["p/b"][0] == "run_cache"
@@ -235,24 +271,47 @@ def test_a_sidecar_linked_to_an_object_an_earlier_row_downloads_is_read_as_repro
     bucket: helpers.S3Bucket,
     text: str,
     refused: bool,
+    request: pytest.FixtureRequest,
 ) -> None:
     """p/b's output is missing and its sidecar is a symlink to p/a's object K, which only p/a's
     remote row brings. The run downloads K with that row, then reads the sidecar through the link
     before it restores p/b: K's bytes as a .pvt naming p/b's output, or bytes that are no .pvt,
-    refuse the restore, and a .pvt naming another path lets it through. Every prediction reads
-    K's bytes from the remote and agrees: in each outcome, in the dry run's reason for p/b, and
-    in what the run leaves."""
+    refuse the restore, and a .pvt naming another path lets it through. Each prediction the case
+    reads (``_PARTS``) reads K's bytes from the remote and agrees in each outcome, the dry run in
+    its reason for p/b too, and the run leaves the output as foreseen."""
     files = {"data/raw/a.txt": text, "data/raw/b.yaml": yaml.safe_dump({"value.txt": "v\n"})}
     with walk._clone(runner, tmp_path, bucket.remote.url, _LINKED_PIPELINE, files) as root:
         walk._helper_config(root, bucket.remote.url, cache={"checkout_mode": ["copy"]})
         output = _helper_linked_sidecar(runner, root)
         dry_run = walk._invoke(runner, "repro", "--dry-run", "--json", "--remote-run-cache")
         foreseen = json.loads(dry_run.stdout)["stages"]["p/b"]
-        predicted, ran = walk._helper_every_outcome(runner, root, surfaces=walk._PREDICTIONS)
+        predicted, ran = walk._helper_every_outcome(runner, root, surfaces=_surfaces(request))
 
         walk._helper_assert_every_agrees(predicted, ran)
         assert ("data/p/b.pvt" in foreseen["reason"]) is refused, foreseen
         assert output.exists() is not refused
+
+
+def test_published_ownership_parts_cover_every_prediction() -> None:
+    """Each case of the tests above has a part (``_PARTS``) of the predictions, never empty, and
+    no part names another case; between them the parts read each prediction. A range
+    ``PIVOT_DIFFERENTIAL_SEEDS`` names is one of the full grid (``_FULL``)."""
+    evidence_test = test_downloaded_ownership_evidence_matches_repro.__name__
+    linked_test = (
+        test_a_sidecar_linked_to_an_object_an_earlier_row_downloads_is_read_as_repro_reads_it
+    ).__name__
+    cases = {
+        *(f"{evidence_test}[{evidence}]" for evidence in _EVIDENCE),
+        test_downloaded_ownership_evidence_does_not_claim_an_unlisted_user_sidecar.__name__,
+        *(f"{linked_test}[{param.id}]" for param in _LINKED_OBJECTS),
+    }
+    outside = helpers.seeded_range_outside(_FULL)
+
+    assert set(_PARTS) == cases
+    for case, part in _PARTS.items():
+        assert part and set(part) <= set(walk._PREDICTIONS), case
+    assert {surface for part in _PARTS.values() for surface in part} == set(walk._PREDICTIONS)
+    assert outside is None, outside
 
 
 @pytest.mark.parametrize("recorded", [None, "abcdef0000000001"], ids=["absent", "mismatched"])

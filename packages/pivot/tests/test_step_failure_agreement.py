@@ -11,14 +11,15 @@ objects and row there, and clone B, at another path, holds the project alone. A 
 a remote is built once a session, by the installed `pivot`. The surfaces read one copy of an
 input's project, and each run takes a copy of its own.
 
-The normal test job reads every surface and makes every run of the inputs of ``_EVERY_SURFACE``,
-and reads each other input on its part of the surfaces (``_PARTS``). ``PIVOT_DIFFERENTIAL_SEEDS=N``
-runs cases 0 to N-1 of the full grid (``_FULL``: each input on every surface, with every run) in
-place of those inputs' fixed cases, and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; each
-other input runs as in the normal test job. A value that is neither fails the run. Every module
-a test file imports reads the one variable, so each module takes the part of the range inside
-its own grid, and only the coverage test of the module being run fails on a range that is empty
-or reaches past its grid.
+The normal test job reads each input on its part of the surfaces, with its part of the runs
+(``_PARTS``): between them the parts read every surface and make every run, and so do the parts
+of the regression rows alone (``_REGRESSION_ROWS``). ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs cases 0
+to N-1 of the full grid (``_FULL``: each input on every surface, with every run) in place of
+those inputs' fixed cases, and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; each other input
+runs as in the normal test job. A value that is neither fails the run. Every module a test file
+imports reads the one variable, so each module takes the part of the range inside its own grid,
+and only the coverage test of the module being run fails on a range that is empty or reaches
+past its grid.
 """
 
 from __future__ import annotations
@@ -1124,7 +1125,7 @@ _FULL = [
 ]
 """Each input on every surface, with every run."""
 
-_EVERY_SURFACE = frozenset(
+_REGRESSION_ROWS = frozenset(
     {
         "unreadable-object",
         "read-only-mount",
@@ -1134,11 +1135,27 @@ _EVERY_SURFACE = frozenset(
         "remote-row-unrecorded-empty-directory",
     }
 )
-"""The inputs the normal test job reads on every surface and runs with every run: a matching
-lock whose restore fails after its decision, and a remote row whose restore fails after its
-decision or that the run gives up before any step fails."""
+"""The inputs written to catch a fixed defect: a matching lock whose restore fails after its
+decision, and a remote row whose restore fails after its decision or that the run gives up
+before any step fails. Every surface runs the one decision, so each still fails on its part;
+between them their parts read every surface and make every run."""
 
 _PARTS: dict[str, tuple[tuple[str, ...], tuple[_Command, ...]]] = {
+    "unreadable-object": (("run --explain", "run --dry-run", "verify"), (_KEPT_GOING, _RUN)),
+    "read-only-mount": (("run --dry-run --json", "the RPC explain"), (_KEPT_GOING, _RUN)),
+    "remote-row-read-only-output": (
+        ("stage_decisions", "status --json", "pull --remote-run-cache"),
+        (_KEPT_GOING, _REPRO),
+    ),
+    "remote-row-read-only-output-objects-cached": (
+        ("status --explain --json", "repro --explain"),
+        (_KEPT_GOING,),
+    ),
+    "remote-row-unclassifiable-link": (("status", "repro --dry-run --json"), (_KEPT_GOING,)),
+    "remote-row-unrecorded-empty-directory": (
+        ("status --explain", "repro --dry-run", "pull --remote-run-cache"),
+        (_KEPT_GOING,),
+    ),
     "another-users-directory-owner-bit-set": (
         ("stage_decisions", "status", "run --explain", "the RPC explain"),
         _RUNS,
@@ -1170,16 +1187,15 @@ _PARTS: dict[str, tuple[tuple[str, ...], tuple[_Command, ...]]] = {
         (_KEPT_GOING,),
     ),
 }
-"""The surfaces the normal test job reads each other input on, beside the leave-out dry run, and
-its runs. A remote row meets its fault only on a surface that reads the remote's rows, so the
-parts of the two remote rows hold only such surfaces and are run with the keep-going run alone."""
+"""The surfaces the normal test job reads each input on, beside the leave-out dry run, and its
+runs. A remote row meets its fault only on a surface that reads the remote's rows, so the parts
+of the remote rows hold only such surfaces and are run with the keep-going run, and the
+surfaces that read no row are the local inputs', run with `pivot run` beside it."""
 
 
 def _fixed(param: ParameterSet) -> ParameterSet:
-    """``param``, a case of the full grid, as the normal test job runs it: on every surface, or
-    on its part (``_PARTS``) with the leave-out dry run."""
-    if param.id not in _PARTS:
-        return param
+    """``param``, a case of the full grid, as the normal test job runs it: on its part
+    (``_PARTS``), with the leave-out dry run."""
     surfaces, commands = _PARTS[str(param.id)]
     return pytest.param(
         param.values[0],
@@ -1255,18 +1271,22 @@ def test_a_step_that_fails_after_its_decision_ends_alike_on_every_surface(
 def test_step_failure_fixed_cases_cover_every_input_surface_and_run() -> None:
     """The fixed cases are those of the full grid, each on surfaces and with runs of its case
     there, the keep-going run first and the leave-out dry run among the surfaces, and a run that
-    reads no remote row wherever a surface reads none. They read the inputs of ``_EVERY_SURFACE``,
-    and only those, on every surface with every run, and hold between them every surface and
-    every run. The cases this run takes (``_cases``) hold each input once, on its fixed case's
-    surfaces with its runs at least. A set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full
-    grid."""
+    reads no remote row wherever a surface reads none. Each input has a part, none reads every
+    surface with every run, and the parts hold between them every surface and every run, as the
+    regression rows' parts alone do (``_REGRESSION_ROWS``). The cases this run takes
+    (``_cases``) hold each input once, on its fixed case's surfaces with its runs at least. A set
+    ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid."""
     full = {param.id: cast("_Values", param.values) for param in _FULL}
     fixed = {param.id: cast("_Values", _fixed(param).values) for param in _FULL}
-    every = {name for name, values in fixed.items() if values == full[name]}
     taken = {param.id: cast("_Values", param.values) for param in _cases()}
     outside = helpers.seeded_range_outside(_FULL)
 
-    assert every == _EVERY_SURFACE
+    assert set(_PARTS) == set(full)
+    assert [name for name, values in fixed.items() if values == full[name]] == []
+    assert set(full) >= _REGRESSION_ROWS
+    regression = [values for name, values in fixed.items() if name in _REGRESSION_ROWS]
+    assert {label for _, surfaces, _ in regression for label in surfaces} == set(_SURFACES)
+    assert {command for _, _, commands in regression for command in commands} == set(_RUNS)
     for name, (_, surfaces, commands) in fixed.items():
         assert set(surfaces) <= set(_SURFACES), name
         assert set(commands) <= set(_RUNS), name

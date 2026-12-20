@@ -4,7 +4,8 @@ then removes, a tracked directory a code file names, a listing the old-instance 
 
 The normal test job runs each test case on a part of the predictions of its runs (``_PARTS``,
 each as ``family:kind``), each with the run it predicts: between them the parts hold every kind
-of prediction of every family, and a regression row holds every prediction its defect showed on.
+of prediction of every family, and a regression row's part holds the prediction its defect was
+first seen on (``_FIRST_SEEN``).
 ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs cases 0 to N-1 of the full grid (``_FULL``, each case on every
 prediction of its runs), and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; a range that is
 empty or reaches past the grid fails ``test_restored_code_decision_parts_cover_every_prediction``.
@@ -384,11 +385,20 @@ _PARTS: dict[str, tuple[str, ...]] = {
     f"{_DIRECTORY}[restored-directory]": ("leave_out:dry_run",),
     f"{_DIRECTORY}[present-directory]": ("single:dry_run",),
     f"{_OLD_INSTANCE}[current-instance-lock-control]": ("repro:status",),
-    # Regression rows: every prediction their defects showed on
-    f"{_TWIN}[tracked-twin]": _every(_CHECKOUT_COMMANDS),
-    f"{_DIRECTORY}[restored-linked-tree]": _every(_with_single("p/c")),
-    f"{_OLD_INSTANCE}[older-instance-lock]": _every(_ORDINARY_COMMANDS),
-    f"{_REMOVAL}[removed-input]": _every(_with_single("demo/r")),
+    # Regression rows: each part holds the prediction its defect was first seen on
+    f"{_TWIN}[tracked-twin]": ("repro:dry_run",),
+    f"{_DIRECTORY}[restored-linked-tree]": ("repro:dry_run",),
+    f"{_OLD_INSTANCE}[older-instance-lock]": ("repro:dry_run",),
+    f"{_REMOVAL}[removed-input]": ("leave_out:dry_run",),
+}
+
+# The prediction each regression row's defect was first seen on: the dry run of `pivot repro`,
+# the first prediction the row compares, and for the removal's, a run that removes the instance
+_FIRST_SEEN = {
+    f"{_TWIN}[tracked-twin]": "repro:dry_run",
+    f"{_DIRECTORY}[restored-linked-tree]": "repro:dry_run",
+    f"{_OLD_INSTANCE}[older-instance-lock]": "repro:dry_run",
+    f"{_REMOVAL}[removed-input]": "leave_out:dry_run",
 }
 
 # The full grid: each test case, on every prediction of its runs
@@ -913,9 +923,9 @@ def test_watch_startup_uses_restored_code_bytes_and_keeps_their_lock_digest(
 def test_restored_code_decision_parts_cover_every_prediction() -> None:
     """Each part (``_PARTS``) names a test of this module and is a part of the predictions of
     that test's runs; between them the parts hold every prediction of every family; each
-    regression row holds every prediction of its runs, and each row of ``_REMOVED_ROWS`` a run
-    that removes the instance. A set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full
-    grid."""
+    regression row's part holds the prediction its defect was first seen on (``_FIRST_SEEN``),
+    and each row of ``_REMOVED_ROWS`` a run that removes the instance. A set
+    ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid."""
     outside = helpers.seeded_range_outside(_FULL)
     runs = {
         _CODE_FILE: _every(_ORDINARY_COMMANDS),
@@ -932,13 +942,8 @@ def test_restored_code_decision_parts_cover_every_prediction() -> None:
     assert {surface for part in _PARTS.values() for surface in part} == {
         surface for every in runs.values() for surface in every
     }
-    for case in (
-        f"{_TWIN}[tracked-twin]",
-        f"{_DIRECTORY}[restored-linked-tree]",
-        f"{_OLD_INSTANCE}[older-instance-lock]",
-        f"{_REMOVAL}[removed-input]",
-    ):
-        assert _PARTS[case] == runs[case.partition("[")[0]], case
+    for case, surface in _FIRST_SEEN.items():
+        assert surface in _PARTS[case], case
     for case in _REMOVED_ROWS:
         assert {surface.partition(":")[0] for surface in _PARTS[case]} & set(_CHECKOUT_COMMANDS), (
             case

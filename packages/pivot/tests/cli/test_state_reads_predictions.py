@@ -2,6 +2,12 @@
 writes the run makes: its filesystem refuses ``flock()``, which every write takes first
 (``state.database_refusal``), or an instance's output lies on the way to the project's other
 state database, whose record the instance's removal clears there (``ownership._metadata_controls``).
+
+The normal test job reads each case on a part of the predictions of its test (``_PARTS``);
+between them the parts read each prediction. ``PIVOT_DIFFERENTIAL_SEEDS=N`` reads every
+prediction of its test in cases 0 to N-1 of the full grid (``_FULL``), and ``=A:B`` in cases A to
+B-1; a range that is empty or reaches past the grid fails
+``test_state_reads_parts_cover_every_prediction``.
 """
 
 from __future__ import annotations
@@ -67,12 +73,69 @@ _REFUSING: dict[str, tuple[str, ...]] = {
     "commit": ("commit",),
 }
 
+# The predictions among them, which the refusal test reads by its part (``_PARTS``)
+_REFUSING_PREDICTIONS = (
+    "explain",
+    "dry_run",
+    "dry_run_text",
+    "leave_out",
+    "run_dry_run",
+    "run_explain",
+)
+
 # The commands that serve a database the run refuses to write, as a read-only replica's reader
 _SERVING: dict[str, tuple[str, ...]] = {
     "status": ("status",),
     "status_explain": ("status", "--explain"),
     "verify": ("verify",),
 }
+
+# The predictions the orphan test reads beside its run, by surface
+_ORPHAN_PREDICTIONS: dict[str, tuple[str, ...]] = {
+    "status": ("status", "--json"),
+    "dry_run": ("repro", "--dry-run", "--json"),
+}
+
+# The predictions each test can read, by test: the refusal test, those of ``_REFUSING`` and
+# `pivot status --json` (``status``), beside ``stage_decisions``, which it alone reads and reads
+# always; the orphan test, those of ``_ORPHAN_PREDICTIONS``
+_EVERY: dict[str, tuple[str, ...]] = {
+    "test_the_run_and_each_plan_prediction_refuse_where_the_state_database_refuses_flock": (
+        *_REFUSING_PREDICTIONS,
+        "status",
+    ),
+    "test_an_orphan_output_on_the_way_to_the_other_state_database_is_kept_by_each_command": tuple(
+        _ORPHAN_PREDICTIONS
+    ),
+}
+
+# The part each case of those tests reads in the normal test job, by its node name
+_PARTS: dict[str, tuple[str, ...]] = {
+    "test_the_run_and_each_plan_prediction_refuse_where_the_state_database_refuses_flock": (
+        "explain",
+        "dry_run_text",
+        "leave_out",
+        "run_dry_run",
+        "run_explain",
+    ),
+    "test_an_orphan_output_on_the_way_to_the_other_state_database_is_kept_by_each_command"
+    + "[database-inside-the-output]": ("dry_run",),
+    "test_an_orphan_output_on_the_way_to_the_other_state_database_is_kept_by_each_command"
+    + "[database-through-the-outputs-link]": ("status",),
+}
+
+# The full grid: each of those cases, reading every prediction of its test
+_FULL = list(_PARTS)
+
+# The cases of the range PIVOT_DIFFERENTIAL_SEEDS names, which read every prediction of their test
+_SEEDED = helpers.seeded_cases(_FULL, [])
+
+
+def _surfaces(request: pytest.FixtureRequest) -> tuple[str, ...]:
+    """The predictions the case of ``request`` reads: every one its test can read (``_EVERY``)
+    where the range ``PIVOT_DIFFERENTIAL_SEEDS`` names takes it, else its part (``_PARTS``)."""
+    case = request.node.name
+    return _EVERY[case.partition("[")[0]] if case in _SEEDED else _PARTS[case]
 
 
 def _helper_refusing_in(
@@ -107,7 +170,10 @@ def _helper_lock_files(root: pathlib.Path) -> dict[str, bytes]:
 
 
 def test_the_run_and_each_plan_prediction_refuse_where_the_state_database_refuses_flock(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
 ) -> None:
     """The state database's filesystem alone refuses ``flock()``, which each write to the
     database takes first, and test/first's input changed. The run refuses at its start, before
@@ -115,7 +181,9 @@ def test_the_run_and_each_plan_prediction_refuse_where_the_state_database_refuse
     or runs it (its dry runs and ``--explain``), and commit, which records no stage, refuse with
     that line. The commands that serve (`pivot status`, its `--explain`, `pivot verify`) refuse
     nothing, and `pivot status --json` and `stage_decisions` name each stage's outcome alike, as
-    for a database this user cannot write."""
+    for a database this user cannot write. Of the predictions, the case reads those of its part
+    (``_PARTS``)."""
+    surfaces = _surfaces(request)
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
         (root / "data" / "raw").mkdir(parents=True)
         (root / "data" / "raw" / "input.txt").write_text("one\n")
@@ -130,10 +198,12 @@ def test_the_run_and_each_plan_prediction_refuse_where_the_state_database_refuse
         )
 
         refused = {
-            surface: runner.invoke(cli.cli, list(args)) for surface, args in _REFUSING.items()
+            surface: runner.invoke(cli.cli, list(args))
+            for surface, args in _REFUSING.items()
+            if surface in surfaces or surface not in _REFUSING_PREDICTIONS
         }
         served = {surface: runner.invoke(cli.cli, list(args)) for surface, args in _SERVING.items()}
-        status = runner.invoke(cli.cli, ["status", "--json"])
+        status = runner.invoke(cli.cli, ["status", "--json"]) if "status" in surfaces else None
         decided = {row["stage"]: row["outcome"] for row in agreement._api_rows(root)}
         after = _helper_lock_files(root)
 
@@ -141,16 +211,17 @@ def test_the_run_and_each_plan_prediction_refuse_where_the_state_database_refuse
     assert {
         surface: (result.exit_code, _helper_errors(result), _helper_started(result))
         for surface, result in refused.items()
-    } == dict.fromkeys(_REFUSING, (1, [error], list[str]())), {
+    } == dict.fromkeys(refused, (1, [error], list[str]())), {
         surface: result.output for surface, result in refused.items()
     }
     assert {surface: error in _helper_errors(result) for surface, result in served.items()} == (
         dict.fromkeys(_SERVING, False)
     ), {surface: result.output for surface, result in served.items()}
-    assert (status.exit_code, _helper_errors(status)) == (0, []), status.output
-    shown = {row["name"]: row["outcome"] for row in json.loads(status.stdout)["stages"]}
     assert decided["test/first"] == "run", decided
-    assert shown == decided, (shown, decided)
+    if status is not None:
+        assert (status.exit_code, _helper_errors(status)) == (0, []), status.output
+        shown = {row["name"]: row["outcome"] for row in json.loads(status.stdout)["stages"]}
+        assert shown == decided, (shown, decided)
     assert after == locks, "a command recorded a stage the run refuses"
 
 
@@ -193,16 +264,18 @@ def _helper_database_through_link(
     return "'data/p/pack@b' overlaps the way to control path '.pivot/state.lmdb'", real
 
 
-@pytest.mark.parametrize(
-    "form",
-    [
-        pytest.param(_helper_database_inside, id="database-inside-the-output"),
-        pytest.param(_helper_database_through_link, id="database-through-the-outputs-link"),
-    ],
-)
+# How `.pivot/state.lmdb` comes to resolve through p/pack@b's output
+_FORMS = [
+    pytest.param(_helper_database_inside, id="database-inside-the-output"),
+    pytest.param(_helper_database_through_link, id="database-through-the-outputs-link"),
+]
+
+
+@pytest.mark.parametrize("form", _FORMS)
 def test_an_orphan_output_on_the_way_to_the_other_state_database_is_kept_by_each_command(
     tmp_path: pathlib.Path,
     form: Callable[[pathlib.Path, pathlib.Path], tuple[str, pathlib.Path]],
+    request: pytest.FixtureRequest,
 ) -> None:
     """A `--no-commit` run over keys a and b left its records in `.pivot`'s database; then
     `core.state_dir` named `.state`, so `.pivot` is the project's other state directory, and a
@@ -211,8 +284,9 @@ def test_an_orphan_output_on_the_way_to_the_other_state_database_is_kept_by_each
     p/pack@b would delete that output, and with it the way to the database where it clears
     p/pack@b's record next. That output lies on the way to a control path of the other state
     directory: the run refuses to remove it, keeping p/pack@b, its output and the database, with
-    one warning, and `pivot status --json` and `pivot repro --dry-run --json` give that warning
-    alike and remove the same instances."""
+    one warning, and each of `pivot status --json` and `pivot repro --dry-run --json` that the
+    case reads (``_PARTS``) gives that warning alike, the dry run removing the same instances."""
+    surfaces = _surfaces(request)
     root, home = map_removal_project.project(tmp_path, no_commit=True, plan={"a": 1, "b": 2})
     (root / ".pivot" / "config.yaml").write_text("core:\n  state_dir: .state\n")
     map_removal_project.write_plan(root, {"a": 1})
@@ -223,13 +297,16 @@ def test_an_orphan_output_on_the_way_to_the_other_state_database_is_kept_by_each
     kept = {name: before[name] for name in ("cut.yaml", "doubled.yaml")}
     database = (root / ".pivot" / "state.lmdb").resolve()
 
-    status = helpers.run_pivot(root, home, "status", "--json")
-    dry_run = helpers.run_pivot(root, home, "repro", "--dry-run", "--json")
-    ran = helpers.run_pivot(root, home, "repro", "--json")
+    commands = {
+        surface: helpers.run_pivot(root, home, *args)
+        for surface, args in _ORPHAN_PREDICTIONS.items()
+        if surface in surfaces
+    }
+    commands["run"] = helpers.run_pivot(root, home, "repro", "--json")
 
     shown = {
         surface: (proc.returncode, _helper_removal_warnings(proc.stderr))
-        for surface, proc in (("status", status), ("dry_run", dry_run), ("run", ran))
+        for surface, proc in commands.items()
     }
     warning = (
         "Cannot remove 'p/pack@b', whose key left the plan: Refusing to restore Git or Pivot "
@@ -237,19 +314,43 @@ def test_an_orphan_output_on_the_way_to_the_other_state_database_is_kept_by_each
         + "Choose a data path outside metadata; correct its .pvt sidecar or stage output "
         + "declaration."
     )
-    assert shown == dict.fromkeys(("status", "dry_run", "run"), (0, [warning])), {
-        surface: proc.stdout + proc.stderr
-        for surface, proc in (("status", status), ("dry_run", dry_run), ("run", ran))
+    assert shown == dict.fromkeys(commands, (0, [warning])), {
+        surface: proc.stdout + proc.stderr for surface, proc in commands.items()
     }
-    assert json.loads(dry_run.stdout)["would_remove"] == {
-        "p/cut@b": "its key left the listing of 'p/plan'"
-    }, dry_run.stdout
+    if "dry_run" in commands:
+        assert json.loads(commands["dry_run"].stdout)["would_remove"] == {
+            "p/cut@b": "its key left the listing of 'p/plan'"
+        }, commands["dry_run"].stdout
     files = map_removal_project.files_under(files_at)
     assert {name: files.get(name) for name in kept} == kept, sorted(files)
     assert ((root / ".pivot" / "state.lmdb").resolve(), (database / "data.mdb").is_file()) == (
         database,
         True,
     )
+
+
+def test_state_reads_parts_cover_every_prediction() -> None:
+    """Each case of the tests that compare predictions with their run has a part (``_PARTS``) of
+    the predictions its test can read (``_EVERY``), never empty, and no part names another case;
+    between them the parts read each prediction. A range ``PIVOT_DIFFERENTIAL_SEEDS`` names is
+    one of the full grid (``_FULL``)."""
+    refusal_test = (
+        test_the_run_and_each_plan_prediction_refuse_where_the_state_database_refuses_flock
+    ).__name__
+    orphan_test = (
+        test_an_orphan_output_on_the_way_to_the_other_state_database_is_kept_by_each_command
+    ).__name__
+    cases = {refusal_test, *(f"{orphan_test}[{param.id}]" for param in _FORMS)}
+    outside = helpers.seeded_range_outside(_FULL)
+
+    assert set(_EVERY) == {refusal_test, orphan_test}
+    assert set(_PARTS) == cases
+    for case, part in _PARTS.items():
+        assert part and set(part) <= set(_EVERY[case.partition("[")[0]]), case
+    assert {surface for part in _PARTS.values() for surface in part} == {
+        surface for every in _EVERY.values() for surface in every
+    }
+    assert outside is None, outside
 
 
 def test_the_controls_follow_a_move_of_the_other_state_directory_in_one_process(

@@ -17,11 +17,12 @@ The runs keep going after a failure (``--keep-going``), so their results do not 
 under fail-fast, a stage that fails can stop a stage settling beside it.
 
 The fixed cases (``_FIXED``) run in the normal test job: each place the run first reads, each
-fault on a lock, and the commands that act on the files beside one fault.
-``PIVOT_DIFFERENTIAL_SEEDS=N`` runs, beside the fixed cases, cases 0 to N-1 of the full grid
-(``_FULL``), and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; a range that is empty or
-reaches past the grid fails the run, in its coverage test
-(``test_unreadable_lock_fixed_cases_cover_every_place_and_fault``).
+fault on a lock, and the commands that act on the files beside one fault. Each fixed case of the
+run and its predictions reads a part of the predictions (``_PARTS``), and between them they read
+each one. ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs, beside the fixed cases, cases 0 to N-1 of the full
+grid (``_FULL``), each on every prediction, and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1;
+a range that is empty or reaches past the grid fails the run, in its coverage test
+(``test_unreadable_lock_fixed_cases_cover_every_place_fault_and_surface``).
 """
 
 from __future__ import annotations
@@ -286,6 +287,44 @@ _FIXED = [
     _GridCase("commands", "member", "directory"),
 ]
 
+_SURFACES = (
+    "stage_decisions",
+    "status --json",
+    "--dry-run --json",
+    "--dry-run --json --allow-missing",
+    "--explain",
+    "--explain --allow-missing",
+    "leave-out --dry-run --json",
+    "pivot run",
+)
+"""Each prediction of the run, by name: ``pivot.api.stage_decisions``, `pivot status --json`,
+`pivot repro --keep-going` with `--dry-run --json` and with `--explain`, each also with
+`--allow-missing`, the leave-out dry run against its own run, and `pivot run`: `--dry-run --json`
+and `--explain` of the stage the run fails (``_Case.alone``), or the refusal of each mapped stage
+or instance in each mode, whatever its state (``_Case.mapped``)."""
+
+_PARTS: dict[_GridCase, tuple[str, ...]] = {
+    _GridCase("stage", "incremental", "symlink-loop"): (
+        "stage_decisions",
+        "--dry-run --json --allow-missing",
+        "pivot run",
+    ),
+    _GridCase("stage", "instance", "directory"): (
+        "status --json",
+        "--explain",
+        "leave-out --dry-run --json",
+    ),
+    _GridCase("stage", "producer", "mode-zero"): ("pivot run",),
+    _GridCase("stage", "listing", "mode-zero"): ("stage_decisions",),
+    _GridCase("stage", "member", "directory"): ("--dry-run --json", "--explain --allow-missing"),
+}
+"""The predictions each fixed case of the run and its predictions reads in the normal test job.
+Root reads any file, so it skips the mode-zero cases: the others read every prediction between
+them."""
+
+_SEEDED = helpers.seeded_cases(_FULL, [])
+"""The cases of the range ``PIVOT_DIFFERENTIAL_SEEDS`` names, which read every prediction."""
+
 
 def _selected(test: str) -> list[_GridCase]:
     return [case for case in helpers.seeded_cases(_FULL, _FIXED) if case.test == test]
@@ -388,11 +427,12 @@ def _rows(document: dict[str, Any]) -> dict[str, Seen]:
 
 
 @pytest.mark.parametrize(
-    ("case", "fault"),
+    ("case", "fault", "surfaces"),
     [
         pytest.param(
             _SITES[case.site],
             _FAULTS[case.fault],
+            _SURFACES if case in _SEEDED else _PARTS[case],
             id=f"{case.site}-{case.fault}",
             marks=_FAULT_MARKS.get(case.fault, ()),
         )
@@ -400,40 +440,68 @@ def _rows(document: dict[str, Any]) -> dict[str, Seen]:
     ],
 )
 def test_a_lock_the_run_cannot_read_fails_that_stage_alone_on_every_surface(
-    tmp_path: pathlib.Path, case: _Case, fault: Callable[[pathlib.Path], None]
+    tmp_path: pathlib.Path,
+    case: _Case,
+    fault: Callable[[pathlib.Path], None],
+    surfaces: tuple[str, ...],
 ) -> None:
+    """The run fails ``case``'s stage alone, with a reason that names what the fault takes, and
+    gives each other stage its outcome. Each prediction of ``surfaces`` (``_SURFACES``) names each
+    stage's outcome and run key as the run gives them, and that stage's reason names what the
+    fault takes. The stage's outputs stay as they were."""
     root, home = _seeded(tmp_path, case)
+    runs = "pivot run" in surfaces
     refused_before = {
         (target, mode): _mapped_refusal(root, home, target, *mode)
-        for target in case.mapped
+        for target in (case.mapped if runs else ())
         for mode in ((), ("--dry-run",), ("--explain",))
     }
     before = {path: path.read_bytes() for path in (root / "data").rglob("*") if path.is_file()}
+    leave_out = "leave-out --dry-run --json" in surfaces
     copy = tmp_path / "copy"
-    shutil.copytree(root, copy, symlinks=True)
+    if leave_out:
+        shutil.copytree(root, copy, symlinks=True)
     unreadable = str(case.unreadable(root))
-    for taken in (case.unreadable(root), case.unreadable(copy)):
-        fault(taken)
+    fault(case.unreadable(root))
+    if leave_out:
+        fault(case.unreadable(copy))
     for (target, mode), reason in refused_before.items():
         assert _mapped_refusal(root, home, target, *mode) == reason
 
-    decided = _decided(root)
-    shown = [
-        row
-        for row in _document(root, home, "status", "--json")["stages"]
-        if row["status"] != "orphaned"
-    ]
-    dry_run = _document(root, home, "repro", "--keep-going", "--dry-run", "--json")
-    dry_run_allow_missing = _document(
-        root, home, "repro", "--keep-going", "--dry-run", "--allow-missing", "--json"
-    )
-    leave_out = _document(root, home, "repro", "--all", "--keep-going", "--dry-run", "--json")
-    explained = _explained(root, home, "repro", "--keep-going", unreadable=unreadable)
-    explained_allow_missing = _explained(
-        root, home, "repro", "--keep-going", "--allow-missing", unreadable=unreadable
-    )
+    shown = dict[str, dict[str, Seen]]()
+    reasons = dict[str, list[str]]()
+    if "stage_decisions" in surfaces:
+        decided = _decided(root)
+        shown["stage_decisions"] = {
+            row["stage"]: Seen(row["outcome"], row["run_key"]) for row in decided
+        }
+        reasons["stage_decisions"] = [
+            row["reason"] for row in decided if row["stage"] == case.stage
+        ]
+    if "status --json" in surfaces:
+        rows = [
+            row
+            for row in _document(root, home, "status", "--json")["stages"]
+            if row["status"] != "orphaned"
+        ]
+        shown["status --json"] = {row["name"]: Seen(row["outcome"], row["run_key"]) for row in rows}
+        reasons["status --json"] = [row["reason"] for row in rows if row["name"] == case.stage]
+    for surface, args in (
+        ("--dry-run --json", ("repro", "--keep-going")),
+        ("--dry-run --json --allow-missing", ("repro", "--keep-going", "--allow-missing")),
+        ("leave-out --dry-run --json", ("repro", "--all", "--keep-going")),
+    ):
+        if surface in surfaces:
+            document = _document(root, home, *args, "--dry-run", "--json")
+            shown[surface] = _rows(document)
+            reasons[surface] = [document["stages"][case.stage]["reason"]]
+    for surface, args in (("--explain", ()), ("--explain --allow-missing", ("--allow-missing",))):
+        if surface in surfaces:
+            shown[surface] = _explained(
+                root, home, "repro", "--keep-going", *args, unreadable=unreadable
+            )
     alone = dict[str, tuple[Seen, Seen]]()
-    for stage in case.alone:
+    for stage in case.alone if runs else ():
         document = _document(root, home, "run", stage, "--dry-run", "--json")
         assert unreadable in document["stages"][stage]["reason"], document
         alone[stage] = (
@@ -441,11 +509,14 @@ def test_a_lock_the_run_cannot_read_fails_that_stage_alone_on_every_surface(
             _explained(root, home, "run", stage, unreadable=unreadable)[stage],
         )
     ran = helpers.run_pivot(root, home, "repro", "--keep-going", "--jsonl")
-    leave_out_ran = helpers.run_pivot(copy, home, "repro", "--all", "--keep-going", "--jsonl")
+    leave_out_ran = (
+        helpers.run_pivot(copy, home, "repro", "--all", "--keep-going", "--jsonl")
+        if leave_out
+        else None
+    )
 
     completed = _completed(ran.stdout)
     assert ran.returncode == 1, ran.stdout + ran.stderr
-    assert leave_out_ran.returncode == 1, leave_out_ran.stdout + leave_out_ran.stderr
     assert [name for name, event in completed.items() if event["status"] == "failed"] == [
         case.stage
     ], completed
@@ -454,22 +525,13 @@ def test_a_lock_the_run_cannot_read_fails_that_stage_alone_on_every_surface(
     assert unreadable in failed["reason"], failed
     outcomes = _ran(ran.stdout)
     assert {name: seen.outcome for name, seen in outcomes.items()} == case.outcomes, completed
-    assert {row["stage"]: Seen(row["outcome"], row["run_key"]) for row in decided} == outcomes
-    assert {row["name"]: Seen(row["outcome"], row["run_key"]) for row in shown} == outcomes
-    assert _rows(dry_run) == outcomes
-    assert _rows(dry_run_allow_missing) == outcomes
-    assert explained == outcomes
-    assert explained_allow_missing == outcomes
-    assert _rows(leave_out) == _ran(leave_out_ran.stdout) == outcomes
+    for surface, rows in shown.items():
+        assert rows == outcomes, surface
+    if leave_out_ran is not None:
+        assert leave_out_ran.returncode == 1, leave_out_ran.stdout + leave_out_ran.stderr
+        assert _ran(leave_out_ran.stdout) == outcomes
     for stage, predicted in alone.items():
         assert predicted == (outcomes[stage], outcomes[stage]), stage
-    reasons = {
-        "stage_decisions": [row["reason"] for row in decided if row["stage"] == case.stage],
-        "status": [row["reason"] for row in shown if row["name"] == case.stage],
-        "dry_run": [dry_run["stages"][case.stage]["reason"]],
-        "dry_run_allow_missing": [dry_run_allow_missing["stages"][case.stage]["reason"]],
-        "leave_out": [leave_out["stages"][case.stage]["reason"]],
-    }
     for surface, found in reasons.items():
         assert len(found) == 1 and unreadable in found[0], (surface, found)
     assert {path: path.read_bytes() for path in before} == before, "refused outputs stay intact"
@@ -571,13 +633,19 @@ def test_an_unreadable_producer_lock_at_the_removal_recheck_keeps_its_orphans_an
     )
 
 
-def test_unreadable_lock_fixed_cases_cover_every_place_and_fault() -> None:
+def test_unreadable_lock_fixed_cases_cover_every_place_fault_and_surface() -> None:
     """The fixed cases are cases of the full grid and hold between them, for a user who is not
     root, each place each test's fault takes and each fault on a lock and on the listing that the
-    full grid holds (``_covered``); and a set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the
-    full grid, at least one."""
+    full grid holds (``_covered``). Each fixed case of the run and its predictions reads a part
+    of the predictions (``_PARTS``), and those root runs too read every prediction between them.
+    A set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid, at least one."""
     outside = helpers.seeded_range_outside(_FULL)
 
     assert [str(case) for case in _FIXED if case not in _FULL] == []
     assert sorted(_covered(_FULL) - _covered(_FIXED)) == []
+    assert sorted(map(str, _PARTS)) == sorted(str(case) for case in _FIXED if case.test == "stage")
+    for case, part in _PARTS.items():
+        assert part and set(part) <= set(_SURFACES), case
+    as_root = [part for case, part in _PARTS.items() if case.fault not in _FAULT_MARKS]
+    assert {surface for part in as_root for surface in part} == set(_SURFACES)
     assert outside is None, outside

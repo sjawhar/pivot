@@ -349,59 +349,93 @@ def test_an_undecodable_object_downloaded_at_a_listings_hash_is_refused_in_the_r
 # =============================================================================
 
 
-@pytest.mark.parametrize(
-    ("refuse", "arrange_output", "outcomes"),
-    [
-        pytest.param(
-            _helper_intact,
-            shutil.rmtree,
-            {
-                "p/left": "run_cache",
-                "p/right": "restore",
-                "p/use": "skip",
-                "p/cut@a": "skip",
-                "p/cut@b": "skip",
-            },
-            id="intact-output-gone",
-        ),
-        pytest.param(
-            _helper_stale,
-            _helper_keep,
-            {
-                "p/left": "run_cache",
-                "p/right": "skip",
-                "p/use": "skip",
-                "p/cut@a": "skip",
-                "p/cut@b": "skip",
-            },
-            id="stale-output-present",
-        ),
-        pytest.param(
-            _helper_stale,
-            shutil.rmtree,
-            {
-                "p/left": "run_cache",
-                "p/right": "restore",
-                "p/use": "skip",
-                "p/cut@a": "skip",
-                "p/cut@b": "skip",
-            },
-            id="stale-output-gone",
-        ),
-        pytest.param(
-            _helper_directory,
-            shutil.rmtree,
-            {
-                "p/left": "run_cache",
-                "p/right": "restore",
-                "p/use": "skip",
-                "p/cut@a": "skip",
-                "p/cut@b": "skip",
-            },
-            id="directory-output-gone",
-        ),
-    ],
-)
+# The predictions (``walk._PREDICTIONS``) each case of the tests that compare them with the run
+# reads in the normal test job, by its node name; between them the parts read each one
+_PARTS: dict[str, tuple[str, ...]] = {
+    "test_a_refused_committed_listing_gives_way_to_the_listing_an_earlier_row_downloaded"
+    + "[intact-output-gone]": ("status",),
+    "test_a_refused_committed_listing_gives_way_to_the_listing_an_earlier_row_downloaded"
+    + "[stale-output-present]": ("dry_run",),
+    "test_a_refused_committed_listing_gives_way_to_the_listing_an_earlier_row_downloaded"
+    + "[stale-output-gone]": ("leave_out",),
+    "test_a_refused_committed_listing_gives_way_to_the_listing_an_earlier_row_downloaded"
+    + "[directory-output-gone]": ("api",),
+    "test_a_directory_whose_listing_an_earlier_row_downloaded_as_a_file_is_read_as_the_run_reads_it"
+    + "[empty-directory-row]": ("leave_out",),
+    "test_a_directory_whose_listing_an_earlier_row_downloaded_as_a_file_is_read_as_the_run_reads_it"
+    + "[row-as-pushed]": ("status",),
+    "test_a_directory_whose_listing_an_earlier_row_downloaded_as_a_file_is_read_as_the_run_reads_it"
+    + "[undecodable-listing-row]": ("dry_run",),
+}
+
+# The full grid: each of those cases, reading every prediction
+_FULL = list(_PARTS)
+
+# The cases of the range PIVOT_DIFFERENTIAL_SEEDS names, which read every prediction
+_SEEDED = helpers.seeded_cases(_FULL, [])
+
+
+def _surfaces(request: pytest.FixtureRequest) -> tuple[str, ...]:
+    """The predictions the case of ``request`` reads: every one (``walk._PREDICTIONS``) where the
+    range ``PIVOT_DIFFERENTIAL_SEEDS`` names takes it, else its part (``_PARTS``)."""
+    case = request.node.name
+    return walk._PREDICTIONS if case in _SEEDED else _PARTS[case]
+
+
+# How p/right's committed listing and its output are left, and each stage's outcome in the run
+_REFUSED_LISTINGS = [
+    pytest.param(
+        _helper_intact,
+        shutil.rmtree,
+        {
+            "p/left": "run_cache",
+            "p/right": "restore",
+            "p/use": "skip",
+            "p/cut@a": "skip",
+            "p/cut@b": "skip",
+        },
+        id="intact-output-gone",
+    ),
+    pytest.param(
+        _helper_stale,
+        _helper_keep,
+        {
+            "p/left": "run_cache",
+            "p/right": "skip",
+            "p/use": "skip",
+            "p/cut@a": "skip",
+            "p/cut@b": "skip",
+        },
+        id="stale-output-present",
+    ),
+    pytest.param(
+        _helper_stale,
+        shutil.rmtree,
+        {
+            "p/left": "run_cache",
+            "p/right": "restore",
+            "p/use": "skip",
+            "p/cut@a": "skip",
+            "p/cut@b": "skip",
+        },
+        id="stale-output-gone",
+    ),
+    pytest.param(
+        _helper_directory,
+        shutil.rmtree,
+        {
+            "p/left": "run_cache",
+            "p/right": "restore",
+            "p/use": "skip",
+            "p/cut@a": "skip",
+            "p/cut@b": "skip",
+        },
+        id="directory-output-gone",
+    ),
+]
+
+
+@pytest.mark.parametrize(("refuse", "arrange_output", "outcomes"), _REFUSED_LISTINGS)
 def test_a_refused_committed_listing_gives_way_to_the_listing_an_earlier_row_downloaded(  # noqa: PLR0913 - the listing and output beside each outcome
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
@@ -409,15 +443,16 @@ def test_a_refused_committed_listing_gives_way_to_the_listing_an_earlier_row_dow
     refuse: Callable[[pathlib.Path], None],
     arrange_output: Callable[[pathlib.Path], object],
     outcomes: dict[str, str],
+    request: pytest.FixtureRequest,
 ) -> None:
     """p/left and p/right write one directory H, whose listing object the cache has lost; p/use
     reads p/right's a.yaml and p/cut is mapped over p/right's directory. p/left has no lock and no
     output, so with one worker the run's read of its remote row, the first, downloads H's listing.
     p/right's lock matches. Past a committed listing of p/right's that is refused, p/right's
     output check (where its output is gone), p/use's dependency and p/cut's expansion each take
-    that downloaded copy in the run, with one warning naming the file. Every prediction reads the
-    listing that download brings at the same points, and agrees; with the committed listing
-    intact, nothing reads past it."""
+    that downloaded copy in the run, with one warning naming the file. Each prediction the case
+    reads (``_PARTS``) reads the listing that download brings at the same points, and agrees;
+    with the committed listing intact, nothing reads past it."""
     url = bucket.remote.url
     pipeline = walk._TWIN_CONSUMERS_PIPELINE
     with walk._clone(runner, tmp_path, url, pipeline, walk._TREE_FILES) as root:
@@ -435,7 +470,7 @@ def test_a_refused_committed_listing_gives_way_to_the_listing_an_earlier_row_dow
         shutil.rmtree(root / ".pivot" / "state.lmdb")
         arrange_output(root / "data" / "p" / "right")
         predicted, ran = walk._helper_every_outcome(
-            runner, root, "--keep-going", surfaces=walk._PREDICTIONS
+            runner, root, "--keep-going", surfaces=_surfaces(request)
         )
         downloaded = listing_object.exists()
 
@@ -497,35 +532,37 @@ def _helper_directory_row_at(bucket: helpers.S3Bucket, row_key: str, object_hash
     )
 
 
-@pytest.mark.parametrize(
-    ("pipeline", "written", "edit", "outcomes", "named"),
-    [
-        pytest.param(
-            _EMPTY_FILE_PIPELINE,
-            b"",
-            _helper_directory_row_at,
-            _BOTH_RESTORED,
-            walk._REMOTE_REASON,
-            id="empty-directory-row",
-        ),
-        pytest.param(
-            _EMPTY_FILE_PIPELINE,
-            b"",
-            _helper_keep_row,
-            _BOTH_RESTORED,
-            walk._REMOTE_REASON,
-            id="row-as-pushed",
-        ),
-        pytest.param(
-            _NOT_A_LISTING_PIPELINE,
-            _NOT_A_LISTING,
-            _helper_directory_row_at,
-            {"p/a": "run_cache", "p/b": "run"},
-            f"cache object {listing.digest(_NOT_A_LISTING)}: line 1: expected 4 fields",
-            id="undecodable-listing-row",
-        ),
-    ],
-)
+# The pipeline, the bytes p/a writes, the edit of p/b's pushed row, each stage's outcome in the
+# run and what the run's reason for p/b names
+_FILE_OBJECT_ROWS = [
+    pytest.param(
+        _EMPTY_FILE_PIPELINE,
+        b"",
+        _helper_directory_row_at,
+        _BOTH_RESTORED,
+        walk._REMOTE_REASON,
+        id="empty-directory-row",
+    ),
+    pytest.param(
+        _EMPTY_FILE_PIPELINE,
+        b"",
+        _helper_keep_row,
+        _BOTH_RESTORED,
+        walk._REMOTE_REASON,
+        id="row-as-pushed",
+    ),
+    pytest.param(
+        _NOT_A_LISTING_PIPELINE,
+        _NOT_A_LISTING,
+        _helper_directory_row_at,
+        {"p/a": "run_cache", "p/b": "run"},
+        f"cache object {listing.digest(_NOT_A_LISTING)}: line 1: expected 4 fields",
+        id="undecodable-listing-row",
+    ),
+]
+
+
+@pytest.mark.parametrize(("pipeline", "written", "edit", "outcomes", "named"), _FILE_OBJECT_ROWS)
 def test_a_directory_whose_listing_an_earlier_row_downloaded_as_a_file_is_read_as_the_run_reads_it(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
@@ -535,6 +572,7 @@ def test_a_directory_whose_listing_an_earlier_row_downloaded_as_a_file_is_read_a
     edit: Callable[[helpers.S3Bucket, str, str], None],
     outcomes: dict[str, str],
     named: str,
+    request: pytest.FixtureRequest,
 ) -> None:
     """p/a writes a file; p/b reads it. One clone runs and pushes both rows, and p/b's row may
     record its directory as one of no files at p/a's object's hash. A fresh clone reads both rows
@@ -542,9 +580,9 @@ def test_a_directory_whose_listing_an_earlier_row_downloaded_as_a_file_is_read_a
     in the cache and reads it as p/b's listing. Where the file is empty, its bytes are an empty
     directory's listing, and the run restores p/b from its row; where they hash to that object
     but do not decode, the run refuses p/b's row as a corrupt listing, naming the object, and
-    runs p/b. Every prediction reads that object's bytes from the remote at p/b's lookup and
-    gives each stage the run's outcome, run key and reason, and names no listing missing; with
-    the row as pushed, every surface agrees too."""
+    runs p/b. Each prediction the case reads (``_PARTS``) reads that object's bytes from the
+    remote at p/b's lookup and gives each stage the run's outcome, run key and reason, and
+    `status --explain` names no listing missing; with the row as pushed, they agree too."""
     url = bucket.remote.url
     files = {"data/raw/a.txt": "a"}
     with walk._clone(runner, tmp_path, url, pipeline, files) as pushed_root:
@@ -558,7 +596,7 @@ def test_a_directory_whose_listing_an_earlier_row_downloaded_as_a_file_is_read_a
         walk._helper_config(root, url)
         shown = walk._invoke(runner, "status", "--explain", "--remote-run-cache")
         predicted, ran = walk._helper_every_outcome(
-            runner, root, surfaces=walk._PREDICTIONS, fields=("outcome", "run_key", "reason")
+            runner, root, surfaces=_surfaces(request), fields=("outcome", "run_key", "reason")
         )
         left = (root / "data" / "p" / "b").is_dir()
 
@@ -567,3 +605,26 @@ def test_a_directory_whose_listing_an_earlier_row_downloaded_as_a_file_is_read_a
     assert named in str(ran["p/b"][2]), ran
     assert "No listing for directory" not in shown.output, shown.output
     assert left, "the run leaves p/b's directory"
+
+
+def test_published_listing_reads_parts_cover_every_prediction() -> None:
+    """Each case of the tests that compare the predictions with the run has a part (``_PARTS``)
+    of them, never empty, and no part names another case; between them the parts read each
+    prediction. A range ``PIVOT_DIFFERENTIAL_SEEDS`` names is one of the full grid (``_FULL``)."""
+    refused_test = (
+        test_a_refused_committed_listing_gives_way_to_the_listing_an_earlier_row_downloaded
+    ).__name__
+    file_object_test = (
+        test_a_directory_whose_listing_an_earlier_row_downloaded_as_a_file_is_read_as_the_run_reads_it
+    ).__name__
+    cases = {
+        *(f"{refused_test}[{param.id}]" for param in _REFUSED_LISTINGS),
+        *(f"{file_object_test}[{param.id}]" for param in _FILE_OBJECT_ROWS),
+    }
+    outside = helpers.seeded_range_outside(_FULL)
+
+    assert set(_PARTS) == cases
+    for case, part in _PARTS.items():
+        assert part and set(part) <= set(walk._PREDICTIONS), case
+    assert {surface for part in _PARTS.values() for surface in part} == set(walk._PREDICTIONS)
+    assert outside is None, outside

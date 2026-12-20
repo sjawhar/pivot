@@ -288,6 +288,7 @@ _PARTS: dict[str, tuple[str, ...]] = {
         "run_explain",
     ),
     f"{_USES}[empty-value]": (
+        "run:api",
         "run:explain_text",
         "run:dry_run",
         "run:dry_run_text",
@@ -295,16 +296,17 @@ _PARTS: dict[str, tuple[str, ...]] = {
         "verify",
     ),
     f"{_USES}[without-lock-directory]": (
-        *(f"repro:{surface}" for surface in agreement._COMMAND_SURFACES),
+        *(f"repro:{surface}" for surface in agreement._SURFACES),
         "commit",
     ),
 }
 
-# Each surface of the cases where the run starts: each command surface of
-# ``agreement._prediction`` in `repro` mode and those of `run` mode, by mode, then
-# `pivot status`, `pivot verify` and `pivot commit`
+# Each surface of the cases where the run starts: each surface of ``agreement._prediction`` in
+# `repro` mode and those of `run` mode, which reads no RPC, by mode, then `pivot status`, `pivot
+# verify` and `pivot commit`
 _USED = (
-    *(f"repro:{surface}" for surface in agreement._COMMAND_SURFACES),
+    *(f"repro:{surface}" for surface in agreement._SURFACES),
+    "run:api",
     "run:explain_text",
     "run:dry_run",
     "run:dry_run_text",
@@ -572,8 +574,8 @@ _MODES: dict[str, tuple[tuple[str, ...], bool]] = {
 
 
 def _by_mode(surfaces: tuple[str, ...]) -> dict[str, list[str]]:
-    """The command surfaces of ``agreement._prediction`` in ``surfaces`` (of ``_USED``), by each
-    mode of ``_MODES`` that holds one."""
+    """The surfaces of ``agreement._prediction`` in ``surfaces`` (of ``_USED``), by each mode of
+    ``_MODES`` that holds one."""
     taken = {
         mode: [
             surface.removeprefix(f"{mode}:")

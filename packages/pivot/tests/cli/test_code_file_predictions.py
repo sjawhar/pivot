@@ -11,12 +11,12 @@ stage before that removal, decides the stage in its run as a one-shot run does, 
 predictions say.
 
 The normal test job runs each test on a part of its prediction surfaces (``_PARTS``): between
-them the parts of the tests that read ``agreement._prediction`` hold each of its command
-surfaces, beside `stage_decisions` and the RPC, which each of those tests reads, and the parts of
-the session tests hold each of a session's predictions. ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs
-cases 0 to N-1 of the full grid (``_FULL``, each case on every surface of its test), and
-``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; a range that is empty or reaches past the grid
-fails ``test_code_file_predictions_parts_cover_every_surface``.
+them the parts of the tests that read ``agreement._prediction`` hold each of its surfaces,
+`stage_decisions` and the RPC among them, and the parts of the session tests hold each of a
+session's predictions. ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs cases 0 to N-1 of the full grid
+(``_FULL``, each case on every surface of its test), and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A
+to B-1; a range that is empty or reaches past the grid fails
+``test_code_file_predictions_parts_cover_every_surface``.
 """
 
 from __future__ import annotations
@@ -118,10 +118,13 @@ _SESSION_SURFACES = ("dry_run", "explain")
 _RESTORE_SURFACES = ("dry_run", "explain_text", "leave_out")
 
 # The surfaces each test reads in the normal test job, by the test's node name: of
-# ``agreement._COMMAND_SURFACES``, ``_RESTORE_SURFACES`` or ``_SESSION_SURFACES``
+# ``agreement._SURFACES``, ``_RESTORE_SURFACES`` or ``_SESSION_SURFACES``
 _PARTS: dict[str, tuple[str, ...]] = {
-    "test_a_code_file_the_start_removes_fails_the_stage[own-file]": ("leave_out",),
-    "test_a_code_file_the_start_removes_fails_the_stage[dotdot-after-a-link]": ("status_explain",),
+    "test_a_code_file_the_start_removes_fails_the_stage[own-file]": ("api", "leave_out"),
+    "test_a_code_file_the_start_removes_fails_the_stage[dotdot-after-a-link]": (
+        "rpc",
+        "status_explain",
+    ),
     "test_a_code_file_the_start_removes_fails_the_stage[own-file-then-a-missing-file]": (
         "explain_text",
     ),
@@ -314,9 +317,7 @@ def test_a_code_file_the_start_removes_fails_the_stage(
     key, as the run does."""
     root = _project(projects, tmp_path, row)
 
-    predicted, ran = removal_view._agreed(
-        root, surfaces=_surfaces(request, agreement._COMMAND_SURFACES)
-    )
+    predicted, ran = removal_view._agreed(root, surfaces=_surfaces(request, agreement._SURFACES))
 
     event = removal_view._assert_worded_as_the_run(predicted, ran, "q/n")
     assert (ran["q/n"], event["reason"]) == (
@@ -345,9 +346,7 @@ def test_a_code_file_the_start_leads_to_another_file_runs_the_stage(
     root = _project(projects, tmp_path, _DOTDOT_PAST_THE_INSTANCE)
     locked = _file_keys(root)
 
-    predicted, ran = removal_view._agreed(
-        root, surfaces=_surfaces(request, agreement._COMMAND_SURFACES)
-    )
+    predicted, ran = removal_view._agreed(root, surfaces=_surfaces(request, agreement._SURFACES))
 
     event = removal_view._assert_worded_as_the_run(predicted, ran, "q/n")
     assert (ran["q/n"].outcome, event["reason"]) == ("run", "Code changed"), event
@@ -374,9 +373,7 @@ def test_a_code_file_a_link_target_leads_elsewhere_once_the_start_ran_runs_the_s
     key = "file:data/raw/lnk/helper.txt"
     locked = shared._lock_data(root, "q/n")["code_manifest"][key]
 
-    predicted, ran = removal_view._agreed(
-        root, surfaces=_surfaces(request, agreement._COMMAND_SURFACES)
-    )
+    predicted, ran = removal_view._agreed(root, surfaces=_surfaces(request, agreement._SURFACES))
 
     event = removal_view._assert_worded_as_the_run(predicted, ran, "q/n")
     assert (ran["q/n"].outcome, event["reason"]) == ("run", "Code changed"), event
@@ -456,9 +453,7 @@ def test_a_code_file_the_run_still_reads_leaves_the_stage_skipped(
     reads."""
     root = _project(projects, tmp_path, row)
 
-    predicted, ran = removal_view._agreed(
-        root, surfaces=_surfaces(request, agreement._COMMAND_SURFACES)
-    )
+    predicted, ran = removal_view._agreed(root, surfaces=_surfaces(request, agreement._SURFACES))
 
     assert ran["q/n"] == agreement.Seen("skip", ran["q/n"].run_key, []), ran
     assert ran["q/n"].run_key is not None
@@ -552,7 +547,7 @@ def test_a_watch_session_decides_a_stage_on_the_code_file_its_start_leaves(
 def test_code_file_predictions_parts_cover_every_surface() -> None:
     """Each part (``_PARTS``) names a test of this module and is a part of the surfaces of that
     test; between them the parts of the tests that read ``agreement._prediction`` and of the
-    restore test, whose surfaces are some of those, hold each command surface, and a part that
+    restore test, whose surfaces are some of those, hold each of its surfaces, and a part that
     holds the `--dry-run` text holds `status --json` and `--dry-run --json`, which it reads; the
     parts of the session tests hold each of a session's predictions. A set
     ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid."""
@@ -571,7 +566,7 @@ def test_code_file_predictions_parts_cover_every_surface() -> None:
     }
     kinds = {test.__name__: kind for kind, named in tests.items() for test in named}
     every = {
-        "command": agreement._COMMAND_SURFACES,
+        "command": agreement._SURFACES,
         "restore": _RESTORE_SURFACES,
         "session": _SESSION_SURFACES,
     }
@@ -583,7 +578,7 @@ def test_code_file_predictions_parts_cover_every_surface() -> None:
         assert part and set(part) <= set(every[kind]), case
         assert "dry_run_text" not in part or {"status", "dry_run"} <= set(part), case
         held[kind] = held[kind] | set(part)
-    assert set(_RESTORE_SURFACES) <= set(agreement._COMMAND_SURFACES)
-    assert held["command"] | held["restore"] == set(agreement._COMMAND_SURFACES)
+    assert set(_RESTORE_SURFACES) <= set(agreement._SURFACES)
+    assert held["command"] | held["restore"] == set(agreement._SURFACES)
     assert held["session"] == set(_SESSION_SURFACES)
     assert outside is None, outside

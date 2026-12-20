@@ -18,6 +18,7 @@ from tests.cli import test_skip_decision_agreement as agreement
 
 if TYPE_CHECKING:
     import click.testing
+    from _pytest.mark import ParameterSet
     from pytest_mock import MockerFixture
 
 
@@ -531,25 +532,84 @@ _TRACKED_SURFACES = {
 """Each prediction of a run that brings the missing `trk/` back: by its `.pvt` (`--allow-missing`)
 or by the start's restore (`--checkout-missing`), with whether it prints `--explain`'s text."""
 
+# The predictions each test can read, by its name
+_EVERY = {
+    "test_tracked_listing_predictions_read_it_as_the_start_reads_it": tuple(_TRACKED_SURFACES),
+    "test_checkout_missing_predictions_take_the_listing_each_restore_reads": tuple(
+        name for name in _TRACKED_SURFACES if name.startswith("checkout-missing")
+    ),
+}
 
-@pytest.mark.parametrize(
-    "linked", [pytest.param(True, id="linked"), pytest.param(False, id="file")]
-)
+# The predictions each case reads in the normal test job, by its node name: between them the
+# cases of each test read each prediction it can read (``_EVERY``)
+_PARTS: dict[str, tuple[str, ...]] = {
+    "test_tracked_listing_predictions_read_it_as_the_start_reads_it[linked]": (
+        "allow-missing dry run",
+        "allow-missing keep-going explain",
+        "checkout-missing explain",
+        "checkout-missing keep-going dry run",
+        "leave-out dry run",
+    ),
+    "test_tracked_listing_predictions_read_it_as_the_start_reads_it[file]": (
+        "allow-missing explain",
+        "allow-missing keep-going dry run",
+        "checkout-missing dry run",
+        "checkout-missing keep-going explain",
+    ),
+    "test_checkout_missing_predictions_take_the_listing_each_restore_reads"
+    + "[its-own-restore-clears-it-after]": (
+        "checkout-missing dry run",
+        "checkout-missing keep-going explain",
+    ),
+    "test_checkout_missing_predictions_take_the_listing_each_restore_reads"
+    + "[an-earlier-restore-clears-it-before]": (
+        "checkout-missing explain",
+        "checkout-missing keep-going dry run",
+    ),
+}
+
+# The full grid: each case, on every prediction its test can read
+_FULL = list(_PARTS)
+
+# The cases of the range PIVOT_DIFFERENTIAL_SEEDS names, which read every prediction of their test
+_SEEDED = helpers.seeded_cases(_FULL, [])
+
+
+def _surfaces(request: pytest.FixtureRequest) -> tuple[str, ...]:
+    """The predictions the case of ``request`` reads: every one its test can read (``_EVERY``)
+    where the range ``PIVOT_DIFFERENTIAL_SEEDS`` names takes its case, else its part
+    (``_PARTS``)."""
+    case = request.node.name
+    return _EVERY[case.partition("[")[0]] if case in _SEEDED else _PARTS[case]
+
+
+_LINKED_CASES: list[ParameterSet] = [
+    pytest.param(True, id="linked"),
+    pytest.param(False, id="file"),
+]
+
+
+@pytest.mark.parametrize("linked", _LINKED_CASES)
 def test_tracked_listing_predictions_read_it_as_the_start_reads_it(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path, linked: bool
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
+    linked: bool,
 ) -> None:
     """`_helper_old_instance_project`'s project. The run `pivot repro --checkout-missing
     --keep-going` reads `trk.pvt.listing` at its start's step 4, before it removes `q/T@x`,
     restores `trk/` at `_V2` from it, removes `q/T@x` (the link then dangles) and runs `q/X`,
     whose lock records `_V1`. Each prediction of a run that brings `trk/` back, by its `.pvt`
-    or by that restore, takes the listing as step 4 reads it, never as the removal of `q/T@x`
-    leaves it, and gives each stage the run's outcome and run key, with the link (``linked``)
-    as with the file `pivot track` wrote."""
+    or by that restore, that the case reads (``_surfaces``) takes the listing as step 4 reads
+    it, never as the removal of `q/T@x` leaves it, and gives each stage the run's outcome and
+    run key, with the link (``linked``) as with the file `pivot track` wrote."""
+    surfaces = _surfaces(request)
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
         _helper_old_instance_project(runner, root, linked=linked)
         predicted = {
             name: _helper_predicted(runner.invoke(cli.cli, list(args)), text=text)
             for name, (args, text) in _TRACKED_SURFACES.items()
+            if name in surfaces
         }
         ran = runner.invoke(cli.cli, ["repro", "--checkout-missing", "--keep-going", "--json"])
         after = {
@@ -571,16 +631,17 @@ def test_tracked_listing_predictions_read_it_as_the_start_reads_it(
     } == dict.fromkeys(predicted, decided), ran.output
 
 
-@pytest.mark.parametrize(
-    ("earlier_restore", "ran_and_restored"),
-    [
-        pytest.param(False, (0, True), id="its-own-restore-clears-it-after"),
-        pytest.param(True, (1, False), id="an-earlier-restore-clears-it-before"),
-    ],
-)
+_RESTORE_ORDER_CASES: list[ParameterSet] = [
+    pytest.param(False, (0, True), id="its-own-restore-clears-it-after"),
+    pytest.param(True, (1, False), id="an-earlier-restore-clears-it-before"),
+]
+
+
+@pytest.mark.parametrize(("earlier_restore", "ran_and_restored"), _RESTORE_ORDER_CASES)
 def test_checkout_missing_predictions_take_the_listing_each_restore_reads(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
     earlier_restore: bool,
     ran_and_restored: tuple[int, bool],
 ) -> None:
@@ -589,14 +650,15 @@ def test_checkout_missing_predictions_take_the_listing_each_restore_reads(
     restore clears the temporary, after its read, it restores `trk/` and runs `q/X`; where
     `aa/`'s restore clears it first (``earlier_restore``), the listing link dangles, the cache
     lacks the listing, `trk/` stays missing and the run refuses before any stage. Each
-    prediction reads the listing as that restore reads it, once, in the restores' order, and
-    gives the run's error or each stage's outcome and run key."""
+    prediction the case reads (``_surfaces``) reads the listing as that restore reads it, once,
+    in the restores' order, and gives the run's error or each stage's outcome and run key."""
+    surfaces = _surfaces(request)
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
         _helper_leftover_project(runner, root, earlier_restore=earlier_restore)
         predicted = {
             name: _helper_predicted(runner.invoke(cli.cli, list(args)), text=text)
             for name, (args, text) in _TRACKED_SURFACES.items()
-            if name.startswith("checkout-missing")
+            if name in surfaces
         }
         ran = runner.invoke(cli.cli, ["repro", "--checkout-missing", "--json"])
         restored = (root / "trk" / "x.csv").is_file()
@@ -626,3 +688,30 @@ def test_verify_allow_missing_reads_a_tracked_listing_as_the_start_reads_it(
             "q/X": ("failed", "Input dependencies changed: csv"),
         },
     ), verified.output
+
+
+def test_tracked_listing_parts_cover_every_prediction() -> None:
+    """Each case of the tests that predict has a part (``_PARTS``), and each part is a part of
+    the predictions its test can read (``_EVERY``), never empty; between them the parts of each
+    test hold each prediction it can read, and so each of ``_TRACKED_SURFACES``. A set
+    ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid."""
+    outside = helpers.seeded_range_outside(_FULL)
+    tests = (
+        (test_tracked_listing_predictions_read_it_as_the_start_reads_it, _LINKED_CASES),
+        (
+            test_checkout_missing_predictions_take_the_listing_each_restore_reads,
+            _RESTORE_ORDER_CASES,
+        ),
+    )
+    held = dict[str, set[str]]()
+
+    assert set(_PARTS) == {
+        f"{test.__name__}[{param.id}]" for test, params in tests for param in params
+    }
+    for case, part in _PARTS.items():
+        test = case.partition("[")[0]
+        assert part and set(part) <= set(_EVERY[test]), case
+        held[test] = held.get(test, set[str]()) | set(part)
+    assert held == {test: set(every) for test, every in _EVERY.items()}
+    assert {surface for part in _PARTS.values() for surface in part} == set(_TRACKED_SURFACES)
+    assert outside is None, outside

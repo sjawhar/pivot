@@ -18,7 +18,9 @@ from tests.storage import test_cache_tree_links as tree_links
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Callable
+    from collections.abc import Callable, Collection
+
+    from _pytest.mark import ParameterSet
 
 type _Decision = tuple[str, str | None]
 type _Decisions = dict[str, _Decision]
@@ -271,25 +273,33 @@ def _helper_run_repro(root: pathlib.Path, home: pathlib.Path) -> _Decisions:
     }
 
 
+_PREDICTIONS: dict[str, Callable[[pathlib.Path, pathlib.Path], _Decisions]] = {
+    "status": _helper_predict_status,
+    "status_explain": functools.partial(_helper_predict_status, extra=("--explain",)),
+    "explain_text": _helper_predict_explain_text,
+    "dry_run": _helper_predict_dry_run,
+    "leave_out": functools.partial(_helper_predict_dry_run, extra=("--all", "--keep-going")),
+    "api": _helper_predict_api,
+    "rpc": _helper_predict_rpc,
+}
+"""Each prediction of the run, by name: `status --json`, `status --explain --json`, `--explain`,
+`--dry-run --json`, the leave-out dry run, `stage_decisions` and the RPC."""
+
+
 def _helper_all_predictions(
     origin: pathlib.Path,
     scratch: pathlib.Path,
+    surfaces: Collection[str],
     *,
     missing_key: str,
     dangling_link: str | None = None,
 ) -> dict[str, _Decisions]:
-    """Use private copies so one surface's write cannot supply another's missing object."""
-    surfaces: tuple[tuple[str, Callable[[pathlib.Path, pathlib.Path], _Decisions]], ...] = (
-        ("status", _helper_predict_status),
-        ("status_explain", functools.partial(_helper_predict_status, extra=("--explain",))),
-        ("explain_text", _helper_predict_explain_text),
-        ("dry_run", _helper_predict_dry_run),
-        ("leave_out", functools.partial(_helper_predict_dry_run, extra=("--all", "--keep-going"))),
-        ("api", _helper_predict_api),
-        ("rpc", _helper_predict_rpc),
-    )
+    """Each prediction of ``surfaces`` (of ``_PREDICTIONS``). Use private copies so one
+    surface's write cannot supply another's missing object."""
     predicted = dict[str, _Decisions]()
-    for name, predict in surfaces:
+    for name, predict in _PREDICTIONS.items():
+        if name not in surfaces:
+            continue
         case_dir = scratch / f"surface-{name}"
         root = _helper_copy_project(origin, case_dir / "project")
         home = case_dir / "home"
@@ -382,19 +392,62 @@ def seeded_waiting_template_project(tmp_path_factory: pytest.TempPathFactory) ->
     return _helper_seed(tmp_path_factory, "waiting-template", _helper_waiting_template)
 
 
+# The predictions each case reads in the normal test job, by its node name: one each, so between
+# them the regression rows read the five commands and the controls the two in-process surfaces
+_PARTS: dict[str, tuple[str, ...]] = {
+    "test_start_step_inline_listing_store_reaches_decision_walk[step9-missing-listing]": (
+        "leave_out",
+    ),
+    "test_start_step_inline_listing_store_reaches_decision_walk[step9-stale-listing]": ("dry_run",),
+    "test_start_step_inline_listing_store_reaches_decision_walk[step9-current-lock-control]": (
+        "rpc",
+    ),
+    "test_start_step_inline_listing_store_reaches_decision_walk[step4-own-member-skip]": (
+        "explain_text",
+    ),
+    "test_start_step_inline_listing_store_reaches_decision_walk[step4-current-lock-control]": (
+        "api",
+    ),
+    "test_empty_inline_directory_listing_object_size_matches_empty_file_link"
+    + "[empty-inline-listing]": ("status_explain",),
+    "test_empty_inline_directory_listing_object_size_matches_empty_file_link"
+    + "[nonempty-inline-listing-control]": ("rpc",),
+    "test_waiting_template_instance_scan_does_not_publish_older_lock_listing_early"
+    + "[older-inline-lock]": ("status",),
+    "test_waiting_template_instance_scan_does_not_publish_older_lock_listing_early"
+    + "[current-lock-control]": ("api",),
+}
+
+# The full grid: each case, on every prediction
+_FULL = list(_PARTS)
+
+# The cases of the range PIVOT_DIFFERENTIAL_SEEDS names, which read every prediction
+_SEEDED = helpers.seeded_cases(_FULL, [])
+
+
+def _surfaces(request: pytest.FixtureRequest) -> tuple[str, ...]:
+    """The predictions the case of ``request`` reads: every one where the range
+    ``PIVOT_DIFFERENTIAL_SEEDS`` names takes its case, else its part (``_PARTS``)."""
+    case = request.node.name
+    return tuple(_PREDICTIONS) if case in _SEEDED else _PARTS[case]
+
+
+_START_CASES: list[ParameterSet] = [
+    pytest.param("s9", True, False, "restore", id="step9-missing-listing"),
+    pytest.param("s9", True, True, "restore", id="step9-stale-listing"),
+    pytest.param("s9", False, False, "run", id="step9-current-lock-control"),
+    pytest.param("s4", True, False, "restore", id="step4-own-member-skip"),
+    pytest.param("s4", False, False, "run", id="step4-current-lock-control"),
+]
+
+
 @pytest.mark.parametrize(
-    ("fixture_name", "older_b", "stale_a_listing", "expected_a_outcome"),
-    [
-        pytest.param("s9", True, False, "restore", id="step9-missing-listing"),
-        pytest.param("s9", True, True, "restore", id="step9-stale-listing"),
-        pytest.param("s9", False, False, "run", id="step9-current-lock-control"),
-        pytest.param("s4", True, False, "restore", id="step4-own-member-skip"),
-        pytest.param("s4", False, False, "run", id="step4-current-lock-control"),
-    ],
+    ("fixture_name", "older_b", "stale_a_listing", "expected_a_outcome"), _START_CASES
 )
 def test_start_step_inline_listing_store_reaches_decision_walk(
     seeded_start_projects: dict[str, pathlib.Path],
     tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
     fixture_name: str,
     older_b: bool,
     stale_a_listing: bool,
@@ -442,7 +495,9 @@ def test_start_step_inline_listing_store_reaches_decision_walk(
             f"member {member['relpath']} must remain cached"
         )
 
-    predicted = _helper_all_predictions(origin, tmp_path, missing_key=listing_hash)
+    predicted = _helper_all_predictions(
+        origin, tmp_path, _surfaces(request), missing_key=listing_hash
+    )
 
     run_dir = tmp_path / "run"
     run_root = _helper_copy_project(origin, run_dir / "project")
@@ -468,16 +523,17 @@ def test_start_step_inline_listing_store_reaches_decision_walk(
     assert predicted == dict.fromkeys(predicted, ran)
 
 
-@pytest.mark.parametrize(
-    ("empty_inline", "expected_d_outcome"),
-    [
-        pytest.param(True, "skip", id="empty-inline-listing"),
-        pytest.param(False, "run", id="nonempty-inline-listing-control"),
-    ],
-)
+_EMPTY_LINK_CASES: list[ParameterSet] = [
+    pytest.param(True, "skip", id="empty-inline-listing"),
+    pytest.param(False, "run", id="nonempty-inline-listing-control"),
+]
+
+
+@pytest.mark.parametrize(("empty_inline", "expected_d_outcome"), _EMPTY_LINK_CASES)
 def test_empty_inline_directory_listing_object_size_matches_empty_file_link(
     seeded_empty_link_project: tuple[pathlib.Path, str],
     tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
     empty_inline: bool,
     expected_d_outcome: str,
 ) -> None:
@@ -514,7 +570,7 @@ def test_empty_inline_directory_listing_object_size_matches_empty_file_link(
     assert sorted(p.name for p in parts_dir.iterdir()) == ([] if empty_inline else ["x.txt"])
 
     predicted = _helper_all_predictions(
-        origin, tmp_path, missing_key=h0, dangling_link="data/raw/links/e"
+        origin, tmp_path, _surfaces(request), missing_key=h0, dangling_link="data/raw/links/e"
     )
 
     run_dir = tmp_path / "run"
@@ -539,16 +595,17 @@ def test_empty_inline_directory_listing_object_size_matches_empty_file_link(
     assert predicted == dict.fromkeys(predicted, ran)
 
 
-@pytest.mark.parametrize(
-    "older_instance_lock",
-    [
-        pytest.param(True, id="older-inline-lock"),
-        pytest.param(False, id="current-lock-control"),
-    ],
-)
+_WAITING_CASES: list[ParameterSet] = [
+    pytest.param(True, id="older-inline-lock"),
+    pytest.param(False, id="current-lock-control"),
+]
+
+
+@pytest.mark.parametrize("older_instance_lock", _WAITING_CASES)
 def test_waiting_template_instance_scan_does_not_publish_older_lock_listing_early(
     seeded_waiting_template_project: pathlib.Path,
     tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
     older_instance_lock: bool,
 ) -> None:
     """A waiting map must not publish a kept instance's inline listing before its settle."""
@@ -576,7 +633,9 @@ def test_waiting_template_instance_scan_does_not_publish_older_lock_listing_earl
     assert (origin / cast("str", m_entry["path"])).is_dir()
     for member in members["files"]:
         assert cache.get_cache_path(files_dir, member["hash"]).is_file()
-    predicted = _helper_all_predictions(origin, tmp_path, missing_key=listing_hash)
+    predicted = _helper_all_predictions(
+        origin, tmp_path, _surfaces(request), missing_key=listing_hash
+    )
 
     run_dir = tmp_path / "run"
     run_root = _helper_copy_project(origin, run_dir / "project")
@@ -617,3 +676,31 @@ def test_waiting_template_instance_scan_does_not_publish_older_lock_listing_earl
     assert {surface: rows["wi/q"] for surface, rows in predicted.items()} == dict.fromkeys(
         predicted, ran["wi/q"]
     )
+
+
+def test_foreseen_cache_store_parts_cover_every_prediction() -> None:
+    """Each case of the tests that predict has a part (``_PARTS``), and each part is a part of
+    the predictions (``_PREDICTIONS``), never empty; between them the parts hold every
+    prediction. A set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid."""
+    outside = helpers.seeded_range_outside(_FULL)
+    cases = {
+        f"{test.__name__}[{param.id}]"
+        for test, params in (
+            (test_start_step_inline_listing_store_reaches_decision_walk, _START_CASES),
+            (
+                test_empty_inline_directory_listing_object_size_matches_empty_file_link,
+                _EMPTY_LINK_CASES,
+            ),
+            (
+                test_waiting_template_instance_scan_does_not_publish_older_lock_listing_early,
+                _WAITING_CASES,
+            ),
+        )
+        for param in params
+    }
+
+    assert set(_PARTS) == cases
+    for case, part in _PARTS.items():
+        assert part and set(part) <= set(_PREDICTIONS), case
+    assert {surface for part in _PARTS.values() for surface in part} == set(_PREDICTIONS)
+    assert outside is None, outside

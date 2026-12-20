@@ -8,6 +8,11 @@ refuses a name that names nothing, or more than one, as its own run refuses it.
 path is its own, with hints about paths; `pivot status`, `pivot run` and ``stage_decisions``
 take names alone and refuse with the error the resolver raises. Every command runs in this
 process (``click.testing.CliRunner``), where the class of the error it raised can be read.
+
+The normal test job reads each case on a part of the surfaces of its test (``_PARTS``); between
+them the parts read each surface. ``PIVOT_DIFFERENTIAL_SEEDS=N`` reads every surface of its test
+in cases 0 to N-1 of the full grid (``_FULL``), and ``=A:B`` in cases A to B-1; a range that is
+empty or reaches past the grid fails ``test_target_forms_parts_cover_every_surface``.
 """
 
 from __future__ import annotations
@@ -27,7 +32,7 @@ from tests.cli import keep_going_agreement
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
 _SUB_PIPELINE = """\
 from typing import Annotated
@@ -176,6 +181,95 @@ def _ran(result: click.testing.Result) -> set[str]:
     return {event["stage"] for event in events if event["type"] == "stage_complete"}
 
 
+def _dry_run_decides(root: pathlib.Path, targets: Sequence[str]) -> set[str]:
+    """The stages `pivot repro <targets> --dry-run --json` names, which must exit 0."""
+    shown = _invoke(root, ["repro", *targets, "--dry-run", "--json"])
+    assert shown.exit_code == 0, shown.output
+    return set(json.loads(shown.stdout)["stages"])
+
+
+def _status_decides(root: pathlib.Path, targets: Sequence[str]) -> set[str]:
+    """The stages `pivot status <targets> --json` names, which must exit 0."""
+    shown = _invoke(root, ["status", *targets, "--json"])
+    assert shown.exit_code == 0, shown.output
+    return {row["name"] for row in json.loads(shown.stdout)["stages"]}
+
+
+def _api_decides(root: pathlib.Path, targets: Sequence[str]) -> set[str]:
+    """The stages ``stage_decisions`` of ``targets`` names."""
+    return {row["stage"] for row in _decided(root, targets)}
+
+
+# The stages each surface decides for targets, by surface
+_DECIDES: dict[str, Callable[[pathlib.Path, Sequence[str]], set[str]]] = {
+    "dry_run": _dry_run_decides,
+    "status": _status_decides,
+    "api": _api_decides,
+}
+
+# The command each surface that refuses targets as a command runs, by surface, its targets after
+# the first word: `pivot repro --dry-run` in text and JSON, and `pivot status --json`
+_REFUSING: dict[str, tuple[str, ...]] = {
+    "dry_run_text": ("repro", "--dry-run"),
+    "dry_run": ("repro", "--dry-run", "--json"),
+    "status": ("status", "--json"),
+}
+
+# The surfaces each test can read: ``_DECIDES``, or ``_REFUSING`` and ``stage_decisions``
+_EVERY: dict[str, tuple[str, ...]] = {
+    "test_each_surface_decides_the_stages_the_run_decides_for_a_target_form": tuple(_DECIDES),
+    "test_each_surface_refuses_a_target_its_run_refuses": (*_REFUSING, "api"),
+}
+
+# The part each case of those tests reads in the normal test job, by its node name
+_PARTS: dict[str, tuple[str, ...]] = {
+    "test_each_surface_decides_the_stages_the_run_decides_for_a_target_form[qualified_stage]": (
+        "dry_run",
+    ),
+    "test_each_surface_decides_the_stages_the_run_decides_for_a_target_form[bare_stage]": (
+        "status",
+    ),
+    "test_each_surface_decides_the_stages_the_run_decides_for_a_target_form"
+    + "[partly_qualified_stage]": ("api",),
+    "test_each_surface_decides_the_stages_the_run_decides_for_a_target_form"
+    + "[qualified_mapped_stage]": ("status",),
+    "test_each_surface_decides_the_stages_the_run_decides_for_a_target_form"
+    + "[bare_mapped_stage]": ("api",),
+    "test_each_surface_decides_the_stages_the_run_decides_for_a_target_form"
+    + "[partly_qualified_mapped_stage]": ("dry_run",),
+    "test_each_surface_decides_the_stages_the_run_decides_for_a_target_form"
+    + "[qualified_instance]": ("api",),
+    "test_each_surface_decides_the_stages_the_run_decides_for_a_target_form[bare_instance]": (
+        "dry_run",
+    ),
+    "test_each_surface_decides_the_stages_the_run_decides_for_a_target_form"
+    + "[partly_qualified_instance]": ("status",),
+    "test_each_surface_decides_the_stages_the_run_decides_for_a_target_form"
+    + "[stage_and_instance]": ("dry_run",),
+    "test_each_surface_refuses_a_target_its_run_refuses[unknown]": ("dry_run_text",),
+    "test_each_surface_refuses_a_target_its_run_refuses[two_stages]": ("dry_run",),
+    "test_each_surface_refuses_a_target_its_run_refuses[stage_and_mapped_stage]": ("api",),
+    "test_each_surface_refuses_a_target_its_run_refuses[known_and_unknown]": ("status",),
+    "test_each_surface_refuses_a_target_its_run_refuses[instance_the_expansion_did_not_add]": (
+        "status",
+        "api",
+    ),
+}
+
+# The full grid: each of those cases, reading every surface of its test
+_FULL = list(_PARTS)
+
+# The cases of the range PIVOT_DIFFERENTIAL_SEEDS names, which read every surface of their test
+_SEEDED = helpers.seeded_cases(_FULL, [])
+
+
+def _surfaces(request: pytest.FixtureRequest) -> tuple[str, ...]:
+    """The surfaces the case of ``request`` reads: every one its test can read (``_EVERY``) where
+    the range ``PIVOT_DIFFERENTIAL_SEEDS`` names takes it, else its part (``_PARTS``)."""
+    case = request.node.name
+    return _EVERY[case.partition("[")[0]] if case in _SEEDED else _PARTS[case]
+
+
 _PLAN = "lib/sub/plan"
 _CUT = frozenset({_PLAN, "lib/sub/cut@a", "lib/sub/cut@b"})
 _CUT_A = frozenset({_PLAN, "lib/sub/cut@a"})
@@ -198,23 +292,21 @@ _NAMED = [
 
 @pytest.mark.parametrize(("targets", "names"), _NAMED)
 def test_each_surface_decides_the_stages_the_run_decides_for_a_target_form(
-    base_project: pathlib.Path, tmp_path: pathlib.Path, targets: tuple[str, ...], names: set[str]
+    base_project: pathlib.Path,
+    tmp_path: pathlib.Path,
+    targets: tuple[str, ...],
+    names: set[str],
+    request: pytest.FixtureRequest,
 ) -> None:
-    """The run of ``targets`` decides ``names``, and so do its dry run, `pivot status` and
-    ``stage_decisions``."""
+    """The run of ``targets`` decides ``names``, and so does each surface of its dry run, `pivot
+    status` and ``stage_decisions`` that the case reads (``_PARTS``)."""
     root = _copy(base_project, tmp_path)
-    dry_run = _invoke(root, ["repro", *targets, "--dry-run", "--json"])
-    status = _invoke(root, ["status", *targets, "--json"])
-    decided = _decided(root, targets)
+    decided = {surface: _DECIDES[surface](root, targets) for surface in _surfaces(request)}
     ran = _invoke(root, ["repro", *targets, "--jsonl"])
 
     assert ran.exit_code == 0, ran.output
     assert _ran(ran) == names, ran.stdout
-    assert dry_run.exit_code == 0, dry_run.output
-    assert set(json.loads(dry_run.stdout)["stages"]) == names, dry_run.stdout
-    assert status.exit_code == 0, status.output
-    assert {row["name"] for row in json.loads(status.stdout)["stages"]} == names, status.stdout
-    assert {row["stage"] for row in decided} == names, decided
+    assert decided == dict.fromkeys(decided, names), decided
 
 
 _REFUSED = [
@@ -231,17 +323,25 @@ an output path, else the `pivot repro` run."""
 
 @pytest.mark.parametrize(("targets", "named_by"), _REFUSED)
 def test_each_surface_refuses_a_target_its_run_refuses(
-    base_project: pathlib.Path, tmp_path: pathlib.Path, targets: tuple[str, ...], named_by: str
+    base_project: pathlib.Path,
+    tmp_path: pathlib.Path,
+    targets: tuple[str, ...],
+    named_by: str,
+    request: pytest.FixtureRequest,
 ) -> None:
     """The `pivot repro` run of ``targets`` refuses them before any stage, and its dry run, in
     text and JSON, refuses as it does. `pivot status` and ``stage_decisions`` refuse with the
     error class and message of the run ``named_by`` names, a ``StageNotFoundError`` naming the
-    target that names nothing or more than one."""
+    target that names nothing or more than one. The case reads the surfaces of its part
+    (``_PARTS``)."""
+    surfaces = _surfaces(request)
     root = _copy(base_project, tmp_path)
-    dry_run_text = _invoke(root, ["repro", *targets, "--dry-run"])
-    dry_run_json = _invoke(root, ["repro", *targets, "--dry-run", "--json"])
-    status = _invoke(root, ["status", *targets, "--json"])
-    decided = _decided_refusal(root, targets)
+    shown = {
+        surface: _invoke(root, [command, *targets, *options])
+        for surface, (command, *options) in _REFUSING.items()
+        if surface in surfaces
+    }
+    decided = _decided_refusal(root, targets) if "api" in surfaces else None
     runs = {
         "run": _invoke(root, ["run", *targets, "--jsonl"]),
         "repro": _invoke(root, ["repro", *targets, "--jsonl"]),
@@ -252,11 +352,34 @@ def test_each_surface_refuses_a_target_its_run_refuses(
     assert not _ran(repro), repro.stdout
     refused = _shown_refusal(repro, root)
     assert refused is not None, repro.output
-    assert _shown_refusal(dry_run_text, root) == refused, dry_run_text.output
-    assert _shown_refusal(dry_run_json, root) == refused, dry_run_json.output
     named = _shown_refusal(runs[named_by], root)
     assert named is not None, runs[named_by].output
     assert named.error == exceptions.StageNotFoundError.__qualname__, named
     assert targets[-1] in named.message, named
-    assert _shown_refusal(status, root) == named, status.output
-    assert decided == named, decided
+    wanted = {"dry_run_text": refused, "dry_run": refused, "status": named}
+    assert {surface: _shown_refusal(result, root) for surface, result in shown.items()} == {
+        surface: wanted[surface] for surface in shown
+    }, {surface: result.output for surface, result in shown.items()}
+    assert "api" not in surfaces or decided == named, decided
+
+
+def test_target_forms_parts_cover_every_surface() -> None:
+    """Each case of the tests above has a part (``_PARTS``) of the surfaces its test can read
+    (``_EVERY``), never empty, and no part names another case; between them the parts read each
+    surface. A range ``PIVOT_DIFFERENTIAL_SEEDS`` names is one of the full grid (``_FULL``)."""
+    decides_test = test_each_surface_decides_the_stages_the_run_decides_for_a_target_form.__name__
+    refuses_test = test_each_surface_refuses_a_target_its_run_refuses.__name__
+    cases = {
+        *(f"{decides_test}[{param.id}]" for param in _NAMED),
+        *(f"{refuses_test}[{param.id}]" for param in _REFUSED),
+    }
+    outside = helpers.seeded_range_outside(_FULL)
+
+    assert set(_EVERY) == {decides_test, refuses_test}
+    assert set(_PARTS) == cases
+    for case, part in _PARTS.items():
+        assert part and set(part) <= set(_EVERY[case.partition("[")[0]]), case
+    assert {surface for part in _PARTS.values() for surface in part} == {
+        surface for every in _EVERY.values() for surface in every
+    }
+    assert outside is None, outside

@@ -3,14 +3,14 @@ leaves, as the run does.
 
 The fixed cases of ``test_a_stage_after_an_expansion_reads_the_workspace_its_removal_left``
 (``_FIXED``) run in the normal test job: each path p/look reads and each place it takes in the
-order. Each test runs in the normal test job on a part of the command surfaces of
-``agreement._prediction`` (``_PARTS``), beside `stage_decisions` and the RPC, which every test
-reads: between them the parts hold every surface. ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs, beside
-the fixed cases, cases 0 to N-1 of the full grid (``_FULL``: each case of that test, then each
-other test, each on every surface), and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1. A value
-that is neither fails the run. Every module a test file imports reads the one variable, so each
-module takes the part of the range inside its own grid, and only the coverage test of the
-module being run fails on a range that is empty or reaches past its grid.
+order. Each test runs in the normal test job on a part of the surfaces of
+``agreement._prediction`` (``_PARTS``): between them the parts hold every surface.
+``PIVOT_DIFFERENTIAL_SEEDS=N`` runs, beside the fixed cases, cases 0 to N-1 of the full grid
+(``_FULL``: each case of that test, then each other test, each on every surface), and
+``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1. A value that is neither fails the run. Every
+module a test file imports reads the one variable, so each module takes the part of the range
+inside its own grid, and only the coverage test of the module being run fails on a range that is
+empty or reaches past its grid.
 """
 
 from __future__ import annotations
@@ -144,13 +144,14 @@ _FIXED = frozenset(
 
 _EXPANSION_TEST = "test_a_stage_after_an_expansion_reads_the_workspace_its_removal_left"
 
-# The command surfaces each test, or fixed case, reads in the normal test job, by its node name
+# The surfaces each test, or fixed case, reads in the normal test job, by its node name
 _PARTS: dict[str, tuple[str, ...]] = {
-    f"{_EXPANSION_TEST}[a-directory-holding-the-orphans-output]": ("leave_out",),
+    f"{_EXPANSION_TEST}[a-directory-holding-the-orphans-output]": ("rpc", "leave_out"),
     f"{_EXPANSION_TEST}[the-orphans-output-read-by-a-stage-the-run-expands-first]": (
         "status_explain",
     ),
     "test_a_removal_the_ownership_check_refuses_leaves_every_file_for_the_stages_after_it": (
+        "api",
         "explain_text",
     ),
     "test_a_stage_reads_the_workspace_the_removal_of_an_old_instance_left": ("dry_run",),
@@ -177,10 +178,10 @@ _SEEDED = helpers.seeded_cases(_FULL, [])
 
 
 def _surfaces(request: pytest.FixtureRequest) -> tuple[str, ...]:
-    """The command surfaces the test of ``request`` reads: every one where the range
+    """The surfaces the test of ``request`` reads: every one where the range
     ``PIVOT_DIFFERENTIAL_SEEDS`` names takes its case, else its part (``_PARTS``)."""
     case = request.node.name
-    return agreement._COMMAND_SURFACES if case in _SEEDED else _PARTS[case]
+    return agreement._SURFACES if case in _SEEDED else _PARTS[case]
 
 
 @pytest.mark.parametrize(
@@ -212,14 +213,14 @@ def test_a_stage_after_an_expansion_reads_the_workspace_its_removal_left(
 def test_orphan_removal_fixed_cases_cover_every_read_path_and_place_in_the_order() -> None:
     """The fixed cases are cases of the test's grid and hold between them each path p/look
     reads and each place it takes in the order that the grid holds. Each part (``_PARTS``) is a
-    part of the command surfaces and names a test of this module, or a fixed case; between them
-    the parts hold every surface, and a part that holds the `--dry-run` text holds
+    part of the surfaces and names a test of this module, or a fixed case; between them the
+    parts hold every surface, and a part that holds the `--dry-run` text holds
     `status --json` and `--dry-run --json`, which it reads; the test that reads the orphans
     status and the dry run name reads both. A set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of
     the full grid."""
     fixed = [case for case in _CASES if case.id in _FIXED]
     outside = helpers.seeded_range_outside(_FULL)
-    every = set(agreement._COMMAND_SURFACES)
+    every = set(agreement._SURFACES)
 
     assert {case.id for case in fixed} == _FIXED
     assert {case.values[0] for case in fixed} == {case.values[0] for case in _CASES}

@@ -851,10 +851,10 @@ def _assert_leave_out_agrees(
     """The leave-out run ``ran`` holds each stage the leave-out dry run shows, a mapped stage
     that waits by the instances it expands into, and no stage the dry run leaves out. It gives
     each stage the outcome and run key the dry run names, or for a stage of ``unforeseen`` the
-    ones named there, but a stage whose row waits: that row is the reference's, as on every
-    surface (``assert_agree``, which replays it against this run too)."""
+    ones named there, but a stage whose row waits: that row is the reference's (``_reference``),
+    as on every surface (``assert_agree``, which replays it against this run too)."""
     rows = predicted["leave_out"]
-    reference = predicted["api"]
+    reference = _reference(predicted)
     completed = [event["stage"] for event in ran.events if event["type"] == "stage_complete"]
     assert {
         stage if stage in rows or "@" not in stage else stage.rpartition("@")[0]
@@ -911,6 +911,20 @@ _COMMAND_SURFACES = (
 `status --json`, `status --explain --json`, `--explain`, `--dry-run --json`, `--dry-run`, and the
 leave-out dry run, held to its own run."""
 
+_SURFACES = ("api", "rpc", *_COMMAND_SURFACES)
+"""Every surface ``_prediction`` reads: `stage_decisions` and the RPC's `explain`, in the test's
+process, then each of ``_COMMAND_SURFACES``."""
+
+
+def _reference(predicted: _Predicted) -> dict[str, Seen]:
+    """The rows each surface of ``predicted`` must give a stage that waits, and whose stages
+    that wait ``assert_agree`` replays: `stage_decisions`'s where ``predicted`` holds them, else
+    those of `--dry-run --json`, else those of its first surface. Every surface names the same
+    stages, and each stage that waits alike, so any one of them serves."""
+    held = [surface for surface in ("api", "dry_run", *predicted) if surface in predicted]
+    assert held, "no surface of the prediction gave rows"
+    return predicted[held[0]]
+
 
 def _prediction(
     root: pathlib.Path,
@@ -922,17 +936,19 @@ def _prediction(
     refused: bool = False,
     unforeseen: Mapping[str, Seen] | None = None,
     refused_expansions: Collection[str] = (),
-    surfaces: Collection[str] = _COMMAND_SURFACES,
+    surfaces: Collection[str] = _SURFACES,
 ) -> dict[str, dict[str, Seen]]:
-    """The prediction of `stage_decisions`, of the RPC and of each surface of ``surfaces`` (of
-    ``_COMMAND_SURFACES``, every one by default) that the command predicts. With ``unshown``,
-    each ``--explain`` surface must refuse to show a change (``_assert_unshown``) and gives no
-    prediction. With ``refused``, the run refuses before any stage starts (a missing dependency,
-    a restart proof), so each command that predicts it refuses too and gives no prediction
-    (``_assert_refused`` checks its words); without it, each must succeed. ``surfaces`` that hold
-    the `--dry-run` text hold `status --json` and `--dry-run --json` too: the text shows a mapped
-    stage that waits as one the run expands, or blocks where the dry run's row names what it
-    waits on.
+    """The prediction of each surface of ``surfaces`` (of ``_SURFACES``, every one by default)
+    that predicts the command: `stage_decisions` (``api``), the RPC (``rpc``) and each command
+    surface. The RPC explains each stage `stage_decisions` names, and ``refused`` checks that
+    `stage_decisions` names a stage that cannot run, so each reads `stage_decisions` where
+    ``surfaces`` lack it, which then gives no prediction. With ``unshown``, each ``--explain``
+    surface must refuse to show a change (``_assert_unshown``) and gives no prediction. With
+    ``refused``, the run refuses before any stage starts (a missing dependency, a restart proof),
+    so each command that predicts it refuses too and gives no prediction (``_assert_refused``
+    checks its words); without it, each must succeed. ``surfaces`` that hold the `--dry-run` text
+    hold `status --json` and `--dry-run --json` too: the text shows a mapped stage that waits as
+    one the run expands, or blocks where the dry run's row names what it waits on.
 
     The leave-out dry run is held to its own run, the leave-out run, on a fresh copy of the
     project: where the dry run refuses, which only a ``refused`` one may, that run refuses as it
@@ -943,22 +959,22 @@ def _prediction(
     predicted = _Predicted(root)
     allow_missing = "--allow-missing" in extra
     force = "--force" in extra
+    reads_rpc = "rpc" in surfaces and not run_mode and not force and not allow_missing
     rpc = dict[str, dict[str, Any]]()
-    if not allow_missing:
+    if not allow_missing and ("api" in surfaces or reads_rpc or refused):
         with _loaded(root) as pipeline:
             decide = cast("Callable[..., list[dict[str, Any]]]", api.stage_decisions)
-            predicted.api_rows = decide(
-                pipeline, list(targets) or None, single_stage=run_mode, force=force
-            )
-            predicted["api"] = {
-                row["stage"]: _seen(row, row["waits_on"]) for row in predicted.api_rows
-            }
+            api_rows = decide(pipeline, list(targets) or None, single_stage=run_mode, force=force)
+        decided = {row["stage"]: _seen(row, row["waits_on"]) for row in api_rows}
+        if "api" in surfaces:
+            predicted.api_rows = api_rows
+            predicted["api"] = decided
         # A run refuses before any stage starts over a stage that cannot run
-        assert not refused or "cannot_run" in {seen.outcome for seen in predicted["api"].values()}
-        if not run_mode and not force:
+        assert not refused or "cannot_run" in {seen.outcome for seen in decided.values()}
+        if reads_rpc:
             # A client's own engine, on a pipeline it discovered, as `pivot` starts one
             with _loaded(root) as pipeline:
-                rpc = anyio.run(_rpc_rows, pipeline, list(predicted["api"]))
+                rpc = anyio.run(_rpc_rows, pipeline, list(decided))
     if not run_mode and not force and not allow_missing:
         for surface, options in (("status", ()), ("status_explain", ("--explain",))):
             if surface not in surfaces:
@@ -979,8 +995,9 @@ def _prediction(
                 name: _seen(row, row["upstream_stale"] if row["status"] != "not_expanded" else None)
                 for name, row in rows.items()
             }
-        predicted.rows["rpc"] = rpc
-        predicted["rpc"] = {name: _seen(row, row["waits_on"]) for name, row in rpc.items()}
+        if reads_rpc:
+            predicted.rows["rpc"] = rpc
+            predicted["rpc"] = {name: _seen(row, row["waits_on"]) for name, row in rpc.items()}
     command = "run" if run_mode else "repro"
     for surface, options in (
         ("explain_text", ("--explain",)),
@@ -1025,7 +1042,6 @@ def _prediction(
             }
             predicted.leave_out_ran = ran
             _assert_leave_out_agrees(predicted, ran, unforeseen or {})
-    reference = predicted["api"] if "api" in predicted else predicted["dry_run"]
     if "dry_run_text" in surfaces:
         text = _cli(root, command, *targets, "--dry-run", *extra)
         predicted.commands["dry_run_text"] = text
@@ -1033,8 +1049,8 @@ def _prediction(
             assert text.returncode == 1, text.stdout + text.stderr
         else:
             helpers.ok(text)
-            _assert_dry_run_text(predicted, reference, text.stdout)
-    if any(seen.outcome == "waits" for seen in reference.values()):
+            _assert_dry_run_text(predicted, _reference(predicted), text.stdout)
+    if any(seen.outcome == "waits" for rows in predicted.values() for seen in rows.values()):
         scratch = pathlib.Path(tempfile.mkdtemp(dir=root.parent))
         predicted.before_run = scratch / "project"
         shutil.copytree(root, predicted.before_run, symlinks=True, copy_function=_copy_file)
@@ -1059,7 +1075,7 @@ def _run(
 
 def assert_agree(predicted: dict[str, dict[str, Seen]], ran: dict[str, Seen]) -> None:
     assert isinstance(predicted, _Predicted)
-    reference = predicted["api"] if "api" in predicted else predicted["dry_run"]
+    reference = _reference(predicted)
     # The run reports each stage the predictions name; a mapped stage that waits, by the
     # instances it expands into
     assert {
@@ -1429,20 +1445,20 @@ _FIXED: dict[str, frozenset[str]] = {
     ),
 }
 
-# The surfaces of ``_COMMAND_SURFACES`` each fixed case named here reads in the normal test job,
+# The surfaces of ``_SURFACES`` each fixed case named here reads in the normal test job,
 # by test and id; each other fixed case reads every one. A part holds each surface whose rows its
 # test's own assertions read, and between them the fixed cases of the tests outside
 # ``_DESIGN_ROWS`` read every surface.
 _PARTS: dict[str, dict[str, tuple[str, ...]]] = {
     "test_a_locked_param_too_deep_to_compare_is_changed": {
-        "local-row": ("status_explain", "explain_text"),
+        "local-row": ("api", "status_explain", "explain_text"),
     },
     "test_a_deepest_param_changed_only_at_its_innermost_level_runs_and_back_is_run_cache": {
         "a_b_a": ("dry_run",),
     },
     "test_a_remote_row_miss_is_run_and_named_once": {
-        "object_missing": ("dry_run",),
-        "refused": ("status",),
+        "object_missing": ("api", "dry_run"),
+        "refused": ("api", "status"),
     },
     "test_an_unreadable_dependency_is_cannot_run": {
         "tracked_file_this_user_cannot_read": ("status",),
@@ -1451,7 +1467,7 @@ _PARTS: dict[str, dict[str, tuple[str, ...]]] = {
         "nested_past_the_limit": ("status",),
     },
     "test_a_lock_that_cannot_be_read_fails_that_stage_alone": {
-        "a_directory_at_the_lock": ("status",),
+        "a_directory_at_the_lock": ("rpc", "status"),
     },
     "test_a_mapped_stage_whose_producer_is_not_current_waits": {
         "output_lost_on_remote": ("status", "leave_out"),
@@ -1460,7 +1476,7 @@ _PARTS: dict[str, dict[str, tuple[str, ...]]] = {
         "row": ("leave_out",),
     },
     "test_a_stage_reading_a_path_a_waiting_mapped_stage_may_remove_waits_on_it": {
-        "producer_params_changed": ("leave_out",),
+        "producer_params_changed": ("api", "leave_out"),
     },
     "test_a_stage_reading_a_path_an_expanded_mapped_stage_keeps_does_not_wait": {
         "producer_current": ("status",),
@@ -1479,12 +1495,17 @@ _PARTS: dict[str, dict[str, tuple[str, ...]]] = {
         "shared_input_current": ("status", "dry_run"),
     },
     "test_a_mapped_stage_that_waits_names_each_producer_of_its_inputs_not_current": {
-        "producer_and_shared_input_not_current": ("status",),
-        "mapped_over_a_mapped_stage_that_waits": ("status",),
-        "mapped_over_a_mapped_stage_and_its_producer": ("status", "dry_run", "dry_run_text"),
+        "producer_and_shared_input_not_current": ("api", "status"),
+        "mapped_over_a_mapped_stage_that_waits": ("api", "status"),
+        "mapped_over_a_mapped_stage_and_its_producer": (
+            "api",
+            "status",
+            "dry_run",
+            "dry_run_text",
+        ),
     },
     "test_a_mapped_stage_whose_expansion_its_steps_refuse_cannot_run": {
-        "a_key_that_cannot_name_a_stage": ("status",),
+        "a_key_that_cannot_name_a_stage": ("api", "status"),
     },
 }
 
@@ -1503,9 +1524,7 @@ def _cases(test: str, params: Sequence[ParameterSet]) -> list[ParameterSet]:
     return [
         pytest.param(
             *param.values,
-            parts[str(param.id)]
-            if param.id in parts and param.id not in ranged
-            else _COMMAND_SURFACES,
+            parts[str(param.id)] if param.id in parts and param.id not in ranged else _SURFACES,
             id=param.id,
             marks=param.marks,
         )
@@ -3798,7 +3817,7 @@ def test_skip_decision_fixed_cases_cover_every_fault_site_and_mode(
     ``_REACHED_ELSEWHERE`` names, each fault, read site and mode a case of the full grid
     reaches. Each test ``_REACHED_ELSEWHERE`` names is a test function of this module with no
     mark, so every run that collects this module runs it whole. A fixed case of ``_PARTS`` reads
-    a part of ``_COMMAND_SURFACES``, with `status --json` and `--dry-run --json` where it reads
+    a part of ``_SURFACES``, with `status --json` and `--dry-run --json` where it reads
     the `--dry-run` text (``_prediction``). Each test of ``_DESIGN_ROWS`` reads every surface:
     one of ``_FIXED`` has a fixed case outside ``_PARTS``, and any other takes no surfaces. Each
     test that takes surfaces is one of ``_FIXED``, and the fixed cases of those outside
@@ -3821,7 +3840,7 @@ def test_skip_decision_fixed_cases_cover_every_fault_site_and_mode(
     for test, parts in _PARTS.items():
         assert sorted(set(parts) - _FIXED[test]) == [], test
         for case, part in parts.items():
-            assert set(part) < set(_COMMAND_SURFACES), (test, case)
+            assert set(part) < set(_SURFACES), (test, case)
             assert part, (test, case)
             assert "dry_run_text" not in part or {"status", "dry_run"} <= set(part), (test, case)
     tests = {
@@ -3843,9 +3862,9 @@ def test_skip_decision_fixed_cases_cover_every_fault_site_and_mode(
         surface
         for test in set(_FIXED) - _DESIGN_ROWS
         for case in _FIXED[test]
-        for surface in _PARTS.get(test, {}).get(case, _COMMAND_SURFACES)
+        for surface in _PARTS.get(test, {}).get(case, _SURFACES)
     }
-    assert met == set(_COMMAND_SURFACES), met
+    assert met == set(_SURFACES), met
     assert {test.__name__ for test in _REACHED_ELSEWHERE.values()}.isdisjoint(ids)
     for label, test in _REACHED_ELSEWHERE.items():
         assert test.__name__.startswith("test_"), label
@@ -3858,7 +3877,7 @@ def test_skip_decision_fixed_cases_cover_every_fault_site_and_mode(
     fixed_surfaces: dict[tuple[str, str], object] = {
         (case.test, case.id): _PARTS[case.test][case.id]
         if case.test in _PARTS and case.id in _PARTS[case.test]
-        else _COMMAND_SURFACES
+        else _SURFACES
         for case in _FULL
         if case.id in _FIXED[case.test]
     }
@@ -3866,7 +3885,7 @@ def test_skip_decision_fixed_cases_cover_every_fault_site_and_mode(
     monkeypatch.setenv(helpers.SEEDS_VARIABLE, f"{named}:{named + 1}")
     assert _taken() == {
         **fixed_surfaces,
-        (_FULL[named].test, _FULL[named].id): _COMMAND_SURFACES,
+        (_FULL[named].test, _FULL[named].id): _SURFACES,
     }
     parted = next(
         index
@@ -3876,5 +3895,5 @@ def test_skip_decision_fixed_cases_cover_every_fault_site_and_mode(
     monkeypatch.setenv(helpers.SEEDS_VARIABLE, f"{parted}:{parted + 1}")
     assert _taken() == {
         **fixed_surfaces,
-        (_FULL[parted].test, _FULL[parted].id): _COMMAND_SURFACES,
+        (_FULL[parted].test, _FULL[parted].id): _SURFACES,
     }

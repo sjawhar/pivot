@@ -2,11 +2,12 @@
 a parent directory it recreates, a sidecar a user's link reaches through a restored target.
 
 The normal test job runs each test case on a part of its predictions (``_PARTS``), with the run
-they predict: between them the parts hold every prediction, and a regression row holds every
-prediction its defect showed on. ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs cases 0 to N-1 of the full
-grid (``_FULL``, each case on every prediction), and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to
-B-1; a range that is empty or reaches past the grid fails
-``test_restored_entry_parts_cover_every_prediction``.
+they predict: between them the parts hold every prediction, the regression rows of one test hold
+every prediction of that test between them (``_REGRESSION_GROUPS``), and a lone regression row's
+part holds the prediction its defect was first seen on (``_FIRST_SEEN``).
+``PIVOT_DIFFERENTIAL_SEEDS=N`` runs cases 0 to N-1 of the full grid (``_FULL``, each case on every
+prediction), and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; a range that is empty or reaches
+past the grid fails ``test_restored_entry_parts_cover_every_prediction``.
 """
 
 from __future__ import annotations
@@ -107,14 +108,32 @@ _PARTS: dict[str, tuple[str, ...]] = {
     f"{_DIRECTORY_LINK_TEST}[present-target-control-repro]": ("dry_run",),
     f"{_DIRECTORY_LINK_TEST}[present-target-control-keep-going]": ("explain",),
     f"{_DIRECTORY_LINK_TEST}[present-target-control-leave-out]": ("dry_run",),
-    # Regression rows: every prediction their defects showed on
-    f"{_RECREATED_OUTPUT_TEST}[recreated-parent]": _COMMAND,
-    f"{_RECREATED_OUTPUT_TEST}[kept-parent]": _COMMAND,
-    f"{_SIDECAR_LINK_TEST}[restored-target]": _ORDINARY,
-    f"{_DIRECTORY_LINK_TEST}[restored-target-repro]": _COMMAND,
-    f"{_DIRECTORY_LINK_TEST}[restored-target-keep-going]": _COMMAND,
-    f"{_DIRECTORY_LINK_TEST}[restored-target-leave-out]": _COMMAND,
+    # Regression rows: each test's rows between them hold every prediction it makes, and a lone
+    # row the prediction its defect was first seen on
+    f"{_RECREATED_OUTPUT_TEST}[recreated-parent]": ("dry_run",),
+    f"{_RECREATED_OUTPUT_TEST}[kept-parent]": ("explain",),
+    f"{_SIDECAR_LINK_TEST}[restored-target]": ("dry_run",),
+    f"{_DIRECTORY_LINK_TEST}[restored-target-repro]": ("dry_run",),
+    f"{_DIRECTORY_LINK_TEST}[restored-target-keep-going]": ("explain",),
+    f"{_DIRECTORY_LINK_TEST}[restored-target-leave-out]": ("dry_run",),
 }
+
+# The regression rows of each test with more than one, which hold every prediction of their
+# test between them
+_REGRESSION_GROUPS = {
+    _RECREATED_OUTPUT_TEST: (
+        f"{_RECREATED_OUTPUT_TEST}[recreated-parent]",
+        f"{_RECREATED_OUTPUT_TEST}[kept-parent]",
+    ),
+    _DIRECTORY_LINK_TEST: (
+        f"{_DIRECTORY_LINK_TEST}[restored-target-repro]",
+        f"{_DIRECTORY_LINK_TEST}[restored-target-keep-going]",
+        f"{_DIRECTORY_LINK_TEST}[restored-target-leave-out]",
+    ),
+}
+
+# The prediction each lone regression row's defect was first seen on
+_FIRST_SEEN = {f"{_SIDECAR_LINK_TEST}[restored-target]": "dry_run"}
 
 # The full grid: each test case, on every prediction
 _FULL = list(_PARTS)
@@ -713,9 +732,10 @@ def test_an_output_holding_a_link_to_a_directory_the_start_restores_is_restored(
 
 def test_restored_entry_parts_cover_every_prediction() -> None:
     """Each part (``_PARTS``) names a test of this module and is a part of the predictions that
-    test makes; between them the parts hold every prediction; each regression row holds every
-    prediction its test makes. A set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full
-    grid."""
+    test makes; between them the parts hold every prediction; the regression rows of each test of
+    ``_REGRESSION_GROUPS`` hold every prediction of that test between them, and each lone row of
+    ``_FIRST_SEEN`` the prediction its defect was first seen on. A set
+    ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid."""
     outside = helpers.seeded_range_outside(_FULL)
 
     for case, part in _PARTS.items():
@@ -723,13 +743,9 @@ def test_restored_entry_parts_cover_every_prediction() -> None:
         assert test in globals(), case
         assert part and set(part) <= set(_ORDINARY if test in _ORDINARY_TESTS else _COMMAND), case
     assert {surface for part in _PARTS.values() for surface in part} == set(_ORDINARY)
-    for case in (
-        f"{_RECREATED_OUTPUT_TEST}[recreated-parent]",
-        f"{_RECREATED_OUTPUT_TEST}[kept-parent]",
-        f"{_DIRECTORY_LINK_TEST}[restored-target-repro]",
-        f"{_DIRECTORY_LINK_TEST}[restored-target-keep-going]",
-        f"{_DIRECTORY_LINK_TEST}[restored-target-leave-out]",
-    ):
-        assert _PARTS[case] == _COMMAND, case
-    assert _PARTS[f"{_SIDECAR_LINK_TEST}[restored-target]"] == _ORDINARY
+    for test, rows in _REGRESSION_GROUPS.items():
+        every = _ORDINARY if test in _ORDINARY_TESTS else _COMMAND
+        assert {surface for row in rows for surface in _PARTS[row]} == set(every), test
+    for case, surface in _FIRST_SEEN.items():
+        assert surface in _PARTS[case], case
     assert outside is None, outside

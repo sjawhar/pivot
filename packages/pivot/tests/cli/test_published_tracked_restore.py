@@ -61,6 +61,34 @@ _SURFACES = {
 }
 _CHECKOUT = "--checkout-missing"
 
+# The surfaces (``_SURFACES``) each case of the tests below reads in the normal test job, by its
+# node name; between them the parts read each one
+_PARTS: dict[str, tuple[str, ...]] = {
+    "test_tracked_restore_uses_the_empty_listing_an_older_lock_stores_during_discovery[file]": (
+        "dry_run",
+    ),
+    "test_tracked_restore_uses_the_empty_listing_an_older_lock_stores_during_discovery"
+    + "[directory-member]": ("explain",),
+    "test_tracked_restore_uses_the_empty_listing_an_older_lock_stores_during_discovery"
+    + "[read-ignore-file]": ("explain",),
+    "test_tracked_restore_uses_the_empty_listing_an_older_lock_stores_during_discovery"
+    + "[object-held]": ("dry_run",),
+    "test_tracked_restore_refuses_where_discovery_reads_no_older_lock_before_it": ("dry_run",),
+}
+
+# The full grid: each of those cases, reading every surface
+_FULL = list(_PARTS)
+
+# The cases of the range PIVOT_DIFFERENTIAL_SEEDS names, which read every surface
+_SEEDED = helpers.seeded_cases(_FULL, [])
+
+
+def _surfaces(request: pytest.FixtureRequest) -> tuple[str, ...]:
+    """The surfaces the case of ``request`` reads: every one (``_SURFACES``) where the range
+    ``PIVOT_DIFFERENTIAL_SEEDS`` names takes it, else its part (``_PARTS``)."""
+    case = request.node.name
+    return tuple(_SURFACES) if case in _SEEDED else _PARTS[case]
+
 
 class _Measured(NamedTuple):
     run_root: pathlib.Path
@@ -130,16 +158,18 @@ def _helper_remove(path: pathlib.Path) -> None:
         path.unlink()
 
 
-def _helper_measure(root: pathlib.Path, home: pathlib.Path) -> _Measured:
-    """Each prediction with --checkout-missing in ``root``, which must leave its workspace and
-    cache as they were, and the run they predict in a copy made before any of them."""
+def _helper_measure(root: pathlib.Path, home: pathlib.Path, surfaces: tuple[str, ...]) -> _Measured:
+    """Each prediction of ``surfaces`` with --checkout-missing in ``root``, which must leave its
+    workspace and cache as they were, and the run they predict in a copy made before any of
+    them."""
     run_root = root.parent / "run"
     helpers.copy_tree(root, run_root)
     entries = checkout._entries(root)
     cache_root = root / ".pivot/cache"
     cached = tree_links._helper_cache_entries(cache_root)
     predictions = list[tuple[str, checkout._Surface, subprocess.CompletedProcess[str]]]()
-    for name, surface in _SURFACES.items():
+    for name in surfaces:
+        surface = _SURFACES[name]
         predicted = helpers.run_pivot(
             root, home, *surface.prediction, _CHECKOUT, extra_env={"PYTHONDONTWRITEBYTECODE": "1"}
         )
@@ -154,34 +184,37 @@ def _helper_agree(measured: _Measured, root: pathlib.Path) -> None:
         checkout._assert_agree(name, predicted, surface, measured.run, (root, measured.run_root))
 
 
-@pytest.mark.parametrize(
-    ("removed", "restored"),
-    [
-        pytest.param(("data/raw/f.txt", _H0_OBJECT), {"data/raw/f.txt": b""}, id="file"),
-        pytest.param(
-            ("data/raw/t", _H0_OBJECT),
-            {"data/raw/t/a.txt": b"a\n", "data/raw/t/e.txt": b""},
-            id="directory-member",
-        ),
-        pytest.param((".pivotignore", _H0_OBJECT), {".pivotignore": b""}, id="read-ignore-file"),
-        pytest.param(("data/raw/f.txt",), {"data/raw/f.txt": b""}, id="object-held"),
-    ],
-)
+# The paths removed before the run, and what the run restores
+_REMOVED = [
+    pytest.param(("data/raw/f.txt", _H0_OBJECT), {"data/raw/f.txt": b""}, id="file"),
+    pytest.param(
+        ("data/raw/t", _H0_OBJECT),
+        {"data/raw/t/a.txt": b"a\n", "data/raw/t/e.txt": b""},
+        id="directory-member",
+    ),
+    pytest.param((".pivotignore", _H0_OBJECT), {".pivotignore": b""}, id="read-ignore-file"),
+    pytest.param(("data/raw/f.txt",), {"data/raw/f.txt": b""}, id="object-held"),
+]
+
+
+@pytest.mark.parametrize(("removed", "restored"), _REMOVED)
 def test_tracked_restore_uses_the_empty_listing_an_older_lock_stores_during_discovery(
     tmp_path: pathlib.Path,
     projects: helpers.SharedProjects,
     removed: tuple[str, ...],
     restored: dict[str, bytes],
+    request: pytest.FixtureRequest,
 ) -> None:
     """Tracked-file discovery reads w/s's older lock for its .pvt member and stores hollow's
     inline listing, the empty object, before the restore of the missing tracked path. The run
-    restores that path from it, then skips every stage; each prediction agrees, writing
-    nothing. With the object already in the cache the restore needs no such store."""
+    restores that path from it, then skips every stage; each prediction the case reads
+    (``_PARTS``) agrees, writing nothing. With the object already in the cache the restore needs
+    no such store."""
     root, home = projects.git_project("published", _helper_seed, tmp_path / "subject")
     for relpath in removed:
         _helper_remove(root / relpath)
 
-    measured = _helper_measure(root, home)
+    measured = _helper_measure(root, home, _surfaces(request))
 
     helpers.ok(measured.run)
     assert {
@@ -194,16 +227,16 @@ def test_tracked_restore_uses_the_empty_listing_an_older_lock_stores_during_disc
 
 
 def test_tracked_restore_refuses_where_discovery_reads_no_older_lock_before_it(
-    tmp_path: pathlib.Path, projects: helpers.SharedProjects
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects, request: pytest.FixtureRequest
 ) -> None:
     """With w/s's .pvt member gone, tracked-file discovery reads no lock, so nothing stores the
     empty object before the restore of data/raw/f.txt: the run refuses before any stage and
-    stores nothing, and each prediction refuses alike."""
+    stores nothing, and each prediction the case reads (``_PARTS``) refuses alike."""
     root, home = projects.git_project("published", _helper_seed, tmp_path / "subject")
     for relpath in ("data/raw/f.txt", _H0_OBJECT, "data/w/s/tree/m.pvt"):
         _helper_remove(root / relpath)
 
-    measured = _helper_measure(root, home)
+    measured = _helper_measure(root, home, _surfaces(request))
 
     assert (measured.run.returncode, helpers.completed_stages(measured.run.stdout)) == (1, {})
     assert keep_going_agreement._error(measured.run.stderr, (measured.run_root,)) == (
@@ -214,3 +247,23 @@ def test_tracked_restore_refuses_where_discovery_reads_no_older_lock_before_it(
     assert not (measured.run_root / "data/raw/f.txt").exists()
     assert not (measured.run_root / _H0_OBJECT).exists()
     _helper_agree(measured, root)
+
+
+def test_published_tracked_restore_parts_cover_every_surface() -> None:
+    """Each case of the tests above has a part (``_PARTS``) of the surfaces, never empty, and no
+    part names another case; between them the parts read each surface. A range
+    ``PIVOT_DIFFERENTIAL_SEEDS`` names is one of the full grid (``_FULL``)."""
+    restored_test = (
+        test_tracked_restore_uses_the_empty_listing_an_older_lock_stores_during_discovery
+    ).__name__
+    cases = {
+        *(f"{restored_test}[{param.id}]" for param in _REMOVED),
+        test_tracked_restore_refuses_where_discovery_reads_no_older_lock_before_it.__name__,
+    }
+    outside = helpers.seeded_range_outside(_FULL)
+
+    assert set(_PARTS) == cases
+    for case, part in _PARTS.items():
+        assert part and set(part) <= set(_SURFACES), case
+    assert {surface for part in _PARTS.values() for surface in part} == set(_SURFACES)
+    assert outside is None, outside

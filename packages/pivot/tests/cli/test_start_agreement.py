@@ -37,11 +37,13 @@ refuses, params.yaml, which both read as the run does
 (``test_incremental_checks.test_a_structural_error_on_an_instance_key_still_refuses_every_surface``),
 and, for ``stage_decisions`` alone, a state directory moved since the load (its docstring).
 
-The fixed cases run in the normal test job, with the two run as processes.
-``PIVOT_DIFFERENTIAL_SEEDS=N`` runs, beside the fixed cases, cases 0 to N-1 of the full grid,
-and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; a range that is empty or reaches past the
-grid fails the run, in its coverage test
-(``test_start_agreement_fixed_cases_cover_every_cause_pair_kind_and_mode``).
+The fixed cases run in the normal test job, with the two run as processes. Each reads a part of
+its case's surfaces (``_PARTS``, ``_PROCESS_PARTS``), and runs only the runs that part is held
+to; between them the fixed cases read every surface (``_SURFACES``).
+``PIVOT_DIFFERENTIAL_SEEDS=N`` runs, beside the fixed cases, cases 0 to N-1 of the full grid, each
+on every surface, and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; a range that is empty or
+reaches past the grid fails the run, in its coverage test
+(``test_start_agreement_fixed_cases_cover_every_cause_pair_kind_mode_and_surface``).
 """
 
 from __future__ import annotations
@@ -557,6 +559,11 @@ class _Surface(NamedTuple):
     text: bool = False
     """An `--explain`, whose rows are text on stderr, not a JSON document."""
 
+    @property
+    def name(self) -> str:
+        """Its name in a part of a case's surfaces (``_SURFACES``): its group and its form."""
+        return f"{self.group} {'--explain' if self.text else '--dry-run --json'}"
+
 
 def _group_argv(case: start_agreement_cases.Case, group: start_agreement_cases.Group) -> list[str]:
     """The run of ``group`` with ``case``'s targets and flags, but the output format."""
@@ -584,6 +591,119 @@ def _predictions(case: start_agreement_cases.Case) -> dict[str, _Surface]:
         if group != "leave-out":
             found[f"{' '.join(argv)} --explain"] = _Surface(group, (*argv, "--explain"), text=True)
     return found
+
+
+_STATUS = "status --json"
+_DECISIONS = "stage_decisions"
+
+_SURFACES: tuple[str, ...] = (
+    "repro --dry-run --json",
+    "repro --explain",
+    "run --dry-run --json",
+    "run --explain",
+    "leave-out --dry-run --json",
+    _STATUS,
+    _DECISIONS,
+)
+"""Each surface a case may read, by name: each prediction of a run (``_Surface.name``), `pivot
+run`'s only where the case names targets (``_groups``), then `pivot status --json` and
+``stage_decisions``."""
+
+_PARTS: dict[str, tuple[str, ...]] = {
+    "state_dir_moved@p/copy|none": ("repro --explain", _DECISIONS),
+    "cache_overlap@p/copy|none": ("repro --dry-run --json", _STATUS),
+    "own_mount_store@p/copy|none": ("leave-out --dry-run --json",),
+    "missing_tracked_unread@p/copy|none": ("repro --explain",),
+    "missing_tracked_output@p/copy|none": ("repro --dry-run --json",),
+    "missing_tracked_read@p/reada|none": ("leave-out --dry-run --json",),
+    "missing_input@p/other|none": ("repro --explain", _STATUS),
+    "uncached@p/grow|none": ("repro --dry-run --json",),
+    "restart_proof@p/grow|none": ("leave-out --dry-run --json", _DECISIONS),
+    "resource_over@p/copy|none": ("repro --explain",),
+    "resource_lowered@p/other|none|resources-lower": ("repro --dry-run --json",),
+    "params_unknown_key@p/copy|none": ("leave-out --dry-run --json", _STATUS),
+    "params_unknown_field@p/cut@a|none": ("repro --explain", _DECISIONS),
+    "instance_restart_proof@p/cut@a|none": (
+        "repro --dry-run --json",
+        "leave-out --dry-run --json",
+    ),
+    "instance_uncached@p/cut@a|none": ("repro --explain", _DECISIONS),
+    "listing_missing@p/cut|none": ("leave-out --dry-run --json", _STATUS),
+    "listing_unreadable@p/cut|none": ("repro --dry-run --json", _DECISIONS),
+    "instance_value_rejected@p/cut@a|none": ("repro --explain", "leave-out --dry-run --json"),
+    "fifo@p/reada|none|checkout-missing": ("repro --dry-run --json",),
+    "socket@p/reada|none|checkout-missing": ("repro --explain",),
+    "symlink_to_fifo@p/reada|none|checkout-missing": ("leave-out --dry-run --json",),
+    "object_missing@p/reada|none|checkout-missing": ("repro --dry-run --json", _STATUS),
+    "object_unreadable@p/reada|none|checkout-missing": ("repro --explain",),
+    "listing_unavailable@p/scan|none|checkout-missing": ("leave-out --dry-run --json",),
+    "restore_target_read_only@p/reada|none|checkout-missing": ("repro --dry-run --json",),
+    "register_read_only_copy@p/reada|none|checkout-missing": ("repro --explain", _STATUS),
+    "register_read_only_no_copy@p/reada|none|checkout-missing": ("leave-out --dry-run --json",),
+    "unknown_target@p/nosuch|given": ("run --dry-run --json", _STATUS, _DECISIONS),
+    "mapped_target_run@p/cut|given": ("run --dry-run --json", "run --explain"),
+    "malformed_resources@p/copy|none|resources-malformed": ("repro --dry-run --json", _DECISIONS),
+    "resource_over@p/make+resource_over@p/score|reversed": (
+        "repro --dry-run --json",
+        "run --explain",
+    ),
+    "uncached@p/grow+instance_restart_proof@p/cut@a|given|allow-uncached": (
+        "run --dry-run --json",
+        "leave-out --dry-run --json",
+    ),
+    "resource_over@p/copy+params_unknown_key@p/copy|none|resources-lift": (_STATUS, _DECISIONS),
+    "instance_restart_proof@p/cut@a|none|force,keep-going": (
+        "repro --dry-run --json",
+        "leave-out --dry-run --json",
+    ),
+}
+"""The surfaces each fixed case run in this process reads in the normal test job, by the case.
+Those `pivot status --json` and ``stage_decisions`` refuse read them; the expansion refusals read
+the leave-out dry run, which keeps going past them."""
+
+_PROCESS_PARTS: dict[str, tuple[str, ...]] = {
+    "resource_over@p/copy|given": ("repro --dry-run --json", "leave-out --dry-run --json"),
+    "uncached@p/grow|given|allow-uncached": (
+        "repro --explain",
+        "run --dry-run --json",
+        "run --explain",
+    ),
+}
+"""The predictions each case run as processes reads in the normal test job, by the case."""
+
+_SEEDED = set(helpers.seeded_cases(_FULL, []))
+"""The cases of the range ``PIVOT_DIFFERENTIAL_SEEDS`` names, each read on every surface."""
+
+
+def _every(case: start_agreement_cases.Case) -> tuple[str, ...]:
+    """Each surface of ``case`` (``_SURFACES``): `pivot run`'s only where it names targets."""
+    shown = {surface.name for surface in _predictions(case).values()}
+    return tuple(name for name in _SURFACES if name in shown or name in (_STATUS, _DECISIONS))
+
+
+def _part(case: start_agreement_cases.Case) -> tuple[str, ...]:
+    """The surfaces ``case``, run in this process, reads: each one where the range
+    ``PIVOT_DIFFERENTIAL_SEEDS`` names takes it, else its part (``_PARTS``)."""
+    return _every(case) if case in _SEEDED else _PARTS[str(case)]
+
+
+def _process_part(case: start_agreement_cases.Case) -> tuple[str, ...]:
+    """The predictions ``case``, run as processes, reads: each one where the range
+    ``PIVOT_DIFFERENTIAL_SEEDS`` names takes it, else its part (``_PROCESS_PARTS``)."""
+    if case in _SEEDED:
+        return tuple(surface.name for surface in _predictions(case).values())
+    return _PROCESS_PARTS[str(case)]
+
+
+def _groups_read(
+    case: start_agreement_cases.Case,
+    part: tuple[str, ...],
+    *also: start_agreement_cases.Group,
+) -> list[start_agreement_cases.Group]:
+    """The runs of ``case`` (``_groups``) that ``part`` reads, a run for each prediction of it,
+    and each run of ``also``."""
+    read = {*also, *(s.group for s in _predictions(case).values() if s.name in part)}
+    return [group for group in _groups(case) if group in read]
 
 
 class _Seen(NamedTuple):
@@ -935,32 +1055,37 @@ def _decided_refusal(
 
 def _status_disagreements(
     case: start_agreement_cases.Case,
-    status: click.testing.Result,
+    status: click.testing.Result | None,
     decided: list[dict[str, Any]] | exceptions.PivotError,
     roots: Sequence[pathlib.Path],
     alone: Mapping[start_agreement_cases.Cause, tuple[_Refusal | None, _Refusal | None]],
     ran: Mapping[start_agreement_cases.Group, click.testing.Result],
+    *,
+    reads_decisions: bool,
 ) -> list[str]:
-    """`pivot status --json` and ``stage_decisions`` refuse a case exactly when one of its
-    causes is a kind they refuse (``Kind.status_refuses``, ``Kind.decisions_refuse``). A case of
-    one cause each refuses with the error, class and whole message of a run of the case: status
+    """`pivot status --json` (``status``, where the case reads it) and ``stage_decisions``
+    (where ``reads_decisions``) refuse a case exactly when one of its causes is a kind they
+    refuse (``Kind.status_refuses``, ``Kind.decisions_refuse``). A case of one cause each
+    refuses with the error, class and whole message of a run of the case (of ``ran``): status
     as that run's stderr shows it, ``stage_decisions`` as that run raised it. A case of two each
     refuses with what it gives one such cause alone (``alone``: of each cause of a pair, what
     status and ``stage_decisions`` refuse it with alone, with the case's targets, the causes in
     params.yaml together, ``_refused_alone``); which of two such causes each meets first is no
     rule. Where neither refuses they name each stage's outcome alike."""
     kinds = start_agreement_cases.KINDS
-    status_refusal = _shown_refusal(status, roots)
+    status_refusal = None if status is None else _shown_refusal(status, roots)
     decided_refusal = _decided_refusal(decided, roots)
     of_runs = (
         [_shown_refusal(run, roots) for run in ran.values()],
         [_refusal_of(_raised(run), roots) for run in ran.values()],
     )
     found = list[str]()
-    for refusal, index, who in (
-        (status_refusal, 0, "pivot status --json"),
-        (decided_refusal, 1, "stage_decisions"),
+    for refusal, index, who, read in (
+        (status_refusal, 0, "pivot status --json", status is not None),
+        (decided_refusal, 1, "stage_decisions", reads_decisions),
     ):
+        if not read:
+            continue
         refusing = [
             cause
             for cause in case.causes
@@ -973,6 +1098,8 @@ def _status_disagreements(
             found.append(f"{who} gives {refusal!r}; it must give one of {given!r}")
         if not refusing and refusal is not None:
             found.append(f"{who} refuses with {refusal!r}; it takes none of these refusals")
+    if status is None:
+        return found
     if status.exit_code != 0 and status_refusal is None:
         found.append(f"pivot status --json exits {status.exit_code} with no error")
     if found or status_refusal is not None:
@@ -1046,24 +1173,34 @@ def _decision_disagreements(
     return found
 
 
+def _proven(case: start_agreement_cases.Case) -> start_agreement_cases.Cause | None:
+    """The cause of ``case`` where it is that cause alone on its default subject, in its first
+    target mode, with no flag but those it needs: the case whose run ``Kind.alone`` describes."""
+    if len(case.causes) != 1:
+        return None
+    (cause,) = case.causes
+    kind = start_agreement_cases.KINDS[cause.kind]
+    first = start_agreement_cases.target_modes(case.causes)[0]
+    if (cause.subject, case.targets, case.flags) != (kind.subjects[0], first, kind.needs):
+        return None
+    return cause
+
+
 def _alone_problems(
     case: start_agreement_cases.Case,
     ran: Mapping[start_agreement_cases.Group, click.testing.Result],
     run_roots: Mapping[start_agreement_cases.Group, pathlib.Path],
 ) -> list[str]:
-    """Where ``case`` is a cause alone on its default subject, in its first target mode, with no
-    flag but those it needs, its run does what ``Kind.alone`` says, so no case passes on a cause
-    it did not set up: it refuses at its start with the error ``Kind.refusal`` names, whose
-    message names what the cause changes; fails the cause's mapped stage as it expands; decides
-    the cause's stage cannot run; or restores the cause's tracked path as a regular file, and,
-    where it restores it as a copy, as a file of its own, no link to its cache object."""
-    if len(case.causes) != 1:
+    """Where ``case`` proves its cause (``_proven``), its run does what ``Kind.alone`` says, so
+    no case passes on a cause it did not set up: it refuses at its start with the error
+    ``Kind.refusal`` names, whose message names what the cause changes; fails the cause's mapped
+    stage as it expands; decides the cause's stage cannot run; or restores the cause's tracked
+    path as a regular file, and, where it restores it as a copy, as a file of its own, no link to
+    its cache object."""
+    cause = _proven(case)
+    if cause is None:
         return []
-    (cause,) = case.causes
     kind = start_agreement_cases.KINDS[cause.kind]
-    first = start_agreement_cases.target_modes(case.causes)[0]
-    if (cause.subject, case.targets, case.flags) != (kind.subjects[0], first, kind.needs):
-        return []
     group, effect = kind.alone
     result = ran[group]
     events = _events(result)
@@ -1284,42 +1421,60 @@ def _refused_alone(
 
 
 @pytest.mark.parametrize(
-    "case",
-    helpers.seeded_cases(_FULL, start_agreement_cases.fixed(locked_out=_LOCKED_OUT)),
-    ids=str,
+    ("case", "part"),
+    [
+        pytest.param(case, _part(case), id=str(case))
+        for case in helpers.seeded_cases(_FULL, start_agreement_cases.fixed(locked_out=_LOCKED_OUT))
+    ],
 )
 def test_each_prediction_refuses_or_fails_exactly_as_its_run_does(
-    case: start_agreement_cases.Case, tmp_path: pathlib.Path, base_project: pathlib.Path
+    case: start_agreement_cases.Case,
+    part: tuple[str, ...],
+    tmp_path: pathlib.Path,
+    base_project: pathlib.Path,
 ) -> None:
-    """On ``case``, each prediction, on its run's copy, writes nothing there and ends as its
-    run; `pivot status --json` and ``stage_decisions`` write nothing, refuse with the run's
-    error and name its decisions; and a cause alone does what its kind says (the module's
-    docstring)."""
+    """On ``case``, each prediction of ``part`` (``_SURFACES``), on its run's copy, writes
+    nothing there and ends as its run; `pivot status --json` and ``stage_decisions``, each where
+    ``part`` holds it, write nothing, refuse with the run's error and name its decisions; and a
+    cause alone does what its kind says (the module's docstring). `pivot repro` runs, and
+    ``stage_decisions`` reads its copy, whatever ``part`` holds: a prediction that shows a mapped
+    stage waiting names what ``stage_decisions`` names it waiting on (``_shown_disagreements``).
+    """
+    proven = _proven(case)
+    alone_group = () if proven is None else (start_agreement_cases.KINDS[proven.kind].alone[0],)
     run_roots: dict[start_agreement_cases.Group, pathlib.Path] = {
-        group: tmp_path / group for group in _groups(case)
+        group: tmp_path / group for group in _groups_read(case, part, "repro", *alone_group)
     }
     for root in run_roots.values():
         _prepare(case, base_project, root)
     roots = list(run_roots.values())
     targets = case.target_names()
     repro_root = run_roots["repro"]
+    reads_decisions = _DECISIONS in part
 
     written = list[str]()
     predicted = dict[str, click.testing.Result]()
     for name, surface in _predictions(case).items():
+        if surface.name not in part:
+            continue
         before = _state_of(run_roots[surface.group])
         predicted[name] = _invoke(run_roots[surface.group], surface.argv, case)
         written += _writes(name, run_roots[surface.group], before)
-    before = _state_of(repro_root)
-    status = _invoke(repro_root, ["status", *targets, "--json"], case)
-    written += _writes("pivot status --json", repro_root, before)
-    before = _state_of(repro_root)
+    status = None
+    if _STATUS in part:
+        before = _state_of(repro_root)
+        status = _invoke(repro_root, ["status", *targets, "--json"], case)
+        written += _writes("pivot status --json", repro_root, before)
+    before = _state_of(repro_root) if reads_decisions else None
     decided = _decided(case, repro_root, targets, force=False)
     as_run = _decided_as_run(case, repro_root, decided)
-    written += _writes("stage_decisions", repro_root, before)
+    if before is not None:
+        written += _writes("stage_decisions", repro_root, before)
     waiting = _once_ran(case, base_project, tmp_path, as_run)
     alone, alone_roots = (
-        _refused_alone(case, base_project, tmp_path) if len(case.causes) > 1 else ({}, [])
+        _refused_alone(case, base_project, tmp_path)
+        if len(case.causes) > 1 and (status is not None or reads_decisions)
+        else ({}, [])
     )
     ran: dict[start_agreement_cases.Group, click.testing.Result] = {
         group: _invoke(root, [*_group_argv(case, group), "--jsonl"], case)
@@ -1329,13 +1484,25 @@ def test_each_prediction_refuses_or_fails_exactly_as_its_run_does(
     found = [
         *written,
         *_disagreements(case, predicted, ran, roots, as_run, waiting),
-        *_status_disagreements(case, status, decided, [*roots, *alone_roots], alone, ran),
-        *_decision_disagreements(case, as_run, waiting, ran["repro"], roots),
+        *_status_disagreements(
+            case,
+            status,
+            decided,
+            [*roots, *alone_roots],
+            alone,
+            ran,
+            reads_decisions=reads_decisions,
+        ),
+        *(
+            _decision_disagreements(case, as_run, waiting, ran["repro"], roots)
+            if reads_decisions
+            else []
+        ),
         *_alone_problems(case, ran, run_roots),
     ]
     outputs = {
         **predicted,
-        "status --json": status,
+        **({} if status is None else {"status --json": status}),
         **{
             " ".join([*_group_argv(case, group), "--jsonl"]): result
             for group, result in ran.items()
@@ -1344,18 +1511,28 @@ def test_each_prediction_refuses_or_fails_exactly_as_its_run_does(
     assert not found, _report(case, found, outputs, roots)
 
 
-@pytest.mark.parametrize("case", start_agreement_cases.processes(), ids=str)
+@pytest.mark.parametrize(
+    ("case", "part"),
+    [
+        pytest.param(case, _process_part(case), id=str(case))
+        for case in start_agreement_cases.processes()
+    ],
+)
 def test_each_prediction_run_as_a_process_ends_as_its_run_does(
-    case: start_agreement_cases.Case, tmp_path: pathlib.Path, base_project: pathlib.Path
+    case: start_agreement_cases.Case,
+    part: tuple[str, ...],
+    tmp_path: pathlib.Path,
+    base_project: pathlib.Path,
 ) -> None:
-    """On ``case``, each prediction, a process of its own on its run's copy, writes nothing
-    there and ends as its run, a process of its own too: with its `Skipping:` lines, exit code
-    and error message, before it shows anything where the run starts no stage, else with the
-    run's outcome and run key for each stage (``_disagreements``)."""
+    """On ``case``, each prediction of ``part`` (``_SURFACES``), a process of its own on its
+    run's copy, writes nothing there and ends as its run, a process of its own too: with its
+    `Skipping:` lines, exit code and error message, before it shows anything where the run
+    starts no stage, else with the run's outcome and run key for each stage
+    (``_disagreements``)."""
     home = tmp_path / "home"
     home.mkdir()
     run_roots: dict[start_agreement_cases.Group, pathlib.Path] = {
-        group: tmp_path / group for group in _groups(case)
+        group: tmp_path / group for group in _groups_read(case, part)
     }
     for root in run_roots.values():
         _prepare(case, base_project, root)
@@ -1364,6 +1541,8 @@ def test_each_prediction_run_as_a_process_ends_as_its_run_does(
     written = list[str]()
     predicted = dict[str, click.testing.Result]()
     for name, surface in _predictions(case).items():
+        if surface.name not in part:
+            continue
         before = _state_of(run_roots[surface.group])
         predicted[name] = _process(run_roots[surface.group], home, surface.argv)
         written += _writes(name, run_roots[surface.group], before)
@@ -1383,20 +1562,25 @@ def test_each_prediction_run_as_a_process_ends_as_its_run_does(
     assert not found, _report(case, found, outputs, roots)
 
 
-def test_start_agreement_fixed_cases_cover_every_cause_pair_kind_and_mode() -> None:
+def test_start_agreement_fixed_cases_cover_every_cause_pair_kind_mode_and_surface() -> None:
     """The fixed cases this user runs, those run in this process and those run as processes of
     their own, are cases of the full grid and hold between them each kind alone in the case
     whose run ``Kind.alone`` describes, each pair type, each target mode and each flag
     (``start_agreement_cases.expected_coverage``), and the full grid holds
     ``start_agreement_cases.full_coverage``, each for a user who is not root: as root, the kinds
-    that need one drop out, and this fails. Each case run as processes runs each of the five
-    predictions, two as text and three as JSON, and the three runs. Each step of
-    ``engine.start.STEPS`` is reached by a kind or named as reached by none, with why. A set
-    ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid, at least one."""
+    that need one drop out, and this fails. Each case run as processes names targets, so it has
+    each of the five predictions, two as text and three as JSON, and the three runs. Each fixed
+    case reads a part of its surfaces (``_PARTS``, ``_PROCESS_PARTS``): those run in this
+    process that root runs too read every surface between them (``_SURFACES``), and those run as
+    processes each prediction. Each step of ``engine.start.STEPS`` is reached by a kind or named
+    as reached by none, with why. A set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full
+    grid, at least one."""
     processes = start_agreement_cases.processes()
     fixed = [*start_agreement_cases.fixed(locked_out=_LOCKED_OUT), *processes]
     full = set(_FULL)
     outside = helpers.seeded_range_outside(_FULL)
+    in_process = start_agreement_cases.fixed(locked_out=True)
+    predictions = set(_SURFACES) - {_STATUS, _DECISIONS}
 
     assert outside is None, outside
     assert [str(case) for case in fixed if case not in full] == []
@@ -1409,6 +1593,15 @@ def test_start_agreement_fixed_cases_cover_every_cause_pair_kind_and_mode() -> N
             ("run", False),
             ("run", True),
         ], case
+    assert sorted(_PARTS) == sorted(str(case) for case in in_process)
+    assert sorted(_PROCESS_PARTS) == sorted(str(case) for case in processes)
+    for case in in_process:
+        assert _PARTS[str(case)] and set(_PARTS[str(case)]) <= set(_every(case)), case
+    for case in processes:
+        assert _PROCESS_PARTS[str(case)] and set(_PROCESS_PARTS[str(case)]) <= predictions, case
+    as_root = start_agreement_cases.fixed(locked_out=False)
+    assert {surface for case in as_root for surface in _PARTS[str(case)]} == set(_SURFACES)
+    assert {surface for part in _PROCESS_PARTS.values() for surface in part} == predictions
     expected = start_agreement_cases.expected_coverage(locked_out=True)
     assert sorted(expected - start_agreement_cases.covered(fixed)) == []
     planned = start_agreement_cases.full_coverage(locked_out=True)

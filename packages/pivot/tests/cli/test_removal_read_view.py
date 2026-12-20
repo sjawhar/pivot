@@ -1,12 +1,12 @@
 """Each prediction reads the workspace through the removals the run's start or an expansion
 makes, as the run reads it after them.
 
-The normal test job runs each test on a part of the command surfaces of
-``agreement._prediction`` (``_PARTS``), beside `stage_decisions` and the RPC, which every test
-reads: between them the parts hold every surface, and each part the surfaces its test's own
-assertions read. ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs cases 0 to N-1 of the full grid (``_FULL``,
-each case on every surface), and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; a range that is
-empty or reaches past the grid fails ``test_removal_read_view_parts_cover_every_surface``.
+The normal test job runs each test on a part of the surfaces of ``agreement._prediction``
+(``_PARTS``): between them the parts hold every surface, and each part the surfaces its test's
+own assertions read. ``PIVOT_DIFFERENTIAL_SEEDS=N`` runs cases 0 to N-1 of the full grid
+(``_FULL``, each case on every surface), and ``PIVOT_DIFFERENTIAL_SEEDS=A:B`` cases A to B-1; a
+range that is empty or reaches past the grid fails
+``test_removal_read_view_parts_cover_every_surface``.
 """
 
 from __future__ import annotations
@@ -277,7 +277,8 @@ _KEPT_ON_THE_WAY = [
 # The surfaces of ``agreement._prediction`` that give each stage the words of its decision
 _WORDED = {"api", "status", "status_explain", "rpc", "dry_run", "leave_out"}
 
-# The command surfaces each test reads in the normal test job, by the test's node name
+# The surfaces of ``agreement._prediction`` each test reads in the normal test job, by the test's
+# node name
 _PARTS: dict[str, tuple[str, ...]] = {
     "test_a_directory_output_holding_an_unreadable_file_the_start_removes_is_skip": (
         "explain_text",
@@ -285,8 +286,14 @@ _PARTS: dict[str, tuple[str, ...]] = {
     "test_a_directory_dependency_holding_an_unreadable_file_the_start_removes_is_skip": (
         "status_explain",
     ),
-    "test_a_metric_output_linked_into_an_instance_the_start_removes_is_missing": ("leave_out",),
-    "test_a_committed_listing_linked_into_an_instance_the_start_removes_is_missing": ("dry_run",),
+    "test_a_metric_output_linked_into_an_instance_the_start_removes_is_missing": (
+        "api",
+        "leave_out",
+    ),
+    "test_a_committed_listing_linked_into_an_instance_the_start_removes_is_missing": (
+        "rpc",
+        "dry_run",
+    ),
     "test_a_sidecar_linked_through_an_instance_the_start_removes_refuses_the_restore"
     + "[into-the-instance]": ("status",),
     "test_a_sidecar_linked_through_an_instance_the_start_removes_refuses_the_restore"
@@ -314,10 +321,10 @@ _SEEDED = helpers.seeded_cases(_FULL, [])
 
 
 def _surfaces(request: pytest.FixtureRequest) -> tuple[str, ...]:
-    """The command surfaces the test of ``request`` reads: every one where the range
+    """The surfaces the test of ``request`` reads: every one where the range
     ``PIVOT_DIFFERENTIAL_SEEDS`` names takes its case, else its part (``_PARTS``)."""
     case = request.node.name
-    return agreement._COMMAND_SURFACES if case in _SEEDED else _PARTS[case]
+    return agreement._SURFACES if case in _SEEDED else _PARTS[case]
 
 
 def _plan(root: pathlib.Path, entries: dict[str, int], name: str = "plan.yaml") -> None:
@@ -370,7 +377,7 @@ def _placed(directory: pathlib.Path, make: Callable[[], object]) -> None:
 def _predicted_and_ran(
     root: pathlib.Path,
     refused: Collection[str] = (),
-    surfaces: Collection[str] = agreement._COMMAND_SURFACES,
+    surfaces: Collection[str] = agreement._SURFACES,
 ) -> tuple[agreement._Predicted, agreement._Ran]:
     """The prediction of `pivot repro --keep-going` on each surface of ``surfaces``, then that
     run, which refuses the expansion of each mapped stage of ``refused``."""
@@ -386,7 +393,7 @@ def _predicted_and_ran(
 def _agreed(
     root: pathlib.Path,
     refused: Collection[str] = (),
-    surfaces: Collection[str] = agreement._COMMAND_SURFACES,
+    surfaces: Collection[str] = agreement._SURFACES,
 ) -> tuple[agreement._Predicted, agreement._Ran]:
     """The prediction of `pivot repro --keep-going` on each surface of ``surfaces``, then that
     run, which refuses the expansion of each mapped stage of ``refused``: each surface names each
@@ -422,9 +429,10 @@ def _assert_worded_as_the_run(
     that passes. The run's event."""
     event = _completed(ran, stage)
     words = {surface: rows[stage]["reason"] for surface, rows in predicted.rows.items()}
-    (decided,) = [row for row in predicted.api_rows if row["stage"] == stage]
-    words["api"] = decided["reason"]
-    worded = _WORDED & {"api", "rpc", *predicted.commands}
+    if "api" in predicted:
+        (decided,) = [row for row in predicted.api_rows if row["stage"] == stage]
+        words["api"] = decided["reason"]
+    worded = _WORDED & {*predicted, *predicted.commands}
     assert set(words) == worded, sorted(words)
     assert words == dict.fromkeys(worded, event["reason"]), (words, event)
     return event
@@ -818,13 +826,13 @@ def test_an_instance_on_the_way_to_the_state_directory_is_kept_with_the_refusal(
 
 
 def test_removal_read_view_parts_cover_every_surface() -> None:
-    """Each part (``_PARTS``) is a part of the command surfaces and names a test of this module;
-    between them the parts hold every surface; a part that holds the `--dry-run` text holds
-    `status --json` and `--dry-run --json`, which it reads; the two tests that read the removals
-    the dry run and status name (``_foreseen_removals``) read both. A set
+    """Each part (``_PARTS``) is a part of the surfaces of ``agreement._prediction`` and names a
+    test of this module; between them the parts hold every surface; a part that holds the
+    `--dry-run` text holds `status --json` and `--dry-run --json`, which it reads; the two tests
+    that read the removals the dry run and status name (``_foreseen_removals``) read both. A set
     ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid."""
     outside = helpers.seeded_range_outside(_FULL)
-    every = set(agreement._COMMAND_SURFACES)
+    every = set(agreement._SURFACES)
 
     for case, part in _PARTS.items():
         assert part and set(part) <= every, case

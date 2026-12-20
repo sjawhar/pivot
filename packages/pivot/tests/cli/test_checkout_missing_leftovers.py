@@ -6,6 +6,12 @@ the restore does. A stage that reads a path through a symlink to the temporary, 
 output is one, is decided, or refused before any stage, as the run decides or refuses it
 (``test_checkout_missing_predictions._assert_agree``). Each test name holds
 ``checkout_missing``.
+
+Each test makes both runs, whose results it reads, and compares one prediction with its run in
+the normal test job (``_PARTS``); between them the tests compare each prediction.
+``PIVOT_DIFFERENTIAL_SEEDS=N`` compares every prediction in cases 0 to N-1 of the full grid
+(``_FULL``), and ``=A:B`` in cases A to B-1; a range that is empty or reaches past the grid fails
+``test_checkout_missing_leftover_parts_cover_every_prediction``.
 """
 
 from __future__ import annotations
@@ -180,6 +186,49 @@ class _LeftoverCase(NamedTuple):
     leftovers: list[pathlib.Path]
 
 
+_PREDICTIONS = ("dry_run", "explain", "leave_out_dry_run", "leave_out_explain")
+"""The predictions of a run with --checkout-missing each test can compare, by their names in
+``checkout._surfaces``: those of the restoring run and of the leave-out run."""
+
+# The prediction each test compares in the normal test job, by its name
+_PARTS: dict[str, tuple[str, ...]] = {
+    "test_checkout_missing_predictions_find_missing_a_dependency_through_a_leftover_cleared_first": (
+        "dry_run",
+    ),
+    "test_checkout_missing_predictions_find_missing_a_dependency_through_a_stale_temporary": (
+        "leave_out_explain",
+    ),
+    "test_checkout_missing_predictions_find_missing_a_dependency_through_a_directory_restores_orphan": (
+        "explain",
+    ),
+    "test_checkout_missing_predictions_read_a_dependency_through_a_young_temporary_kept": (
+        "leave_out_dry_run",
+    ),
+    "test_checkout_missing_predictions_check_no_incremental_output_through_a_stale_temporary": (
+        "dry_run",
+    ),
+    "test_checkout_missing_predictions_refuse_an_uncached_incremental_output_held_as_a_user_file": (
+        "explain",
+    ),
+    "test_checkout_missing_predictions_keep_the_leftover_of_a_restore_that_fails": (
+        "leave_out_dry_run",
+    ),
+}
+
+# The full grid: each test, on every prediction
+_FULL = list(_PARTS)
+
+# The tests of the range PIVOT_DIFFERENTIAL_SEEDS names, which compare every prediction
+_SEEDED = helpers.seeded_cases(_FULL, [])
+
+
+def _surfaces(request: pytest.FixtureRequest) -> tuple[str, ...]:
+    """The predictions the test of ``request`` compares: every one where the range
+    ``PIVOT_DIFFERENTIAL_SEEDS`` names takes it, else its part (``_PARTS``)."""
+    case = request.node.name
+    return _PREDICTIONS if case in _SEEDED else _PARTS[case]
+
+
 def _built(leftover: _Leftover, directory: pathlib.Path) -> None:
     """The project ``leftover`` builds, before its temporary, laid out in ``directory`` as
     ``helpers.git_project`` lays it out."""
@@ -191,11 +240,15 @@ def _built(leftover: _Leftover, directory: pathlib.Path) -> None:
 
 
 def _through_the_leftover(
-    projects: helpers.SharedProjects, tmp_path: pathlib.Path, leftover: _Leftover
+    projects: helpers.SharedProjects,
+    tmp_path: pathlib.Path,
+    leftover: _Leftover,
+    request: pytest.FixtureRequest,
 ) -> _LeftoverCase:
-    """The project ``leftover`` makes, its build made once a session (``_built``). Each
-    prediction of a run with --checkout-missing, of the restoring run and of the leave-out run,
-    agrees with the run it predicts (``checkout._assert_agree``), on a copy of its own."""
+    """The project ``leftover`` makes, its build made once a session (``_built``). The
+    restoring run and the leave-out run, each on a copy of its own, and each prediction with
+    --checkout-missing the test of ``request`` compares (``_surfaces``), which agrees with the
+    run it predicts (``checkout._assert_agree``)."""
     key = (leftover.call, leftover.build.__name__, leftover.config, leftover.code)
     root, home = projects.git_project(
         f"leftover-{hashlib.sha256(repr(key).encode()).hexdigest()[:16]}",
@@ -203,13 +256,10 @@ def _through_the_leftover(
         tmp_path / "predicting",
     )
     every = checkout._surfaces("test/read")
-    surfaces = {
-        name: every[name]
-        for name in ("dry_run", "explain", "leave_out_dry_run", "leave_out_explain")
-    }
-    copies = {
+    surfaces = {name: every[name] for name in _surfaces(request)}
+    copies: dict[tuple[str, ...], tuple[pathlib.Path, pathlib.Path]] = {
         run: checkout._project(root.parent, tmp_path / f"run-{index}")
-        for index, run in enumerate(dict.fromkeys(surface.run for surface in surfaces.values()))
+        for index, run in enumerate((checkout._RESTORING_RUN, checkout._LEAVE_OUT_RUN))
     }
     leftovers = [leftover.leave(made) for made in (root, *(copy for copy, _ in copies.values()))]
 
@@ -240,7 +290,7 @@ def _outcomes(run: subprocess.CompletedProcess[str]) -> dict[str, object]:
 
 
 def test_checkout_missing_predictions_find_missing_a_dependency_through_a_leftover_cleared_first(
-    tmp_path: pathlib.Path, projects: helpers.SharedProjects
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects, request: pytest.FixtureRequest
 ) -> None:
     """data/raw/input.txt is tracked and missing, and a killed restore of it left its staging
     entry beside it, which test/read reads through the symlink data/raw/via.txt. With
@@ -252,6 +302,7 @@ def test_checkout_missing_predictions_find_missing_a_dependency_through_a_leftov
         projects,
         tmp_path,
         _Leftover(_READ_VIA, _input_read_through_via, _staging_entry_beside_input),
+        request,
     )
 
     restoring_root, restoring = case.ran[checkout._RESTORING_RUN]
@@ -268,7 +319,7 @@ def test_checkout_missing_predictions_find_missing_a_dependency_through_a_leftov
 
 
 def test_checkout_missing_predictions_find_missing_a_dependency_through_a_stale_temporary(
-    tmp_path: pathlib.Path, projects: helpers.SharedProjects
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects, request: pytest.FixtureRequest
 ) -> None:
     """trk/ is tracked and missing, and a restore temporary .pivot_restore_x.dir/ more than an
     hour old stands in the project root; test/read reads data/in.txt, a symlink to
@@ -281,6 +332,7 @@ def test_checkout_missing_predictions_find_missing_a_dependency_through_a_stale_
         projects,
         tmp_path,
         _Leftover(_READ_IN, _directory_read_through_in, _stale_temporary_in_the_root),
+        request,
     )
 
     restoring_root, restoring = case.ran[checkout._RESTORING_RUN]
@@ -293,7 +345,7 @@ def test_checkout_missing_predictions_find_missing_a_dependency_through_a_stale_
 
 
 def test_checkout_missing_predictions_find_missing_a_dependency_through_a_directory_restores_orphan(
-    tmp_path: pathlib.Path, projects: helpers.SharedProjects
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects, request: pytest.FixtureRequest
 ) -> None:
     """trk/ is tracked and missing, and a killed restore of trk left a temporary beside it, named
     by that restore's token and made just now (``_orphan_of_the_directory_restore``); test/read
@@ -306,6 +358,7 @@ def test_checkout_missing_predictions_find_missing_a_dependency_through_a_direct
         projects,
         tmp_path,
         _Leftover(_READ_IN, _directory_read_through_in, _orphan_of_the_directory_restore),
+        request,
     )
 
     restoring_root, restoring = case.ran[checkout._RESTORING_RUN]
@@ -322,7 +375,7 @@ def test_checkout_missing_predictions_find_missing_a_dependency_through_a_direct
 
 
 def test_checkout_missing_predictions_read_a_dependency_through_a_young_temporary_kept(
-    tmp_path: pathlib.Path, projects: helpers.SharedProjects
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects, request: pytest.FixtureRequest
 ) -> None:
     """``test_..._through_a_stale_temporary``'s project, with the temporary .pivot_restore_x.dir/
     made just now: the run's restore of trk clears no temporary under an hour old, so test/read
@@ -332,6 +385,7 @@ def test_checkout_missing_predictions_read_a_dependency_through_a_young_temporar
         projects,
         tmp_path,
         _Leftover(_READ_IN, _directory_read_through_in, _young_temporary_in_the_root),
+        request,
     )
 
     restoring_root, restoring = case.ran[checkout._RESTORING_RUN]
@@ -348,7 +402,7 @@ def test_checkout_missing_predictions_read_a_dependency_through_a_young_temporar
 
 
 def test_checkout_missing_predictions_check_no_incremental_output_through_a_stale_temporary(
-    tmp_path: pathlib.Path, projects: helpers.SharedProjects
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects, request: pytest.FixtureRequest
 ) -> None:
     """trk/ is tracked and missing, and the stale temporary .pivot_restore_x.dir/ stands in the
     project root (``_stale_temporary_in_the_root``); the incremental test/grow, which never ran,
@@ -366,6 +420,7 @@ def test_checkout_missing_predictions_check_no_incremental_output_through_a_stal
             _stale_temporary_holding_the_output,
             code=_GROW_CODE,
         ),
+        request,
     )
 
     restoring_root, restoring = case.ran[checkout._RESTORING_RUN]
@@ -377,7 +432,7 @@ def test_checkout_missing_predictions_check_no_incremental_output_through_a_stal
 
 
 def test_checkout_missing_predictions_refuse_an_uncached_incremental_output_held_as_a_user_file(
-    tmp_path: pathlib.Path, projects: helpers.SharedProjects
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects, request: pytest.FixtureRequest
 ) -> None:
     """``test_..._check_no_incremental_output_through_a_stale_temporary``'s project, with
     test/grow's output data/test/grow.txt a symlink to the user's keep/grow.txt, which no
@@ -393,6 +448,7 @@ def test_checkout_missing_predictions_refuse_an_uncached_incremental_output_held
             _user_file_held_as_the_output,
             code=_GROW_CODE,
         ),
+        request,
     )
 
     refused = (
@@ -411,7 +467,7 @@ def test_checkout_missing_predictions_refuse_an_uncached_incremental_output_held
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-000 object")
 def test_checkout_missing_predictions_keep_the_leftover_of_a_restore_that_fails(
-    tmp_path: pathlib.Path, projects: helpers.SharedProjects
+    tmp_path: pathlib.Path, projects: helpers.SharedProjects, request: pytest.FixtureRequest
 ) -> None:
     """The staging entry's project (``_input_read_through_via``, ``_staging_entry_beside_input``)
     with copy the only checkout mode and input.txt's cache object one this user cannot read. The
@@ -428,6 +484,7 @@ def test_checkout_missing_predictions_keep_the_leftover_of_a_restore_that_fails(
             _staging_entry_beside_unreadable_input,
             "cache:\n  checkout_mode: [copy]\n",
         ),
+        request,
     )
 
     restoring_root, restoring = case.ran[checkout._RESTORING_RUN]
@@ -439,3 +496,21 @@ def test_checkout_missing_predictions_keep_the_leftover_of_a_restore_that_fails(
     assert [os.path.lexists(leftover) for leftover in case.leftovers] == [True, True, True]
     assert not os.path.lexists(restoring_root / "data/raw/input.txt")
     assert not os.path.lexists(leave_out_root / "data/raw/input.txt")
+
+
+def test_checkout_missing_leftover_parts_cover_every_prediction() -> None:
+    """Each other test of this module has a part (``_PARTS``), and each part is a part of the
+    predictions (``_PREDICTIONS``), never empty; between them the parts hold every prediction.
+    A set ``PIVOT_DIFFERENTIAL_SEEDS`` names cases of the full grid."""
+    outside = helpers.seeded_range_outside(_FULL)
+    tests = {
+        name for name, value in globals().items() if name.startswith("test_") and callable(value)
+    }
+
+    assert set(_PARTS) == tests - {
+        test_checkout_missing_leftover_parts_cover_every_prediction.__name__
+    }
+    for case, part in _PARTS.items():
+        assert part and set(part) <= set(_PREDICTIONS), case
+    assert {surface for part in _PARTS.values() for surface in part} == set(_PREDICTIONS)
+    assert outside is None, outside
